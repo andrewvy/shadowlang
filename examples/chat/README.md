@@ -23,13 +23,13 @@ In an empty folder:
 ```sh
 shadow init
 shadow edit <this repository>/examples/chat/chat.shd --intent "chat room"
-shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log \
+shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log,Config \
   --schedule "prune=every hour=chat.prune"
 shadow promote
 shadow serve
 ```
 
-Open http://localhost:8080 in two browsers, pick a name in each, and talk.
+Open http://localhost:8080 in two browsers, pick a name in each, and talk. `shadow serve --config codeUrl=<url>` adds a link to where the code is kept, such as its project on a Shadow Hub, beside the GitHub link.
 
 `shadow test` runs its tests: room names, grouping, posting, presence and the name cookie.
 

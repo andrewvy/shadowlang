@@ -3,10 +3,11 @@
 // live view (The Elm Architecture, run by the server) following its room's topic.
 //
 //   shadow edit chat.shd --intent "chat room"
-//   shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log
+//   shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log,Config
 //   shadow promote && shadow serve
 //
-// Then open http://localhost:8080 in two browsers. README.md says how it is deployed.
+// Then open http://localhost:8080 in two browsers. README.md says how it is deployed. The setting
+// `codeUrl` (shadow serve --config codeUrl=https://..) adds a link to where its code is kept.
 
 // ---------- data ----------
 
@@ -118,6 +119,23 @@ fn chat.avatar(name: Text): Html {
   <span class="avatar" style={"background: hsl(" ++ Int.toText(chat.hue(name)) ++ " 55% 45%)"}>{Text.upper(Text.substring(name, 0, 1))}</span>
 }
 
+// ---------- where the code is ----------
+
+/// Links to this app's code: the page its code is served from (the setting `codeUrl`, when the
+/// server has one) and its folder on GitHub.
+type CodeLinks = { kept: Option<Text>, github: Text }
+
+fn chat.codeLinks(): CodeLinks / {Config} {
+  CodeLinks { kept: Config.get("codeUrl"), github: "https://github.com/andrewvy/shadowlang/tree/main/examples/chat" }
+}
+
+fn chat.codeLine(l: CodeLinks): Html {
+  <span class="code">Code: {match l.kept {
+    Some(u) => <><a href={u}>on Shadow Hub</a> · </>,
+    None => <></>,
+  }}<a href={l.github}>GitHub mirror</a></span>
+}
+
 // ---------- a room: the live view ----------
 
 /// Who has been seen in the room lately.
@@ -131,6 +149,7 @@ type RoomModel = {
   problem: Text,
   here: List<Seen>,
   now: Int,
+  code: CodeLinks,
 }
 
 /// What the message box sends.
@@ -138,10 +157,10 @@ type Draft = { text: Text }
 
 type RoomMsg = Typed(Text) | Sent(Draft) | Arrived(Text) | Beat | Present(Text)
 
-fn chat.roomInit(room: Text, name: Text): RoomModel / {Db, Clock, Events} {
+fn chat.roomInit(room: Text, name: Text, code: CodeLinks): RoomModel / {Db, Clock, Events} {
   let now = Clock.now();
   Events.publish("here." ++ room, name);
-  RoomModel { room: room, name: name, messages: chat.recent(room), draft: "", problem: "", here: [Seen { name: name, at: now }], now: now }
+  RoomModel { room: room, name: name, messages: chat.recent(room), draft: "", problem: "", here: [Seen { name: name, at: now }], now: now, code: code }
 }
 
 /// Someone was seen: add or refresh them, and forget whoever hasn't been seen for 25 seconds.
@@ -230,13 +249,13 @@ fn chat.roomView(m: RoomModel): Html<RoomMsg> {
     <footer class="foot">
       {if m.problem == "" { <></> } else { <span class="problem">{m.problem}</span> }}
       <span>You are <strong>{m.name}</strong> · <a href={"/name?room=" ++ m.room}>change name</a></span>
-      <span class="muted">Messages are public and kept for a week.</span>
+      {chat.codeLine(m.code)}
     </footer>
   </div>
 }
 
 /// GET /r/:room: the room as a live view, or the name form first.
-fn chat.room(req: Request): Response / {Db, Events, Clock, Random, RateLimit} {
+fn chat.room(req: Request): Response / {Db, Events, Clock, Random, RateLimit, Config} {
   let room = chat.roomName(Option.withDefault(Request.param(req, "room"), "lobby"));
   if Request.param(req, "room") != Some(room) {
     Response.redirect("/r/" ++ room)
@@ -245,8 +264,9 @@ fn chat.room(req: Request): Response / {Db, Events, Clock, Random, RateLimit} {
       None => Response.html(200, chat.namePageFor(room, "")),
       Some(name) => {
         let ip = Request.clientIp(req);
+        let code = chat.codeLinks();
         Live.appWith("#" ++ room ++ " · Shadow chat",
-          fn() => chat.roomInit(room, name),
+          fn() => chat.roomInit(room, name, code),
           fn(m: RoomModel, msg: RoomMsg) => chat.roomUpdate(ip, m, msg),
           chat.roomView,
           chat.roomSubs)
@@ -257,7 +277,7 @@ fn chat.room(req: Request): Response / {Db, Events, Clock, Random, RateLimit} {
 
 // ---------- the front page: rooms, live too ----------
 
-type HomeModel = { name: Option<Text>, rooms: List<ChatRoom>, now: Int }
+type HomeModel = { name: Option<Text>, rooms: List<ChatRoom>, now: Int, code: CodeLinks }
 type HomeMsg = RoomsChanged(Text) | Tick
 
 fn chat.homeUpdate(m: HomeModel, msg: HomeMsg): HomeModel / {Db, Clock} {
@@ -283,6 +303,7 @@ fn chat.homeView(m: HomeModel): Html<HomeMsg> {
     {chat.style()}
     <h1>Shadow chat</h1>
     <p class="lead">A live chat room written in <a href="https://github.com/andrewvy/shadowlang">Shadowlang</a>, a few hundred lines and no JavaScript of its own. Every page here is a live view: the server keeps its state and sends only what changes.</p>
+    <p class="links">{chat.codeLine(m.code)}</p>
     <p>{match m.name {
       Some(n) => <>You are <strong>{n}</strong> · <a href="/name">change name</a></>,
       None => <>Pick a name when you open a room.</>,
@@ -296,15 +317,16 @@ fn chat.homeView(m: HomeModel): Html<HomeMsg> {
       {if List.isEmpty(m.rooms) { <a class="roomrow" href="/r/lobby"><span class="rname"># lobby</span><span class="muted">No messages yet: be the first</span></a> } else { <></> }}
       {List.map(m.rooms, fn(r: ChatRoom) => chat.roomRow(m.now, r))}
     </div>
-    <p class="muted small">Messages are public and kept for a week. <a href="https://github.com/andrewvy/shadowlang/tree/main/examples/chat">Source</a></p>
+    <p class="muted small">Messages are public and kept for a week.</p>
   </div>
 }
 
 /// GET /
-fn chat.home(req: Request): Response / {Db, Clock} {
+fn chat.home(req: Request): Response / {Db, Clock, Config} {
   let name = Option.andThen(Request.cookie(req, "chatName"), chat.displayName);
+  let code = chat.codeLinks();
   Live.appWith("Shadow chat",
-    fn() => HomeModel { name: name, rooms: chat.rooms(), now: Clock.now() },
+    fn() => HomeModel { name: name, rooms: chat.rooms(), now: Clock.now(), code: code },
     chat.homeUpdate,
     chat.homeView,
     chat.homeSubs)
@@ -423,7 +445,8 @@ fn chat.style(): Html {
     ".compose { display: flex; gap: 8px; padding: 12px 18px 6px; border-top: 1px solid var(--line); }",
     ".compose input { flex: 1; }",
     ".foot { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 4px 18px 12px; font-size: 13px; color: var(--text); }",
-    ".foot .muted { margin-left: auto; }",
+    ".foot .code { margin-left: auto; color: var(--muted); }",
+    ".links { margin: 0 0 16px; font-weight: 500; }",
     ".problem { color: #b42318; font-weight: 600; width: 100%; }",
   ], "\n")}</style>
 }
@@ -454,7 +477,7 @@ test postingKeepsTheMessageAndTheRoom {
 }
 
 test sendingClearsTheBox {
-  let m = chat.roomUpdate("", chat.roomInit("lobby", "ada"), Typed("hey"));
+  let m = chat.roomUpdate("", chat.roomInit("lobby", "ada", chat.codeLinks()), Typed("hey"));
   let after = chat.roomUpdate("", m, Sent(Draft { text: "hey" }));
   m.draft == "hey" && after.draft == "" && List.length(after.messages) == 1
 }
@@ -473,8 +496,15 @@ test followOnMessagesAreGrouped {
 
 test theRoomShowsItsMessages {
   let _ = chat.post("lobby", "ada", "<b>hi</b>");
-  let page = Html.render(chat.roomView(chat.roomInit("lobby", "bob")));
+  let page = Html.render(chat.roomView(chat.roomInit("lobby", "bob", chat.codeLinks())));
   Text.contains(page, "&lt;b&gt;hi&lt;/b&gt;") && Text.contains(page, "# lobby")
+}
+
+test codeLinksShowWhereTheCodeIs {
+  let gh = "https://github.com/andrewvy/shadowlang/tree/main/examples/chat";
+  let both = Html.render(chat.codeLine(CodeLinks { kept: Some("https://hub.example/acme/chat"), github: gh }));
+  let one = Html.render(chat.codeLine(CodeLinks { kept: None, github: gh }));
+  Text.contains(both, "href=\"https://hub.example/acme/chat\"") && Text.contains(both, "GitHub mirror") && !Text.contains(one, "Shadow Hub")
 }
 
 test joiningSetsTheNameCookie {
