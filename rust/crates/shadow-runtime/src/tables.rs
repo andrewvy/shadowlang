@@ -316,8 +316,11 @@ impl MemTables {
                 Some(Value::List(ks)) => Ok(Value::list(ks.iter().map(|k| Self::key(&d, k).map(|k| self.get(&d, &k))).collect::<Result<_, _>>()?)),
                 _ => Err(rt_error("runtime", "Table.getMany takes a list of keys")),
             },
-            // A read is cheap here: Table.update just reads.
-            "Table.peek" => Ok(Value::Unit),
+            // The row as it stands, so Table.update needn't read first (as a server that saw it last).
+            "Table.peek" => {
+                let row = self.get(&d, &Self::key(&d, &arg(1))?);
+                Ok(if row.is_ctor("Some") { row } else { Value::Unit })
+            }
             "Table.put" => {
                 self.set(&d, &Self::key(&d, &arg(1))?, Some(&arg(2)))?;
                 Ok(Value::Unit)

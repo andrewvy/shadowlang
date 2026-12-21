@@ -78,7 +78,10 @@ async fn start_with(kept: KeptStore, keys: &std::path::Path) -> (Server, Arc<Kep
     let envs = Environments::new(Codebase::new(store.clone()), Keyring::new(keys, store.clone()).unwrap(), EnvOptions::default());
     let logs = Arc::new(Mutex::new(Vec::new()));
     let l2 = logs.clone();
-    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept: Some(kept.clone()), ..Default::default() };
+    // The machines of one test share a database file, as a server's volume outlives a restart.
+    let url = format!("sqlite:{}", keys.parent().unwrap().join("app.db").display());
+    let db = shadow_db::open_database(&url, &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept: Some(kept.clone()), db: Some(db), ..Default::default() };
     let srv = serve(Codebase::new(store), envs, "live", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
     (srv, kept, logs)
 }
@@ -231,17 +234,18 @@ async fn keep_only_leaves_the_data_in_the_hub() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 201);
-    // The rows went to the Hub, as without a kept copy; only the kept copy is in the app's store.
+    // The data store's objects went to the Hub, as without a kept copy; only the kept copy is in
+    // the app's store. The rows are in the server's own database.
     assert!(!mem.list("data/live/").await.unwrap().is_empty());
     assert!(keep.list("data/").await.unwrap().is_empty());
     assert!(keep.get("kept/refs/env/live").await.unwrap().is_some());
     assert_eq!(get(&client, format!("{base}/users/1")).await.0, 200);
 
-    // The Hub goes down: code keeps serving; the rows are out of reach.
+    // The Hub goes down: code keeps serving, and so do the rows.
     hub.down.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(get(&client, format!("{base}/chat/whoami")).await, (200, "guest".to_string()));
-    assert_ne!(get(&client, format!("{base}/users/1")).await.0, 200);
+    assert_eq!(get(&client, format!("{base}/users/1")).await.0, 200);
     srv.stop().await;
 
     // A new machine starts while the Hub is still down, from the kept copy.
