@@ -45,7 +45,7 @@ fn software_keys_are_hybrid_and_the_trust_log_says_which_algorithms_count() {
     assert_eq!(rec["sig"]["alg"], "ed25519+mldsa65");
     assert_eq!(rec["sig"]["sigs"].as_array().unwrap().len(), 2);
 
-    shadow(&work, &["trust", "init", "--human", "human:spring", "--dev"]);
+    shadow(&work, &["trust", "init", "--human", "human:morgan", "--dev"]);
     let shown = shadow(&work, &["trust", "show"]);
     assert!(shown.contains("human ed25519+mldsa65 (software)"), "{shown}");
 

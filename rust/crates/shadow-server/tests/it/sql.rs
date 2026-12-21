@@ -76,9 +76,9 @@ async fn setup() -> Fx {
     cb.init().await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     edit(&mut envs, V1, vec![]).await;
-    envs.create("prod", Some(routes()), Some(vec!["Db".into()]), None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes()), Some(vec!["Db".into()]), None, "human:morgan").await.unwrap();
     let (h, _) = ns(&mut envs).await;
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let url = format!("sqlite:{}", dir.path().join("app.db").display());
     Fx { store, envs, url, dir }
 }
@@ -134,7 +134,7 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     let (_, v1) = ns(&mut fx.envs).await;
     edit(&mut fx.envs, V2, vec![(short_hash(&v1["Link"]), "LinkV1".into())]).await;
     let (h2, _) = ns(&mut fx.envs).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
     // the very next request already sees migrated rows in the new columns
     assert_eq!(json(c.get(format!("{base}/links/old"))).await, serde_json::json!({ "url": "https://old", "hits": 0, "title": "" }));
@@ -143,7 +143,7 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     let migrated = regex::Regex::new(r"table links migrated from .* \(1 row\)").unwrap();
     assert!(logs.lock().unwrap().iter().any(|l| migrated.is_match(l)), "{:?}", logs.lock().unwrap());
     // roll back: the table goes back through `down`
-    fx.envs.rollback("prod", "human:spring", None).await.unwrap();
+    fx.envs.rollback("prod", "human:morgan", None).await.unwrap();
     c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
     assert_eq!(json(c.get(format!("{base}/links/new"))).await, serde_json::json!({ "url": "https://new", "hits": 0 }));
     assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);
@@ -169,7 +169,7 @@ async fn a_migration_that_fails_changes_nothing_and_the_server_keeps_its_version
     );
     edit(&mut fx.envs, &broken, vec![(short_hash(&v1["Link"]), "LinkV1".into())]).await;
     let (h2, _) = ns(&mut fx.envs).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     let refresh = json(c.post(format!("{base}/.well-known/shadow/refresh"))).await;
     assert_eq!(refresh["migrationFailed"], serde_json::Value::Bool(true), "{refresh}");
     let r = c.get(format!("{base}/links/ok")).send().await.unwrap();

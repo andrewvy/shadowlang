@@ -108,8 +108,8 @@ async fn promote(app: &str) -> Result<(), String> {
     envs.cb.edit("main", &req).await.map_err(|e| e.message())?;
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = [("ROUTER".to_string(), "bad.router".to_string())].into_iter().collect();
-    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.map(|_| ()).map_err(|e| e.message())
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.map(|_| ()).map_err(|e| e.message())
 }
 
 #[tokio::test]

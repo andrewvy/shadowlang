@@ -21,7 +21,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_b234d15421e9c41f083a32f65a4c79a3\n",
+    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_b234d15421e9c41f083a32f65a4c79a3\n",
     "stderr": ""
   },
   {
@@ -31,7 +31,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
+    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
     "stderr": ""
   },
   {
@@ -56,12 +56,12 @@
   },
   {
     "code": 0,
-    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:spring with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: the same shadow env set command\n",
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: the same shadow env set command\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1, approved by human:spring\n    grants widen: +Email\n",
+    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1, approved by human:morgan\n    grants widen: +Email\n",
     "stderr": ""
   },
   {
@@ -81,17 +81,17 @@
   },
   {
     "code": 0,
-    "stdout": "PROMOTE prod: #7390cde14a -> #595d072d4a   request req_fc91b90de09dbb92\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Email}  (now {Db, Email, Log})\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Email}\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:spring with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:12.069Z. Finish with: shadow promote prod\n",
+    "stdout": "PROMOTE prod: #7390cde14a -> #595d072d4a   request req_fc91b90de09dbb92\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Email}  (now {Db, Email, Log})\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Email}\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:12.069Z. Finish with: shadow promote prod\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  needs approval by 1 person(s): effects widen: POST /users/:id +{Email}\n  approved by human:spring (SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w)\npromoted: prod now serves #595d072d4a (pointer swap in 33 ms incl. evidence)\n",
+    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  needs approval by 1 person(s): effects widen: POST /users/:id +{Email}\n  approved by human:morgan (SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w)\npromoted: prod now serves #595d072d4a (pointer swap in 33 ms incl. evidence)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  seq 3  ns #595d072d4a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:spring\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #512c1d3f80\n  rollback window: #7390cde14a\n",
+    "stdout": "prod  seq 3  ns #595d072d4a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #512c1d3f80\n  rollback window: #7390cde14a\n",
     "stderr": ""
   },
   {
@@ -101,7 +101,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  seq 4  ns #7390cde14a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:spring\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
+    "stdout": "prod  seq 4  ns #7390cde14a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
     "stderr": ""
   },
   {

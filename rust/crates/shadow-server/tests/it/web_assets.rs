@@ -46,8 +46,8 @@ async fn declared_assets_are_served_by_hash_with_immutable_caching() {
 
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = [("GET /", "home")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, ..Default::default() };

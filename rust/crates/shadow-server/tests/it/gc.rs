@@ -94,9 +94,9 @@ async fn deployed(source: &str, routes: IndexMap<String, String>, grants: Vec<St
     cb.init().await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     edit(&mut envs, source, vec![], vec![]).await;
-    envs.create("prod", Some(routes), Some(grants), None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes), Some(grants), None, "human:morgan").await.unwrap();
     let (h, _) = ns(&mut envs).await;
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     Fx { store, envs, dir }
 }
 
@@ -334,7 +334,7 @@ async fn migrate_rewrites_every_row_to_the_served_shape_so_a_later_version_can_d
     let (_, v1) = ns(&mut fx.envs).await;
     edit(&mut fx.envs, V2, vec![(short_hash(&v1["Link"]), "LinkV1".into())], vec![]).await;
     let (h2, v2) = ns(&mut fx.envs).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     refresh(&c, &base).await;
     c.post(format!("{base}/links/d")).body("https://d").send().await.unwrap(); // already in the new shape
     assert_eq!(row_shape(&fx.store, "d").await, v2["Link"]);
@@ -359,7 +359,7 @@ async fn migrate_rewrites_every_row_to_the_served_shape_so_a_later_version_can_d
     assert_eq!(again[0].rewritten, 0);
     // The version without the migration promotes.
     let (h3, _) = ns(&mut fx.envs).await;
-    let p = fx.envs.promote("prod", &h3, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = fx.envs.promote("prod", &h3, "human:morgan", PromoteOptions::default()).await.unwrap();
     assert_eq!(p.record.ns.as_deref(), Some(h3.as_str()));
     // --table names a table it serves.
     let e = migrate_environment(&mut fx.envs, fx.store.clone(), "prod", &MigrateOptions { only: vec!["nope".into()], ..Default::default() }).await.unwrap_err();
@@ -411,7 +411,7 @@ async fn migrate_refuses_a_one_way_rewrite_unless_asked_and_never_overwrites_a_c
     let (_, v1) = ns(&mut fx.envs).await;
     edit(&mut fx.envs, &V2.replace(" down linkToV1", ""), vec![(short_hash(&v1["Link"]), "LinkV1".into())], vec![]).await;
     let (h2, _) = ns(&mut fx.envs).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions { one_way: true, ..Default::default() }).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions { one_way: true, ..Default::default() }).await.unwrap();
     let e = migrate_environment(&mut fx.envs, fx.store.clone(), "prod", &MigrateOptions::default()).await.unwrap_err();
     assert!(regex::Regex::new("blocks rolling back.*--one-way").unwrap().is_match(&e.message()), "{}", e.message());
     assert!(fx.store.get("data/prod/t/links/ka").await.unwrap().is_some());

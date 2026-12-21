@@ -43,7 +43,7 @@ fn language_server_definition_references_hover_search_diagnostics_and_guarded_sa
 async fn language_server_definition_references_hover_search_diagnostics_and_guarded_save_body() {
     let home = tempfile::tempdir().unwrap();
     let mut ws = notes_workspace(home.path()).await;
-    let mut c = Client::in_process(home.path(), "human:spring", None);
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
     let init = c.request("initialize", json!({ "capabilities": {} })).await;
     assert_eq!(init["capabilities"]["definitionProvider"], true);
     c.notify("initialized", json!({})).await;
@@ -172,7 +172,7 @@ async fn language_server_definition_references_hover_search_diagnostics_and_guar
     let h = ws.envs.cb.ns_hash_of("main").await.unwrap();
     let ns = ws.envs.cb.get_ns(&h).await.unwrap();
     assert!(ws.envs.cb.view(&ns, "notes.show").await.unwrap().contains("\"nothing for \" ++ id"));
-    assert_eq!(ws.envs.cb.log("main", 1).await.unwrap()[0].patch.author, "human:spring");
+    assert_eq!(ws.envs.cb.log("main", 1).await.unwrap()[0].patch.author, "human:morgan");
 
     // A workbench from a query, ready to edit.
     let wb = c.request("shadow/workbench", json!({ "query": "!Net" })).await;
@@ -255,9 +255,9 @@ fn controls_branches_environments_promotion_rollback_tests_and_runs() {
 async fn controls_branches_environments_promotion_rollback_tests_and_runs_body() {
     use shadow_lsp::control::control;
     let home = tempfile::tempdir().unwrap();
-    let mut ws = init(home.path(), "human:spring").await;
-    edit(&mut ws, APP, "human:spring", "load app").await;
-    edit(&mut ws, NOTES, "human:spring", "notes").await;
+    let mut ws = init(home.path(), "human:morgan").await;
+    edit(&mut ws, APP, "human:morgan", "load app").await;
+    edit(&mut ws, NOTES, "human:morgan", "notes").await;
     macro_rules! call {
         ($m:expr) => {
             control(&mut ws, $m, &json!({})).await
@@ -346,9 +346,9 @@ fn imported_names_hover_go_to_definition_and_complete() {
 
 async fn imported_names_hover_go_to_definition_and_complete_body() {
     let home = tempfile::tempdir().unwrap();
-    let mut ws = init(home.path(), "human:spring").await;
-    edit(&mut ws, "fn firstTwo(xs: List<Int>): List<Int> { std.List.take(xs, 2) }", "human:spring", "first two").await;
-    let mut c = Client::in_process(home.path(), "human:spring", None);
+    let mut ws = init(home.path(), "human:morgan").await;
+    edit(&mut ws, "fn firstTwo(xs: List<Int>): List<Int> { std.List.take(xs, 2) }", "human:morgan", "first two").await;
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
     c.request("initialize", json!({ "capabilities": {} })).await;
     c.notify("initialized", json!({})).await;
     let uri = "shadow://main/firstTwo.shd";

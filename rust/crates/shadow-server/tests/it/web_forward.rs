@@ -90,8 +90,8 @@ async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
         ("GET /stripped", "front.bare"),
         ("GET /down", "front.down"),
     ]);
-    f.envs.create("prod", Some(rs), Some(grants), None, "human:spring").await.unwrap();
-    f.envs.promote("prod", &f.ns, "human:spring", PromoteOptions::default()).await.unwrap();
+    f.envs.create("prod", Some(rs), Some(grants), None, "human:morgan").await.unwrap();
+    f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(f.store.clone()), Keyring::new(f.dir.path().join("server-keys"), f.store.clone()).unwrap(), EnvOptions::default());
     let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Arc::new(|_: &str| {})).await.unwrap();
@@ -150,8 +150,8 @@ async fn the_program_strips_what_the_origin_must_not_see() {
     let port = up.addr.port();
     let mut f = front_codebase(&front(port, free_port())).await;
     let grants = vec![format!("Http<http://127.0.0.1:{port}>")];
-    f.envs.create("prod", Some(routes(&[("GET /stripped", "front.bare"), ("GET /cookies", "front.bare")])), Some(grants), None, "human:spring").await.unwrap();
-    f.envs.promote("prod", &f.ns, "human:spring", PromoteOptions::default()).await.unwrap();
+    f.envs.create("prod", Some(routes(&[("GET /stripped", "front.bare"), ("GET /cookies", "front.bare")])), Some(grants), None, "human:morgan").await.unwrap();
+    f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(f.store.clone()), Keyring::new(f.dir.path().join("server-keys"), f.store.clone()).unwrap(), EnvOptions::default());
     let srv = serve(Codebase::new(f.store.clone()), server_envs, "prod", web::local(), Arc::new(|_: &str| {})).await.unwrap();
@@ -186,13 +186,13 @@ async fn forwarding_needs_the_grant_for_that_origin() {
     for grants in [vec![], vec!["Http<http://127.0.0.1:7102>".to_string()]] {
         let label = format!("{grants:?}");
         if f.envs.get("prod").await.unwrap().is_none() {
-            f.envs.create("prod", Some(rs.clone()), Some(grants), None, "human:spring").await.unwrap();
+            f.envs.create("prod", Some(rs.clone()), Some(grants), None, "human:morgan").await.unwrap();
         } else {
-            f.envs.configure("prod", Some(rs.clone()), Some(grants), None, "human:spring", None).await.unwrap();
+            f.envs.configure("prod", Some(rs.clone()), Some(grants), None, "human:morgan", None).await.unwrap();
         }
         let (evidence, ..) = f.envs.evaluate("prod", &f.ns, &PromoteOptions::default()).await.unwrap();
         assert!(evidence.blocked.iter().any(|b| b.contains("Http<http://127.0.0.1:7101>")), "{label}: {:?}", evidence.blocked);
-        assert!(f.envs.promote("prod", &f.ns, "human:spring", PromoteOptions::default()).await.is_err(), "{label} promoted");
+        assert!(f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.is_err(), "{label} promoted");
     }
     // And when it runs anyway, the runtime refuses an origin it doesn't grant, before anything is sent.
     let m = f.envs.cb.get_ns(&f.ns).await.unwrap();

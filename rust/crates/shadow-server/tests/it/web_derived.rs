@@ -67,12 +67,12 @@ async fn recipes_are_made_once_by_jobs_and_never_by_requests() {
     let grants: Vec<String> = ["Db", "Jobs", "Derive"].iter().map(|s| s.to_string()).collect();
 
     // A route that waits on a recipe (and queues nothing) is refused.
-    envs.create("bad", Some(routes(&[("GET /waits", "waits")])), Some(grants.clone()), None, "human:spring").await.unwrap();
-    let blocked = format!("{:?}", envs.promote("bad", &h, "human:spring", PromoteOptions::default()).await.err());
+    envs.create("bad", Some(routes(&[("GET /waits", "waits")])), Some(grants.clone()), None, "human:morgan").await.unwrap();
+    let blocked = format!("{:?}", envs.promote("bad", &h, "human:morgan", PromoteOptions::default()).await.err());
     assert!(blocked.contains("GET /waits waits on a recipe (Derive)"), "{blocked}");
 
-    envs.create("prod", Some(routes(&[])), Some(grants), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes(&[])), Some(grants), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
@@ -154,8 +154,8 @@ async fn a_thumbnail_linked_in_a_page_is_made_on_first_ask_and_then_served_for_g
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes: IndexMap<String, String> = [("GET /t/:size", "home")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(vec!["Derive".into()]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(vec!["Derive".into()]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
@@ -235,8 +235,8 @@ async fn promote_makes_static_outputs_so_the_first_visitor_gets_them() {
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes: IndexMap<String, String> = [("GET /", "home")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
 
     // Both thumbnails were made by promote, listed in its evidence and kept under cache/outputs/.
     let made = store.list("cache/outputs/").await.unwrap();
@@ -265,7 +265,7 @@ async fn promote_makes_static_outputs_so_the_first_visitor_gets_them() {
     srv.stop().await;
 
     // A second promote of the same code reuses the outputs instead of making them again.
-    envs.promote("prod", &h, "human:spring", PromoteOptions { ..Default::default() }).await.ok();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions { ..Default::default() }).await.ok();
     assert_eq!(store.list("cache/outputs/").await.unwrap().len(), 2);
 
     // gc keeps outputs a live version names and removes others once they are old enough.
@@ -338,8 +338,8 @@ async fn an_uploads_variants_are_warmed_when_it_is_saved_and_others_made_on_firs
     let routes: IndexMap<String, String> =
         [("POST /people", "people.save"), ("GET /people/:id/avatar/:size", "people.avatar")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
     let grants = ["Db", "Jobs", "Derive"].iter().map(|s| s.to_string()).collect();
-    envs.create("prod", Some(routes), Some(grants), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(grants), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };

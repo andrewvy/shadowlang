@@ -70,7 +70,7 @@ fn env_rm_refuses_strict_environments() {
     let work = tmp.path();
     ok(work, &["init"]);
     ok(work, &["env", "create", "prod"]);
-    ok(work, &["trust", "init", "--human", "human:spring", "--dev"]);
+    ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
     ok(work, &["trust", "env", "prod", "--strict", "--min", "1"]);
     let e = fails(work, &["env", "rm", "prod", "--force"]);
     assert!(e.contains("prod is strict") && e.contains("--relaxed"), "{e}");

@@ -43,16 +43,16 @@ async fn deployed(identity: &str, extra: &str) -> World {
     let envs = &mut w.ws.envs;
     let req = EditRequest { source: Some(format!("{APP}\n{extra}")), author: "agent:a".into(), intent: "load".into(), ..Default::default() };
     envs.cb.edit("main", &req).await.unwrap();
-    envs.keys.ensure("human:spring").await.unwrap();
+    envs.keys.ensure("human:morgan").await.unwrap();
     let mut routes = shadow_deploy::records::Entries::new();
     for (k, v) in
         [("GET /hello/:name", "api.hello"), ("POST /users/:id", "api.createUser"), ("GET /users/:id", "api.getUser"), ("GET /users", "api.countUsers")]
     {
         routes.insert(k.into(), v.into());
     }
-    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:morgan").await.unwrap();
     let ns = envs.cb.ns_hash_of("main").await.unwrap();
-    envs.promote("prod", &ns, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.promote("prod", &ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     w
 }
 

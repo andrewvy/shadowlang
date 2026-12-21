@@ -31,8 +31,8 @@ pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&s
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();

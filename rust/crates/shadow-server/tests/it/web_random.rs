@@ -44,10 +44,10 @@ async fn random_bytes_need_the_random_grant() {
     let req = shadow_codebase::EditRequest { source: Some(APP.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
-    envs.create("prod", Some([("GET /token/:n".to_string(), "token".to_string())].into_iter().collect()), Some(vec!["Db".into()]), None, "human:spring")
+    envs.create("prod", Some([("GET /token/:n".to_string(), "token".to_string())].into_iter().collect()), Some(vec!["Db".into()]), None, "human:morgan")
         .await
         .unwrap();
-    let r = envs.promote("prod", &h, "human:spring", Default::default()).await;
+    let r = envs.promote("prod", &h, "human:morgan", Default::default()).await;
     let msg = r.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(msg.contains("Random"), "promote should refuse an ungranted Random: {msg}");
 }

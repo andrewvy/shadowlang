@@ -212,8 +212,8 @@ async fn a_strict_environments_router_is_approved_on_the_hubs_page() {
     let mut pk = FakePasskey::new(&svc.url);
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await;
-    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "key" })).await;
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await;
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": pk.register(&begin), "label": "key" })).await;
     post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await;
 
     // This test is about routers, so its agent edits main directly: drop main's branch rule first.
@@ -224,7 +224,7 @@ async fn a_strict_environments_router_is_approved_on_the_hubs_page() {
     op.insert("op".into(), json!("branch"));
     op.insert("branch".into(), json!("main"));
     op.insert("rule".into(), Value::Null);
-    let entry = trust.next(op, "human:spring");
+    let entry = trust.next(op, "human:morgan");
     let sig = pk.sign_entry(&entry);
     o.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
 
@@ -234,7 +234,7 @@ async fn a_strict_environments_router_is_approved_on_the_hubs_page() {
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!("prod"));
     op.insert("rule".into(), serde_json::to_value(EnvRule::default()).unwrap());
-    let entry = trust.next(op, "human:spring");
+    let entry = trust.next(op, "human:morgan");
     let sig = pk.sign_entry(&entry);
     envs.cb.store.put_if_absent("trust/000002", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
 

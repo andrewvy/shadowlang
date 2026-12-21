@@ -94,8 +94,8 @@ async fn setup(n: usize) -> Fx {
     cb.init().await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     let h = edit(&mut envs, V1).await;
-    envs.create("prod", Some(routes()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let ago = bg::LEASE_MS * 20;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     let key = "SCHEDULE ticker every minute";
@@ -178,7 +178,7 @@ async fn jobs_run_outside_the_request_on_current_code() {
     assert_eq!(until(|| async { kv(&fx.store, "welcomed-bob").await }).await, "v1");
     let v2 = V1.replace("Db.put(\"welcomed-\" ++ id, \"v1\")", "Db.put(\"welcomed-\" ++ id, \"v2\")");
     let h2 = edit(&mut fx.envs, &v2).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (status, _) = post(&fx.servers[0], "/signup/cy").await;
     assert_eq!(status, 201);
@@ -205,7 +205,7 @@ async fn a_job_queued_by_an_old_version_runs_under_its_name_now() {
     )
     .await
     .unwrap();
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     assert_eq!(until(|| async { kv(&fx.store, "welcomed-dee").await }).await, "v2");
     for s in fx.servers {
         s.stop().await;
@@ -253,18 +253,18 @@ async fn jobs_and_schedules_are_checked() {
     // A job's effects count as the caller's.
     let h = edit(&mut envs, V1).await;
     let mut r = routes();
-    envs.create("prod", Some(r.clone()), Some(vec!["Jobs".into()]), None, "human:spring").await.unwrap();
-    let blocked = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await;
+    envs.create("prod", Some(r.clone()), Some(vec!["Jobs".into()]), None, "human:morgan").await.unwrap();
+    let blocked = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await;
     let blocked = format!("{:?}", blocked.err());
     assert!(blocked.contains("Db"), "{blocked}");
     // Schedules must read as schedules, and their functions must fit.
     r.insert("SCHEDULE nightly daily at 03:00".into(), "tick".into());
-    let e = envs.create("staging", Some(r.clone()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await;
+    let e = envs.create("staging", Some(r.clone()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:morgan").await;
     assert!(format!("{e:?}").contains("time zone"), "{e:?}");
     r.shift_remove("SCHEDULE nightly daily at 03:00");
     r.insert("SCHEDULE nightly daily at 03:00 UTC".into(), "welcome".into());
-    envs.create("staging", Some(r), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await.unwrap();
-    let blocked = envs.promote("staging", &h, "human:spring", PromoteOptions::default()).await;
+    envs.create("staging", Some(r), Some(vec!["Db".into(), "Jobs".into()]), None, "human:morgan").await.unwrap();
+    let blocked = envs.promote("staging", &h, "human:morgan", PromoteOptions::default()).await;
     let blocked = format!("{:?}", blocked.err());
     assert!(blocked.contains("schedule nightly needs a function that takes nothing, or one Int"), "{blocked}");
 }

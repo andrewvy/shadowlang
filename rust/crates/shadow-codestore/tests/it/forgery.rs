@@ -47,12 +47,12 @@ async fn world(base: &str) -> World {
     let mut cb = Codebase::new(store(&svc, &ada));
     cb.init().await.unwrap();
     cb.edit("main", &EditRequest { source: Some(base.into()), author: "human:ada".into(), intent: "base".into(), ..Default::default() }).await.unwrap();
-    let mut spring = FakePasskey::new(&svc.url);
+    let mut morgan = FakePasskey::new(&svc.url);
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await;
-    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": spring.register(&begin), "label": "key" })).await;
-    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": spring.assert(&reg["request"]) })).await;
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await;
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": morgan.register(&begin), "label": "key" })).await;
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&reg["request"]) })).await;
     assert_eq!(done["done"], json!(true), "{done}");
     World { svc, ada, agent }
 }

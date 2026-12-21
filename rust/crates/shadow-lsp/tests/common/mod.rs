@@ -95,13 +95,13 @@ pub async fn edit(ws: &mut LspWorkspace, source: &str, author: &str, intent: &st
 
 /// The workspace the language-server test runs against: the app, notes and billing, and prod serving them.
 pub async fn notes_workspace(root: &Path) -> LspWorkspace {
-    let mut ws = init(root, "human:spring").await;
-    edit(&mut ws, APP, "human:spring", "load app").await;
-    edit(&mut ws, NOTES, "human:spring", "notes").await;
+    let mut ws = init(root, "human:morgan").await;
+    edit(&mut ws, APP, "human:morgan", "load app").await;
+    edit(&mut ws, NOTES, "human:morgan", "notes").await;
     let routes: indexmap::IndexMap<String, String> = ROUTES.iter().map(|(r, n)| (r.to_string(), n.to_string())).collect();
-    ws.envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:spring").await.unwrap();
+    ws.envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:morgan").await.unwrap();
     let ns = ws.envs.cb.ns_hash_of("main").await.unwrap();
-    ws.envs.promote("prod", &ns, "human:spring", PromoteOptions::default()).await.unwrap();
+    ws.envs.promote("prod", &ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     ws
 }
 

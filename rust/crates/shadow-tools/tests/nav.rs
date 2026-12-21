@@ -59,17 +59,17 @@ async fn setup() -> (Environments, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
-    edit(&mut cb, &app(), "human:spring", "load app").await;
-    edit(&mut cb, NOTES, "human:spring", "notes and billing").await;
+    edit(&mut cb, &app(), "human:morgan", "load app").await;
+    edit(&mut cb, NOTES, "human:morgan", "notes and billing").await;
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store).unwrap(), EnvOptions::default());
     let routes: IndexMap<String, String> =
         [("GET /hello/:name", "api.hello"), ("GET /users/:id", "api.getUser"), ("POST /users/:id", "api.createUser"), ("GET /notes/:id", "notes.show")]
             .into_iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect();
-    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:morgan").await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     (envs, dir)
 }
 
@@ -126,7 +126,7 @@ async fn find_by_route_live_handler_and_what_it_reaches() {
     assert_eq!(hit.reaches, ["notes.get", "notes.show"]);
     // A route on an environment that has not been promoted yet resolves on the branch.
     let routes: IndexMap<String, String> = [("POST /checkout/:who".to_string(), "shop.checkout".to_string())].into_iter().collect();
-    envs.create("staging", Some(routes), Some(vec!["Log".into()]), None, "human:spring").await.unwrap();
+    envs.create("staging", Some(routes), Some(vec!["Log".into()]), None, "human:morgan").await.unwrap();
     let pending = Navigator::new(&mut envs).find_route(None, "/checkout/ada", None, "main").await.unwrap().remove(0);
     assert_eq!((pending.env.as_str(), pending.live), ("staging", false));
     assert_eq!(pending.reaches, ["billing.charge", "shop.checkout"]);
@@ -139,7 +139,7 @@ async fn workbench_saves_only_what_changed_and_refuses_what_moved_under_you() {
     let cb = &mut envs.cb;
     let text = render_workbench(cb, "main", &[WorkbenchEntry::new("notes.add"), WorkbenchEntry::new("notes.show")], Some("test")).await.unwrap();
     assert!(regex::Regex::new(r"(?m)^//@ notes\.add sh1_").unwrap().is_match(&text));
-    let human = SaveOptions { author: "human:spring".into(), ..Default::default() };
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
     assert_eq!(save_workbench(cb, &text, &human).await.unwrap().status(), "noop");
     let commented = text.replace("  id\n}", "  // the id is the result\n  id\n}");
     assert_eq!(save_workbench(cb, &commented, &human).await.unwrap().status(), "noop");
@@ -169,7 +169,7 @@ async fn workbench_drafts_type_errors_and_renames() {
     let cb = &mut envs.cb;
     let text = render_workbench(cb, "main", &[WorkbenchEntry::new("greet"), WorkbenchEntry::new("api.hello")], None).await.unwrap();
     let before = cb.ns_hash_of("main").await.unwrap();
-    let human = SaveOptions { author: "human:spring".into(), ..Default::default() };
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
     let broken = text.replace("fn greet(name: Text)", "fn greet(name Text)");
     assert_eq!(save_workbench(cb, &broken, &human).await.unwrap().status(), "draft");
     assert_eq!(cb.ns_hash_of("main").await.unwrap(), before);
@@ -193,7 +193,7 @@ async fn a_workbench_header_imports_names_for_every_definition_in_it() {
     let cb = &mut envs.cb;
     let text = render_workbench(cb, "main", &[WorkbenchEntry::new("notes.show")], Some("test")).await.unwrap();
     let before = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
-    let human = SaveOptions { author: "human:spring".into(), ..Default::default() };
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
     // The same code written through an import: nothing to save, because nothing changed.
     let short = format!("use notes.{{get}}\n{}", text.replace("match notes.get(id)", "match get(id)"));
     assert_eq!(save_workbench(cb, &short, &human).await.unwrap().status(), "noop");

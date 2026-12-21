@@ -37,8 +37,8 @@ fn store(s: &Served, token: &str) -> Arc<HttpStore> {
 async fn setup(svc: &Served, pk: &mut FakePasskey) {
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await.unwrap();
-    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "My passkey" }))
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await.unwrap();
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": pk.register(&begin), "label": "My passkey" }))
         .await
         .unwrap();
     let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await.unwrap();
@@ -53,7 +53,7 @@ fn env_entry(trust: &Trust, env: &str) -> Value {
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!(env));
     op.insert("rule".into(), serde_json::to_value(EnvRule::default()).unwrap());
-    trust.next(op, "human:spring")
+    trust.next(op, "human:morgan")
 }
 
 /// Drops main's branch rule, for tests about other things whose agent edits main directly.
@@ -62,7 +62,7 @@ fn branch_off(trust: &Trust) -> Value {
     op.insert("op".into(), json!("branch"));
     op.insert("branch".into(), json!("main"));
     op.insert("rule".into(), Value::Null);
-    trust.next(op, "human:spring")
+    trust.next(op, "human:morgan")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -82,7 +82,7 @@ async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runti
     let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
     let _ = envs.cb.init().await;
     let trust = envs.trust().await.unwrap().unwrap();
-    assert_eq!(trust.human_principals()[0], "human:spring");
+    assert_eq!(trust.human_principals()[0], "human:morgan");
     // Declaring prod strict is a trust change only a human can sign.
     let entry = env_entry(&trust, "prod");
     let sig = pk.sign_entry(&entry);
@@ -112,7 +112,7 @@ async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runti
     let e = post(&svc.url, &format!("/ui/review/prod/{id}"), &"x".repeat(32), json!({})).await.unwrap_err();
     assert!(e.contains("not valid"), "{e}");
     let ok = post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&review["request"]) })).await.unwrap();
-    assert!(ok["message"].as_str().unwrap().contains("Approved by human:spring"), "{ok}");
+    assert!(ok["message"].as_str().unwrap().contains("Approved by human:morgan"), "{ok}");
     let done = envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
     assert_eq!(done.record.ns.as_deref(), Some(ns.as_str()));
 
@@ -138,8 +138,8 @@ async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runti
 async fn enroll_a_second_person_through_the_enroll_page() {
     let dir = tmp();
     let svc = start(dir.clone(), None, false).await;
-    let mut spring = FakePasskey::new(&svc.url);
-    setup(&svc, &mut spring).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
     let writer = store(&svc, &add_token(&dir, "agent:a", &["write".into()], None).unwrap());
     let link = writer.enroll_link("human:ada", false).await.unwrap();
     let k = link.split("#k=").nth(1).unwrap().to_string();
@@ -152,12 +152,12 @@ async fn enroll_a_second_person_through_the_enroll_page() {
     // The new key proves possession; an enrolled human then approves adding it.
     let next = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": ada.assert(&reg["request"]) })).await.unwrap();
     assert_eq!(next["done"], json!(false), "{next}");
-    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": spring.assert(&next["request"]) })).await.unwrap();
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&next["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");
     let trust = Trust::load(writer.as_ref(), None).await.unwrap().unwrap();
     let mut humans = trust.human_principals();
     humans.sort();
-    assert_eq!(humans, vec!["human:ada".to_string(), "human:spring".to_string()]);
+    assert_eq!(humans, vec!["human:ada".to_string(), "human:morgan".to_string()]);
     svc.close().await;
 }
 
@@ -185,8 +185,8 @@ async fn agent_tokens_cant_write_the_root_and_nobody_makes_a_development_root_ov
     let e = admin.put_if_absent("trust/000000", &dev.to_string()).await.unwrap_err().to_string();
     assert!(e.contains("development root"), "{e}");
     // The operator's admin token with a security key: `shadow trust init --key` still works.
-    let mut spring = FakePasskey::new(&svc.url);
-    assert!(admin.put_if_absent("trust/000000", &spring.root("human:spring", false).to_string()).await.unwrap());
+    let mut morgan = FakePasskey::new(&svc.url);
+    assert!(admin.put_if_absent("trust/000000", &morgan.root("human:morgan", false).to_string()).await.unwrap());
     assert_eq!(Trust::load(admin.as_ref(), None).await.unwrap().unwrap().seq, 0);
     svc.close().await;
 }
@@ -197,13 +197,13 @@ async fn deleting_the_newest_trust_entries_doesnt_drop_a_strict_rule() {
     let bucket = Arc::new(MemoryStore::new());
     let svc = start(dir.clone(), Some(bucket.clone()), true).await;
     let token = svc.svc.admin_token.clone().unwrap();
-    let mut spring = FakePasskey::new(&svc.url);
-    setup(&svc, &mut spring).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
     let s = store(&svc, &token);
     let trust = Trust::load(s.as_ref(), None).await.unwrap().unwrap();
     let root = trust.root.clone();
     let entry = env_entry(&trust, "prod");
-    s.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [spring.sign_entry(&entry)] }).to_string()).await.unwrap();
+    s.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [morgan.sign_entry(&entry)] }).to_string()).await.unwrap();
     assert!(Trust::load(s.as_ref(), Some(&root)).await.unwrap().unwrap().rule("prod").is_some());
     // Someone with the bucket's key removes the entry that made prod strict, and the Hub restarts.
     assert!(bucket.delete("trust/000001").await.unwrap());
@@ -232,7 +232,7 @@ async fn read_and_runtime_tokens_cant_mint_enroll_links() {
             reqwest::Client::new()
                 .post(url)
                 .bearer_auth(tok)
-                .body(json!({ "kind": "enroll", "principal": "human:spring" }).to_string())
+                .body(json!({ "kind": "enroll", "principal": "human:morgan" }).to_string())
                 .send()
                 .await
                 .unwrap()
@@ -289,8 +289,8 @@ async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_pas
     cb.init().await.unwrap();
     let base = "fn f(): Int { 1 }\nfn c(): Int { f() + 1 }\n";
     cb.edit("main", &EditRequest { source: Some(base.into()), author: "human:ada".into(), intent: "base".into(), ..Default::default() }).await.unwrap();
-    let mut spring = FakePasskey::new(&svc.url);
-    setup(&svc, &mut spring).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
     let trust = Trust::load(store(&svc, &ada_token).as_ref(), None).await.unwrap().unwrap();
     assert!(trust.branch_rule("main").is_some(), "a new root gives main its rule");
 
@@ -332,10 +332,10 @@ async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_pas
     let (_, list) = call(&ada_token, "GET", "/v1/requests?approvals=1", None).await;
     assert_eq!(list["requests"][0]["approval"]["covered"], json!(false), "{list}");
     // A raw approval nobody signed is refused.
-    let junk = json!({ "principal": "human:spring", "payload": { "kind": "merge", "request": 1 }, "sig": {} });
+    let junk = json!({ "principal": "human:morgan", "payload": { "kind": "merge", "request": 1 }, "sig": {} });
     assert!(store(&svc, &agent_token).put_if_absent("mergeapprovals/1/x-y", &junk.to_string()).await.is_err());
 
-    // Spring opens the approval link and approves with a passkey.
+    // Morgan opens the approval link and approves with a passkey.
     let (s, l) = call(&agent_token, "POST", "/v1/link", Some(json!({ "kind": "merge", "n": 1 }))).await;
     assert_eq!(s, 200, "{l}");
     let url = l["url"].as_str().unwrap();
@@ -345,14 +345,14 @@ async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_pas
     let review = post(&svc.url, "/ui/review-merge/1", k, json!({})).await.unwrap();
     let screen = review["screen"].as_str().unwrap();
     assert!(screen.contains("agent:claude brings 1 change(s) from ten into main") && screen.contains("~ f"), "{screen}");
-    let done = post(&svc.url, "/ui/approve-merge/1", k, json!({ "assertion": spring.assert(&review["request"]) })).await.unwrap();
-    assert!(done["message"].as_str().unwrap().contains("Approved by human:spring"), "{done}");
+    let done = post(&svc.url, "/ui/approve-merge/1", k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
+    assert!(done["message"].as_str().unwrap().contains("Approved by human:morgan"), "{done}");
 
     let (_, v) = call(&ada_token, "GET", "/v1/requests/1", None).await;
     assert_eq!((v["approval"]["covered"].as_bool(), v["mergeable"].as_bool()), (Some(true), Some(true)), "{v}");
     let (s, m) = call(&ada_token, "POST", "/v1/requests/1/merge", None).await;
     assert_eq!(s, 200, "{m}");
-    assert_eq!(m["request"]["merged"]["approvedBy"], json!(["human:spring"]));
+    assert_eq!(m["request"]["merged"]["approvedBy"], json!(["human:morgan"]));
     let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
     let ten = cb.get_ns(&cb.ns_hash_of("ten").await.unwrap()).await.unwrap();
     assert_eq!(main.get("f"), ten.get("f"));

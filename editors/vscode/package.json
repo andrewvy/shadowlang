@@ -421,7 +421,7 @@
         "shadowlang.identity": {
           "type": "string",
           "default": "",
-          "description": "Who your saves are recorded as, e.g. human:spring. Empty: $SHADOW_AS, else human:<your user name>."
+          "description": "Who your saves are recorded as, e.g. human:morgan. Empty: $SHADOW_AS, else human:<your user name>."
         },
         "shadowlang.workbenchDir": {
           "type": "string",

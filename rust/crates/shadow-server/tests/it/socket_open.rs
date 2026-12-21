@@ -82,8 +82,8 @@ async fn setup() -> (Server, Logs, Environments, tempfile::TempDir) {
     cb.init().await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     let h = edit(&mut envs, APP).await;
-    envs.create("prod", Some(routes(&[])), Some(vec!["Events".into()]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes(&[])), Some(vec!["Events".into()]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
         Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
     let logs: Logs = Arc::new(Mutex::new(vec![]));
@@ -199,10 +199,10 @@ fn clockMessage(name: Text): Response / {Clock} {
     );
     let h = edit(&mut envs, &src).await;
     for (route, f) in [("GET /open/:name", "clockOpen"), ("GET /message/:name", "clockMessage")] {
-        envs.configure("prod", Some(routes(&[(route, f)])), None, None, "human:spring", None).await.unwrap();
+        envs.configure("prod", Some(routes(&[(route, f)])), None, None, "human:morgan", None).await.unwrap();
         let (evidence, ..) = envs.evaluate("prod", &h, &PromoteOptions::default()).await.unwrap();
         let want = format!("{route} needs Clock, which prod does not grant");
         assert!(evidence.blocked.contains(&want), "{route}: {:?}", evidence.blocked);
-        assert!(envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.is_err(), "{route} promoted");
+        assert!(envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.is_err(), "{route} promoted");
     }
 }

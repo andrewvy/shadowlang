@@ -96,10 +96,10 @@ async fn promote_names_the_timeout_and_keeps_tests_deterministic() {
     let edit = |src: &str| EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     envs.cb.edit("main", &edit(SLOW)).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
-    envs.create("prod", Some([("ROUTER".to_string(), "slow.router".to_string())].into_iter().collect()), Some(vec!["Db".into()]), None, "human:spring")
+    envs.create("prod", Some([("ROUTER".to_string(), "slow.router".to_string())].into_iter().collect()), Some(vec!["Db".into()]), None, "human:morgan")
         .await
         .unwrap();
-    let p = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let routed = p.evidence.routed.clone().unwrap();
     let nested = routed.iter().find(|r| r.route == "GET /nested").unwrap();
     assert_eq!(nested.chain, ["layer slow.outer", "layer Layer.timeout(40)", "layer Layer.timeout(60000)"]);
@@ -109,6 +109,6 @@ async fn promote_names_the_timeout_and_keeps_tests_deterministic() {
 
     envs.cb.edit("main", &edit(&SLOW.replace("Layer.timeout(30)", "Layer.timeout(0)"))).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
-    let e = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.err().unwrap().to_string();
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
     assert!(e.contains("Layer.timeout: ms is 1 to 600000, not 0"), "{e}");
 }

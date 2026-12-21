@@ -317,7 +317,7 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
     assert_eq!(*counting.calls.lock().unwrap(), vec!["rollback prod".to_string()]);
     assert_eq!(back.ns.as_deref(), Some(ns1.as_str()));
     // The token decides who signs: a client cannot claim to be someone else.
-    let other = envs.configure("prod", None, Some(vec!["Log".into()]), None, "human:spring", None).await.unwrap();
+    let other = envs.configure("prod", None, Some(vec!["Log".into()]), None, "human:morgan", None).await.unwrap();
     assert_eq!(other.signer, "agent:a");
     // Errors keep their code across the call.
     assert!(envs.promote("prod", &format!("sh1_{}", "0".repeat(40)), "agent:a", PromoteOptions::default()).await.is_err());

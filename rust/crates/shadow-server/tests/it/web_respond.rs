@@ -124,7 +124,7 @@ async fn env_with(src: &str, routes: &[(&str, &str)]) -> (Environments, String) 
     envs.cb.edit("main", &EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), None, None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes), None, None, "human:morgan").await.unwrap();
     (envs, h)
 }
 
@@ -133,7 +133,7 @@ async fn env_with(src: &str, routes: &[(&str, &str)]) -> (Environments, String) 
 #[tokio::test]
 async fn promote_names_the_impl_and_its_hash_decides_the_routes() {
     let (mut envs, h) = env_with(APP, ROUTES).await;
-    let p = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let ns = envs.cb.get_ns(&h).await.unwrap();
     let e = p.record.entries.clone();
     assert_eq!(e["GET /plain"], ns["app.plain"], "no impl: the handler itself, as before");
@@ -157,7 +157,7 @@ async fn promote_names_the_impl_and_its_hash_decides_the_routes() {
 
     // A new impl body: the routes it answers change, the others do not.
     let (mut envs2, h2) = env_with(&APP.replace("Response.json(400, e)", "Response.json(401, e)"), ROUTES).await;
-    let p2 = envs2.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p2 = envs2.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     let e2 = p2.record.entries;
     assert_ne!(e2["POST /token"], e["POST /token"]);
     assert_ne!(e2["GET /r/mine"], e["GET /r/mine"]);
@@ -171,7 +171,7 @@ async fn an_err_with_no_answer_is_still_refused_and_the_message_names_the_impl_t
     let src =
         "type Oops = { why: Text }\nfn f(req: Request): Result<Text, Oops> { Err(Oops { why: \"x\" }) }\nfn g(req: Request): Result<Text, Text> { Err(\"x\") }";
     let (mut envs, h) = env_with(src, &[("GET /f", "f"), ("GET /g", "g")]).await;
-    let e = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.err().unwrap().to_string();
+    let e = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err().unwrap().to_string();
     assert!(
         e.contains("GET /f returns a Result whose error is Oops")
             && e.contains("or answer it with `impl Respond<Oops> { fn respond(e: Oops): Response { ... } }`"),

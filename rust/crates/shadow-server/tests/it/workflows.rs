@@ -138,8 +138,8 @@ async fn setup(n: usize) -> Fx {
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     let api = MailApi::start().await;
     let h = edit(&mut envs, &v1(&api)).await;
-    envs.create("prod", Some(routes()), Some(grants(&api)), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes()), Some(grants(&api)), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let logs = Arc::new(Mutex::new(vec![]));
     let mut servers = vec![];
     for i in 0..n {
@@ -221,7 +221,7 @@ async fn a_running_workflow_stays_on_the_code_it_started_on() {
     let v2 = v1.replace("Db.put(\"done-\" ++ id, \"v1\");\n      \"activated v1\"", "Db.put(\"done-\" ++ id, \"v2\");\n      \"activated v2\"");
     assert_ne!(v2, v1);
     let h2 = edit(&mut fx.envs, &v2).await;
-    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "sleeping" && !s.waits.is_empty()) }).await;
     assert_eq!(post(&fx.servers[0], &format!("/approve/{run}")).await.1, "sent");
@@ -249,15 +249,15 @@ async fn durable_is_only_for_workflows() {
     let e = format!("{:?}", envs.cb.edit("main", &req).await);
     assert!(e.contains("S0406") && e.contains("Workflows.start"), "{e}");
     // No environment grants Durable, so a route that sleeps can't be promoted.
-    let e = envs.create("prod", Some(routes()), Some(vec!["Durable".into()]), None, "human:spring").await;
+    let e = envs.create("prod", Some(routes()), Some(vec!["Durable".into()]), None, "human:morgan").await;
     assert!(format!("{e:?}").contains("Durable is never granted"), "{e:?}");
     let api = MailApi::default();
     let src = format!("{}\nfn nap(id: Text, body: Text): Response / {{Durable}} {{\n  Durable.sleep(5);\n  Response.ok(id)\n}}\n", v1(&api));
     let h = edit(&mut envs, &src).await;
     let mut r = routes();
     r.insert("POST /nap/:id".into(), "nap".into());
-    envs.create("prod", Some(r), Some(grants(&api)), None, "human:spring").await.unwrap();
-    let blocked = format!("{:?}", envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.err());
+    envs.create("prod", Some(r), Some(grants(&api)), None, "human:morgan").await.unwrap();
+    let blocked = format!("{:?}", envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.err());
     assert!(blocked.contains("POST /nap/:id needs Durable"), "{blocked}");
 }
 

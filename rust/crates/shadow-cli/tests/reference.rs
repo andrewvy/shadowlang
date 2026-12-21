@@ -129,7 +129,7 @@ fn script() -> Vec<Vec<&'static str>> {
         vec!["env", "show", "dev"],
         vec!["requests"],
         vec!["trust", "show"],
-        vec!["trust", "init", "--human", "human:spring", "--dev"],
+        vec!["trust", "init", "--human", "human:morgan", "--dev"],
         vec!["trust", "show"],
         vec!["trust", "pending"],
         vec!["trust", "env", "prod", "--strict", "--min", "1"],
@@ -483,7 +483,7 @@ fn a_strict_environment_moves_once_a_human_approves() {
         vec!["edit", "app.shd"],
         vec!["env", "create", "prod", "--grant", "Db,Log", "--route", "GET /hello/:name=api.hello"],
         vec!["promote", "prod"],
-        vec!["trust", "init", "--human", "human:spring", "--dev"],
+        vec!["trust", "init", "--human", "human:morgan", "--dev"],
         vec!["trust", "env", "prod", "--strict"],
     ];
     let first = run_steps(&work, &bin, &before, &sh1);
@@ -628,7 +628,7 @@ fn same_output_behind_a_hub() {
         vec!["edit", "app.shd"],
         create,
         vec!["promote", "prod"],
-        vec!["trust", "init", "--human", "human:spring", "--dev"],
+        vec!["trust", "init", "--human", "human:morgan", "--dev"],
         vec!["trust", "env", "prod", "--strict"],
     ];
     let work = tmp.path().join("rs-rs");

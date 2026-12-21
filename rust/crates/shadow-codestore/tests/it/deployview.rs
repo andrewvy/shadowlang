@@ -36,7 +36,7 @@ fn store(s: &Served, token: &str) -> Arc<HttpStore> {
     Arc::new(HttpStore::new(&s.url, Some(token.into()), true).unwrap())
 }
 
-/// A project whose trust root is spring's passkey, with `prod` strict and `dev` relaxed, both
+/// A project whose trust root is morgan's passkey, with `prod` strict and `dev` relaxed, both
 /// serving api.hello; then a second version promoted to dev and waiting for approval on prod.
 async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, String) {
     let dir = tmp();
@@ -44,9 +44,9 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
     let mut pk = FakePasskey::new(&svc.url);
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await;
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await;
     let reg =
-        post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "My passkey" })).await;
+        post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": pk.register(&begin), "label": "My passkey" })).await;
     post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await;
 
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
@@ -58,7 +58,7 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!("prod"));
     op.insert("rule".into(), serde_json::to_value(EnvRule::default()).unwrap());
-    let entry = trust.next(op, "human:spring");
+    let entry = trust.next(op, "human:morgan");
     let sig = pk.sign_entry(&entry);
     agent.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
     // These pages are about environments, so let the agent edit main directly.
@@ -67,7 +67,7 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
     op.insert("op".into(), json!("branch"));
     op.insert("branch".into(), json!("main"));
     op.insert("rule".into(), Value::Null);
-    let entry = trust.next(op, "human:spring");
+    let entry = trust.next(op, "human:morgan");
     let sig = pk.sign_entry(&entry);
     agent.put_if_absent("trust/000002", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
     envs.cb.init().await.unwrap();
@@ -82,7 +82,7 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
     }
     let ns1 = envs.cb.ns_hash_of("main").await.unwrap();
     envs.promote("dev", &ns1, "agent:claude", PromoteOptions::default()).await.unwrap();
-    // prod is strict: the first promotion waits for spring, who approves it on the store's page.
+    // prod is strict: the first promotion waits for morgan, who approves it on the store's page.
     let e = envs.promote("prod", &ns1, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
     let id = e.detail["request"].as_str().unwrap().to_string();
     let link = agent.approval_link("prod", &id).await.unwrap();
@@ -130,7 +130,7 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     let prod = &envs[1];
     assert_eq!(prod["strict"], json!(true));
     assert_eq!(prod["rule"]["min"], json!(1));
-    assert_eq!(prod["approvedBy"], json!(["human:spring"]));
+    assert_eq!(prod["approvedBy"], json!(["human:morgan"]));
     assert_eq!(prod["routes"][0]["effects"], json!([]));
     let (_, one) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(one["envs"].as_array().unwrap().len(), 1);
@@ -167,22 +167,22 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     let (st, _) = api(&svc.url, &reader, "GET", "/v1/deploy/review?env=prod", None).await;
     assert_eq!(st, 400);
 
-    // The trust log: spring's passkey from the root, prod made strict at entry 1, main's rule dropped at 2.
+    // The trust log: morgan's passkey from the root, prod made strict at entry 1, main's rule dropped at 2.
     let (st, v) = api(&svc.url, &reader, "GET", "/v1/deploy/trust", None).await;
     assert_eq!(st, 200, "{v}");
     let t = &v["trust"];
     assert_eq!(t["seq"], json!(2));
-    let spring = &t["keys"].as_array().unwrap()[0];
-    assert_eq!(spring["principal"], json!("human:spring"));
-    assert_eq!(spring["passkey"], json!(true));
-    assert_eq!(spring["addedSeq"], json!(0));
+    let morgan = &t["keys"].as_array().unwrap()[0];
+    assert_eq!(morgan["principal"], json!("human:morgan"));
+    assert_eq!(morgan["passkey"], json!(true));
+    assert_eq!(morgan["addedSeq"], json!(0));
     assert_eq!(t["envs"][0]["env"], json!("prod"));
     assert_eq!(t["log"][0]["op"], json!("branch"));
     assert_eq!(t["log"][0]["branch"], json!("main"));
     assert_eq!(t["branches"], json!([]));
     assert_eq!(t["log"][1]["op"], json!("env"));
     assert_eq!(t["log"][1]["env"], json!("prod"));
-    assert_eq!(t["log"][1]["signedBy"], json!(["human:spring"]));
+    assert_eq!(t["log"][1]["signedBy"], json!(["human:morgan"]));
     assert_eq!(t["log"][2]["op"], json!("root"));
 
     // Unknown views are 404s; nothing here writes.
@@ -220,14 +220,14 @@ async fn a_token_for_some_environments_sees_only_theirs() {
 async fn a_request_the_environment_moved_past_is_closed() {
     let (svc, dir, mut pk, mut envs, ns2, id) = project().await;
     let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
-    // spring approves; the promote uses the approval and the request is no longer open.
+    // morgan approves; the promote uses the approval and the request is no longer open.
     let agent = store(&svc, &add_token(&dir, "agent:a2", &["write".into()], None).unwrap());
     let link = agent.approval_link("prod", &id).await.unwrap();
     let lk = link.split("#k=").nth(1).unwrap().to_string();
     let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
     post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&review["request"]) })).await;
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/requests?env=prod", None).await;
-    assert_eq!(v["requests"][0]["approvedBy"], json!(["human:spring"]));
+    assert_eq!(v["requests"][0]["approvedBy"], json!(["human:morgan"]));
     assert_eq!(v["requests"][0]["approvals"][0]["fresh"], json!(true));
     envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/requests", None).await;

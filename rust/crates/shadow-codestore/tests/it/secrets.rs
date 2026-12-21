@@ -42,8 +42,8 @@ fn store(s: &Served, token: &str) -> Arc<HttpStore> {
 async fn setup(svc: &Served, pk: &mut FakePasskey) {
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await.unwrap();
-    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "My passkey" }))
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await.unwrap();
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": pk.register(&begin), "label": "My passkey" }))
         .await
         .unwrap();
     let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await.unwrap();
@@ -55,7 +55,7 @@ fn env_entry(trust: &Trust, env: &str) -> Value {
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!(env));
     op.insert("rule".into(), serde_json::to_value(EnvRule::default()).unwrap());
-    trust.next(op, "human:spring")
+    trust.next(op, "human:morgan")
 }
 
 /// Drops main's branch rule, for tests about other things whose agent edits main directly.
@@ -64,7 +64,7 @@ fn branch_off(trust: &Trust) -> Value {
     op.insert("op".into(), json!("branch"));
     op.insert("branch".into(), json!("main"));
     op.insert("rule".into(), Value::Null);
-    trust.next(op, "human:spring")
+    trust.next(op, "human:morgan")
 }
 
 /// The error of a change that waits for humans: its request id and what it said.
@@ -74,14 +74,14 @@ fn pending<T>(r: shadow_deploy::Result<T>) -> (String, String) {
     (e.detail["request"].as_str().unwrap().to_string(), e.message())
 }
 
-/// spring reviews request `id` on the store's page and approves it with the passkey. Answers the review screen.
+/// morgan reviews request `id` on the store's page and approves it with the passkey. Answers the review screen.
 async fn approve(svc: &Served, agent: &HttpStore, pk: &mut FakePasskey, id: &str) -> String {
     let link = agent.approval_link("prod", id).await.unwrap();
     let lk = link.split("#k=").nth(1).unwrap().to_string();
     let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await.unwrap();
     assert_eq!(review["matches"], json!(true), "{review}");
     let ok = post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&review["request"]) })).await.unwrap();
-    assert!(ok["message"].as_str().unwrap().contains("Approved by human:spring"), "{ok}");
+    assert!(ok["message"].as_str().unwrap().contains("Approved by human:morgan"), "{ok}");
     review["screen"].as_str().unwrap().to_string()
 }
 
@@ -188,7 +188,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     assert!(screen.contains("new secret apiKey") && screen.contains(&shadow_core::short_hash(&digest)), "{screen}");
     assert!(!screen.contains("sk_live"), "{screen}");
 
-    // The agent swaps in its own ciphertext: another request, and spring's approval doesn't cover it.
+    // The agent swaps in its own ciphertext: another request, and morgan's approval doesn't cover it.
     let (evil_body, evil) = secrets::seal(&public, "prod", "apiKey", b"sk_live_MALLORY").unwrap();
     agent.put_if_absent(&secrets::object_key("prod", &evil), &evil_body).await.unwrap();
     let mut swapped = refs.clone();
@@ -196,7 +196,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     let (other, _) = pending(envs.set_config("prod", secrets_set(&swapped), "agent:claude", None).await);
     assert_ne!(other, right, "a different secret is a different request");
 
-    // Or writes the record itself, carrying spring's approval of the right one.
+    // Or writes the record itself, carrying morgan's approval of the right one.
     let approvals: Vec<shadow_deploy::records::Approval> = {
         let keys = agent.list(&format!("approvals/prod/{right}/")).await.unwrap();
         let mut out = vec![];

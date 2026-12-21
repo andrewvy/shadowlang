@@ -166,8 +166,8 @@ fn fine(t: Text): Result<Int, HttpError> { Ok(1) }
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes =
         [("GET /age/:t", "age"), ("GET /checked/:t", "checked"), ("GET /fine/:t", "fine")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
-    let Err(e) = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await else { panic!("promote should be blocked") };
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    let Err(e) = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await else { panic!("promote should be blocked") };
     let e = e.to_string();
     assert!(e.contains("GET /age/:t returns a Result whose error is Text; a handler's Err must be an HttpError or a Response"), "{e}");
     assert!(e.contains("GET /checked/:t returns a Result whose error is Problem"), "{e}");

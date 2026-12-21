@@ -1,7 +1,7 @@
 //! The trust log: who counts as a human, and which environments are strict.
 //!
 //! A principal's kind comes from its enrollment here, never from its name:
-//! "human:spring" is display text. The log is a chain of entries at
+//! "human:morgan" is display text. The log is a chain of entries at
 //! trust/<seq>, each naming the hash of the one before. The first entry, the
 //! root, lists the first human keys and signs itself; every later entry must be
 //! signed by enrolled humans at the root's threshold, each signature made after

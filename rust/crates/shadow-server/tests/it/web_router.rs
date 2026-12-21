@@ -209,7 +209,7 @@ async fn builtin_layers_show_in_the_evidence_and_their_effects_need_grants() {
     let e = blocked(LIMITED, &[("ROUTER", "lim.router")], &[]).await;
     assert!(e.contains("GET / needs RateLimit, which prod does not grant") && e.contains("GET /page/x needs RateLimit"), "{e}");
     let (mut envs, h, _dir) = env_with(LIMITED, &[("ROUTER", "lim.router")], &["RateLimit"]).await;
-    let p = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let routed = p.evidence.routed.clone().unwrap();
     let x = routed.iter().find(|r| r.route == "GET /page/x").unwrap();
     assert_eq!(
@@ -263,7 +263,7 @@ async fn a_rate_limit_by_rule_shows_in_the_evidence_with_its_effects() {
     let e = blocked(LIMITED_BY, &[("ROUTER", "by.router")], &["RateLimit"]).await;
     assert!(e.contains("GET / needs Db, which prod does not grant"), "{e}");
     let (mut envs, h, _dir) = env_with(LIMITED_BY, &[("ROUTER", "by.router")], &["RateLimit", "Db"]).await;
-    let p = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let routed = p.evidence.routed.clone().unwrap();
     assert_eq!(routed[0].chain, ["layer Layer.rateLimitBy(by.rule, by.refuse)"]);
     let mut effects = envs.effects_of(&p.record.entries["GET /"]);
@@ -282,7 +282,7 @@ async fn env_with(src: &str, routes: &[(&str, &str)], grants: &[&str]) -> (Envir
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:spring").await.unwrap();
+    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:morgan").await.unwrap();
     (envs, h, dir)
 }
 
@@ -300,7 +300,7 @@ async fn edit_error(src: &str) -> String {
 
 async fn blocked(src: &str, routes: &[(&str, &str)], grants: &[&str]) -> String {
     let (mut envs, h, _dir) = env_with(src, routes, grants).await;
-    match envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await {
+    match envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await {
         Ok(_) => panic!("promote should be blocked"),
         Err(e) => e.to_string(),
     }
@@ -312,7 +312,7 @@ async fn blocked(src: &str, routes: &[(&str, &str)], grants: &[&str]) -> String 
 #[tokio::test]
 async fn promote_flattens_a_router_and_records_each_routes_chain() {
     let (mut envs, h, _dir) = env_with(APP, &[("ROUTER", "app.router"), ("GET /plain", "app.hello")], &["Db"]).await;
-    let p = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let ns = envs.cb.get_ns(&h).await.unwrap();
     let e = &p.record.entries;
     let keys: Vec<&str> = e.keys().map(String::as_str).collect();
@@ -345,7 +345,7 @@ async fn promote_flattens_a_router_and_records_each_routes_chain() {
     assert!(!p.evidence.effect_delta.iter().any(|d| d.route == "ROUTER"));
 
     // The same router flattens to the same table: promoting again changes nothing served.
-    let again = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let again = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     assert_eq!(again.record.entries, p.record.entries);
     // While a router is configured, its routes are not staged removals.
     let st = envs.staged_routes(&again.record).await.unwrap();

@@ -122,8 +122,8 @@ async fn the_settings_and_layers_work_in_router_handle() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_server_applies_settings_layers_and_compression() {
     let (mut envs, h, store, dir) = codebase(APP).await;
-    envs.create("prod", routes(), Some(vec!["Log".into()]), None, "human:spring").await.unwrap();
-    let promoted = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", routes(), Some(vec!["Log".into()]), None, "human:morgan").await.unwrap();
+    let promoted = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let rec = promoted.record;
     // The settings are in the signed record, by route, and in the evidence.
     let settings = serde_json::to_value(rec.route_settings.as_ref().unwrap()).unwrap();
@@ -245,8 +245,8 @@ fn two.router(): Router {
 async fn promote_refuses_settings_that_cannot_hold() {
     let (mut envs, h, _store, _dir) = codebase(TWO_POLICIES).await;
     let r = Some([("ROUTER".to_string(), "two.router".to_string())].into_iter().collect());
-    envs.create("prod", r, Some(vec![]), None, "human:spring").await.unwrap();
-    let Err(e) = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await else { panic!("promoted two CORS policies on one path") };
+    envs.create("prod", r, Some(vec![]), None, "human:morgan").await.unwrap();
+    let Err(e) = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await else { panic!("promoted two CORS policies on one path") };
     assert!(e.message().contains("GET /x and POST /x have different CORS policies"), "{}", e.message());
 
     for (bad, says) in [
@@ -268,7 +268,7 @@ async fn promote_refuses_settings_that_cannot_hold() {
         let req = EditRequest { source: Some(src), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
         envs.cb.edit("main", &req).await.unwrap();
         let h = envs.cb.ns_hash_of("main").await.unwrap();
-        let Err(e) = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await else { panic!("promoted {bad}") };
+        let Err(e) = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await else { panic!("promoted {bad}") };
         assert!(e.message().contains(says), "{bad}: {}", e.message());
     }
 }
@@ -282,16 +282,16 @@ fn rb.router(): Router { Router.limit(Router.routes([Route.post("/x", rb.a)]), L
 async fn rollback_restores_the_settings_served_before() {
     let (mut envs, h1, _store, _dir) = codebase(ROLLBACK).await;
     let r = Some([("ROUTER".to_string(), "rb.router".to_string())].into_iter().collect());
-    envs.create("prod", r, Some(vec![]), None, "human:spring").await.unwrap();
-    let rec = envs.promote("prod", &h1, "human:spring", PromoteOptions::default()).await.unwrap().record;
+    envs.create("prod", r, Some(vec![]), None, "human:morgan").await.unwrap();
+    let rec = envs.promote("prod", &h1, "human:morgan", PromoteOptions::default()).await.unwrap().record;
     assert_eq!(serde_json::to_value(&rec.route_settings).unwrap(), json!({"POST /x": {"body": 10}}));
     let src = r#"fn rb.router(): Router { Router.routes([Route.post("/x", rb.a)]) }"#;
     envs.cb.edit("main", &EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
     let h2 = envs.cb.ns_hash_of("main").await.unwrap();
-    let rec = envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap().record;
+    let rec = envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap().record;
     assert!(rec.route_settings.is_none());
     assert!(!serde_json::to_string(&rec).unwrap().contains("\"routeSettings\""));
-    let rec = envs.rollback("prod", "human:spring", None).await.unwrap();
+    let rec = envs.rollback("prod", "human:morgan", None).await.unwrap();
     assert_eq!(serde_json::to_value(&rec.route_settings).unwrap(), json!({"POST /x": {"body": 10}}));
     assert_eq!(rec.ns.as_deref(), Some(h1.as_str()));
 }
@@ -309,8 +309,8 @@ async fn the_tutorial_board() {
         assert!(r.pass, "{}: {:?}", r.name, r.error);
     }
     let r = Some([("ROUTER".to_string(), "board.router".to_string())].into_iter().collect());
-    envs.create("dev", r, Some(vec!["Log".into()]), None, "human:spring").await.unwrap();
-    let promoted = envs.promote("dev", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("dev", r, Some(vec!["Log".into()]), None, "human:morgan").await.unwrap();
+    let promoted = envs.promote("dev", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     let settings = serde_json::to_value(promoted.record.route_settings.unwrap()).unwrap();
     assert_eq!(settings["POST /import"], json!({"body": 4194304}));
     assert_eq!(settings["POST /cards"]["cors"]["maxAge"], json!(600));

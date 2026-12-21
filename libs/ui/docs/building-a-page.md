@@ -26,7 +26,7 @@ Text.contains(Html.render(head), "aria-current") == true
 Facts are label and value rows; an empty list says what will show there and how to start it:
 
 ```shadow
-let body = <div>{ui.facts([ui.Fact { label: "Owner", value: "spring" }])}{ui.empty("No issues yet", "Issues people open show here.", "shadow issue new")}</div>;
+let body = <div>{ui.facts([ui.Fact { label: "Owner", value: "morgan" }])}{ui.empty("No issues yet", "Issues people open show here.", "shadow issue new")}</div>;
 Text.contains(Html.render(body), "No issues yet") == true
 ```
 

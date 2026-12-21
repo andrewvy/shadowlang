@@ -26,6 +26,10 @@ case.
 | `sealed.json` | values sealed with a known master key | shadow-codestore `tests/it/support.rs` |
 | `std/` | earlier releases of the standard library's source | shadow-libs `tests/known_std.rs` |
 
+The trust logs in `deploy.json` and the strict world in `envs.json` were re-signed once, with
+regenerated test keys, when their sample principal was renamed (to `human:morgan`). Hashes, key
+ids and signatures moved with it; every check, error and state they record is otherwise as frozen.
+
 Data the toolchain embeds as source is edited by hand:
 `crates/shadow-lang/data/builtins.json` (the builtin tables),
 `crates/shadow-lang/data/diagnostics.json` (the error index and lint texts) and

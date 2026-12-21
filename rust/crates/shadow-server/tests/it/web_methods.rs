@@ -177,10 +177,10 @@ fn leak.inner(req: Request): Response / {Test} { Router.handle(leak.router(), Re
 #[tokio::test]
 async fn no_environment_can_grant_test_so_router_handle_never_serves() {
     let (mut envs, h, _dir) = codebase(LEAKY).await;
-    let e = envs.create("prod", None, Some(vec!["Test".into()]), None, "human:spring").await.unwrap_err();
+    let e = envs.create("prod", None, Some(vec!["Test".into()]), None, "human:morgan").await.unwrap_err();
     assert!(e.message().contains("no environment can grant 'Test'"), "{}", e.message());
     let routes = [("ROUTER".to_string(), "leak.router".to_string())].into_iter().collect();
-    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
-    let Err(e) = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await else { panic!("promoted code that calls Router.handle") };
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    let Err(e) = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await else { panic!("promoted code that calls Router.handle") };
     assert!(e.message().contains("Test"), "{}", e.message());
 }

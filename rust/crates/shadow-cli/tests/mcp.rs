@@ -374,7 +374,7 @@ fn same_replies_as_the_reference() {
     // reference came before branch rules, so main's rule is dropped.
     cli(
         &work,
-        &[&["trust", "init", "--human", "human:spring", "--dev"], &["trust", "env", "prod", "--strict", "--min", "1"], &["trust", "branch", "main", "--off"]],
+        &[&["trust", "init", "--human", "human:morgan", "--dev"], &["trust", "env", "prod", "--strict", "--min", "1"], &["trust", "branch", "main", "--off"]],
     );
     let hub = start_hub(&work);
     let s2 = session2();

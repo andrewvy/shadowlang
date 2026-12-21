@@ -326,12 +326,12 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_9b947eb83ca1cd7431113a21677ac6a2\n",
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_9b947eb83ca1cd7431113a21677ac6a2\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n",
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n",
     "stderr": ""
   },
   {
@@ -346,7 +346,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
     "stderr": ""
   },
   {

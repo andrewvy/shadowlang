@@ -41,7 +41,7 @@ trap 'kill $SERVER $SVC 2>/dev/null' EXIT
 sleep 1
 export SHADOW_STORE="http://localhost:$((PORT + 1))"
 export SHADOW_STORE_TOKEN="$(grep -o 'shd_[A-Za-z0-9_-]*' "$SHADOW_HOME/service.log" | head -1)"
-$S trust init --human human:spring --dev
+$S trust init --human human:morgan --dev
 $S trust env prod --strict
 # The newest pending request's id (the first "id" in `shadow requests --json`).
 pending() { $S requests prod --json | grep -o '"id": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/'; }

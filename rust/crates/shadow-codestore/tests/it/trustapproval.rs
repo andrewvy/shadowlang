@@ -37,8 +37,8 @@ fn store(s: &Served, token: &str) -> Arc<HttpStore> {
 async fn setup(svc: &Served, pk: &mut FakePasskey) {
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
-    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await.unwrap();
-    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "My passkey" }))
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await.unwrap();
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:morgan", "registration": pk.register(&begin), "label": "My passkey" }))
         .await
         .unwrap();
     let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await.unwrap();
@@ -70,8 +70,8 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hub-key.pem"), shadow_deploy::keys::write_pem_key(&SigningKey::from_bytes(&[5; 32])).unwrap()).unwrap();
     let svc = start(dir.clone()).await;
-    let mut spring = FakePasskey::new(&svc.url);
-    setup(&svc, &mut spring).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
     let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
     let agent = store(&svc, &agent_token);
     let info = agent.describe().await.unwrap();
@@ -110,7 +110,7 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
     assert_eq!((review["canPasskey"].as_bool(), review["needs"].as_i64()), (Some(true), Some(1)), "{review}");
 
     // Its challenge is for this page only: the enroll flow's signing endpoint won't take it.
-    let e = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": spring.assert(&review["request"]) })).await.unwrap_err();
+    let e = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap_err();
     assert!(e.contains("unknown or expired challenge"), "{e}");
 
     // A passkey nobody enrolled can't approve.
@@ -119,11 +119,11 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
     let e = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": mallory.assert(&review["request"]) })).await.unwrap_err();
     assert!(e.contains("not enrolled"), "{e}");
 
-    // Spring approves: the entry lands and the Hub signs with the hybrid key from now on.
+    // Morgan approves: the entry lands and the Hub signs with the hybrid key from now on.
     let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
-    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": spring.assert(&review["request"]) })).await.unwrap();
+    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");
-    assert!(done["message"].as_str().unwrap().starts_with("Approved by human:spring. Move the Hub key"), "{done}");
+    assert!(done["message"].as_str().unwrap().starts_with("Approved by human:morgan. Move the Hub key"), "{done}");
     let trust = Trust::load(agent.as_ref(), None).await.unwrap().unwrap();
     assert_eq!(trust.hub_key.as_deref(), Some(next.as_str()));
     assert_eq!(trust.log.last().unwrap().entry["by"], json!("agent:laptop"));
@@ -140,12 +140,12 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
 async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_dont_land() {
     let dir = tmp();
     let svc = start(dir.clone()).await;
-    let mut spring = FakePasskey::new(&svc.url);
-    setup(&svc, &mut spring).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
     let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
     let agent = store(&svc, &agent_token);
 
-    // A strict environment, proposed by the agent, approved by Spring.
+    // A strict environment, proposed by the agent, approved by Morgan.
     let mut op = Map::new();
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!("live"));
@@ -166,11 +166,11 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let stale_review = post(&svc.url, &format!("/ui/review-trust/{stale}"), &stale_k, json!({})).await.unwrap();
     assert_eq!(stale_review["summary"], json!("Stop protecting the branch main"));
 
-    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": spring.assert(&review["request"]) })).await.unwrap();
+    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");
     let trust = Trust::load(agent.as_ref(), None).await.unwrap().unwrap();
     assert!(trust.envs.get("live").is_some_and(|r| r.not_initiator == Some(true)));
-    let e = post(&svc.url, &format!("/ui/approve-trust/{stale}"), &stale_k, json!({ "assertion": spring.assert(&stale_review["request"]) })).await.unwrap_err();
+    let e = post(&svc.url, &format!("/ui/approve-trust/{stale}"), &stale_k, json!({ "assertion": morgan.assert(&stale_review["request"]) })).await.unwrap_err();
     assert!(e.contains("no longer follows"), "{e}");
     assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().branches.contains_key("main"), "the stale change didn't land");
 
@@ -181,7 +181,7 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let begin = post(&svc.url, "/ui/enroll/begin", &ka, json!({ "principal": "human:ada" })).await.unwrap();
     let reg = post(&svc.url, "/ui/enroll/register", &ka, json!({ "principal": "human:ada", "registration": ada.register(&begin) })).await.unwrap();
     let next = post(&svc.url, "/ui/trust/sign", &ka, json!({ "assertion": ada.assert(&reg["request"]) })).await.unwrap();
-    assert_eq!(post(&svc.url, "/ui/trust/sign", &ka, json!({ "assertion": spring.assert(&next["request"]) })).await.unwrap()["done"], json!(true));
+    assert_eq!(post(&svc.url, "/ui/trust/sign", &ka, json!({ "assertion": morgan.assert(&next["request"]) })).await.unwrap()["done"], json!(true));
     let mut op = Map::new();
     op.insert("op".into(), json!("policy"));
     op.insert("policy".into(), json!({ "threshold": 2 }));
@@ -190,10 +190,10 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let r = post(&svc.url, &format!("/ui/review-trust/{pid}"), &pk, json!({})).await.unwrap();
     assert_eq!(r["summary"], json!("Change how trust entries are signed"));
     assert!(
-        post(&svc.url, &format!("/ui/approve-trust/{pid}"), &pk, json!({ "assertion": spring.assert(&r["request"]) })).await.unwrap()["done"] == json!(true)
+        post(&svc.url, &format!("/ui/approve-trust/{pid}"), &pk, json!({ "assertion": morgan.assert(&r["request"]) })).await.unwrap()["done"] == json!(true)
     );
 
-    // Every trust entry now needs Spring and Ada. Spring alone saves her approval; Ada lands it.
+    // Every trust entry now needs Morgan and Ada. Morgan alone saves her approval; Ada lands it.
     let mut op = Map::new();
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!("staging"));
@@ -202,15 +202,15 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let sk = key_of(link(&svc, &agent_token, &sid).await.1["url"].as_str().unwrap());
     let r = post(&svc.url, &format!("/ui/review-trust/{sid}"), &sk, json!({})).await.unwrap();
     assert_eq!(r["needs"], json!(2), "{r}");
-    let half = post(&svc.url, &format!("/ui/approve-trust/{sid}"), &sk, json!({ "assertion": spring.assert(&r["request"]) })).await.unwrap();
+    let half = post(&svc.url, &format!("/ui/approve-trust/{sid}"), &sk, json!({ "assertion": morgan.assert(&r["request"]) })).await.unwrap();
     assert_eq!(half["done"], json!(false), "{half}");
     assert!(half["message"].as_str().unwrap().contains("needs 1 more approver"), "{half}");
     // The pending list (the Hub's settings page) shows who approved so far.
     let (_, view) = common::api(&svc.url, &agent_token, "GET", "/v1/deploy/trust", None).await;
     let pending = view["trust"]["pending"].as_array().unwrap();
     assert_eq!(pending.len(), 1, "{view}");
-    assert_eq!((pending[0]["id"].as_str(), pending[0]["signedBy"].clone()), (Some(sid.as_str()), json!(["human:spring"])), "{view}");
-    // Spring's passkey is no longer offered; Ada's is.
+    assert_eq!((pending[0]["id"].as_str(), pending[0]["signedBy"].clone()), (Some(sid.as_str()), json!(["human:morgan"])), "{view}");
+    // Morgan's passkey is no longer offered; Ada's is.
     let r = post(&svc.url, &format!("/ui/review-trust/{sid}"), &sk, json!({})).await.unwrap();
     let allowed: Vec<&str> = r["request"]["publicKey"]["allowCredentials"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(allowed, vec![ada.credential_id.as_str()], "{r}");
@@ -220,25 +220,25 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let (_, view) = common::api(&svc.url, &agent_token, "GET", "/v1/deploy/trust", None).await;
     assert_eq!(view["trust"]["pending"], json!([]), "{view}");
 
-    // The log's own rules still decide: revoking Spring would leave too few people to sign, so
+    // The log's own rules still decide: revoking Morgan would leave too few people to sign, so
     // even both their approvals don't land it.
-    let spring_key = format!("webauthn:{}", spring.credential_id);
+    let morgan_key = format!("webauthn:{}", morgan.credential_id);
     let mut op = Map::new();
     op.insert("op".into(), json!("revoke"));
-    op.insert("keyId".into(), json!(spring_key));
+    op.insert("keyId".into(), json!(morgan_key));
     op.insert("reason".into(), json!("lost the laptop"));
     let (rid, _) = propose(agent.as_ref(), op, "agent:laptop").await;
     let rk = key_of(link(&svc, &agent_token, &rid).await.1["url"].as_str().unwrap());
     let r = post(&svc.url, &format!("/ui/review-trust/{rid}"), &rk, json!({})).await.unwrap();
-    assert_eq!(r["summary"], json!("Revoke a key of human:spring"));
+    assert_eq!(r["summary"], json!("Revoke a key of human:morgan"));
     assert!(r["screen"].as_str().unwrap().contains("Why: lost the laptop"), "{r}");
     assert_eq!(
-        post(&svc.url, &format!("/ui/approve-trust/{rid}"), &rk, json!({ "assertion": spring.assert(&r["request"]) })).await.unwrap()["done"],
+        post(&svc.url, &format!("/ui/approve-trust/{rid}"), &rk, json!({ "assertion": morgan.assert(&r["request"]) })).await.unwrap()["done"],
         json!(false)
     );
     let r = post(&svc.url, &format!("/ui/review-trust/{rid}"), &rk, json!({})).await.unwrap();
     let e = post(&svc.url, &format!("/ui/approve-trust/{rid}"), &rk, json!({ "assertion": ada.assert(&r["request"]) })).await.unwrap_err();
     assert!(e.contains("too few humans"), "{e}");
-    assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().keys.contains_key(&spring_key));
+    assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().keys.contains_key(&morgan_key));
     svc.close().await;
 }

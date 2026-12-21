@@ -36,7 +36,7 @@ fn demo.bar(): ui.TopBar {
   ui.TopBar { brand: "Shadow Hub", logo: ui.mark(), home: "/",
     search: Some(ui.Search { href: "/search", placeholder: "Search names, types and projects", query: "" }),
     links: [ui.Link { label: "Docs", href: "/docs" }, ui.Link { label: "Registry", href: "/registry" }],
-    me: Some(ui.Me { name: "spring", href: "/account" }), signIn: None }
+    me: Some(ui.Me { name: "morgan", href: "/account" }), signIn: None }
 }
 
 fn demo.home(): Html {
@@ -57,7 +57,7 @@ fn demo.home(): Html {
   </>;
   let side = <>
     {ui.section("About", ui.facts([ui.Fact { label: "Version", value: "0.1.0" }, ui.Fact { label: "Performs", value: "nothing (pure)" }, ui.Fact { label: "Depends on", value: "shadowlang/css" }]))}
-    {ui.section("People", <div class={ui.styles.people()}>{ui.person("spring", "owner")}{ui.person("claude", "agent")}</div>)}
+    {ui.section("People", <div class={ui.styles.people()}>{ui.person("morgan", "owner")}{ui.person("claude", "agent")}</div>)}
     <div class={ui.styles.row()}>{ui.linkButton(Primary, "/shadowlang/ui/code", "Browse code")}{ui.linkButton(Secondary, "/shadowlang/ui/releases", "Releases")}</div>
     {ui.cli(["shadow lib add shadowlang/ui", "shadow lib show ui"])}
   </>;
@@ -67,6 +67,6 @@ fn demo.home(): Html {
 test thePageUsesAllFourLibraries {
   let html = Html.render(demo.home());
   Text.contains(html, "<h2>shadowlang/ui</h2>") && Text.contains(html, css.nameOf(highlight.styles.keyword())) &&
-  Text.contains(html, "." ++ css.nameOf(demo.cards()) ++ " {") && Text.contains(html, ">spring</span>") &&
+  Text.contains(html, "." ++ css.nameOf(demo.cards()) ++ " {") && Text.contains(html, ">morgan</span>") &&
   css.problems(List.concat(highlight.sheet(), [demo.cards()])) == []
 }

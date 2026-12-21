@@ -44,8 +44,8 @@ async fn a_job_queued_in_a_transaction_runs_only_if_it_went_in() {
     envs.cb.edit("main", &req).await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     let routes: IndexMap<String, String> = [("POST /pay/:id".to_string(), "pay".to_string())].into_iter().collect();
-    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await.unwrap();
-    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Jobs".into()]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
 
     let url = format!("sqlite:{}", dir.path().join("app.db").display());
     let server_envs =
