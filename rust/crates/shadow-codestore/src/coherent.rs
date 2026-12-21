@@ -263,9 +263,19 @@ impl CoherentStore {
     }
 
     /// After a write of `key` reached the bucket (or failed): a list that started after the
-    /// write's `bump` but read the bucket before the write landed is dropped here.
+    /// write's `bump` but read the bucket before the write landed is dropped here, and a read of
+    /// `key` that overlapped the write is not remembered (it may have seen the old value).
     fn landed(&self, key: &str) {
-        self.mem.lock().unwrap().wrote(key);
+        self.bump(key);
+    }
+
+    /// A write whose outcome is unknown (a timeout, a dropped connection) may or may not have
+    /// landed, so memory no longer knows `key`: the next read goes to the bucket.
+    fn failed<T>(&self, key: &str, r: R<T>) -> R<T> {
+        if r.is_err() {
+            self.forget(key);
+        }
+        r
     }
 
     fn known_list(&self, prefix: &str) -> Option<Arc<Vec<String>>> {
@@ -350,7 +360,7 @@ impl ObjectStore for CoherentStore {
         // A compare-and-swap against "nothing there" is a create-only write that also gives the new tag.
         let tag = self.inner.put_if_match(key, body, None).await;
         self.landed(key);
-        let tag = tag?;
+        let tag = self.failed(key, tag)?;
         match &tag {
             Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
             None => self.forget(key),
@@ -367,7 +377,7 @@ impl ObjectStore for CoherentStore {
         self.bump(key);
         let tag = self.inner.put_if_match(key, body, etag).await;
         self.landed(key);
-        let tag = tag?;
+        let tag = self.failed(key, tag)?;
         match &tag {
             Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
             None => self.forget(key),
@@ -383,7 +393,7 @@ impl ObjectStore for CoherentStore {
         self.bump(key);
         let ok = self.inner.put_bytes_if_absent(key, body).await;
         self.landed(key);
-        let ok = ok?;
+        let ok = self.failed(key, ok)?;
         self.forget(key);
         Ok(ok)
     }
@@ -410,7 +420,7 @@ impl ObjectStore for CoherentStore {
         self.bump(key);
         let ok = self.inner.delete(key).await;
         self.landed(key);
-        let ok = ok?;
+        let ok = self.failed(key, ok)?;
         self.remember(key, None);
         Ok(ok)
     }
