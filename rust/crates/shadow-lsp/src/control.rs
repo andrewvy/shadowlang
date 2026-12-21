@@ -336,7 +336,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         }
         "shadow/rollback" => {
             let env = arg(p, "env");
-            match ws.envs.rollback(&env, &me, None).await {
+            match ws.envs.rollback(&env, None, &me, None).await {
                 Ok(r) => Ok(json!({ "status": "rolledback", "message": format!("rolled back {env} to {}", short_hash(r.ns.as_deref().unwrap_or(""))) })),
                 Err(e) if e.code == "pending" => Ok(pending_result(ws, &e).await),
                 Err(e) => Err(e),

@@ -939,12 +939,17 @@ fn check_history(old: &EnvRecord, next: &EnvRecord) -> R<()> {
         && same(&nh, &arr(tail(old.history.iter().cloned().chain(old.ns.clone()).map(Value::String).collect(), 10)))
         && same(&arr(al(&ne, nl)), &arr(tail(al(&oe, n).into_iter().chain([v(&old.entries)]).collect(), 10)))
         && same(&arr(al(&na, nl)), &arr(tail(al(&oa, n).into_iter().chain([v(&old.approvals)]).collect(), 10)));
-    let popped = n > 0
-        && same(&nh, &arr(old.history[..n - 1].iter().cloned().map(Value::String).collect()))
-        && same(&arr(al(&ne, nl)), &arr(al(&oe, n)[..n - 1].to_vec()))
-        && same(&arr(al(&na, nl)), &arr(al(&oa, n)[..n - 1].to_vec()));
+    // A rollback to the version at `nl` keeps what came before it.
+    let popped = nl < n
+        && same(&nh, &arr(old.history[..nl].iter().cloned().map(Value::String).collect()))
+        && same(&arr(al(&ne, nl)), &arr(al(&oe, n)[..nl].to_vec()))
+        && same(&arr(al(&na, nl)), &arr(al(&oa, n)[..nl].to_vec()));
     if !kept && !pushed && !popped {
         return Err(guard("the rollback window can only grow by the version being replaced, or shrink by a rollback"));
+    }
+    // People are offered these to go forward to, so each must be one this environment served.
+    if let Some(h) = next.rolled_back.iter().find(|h| !old.rolled_back.contains(h) && !old.history.contains(h) && old.ns.as_ref() != Some(h)) {
+        return Err(guard(format!("the record says it was rolled back from {}, which it did not serve", shadow_core::short_hash(h))));
     }
     Ok(())
 }

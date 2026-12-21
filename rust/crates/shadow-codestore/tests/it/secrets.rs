@@ -31,15 +31,15 @@ async fn post(base: &str, p: &str, k: &str, body: Value) -> Result<Value, String
     if ok { Ok(j) } else { Err(j["error"]["message"].as_str().unwrap_or("").to_string()) }
 }
 
-async fn start(dir: PathBuf) -> Served {
+pub(crate) async fn start(dir: PathBuf) -> Served {
     serve_store(ServeStoreOptions { dir, port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
 }
 
-fn store(s: &Served, token: &str) -> Arc<HttpStore> {
+pub(crate) fn store(s: &Served, token: &str) -> Arc<HttpStore> {
     Arc::new(HttpStore::new(&s.url, Some(token.into()), true).unwrap())
 }
 
-async fn setup(svc: &Served, pk: &mut FakePasskey) {
+pub(crate) async fn setup(svc: &Served, pk: &mut FakePasskey) {
     let link = svc.setup_url.clone().expect("a setup link");
     let k = link.split("#k=").nth(1).unwrap().to_string();
     let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:morgan" })).await.unwrap();
@@ -50,7 +50,7 @@ async fn setup(svc: &Served, pk: &mut FakePasskey) {
     assert_eq!(done["done"], json!(true), "{done}");
 }
 
-fn env_entry(trust: &Trust, env: &str) -> Value {
+pub(crate) fn env_entry(trust: &Trust, env: &str) -> Value {
     let mut op = Map::new();
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!(env));
@@ -59,7 +59,7 @@ fn env_entry(trust: &Trust, env: &str) -> Value {
 }
 
 /// Drops main's branch rule, for tests about other things whose agent edits main directly.
-fn branch_off(trust: &Trust) -> Value {
+pub(crate) fn branch_off(trust: &Trust) -> Value {
     let mut op = Map::new();
     op.insert("op".into(), json!("branch"));
     op.insert("branch".into(), json!("main"));
@@ -68,14 +68,14 @@ fn branch_off(trust: &Trust) -> Value {
 }
 
 /// The error of a change that waits for humans: its request id and what it said.
-fn pending<T>(r: shadow_deploy::Result<T>) -> (String, String) {
+pub(crate) fn pending<T>(r: shadow_deploy::Result<T>) -> (String, String) {
     let Err(e) = r else { panic!("the change should wait for a human") };
     assert_eq!(e.code, "pending", "{}", e.message());
     (e.detail["request"].as_str().unwrap().to_string(), e.message())
 }
 
 /// morgan reviews request `id` on the store's page and approves it with the passkey. Answers the review screen.
-async fn approve(svc: &Served, agent: &HttpStore, pk: &mut FakePasskey, id: &str) -> String {
+pub(crate) async fn approve(svc: &Served, agent: &HttpStore, pk: &mut FakePasskey, id: &str) -> String {
     let link = agent.approval_link("prod", id).await.unwrap();
     let lk = link.split("#k=").nth(1).unwrap().to_string();
     let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await.unwrap();
@@ -278,7 +278,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     assert!(said.contains("~apiKey (new value)"), "{said}");
     approve(&svc, &agent, &mut pk, &id).await;
     envs.finish("prod", &id, "agent:claude", None).await.unwrap();
-    let (_, said) = pending(envs.rollback("prod", "agent:claude", None).await);
+    let (_, said) = pending(envs.rollback("prod", None, "agent:claude", None).await);
     assert!(said.contains("secrets and settings served now"), "{said}");
     svc.close().await;
 }

@@ -87,7 +87,9 @@ Environments
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
   shadow check [env] [--from main] | promote [env] [--from main] [--one-way] [--drop-pending <function>] [--notify <urls>]
-  shadow rollback <env> [--notify <urls>]   (check, promote, rollback: --data <bucket or folder> or SHADOW_DATA
+  shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
+  shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
+    (check, promote, rollback, forward: --notify <urls>; --data <bucket or folder> or SHADOW_DATA
     where the server keeps the environment's rows, so the table checks see them)
   shadow serve [env] [--port 8080] [--host 0.0.0.0] [--data <bucket or folder>]   (or SHADOW_DATA: keep verified
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
@@ -291,6 +293,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("check", &["[env]"], 0),
     ("promote", &["[env]"], 0),
     ("rollback", &["<env>"], 1),
+    ("forward", &["<env>"], 1),
     ("serve", &["[env]"], 0),
     ("schedules", &["[env]"], 0),
     ("jobs", &["[env]|retry|drop"], 0),
@@ -604,10 +607,10 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         shadow_mcp::run_stdio(&mut m).await.map_err(|e| err("io", e.to_string()))?;
         return Ok(0);
     }
-    // check, promote and rollback see the environment's rows (and queued jobs) where its server
+    // check, promote, rollback and forward see the environment's rows (and queued jobs) where its server
     // keeps them (--data / SHADOW_DATA, as `shadow serve` takes it), so the table checks count them.
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
-    let mut ws = match data.filter(|_| matches!(cmd.as_str(), "check" | "promote" | "rollback")) {
+    let mut ws = match data.filter(|_| matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward")) {
         Some(d) => {
             let data_store = shadow_deploy::timing::data_store(open_data_store(&d)?);
             // Code in this workspace's own folder is read from there first (the kept copy is often a bucket).
@@ -975,9 +978,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         }
         "env" => env_command(ws, a, json).await,
         "secret" => secret_command(ws, a, json).await,
-        "check" | "promote" => {
+        "check" | "promote" | "forward" => {
             let env = pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
-            let from = a.flag("from").unwrap_or(&branch).to_string();
+            let from = match cmd {
+                "forward" => ws.envs.forward_version(&env, a.flag("to")).await?,
+                _ => a.flag("from").unwrap_or(&branch).to_string(),
+            };
             let ns_hash = ws.envs.cb.ns_hash_of(&from).await?;
             if ns_hash != from {
                 // A branch: a version that reaches a name it holds as a conflict is blocked.
@@ -1041,7 +1047,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "rollback" => {
             let t0 = Instant::now();
             let who = ws.identity.clone();
-            match ws.envs.rollback(p(1), &who, None).await {
+            match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
                 Ok(r) => {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let notified = notify_servers(a.flag("notify")).await;
@@ -1796,6 +1802,10 @@ fn env_show(
     }
     let hist: Vec<String> = r.history.iter().map(|h| short_hash(h)).collect();
     lines.push(format!("  rollback window: {}", if hist.is_empty() { "(none)".into() } else { hist.join(", ") }));
+    if !r.rolled_back.is_empty() {
+        let left: Vec<String> = r.rolled_back.iter().map(|h| short_hash(h)).collect();
+        lines.push(format!("  rolled back from: {}  (shadow forward {name})", left.join(", ")));
+    }
     lines.join("\n")
 }
 
@@ -2020,7 +2030,7 @@ async fn approve_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let signer = human_signer(ws, &principal, a.flag("key")).await?;
     let ap = ws.envs.approve(&review, signer.as_ref(), None).await?;
     let finish = match review.request.kind.as_str() {
-        "rollback" => format!("shadow rollback {env}"),
+        "rollback" => format!("shadow rollback {env} --to {}", short_hash(review.request.ns.as_deref().unwrap_or_default())),
         "configure" => format!("shadow env finish {env} {}", review.request.id),
         _ => format!("shadow promote {env}"),
     };

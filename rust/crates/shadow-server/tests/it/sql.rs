@@ -143,7 +143,7 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     let migrated = regex::Regex::new(r"table links migrated from .* \(1 row\)").unwrap();
     assert!(logs.lock().unwrap().iter().any(|l| migrated.is_match(l)), "{:?}", logs.lock().unwrap());
     // roll back: the table goes back through `down`
-    fx.envs.rollback("prod", "human:morgan", None).await.unwrap();
+    fx.envs.rollback("prod", None, "human:morgan", None).await.unwrap();
     c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
     assert_eq!(json(c.get(format!("{base}/links/new"))).await, serde_json::json!({ "url": "https://new", "hits": 0 }));
     assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);

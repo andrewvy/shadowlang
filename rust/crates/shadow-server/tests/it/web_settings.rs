@@ -291,7 +291,7 @@ async fn rollback_restores_the_settings_served_before() {
     let rec = envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap().record;
     assert!(rec.route_settings.is_none());
     assert!(!serde_json::to_string(&rec).unwrap().contains("\"routeSettings\""));
-    let rec = envs.rollback("prod", "human:morgan", None).await.unwrap();
+    let rec = envs.rollback("prod", None, "human:morgan", None).await.unwrap();
     assert_eq!(serde_json::to_value(&rec.route_settings).unwrap(), json!({"POST /x": {"body": 10}}));
     assert_eq!(rec.ns.as_deref(), Some(h1.as_str()));
 }

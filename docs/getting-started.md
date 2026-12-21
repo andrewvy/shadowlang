@@ -890,6 +890,8 @@ rolled back prod to #e99a7e9e2d in 4.5 ms
 
 There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
 
+`shadow rollback prod --to <version>` goes back several versions in one step, to any in that window. Changed your mind again? `shadow forward prod` serves the version you rolled back from, and `--to` picks another one you left (`shadow env show prod` lists them). Going forward is a promote of that version, so its tests and checks run, and a strict environment asks for approval.
+
 ### Real answers: status codes, headers and JSON
 
 So far every handler returned `Text`, which the server sends as `200 OK`. A missing note should be a `404`, a bad request a `400`, and a client that wants data should get JSON. Save [`examples/tutorial/06-http.shd`](../examples/tutorial/06-http.shd); here are the important parts:
@@ -2547,7 +2549,7 @@ Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` fo
 | History | `shadow log`, `shadow diff a b` |
 | Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches`, `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env create/set/show/ls`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
-| Ship | `shadow check [env]`, `shadow promote [env] [--one-way] [--notify url]`, `shadow rollback env`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
+| Ship | `shadow check [env]`, `shadow promote [env] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env. Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` |
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |

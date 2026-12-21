@@ -727,6 +727,7 @@ impl Environments {
             prev: None,
             route_settings: None,
             route_settings_history: None,
+            rolled_back: vec![],
             signer: signer.into(),
             key_id: None,
             sig: Value::Null,
@@ -1919,6 +1920,7 @@ impl Environments {
         next.approval_history = Some(approval_history);
         next.route_settings = settings;
         next.route_settings_history = if keep_sh { Some(settings_history) } else { None };
+        next.rolled_back = left_versions(&cur.rolled_back, &[], ns_hash);
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
@@ -2351,19 +2353,44 @@ impl Environments {
         Ok(cur)
     }
 
-    /// Rollback: move the pointer back to the previous namespace. Nothing to build or load.
-    pub async fn rollback(&mut self, env: &str, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
-        if let Some(r) = self.via_hub(env, "rollback", json!({"signer": signer})).await? {
+    /// Rollback: move the pointer back to a version served before (`to`, in the rollback window;
+    /// None: the one served just before). Nothing to build or load. The versions it leaves are
+    /// kept in the record, so the environment can go forward to them again ([Self::forward_version]).
+    pub async fn rollback(&mut self, env: &str, to: Option<&str>, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        // A call of its own when it names a version: a Hub that can't go to one refuses it,
+        // rather than rolling back to the version before.
+        let (op, body) = match to {
+            None => ("rollback", json!({"signer": signer})),
+            Some(to) => ("rollback-to", json!({"signer": signer, "to": to})),
+        };
+        if let Some(r) = self.via_hub(env, op, body).await? {
             return record_of(&r);
         }
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
-        let Some(target) = cur.history.last().cloned() else { return Err(err("missing", format!("{env} has no earlier version to roll back to"))) };
+        let at = match to {
+            None => cur.history.len().checked_sub(1).ok_or_else(|| err("missing", format!("{env} has no earlier version to roll back to")))?,
+            Some(to) => match find_version(&cur.history, to).map_err(|m| err("usage", m))? {
+                Some(i) => i,
+                None => {
+                    let ahead = find_version(&cur.rolled_back, to).map_err(|m| err("usage", m))?.is_some();
+                    return Err(err(
+                        "missing",
+                        if ahead {
+                            format!("{env} was rolled back from {to}; go forward to it with `shadow forward {env} --to {to}`")
+                        } else {
+                            format!("{to} is not in {env}'s rollback window (`shadow env show {env}` lists it)")
+                        },
+                    ));
+                }
+            },
+        };
+        let target = cur.history[at].clone();
         // Restore exactly what was served before, routes included. Records from before
         // entryHistory existed fall back to today's live routes, resolved in the old namespace.
         let entry_history = align_history(cur.history.len(), cur.entry_history.as_ref());
         let approval_history = align_history(cur.history.len(), cur.approval_history.as_ref());
         let settings_history = align_history(cur.history.len(), cur.route_settings_history.as_ref());
-        let entries = match entry_history.last().cloned().flatten() {
+        let entries = match entry_history[at].clone() {
             Some(e) => e,
             None => {
                 let live: Entries = cur.config.routes.iter().filter(|(r, _)| cur.entries.contains_key(*r)).map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -2406,18 +2433,35 @@ impl Environments {
         next.seq = cur.seq + 1;
         next.ns = Some(target);
         next.entries = entries;
-        next.history = cur.history[..cur.history.len() - 1].to_vec();
-        next.entry_history = Some(entry_history[..entry_history.len() - 1].to_vec());
-        next.approval_history = Some(approval_history[..approval_history.len() - 1].to_vec());
+        next.history = cur.history[..at].to_vec();
+        next.entry_history = Some(entry_history[..at].to_vec());
+        next.approval_history = Some(approval_history[..at].to_vec());
+        let left: Vec<String> = cur.history[at + 1..].iter().cloned().chain(cur.ns.clone()).collect();
+        next.rolled_back = left_versions(&cur.rolled_back, &left, &cur.history[at]);
         if cur.route_settings_history.is_some() || cur.route_settings.is_some() {
-            next.route_settings = settings_history.last().cloned().flatten();
-            next.route_settings_history = Some(settings_history[..settings_history.len() - 1].to_vec());
+            next.route_settings = settings_history[at].clone();
+            next.route_settings_history = Some(settings_history[..at].to_vec());
         }
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// The version to promote to undo a rollback: `to`, one of those `env` was rolled back from
+    /// (None: the one it was rolled back from last). Going forward is a promote of that version,
+    /// with its checks and the approvals a strict environment asks for.
+    pub async fn forward_version(&mut self, env: &str, to: Option<&str>) -> Result<String> {
+        let Some((cur, _)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        let found = match to {
+            None => cur.rolled_back.len().checked_sub(1),
+            Some(to) => find_version(&cur.rolled_back, to).map_err(|m| err("usage", m))?,
+        };
+        found.map(|i| cur.rolled_back[i].clone()).ok_or_else(|| match to {
+            None => err("missing", format!("{env} was not rolled back, so there is no version to go forward to")),
+            Some(to) => err("missing", format!("{env} was not rolled back from {to} (`shadow env show {env}` lists the versions it was)")),
+        })
     }
 }
 
@@ -2446,8 +2490,12 @@ impl Environments {
             return Ok(None);
         }
         let (ns, entries, history, entry_history) = rehash_parts(rh, &cur).await?;
+        let mut rolled_back = Vec::with_capacity(cur.rolled_back.len());
+        for h in &cur.rolled_back {
+            rolled_back.push(rh.hash(h).await?);
+        }
         let ns_for_record = ns.clone();
-        if cur.ns.as_deref() == Some(ns.as_str()) && cur.entries == entries && cur.history == history {
+        if cur.ns.as_deref() == Some(ns.as_str()) && cur.entries == entries && cur.history == history && cur.rolled_back == rolled_back {
             return Ok(None);
         }
         let from = cur.ns.clone().unwrap_or_default();
@@ -2464,6 +2512,7 @@ impl Environments {
         next.entries = entries;
         next.history = history;
         next.entry_history = entry_history;
+        next.rolled_back = rolled_back;
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
@@ -2728,7 +2777,7 @@ pub struct NextView<'a> {
 }
 
 /// The approval rule, shared by clients and the Hub. A change needs humans unless it only
-/// stages routes or narrows grants, or it is a rollback to the version served just before
+/// stages routes or narrows grants, or it is a rollback to a version in the rollback window
 /// and the rule lets anyone roll back.
 pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRule, old: &EnvRecord, next: &NextView<'_>) -> Result<Need> {
     let humans = trust.human_principals().len() as i64;
@@ -2766,15 +2815,17 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     }
 
     let eh = align_history(old.history.len(), old.entry_history.as_ref());
-    let is_rollback = !old.history.is_empty()
-        && next.ns == old.history.last().map(String::as_str)
-        && same_json(&next.history.to_vec(), &old.history[..old.history.len() - 1].to_vec())
-        && same_json(&Some(next.entries.clone()), &eh.last().cloned().flatten())
+    // A rollback leaves the history before the version it restores, so its length says which.
+    let at = next.history.len();
+    let is_rollback = at < old.history.len()
+        && next.ns == Some(old.history[at].as_str())
+        && same_json(&next.history.to_vec(), &old.history[..at].to_vec())
+        && same_json(&Some(next.entries.clone()), &eh[at])
         && narrower
         && same_policy
         && same_config;
     if is_rollback && rule.rollback == "anyone" {
-        let carry = align_history(old.history.len(), old.approval_history.as_ref()).last().cloned().flatten();
+        let carry = align_history(old.history.len(), old.approval_history.as_ref())[at].clone();
         // The approvals of the version being restored bind the secrets and settings it was
         // approved with; they carry over only if those are still the ones served.
         let want = hash_config_extra(&next.config.extra);
