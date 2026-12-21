@@ -398,25 +398,5 @@
     "code": 1,
     "stdout": "",
     "stderr": "error[S0801]: not a duration: soon (use 7d, 12h, 30m, 0)\n\nFor more information about this error, try `shadow explain S0801`.\n"
-  },
-  {
-    "code": 0,
-    "stdout": "prod (dry run: nothing changed)\n  serves no tables\n",
-    "stderr": ""
-  },
-  {
-    "code": 0,
-    "stdout": "[]\n",
-    "stderr": ""
-  },
-  {
-    "code": 1,
-    "stdout": "",
-    "stderr": "error[S0504]: prod serves no table named nope\n\nFor more information about this error, try `shadow explain S0504`.\n"
-  },
-  {
-    "code": 1,
-    "stdout": "",
-    "stderr": "error[S0602]: no environment nope\n  = note: environments: dev, prod\nhelp: create it with `shadow env create nope --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
   }
 ]

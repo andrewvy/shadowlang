@@ -144,10 +144,6 @@ fn script() -> Vec<Vec<&'static str>> {
         vec!["gc", "prod", "--json"],
         vec!["gc", "nope"],
         vec!["gc", "prod", "--events", "soon"],
-        vec!["migrate", "prod", "--dry-run"],
-        vec!["migrate", "prod", "--json"],
-        vec!["migrate", "prod", "--table", "nope"],
-        vec!["migrate", "nope"],
     ]
 }
 

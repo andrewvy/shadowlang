@@ -559,7 +559,7 @@ async fn servers_behind_a_hub_hear_about_a_promote_and_events_at_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gc_and_migrate_run_on_the_hub_and_clients_cant_delete() {
+async fn gc_runs_on_the_hub_and_clients_cant_delete() {
     let mut w = world(Arc::new(MemoryStore::new()), tmp()).await;
     promote(&mut w, "prod", APP).await.unwrap();
     // Old event entries in prod: the job removes them; a client's DELETE is refused.
@@ -582,9 +582,9 @@ async fn gc_and_migrate_run_on_the_hub_and_clients_cant_delete() {
     assert_eq!(r["env"], json!("prod"));
     assert_eq!(r["topics"][0]["removed"], json!(3), "{r}");
     assert!(w.bucket.get(&format!("{dir}1")).await.unwrap().is_none());
-    // Migrate runs there too (this app has no tables, so there is nothing to rewrite).
-    let m = w.store.env_call("prod", "migrate", &json!({ "dryRun": true })).await.unwrap();
-    assert_eq!(m["results"], json!([]));
+    // Migrate is gone: tables live in a SQL database, not in the store.
+    let e = refusal(w.store.env_call("prod", "migrate", &json!({ "dryRun": true })).await);
+    assert!(!e.is_empty());
     // A token for dev can't run prod's upkeep.
     let dev = client(&w.svc, add_token(&w.dir, "agent:d", &["write".into()], Some(vec!["dev".into()])).unwrap());
     let e = refusal(dev.env_call("prod", "gc", &json!({})).await);

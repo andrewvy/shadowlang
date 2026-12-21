@@ -20,8 +20,9 @@ pub struct HttpStore {
     pub url: String,
     token: Option<String>,
     client: reqwest::Client,
-    /// The Hub machine that answered last (Shadow Hub on several machines): asked for directly,
-    /// so requests needn't be sent on with fly-replay, which can't carry bodies over 1 MB.
+    /// The Hub machine that answered last (Shadow Hub on several machines): asked for first, so
+    /// requests needn't be sent on with fly-replay, which can't carry bodies over 1 MB. Only a
+    /// preference: when that machine is gone (a deploy that recreated it), any other may answer.
     machine: Mutex<Option<String>>,
     /// `/v1/info`, read once.
     info: tokio::sync::OnceCell<Value>,
@@ -97,7 +98,7 @@ impl HttpStore {
             b = b.header("authorization", format!("Bearer {t}"));
         }
         if let Some(m) = self.machine.lock().unwrap().clone() {
-            b = b.header("fly-force-instance-id", m);
+            b = b.header("fly-prefer-instance-id", m);
         }
         b
     }
@@ -116,7 +117,7 @@ impl HttpStore {
             let r = match b.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    // The machine asked for may be gone: forget it and let Fly choose.
+                    // The machine asked for may be failing: forget it and let Fly choose.
                     if attempt < 1 && self.machine.lock().unwrap().take().is_some() {
                         attempt += 1;
                         continue;

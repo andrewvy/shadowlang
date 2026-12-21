@@ -93,13 +93,15 @@ Environments
     where the server keeps the environment's rows, so the table checks see them)
   shadow serve [env] [--port 8080] [--host 0.0.0.0] [--data <bucket or folder>]   (or SHADOW_DATA: keep verified
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
-               [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: rows,
-                                            events and files stay in the Hub (unreachable while it is down)
+               [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: events
+                                            and files stay in the Hub (unreachable while it is down)
                [--data-lease]               this server alone writes the --data bucket: it holds a lease there
                                             and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
                [--no-background] [--jobs 4]  run no schedules or jobs here | at most N at once (default 4)
-               [--db sqlite:app.db]         keep typed tables in SQLite (or SHADOW_DB); each new
+               [--db sqlite:app.db]         where typed tables live (or SHADOW_DB; also postgres://..); by default
+                                            SQLite in the data folder (<--data folder>/sqlite/<env>.db, else
+                                            .shadow/data/<env>/app.db); a --data bucket needs --db. Each new
                                             version's tables migrate there before it is served
                [--client-ip-header fly-client-ip]   the proxy header Request.clientIp trusts (else the socket's peer)
                [--secure-cookies]           keep cookies Secure on plain HTTP from loopback too (behind a local HTTPS proxy)
@@ -327,9 +329,8 @@ fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-const OTHER_COMMANDS: &[&str] = &[
-    "init", "doc", "edit", "lint", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "migrate", "hash",
-];
+const OTHER_COMMANDS: &[&str] =
+    &["init", "doc", "edit", "lint", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
 
 fn commands() -> Vec<String> {
     OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
@@ -1074,7 +1075,6 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
         "lib" => libcli::lib_command(ws, a, json, &branch).await,
         "scratch" => scratch_command(ws, a, json, &branch).await,
         "save" => save_command(ws, a, json, lints).await,
-        "migrate" => migrate_command(ws, a, json).await,
         "requests" => {
             let reqs = ws.envs.pending_requests(pos.get(1).map(String::as_str)).await?;
             let mut rows = vec![];
@@ -2325,13 +2325,46 @@ async fn save_command(ws: &mut Workspace, a: &Args, json: bool, lints: LintConfi
     Ok(if matches!(r, SaveResult::Saved { .. } | SaveResult::Noop { .. }) { 0 } else { 1 })
 }
 
-/// Open the SQL database an environment's tables live in (--db or SHADOW_DB), if one is named.
-pub(crate) fn open_db(a: &Args) -> R<Option<(String, Box<dyn shadow_db::Database>)>> {
-    let Some(u) = a.flag("db").map(str::to_string).or_else(|| std::env::var("SHADOW_DB").ok()).filter(|d| !d.is_empty()) else { return Ok(None) };
+/// The SQL database an environment's tables live in: --db or SHADOW_DB, else SQLite in its data
+/// folder, `<--data folder>/sqlite/<env>.db`, or the workspace's `.shadow/data/<env>/app.db`. A
+/// bucket can't hold a SQLite file, so a --data bucket needs --db. With `make` false, None when
+/// no database is named and the default file doesn't exist yet.
+pub(crate) fn db_url(a: &Args, root: &std::path::Path, env: &str, make: bool) -> R<Option<String>> {
+    if let Some(u) = a.flag("db").map(str::to_string).or_else(|| std::env::var("SHADOW_DB").ok()).filter(|d| !d.is_empty() && d != "true") {
+        return Ok(Some(u));
+    }
+    let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
+    let file = match data {
+        Some(d) if d.contains("://") => {
+            return Err(err(
+                "usage",
+                format!(
+                    "{env}'s tables live in a SQL database on this machine, and the data store {d} is a bucket: name one with --db sqlite:<file on a volume> or --db postgres://.. (or SHADOW_DB)"
+                ),
+            ));
+        }
+        Some(d) => shadow_deploy::keys::expand_home(&d).join("sqlite").join(format!("{env}.db")),
+        None => root.join("data").join(env).join("app.db"),
+    };
+    if !make && !file.exists() {
+        return Ok(None);
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| err("io", format!("{}: {e}", dir.display())))?;
+    }
+    Ok(Some(format!("sqlite:{}", file.display())))
+}
+
+/// Open the SQL database an environment's tables live in ([db_url]).
+pub(crate) fn open_db(a: &Args, root: &std::path::Path, env: &str, make: bool) -> R<Option<(String, Box<dyn shadow_db::Database>)>> {
+    let Some(u) = db_url(a, root, env, make)? else { return Ok(None) };
+    Ok(Some((u.clone(), open_db_url(&u)?)))
+}
+
+fn open_db_url(u: &str) -> R<Box<dyn shadow_db::Database>> {
     let module = std::env::var("SHADOW_DB_DRIVER").ok();
     let pin = std::env::var("SHADOW_DB_DRIVER_SHA256").ok();
-    let db = shadow_db::open_database(&u, &DB_DRIVERS, module.as_deref(), pin.as_deref())?;
-    Ok(Some((u, db)))
+    shadow_db::open_database(u, &DB_DRIVERS, module.as_deref(), pin.as_deref())
 }
 
 fn duration_flag(a: &Args, k: &str) -> R<Option<f64>> {
@@ -2347,7 +2380,7 @@ async fn gc_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         dry_run: a.on("dry-run"),
         ..Default::default()
     };
-    let sql = match open_db(a)? {
+    let sql = match open_db(a, &ws.root, &env, false)? {
         None => None,
         Some((_, db)) => {
             let defs = shadow_runtime::CodebaseDefs::new(shadow_codebase::Codebase::new(ws.store.clone()));
@@ -2386,67 +2419,6 @@ async fn gc_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     Ok(0)
 }
 
-async fn migrate_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
-    use shadow_deploy::gc::{MigrateOptions, migrate_environment};
-    use shadow_lang::print::Names;
-    use shadow_runtime::tables::MigrateResult;
-    let env = a.pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
-    let dry_run = a.on("dry-run");
-    let mo = MigrateOptions { dry_run, only: a.all("table").to_vec(), one_way: a.on("one-way") };
-    // Behind a hub the rewrite runs there, next to the bucket.
-    let (ns, results): (String, Vec<MigrateResult>) = match &ws.hub {
-        Some(hub) => {
-            let mut body = json!({ "dryRun": dry_run, "oneWay": mo.one_way });
-            if !mo.only.is_empty() {
-                body["only"] = json!(mo.only);
-            }
-            let v = shadow_deploy::env::RemoteEnvs::env_call(hub.as_ref(), &env, "migrate", body).await?;
-            let ns = v.get("ns").and_then(Value::as_str).unwrap_or_default().to_string();
-            let results =
-                serde_json::from_value(v.get("results").cloned().unwrap_or(json!([]))).map_err(|e| err("store", format!("the hub's migrate report: {e}")))?;
-            (ns, results)
-        }
-        None => {
-            let store = ws.store.clone();
-            migrate_environment(&mut ws.envs, store, &env, &mo).await?
-        }
-    };
-    let nsmap = ws.envs.cb.get_ns(&ns).await?;
-    let names = ws.envs.cb.names(&nsmap);
-    let name = |tag: &str| match names.type_(tag) {
-        Some(n) => format!("{n} ({})", short_hash(tag)),
-        None => short_hash(tag).to_string(),
-    };
-    let mut lines = vec![format!("{env}{}", if dry_run { " (dry run: nothing changed)" } else { "" })];
-    if results.is_empty() {
-        lines.push("  serves no tables".into());
-    }
-    for r in &results {
-        lines.push(format!(
-            "  table {}: {} row{}, {} {} to {}",
-            r.table,
-            r.rows,
-            if r.rows == 1 { "" } else { "s" },
-            if dry_run { "would rewrite" } else { "rewrote" },
-            r.rewritten,
-            name(&r.row)
-        ));
-        for f in &r.failed {
-            lines.push(format!("    could not migrate {}: {}", f.key, f.error));
-        }
-        if let Some(p) = &r.pruned
-            && !p.is_empty()
-        {
-            lines.push(format!("    no rows left as {}: later versions may drop those migrations", p.iter().map(|t| name(t)).collect::<Vec<_>>().join(", ")));
-        }
-        if r.one_way == Some(true) {
-            lines.push("    one-way: the version served before cannot read these rows, so rollback is blocked".into());
-        }
-    }
-    out(json, &lines.join("\n"), to_v(&results));
-    Ok(if results.iter().any(|r| !r.failed.is_empty()) { 1 } else { 0 })
-}
-
 /// Where `shadow serve` listens by default: every address, IPv6 and IPv4 as Node does. On Windows an
 /// IPv6 socket doesn't take IPv4 as well, so it stays on IPv4 there.
 const DEFAULT_HOST: &str = if cfg!(windows) { "0.0.0.0" } else { "::" };
@@ -2461,22 +2433,16 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         _ => None,
     };
     let https = tls.is_some();
-    // Typed tables in a SQL database (--db or SHADOW_DB), through a driver built into this binary.
-    let db_url = a.flag("db").map(str::to_string).or_else(|| std::env::var("SHADOW_DB").ok()).filter(|d| !d.is_empty());
-    let db = match &db_url {
-        None => None,
-        Some(u) => {
-            let module = std::env::var("SHADOW_DB_DRIVER").ok();
-            let pin = std::env::var("SHADOW_DB_DRIVER_SHA256").ok();
-            Some(shadow_db::open_database(u, &DB_DRIVERS, module.as_deref(), pin.as_deref())?)
-        }
-    };
     let port: u16 = a.flag("port").and_then(|p| p.parse().ok()).unwrap_or(8080);
     let env = a.pos.get(1).map(String::as_str).unwrap_or(DEV_ENV).to_string();
+    // Typed tables in a SQL database (--db, SHADOW_DB or SQLite in the data folder), through a
+    // driver built into this binary.
+    let db_url = db_url(a, &ws.root, &env, true)?;
+    let db = db_url.as_deref().map(open_db_url).transpose()?;
     // With a data store (SHADOW_DATA or --data), the app keeps each verified version there and keeps
-    // serving, and can start, while the Hub is down. Rows, events and files live there too.
+    // serving, and can start, while the Hub is down. Events and files live there too (and the tables' SQLite, when the folder is one).
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
-    // With --keep (SHADOW_KEEP) only the kept copy goes there: rows, events and files stay in the Hub.
+    // With --keep (SHADOW_KEEP) only the kept copy goes there: events and files stay in the Hub.
     let keep = a.flag("keep").map(str::to_string).or_else(|| std::env::var("SHADOW_KEEP").ok()).filter(|d| !d.is_empty());
     if data.is_some() && keep.is_some() {
         return Err(err("usage", "use --data (data and the kept copy in the app's own store) or --keep (only the kept copy; data stays in the Hub), not both"));
