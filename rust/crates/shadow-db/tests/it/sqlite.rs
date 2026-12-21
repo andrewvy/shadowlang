@@ -9,7 +9,7 @@ use shadow_core::ast::Def;
 use shadow_db::columns::{TypeEnv, layout_of};
 
 use common::DRIVERS;
-use shadow_db::driver::{DRIVER_API, DriverModule, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
+use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
@@ -294,8 +294,48 @@ fn many(): Bool / {Db} { Table.getMany(issues, [8, 7, 7]) == [None, Some(mk()), 
                 .remove(0)
                 .0
         },
-        "CREATE TABLE \"issues\" (\n  \"key\" BIGINT PRIMARY KEY NOT NULL,\n  \"by\" JSONB NOT NULL,\n  \"done\" BOOLEAN NOT NULL,\n  \"due\" BIGINT,\n  \"extra\" JSONB NOT NULL,\n  \"maybe\" JSONB,\n  \"note\" TEXT,\n  \"raw\" BYTEA NOT NULL,\n  \"status\" JSONB NOT NULL,\n  \"tags\" JSONB NOT NULL,\n  \"title\" TEXT NOT NULL,\n  \"votes\" BIGINT NOT NULL\n)"
+        "CREATE TABLE \"issues\" (\n  \"key\" BIGINT PRIMARY KEY NOT NULL,\n  \"by\" JSONB NOT NULL,\n  \"done\" BOOLEAN NOT NULL,\n  \"due\" BIGINT,\n  \"extra\" JSONB NOT NULL,\n  \"maybe\" JSONB,\n  \"note\" TEXT COLLATE \"C\",\n  \"raw\" BYTEA NOT NULL,\n  \"status\" JSONB NOT NULL,\n  \"tags\" JSONB NOT NULL,\n  \"title\" TEXT COLLATE \"C\" NOT NULL,\n  \"votes\" BIGINT NOT NULL\n)"
     );
+}
+
+/// How Postgres would run a statement as the driver writes it, with reading a whole table priced
+/// out: a table this small would otherwise be read whole even where an index serves.
+fn pg_plan(db: &mut Box<dyn SqlDriver>, s: &Stmt) -> String {
+    let (text, params) = shadow_db_postgres::render(s).unwrap().remove(0);
+    let sql = params.iter().enumerate().rev().fold(text, |sql, (i, p)| sql.replace(&format!("${}", i + 1), &format!("'{}'", p.as_deref().unwrap())));
+    db.inspect("SET enable_seqscan = off").unwrap();
+    rows(db, &format!("EXPLAIN (COSTS OFF) {sql}"))
+        .into_iter()
+        .map(|r| if let SqlValue::Text(l) = &r[0] { l.clone() } else { panic!("{r:?}") })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn postgres_finds_a_text_key_through_its_index() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let fx = setup_on(url, None, V1, false);
+    let n = ns(&fx.defs);
+    fx.call(&n["add"], vec![t("a"), t("https://a")]);
+    let mut db = fx.peek();
+    let by_key = |op: Cmp| Stmt::Select {
+        table: "links".into(),
+        columns: vec!["url".into()],
+        cond: Expr::Cmp { col: "key".into(), kind: Kind::Text, op, value: txt("a") },
+        order: vec![],
+        limit: None,
+        offset: 0,
+        lock: false,
+    };
+    for (op, want) in [(Cmp::Eq, "Index Cond: (key = 'a'::text)"), (Cmp::Ge, "Index Cond: (key >= 'a'::text)")] {
+        let plan = pg_plan(&mut db, &by_key(op));
+        assert!(plan.contains(want), "{plan}");
+    }
+    // A table made by an older driver has its key in the database's own collation.
+    db.inspect("ALTER TABLE links ALTER COLUMN key TYPE TEXT").unwrap();
+    let plan = pg_plan(&mut db, &by_key(Cmp::Eq));
+    assert!(plan.contains("Index Cond: (key = 'a'::text)"), "{plan}");
+    assert_eq!(fields(&fx.call(&n["hit"], vec![t("a")]))[0], ("hits".into(), "1".into()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
