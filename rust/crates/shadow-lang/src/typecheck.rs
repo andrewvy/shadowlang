@@ -774,8 +774,8 @@ impl<'e> Checker<'e> {
         let mut next = 0;
         loop {
             // Comparing the type arguments of two effects can defer more inclusions.
-            for i in passed.len()..self.deferred.len() {
-                waiting.entry(self.deferred[i].sub.clone()).or_default().push(i);
+            for (i, d) in self.deferred.iter().enumerate().skip(passed.len()) {
+                waiting.entry(d.sub.clone()).or_default().push(i);
                 passed.push(0);
                 due.insert(i);
             }
