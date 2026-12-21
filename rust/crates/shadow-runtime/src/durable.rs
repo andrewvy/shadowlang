@@ -8,9 +8,9 @@
 //! computes the same thing again because it is the same code with the same inputs.
 //!
 //! An effect that ran but wasn't journaled before a crash runs again, so effects in workflows
-//! run at least once. `Email.send` and `Payments.charge` get the idempotency key
-//! `<run id>:<position>` (`EffectHandler::perform_keyed`), so a handler that keeps one sends
-//! and charges once.
+//! run at least once. `Http.send` and `Http.sendAuth` get the idempotency key
+//! `<run id>:<position>` (`EffectHandler::perform_keyed`), which the server sends as the
+//! `Idempotency-Key` header, so an API that keeps keys (Stripe's, most email APIs) acts once.
 //!
 //! A failure is journaled too, with the attempt it happened on, so a workflow that caught it
 //! takes the same path again. After an attempt fails (the run is retried), failures recorded
@@ -185,7 +185,7 @@ impl Runtime {
             return fail("runtime", format!("this workflow performed more than {MAX_ENTRIES} effects; continue it as a new run with what it needs"));
         }
         let key = format!("{}:{pos}", j.run());
-        let keyed = matches!(op, "Email.send" | "Payments.charge").then_some(key.as_str());
+        let keyed = matches!(op, "Http.send" | "Http.sendAuth").then_some(key.as_str());
         let r = live(args, keyed);
         let e = match &r {
             Ok(v) => {

@@ -8193,45 +8193,57 @@
    }
   ],
   [
-   "Email.send",
+   "Http.send",
    {
     "sig": {
      "t": "fn",
      "params": [
       {
-       "t": "Text"
+       "t": "named",
+       "h": "Origin"
       },
       {
-       "t": "Text"
+       "t": "Request"
       }
      ],
      "ret": {
-      "t": "Unit"
+      "t": "Response"
      },
      "eff": [
-      "Email"
+      "Net"
      ]
     }
    }
   ],
   [
-   "Payments.charge",
+   "Http.sendAuth",
    {
     "sig": {
      "t": "fn",
      "params": [
       {
-       "t": "Text"
+       "t": "named",
+       "h": "Origin"
       },
       {
-       "t": "Int"
+       "t": "Request"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
       }
      ],
      "ret": {
-      "t": "Text"
+      "t": "Response"
      },
      "eff": [
-      "Payments"
+      "Net",
+      "Secrets"
      ]
     }
    }
@@ -9919,14 +9931,14 @@
    "Http",
    {
     "reversible": true,
-    "doc": "outbound HTTP reads"
+    "doc": "outbound HTTP reads (Http.send, which changes things elsewhere, performs Net)"
    }
   ],
   [
    "Net",
    {
     "reversible": false,
-    "doc": "raw TCP connections to declared tcp:// origins, for database drivers (data sent cannot be taken back)"
+    "doc": "send data to other machines: requests that change things elsewhere (Http.send to http(s) origins) and raw TCP connections to tcp:// origins, for database drivers (what is sent cannot be taken back)"
    }
   ],
   [
@@ -10032,20 +10044,6 @@
    {
     "reversible": true,
     "doc": "wait for a recipe's output (Derived.of), made once and kept by its key"
-   }
-  ],
-  [
-   "Email",
-   {
-    "reversible": false,
-    "doc": "send email (cannot be undone)"
-   }
-  ],
-  [
-   "Payments",
-   {
-    "reversible": false,
-    "doc": "charge money (cannot be undone)"
    }
   ],
   [

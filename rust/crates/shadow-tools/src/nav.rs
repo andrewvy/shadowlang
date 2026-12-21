@@ -3,7 +3,7 @@
 //!
 //!   find by name        notes.add, "add", "nadd"
 //!   find by type        : Text -> Option<Note>      (like Hoogle / Unison's find)
-//!   find by effect      !Payments                    (who can charge money, and through what)
+//!   find by effect      !Net                         (who can change things elsewhere, and through what)
 //!   find by route       GET /links/42                (what handles this request, in which environment)
 
 use crate::collate::locale_cmp;
@@ -128,7 +128,7 @@ pub enum Query {
 
 /// One search box for everything:
 ///   ": Text -> Option<Note>" or anything with "->"   search by type
-///   "!Payments"                                       search by effect
+///   "!Net"                                            search by effect
 ///   "GET /links/42" or "/links"                       search by route
 ///   anything else                                     search by name
 pub fn parse_query(q: &str) -> Query {
@@ -379,14 +379,16 @@ impl<'a> Navigator<'a> {
             let d = cb.def(hash);
             let Def::Fn(t) = &*d else { continue };
             let Type::Fn { eff: effs, .. } = &t.sig else { continue };
-            if !effs.contains(&eff) {
+            // `Net<stripe>` is `Net` narrowed to one origin: it counts.
+            let has = |es: &[String]| es.iter().any(|e| shadow_lang::core::eff_base(e) == eff);
+            if !has(effs) {
                 continue;
             }
             let mut ops = BTreeSet::new();
             let prefix = format!("{eff}.");
             walk_expr(&t.body, &mut |e| {
                 if let ExprKind::Builtin { name, .. } = &e.k
-                    && name.starts_with(&prefix)
+                    && (name.starts_with(&prefix) || shadow_lang::core::builtin(name).is_some_and(|b| matches!(&b.sig, Type::Fn { eff: es, .. } if has(es))))
                 {
                     ops.insert(name.clone());
                 }
@@ -394,7 +396,7 @@ impl<'a> Navigator<'a> {
             let mut via: Vec<String> = direct_deps(&d)
                 .0
                 .into_iter()
-                .filter(|h| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(TermDef { sig: Type::Fn { eff: e, .. }, .. })) if e.contains(&eff)))
+                .filter(|h| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(TermDef { sig: Type::Fn { eff: e, .. }, .. })) if has(e)))
                 .map(|h| names.term(&h).unwrap_or_else(|| short_hash(&h).to_string()))
                 .collect();
             via.sort_by(|a, b| utf16_cmp(a, b));

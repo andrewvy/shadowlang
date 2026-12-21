@@ -173,7 +173,7 @@ lists each file and the test that reads it.
     shadow serve [env] --db sqlite:app.db  # typed tables in SQLite (or SHADOW_DB)
     shadow gc [env] [--dry-run] [--events 7d] [--files 1d] [--db <url>]
     shadow migrate [env] [--dry-run] [--table <name>] [--one-way]
-    shadow find "Text -> Option<Note>" | "!Payments" | "GET /links/42" | notes.add
+    shadow find "Text -> Option<Note>" | "!Net" | "GET /links/42" | notes.add
     shadow scratch notes.add notes.show --out wb.shd   # or --find <query>, --callers <name>
     shadow save wb.shd
     shadow lib publish acme/text 1.0.0 --registry ../registry   # or SHADOW_REGISTRY

@@ -258,10 +258,13 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // span as `op` (an AST field that leaks into the warning) in the "warnings as JSON" tail of
     // shadow_lint and shadow_edit; this build's do not there.
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
-    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.fetchAuth :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
+    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let newer_codes = Regex::new(r#"(\\n|\n)(S091[1-6]  |unused_import +)[^\\\n"]*"#).unwrap();
     let doc_tool = Regex::new(r#"\{"name":"shadow_doc",.*?\{"name":"shadow_query""#).unwrap();
     let doc_explain = Regex::new(r#"(\\n|\n)(S100[123]  [^\\\n"]*|((stale|missing)_docs|deprecated) +[^\\\n"]*)"#).unwrap();
+    // Email and Payments came out of the runtime after it (they are libraries on Http.send): its
+    // type searches list their builtins, and its lists of effects name them.
+    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge) :[^\\\n"]*"#).unwrap();
     let op = Regex::new(r#",\\"op\\":\{\\"start\\":\{[^}]*\},\\"end\\":\{[^}]*\}\}"#).unwrap();
     lines
         .iter()
@@ -298,6 +301,11 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
             let s = newer_codes.replace_all(&s, "").to_string();
             // Builtins added after it: Text.substring, which `shadow find` by type can list.
             let s = newer_builtins.replace_all(&s, "").to_string();
+            let s = removed_builtins.replace_all(&s, "").to_string();
+            let s = s
+                .replace("Events, Email, Payments, Declassify", "Events, Declassify")
+                .replace("(\\\"!Payments\\\": who performs it", "(\\\"!Net\\\": who performs it")
+                .replace("simulated Email and Payments)", "Http.send answering what it would have sent)");
             // Docs came after it: the shadow_doc tool, its mention in the instructions, and the
             // S1001/S1002 errors and stale_docs/missing_docs lints in the explain index.
             let s = s.replace(" and docs with shadow_doc", "");

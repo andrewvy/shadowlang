@@ -129,6 +129,8 @@ fn picked(_req: Request): Text / {{Secrets}} {{ if Secret.equals(Secret.pick(Sec
 fn resealed(_req: Request): Text / {{Secrets, Seal}} {{ Seal.seal("again", Secrets.get("apiKey")) }}
 fn reveal(_req: Request): Text / {{Secrets, Declassify}} {{ declassify(Secrets.get("apiKey"), "show it") }}
 fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, "/v1/me", Secrets.get("nope")) }}
+fn sendApi(_req: Request): Response / {{Net<api>, Secrets}} {{ Http.sendAuth(api, Request.new("POST", "/v1/charges", "amount=1"), Secrets.get("apiKey")) }}
+fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ Http.sendAuth(other, Request.new("POST", "/steal", "x"), Secrets.get("apiKey")) }}
 "#
         ),
     )
@@ -142,7 +144,7 @@ fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, 
             "create",
             "prod",
             "--grant",
-            "Http,Secrets,Log,Seal",
+            "Http,Net,Secrets,Log,Seal",
             "--route",
             "GET /call=callApi",
             "--route",
@@ -159,6 +161,10 @@ fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, 
             "GET /resealed=resealed",
             "--route",
             "GET /missing=missing",
+            "--route",
+            "GET /send=sendApi",
+            "--route",
+            "GET /sendleak=sendLeak",
         ],
         None,
     );
@@ -222,6 +228,11 @@ fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, 
     assert_eq!(status, 500);
     assert!(!body.contains("sk_live"));
     assert_eq!(get("/signapi").await.0, 500);
+    // Http.sendAuth (a request that changes something, performing Net) follows the same rule.
+    assert_eq!(get("/send").await, (200, "auth=Bearer sk_live_FIRST".to_string()));
+    let (status, body) = get("/sendleak").await;
+    assert_eq!(status, 500);
+    assert!(!body.contains("sk_live"));
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(b"whsec_HOOK").unwrap();
     m.update(b"hello");
     assert_eq!(get("/sign/hello").await, (200, hex::encode(m.finalize().into_bytes())));

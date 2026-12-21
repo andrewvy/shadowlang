@@ -273,11 +273,11 @@ fn layered(): Text / {Db} {
     // Effects that can't be undone can't be wrapped.
     std::fs::write(
         work.join("mail.shd"),
-        "fn quiet(): Unit / {Email} {\n  handle Email.send(\"a@b.example\", \"hi\") with Email { send(_, _) => resume(()) }\n}\n",
+        "origin hook = \"https://hooks.example\"\nfn quiet(): Response / {Net} {\n  handle Http.send(hook, Request.new(\"POST\", \"/x\", \"hi\")) with Net { send(_, _) => resume(Ok(())) }\n}\n",
     )
     .unwrap();
     let out = fails(work, &["edit", "mail.shd"]);
-    assert!(out.contains("`Email` can't be wrapped by a handler"), "{out}");
+    assert!(out.contains("`Net` can't be wrapped by a handler"), "{out}");
     // Only operations with fixed types have clauses.
     std::fs::write(work.join("rows.shd"), "fn rows(): Int / {Db} {\n  handle 1 with Db { rows(t) => resume([]) }\n}\n").unwrap();
     let out = fails(work, &["edit", "rows.shd"]);

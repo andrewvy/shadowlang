@@ -22,9 +22,11 @@ const APP: &str = r#"
 type Account = { owner: Text, balance: Int }
 table accounts: Table<Text, Account>
 
-fn notify(who: Text): Unit / {Email} { Email.send(who, "you were paid") }
+origin hook = "https://hooks.example"
 
-fn pay(): Result<Int, Text> / {Db, Jobs, Email} {
+fn notify(who: Text): Unit / {Net} { Http.send(hook, Request.new("POST", "/paid", who)); }
+
+fn pay(): Result<Int, Text> / {Db, Jobs, Net} {
   catch(fn() => db.atomic(fn() => {
     Table.put(accounts, "ada", Account { owner: "Ada", balance: 100 });
     Jobs.enqueue(notify, "ada");
@@ -37,7 +39,7 @@ fn pay(): Result<Int, Text> / {Db, Jobs, Email} {
 }
 
 // It fails after queueing: nothing is written and no job queued.
-fn payFails(): Result<Int, Text> / {Db, Jobs, Email} {
+fn payFails(): Result<Int, Text> / {Db, Jobs, Net} {
   catch(fn() => db.atomic(fn() => {
     Table.put(accounts, "bob", Account { owner: "Bob", balance: 1 });
     Jobs.enqueue(notify, "bob");
@@ -45,17 +47,17 @@ fn payFails(): Result<Int, Text> / {Db, Jobs, Email} {
   }))
 }
 
-// Email can't be undone: the transaction refuses it.
-fn mailInside(): Result<Int, Text> / {Db, Email} {
+// A request sent elsewhere can't be undone: the transaction refuses it.
+fn mailInside(): Result<Int, Text> / {Db, Net} {
   catch(fn() => db.atomic(fn() => {
     Table.put(accounts, "cy", Account { owner: "Cy", balance: 1 });
-    Email.send("cy", "no");
+    Http.send(hook, Request.new("POST", "/paid", "cy"));
     1
   }))
 }
 
 // Outside a transaction a job is queued as before.
-fn plain(): Unit / {Jobs, Email} { Jobs.enqueue(notify, "dee") }
+fn plain(): Unit / {Jobs, Net} { Jobs.enqueue(notify, "dee") }
 
 fn owners(): List<Text> / {Db} { List.map(Table.rows(accounts), fn(a) => a.owner) }
 "#;
@@ -75,7 +77,7 @@ fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
 
 /// The answer, and the jobs the run queued (by the effect events the runtime records).
 fn call(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap, name: &str, compiled: bool) -> (Result<serde_json::Value, String>, usize) {
-    let granted = HashSet::from(["Db<accounts>".to_string(), "Jobs".to_string(), "Email".to_string()]);
+    let granted = HashSet::from(["Db<accounts>".to_string(), "Jobs".to_string(), "Net".to_string()]);
     let rt = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: Some(granted), fuel: Some(5_000_000) }).compiled(compiled);
     let r = rt.call(&ns[name], vec![]).map(|v| to_json(&v)).map_err(|e| e.message().to_string());
     let jobs = rt.events().iter().filter(|e| e.op.starts_with("Jobs.")).count();
@@ -122,7 +124,7 @@ fn jobs_in_the_transaction(url: String, compiled: bool) {
         assert_eq!(c("payFails"), (Ok(serde_json::json!({"$": "ctor", "c": "Err", "a": ["no"]})), 0));
         assert_eq!(tables.queued_jobs(10).unwrap().len(), 3);
         let (r, _) = c("mailInside");
-        assert!(r.as_ref().is_err_and(|e| e.contains("Email.send ran inside a transaction")), "{r:?}");
+        assert!(r.as_ref().is_err_and(|e| e.contains("Http.send ran inside a transaction")), "{r:?}");
         assert_eq!(c("owners").0, Ok(serde_json::json!(["Ada"])));
 
         for (id, _) in &queued {

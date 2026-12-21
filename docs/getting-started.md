@@ -472,7 +472,7 @@ test notesRoundTrip {
 - Dotted names like `notes.add` are just names. They group related code; there are no modules to import.
 - Tests may use any effect. They run against fake, in-memory handlers, so `notesRoundTrip` never touches a real database. `shadow run` uses the same fakes.
 
-The built-in effects are listed below. The last column says whether an effect can be taken back once it has happened: a bad database write can be corrected, but a sent email can't be unsent. Effects that can't be undone get extra checks before they ship (section 10).
+The built-in effects are listed below. The last column says whether an effect can be taken back once it has happened: a bad database write can be corrected, but a request that sent an email or charged a card can't be unsent. Effects that can't be undone get extra checks before they ship (section 10).
 
 | Effect | Operations | Can it be undone? |
 | --- | --- | --- |
@@ -488,8 +488,10 @@ The built-in effects are listed below. The last column says whether an effect ca
 | `Secrets` | `Secrets.get`, `Http.fetchAuth`, `Secrets.hmacSha256`, `Secrets.matches` (API keys sealed to the environment, used without reading them) | Yes |
 | `Events` | `Events.publish` | Yes |
 | `Jobs` | `Jobs.enqueue` and friends (work that runs after the request, section 9) | Yes |
-| `Email` | `Email.send` | **No** |
-| `Payments` | `Payments.charge` | **No** |
+| `Net` | `Http.send`, `Http.sendAuth` (requests that change something elsewhere), `Net.connect` and friends (raw connections, for database drivers) | **No** |
+| `Declassify` | `declassify` (reading the value inside a secret) | **No** |
+
+There is no built-in `Email` or `Payments`. Sending email or charging a card is a call to some provider's API, so it is a library: an effect such as `Email` that says *what* the code needs, and a handler per provider that says *how*, built on `Http.send` (section 12, *Email, payments and other services*).
 
 Why go to this trouble? Because effects double as **permissions**. An environment such as `prod` grants a set of effects, and code that needs more simply can't be shipped there without a human saying yes. You'll see this in section 10.
 
@@ -1589,16 +1591,24 @@ A job runs once, start to finish. Some work has to wait in the middle: send a we
 ```shadow
 fn onboarding.activated(): Signal<Bool> { Signal.called("activated") }
 
-fn onboarding.run(id: Text): Unit / {Db, Email, Durable} {
-  Email.send(id, "Welcome!");
+origin mail = "https://mail.example"
+
+type Mail = { to: Text, text: Text }
+
+fn onboarding.mail(to: Text, text: Text): Unit / {Net<mail>, Secrets} {
+  Http.sendAuth(mail, Request.new("POST", "/v1/messages", Json.encode(Mail { to, text })), Secrets.get("mailKey"));
+}
+
+fn onboarding.run(id: Text): Unit / {Net<mail>, Secrets, Durable} {
+  onboarding.mail(id, "Welcome!");
   Durable.sleep(3 * 24 * 3600 * 1000);
   match Durable.wait(onboarding.activated(), 7 * 24 * 3600 * 1000) {
-    Some(true) => Email.send(id, "Glad you're here"),
-    _ => Email.send(id, "Still want to try it?"),
+    Some(true) => onboarding.mail(id, "Glad you're here"),
+    _ => onboarding.mail(id, "Still want to try it?"),
   }
 }
 
-fn onboarding.start(id: Text, body: Text): Response / {Db, Email, Workflows} {
+fn onboarding.start(id: Text, body: Text): Response / {Net<mail>, Secrets, Workflows} {
   Response.created(Workflows.start(onboarding.run, id))
 }
 
@@ -1610,7 +1620,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 - **Starting one.** `Workflows.start(f, x)` starts `f(x)` and returns the run's id. Like a job, `f` must be a top-level function of one argument, `x` must be plain data, and the workflow's effects count as the caller's, so the environment must grant them. A new workspace's `dev` doesn't grant `Workflows` yet: `shadow env show dev` lists what it grants, and `shadow env set dev --grant` with that list plus `Workflows` adds it.
 - **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is a name with a type: `Signal.called("activated")` in a definition whose type says what it carries (`Signal<Bool>` here), so the sender and the waiter agree. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended.
 - **Only workflows have `Durable`.** No environment grants it, so a route or a job that sleeps is refused at promote.
-- **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Email.send` and `Payments.charge` get a key per call, and the same call made twice sends once.
+- **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Http.send` and `Http.sendAuth` carry an `Idempotency-Key` header that is the same when a call runs again: an API that honours it, as Stripe and most email services do, acts once.
 - **Doing things at once.** Inside a workflow, `Durable.all(fs)` is `Task.all` where one branch can sleep or wait without stopping the others. `Task.race` and `Task.timeout` are refused there, since which branch wins depends on timing; use `Durable.wait` with a time limit instead.
 - **A run keeps its code.** A workflow that started stays on the version of the function it started with, even after promotes and rollbacks, so the record of what it did always matches the code that reads it. Runs started after a promote use the new code. A run still obeys the environment's grants as they are now.
 - **Failures are retried** like jobs: up to 5 attempts, with growing waits in between. `shadow workflows [env]` lists the runs that haven't ended and what each is waiting for, and `shadow workflows cancel <env> <run>` stops one.
@@ -1626,43 +1636,46 @@ Shadowlang doesn't record or replay production traffic. For logs, metrics and re
 
 ### Approvals: "should this code be allowed to do that?"
 
-Now suppose a helper agent decides `notes.add` should email you about every new note. It saves this as `notes-email.shd`:
+Now suppose a helper agent decides `notes.add` should post every new note to your team's chat. It saves this as `notes-chat.shd`:
 
 ```shadow
-fn notes.add(id: Text, body: Text): Text / {Db, Log, Email} {
+origin chat = "https://chat.example"
+
+fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<chat>} {
   Db.put("note:" ++ id, body);
   Log.info("saved note " ++ id);
-  Email.send("me@example.com", "New note: " ++ body);
+  Http.send(chat, Request.new("POST", "/hooks/notes", "New note: " ++ body));
   "saved " ++ id
 }
 ```
 
 ```sh
-shadow edit notes-email.shd --as agent:helper --intent "email me new notes"
+shadow edit notes-chat.shd --as agent:helper --intent "post new notes to chat"
 shadow promote prod --as agent:helper
 ```
 
 ```
-patch #b280311b35  #213bdc1126 -> #771b1650f4
-  ~ notes.add  #604fe26580 -> #a5fe67f1da
-  ↻ notesRoundTrip  #0265932792 -> #b6f0f41770  (dependency changed)
-  ! todo notes.addTwice still uses the old version: undeclared effect `Email` in `notes.addTwice`
-promote prod: #e99a7e9e2d -> #771b1650f4
+patch #183d57fdfc  #213bdc1126 -> #9a365652e8
+  + chat  #d6da29ebca
+  ~ notes.add  #604fe26580 -> #71b8283156
+  ↻ notesRoundTrip  #0265932792 -> #40c273136d  (dependency changed)
+  ! todo notes.addTwice still uses the old version: undeclared effect `Net<chat>` in `notes.addTwice`
+promote prod: #e99a7e9e2d -> #9a365652e8
   ...
-  effects POST /notes/:id: {Db, Email, Log}  (+Email)
-  irreversible effects reachable: Email
+  effects POST /notes/:id: {Db, Log, Net<https://chat.example>}  (+Net<https://chat.example>)
+  irreversible effects reachable: Net<https://chat.example>
   BLOCKED (1):
-    - POST /notes/:id needs Email, which prod does not grant
-      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Email` (`shadow env show prod` lists the current grants)
-      or: remove the Email call from the code behind POST /notes/:id
+    - POST /notes/:id needs Net<https://chat.example>, which prod does not grant
+      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Net<https://chat.example>` (`shadow env show prod` lists the current grants)
+      or: remove the Net<https://chat.example> call from the code behind POST /notes/:id
 ```
 
 Two things happened:
 
-1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so emailing can't sneak in through a caller that never asked for it.
-2. **`prod` doesn't grant `Email`**, and `Email` can't be undone once it's sent.
+1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so posting can't sneak in through a caller that never asked for it.
+2. **`prod` doesn't grant `Net<https://chat.example>`**, and a request that has been sent can't be taken back.
 
-Here is the uncomfortable part. On this store nothing stops the agent from running `shadow env set prod --grant Db,Log,Email` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
+Here is the uncomfortable part. On this store nothing stops the agent from running `shadow env set prod --grant 'Db,Log,Net<https://chat.example>'` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
 
 So a **strict** environment asks for something an agent can't produce: a person touching their own security key, or approving with a passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
 
@@ -1743,7 +1756,7 @@ Type the code your terminal shows, never one from a message or a link: the code 
 - **Your organizations** (`/<org>`): its projects, a form for a new one, and members with their roles, join dates and invite links.
 - **A project** (`/<org>/<project>`): an overview with its environments and a summary of its code. **Environments** lists each version an environment ran and who approved it, with a **Roll back to this** button. **Promotions** shows each change waiting for approval with the same evidence `shadow approve` prints, rebuilt when you open it, and an **Approve with passkey** button. **Tokens** lists the tokens agents, CI and app servers use, and revokes them. **Trust** is the signed log of who can approve.
 - **Code** (`/<org>/<project>/code`): every name by kind, and for one definition its source, versions, history, the environments that serve it, what it uses and what uses it, its tests and its routes. Add `?at=` with a branch, `env:prod` or a hash to see another state.
-- **Search** (`/search`, once signed in) looks through your projects' code the way `shadow find` does: by name, by type (`: Text -> Int`), by effect (`!Email`) or by route (`GET /notes`).
+- **Search** (`/search`, once signed in) looks through your projects' code the way `shadow find` does: by name, by type (`: Text -> Int`), by effect (`!Net`) or by route (`GET /notes`).
 
 Most pages also print the command that does the same thing from a terminal. Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
 
@@ -1761,11 +1774,11 @@ trust entry 1 (env) is in the log
 Now try the agent's change again:
 
 ```sh
-shadow env set prod --grant Db,Log,Email --as agent:helper
+shadow env set prod --grant 'Db,Log,Net<https://chat.example>' --as agent:helper
 ```
 
 ```
-prod needs 1 human approval(s) for this change (grants widen: +Email). Request req_4465e5ba8bfe5bb2 is waiting.
+prod needs 1 human approval(s) for this change (grants widen: +Net<https://chat.example>). Request req_4465e5ba8bfe5bb2 is waiting.
 
 A person approves it on their own device, with their security key or passkey:
   shadow approve req_4465e5ba8bfe5bb2 --env prod
@@ -1786,8 +1799,8 @@ PROMOTE prod: #e99a7e9e2d -> #4422946494   request req_55cd3cc0ad29b776
 needs 1 human approval(s)
 
 What changes for the outside world
-  ! POST /notes/:id gains {Email}  (now {Db, Email, Log})
-  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)
+  ! POST /notes/:id gains {Net<https://chat.example>}  (now {Db, Log, Net<https://chat.example>})
+  ! irreversible effects reachable: Net<https://chat.example>  (these cannot be undone by a rollback)
 
 Checks (run just now, not taken from a cache)
   tests: 4/4 pass
@@ -1796,10 +1809,10 @@ Code: 0 added, 2 changed, 0 removed
   ~ notes.add
   ~ notesRoundTrip
 
-Why it is needed: effects widen: POST /notes/:id +{Email}
+Why it is needed: effects widen: POST /notes/:id +{Net<https://chat.example>}
 
 Asked for by agent:helper (key SHA256:NdQMyRkRaYaMpiSfq1HykI1VzkHFnHaorHmbDnY+SOs). Their own words follow; Shadowlang did not check them:
-  agent:helper: "email me new notes"
+  agent:helper: "post new notes to chat"
 
 approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE, valid until 2026-12-19T05:04:56Z. Finish with: shadow promote prod
 ```
@@ -1807,7 +1820,7 @@ approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvv
 Once you've approved, anyone can finish, the agent included, because the approval is what counts:
 
 ```sh
-shadow env set prod --grant Db,Log,Email --as agent:helper
+shadow env set prod --grant 'Db,Log,Net<https://chat.example>' --as agent:helper
 shadow promote prod --as agent:helper     # waits again: you approve it the same way
 shadow promote prod --as agent:helper
 ```
@@ -1822,11 +1835,11 @@ What makes this hold:
 - **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
-- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach `Email` or `Payments` needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
+- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
 
 For real protection, run the service where the agent's files aren't: another machine, a container, or a separate user account. `shadow hub serve --dir <path>` serves a store anywhere, `--public-url` and `--tls-cert`/`--tls-key` put it behind HTTPS, and `shadow hub token <principal> --scopes runtime` makes a read-only token for a machine that only runs code.
 
-Two more rules worth knowing: environments whose name starts with `sandbox` can never be granted `Email` or `Payments`, and on `prod` a promote is blocked while any typed hole is reachable from a route.
+Two more rules worth knowing: environments whose name starts with `sandbox` can never be granted an effect that can't be undone, and on `prod` a promote is blocked while any typed hole is reachable from a route.
 
 `shadow check prod` gathers all of this evidence without moving anything. It's a good habit before a promote.
 
@@ -1839,7 +1852,7 @@ shadow env set prod --route "GET /stats=notes.count" --as agent:helper
 ```
 
 ```
-updated prod: grants {Db, Log, Email}
+updated prod: grants {Db, Log, Net<https://chat.example>}
 staged route changes (live at the next promote, which needs a human's approval): +GET /stats
 ```
 
@@ -2068,9 +2081,43 @@ fn countingReads<a, e>(f: fn() -> a / {Db, e}): a / {Db, Log, e} {
 }
 ```
 
-Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Email`, `Payments` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send an email really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through.
+Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through.
 
 [`examples/tutorial/16-effects.shd`](../examples/tutorial/16-effects.shd) goes further, from basic to advanced: swapping a table-backed handler for a fake in tests (dependency injection), fakes that record the emails they would have sent, handlers that stop early, a cache stacked on top of another handler, generic effects, and picking a handler from the server's settings.
+
+### Email, payments and other services: effects from libraries
+
+Shadowlang has no built-in `Email` or `Payments`. A service like that is an effect anyone can declare, plus a handler per provider. The effect is what the rest of your code sees, so changing provider, or using a fake in tests, touches one function:
+
+```shadow
+effect Email {
+  fn send(to: Text, subject: Text, text: Text): Unit
+}
+
+fn users.welcome(to: Text): Unit / {Email} {
+  Email.send(to, "Welcome", "Glad you're here.")
+}
+
+origin resend = "https://api.resend.com"
+
+type ResendMail = { from: Text, to: Text, subject: Text, text: Text }
+
+// One provider: Resend's API, with the key sealed to the environment.
+fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<resend>, Secrets, e} {
+  handle f() with Email {
+    send(to, subject, text) => {
+      let mail = ResendMail { from: "hello@example.com", to, subject, text };
+      let req = Request.new("POST", "/emails", Json.encode(mail)) |> Request.withHeader("content-type", "application/json");
+      Http.sendAuth(resend, req, Secrets.get("resendKey"));
+      resume(())
+    },
+  }
+}
+```
+
+`Http.send(origin, request)` sends a request the program built and gives back the answer; `Http.sendAuth` adds a secret as `Authorization: Bearer`, and only if the secret is for that origin, so the code never reads the key. Both perform `Net<origin>`, which can't be undone, so the environment has to grant it, promoting code that newly reaches it needs a person's approval on a strict environment, a transaction refuses it, and in a workflow it carries an `Idempotency-Key`. A route that sends a welcome mail is `email.viaResend(fn() => users.welcome(to))`; a test handles `Email` with a fake that records what it would have sent instead. In tests, `Http.send` itself sends nothing and answers, as JSON, the request it would have sent.
+
+Libraries like this, with an effect and providers for the usual services, are meant to be published like any other (section 13).
 
 ### Effects narrowed to one table or one website
 
@@ -2438,7 +2485,7 @@ Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` fo
 | Passkeys and crypto | The shadowlang/passkeys library checks passkey sign-up and sign-in (WebAuthn), and refuses a passkey that did not verify the user; `std.Crypto` has digests, HMAC and signature checks over the `Crypto.*` builtins |
 | Json | `Json.parse`, `Json.encode(value)`, `Json.from(value)`, `Json.get(j, key)`, `Json.at(j, i)`, `Json.text`, `Json.int`, `Json.bool`, `Json.list`, `Json.keys`, `Json.isNull`, `Json.decode(j)` (into the record the caller wants, `Result<a, HttpError>`) |
 | Table (effect `Db`) | `Table.get`, `.getMany(t, keys)` (a list of `Option`s, in the keys' order), `.put`, `.insert` (create only, returns `Bool`), `.delete`, `.keys`, `.rows`, `.count`, `.update(t, key, fn)` (retries on conflict), `.swap(t, key, expected, next)` |
-| Effects | `Db.get/put/delete/keys`, `Http.get`, `Http.fetch(origin, path)` (fails after 30 s with no answer), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Email.send`, `Payments.charge` |
+| Effects | `Db.get/put/delete/keys`, `Http.get`, `Http.fetch(origin, path)` (fails after 30 s with no answer), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Http.send(origin, req)` and `Http.sendAuth(origin, req, secret)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB; redirects are answered, not followed) |
 | Traits and data | `Eq.eq`, `Order.compare`, `Hash.hash`, `Show.show`, `List.sort`, `List.contains`, `List.dedup`, `List.max`, `List.min`, `Secret.wrap`, `Secret.pick(s, name)`, `Secret.equals(s, text)`, `Secret.map(s, f)` (effect `Declassify`), `declassify(s, "reason")` and `asPublic(x, "reason")` (effect `Declassify`) |
 
 ### Commands
@@ -2474,7 +2521,7 @@ Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it gra
 
 ### Limits of the prototype
 
-A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` (like the other derived traits) doesn't use the `impl`s of types inside the record, and reports only the first field that doesn't fit. Libraries can't hold tables, and there's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables kept in the store migrate rows lazily as they are read (or all at once with `shadow migrate`); tables in SQLite migrate on swap. Tables have no indexes yet. A table's key type can't change. Outside `db.atomic`, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. `Email` and `Payments` are simulated: they write to an outbox in the store instead of sending anything. The [README](../README.md) has the full list.
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` (like the other derived traits) doesn't use the `impl`s of types inside the record, and reports only the first field that doesn't fit. Libraries can't hold tables, and there's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables kept in the store migrate rows lazily as they are read (or all at once with `shadow migrate`); tables in SQLite migrate on swap. Tables have no indexes yet. A table's key type can't change. Outside `db.atomic`, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. The [README](../README.md) has the full list.
 
 ### Coming soon
 

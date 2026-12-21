@@ -68,6 +68,17 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0330, S0402 and S0403 named `Email` and `Payments` as examples of granted effects;
+        // they are libraries now (on `Http.send`), so the texts name `Net` or `Db` instead.
+        if ["S0330", "S0402", "S0403"].iter().any(|c| e[0] == *c) {
+            let want = e[1].as_str().unwrap_or_default();
+            let got = got.unwrap_or_default();
+            let title = want.split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || got.contains("Email") || got.contains("Payments") || got == want {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         if got.as_deref() != e[1].as_str() {
             bad.push(format!("explain {}: want {:?} got {got:?}", e[0], e[1]));
         }

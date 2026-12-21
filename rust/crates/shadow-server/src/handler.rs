@@ -163,7 +163,7 @@ impl LiveHandler {
         }
     }
 
-    /// The `Secrets` operations, and `Http.fetchAuth`'s request. An environment secret's value
+    /// The `Secrets` operations, and `Http.fetchAuth`'s request (`Http.sendAuth`'s is in [LiveHandler::send]). An environment secret's value
     /// is used here and only for what it allows; a `Secret` the program holds itself (one it
     /// wrapped or opened with `Seal`) goes wherever the program sends it.
     fn secret_op(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
@@ -274,13 +274,37 @@ impl LiveHandler {
 /// How long an `Http.fetch` waits for the whole answer before it fails (a shorter wait: `Task.timeout`).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 impl LiveHandler {
-    /// An email or a charge, kept in the outbox under `id` (create-only: the same id twice is one).
-    fn outbox(&self, op: &str, args: &[Value], id: String) -> Result<Value, Error> {
-        let body = serde_json::json!({ "op": op, "args": args.iter().map(to_json).collect::<Vec<_>>() }).to_string();
-        let store = self.store.clone();
-        let key = format!("outbox/{}/{id}", self.env);
-        co_await(async move { store.put_if_absent(&key, &body).await }).map_err(store_err)?;
-        Ok(if op == "Payments.charge" { Value::text(format!("ch_{id}")) } else { Value::Unit })
+    /// `Http.send` and `Http.sendAuth`: [origin, request] and for sendAuth the secret, sent as
+    /// `Authorization: Bearer` only if it is for this origin. A workflow's call carries its key
+    /// as `Idempotency-Key` (unless the program set one), the same when it runs again after a crash.
+    fn send(&self, op: &str, args: &[Value], key: Option<&str>) -> Result<Value, Error> {
+        let mut f = crate::forward::request_of(&args[..args.len().min(2)]);
+        let origin = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let mut auth = None;
+        if op == "Http.sendAuth" {
+            let secret = args.get(2);
+            let name = secret.and_then(Value::env_secret_name).map(str::to_string);
+            let value = match secret {
+                Some(_) if name.is_some() => {
+                    let set = self.secrets.read().unwrap().clone();
+                    set.use_for(name.as_deref().unwrap_or_default(), &origin).map(<[u8]>::to_vec).map_err(|r| rt_error("denied", r.to_string()))?
+                }
+                Some(Value::Secret(x)) => x.as_str().unwrap_or_default().as_bytes().to_vec(),
+                _ => return Err(rt_error("runtime", "Http.sendAuth takes a Secret<Text>")),
+            };
+            f.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            auth = Some((value, name));
+        }
+        if let Some(k) = key
+            && !f.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case("idempotency-key"))
+        {
+            f.headers.push(("idempotency-key".into(), k.to_string()));
+        }
+        let client = self.http_auth.clone();
+        let shown = auth.as_ref().map(|(_, n)| format!(" with secret {}", n.as_deref().unwrap_or("(the program's own)"))).unwrap_or_default();
+        co_await(async move { crate::forward::send(&client, f, auth.map(|(v, _)| v)).await })
+            // The error never carries the request's headers or body.
+            .map_err(|e| rt_error("runtime", format!("{op}{shown} failed: {e}")))
     }
 }
 
@@ -289,10 +313,8 @@ impl EffectHandler for LiveHandler {
         self.sql.is_some()
     }
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
-        if matches!(op, "Email.send" | "Payments.charge") {
-            // A workflow's call made again after a crash has the same key: the outbox keeps one.
-            let id: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '-' }).collect();
-            return self.outbox(op, args, id);
+        if matches!(op, "Http.send" | "Http.sendAuth") {
+            return self.send(op, args, Some(key));
         }
         self.perform(op, args)
     }
@@ -557,7 +579,7 @@ impl EffectHandler for LiveHandler {
                 let r = co_await(async move { enqueue(store.as_ref(), &env, &entry).await }).map_err(store_err)?;
                 Ok(if op == "Jobs.enqueueOnce" { Value::Bool(r.is_some()) } else { Value::Unit })
             }
-            "Email.send" | "Payments.charge" => self.outbox(op, args, format!("{}-{}", now_ms(), rand36())),
+            "Http.send" | "Http.sendAuth" => self.send(op, args, None),
             "Workflows.start" => {
                 use shadow_runtime::background::{FlowStart, MAX_JOB_ARG, start_flow};
                 let h = match args.first() {

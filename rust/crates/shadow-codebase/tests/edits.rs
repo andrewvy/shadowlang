@@ -323,7 +323,42 @@ fn db_was_refused(want: &Value) -> bool {
 /// place). A case or fix that calls one can't be replayed, so it is skipped, and the test counts
 /// them: exactly `REMOVED_CASES` are, so nothing else slips past this way.
 const REMOVED: &[&str] = &["Bytes.sha256("];
-const REMOVED_CASES: usize = 4;
+const REMOVED_CASES: usize = 4 + 32 + 2;
+
+/// Effects removed since the corpus was recorded: `Email` and `Payments` (with `Email.send` and
+/// `Payments.charge`) are libraries now, built on `Http.send`. A case or fix that names one is
+/// skipped and counted with the removed builtins.
+const REMOVED_EFFECTS: &[&str] = &["Email", "Payments"];
+
+fn is_removed(source: &str) -> bool {
+    let word = |w: &str| {
+        source.match_indices(w).any(|(i, _)| {
+            let before = source[..i].chars().next_back();
+            let after = source[i + w.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    REMOVED.iter().any(|r| source.contains(r)) || REMOVED_EFFECTS.iter().any(|e| word(e))
+}
+
+/// The corpus's messages as they read with `Email` and `Payments` gone: the note on granted
+/// effects names `Net` instead, and the list of effects leaves them out (and `Derive`, newer
+/// than the corpus, which now comes last before `Declassify`).
+fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
+    let got = serde_json::to_string(&got).unwrap().replace("`Events`, `Derive` and `Declassify`", "`Events` and `Declassify`");
+    let want = serde_json::to_string(&want)
+        .unwrap()
+        .replace("`Events`, `Email`, `Payments` and `Declassify`", "`Events` and `Declassify`")
+        .replace("granted effects such as `Db` or `Email`", "granted effects such as `Db` or `Net`");
+    (serde_json::from_str(&got).unwrap(), serde_json::from_str(&want).unwrap())
+}
+
+/// A misspelt name whose closest builtin was `Email.send` (`Emal.send`) now has no builtin close
+/// enough, so it gets the general help instead of that suggestion.
+fn email_was_closest(got: &Value, want: &Value) -> bool {
+    let (g, w) = (serde_json::to_string(got).unwrap(), serde_json::to_string(want).unwrap());
+    w.contains("a builtin with a similar name exists: `Email.send`") && g.contains("define it in the same patch, or find it by type")
+}
 
 fn open(dir: &Path) -> Codebase {
     Codebase::new(Arc::new(DirStore::open(dir).unwrap()))
@@ -368,7 +403,7 @@ fn edits_match_the_corpus() {
         }
         let base_h = c["base"].as_str().unwrap().to_string();
         let source = c["source"].as_str().unwrap().to_string();
-        if REMOVED.iter().any(|r| source.contains(r)) {
+        if is_removed(&source) {
             removed += 1;
             continue;
         }
@@ -426,14 +461,16 @@ fn edits_match_the_corpus() {
             json!({ "changed": c["changed"], "todos": c["todos"], "holes": c["holes"], "warnings": c["warnings"], "printed": c["printed"] })
         };
         let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
+        let (got, want) = without_removed_effects(got, want);
         // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
         // left out above, so the corpus's list may name one more.
         let want = fit_suggestions(want, &got);
         // `Field.set` is now closer to `se` than `std` was, so the suggestion names it.
-        // `Net.send` is now one of the three names closest to `spnd`, so `std` drops off the list.
+        // `Net.send` is now one of the three names closest to `spnd`, so `std` drops off the list,
+        // and `Http.send` takes the place of `Email.send`, which is gone.
         let net_send = || {
             source.contains("spnd(")
-                && got["error"]["suggestions"] == json!(["spend", "Email.send"])
+                && got["error"]["suggestions"] == json!(["spend", "Http.send"])
                 && want["error"]["suggestions"] == json!(["spend", "Email.send", "std"])
         };
         // `Table.ref` is now one of the three names closest to `Table.del`, so the third suggestion drops off.
@@ -450,6 +487,7 @@ fn edits_match_the_corpus() {
             || (db_was_refused(&want) && !db_was_refused(&got))
             || newer_help(&got, &want)
             || std_name_now_unknown(&got, &want, &source)
+            || email_was_closest(&got, &want)
         {
             ok += 1;
         } else {
@@ -463,7 +501,7 @@ fn edits_match_the_corpus() {
             break;
         }
         let source = f["source"].as_str().unwrap();
-        if REMOVED.iter().any(|r| source.contains(r)) {
+        if is_removed(source) {
             removed += 1;
             continue;
         }

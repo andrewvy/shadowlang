@@ -99,7 +99,7 @@ async fn language_server_definition_references_hover_search_diagnostics_and_guar
     // Workspace symbols: the same one search box.
     let by_type = c.request("workspace/symbol", json!({ "query": ": Text -> Option<Note>" })).await;
     assert_eq!(by_type[0]["name"], "notes.get");
-    let by_effect = c.request("workspace/symbol", json!({ "query": "!Payments" })).await;
+    let by_effect = c.request("workspace/symbol", json!({ "query": "!Net" })).await;
     assert_eq!(by_effect.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["billing.charge", "shop.checkout"]);
     let by_route = c.request("shadow/find", json!({ "query": "GET /notes/1" })).await;
     assert_eq!(by_route["items"][0]["name"], "notes.show");
@@ -175,9 +175,9 @@ async fn language_server_definition_references_hover_search_diagnostics_and_guar
     assert_eq!(ws.envs.cb.log("main", 1).await.unwrap()[0].patch.author, "human:spring");
 
     // A workbench from a query, ready to edit.
-    let wb = c.request("shadow/workbench", json!({ "query": "!Payments" })).await;
-    assert!(re(r"// calls Payments\.charge\n//@ billing\.charge sh1_").is_match(wb["text"].as_str().unwrap()), "{wb}");
-    assert_eq!(wb["suggestedName"], "Payments.shd");
+    let wb = c.request("shadow/workbench", json!({ "query": "!Net" })).await;
+    assert!(re(r"// calls Http\.send\n//@ billing\.charge sh1_").is_match(wb["text"].as_str().unwrap()), "{wb}");
+    assert_eq!(wb["suggestedName"], "Net.shd");
 
     // A workbench file on disk saves through the same path, and its markers move.
     let file_uri = "file:///tmp/work/greet.shd";
@@ -298,7 +298,7 @@ async fn controls_branches_environments_promotion_rollback_tests_and_runs_body()
     assert_eq!(call!("shadow/promote", json!({ "env": "staging", "from": "main" })).unwrap()["status"], "promoted");
     let staging_ns = |v: &Value| v.as_array().unwrap().iter().find(|e| e["env"] == "staging").unwrap()["ns"].clone();
     let first = staging_ns(&call!("shadow/envs").unwrap());
-    call!("shadow/env/create", json!({ "env": "prod", "grants": ["Db", "Log", "Payments"], "routes": { "GET /notes/:id": "notes.view" } })).unwrap();
+    call!("shadow/env/create", json!({ "env": "prod", "grants": ["Db", "Log", "Net"], "routes": { "GET /notes/:id": "notes.view" } })).unwrap();
     assert_eq!(call!("shadow/promote", json!({ "env": "prod", "from": "main" })).unwrap()["status"], "promoted");
     edit(&mut ws, "fn notes.view(id: Text): Text / {Db, Log} {\n  Log.info(\"view \" ++ id);\n  match notes.get(id) {\n    Some(n) => n.body,\n    None => \"no note \" ++ id,\n  }\n}", "agent:bot", "log note views").await;
     let e = call!("shadow/promote", json!({ "env": "prod", "from": "main", "approve": true })).unwrap_err();

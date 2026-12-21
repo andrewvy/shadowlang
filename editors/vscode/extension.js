@@ -222,7 +222,7 @@ async function openWorkbench(wb) {
 async function findCode() {
   /** @type {vscode.QuickPick<FindItem>} */
   const qp = vscode.window.createQuickPick();
-  qp.placeholder = 'A name, ": Text -> Option<Note>" (by type), "!Payments" (by effect), or "GET /notes/42" (by route)';
+  qp.placeholder = 'A name, ": Text -> Option<Note>" (by type), "!Net" (by effect), or "GET /notes/42" (by route)';
   qp.matchOnDescription = true;
   qp.buttons = [{ iconPath: new vscode.ThemeIcon("files"), tooltip: "Open everything found in one workbench" }];
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -496,7 +496,7 @@ function shortHash(h) {
 
 async function workbenchCommand() {
   const value = await vscode.window.showInputBox({
-    prompt: "Definitions to pull in (space separated), or a query: : Text -> Int, !Payments, GET /notes/1",
+    prompt: "Definitions to pull in (space separated), or a query: : Text -> Int, !Net, GET /notes/1",
     placeHolder: "notes.add notes.get",
   });
   if (!value?.trim()) return;
@@ -672,9 +672,9 @@ async function editGrants(node) {
   /** @type {any[]} */
   const es = await req("shadow/envs", {});
   const cur = es.find((e) => e.env === env);
-  const all = ["Db", "Http", "Clock", "Random", "Log", "Email", "Payments"];
+  const all = ["Db", "Http", "Net", "Clock", "Random", "Log", "Secrets", "Declassify"];
   const picks = await vscode.window.showQuickPick(
-    all.map((g) => ({ label: g, picked: cur?.grants.includes(g), description: g === "Email" || g === "Payments" ? "irreversible" : "" })),
+    all.map((g) => ({ label: g, picked: cur?.grants.includes(g), description: g === "Net" || g === "Declassify" ? "irreversible" : "" })),
     { canPickMany: true, placeHolder: `Effects ${env} may perform` },
   );
   if (picks) await act("shadow/env/set", { env, grants: picks.map((p) => p.label) });

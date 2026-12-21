@@ -14,17 +14,19 @@ use std::sync::{Arc, Mutex};
 const SRC: &str = r#"
 fn w.approved(): Signal<Bool> { Signal.called("approved") }
 
-fn w.onboard(id: Text): Text / {Db, Email, Durable} {
+origin mail = "https://mail.example"
+
+fn w.onboard(id: Text): Text / {Db, Net<mail>, Durable} {
   Db.put("step", "1");
-  Email.send(id, "welcome");
+  Http.send(mail, Request.new("POST", "/welcome", id));
   Durable.sleep(1000);
   match Durable.wait(w.approved(), 5000) {
     Some(true) => {
-      Email.send(id, "activated");
+      Http.send(mail, Request.new("POST", "/activated", id));
       "activated"
     },
     _ => {
-      Email.send(id, "reminder");
+      Http.send(mail, Request.new("POST", "/reminder", id));
       "reminded"
     },
   }
@@ -124,7 +126,12 @@ impl EffectHandler for Counting {
         if op == "Db.get" && a0 == "flaky" && std::mem::replace(&mut *self.fail_flaky.lock().unwrap(), false) {
             return Err(shadow_runtime::eval::rt_error("store", "the store did not answer"));
         }
-        self.log.lock().unwrap().push(format!("{op} {}", args.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")));
+        // A request shows as its path and body.
+        let shown = |v: &Value| match v.field("path") {
+            Some(p) => format!("{} {}", p.as_str().unwrap_or_default(), v.field("body").and_then(|b| b.as_str()).unwrap_or_default()),
+            None => v.as_str().unwrap_or_default().to_string(),
+        };
+        self.log.lock().unwrap().push(format!("{op} {}", args.iter().map(shown).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")));
         self.inner.perform(op, args)
     }
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
@@ -148,7 +155,7 @@ fn run(f: &Fixture, h: &Arc<Counting>, j: &Arc<Mem>, name: &str, args: Vec<Value
     let (defs, h, j, hash) = (f.defs.clone(), h.clone(), j.clone(), f.ns[name].clone());
     let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
-    let granted: HashSet<String> = ["Db", "Email"].iter().map(|s| s.to_string()).collect();
+    let granted: HashSet<String> = ["Db", "Net"].iter().map(|s| s.to_string()).collect();
     local
         .block_on(
             &tokio,
@@ -179,7 +186,7 @@ fn a_workflow_replays_its_journal_then_sleeps_waits_and_finishes() {
     // First run: two effects, then the sleep suspends it until 1000.
     let Out::Suspended(s) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should sleep") };
     assert_eq!(s, Suspended { until: Some(1000), waits: vec![] });
-    assert_eq!(log(&h), vec!["Db.put step 1", "Email.send ann@example.com welcome"]);
+    assert_eq!(log(&h), vec!["Db.put step 1", "Http.send https://mail.example /welcome ann@example.com"]);
 
     // Woken early: everything before the sleep comes from the journal; nothing runs again.
     j.now.store(500, Ordering::SeqCst);
@@ -196,8 +203,8 @@ fn a_workflow_replays_its_journal_then_sleeps_waits_and_finishes() {
     j.now.store(1200, Ordering::SeqCst);
     let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
     assert_eq!(v, r#""activated""#);
-    assert_eq!(log(&h), vec!["Email.send ann@example.com activated"]);
-    // Email gets an idempotency key: the run and the effect's position.
+    assert_eq!(log(&h), vec!["Http.send https://mail.example /activated ann@example.com"]);
+    // A send gets an idempotency key: the run and the effect's position.
     assert_eq!(*h.keys.lock().unwrap(), vec!["wf1:#2", "wf1:#5"]);
 
     // Running it again (a crash after it finished, before that was recorded) does nothing again.

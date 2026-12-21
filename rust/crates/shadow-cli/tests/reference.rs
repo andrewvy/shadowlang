@@ -43,7 +43,12 @@ fn reference(name: &str) -> Vec<Step> {
 const APP2: &str = "fn api.hello(name: Text): Text {\n  text.greet(name) ++ \" Welcome back.\"\n}\n";
 const LINTY: &str = "fn pick(a: Int, b: Int): Int {\n  let unused = a;\n  if a == a { b } else { b }\n}\n";
 const BAD: &str = "fn broken(x: Int): Text {\n  x ++ \"!\"\n}\n";
-const EMAIL: &str = "fn api.createUser(id: Text, name: Text): Text / {Db, Log, Email} {\n  Db.put(\"user:\" ++ id, name);\n  Log.info(\"created user \" ++ id);\n  Email.send(id ++ \"@example.com\", \"Welcome, \" ++ name);\n  \"created \" ++ id\n}\n";
+/// The reference added an `Email.send` here: an effect that can't be undone, which prod must be
+/// granted with a person's approval. Email is a library now (on `Http.send`, which needs an
+/// origin, a new definition the steps don't expect), so the same steps add `Declassify`, the
+/// built-in effect that can't be undone and needs no other definition; the reference's `Email`
+/// reads as `Declassify` (see `normalize`).
+const EMAIL: &str = "fn api.createUser(id: Text, name: Text): Text / {Db, Log, Declassify} {\n  Db.put(\"user:\" ++ id, name);\n  Log.info(\"created user \" ++ id);\n  declassify(Secret.wrap(id ++ \"@example.com\"), \"send the welcome email\");\n  \"created \" ++ id\n}\n";
 
 fn script() -> Vec<Vec<&'static str>> {
     let routes = [
@@ -240,9 +245,17 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.fetchAuth :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let doc_lints = Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
+    let email = Regex::new(r"\bEmail\b").unwrap();
+    // Email and Payments came out of the runtime after it (libraries on Http.send): type
+    // searches listed their builtins, and lists of effects named them.
+    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge) :[^\\\n"]*"#).unwrap();
     let finish = Regex::new(r"Finish with: shadow env finish [A-Za-z0-9_.-]+ req_[0-9a-f]+").unwrap();
     let mut fix = |s: &str| -> String {
         let s = s.replace(&w, "<work>");
+        let s = removed_builtins.replace_all(&s, "").to_string();
+        let s = s.replace("Events, Email, Payments, Declassify", "Events, Declassify");
+        // The reference's welcome email is a `Declassify` here (see EMAIL).
+        let s = email.replace_all(&s, "Declassify").to_string();
         // Config, RateLimit, CodeStore, Objects, Seal, Secrets and Test (and Net) came after the reference; lists of effects name them.
         let s = s
             .replace("Http, Net, Clock", "Http, Clock")
@@ -581,11 +594,11 @@ fn hub_script() -> Vec<Vec<&'static str>> {
         vec!["trust", "show"],
         vec!["env", "show", "prod"],
         vec!["edit", "email.shd", "--as", "agent:bot", "--intent", "welcome email"],
-        vec!["env", "set", "prod", "--grant", "Db,Log,Email", "--as", "agent:bot"],
+        vec!["env", "set", "prod", "--grant", "Db,Log,Declassify", "--as", "agent:bot"],
         vec!["requests", "prod"],
         vec!["approve", "{req}", "--env", "prod"],
         vec!["requests"],
-        vec!["env", "set", "prod", "--grant", "Db,Log,Email", "--as", "agent:bot"],
+        vec!["env", "set", "prod", "--grant", "Db,Log,Declassify", "--as", "agent:bot"],
         vec!["check", "prod", "--as", "agent:bot"],
         vec!["promote", "prod", "--as", "agent:bot"],
         vec!["approve", "{req}", "--env", "prod"],
