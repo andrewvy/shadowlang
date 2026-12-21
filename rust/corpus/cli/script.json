@@ -1,0 +1,422 @@
+[
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0504]: no workspace at <work>\\.shadow\nhelp: create one here with `shadow init`, or point SHADOW_HOME at an existing store\n\nFor more information about this error, try `shadow explain S0504`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  shadow edit app.shd                                   add definitions to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   map a route (live at the next promote)\n  shadow promote                                        promote main to dev\n  shadow serve                                          serve dev on http://localhost:8080\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #e884563084  #e2b336b7aa -> #7390cde14a\n  + greet  #c1ec180f44\n  + api.hello  #ec9a14b5c6\n  + api.createUser  #6518abd86c\n  + api.getUser  #fd1e596daf\n  + api.countUsers  #a96753ff99\n  + greetsByName  #35ed8f7ef1\n  + createThenGet  #c96b60cb4d\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "no change: greet, api.hello, api.createUser, api.getUser, api.countUsers, greetsByName, createThenGet hashed to the same definition(s). Nothing to redeploy.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "✓ createThenGet\n✓ greetsByName\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#a96753ff99      fn    api.countUsers : fn() -> Text / {Db}\n#6518abd86c      fn    api.createUser : fn(Text, Text) -> Text / {Db, Log}\n#fd1e596daf      fn    api.getUser : fn(Text) -> Text / {Db}\n#ec9a14b5c6      fn    api.hello : fn(Text) -> Text\n#c96b60cb4d      test  createThenGet : fn() -> Bool\n#c1ec180f44      fn    greet : fn(Text) -> Text\n#35ed8f7ef1      test  greetsByName : fn() -> Bool\n#94f5305453      lib   std : shadowlang/std 0.1.0\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#a96753ff99      fn    api.countUsers : fn() -> Text / {Db}\n#6518abd86c      fn    api.createUser : fn(Text, Text) -> Text / {Db, Log}\n#fd1e596daf      fn    api.getUser : fn(Text) -> Text / {Db}\n#ec9a14b5c6      fn    api.hello : fn(Text) -> Text\n#c96b60cb4d      test  createThenGet : fn() -> Bool\n#c1ec180f44      fn    greet : fn(Text) -> Text\n#35ed8f7ef1      test  greetsByName : fn() -> Bool\n#94f5305453      lib   std : shadowlang/std 0.1.0\n#e2c3500246      fn    std.Int.abs : fn(Int) -> Int\n#6600e45ae6      fn    std.Int.clamp : fn(Int, Int, Int) -> Int\n#6e6d9cb01e      fn    std.Int.max : fn(Int, Int) -> Int\n#e8ad6de6f4      fn    std.Int.min : fn(Int, Int) -> Int\n#668b393c9b      fn    std.Int.pow : fn(Int, Int) -> Int\n#ae2ec140d5      fn    std.Int.sign : fn(Int) -> Int\n#79a20cbcaa      fn    std.List.all : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}\n#70e50390f0      fn    std.List.any : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}\n#aa15bff42e      fn    std.List.chunk : <a> fn(List<a>, Int) -> List<List<a>>\n#836871426b      fn    std.List.count : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Int / {e}\n#fd3aff50c9      fn    std.List.drop : <a> fn(List<a>, Int) -> List<a>\n#ed48a2f27e      fn    std.List.filterMap : <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}\n#c87e9331e1      fn    std.List.find : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}\n#c85144e511      fn    std.List.findIndex : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<Int> / {e}\n#fdf7b06e1c      fn    std.List.first : <a> fn(List<a>) -> Option<a>\n#14e3b5c6f0      fn    std.List.flatMap : <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}\n#2083f04ecd      fn    std.List.flatten : <a> fn(List<List<a>>) -> List<a>\n#8cb1f76935      fn    std.List.frequencies : <a: Order> fn(List<a>) -> std.Map<a, Int>\n#bb90ea1ad1      fn    std.List.groupBy : <a, k: Order, e> fn(List<a>, fn(a) -> k / {e}) -> std.Map<k, List<a>> / {e}\n#4b5839522c      fn    std.List.indexed : <a> fn(List<a>) -> List<std.Pair<Int, a>>\n#69b7e00e57      fn    std.List.last : <a> fn(List<a>) -> Option<a>\n#08c379a67e      fn    std.List.partition : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> std.Pair<List<a>, List<a>> / {e}\n#5eb661ab82      fn    std.List.repeat : <a> fn(a, Int) -> List<a>\n#e8516aad26      fn    std.List.sortBy : <a, k: Order> fn(List<a>, fn(a) -> k) -> List<a>\n#6dba0ed03d      fn    std.List.take : <a> fn(List<a>, Int) -> List<a>\n#4ea693957b      fn    std.List.zip : <a, b> fn(List<a>, List<b>) -> List<std.Pair<a, b>>\n#4f34af7dae      type  std.Map\n#eb78019945      fn    std.Map.empty : <k, v> fn() -> std.Map<k, v>\n#73b5f81b1c      fn    std.Map.fromList : <k: Order, v> fn(List<std.Pair<k, v>>) -> std.Map<k, v>\n#9e11c0673c      fn    std.Map.get : <k: Order, v> fn(std.Map<k, v>, k) -> Option<v>\n#c4d94d28cf      fn    std.Map.has : <k: Order, v> fn(std.Map<k, v>, k) -> Bool\n#74fb7dd183      fn    std.Map.insert : <k: Order, v> fn(std.Map<k, v>, k, v) -> std.Map<k, v>\n#1cc9319fc0      fn    std.Map.isEmpty : <k, v> fn(std.Map<k, v>) -> Bool\n#bcf3dcdd0f      fn    std.Map.keys : <k, v> fn(std.Map<k, v>) -> List<k>\n#80712ba7c2      fn    std.Map.remove : <k: Order, v> fn(std.Map<k, v>, k) -> std.Map<k, v>\n#a484cfb9c3      fn    std.Map.size : <k, v> fn(std.Map<k, v>) -> Int\n#b9b58b72f3      fn    std.Map.toList : <k, v> fn(std.Map<k, v>) -> List<std.Pair<k, v>>\n#d8f5e2819c      fn    std.Map.update : <k: Order, v, e> fn(std.Map<k, v>, k, fn(Option<v>) -> Option<v> / {e}) -> std.Map<k, v> / {e}\n#4b4b5ad042      fn    std.Map.values : <k, v> fn(std.Map<k, v>) -> List<v>\n#dcd1e5b71e      fn    std.Option.filter : <a, e> fn(Option<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}\n#6f5ecb7eaa      fn    std.Option.isNone : <a> fn(Option<a>) -> Bool\n#8675ad7f7f      fn    std.Option.okOr : <a, x> fn(Option<a>, x) -> Result<a, x>\n#568c1578f7      fn    std.Option.orElse : <a> fn(Option<a>, Option<a>) -> Option<a>\n#211b630438      fn    std.Option.toList : <a> fn(Option<a>) -> List<a>\n#142e388ce1      type  std.Pair\n#d9c65b0308      fn    std.Pair.of : <a, b> fn(a, b) -> std.Pair<a, b>\n#10b4ccc1b3      fn    std.Pair.swap : <a, b> fn(std.Pair<a, b>) -> std.Pair<b, a>\n#40d3185537      fn    std.Result.andThen : <a, b, x, e> fn(Result<a, x>, fn(a) -> Result<b, x> / {e}) -> Result<b, x> / {e}\n#7c14f9808b      fn    std.Result.collect : <a, x> fn(List<Result<a, x>>) -> Result<List<a>, x>\n#2cc38ed596      fn    std.Result.isOk : <a, x> fn(Result<a, x>) -> Bool\n#9858c68e33      fn    std.Result.map : <a, b, x, e> fn(Result<a, x>, fn(a) -> b / {e}) -> Result<b, x> / {e}\n#4ae414e7fd      fn    std.Result.mapErr : <a, x, y, e> fn(Result<a, x>, fn(x) -> y / {e}) -> Result<a, y> / {e}\n#4f62b5abcf      fn    std.Result.toOption : <a, x> fn(Result<a, x>) -> Option<a>\n#24889180ba      fn    std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a\n#ac3887bb71      fn    std.Text.chars : fn(Text) -> List<Text>\n#a2679ea3a7      fn    std.Text.endsWith : fn(Text, Text) -> Bool\n#640263369f      fn    std.Text.isBlank : fn(Text) -> Bool\n#c21eb459d3      fn    std.Text.lines : fn(Text) -> List<Text>\n#d9693d312f      fn    std.Text.padEnd : fn(Text, Int, Text) -> Text\n#0dec04026a      fn    std.Text.padStart : fn(Text, Int, Text) -> Text\n#7530657147      fn    std.Text.repeat : fn(Text, Int) -> Text\n#e572e47091      fn    std.Text.replace : fn(Text, Text, Text) -> Text\n#7095f935de      fn    std.Text.slug : fn(Text) -> Text\n#29317a2c1c      fn    std.Text.truncate : fn(Text, Int) -> Text\n#781e2ff0a4      fn    std.Text.words : fn(Text) -> List<Text>\n#878d04bf63      type  std.Validate.Problem\n#25520d7576      fn    std.Validate.all : fn(List<List<std.Validate.Problem>>) -> Result<Unit, List<std.Validate.Problem>>\n#d8b7731cb6      fn    std.Validate.email : fn(Text, Text) -> List<std.Validate.Problem>\n#0c1ab5ebd4      fn    std.Validate.maxLength : fn(Text, Text, Int) -> List<std.Validate.Problem>\n#6d49819336      fn    std.Validate.messages : fn(List<std.Validate.Problem>) -> List<Text>\n#c50b221403      fn    std.Validate.minLength : fn(Text, Text, Int) -> List<std.Validate.Problem>\n#491a991205      fn    std.Validate.oneOf : fn(Text, Text, List<Text>) -> List<std.Validate.Problem>\n#ca8afd6410      fn    std.Validate.problem : fn(Text, Text) -> List<std.Validate.Problem>\n#2066cd60d1      fn    std.Validate.range : fn(Text, Int, Int, Int) -> List<std.Validate.Problem>\n#f904dda2f4      fn    std.Validate.required : fn(Text, Text) -> List<std.Validate.Problem>\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "fn api.hello(name: Text): Text {\n  greet(name)\n}\n\nfn greet(name: Text): Text {\n  \"Hello, \" ++ name ++ \"!\"\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "greet\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "api.getUser\napi.hello\ngreetsByName\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "// #ec9a14b5c6\nfn api.hello(name: Text): Text {\n  greet(name)\n}\n\n// #c1ec180f44\nfn greet(name: Text): Text {\n  \"Hello, \" ++ name ++ \"!\"\n}\n\n\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "Hello, Ada!\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "created 1\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "0 users\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: greet takes 1 argument(s), got 0\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "created prod: grants {Db, Log}, 4 route(s)\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\npromoted: prod now serves #7390cde14a (pointer swap in 49 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 1  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "dev\nprod\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #247279e874  #7390cde14a -> #3f05be3ebf\n  → greet renamed to text.greet  (hash unchanged)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "fn api.hello(name: Text): Text {\n  text.greet(name)\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "forked main -> feature at #3f05be3ebf\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #0e17606244  #3f05be3ebf -> #41b2491f89\n  ~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "feature                  #41b2491f89\nmain                     #3f05be3ebf\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #0943b6bcc5  #3f05be3ebf -> #41b2491f89\n  ~ api.hello  #ec9a14b5c6 -> #bcbc4be065\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\npromoted: prod now serves #41b2491f89 (pointer swap in 54 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 2  ns #41b2491f89  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #bcbc4be065\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: #7390cde14a\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "rolled back prod to #7390cde14a in 51.7 ms\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 3  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "updated prod: grants {Db, Log}\nstaged route changes (live at the next promote): +GET /bye/:name\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "updated prod: grants {Db, Log, Clock}\nstaged route changes (live at the next promote): +GET /bye/:name\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 5  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #c15cb8f1aa  #41b2491f89 -> #955442a1fd\n  ~ api.createUser  #6518abd86c -> #512c1d3f80\n  ↻ createThenGet  #c96b60cb4d -> #a33d2b2934  (dependency changed)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Email` (`shadow env show prod` lists the current grants)\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stderr": ""
+  },
+  {
+    "code": 2,
+    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Email` (`shadow env show prod` lists the current grants)\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  merge feature into main: warmer hello  (1 op)\n#247279e874  2026-12-19T16:28:12.506Z  human:local  rename greet to text.greet  (1 op)\n#e884563084  2026-12-19T16:28:08.177Z  human:local  users API  (7 ops)\n#ffdf5a10f6  2026-12-19T16:28:07.663Z  human:local  add library std: shadowlang/std 0.1.0  (76 ops)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  merge feature into main: warmer hello  (1 op)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "main: no warnings\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "lint                   group        level\n  eq_op                correctness  deny   both sides of a comparison or arithmetic operator are the same expression\n  unused_variable      suspicious   warn   a parameter or `let` binding is never used\n  unused_effect        suspicious   warn   a function declares an effect it never performs\n  unused_value         suspicious   warn   a statement computes a value without effects and throws it away\n  unreachable_pattern  suspicious   warn   a match arm can never be reached\n  if_same_then_else    suspicious   warn   both branches of an `if` are the same\n  bool_comparison      complexity   warn   comparing a Bool with `true` or `false`\n  needless_bool        complexity   warn   `if c { true } else { false }`\n  let_and_return       style        warn   a `let` whose name is returned right away\n  redundant_closure    style        warn   a lambda that only calls a function with its own parameters\n  name_case            style        warn   a definition name does not follow the usual case\n  shadowed_name        pedantic     allow  a binding hides an outer binding with the same name\n\ngroups:\n  correctness  deny   code that is almost certainly wrong; rejected by default\n  suspicious   warn   code that is probably a mistake\n  style        warn   code that has a simpler or more usual spelling\n  complexity   warn   code that does something simple in a roundabout way\n  pedantic     allow  stricter rules, off by default; turn on the ones you want\n\n* set in this workspace. Change a level with `shadow lint set <lint|group> allow|warn|deny`; `shadow explain <lint>` says more.\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "error[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nwarning[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in pick` silences it here\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nwarning[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is a warning by default (suspicious lints); `shadow lint allow if_same_then_else --in pick` silences it here\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nwarning: `linty.shd` generated 2 warnings (run `shadow fix linty.shd` to apply 1 suggestion)\n\nerror: 1 lint error (set to deny): `shadow edit linty.shd` will refuse this file until it is fixed\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "suspicious set to deny in this workspace\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "error[unused_variable]: unused binding `unused`\n --> linty.shd:2:7  (in `pick`)\n  |\n2 |   let unused = a;\n  |       ^^^^^^ never used\n  |\n  = note: `unused_variable` is set to deny by the `suspicious` group in this workspace; `shadow lint set unused_variable warn` makes it a warning\nhelp: remove it; its value has no effects\n  |\n2 |   let unused = a;\n  |   --------------- remove this line\n\nerror[if_same_then_else]: both branches of this `if` are the same\n --> linty.shd:3:3  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^ the condition makes no difference\n  |\n  = note: `if_same_then_else` is set to deny by the `suspicious` group in this workspace; `shadow lint set if_same_then_else warn` makes it a warning\nhelp: if that is intended, use the branch directly; otherwise change one of them\n  |\n3 |   b\n  |   ~\n\nerror[eq_op]: both sides of `==` are the same expression\n --> linty.shd:3:6  (in `pick`)\n  |\n3 |   if a == a { b } else { b }\n  |      ^^^^^^ this is always `true`\n  |\n  = note: `eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning\nhelp: one side probably names the wrong value\n\nerror: 3 lint errors (set to deny): `shadow edit linty.shd` will refuse this file until they are fixed\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "unused_variable allowed in pick: kept on purpose\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "lint                   group        level\n  eq_op                correctness  deny   both sides of a comparison or arithmetic operator are the same expression\n  unused_variable      suspicious   deny*  a parameter or `let` binding is never used\n  unused_effect        suspicious   deny*  a function declares an effect it never performs\n  unused_value         suspicious   deny*  a statement computes a value without effects and throws it away\n  unreachable_pattern  suspicious   deny*  a match arm can never be reached\n  if_same_then_else    suspicious   deny*  both branches of an `if` are the same\n  bool_comparison      complexity   warn   comparing a Bool with `true` or `false`\n  needless_bool        complexity   warn   `if c { true } else { false }`\n  let_and_return       style        warn   a `let` whose name is returned right away\n  redundant_closure    style        warn   a lambda that only calls a function with its own parameters\n  name_case            style        warn   a definition name does not follow the usual case\n  shadowed_name        pedantic     allow  a binding hides an outer binding with the same name\n\ngroups:\n  correctness  deny   code that is almost certainly wrong; rejected by default\n  suspicious   deny   code that is probably a mistake\n  style        warn   code that has a simpler or more usual spelling\n  complexity   warn   code that does something simple in a roundabout way\n  pedantic     allow  stricter rules, off by default; turn on the ones you want\n\nallowed for one definition:\n  unused_variable in pick: kept on purpose\n\n* set in this workspace. Change a level with `shadow lint set <lint|group> allow|warn|deny`; `shadow explain <lint>` says more.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "suspicious back to its default level\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "nothing to fix automatically in linty.shd\n\nleft for you: 1 error, 0 warnings\n  `shadow lint linty.shd` shows them\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "nothing to fix automatically in linty.shd\n\nleft for you: 1 error, 0 warnings\n  `shadow lint linty.shd` shows them\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0302]: mismatched types\n --> bad.shd:2:3  (in `broken`)\n  |\n2 |   x ++ \"!\"\n  |   ^ expected `Text`, found `Int`\n  |\n  = note: `++` joins two `Text` values\nhelp: convert the number to text\n  |\n2 |   Int.toText(x) ++ \"!\"\n  |   ~~~~~~~~~~~~~\n\nerror: patch rejected: 1 definition failed to check; nothing was written\n\nFor more information about this error, try `shadow explain S0302`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "S0302: mismatched types\n\nAn expression has a different type than the place it is used. The label shows what was expected and what was found; a secondary label shows why it was expected.\n\n    fn label(n: Int): Text { \"n = \" ++ n }        // `++` joins Text, `n` is Int\n    fn label(n: Int): Text { \"n = \" ++ Int.toText(n) }\n\nCommon conversions: `Int.toText(n)`, `Text.toInt(t)` (an `Option<Int>`), `Option.withDefault(o, fallback)`, `Some(x)`.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "unused_variable: a parameter or `let` binding is never used\n\ngroup: suspicious (code that is probably a mistake); default level: warn\n\nA name that is bound and never read usually means the code uses the wrong name somewhere, or is unfinished.\n\n    fn greet(name: Text, title: Text): Text { \"Hello, \" ++ name }   // title is unused\n\nIf it is unused on purpose, start its name with `_` (`_title`). For a `let` whose value has an effect you want, bind it to `_`: `let _ = Log.info(\"saved\");`. A `let` with no effect can simply be removed.\n\nChange its level with `shadow lint set unused_variable allow|warn|deny`, or allow it for one definition with `shadow lint allow unused_variable --in <name> --reason \"..\"`.\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0804]: unknown lint `nope_lint`\nhelp: `shadow lint list` shows every lint and group\n\nFor more information about this error, try `shadow explain S0804`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0802]: unknown command `frobnicate`\nhelp: `shadow help` lists the commands\n\nFor more information about this error, try `shadow explain S0802`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: `shadow view` needs `<name>..`\n  = note: usage: shadow view <name>..\nhelp: `shadow help` lists every command with its arguments\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0201]: no definition named 'nope'\nhelp: `shadow ls` lists every name; `shadow find <text>` searches by name, type or effect\n\nFor more information about this error, try `shadow explain S0201`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0602]: no environment prd\nhelp: an environment with a similar name exists: `prod`\nhelp: create it with `shadow env create prd --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0504]: no branch named 'nobranch'\n  = note: branches: feature, main\nhelp: fork one with `shadow fork main nobranch`\n\nFor more information about this error, try `shadow explain S0504`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0201]: cannot delete 'pick': no such name\n\nFor more information about this error, try `shadow explain S0201`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "promote dev: #e2b336b7aa -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\npromoted: dev now serves #955442a1fd (pointer swap in 59 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "dev  seq 2  ns #955442a1fd  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events}\n  rollback window: #e2b336b7aa\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "(no changes are waiting for approval)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: this store has no trust root yet: shadow trust init\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_9b947eb83ca1cd7431113a21677ac6a2\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "(nothing waiting)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "trust entry 1 (env) is in the log\n",
+    "stderr": "prod already serves #7390cde14a. Signing this also approves that version as it is; every change after it needs approval.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "trust root sh1_9b947eb83ca1cd7431113a21677ac6a2  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:spring         human ssh-ed25519 (software)  SHA256:ST6qrYR6VsUlGuvQ9PbkNUuANASDtARtQwaUAadf8Tg\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 5  ns #7390cde14a  signed by SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "✓ createThenGet  (cached)\n✓ greetsByName  (cached)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"name\": \"api.countUsers\",\n    \"hash\": \"sh1_a96753ff99a5671389cbde3daef200e3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn() -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.createUser\",\n    \"hash\": \"sh1_512c1d3f803e3ab76b2aff80a8a07ca3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text, Text) -> Text / {Db, Email, Log}\"\n  },\n  {\n    \"name\": \"api.getUser\",\n    \"hash\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text / {Db}\"\n  },\n  {\n    \"name\": \"api.hello\",\n    \"hash\": \"sh1_bcbc4be0652636d874ab80baa70b81de\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  },\n  {\n    \"name\": \"createThenGet\",\n    \"hash\": \"sh1_a33d2b29345f3c3fc1d5c22fa1e11b2b\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"greetsByName\",\n    \"hash\": \"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\n    \"kind\": \"test\",\n    \"sig\": \"fn() -> Bool\"\n  },\n  {\n    \"name\": \"std\",\n    \"hash\": \"sh1_94f530545309622ce239fc53cd123bd6\",\n    \"kind\": \"lib\",\n    \"sig\": \"shadowlang/std 0.1.0\"\n  },\n  {\n    \"name\": \"text.greet\",\n    \"hash\": \"sh1_c1ec180f449e449e2886edac1510ea6c\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text\"\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "{\n  \"error\": {\n    \"code\": \"missing\",\n    \"message\": \"no definition named 'nope'\",\n    \"suggestions\": [],\n    \"id\": \"S0201\",\n    \"help\": [\n      {\n        \"message\": \"`shadow ls` lists every name; `shadow find <text>` searches by name, type or effect\"\n      }\n    ],\n    \"rendered\": \"error[S0201]: no definition named 'nope'\\nhelp: `shadow ls` lists every name; `shadow find <text>` searches by name, type or effect\\n\\nFor more information about this error, try `shadow explain S0201`.\",\n    \"next\": \"use one of the suggested names, or define the missing function in the same patch\"\n  }\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "{\n  \"env\": \"prod\",\n  \"seq\": 5,\n  \"ns\": \"sh1_7390cde14ace607e1fa734d45a1bdee9\",\n  \"entries\": {\n    \"GET /hello/:name\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"POST /users/:id\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"GET /users/:id\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"GET /users\": \"sh1_a96753ff99a5671389cbde3daef200e3\"\n  },\n  \"config\": {\n    \"routes\": {\n      \"GET /hello/:name\": \"api.hello\",\n      \"POST /users/:id\": \"api.createUser\",\n      \"GET /users/:id\": \"api.getUser\",\n      \"GET /users\": \"api.countUsers\",\n      \"GET /bye/:name\": \"api.hello\"\n    },\n    \"grants\": [\n      \"Db\",\n      \"Log\",\n      \"Clock\"\n    ],\n    \"policy\": {\n      \"requireTests\": true,\n      \"blockHoles\": true\n    }\n  },\n  \"history\": [],\n  \"evidence\": \"sh1_b178e39faf472a7c768cba82a2d69db2\",\n  \"prev\": \"sh1_9c29acdaaf1c51e9d50c3685688ebfe7\",\n  \"signer\": \"human:local\",\n  \"v\": 2,\n  \"entryHistory\": [],\n  \"approvalHistory\": [],\n  \"keyId\": \"SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk\",\n  \"sig\": {\n    \"keyId\": \"SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk\",\n    \"format\": \"sshsig\",\n    \"sig\": \"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgpv0I+8So6hzN9RMFu5DaQCAyst5Lfr3zR4+zYMRgDzsAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAblUHgFEs2SpLxnLTujnJMn5m8WQinilUndf/QQf90V6VvPPGciKSTZgCFcNvLCKILPAN7FuZSgxVqMhhyZq7Cg==\"\n  }\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod (dry run: nothing changed)\n  events: would remove 0 old entries from 0 topics\n  files: 0 stored, 0 in use, would remove 0, 0 unused but inside the grace period\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod\n  events: removed 0 old entries from 0 topics\n  files: 0 stored, 0 in use, removed 0, 0 unused but inside the grace period\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "{\n  \"env\": \"prod\",\n  \"dryRun\": false,\n  \"topics\": [],\n  \"files\": {\n    \"total\": 0,\n    \"referenced\": 0,\n    \"removed\": [],\n    \"waiting\": 0,\n    \"restored\": 0\n  }\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0602]: no environment nope\n  = note: environments: dev, prod\nhelp: create it with `shadow env create nope --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: not a duration: soon (use 7d, 12h, 30m, 0)\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "prod (dry run: nothing changed)\n  serves no tables\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[]\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0504]: prod serves no table named nope\n\nFor more information about this error, try `shadow explain S0504`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0602]: no environment nope\n  = note: environments: dev, prod\nhelp: create it with `shadow env create nope --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
+  }
+]

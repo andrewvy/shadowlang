@@ -1,0 +1,886 @@
+//! MCP server (stdio, JSON-RPC 2.0, newline-delimited) so agents work through the same graph
+//! operations as the CLI: query, view, patch, test, check and request promotion (AG-1). Agents
+//! never hold human keys, so effect widening on a strict environment always stops at the
+//! approval gate. Tool names, schemas, descriptions, result text and the JSON-RPC framing are
+//! pinned byte for byte by the reference sessions in rust/corpus/cli/.
+
+mod format;
+mod libtool;
+
+pub use format::{format_edit, format_evidence};
+pub use libtool::open_registry;
+
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use shadow_codebase::{EditRequest, NsMap};
+use shadow_core::ast::{Def, Type};
+use shadow_core::error::ShadowError;
+use shadow_core::short_hash;
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
+use shadow_lang::lint::LintConfig;
+use shadow_store::http::HttpStore;
+use shadow_store::{DirStore, ObjectStore};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+pub type R<T> = Result<T, Box<ShadowError>>;
+
+/// What the server works on: the fields of shadow-cli's `Workspace` it needs.
+pub struct Workspace {
+    pub root: PathBuf,
+    /// The environments, and through them the codebase (`envs.cb`) and keys.
+    pub envs: Environments,
+    pub identity: String,
+    /// The Hub, when the store is one (for approval links).
+    pub hub: Option<Arc<HttpStore>>,
+    /// config.json as read when the workspace was opened (for "registry").
+    pub config: Map<String, Value>,
+    /// The token `shadow hub login` keeps for a Hub URL and kind ("r" for a registry), if any.
+    pub hub_token: Option<fn(&str, &str) -> Option<String>>,
+}
+
+fn err(code: &str, message: impl Into<String>) -> Box<ShadowError> {
+    Box::new(ShadowError::simple(code, message))
+}
+
+pub fn read_config(root: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(root.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+/// Open a workspace as shadow-cli's open_workspace does, without its `shadow hub login`
+/// accounts: the store from SHADOW_STORE or "store" in config.json (a Hub URL, with
+/// SHADOW_STORE_TOKEN or `store-token`; or a bucket), else the folder `root/store`.
+/// The CLI opens its own workspace and passes the fields in; this is for tests and other tools.
+pub fn open_local(root: PathBuf, identity: Option<&str>) -> R<Workspace> {
+    let url = env_var("SHADOW_STORE").or_else(|| read_config(&root).get("store").and_then(Value::as_str).map(str::to_string));
+    let token = env_var("SHADOW_STORE_TOKEN")
+        .or_else(|| std::fs::read_to_string(root.join("store-token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()));
+    open_at(root, identity, url.as_deref(), token)
+}
+
+/// Open a workspace whose store is `store` (a Hub URL or a bucket address; None: `root/store`).
+pub fn open_at(root: PathBuf, identity: Option<&str>, store: Option<&str>, token: Option<String>) -> R<Workspace> {
+    let config = read_config(&root);
+    let cfg = |k: &str| config.get(k).and_then(Value::as_str).map(str::to_string);
+    let (store, hub): (Arc<dyn ObjectStore>, Option<Arc<HttpStore>>) = match store {
+        None => {
+            let dir = root.join("store");
+            (shadow_store::packed::packed(Arc::new(DirStore::open(&dir).map_err(|e| err("store", format!("{}: {e}", dir.display())))?)), None)
+        }
+        Some(u) if shadow_store::bucket::is_bucket_url(u) => {
+            let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+            (shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(u, &vars).map_err(|e| err("store", e.to_string()))?)), None)
+        }
+        Some(u) => {
+            let h = Arc::new(HttpStore::new(u, token, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?);
+            // Packs when the Hub offers them (docs/storage.md), loose objects otherwise.
+            (shadow_store::packed::packed(h.clone()), Some(h))
+        }
+    };
+    let cb = shadow_codebase::Codebase::new(store.clone());
+    let keys = Keyring::new(root.join("keys"), store)?;
+    let identity = identity.map(str::to_string).or_else(|| env_var("SHADOW_AS")).or_else(|| cfg("identity")).unwrap_or_else(|| "human:local".into());
+    // Behind a Hub, environment changes are one call each, made next to the bucket.
+    let remote: Option<Arc<dyn shadow_deploy::env::RemoteEnvs>> = match &hub {
+        Some(h) if env_var("SHADOW_LOCAL_PROMOTE").as_deref() != Some("1") => Some(h.clone()),
+        _ => None,
+    };
+    let opts = EnvOptions {
+        trust_root: env_var("SHADOW_TRUST_ROOT").or_else(|| cfg("trustRoot")),
+        hub_key: env_var("SHADOW_HUB_KEY").or_else(|| cfg("hubKey")).map(Some),
+        remote,
+        ..Default::default()
+    };
+    Ok(Workspace { root, envs: Environments::new(cb, keys, opts), identity, hub, config, hub_token: None })
+}
+
+// ---------- tools ----------
+
+/// A tool as `tools/list` shows it.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+}
+
+fn str_(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+pub fn tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "shadow_ls",
+            description: "List every definition on a branch with its hash, kind and type signature. Each pinned library is one `lib` row; shadow_lib show <alias> lists its names (or pass all=true).",
+            input_schema: json!({ "type": "object", "properties": { "branch": str_("branch name, default main"), "all": { "type": "boolean", "description": "include every library's mounted names" } } }),
+        },
+        Tool {
+            name: "shadow_view",
+            description: "Show definitions as Shadowlang source. Names are resolved at view time.",
+            input_schema: json!({ "type": "object", "properties": { "names": { "type": "array", "items": { "type": "string" } }, "branch": str_("branch") }, "required": ["names"] }),
+        },
+        Tool {
+            name: "shadow_doc",
+            description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, or an error code. With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
+            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect or error code; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
+        },
+        Tool {
+            name: "shadow_query",
+            description: "Graph queries instead of grep. kind: callers (who uses this), deps (what this uses), signature, pack (the definition plus its dependency closure as text, within a character budget).",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "kind": { "type": "string", "enum": ["callers", "deps", "signature", "pack"] }, "name": str_("definition name"), "branch": str_("branch"), "budget": { "type": "number" } },
+                "required": ["kind", "name"],
+            }),
+        },
+        Tool {
+            name: "shadow_find",
+            description: "Find definitions. query is a name (\"notes.add\", fuzzy), a type (\": Text -> Option<Note>\", parameters in any order, lowercase letters are type variables, \"/ {Db}\" limits effects), an effect (\"!Payments\": who performs it and through what), or a route (\"GET /links/42\": which handler serves it in each environment and what it reaches).",
+            input_schema: json!({ "type": "object", "properties": { "query": str_("the query"), "branch": str_("branch, default main"), "env": str_("environment, for route queries") }, "required": ["query"] }),
+        },
+        Tool {
+            name: "shadow_edit",
+            description: "Submit a patch. `source` holds whole definitions (fn, type, test); each one is added, or replaces the definition with that name. Pass `base` (the namespace hash you read) so stale edits are caught: they auto-rebase if nothing you touched changed, otherwise they are rejected with the conflicting names. Dependents are re-hashed automatically; ones that no longer typecheck come back as todos.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source": str_("Shadowlang definitions"),
+                    "intent": str_("why this change is being made; stored with the patch"),
+                    "branch": str_("branch, default main"),
+                    "base": str_("namespace hash this edit was built against"),
+                    "renames": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                    "deletes": { "type": "array", "items": { "type": "string" } },
+                },
+                "required": ["intent"],
+            }),
+        },
+        Tool {
+            name: "shadow_fix",
+            description: "Apply the suggested fixes that are safe to apply to some source, re-checking after each round, without patching anything. Returns the fixed source, what was applied and what is left. Only fixes marked \"machine\" by default; maybe=true adds likely ones, holes=true ones that leave a typed hole. Then send the fixed source with shadow_edit.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source": str_("Shadowlang definitions"),
+                    "branch": str_("branch to check against, default main"),
+                    "maybe": { "type": "boolean", "description": "also apply fixes marked maybe" },
+                    "holes": { "type": "boolean", "description": "also apply fixes that insert a typed hole" },
+                },
+                "required": ["source"],
+            }),
+        },
+        Tool {
+            name: "shadow_lib",
+            description: "Libraries (shared code pinned by hash). action: ls (pinned libraries), show <name> (exports with types, publisher, effects), search [name], add <owner/name|std> (installs and re-checks every definition; a library may only perform the effects in `allow`), diff <alias> (what an upgrade changes), upgrade <alias> (one patch; callers move, to-dos for what breaks), remove <alias>, test <alias>, verify. A library's names are used as alias.name (std.List.take) and cannot be edited. Publishing is a person's step: `shadow lib publish` on their machine.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["ls", "show", "search", "add", "diff", "upgrade", "remove", "test", "verify"] },
+                    "name": str_("library name (acme/text, std) or the alias it is pinned under"),
+                    "version": str_("version to install or upgrade to (default: latest)"),
+                    "alias": str_("for add: the alias to mount it under (default: the last part of the name)"),
+                    "allow": { "type": "array", "items": { "type": "string" }, "description": "effects the library may perform, such as Log or Http<https://api.example.com>" },
+                    "branch": str_("branch, default main"),
+                },
+                "required": ["action"],
+            }),
+        },
+        Tool {
+            name: "shadow_lint",
+            description: "Lint warnings: code that checks but is probably not what you meant (unused names and effects, unreachable arms, comparisons with true, ...). With `source`, lints that source as a dry run of shadow_edit, with exact fixes; without it, lints every definition on the branch. Levels (allow/warn/deny) come from the workspace; shadow_explain <lint> gives the long form.",
+            input_schema: json!({ "type": "object", "properties": { "source": str_("Shadowlang definitions (optional)"), "branch": str_("branch, default main") } }),
+        },
+        Tool {
+            name: "shadow_run",
+            description: "Evaluate a definition with test handlers (in-memory Db, fixed clock, simulated Email and Payments). A Request argument is \"GET /path?x=1\" or {method, path, headers, body}.",
+            input_schema: json!({ "type": "object", "properties": { "name": str_("definition"), "args": { "type": "array" }, "branch": str_("branch") }, "required": ["name"] }),
+        },
+        Tool {
+            name: "shadow_test",
+            description: "Run every test on a branch. Results are cached by test hash, which covers the test's whole dependency closure.",
+            input_schema: json!({ "type": "object", "properties": { "branch": str_("branch") } }),
+        },
+        Tool {
+            name: "shadow_fork",
+            description: "Fork a branch for isolated work, in constant time.",
+            input_schema: json!({ "type": "object", "properties": { "from": str_("source branch"), "to": str_("new branch name") }, "required": ["from", "to"] }),
+        },
+        Tool {
+            name: "shadow_check",
+            description: "Gather promotion evidence for an environment without moving it: tests, effect delta, and reachable holes.",
+            input_schema: json!({ "type": "object", "properties": { "env": str_("environment"), "branch": str_("branch to evaluate") }, "required": ["env"] }),
+        },
+        Tool {
+            name: "shadow_requests",
+            description: "List changes waiting for human approval on strict environments, with who has approved so far.",
+            input_schema: json!({ "type": "object", "properties": { "env": str_("environment (optional)") } }),
+        },
+        Tool {
+            name: "shadow_explain",
+            description: "The long form of an error code (such as S0302) or a lint (such as unused_variable): what it means, a failing example, and the fix. Without a code, lists every code and lint.",
+            input_schema: json!({ "type": "object", "properties": { "code": str_("error code, such as S0302, or a lint name") } }),
+        },
+        Tool {
+            name: "shadow_request_promotion",
+            description: "Ask to promote a branch to an environment. On a strict environment a human must approve with their own security key or passkey: you get a pending request to pass on, then call this again to finish once they approved.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "env": str_("environment"), "branch": str_("branch"), "oneWay": { "type": "boolean", "description": "accept a table change the served version could not read back" } },
+                "required": ["env"],
+            }),
+        },
+    ]
+}
+
+/// How a tool call failed: a ShadowError (rendered with its fields), or anything else, shown as
+/// JavaScript's `String(e)` would show it.
+#[derive(Debug)]
+pub enum ToolError {
+    Shadow(Box<ShadowError>),
+    Other(String),
+}
+
+impl From<Box<ShadowError>> for ToolError {
+    fn from(e: Box<ShadowError>) -> ToolError {
+        ToolError::Shadow(e)
+    }
+}
+
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ToolError::Shadow(e) => write!(f, "{}", e.message()),
+            ToolError::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+type TR<T> = Result<T, ToolError>;
+
+/// `String(v)` in JavaScript, for values interpolated into text.
+fn js_string(v: Option<&Value>) -> String {
+    match v {
+        None => "undefined".into(),
+        Some(Value::Null) => "null".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => js_number(n),
+        Some(Value::Array(a)) => a.iter().map(|x| if x.is_null() { String::new() } else { js_string(Some(x)) }).collect::<Vec<_>>().join(","),
+        Some(Value::Object(_)) => "[object Object]".into(),
+    }
+}
+
+fn js_number(n: &serde_json::Number) -> String {
+    if n.is_f64() {
+        let f = n.as_f64().unwrap_or(0.0);
+        if f.fract() == 0.0 && f.abs() < 1e21 {
+            return format!("{}", f as i64);
+        }
+    }
+    n.to_string()
+}
+
+/// JavaScript truthiness of an argument.
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// `a.k ?? undefined` as text: None when absent or null.
+fn opt(a: &Map<String, Value>, k: &str) -> Option<String> {
+    match a.get(k) {
+        None | Some(Value::Null) => None,
+        v => Some(js_string(v)),
+    }
+}
+
+/// A required argument as text (JavaScript would interpolate a missing one as "undefined").
+fn need(a: &Map<String, Value>, k: &str) -> String {
+    js_string(a.get(k).filter(|v| !v.is_null()))
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|xs| xs.iter().map(|x| js_string(Some(x))).collect()).unwrap_or_default()
+}
+
+static MORE_INFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\nFor more information[\s\S]*$").expect("a regex"));
+
+fn strip_more(s: &str) -> String {
+    MORE_INFO.replace(s, "").to_string()
+}
+
+/// The workspace's lint levels, read again on every call.
+fn lints(ws: &Workspace) -> LintConfig {
+    read_config(&ws.root).get("lints").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
+
+fn agent(ws: &Workspace) -> String {
+    if ws.identity.starts_with("agent:") { ws.identity.clone() } else { "agent:mcp".into() }
+}
+
+async fn ns_of(ws: &mut Workspace, branch: Option<&str>) -> R<NsMap> {
+    let h = ws.envs.cb.ns_hash_of(branch.unwrap_or("main")).await?;
+    ws.envs.cb.get_ns(&h).await
+}
+
+/// Warnings as text, each followed by its exact edits as JSON when it has some.
+fn warning_text(ws_: &[Value], source: Option<&str>) -> String {
+    if ws_.is_empty() {
+        return String::new();
+    }
+    let ro = RenderOpts { source, file: Some("source"), color: false };
+    let compact: Vec<Value> = ws_
+        .iter()
+        .map(|w| {
+            let mut o = Map::new();
+            for k in ["lint", "def", "message", "span", "help"] {
+                if let Some(v) = w.get(k) {
+                    o.insert(k.into(), v.clone());
+                }
+            }
+            Value::Object(o)
+        })
+        .collect();
+    format!(
+        "\n\n{}\n\nwarnings as JSON (help[].edits are exact; applicability \"machine\" is safe to apply as is):\n{}",
+        render_warnings(ws_, &ro, None),
+        serde_json::to_string(&compact).unwrap_or_default()
+    )
+}
+
+fn with_source(source: &str) -> impl FnOnce(Box<ShadowError>) -> Box<ShadowError> + '_ {
+    move |mut e| {
+        e.source = Some(source.to_string());
+        e.file = Some("source".into());
+        e
+    }
+}
+
+/// A Request argument: text ("GET /path?x=1" or JSON) or an object {method, path, headers, params, body}.
+fn request_from_arg(a: &Value) -> R<shadow_runtime::Value> {
+    match a {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{') {
+                let o: Value = serde_json::from_str(t).map_err(|e| err("usage", format!("a Request argument is not valid JSON: {e}")))?;
+                return request_from_arg(&o);
+            }
+            static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Za-z]+)\s+(\S+)(?:\s+([\s\S]*))?$").expect("a regex"));
+            let m = RE.captures(t).ok_or_else(|| {
+                err("usage", format!("a Request argument looks like \"GET /path?x=1\" or {{\"method\":\"POST\",\"path\":\"/x\",\"body\":\"...\"}}, got '{s}'"))
+            })?;
+            Ok(shadow_runtime::http::make_request(&m[1], &m[2], m.get(3).map_or("", |x| x.as_str()), vec![], vec![]))
+        }
+        Value::Object(o) => {
+            let st = |v: Option<&Value>, what: &str| -> R<String> {
+                match v {
+                    None => Ok(String::new()),
+                    Some(Value::String(s)) => Ok(s.clone()),
+                    _ => Err(err("usage", format!("Request {what} must be text"))),
+                }
+            };
+            let mut headers = vec![];
+            for (k, v) in o.get("headers").and_then(Value::as_object).into_iter().flatten() {
+                headers.push((k.to_lowercase(), st(Some(v), &format!("header {k}"))?));
+            }
+            let mut params = vec![];
+            for (k, v) in o.get("params").and_then(Value::as_object).into_iter().flatten() {
+                params.push((k.clone(), st(Some(v), &format!("param {k}"))?));
+            }
+            let method = st(o.get("method"), "method")?;
+            let path = st(o.get("path"), "path")?;
+            let body = st(o.get("body"), "body")?;
+            Ok(shadow_runtime::http::make_request(
+                if method.is_empty() { "GET" } else { &method },
+                if path.is_empty() { "/" } else { &path },
+                &body,
+                headers,
+                params,
+            ))
+        }
+        _ => Err(err("usage", "a Request argument must be text or an object")),
+    }
+}
+
+/// Run one tool. `Ok(None)` when there is no tool by that name.
+pub async fn call_tool(ws: &mut Workspace, name: &str, a: &Map<String, Value>) -> Option<TR<String>> {
+    let r = match name {
+        "shadow_ls" => shadow_ls(ws, a).await,
+        "shadow_view" => shadow_view(ws, a).await,
+        "shadow_query" => shadow_query(ws, a).await,
+        "shadow_find" => shadow_find(ws, a).await,
+        "shadow_doc" => shadow_doc(ws, a).await,
+        "shadow_edit" => shadow_edit(ws, a).await,
+        "shadow_fix" => shadow_fix(ws, a).await,
+        "shadow_lib" => shadow_lib(ws, a).await,
+        "shadow_lint" => shadow_lint(ws, a).await,
+        "shadow_run" => shadow_run(ws, a).await,
+        "shadow_test" => shadow_test(ws, a).await,
+        "shadow_fork" => shadow_fork(ws, a).await,
+        "shadow_check" => shadow_check(ws, a).await,
+        "shadow_requests" => shadow_requests(ws, a).await,
+        "shadow_explain" => Ok(shadow_explain(a)),
+        "shadow_request_promotion" => shadow_request_promotion(ws, a).await,
+        _ => return None,
+    };
+    Some(r)
+}
+
+async fn shadow_ls(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let cb = &mut ws.envs.cb;
+    let hash = cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let ns = cb.get_ns(&hash).await?;
+    let every = cb.ls(&ns).await?;
+    let aliases: Vec<String> = every.iter().filter(|r| r.kind == "lib").map(|r| format!("{}.", r.name)).collect();
+    let rows: Vec<_> = if truthy(a.get("all")) { every } else { every.into_iter().filter(|r| !aliases.iter().any(|al| r.name.starts_with(al))).collect() };
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| format!("{} {} {}{}", short_hash(&r.hash), r.kind, r.name, if r.sig.is_empty() { String::new() } else { format!(" : {}", r.sig) }))
+        .collect();
+    Ok(format!("namespace {hash}\n{}", lines.join("\n")))
+}
+
+async fn shadow_view(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let names = match a.get("names") {
+        Some(Value::Array(xs)) => xs.iter().map(|x| js_string(Some(x))).collect::<Vec<_>>(),
+        Some(Value::String(s)) => s.chars().map(String::from).collect(),
+        _ => return Err(ToolError::Other("TypeError: a.names is not iterable".into())),
+    };
+    let map = ws.envs.cb.doc_map(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let mut out = vec![];
+    for n in &names {
+        out.push(ws.envs.cb.view_with_docs(&ns, &map, n).await?);
+    }
+    Ok(out.join("\n\n"))
+}
+
+async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let ns = ns_of(ws, Some(&branch)).await?;
+    let map = ws.envs.cb.doc_map(&branch).await?;
+    let name = opt(a, "name").unwrap_or_default();
+    let v = shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await?;
+    Ok(v.markdown(&|_| None))
+}
+
+async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let name = need(a, "name");
+    let cb = &mut ws.envs.cb;
+    let none = |v: Vec<String>| if v.is_empty() { "(none)".to_string() } else { v.join("\n") };
+    Ok(match a.get("kind").and_then(Value::as_str) {
+        Some("callers") => none(cb.callers(&ns, &name).await?),
+        Some("deps") => none(cb.deps(&ns, &name).await?),
+        Some("signature") => cb.signature(&ns, &name).await?,
+        _ => {
+            let budget = match a.get("budget") {
+                None | Some(Value::Null) => 6000,
+                Some(v) => v.as_f64().map(|f| f.max(0.0) as usize).unwrap_or(0),
+            };
+            cb.context_pack(&ns, &name, budget).await?
+        }
+    })
+}
+
+async fn shadow_find(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    use shadow_tools::nav::{Navigator, Query, parse_query, route_status};
+    let query = need(a, "query");
+    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let mut nav = Navigator::new(&mut ws.envs);
+    let q = parse_query(&query);
+    if let Query::Route { method, path } = &q {
+        let hits = nav.find_route(method.as_deref(), path, opt(a, "env").as_deref(), &branch).await?;
+        let text = hits
+            .iter()
+            .map(|h| format!("{} {} -> {} ({}); reaches {}", h.env, h.route, h.name, route_status(h), h.reaches.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(if text.is_empty() { "(no route matches)".into() } else { text });
+    }
+    let (_, ns) = nav.ns(&branch).await?;
+    let cb = &nav.envs.cb;
+    let hits = match q {
+        Query::Type(t) => Navigator::find_by_type(cb, &ns, &t, 50)?,
+        Query::Effect(e) => Navigator::find_by_effect(cb, &ns, &e)?,
+        Query::Name(n) => Navigator::find_by_name(cb, &ns, &n, 50),
+        Query::Route { .. } => unreachable!("handled above"),
+    };
+    let text = hits
+        .iter()
+        .map(|h| {
+            format!(
+                "{} {} : {}{}",
+                h.hash.as_deref().map(short_hash).unwrap_or_else(|| "builtin".into()),
+                h.name,
+                h.sig,
+                h.why.as_ref().filter(|w| !w.is_empty()).map(|w| format!(" ({w})")).unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(if text.is_empty() { "(nothing found)".into() } else { text })
+}
+
+async fn shadow_edit(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let source = opt(a, "source");
+    let renames = match a.get("renames") {
+        Some(Value::Array(xs)) => xs
+            .iter()
+            .map(|p| {
+                let p = p.as_array().cloned().unwrap_or_default();
+                (js_string(p.first()), js_string(p.get(1)))
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let req = EditRequest {
+        source: source.clone(),
+        renames,
+        deletes: strings(a.get("deletes")),
+        intent: need(a, "intent"),
+        base: opt(a, "base"),
+        author: agent(ws),
+        lints: Some(lints(ws)),
+        ..Default::default()
+    };
+    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let r = match ws.envs.cb.edit(&branch, &req).await {
+        Ok(r) => r,
+        // Keep the source so the error can quote the lines it points at.
+        Err(e) => {
+            return Err(match &source {
+                Some(s) if !s.is_empty() => with_source(s)(e),
+                _ => e,
+            }
+            .into());
+        }
+    };
+    Ok(format!("{}\nnamespace is now {}{}", format_edit(&r), r.result, warning_text(&r.warnings, source.as_deref())))
+}
+
+async fn shadow_fix(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    use shadow_codebase::fix::FixOptions;
+    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let source = need(a, "source");
+    let opts = FixOptions { maybe: truthy(a.get("maybe")), holes: truthy(a.get("holes")), lints: Some(lints(ws)) };
+    let r = ws.envs.cb.fix_source(&ns, &source, &opts).await?;
+    let ro = RenderOpts { source: Some(&r.source), file: Some("source"), color: false };
+    let left: Vec<String> = r.remaining.iter().map(|d| strip_more(&render_all(d, &ro))).collect();
+    let mut lines = vec![format!("{} fix(es) applied{}", r.applied.len(), if r.checks { "; the source checks" } else { "; the source does not check yet" })];
+    for x in &r.applied {
+        lines.push(format!(
+            "  - [{}] {}{}",
+            x.id.as_deref().unwrap_or("undefined"),
+            x.message,
+            x.def.as_ref().filter(|d| !d.is_empty()).map(|d| format!(" (in {d})")).unwrap_or_default()
+        ));
+    }
+    lines.push(String::new());
+    lines.push("fixed source:".into());
+    lines.push(r.source.clone());
+    if !left.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("left ({}):", r.remaining.len()));
+        lines.extend(left);
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn shadow_lib(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let action = opt(a, "action");
+    let name = opt(a, "name").filter(|n| !n.is_empty());
+    let version = opt(a, "version");
+    let alias = opt(a, "alias");
+    let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
+    let allow = match a.get("allow") {
+        Some(Value::Array(_)) => Some(strings(a.get("allow"))),
+        _ => None,
+    };
+    let args =
+        libtool::LibArgs { action: action.as_deref(), name: name.as_deref(), version: version.as_deref(), alias: alias.as_deref(), allow, branch: &branch };
+    Ok(libtool::lib_tool(ws, args).await?)
+}
+
+async fn shadow_lint(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let source = opt(a, "source").filter(|s| !s.is_empty());
+    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let cfg = lints(ws);
+    if let Some(source) = source {
+        let req = EditRequest { source: Some(source.clone()), author: agent(ws), intent: "lint".into(), lints: Some(cfg), ..Default::default() };
+        let (warnings, denied): (Vec<Value>, Vec<Value>) = match ws.envs.cb.compute_edit(&ns, &req).await {
+            Ok(r) => (r.warnings, vec![]),
+            Err(e) if truthy(e.detail.get("lintDenied")) => {
+                let list = |k: &str| e.detail.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+                (list("warnings"), list("errors"))
+            }
+            Err(e) => return Err(with_source(&source)(e).into()),
+        };
+        let ro = RenderOpts { source: Some(&source), file: Some("source"), color: false };
+        let mut parts: Vec<String> = denied.iter().map(|d| strip_more(&render_all(d, &ro))).collect();
+        if parts.is_empty() && warnings.is_empty() {
+            return Ok("no warnings".into());
+        }
+        if !denied.is_empty() {
+            parts.push(format!("{} lint error(s) set to deny: shadow_edit will refuse this source until they are fixed", denied.len()));
+        }
+        return Ok(parts.join("\n\n") + &warning_text(&warnings, Some(&source)));
+    }
+    let r = ws.envs.cb.lint_namespace(&ns, &cfg).await?;
+    if r.denied.is_empty() && r.warnings.is_empty() {
+        return Ok("no warnings".into());
+    }
+    let ro = RenderOpts::default();
+    let all: Vec<String> = r.denied.iter().chain(r.warnings.iter()).map(|d| strip_more(&render_all(d, &ro))).collect();
+    Ok(format!("{}\n\n{} error(s), {} warning(s)", all.join("\n\n"), r.denied.len(), r.warnings.len()))
+}
+
+async fn shadow_run(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let ns = ns_of(ws, opt(a, "branch").as_deref()).await?;
+    let cb = &mut ws.envs.cb;
+    let (_, hash) = cb.lookup(&ns, &need(a, "name")).await?;
+    let def = cb.get_def(&hash).await?;
+    let raw: Vec<Value> = a.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
+    let params: Vec<Type> = match &*def {
+        Def::Fn(t) | Def::Test(t) => match &t.sig {
+            Type::Fn { params, .. } => params.clone(),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    let mut args = vec![];
+    for (i, x) in raw.iter().enumerate() {
+        args.push(match params.get(i) {
+            Some(Type::Request) => request_from_arg(x)?,
+            _ => shadow_runtime::from_json(x).map_err(|e| err("usage", e))?,
+        });
+    }
+    cb.storage_closure([hash.as_str()]).await?;
+    let defs = shadow_runtime::handlers::FrozenDefs::of(cb);
+    let res = tokio::task::spawn_blocking(move || {
+        let handler = Arc::new(shadow_runtime::TestHandler::new(Some(defs.clone())));
+        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: None, fuel: None });
+        let v = rt.call(&hash, args)?;
+        let ops: Vec<String> = rt.events().iter().map(|e| e.op.clone()).collect();
+        Ok::<_, Box<ShadowError>>(format!("{}\neffects: {}", shadow_runtime::show_value(&v), if ops.is_empty() { "none".into() } else { ops.join(", ") }))
+    })
+    .await
+    .map_err(|e| ToolError::Other(format!("Error: {e}")))?;
+    Ok(res?)
+}
+
+async fn shadow_test(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let branch = opt(a, "branch");
+    let ns = ns_of(ws, branch.as_deref()).await?;
+    let mut r = ws.envs.run_tests(&ns).await?;
+    let map = ws.envs.cb.doc_map(branch.as_deref().unwrap_or("main")).await?;
+    r.extend(ws.envs.run_doc_tests(&map).await?);
+    let lines: Vec<String> = r
+        .iter()
+        .map(|t| {
+            format!(
+                "{} {}{}{}",
+                if t.pass { "pass" } else { "FAIL" },
+                t.name,
+                if t.cached { " (cached)" } else { "" },
+                t.error.as_ref().filter(|e| !e.is_empty()).map(|e| format!(": {e}")).unwrap_or_default()
+            )
+        })
+        .collect();
+    Ok(if lines.is_empty() { "(no tests)".into() } else { lines.join("\n") })
+}
+
+async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let (from, to) = (need(a, "from"), need(a, "to"));
+    let p = ws.envs.cb.fork(&from, &to).await?;
+    Ok(format!("forked {from} -> {to} at {}", p.ns))
+}
+
+async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions::default()).await?;
+    Ok(format_evidence(&evidence))
+}
+
+async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let mut rows = vec![];
+    for r in ws.envs.pending_requests(opt(a, "env").as_deref()).await? {
+        let by: indexmap::IndexSet<String> = ws.envs.approvals_for(&r.env, &r.id).await?.into_iter().map(|x| x.principal).collect();
+        let by: Vec<String> = by.into_iter().collect();
+        rows.push(format!(
+            "{} {} {} by {}: needs {} ({}){}",
+            r.id,
+            r.kind,
+            r.env,
+            r.initiator,
+            r.needs.min,
+            r.needs.reasons.join("; "),
+            if by.is_empty() { String::new() } else { format!("; approved by {}", by.join(", ")) }
+        ));
+    }
+    Ok(if rows.is_empty() { "(nothing is waiting for approval)".into() } else { rows.join("\n") })
+}
+
+fn shadow_explain(a: &Map<String, Value>) -> String {
+    if !truthy(a.get("code")) {
+        return explain_index();
+    }
+    let code = js_string(a.get("code"));
+    explain(&code).unwrap_or_else(|| format!("no error code {code}; call shadow_explain with no code to list them"))
+}
+
+async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let env = need(a, "env");
+    let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let who = agent(ws);
+    match ws.envs.promote(&env, &ns, &who, PromoteOptions { one_way: truthy(a.get("oneWay")), ..Default::default() }).await {
+        Ok(r) => Ok(format!("{}\npromoted {env}", format_evidence(&r.evidence))),
+        Err(e) if e.code == "pending" => {
+            // HP-8: hand back a request a person approves on their own device. Never a command that approves.
+            let request = js_string(e.detail.get("request"));
+            let env = js_string(e.detail.get("env"));
+            let link = match &ws.hub {
+                Some(h) => h.approval_link(&env, &request).await.ok(),
+                None => None,
+            };
+            Ok(format!(
+                "Waiting for a human. {}\nTell the person: request {request} for {env} needs their approval{}. They approve it with their own security key or passkey; you cannot. Once they have, call shadow_request_promotion again with the same branch to finish.",
+                e.message(),
+                link.map(|l| format!(" at {l}")).unwrap_or_default()
+            ))
+        }
+        Err(e) if e.code == "blocked" => Ok(format!("{}\nFix what blocks it, then ask again.", e.message())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// ---------- JSON-RPC ----------
+
+fn instructions(ws: &Workspace) -> String {
+    format!(
+        "Shadowlang stores code as hash-linked definitions. Find code with shadow_find, read with shadow_ls/shadow_view/shadow_query and docs with shadow_doc, change code only with shadow_edit (pass the namespace hash you read as base), verify with shadow_test and shadow_check. You act as {}, an agent: strict environments need a human's approval, made on their own device. Errors come back with a code (such as S0302), the lines they point at, `help:` fixes and a `next:` step; structuredContent.error.help[].edits holds exact edits, and ones marked applicability \"machine\" are safe to apply as is. shadow_explain gives the long form of a code. The standard library is usually pinned as std: use std.List.take, std.Map.insert, std.Text.slug, std.Result.collect, std.Validate.email and the rest by those full names (shadow_lib show std lists them); other libraries come in with shadow_lib add. Successful edits can come back with lint warnings (code that checks but is probably not what you meant), in the same shape; shadow_fix applies the safe fixes to a source and shadow_lint checks a source or the whole branch. HTTP handlers take one Text per route :param (plus the body for POST/PUT/PATCH) or a single Request, and return Text (200), a Response for other statuses and headers (Response.created, Response.notFound, Response.redirect, Response.json, Response.withHeader), an Option (None is a 404), or any other value, sent as JSON.",
+        agent(ws)
+    )
+}
+
+/// The reply to a tool call that threw: the rendered diagnostic first (what a person would
+/// read), then the next step, and every field as structured content.
+pub fn error_result(e: ToolError) -> Value {
+    match e {
+        ToolError::Other(text) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
+        ToolError::Shadow(e) => {
+            let ro = RenderOpts { source: e.source.as_deref(), file: e.file.as_deref(), color: false };
+            let mut d = diagnostic_json(&e.to_json(), &ro);
+            let rendered = d.as_object_mut().and_then(|m| m.shift_remove("rendered")).map(|v| js_string(Some(&v))).unwrap_or_default();
+            let next = js_string(d.get("next"));
+            json!({ "content": [{ "type": "text", "text": format!("{rendered}\nnext: {next}") }], "structuredContent": { "error": d }, "isError": true })
+        }
+    }
+}
+
+/// JavaScript prints whole floats without a fraction; ids are echoed as JSON.stringify would.
+fn js_id(v: &Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or(0.0);
+            if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 { json!(f as i64) } else { v.clone() }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Answer one line of input. None for blank lines and notifications.
+pub async fn handle_line(ws: &mut Workspace, line: &str) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        return Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }));
+    };
+    // Notifications (no id) get no answer. (A bare `null` line is ignored.)
+    let id = js_id(msg.get("id")?);
+    let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    let params = msg.get("params");
+    let method = msg.get("method");
+    Some(match method.and_then(Value::as_str) {
+        Some("initialize") => {
+            let version = params.and_then(|p| p.get("protocolVersion")).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!("2025-06-18"));
+            reply(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "shadowlang", "version": "0.1.0" },
+                "instructions": instructions(ws),
+            }))
+        }
+        Some("ping") => reply(json!({})),
+        Some("tools/list") => reply(
+            json!({ "tools": tools().into_iter().map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input_schema })).collect::<Vec<_>>() }),
+        ),
+        Some("tools/call") => {
+            let name = params.and_then(|p| p.get("name"));
+            let args = match params.and_then(|p| p.get("arguments")) {
+                Some(Value::Object(m)) => m.clone(),
+                _ => Map::new(),
+            };
+            let found = match name.and_then(Value::as_str) {
+                Some(n) => call_tool(ws, n, &args).await,
+                None => None,
+            };
+            match found {
+                None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": format!("unknown tool {}", js_string(name)) } }),
+                Some(Ok(text)) => reply(json!({ "content": [{ "type": "text", "text": text }] })),
+                Some(Err(e)) => reply(error_result(e)),
+            }
+        }
+        _ => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {}", js_string(method)) } }),
+    })
+}
+
+/// Serve newline-delimited JSON-RPC from `input` to `output` until the input ends. One request
+/// at a time, in order.
+pub async fn serve<I, O>(ws: &mut Workspace, mut input: I, mut output: O) -> std::io::Result<()>
+where
+    I: AsyncBufRead + Unpin,
+    O: AsyncWrite + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(b'\n', &mut buf).await? == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(msg) = handle_line(ws, line).await {
+            let mut out = serde_json::to_string(&msg).unwrap_or_default();
+            out.push('\n');
+            output.write_all(out.as_bytes()).await?;
+            output.flush().await?;
+        }
+    }
+}
+
+/// `shadow mcp`: serve on stdin and stdout.
+pub async fn run_stdio(ws: &mut Workspace) -> std::io::Result<()> {
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    serve(ws, stdin, tokio::io::stdout()).await
+}

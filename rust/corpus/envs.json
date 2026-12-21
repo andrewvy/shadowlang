@@ -1,0 +1,977 @@
+{
+ "worlds": [
+  {
+   "name": "relaxed",
+   "objects": {
+    "bundles/sh1_0d757f16f91a6483fdf314e80dc4c412": "{\"v\":1,\"roots\":[\"sh1_6518abd86cb4655d2e08979c78740203\",\"sh1_a96753ff99a5671389cbde3daef200e3\",\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"sh1_fd1e596daf1389a6852a1d7559863b85\"],\"defs\":{\"sh1_6518abd86cb4655d2e08979c78740203\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\",\"Log\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.put\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"local\",\"i\":0}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Log.info\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created user \"},{\"k\":\"local\",\"i\":2}]}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created \"},{\"k\":\"local\",\"i\":3}]}}}},\"labels\":{\"sinks\":[0],\"flows\":[0]}}},\"sh1_a96753ff99a5671389cbde3daef200e3\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Int.toText\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.length\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.keys\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"}]}]}]},{\"k\":\"lit\",\"v\":\" users\"}]}}}},\"sh1_c1ec180f449e449e2886edac1510ea6c\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hello, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}},\"sh1_ec9a14b5c6b16b98851eced85d2e1734\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}},\"sh1_fd1e596daf1389a6852a1d7559863b85\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}}}}",
+    "bundles/sh1_4fc544e3810fc5fd8eabcf3610e5133b": "{\"v\":1,\"roots\":[\"sh1_6975ba00ae94465f74250a11139328f5\",\"sh1_a27121537848e3d15b878d270f7e89e8\"],\"defs\":{\"sh1_6975ba00ae94465f74250a11139328f5\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"List\",\"a\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.filter\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.rows\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"}]},{\"k\":\"lam\",\"params\":[{\"n\":\"t\",\"t\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"!\"},\"args\":[{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"done\"}]}}]}}}},\"sh1_a27121537848e3d15b878d270f7e89e8\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Response\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"title\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"if\",\"c\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.insert\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"},{\"k\":\"local\",\"i\":1},{\"k\":\"record\",\"type\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":false}],[\"title\",{\"k\":\"local\",\"i\":0}]]}]},\"t\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.created\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"added \"},{\"k\":\"local\",\"i\":1}]}]},\"e\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.conflict\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"todo \"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"lit\",\"v\":\" already exists\"}]}]}}}}},\"sh1_b7faa7078c345eea469187ff7505969e\":{\"v\":1,\"def\":{\"kind\":\"type\",\"name\":\"Todo\",\"record\":[[\"done\",{\"t\":\"Bool\"}],[\"title\",{\"t\":\"Text\"}]]}},\"sh1_ffbba83143d0153094bee7947ff832ba\":{\"v\":1,\"def\":{\"kind\":\"table\",\"name\":\"todos\",\"key\":{\"t\":\"Text\"},\"row\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}}}}",
+    "bundles/sh1_cf2d5ee770e9c2bc9860a8db9dfa980c": "{\"v\":1,\"roots\":[\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"sh1_6518abd86cb4655d2e08979c78740203\",\"sh1_a96753ff99a5671389cbde3daef200e3\",\"sh1_f95061a60127f8d313915cf5e74dbf03\"],\"defs\":{\"sh1_217db4ea17343d2fff2e93952c0b9f4f\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}},\"sh1_3bd93705e5b3f715f156ede13fe72a0c\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hi, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}},\"sh1_6518abd86cb4655d2e08979c78740203\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\",\"Log\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.put\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"local\",\"i\":0}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Log.info\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created user \"},{\"k\":\"local\",\"i\":2}]}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created \"},{\"k\":\"local\",\"i\":3}]}}}},\"labels\":{\"sinks\":[0],\"flows\":[0]}}},\"sh1_a96753ff99a5671389cbde3daef200e3\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Int.toText\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.length\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.keys\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"}]}]}]},{\"k\":\"lit\",\"v\":\" users\"}]}}}},\"sh1_f95061a60127f8d313915cf5e74dbf03\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}}}}",
+    "data/tbl/t/todos/k1": "{\"k\":\"1\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"v\":{\"$\":\"rec\",\"f\":{\"done\":false,\"title\":\"water plants\"}}}",
+    "data/tbl/t/todos/k2": "{\"k\":\"2\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"v\":{\"$\":\"rec\",\"f\":{\"done\":false,\"title\":\"call mom\"}}}",
+    "data/tbl/tmeta/todos/shape/sh1_b7faa7078c345eea469187ff7505969e": "{}",
+    "defs/sh1_217db4ea17343d2fff2e93952c0b9f4f": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}}",
+    "defs/sh1_22110761146479e7f2a170acaf2b8e6a": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Response\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"title\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"if\",\"c\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.insert\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"},{\"k\":\"local\",\"i\":1},{\"k\":\"record\",\"type\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":false}],[\"due\",{\"k\":\"lit\",\"v\":0}],[\"title\",{\"k\":\"local\",\"i\":0}]]}]},\"t\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.created\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"added \"},{\"k\":\"local\",\"i\":1}]}]},\"e\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.conflict\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"todo \"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"lit\",\"v\":\" already exists\"}]}]}}}}}",
+    "defs/sh1_28f330e02171acb9e454e1e0d3a6ca2b": "{\"v\":1,\"def\":{\"kind\":\"type\",\"name\":\"Todo\",\"record\":[[\"done\",{\"t\":\"Bool\"}],[\"due\",{\"t\":\"Int\"}],[\"title\",{\"t\":\"Text\"}]]}}",
+    "defs/sh1_2ce6b3ae418c4d08903521121fbb60c1": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"+\"},\"args\":[{\"k\":\"lit\",\"v\":1},{\"k\":\"lit\",\"v\":1}]},{\"k\":\"lit\",\"v\":3}]}}}}",
+    "defs/sh1_2e8a7f6149e830383c734c3ef2c73c66": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_22110761146479e7f2a170acaf2b8e6a\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"water plants\"}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_22110761146479e7f2a170acaf2b8e6a\"},\"args\":[{\"k\":\"lit\",\"v\":\"2\"},{\"k\":\"lit\",\"v\":\"call mom\"}]},\"body\":{\"k\":\"let\",\"n\":\"again\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_22110761146479e7f2a170acaf2b8e6a\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"something else\"}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_6f10a25b0bdd4398058d9e1790936711\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"&&\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"&&\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.status\"},\"args\":[{\"k\":\"local\",\"i\":1}]},{\"k\":\"lit\",\"v\":409}]},{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_7242061c1fb1ff9abd79404133a22caf\"},\"args\":[]},{\"k\":\"list\",\"items\":[{\"k\":\"record\",\"type\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":false}],[\"due\",{\"k\":\"lit\",\"v\":0}],[\"title\",{\"k\":\"lit\",\"v\":\"call mom\"}]]}]}]}]},{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.count\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"}]},{\"k\":\"lit\",\"v\":2}]}]}}}}}}}}",
+    "defs/sh1_35ed8f7ef12769fa8e7f1745731ae38c": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"lit\",\"v\":\"Ada\"}]},{\"k\":\"lit\",\"v\":\"Hello, Ada!\"}]}}}}",
+    "defs/sh1_3bd93705e5b3f715f156ede13fe72a0c": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hi, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}}",
+    "defs/sh1_4425b50187e4f3d400ad0945b77b96dd": "{\"v\":1,\"def\":{\"kind\":\"table\",\"name\":\"todos\",\"key\":{\"t\":\"Text\"},\"row\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}}}",
+    "defs/sh1_52ae4a3a92cc93f6f9615288f34e05fa": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_6518abd86cb4655d2e08979c78740203\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"Grace\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"}]},{\"k\":\"lit\",\"v\":\"Hello, Grace!\"}]}}}}}",
+    "defs/sh1_6518abd86cb4655d2e08979c78740203": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\",\"Log\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.put\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"local\",\"i\":0}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Log.info\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created user \"},{\"k\":\"local\",\"i\":2}]}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created \"},{\"k\":\"local\",\"i\":3}]}}}},\"labels\":{\"sinks\":[0],\"flows\":[0]}}}",
+    "defs/sh1_6975ba00ae94465f74250a11139328f5": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"List\",\"a\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.filter\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.rows\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"}]},{\"k\":\"lam\",\"params\":[{\"n\":\"t\",\"t\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"!\"},\"args\":[{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"done\"}]}}]}}}}",
+    "defs/sh1_6f10a25b0bdd4398058d9e1790936711": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.update\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"},{\"k\":\"local\",\"i\":0},{\"k\":\"lam\",\"params\":[{\"n\":\"t\",\"t\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Option.map\"},\"args\":[{\"k\":\"local\",\"i\":0},{\"k\":\"lam\",\"params\":[{\"n\":\"x\",\"t\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}}],\"body\":{\"k\":\"record\",\"type\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":true}],[\"due\",{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"due\"}],[\"title\",{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"title\"}]]}}]}}]}}}}",
+    "defs/sh1_7242061c1fb1ff9abd79404133a22caf": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"List\",\"a\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.filter\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.rows\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"}]},{\"k\":\"lam\",\"params\":[{\"n\":\"t\",\"t\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"!\"},\"args\":[{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"done\"}]}}]}}}}",
+    "defs/sh1_84f79c4ef054a294f692e72596d5eaf4": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"if\",\"c\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Text.length\"},\"args\":[{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":0}]},\"t\":{\"k\":\"lit\",\"v\":\"\"},\"e\":{\"k\":\"hole\",\"name\":\"loud\"}}}}}",
+    "defs/sh1_8ec4c750f429dc97ac7030c22cc41549": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.get\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"},{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_a27121537848e3d15b878d270f7e89e8": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Response\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"title\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"if\",\"c\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.insert\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"},{\"k\":\"local\",\"i\":1},{\"k\":\"record\",\"type\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":false}],[\"title\",{\"k\":\"local\",\"i\":0}]]}]},\"t\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.created\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"added \"},{\"k\":\"local\",\"i\":1}]}]},\"e\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.conflict\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"todo \"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"lit\",\"v\":\" already exists\"}]}]}}}}}",
+    "defs/sh1_a2ffd1cf89301fd8fafd0f9c510948bf": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.get\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"},{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_a96753ff99a5671389cbde3daef200e3": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Int.toText\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.length\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.keys\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"}]}]}]},{\"k\":\"lit\",\"v\":\" users\"}]}}}}",
+    "defs/sh1_acab2c32da483e0581818c13799907b6": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Email\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Email.send\"},\"args\":[{\"k\":\"local\",\"i\":0},{\"k\":\"lit\",\"v\":\"hi\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"local\",\"i\":1}]}}}}}",
+    "defs/sh1_adb4df5a034f597f77e3f5d093226d10": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"lit\",\"v\":\"Ada\"}]},{\"k\":\"lit\",\"v\":\"Hi, Ada!\"}]}}}}",
+    "defs/sh1_b7faa7078c345eea469187ff7505969e": "{\"v\":1,\"def\":{\"kind\":\"type\",\"name\":\"Todo\",\"record\":[[\"done\",{\"t\":\"Bool\"}],[\"title\",{\"t\":\"Text\"}]]}}",
+    "defs/sh1_c1ec180f449e449e2886edac1510ea6c": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hello, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}}",
+    "defs/sh1_c53d753f2280ee888c414e9d6edfa26a": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_a27121537848e3d15b878d270f7e89e8\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"water plants\"}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_a27121537848e3d15b878d270f7e89e8\"},\"args\":[{\"k\":\"lit\",\"v\":\"2\"},{\"k\":\"lit\",\"v\":\"call mom\"}]},\"body\":{\"k\":\"let\",\"n\":\"again\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_a27121537848e3d15b878d270f7e89e8\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"something else\"}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"&&\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"&&\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Response.status\"},\"args\":[{\"k\":\"local\",\"i\":1}]},{\"k\":\"lit\",\"v\":409}]},{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_6975ba00ae94465f74250a11139328f5\"},\"args\":[]},{\"k\":\"list\",\"items\":[{\"k\":\"record\",\"type\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":false}],[\"title\",{\"k\":\"lit\",\"v\":\"call mom\"}]]}]}]}]},{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.count\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"}]},{\"k\":\"lit\",\"v\":2}]}]}}}}}}}}",
+    "defs/sh1_c96b60cb4da1c3a3d912a97927e15fd3": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_6518abd86cb4655d2e08979c78740203\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"Grace\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_fd1e596daf1389a6852a1d7559863b85\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"}]},{\"k\":\"lit\",\"v\":\"Hello, Grace!\"}]}}}}}",
+    "defs/sh1_d5f5bd47091aaed0637d122cc5ec3a9e": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Table.update\"},\"args\":[{\"k\":\"ref\",\"h\":\"sh1_ffbba83143d0153094bee7947ff832ba\"},{\"k\":\"local\",\"i\":0},{\"k\":\"lam\",\"params\":[{\"n\":\"t\",\"t\":{\"t\":\"Option\",\"a\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Option.map\"},\"args\":[{\"k\":\"local\",\"i\":0},{\"k\":\"lam\",\"params\":[{\"n\":\"x\",\"t\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}],\"body\":{\"k\":\"record\",\"type\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"fields\":[[\"done\",{\"k\":\"lit\",\"v\":true}],[\"title\",{\"k\":\"field\",\"e\":{\"k\":\"local\",\"i\":0},\"name\":\"title\"}]]}}]}}]}}}}",
+    "defs/sh1_ec9a14b5c6b16b98851eced85d2e1734": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_f95061a60127f8d313915cf5e74dbf03": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_fd1e596daf1389a6852a1d7559863b85": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}}",
+    "defs/sh1_ffbba83143d0153094bee7947ff832ba": "{\"v\":1,\"def\":{\"kind\":\"table\",\"name\":\"todos\",\"key\":{\"t\":\"Text\"},\"row\":{\"t\":\"named\",\"h\":\"sh1_b7faa7078c345eea469187ff7505969e\"}}}",
+    "evidence/sh1_230ac4702497995f1137bfd151a30ac3": "{\"v\":1,\"env\":\"dev\",\"from\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"to\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"pass\":false,\"error\":\"returned false\",\"cached\":false},{\"name\":\"finishingATodoClosesIt\",\"hash\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"pass\":true,\"cached\":true},{\"name\":\"greetsByName\",\"hash\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"pass\":true,\"cached\":false}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[\"Db\",\"Log\"],\"after\":[\"Db\",\"Log\"],\"added\":[],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[\"Db\"],\"after\":[\"Db\"],\"added\":[],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[\"Db\"],\"after\":[\"Db\"],\"added\":[],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"entries\":{\"GET /hello/:name\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.078Z\"}",
+    "evidence/sh1_27298a882538096026e965c054332d13": "{\"v\":1,\"env\":\"dev\",\"from\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"to\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"kind\":\"rollback\",\"tests\":[],\"effectDelta\":[],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.081Z\"}",
+    "evidence/sh1_48a6f5823743d8f5d021621a89a38232": "{\"v\":1,\"env\":\"tbl\",\"from\":null,\"to\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"pass\":false,\"error\":\"returned false\",\"cached\":true},{\"name\":\"finishingATodoClosesIt\",\"hash\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"pass\":true,\"cached\":true},{\"name\":\"greetsByName\",\"hash\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"pass\":true,\"cached\":true}],\"effectDelta\":[{\"route\":\"POST /todos/:id\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]},{\"route\":\"GET /todos/open\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"routes\":{\"added\":[\"POST /todos/:id\",\"GET /todos/open\"],\"removed\":[],\"changed\":[]},\"tables\":[{\"name\":\"todos\",\"row\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"shapes\":[],\"rowName\":\"Todo\"}],\"entries\":{\"POST /todos/:id\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"GET /todos/open\":\"sh1_6975ba00ae94465f74250a11139328f5\"},\"time\":\"2026-12-19T12:43:02.085Z\"}",
+    "evidence/sh1_6e3a2a648510076bcf05215a9d730b6a": "{\"v\":1,\"env\":\"dev\",\"from\":null,\"to\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"pass\":true,\"cached\":false},{\"name\":\"finishingATodoClosesIt\",\"hash\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"pass\":true,\"cached\":false},{\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"pass\":true,\"cached\":false}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[],\"after\":[\"Db\",\"Log\"],\"added\":[\"Db\",\"Log\"],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"routes\":{\"added\":[\"GET /hello/:name\",\"POST /users/:id\",\"GET /users/:id\",\"GET /users\"],\"removed\":[],\"changed\":[]},\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.073Z\"}",
+    "keys/mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie_6G7gd0g-s.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFmkWihOnb9r986CCA4tGxI7rLSx3QOpyG+ohgePu/7X\n",
+    "keys/qDOFmMIlUfL7QBupDSgt0U_kXKwg2RiWdxqIgbWUPCo.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIBmKuj2fbMaMtT5BR8BsQAhyqPSr2QCP2WSLBRZ2VMw\n",
+    "ns/sh1_05e9bc3f1913abb841e352f93d059612": "{\"v\":1,\"names\":{\"Todo\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"api.hello\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"createThenGet\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"finishingATodoClosesIt\":\"sh1_2e8a7f6149e830383c734c3ef2c73c66\",\"greet\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\",\"greetsByName\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"todos\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\",\"todos.add\":\"sh1_22110761146479e7f2a170acaf2b8e6a\",\"todos.finish\":\"sh1_6f10a25b0bdd4398058d9e1790936711\",\"todos.get\":\"sh1_a2ffd1cf89301fd8fafd0f9c510948bf\",\"todos.open\":\"sh1_7242061c1fb1ff9abd79404133a22caf\"}}",
+    "ns/sh1_0fb7a0674985b2aeab6e32b552933104": "{\"v\":1,\"names\":{\"Todo\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"api.hello\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"createThenGet\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"finishingATodoClosesIt\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"greet\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\",\"greetsByName\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"todos\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"todos.add\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"todos.finish\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"todos.get\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"todos.open\":\"sh1_6975ba00ae94465f74250a11139328f5\"}}",
+    "ns/sh1_470e0c68ba62d152fe1dd3557dd1729b": "{\"v\":1,\"names\":{}}",
+    "ns/sh1_70635bb612617e130930608d078215e7": "{\"v\":1,\"names\":{\"Todo\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"api.hello\":\"sh1_acab2c32da483e0581818c13799907b6\",\"createThenGet\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"finishingATodoClosesIt\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"greet\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\",\"greetsByName\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"todos\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"todos.add\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"todos.finish\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"todos.get\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"todos.open\":\"sh1_6975ba00ae94465f74250a11139328f5\"}}",
+    "ns/sh1_9f77efe96752cfe3e9abbde6a7f917f1": "{\"v\":1,\"names\":{\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"api.hello\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"createThenGet\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"greet\":\"sh1_c1ec180f449e449e2886edac1510ea6c\",\"greetsByName\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\"}}",
+    "ns/sh1_b66b07adcd4ae607b514ee6fb69c25a4": "{\"v\":1,\"names\":{\"Todo\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"api.hello\":\"sh1_84f79c4ef054a294f692e72596d5eaf4\",\"createThenGet\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"finishingATodoClosesIt\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"greet\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\",\"greetsByName\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"todos\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"todos.add\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"todos.finish\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"todos.get\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"todos.open\":\"sh1_6975ba00ae94465f74250a11139328f5\"}}",
+    "ns/sh1_ca5280dc8bd5d3272f71db7b03e5bd31": "{\"v\":1,\"names\":{\"Todo\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"api.hello\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"createThenGet\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"finishingATodoClosesIt\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"greet\":\"sh1_c1ec180f449e449e2886edac1510ea6c\",\"greetsByName\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"todos\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"todos.add\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"todos.finish\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"todos.get\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"todos.open\":\"sh1_6975ba00ae94465f74250a11139328f5\"}}",
+    "ns/sh1_ee6d752c80d8e097a26ce342318f3fff": "{\"v\":1,\"names\":{\"Todo\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\",\"api.hello\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"broken\":\"sh1_2ce6b3ae418c4d08903521121fbb60c1\",\"createThenGet\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\",\"finishingATodoClosesIt\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"greet\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\",\"greetsByName\":\"sh1_adb4df5a034f597f77e3f5d093226d10\",\"todos\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"todos.add\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"todos.finish\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"todos.get\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"todos.open\":\"sh1_6975ba00ae94465f74250a11139328f5\"}}",
+    "patches/sh1_3e28c883f715ff0068f086c7a5d4e10e": "{\"v\":1,\"base\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"result\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"parent\":\"sh1_f4a8a5b8a9b321c61ffb3e0c1e1c9ef5\",\"author\":\"agent:a\",\"intent\":\"friendlier\",\"time\":\"2026-12-19T12:43:02.076Z\",\"ops\":[{\"op\":\"replace\",\"name\":\"greet\",\"from\":\"sh1_c1ec180f449e449e2886edac1510ea6c\",\"to\":\"sh1_3bd93705e5b3f715f156ede13fe72a0c\"},{\"op\":\"replace\",\"name\":\"greetsByName\",\"from\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"to\":\"sh1_adb4df5a034f597f77e3f5d093226d10\"},{\"op\":\"propagate\",\"name\":\"api.getUser\",\"from\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"to\":\"sh1_217db4ea17343d2fff2e93952c0b9f4f\"},{\"op\":\"propagate\",\"name\":\"api.hello\",\"from\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"to\":\"sh1_f95061a60127f8d313915cf5e74dbf03\"},{\"op\":\"propagate\",\"name\":\"createThenGet\",\"from\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"to\":\"sh1_52ae4a3a92cc93f6f9615288f34e05fa\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_4716d682c0fbaae49b26bdc797e118e9": "{\"v\":1,\"base\":\"sh1_470e0c68ba62d152fe1dd3557dd1729b\",\"result\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"parent\":null,\"author\":\"agent:a\",\"intent\":\"load app\",\"time\":\"2026-12-19T12:43:02.056Z\",\"ops\":[{\"op\":\"add\",\"name\":\"greet\",\"hash\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},{\"op\":\"add\",\"name\":\"api.hello\",\"hash\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\"},{\"op\":\"add\",\"name\":\"api.createUser\",\"hash\":\"sh1_6518abd86cb4655d2e08979c78740203\"},{\"op\":\"add\",\"name\":\"api.getUser\",\"hash\":\"sh1_fd1e596daf1389a6852a1d7559863b85\"},{\"op\":\"add\",\"name\":\"api.countUsers\",\"hash\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},{\"op\":\"add\",\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\"},{\"op\":\"add\",\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_82648b3957ae630c81e0019751897da2": "{\"v\":1,\"base\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"result\":\"sh1_05e9bc3f1913abb841e352f93d059612\",\"parent\":\"sh1_3e28c883f715ff0068f086c7a5d4e10e\",\"author\":\"agent:a\",\"intent\":\"due dates\",\"time\":\"2026-12-19T12:43:02.094Z\",\"ops\":[{\"op\":\"replace\",\"name\":\"Todo\",\"from\":\"sh1_b7faa7078c345eea469187ff7505969e\",\"to\":\"sh1_28f330e02171acb9e454e1e0d3a6ca2b\"},{\"op\":\"replace\",\"name\":\"todos\",\"from\":\"sh1_ffbba83143d0153094bee7947ff832ba\",\"to\":\"sh1_4425b50187e4f3d400ad0945b77b96dd\"},{\"op\":\"replace\",\"name\":\"todos.add\",\"from\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"to\":\"sh1_22110761146479e7f2a170acaf2b8e6a\"},{\"op\":\"replace\",\"name\":\"todos.get\",\"from\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\",\"to\":\"sh1_a2ffd1cf89301fd8fafd0f9c510948bf\"},{\"op\":\"replace\",\"name\":\"todos.finish\",\"from\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\",\"to\":\"sh1_6f10a25b0bdd4398058d9e1790936711\"},{\"op\":\"replace\",\"name\":\"todos.open\",\"from\":\"sh1_6975ba00ae94465f74250a11139328f5\",\"to\":\"sh1_7242061c1fb1ff9abd79404133a22caf\"},{\"op\":\"replace\",\"name\":\"finishingATodoClosesIt\",\"from\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\",\"to\":\"sh1_2e8a7f6149e830383c734c3ef2c73c66\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_99667e401dcc1a7df7667b11337ccb11": "{\"v\":1,\"base\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"result\":\"sh1_70635bb612617e130930608d078215e7\",\"parent\":\"sh1_3e28c883f715ff0068f086c7a5d4e10e\",\"author\":\"agent:a\",\"intent\":\"mail\",\"time\":\"2026-12-19T12:43:02.090Z\",\"ops\":[{\"op\":\"replace\",\"name\":\"api.hello\",\"from\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"to\":\"sh1_acab2c32da483e0581818c13799907b6\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_c703a8040240290e89d82777dd7e7d55": "{\"v\":1,\"base\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"result\":\"sh1_ee6d752c80d8e097a26ce342318f3fff\",\"parent\":\"sh1_3e28c883f715ff0068f086c7a5d4e10e\",\"author\":\"agent:a\",\"intent\":\"a failing test\",\"time\":\"2026-12-19T12:43:02.087Z\",\"ops\":[{\"op\":\"add\",\"name\":\"broken\",\"hash\":\"sh1_2ce6b3ae418c4d08903521121fbb60c1\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_e8f8bec66d322dad26221a262d996a5e": "{\"v\":1,\"base\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"result\":\"sh1_b66b07adcd4ae607b514ee6fb69c25a4\",\"parent\":\"sh1_3e28c883f715ff0068f086c7a5d4e10e\",\"author\":\"agent:a\",\"intent\":\"a hole\",\"time\":\"2026-12-19T12:43:02.088Z\",\"ops\":[{\"op\":\"replace\",\"name\":\"api.hello\",\"from\":\"sh1_f95061a60127f8d313915cf5e74dbf03\",\"to\":\"sh1_84f79c4ef054a294f692e72596d5eaf4\"}],\"todos\":[],\"holes\":[{\"def\":\"api.hello\",\"name\":\"loud\",\"type\":\"Text\"}]}",
+    "patches/sh1_f4a8a5b8a9b321c61ffb3e0c1e1c9ef5": "{\"v\":1,\"base\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"result\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"parent\":\"sh1_4716d682c0fbaae49b26bdc797e118e9\",\"author\":\"agent:a\",\"intent\":\"todos\",\"time\":\"2026-12-19T12:43:02.063Z\",\"ops\":[{\"op\":\"add\",\"name\":\"Todo\",\"hash\":\"sh1_b7faa7078c345eea469187ff7505969e\"},{\"op\":\"add\",\"name\":\"todos\",\"hash\":\"sh1_ffbba83143d0153094bee7947ff832ba\"},{\"op\":\"add\",\"name\":\"todos.add\",\"hash\":\"sh1_a27121537848e3d15b878d270f7e89e8\"},{\"op\":\"add\",\"name\":\"todos.get\",\"hash\":\"sh1_8ec4c750f429dc97ac7030c22cc41549\"},{\"op\":\"add\",\"name\":\"todos.finish\",\"hash\":\"sh1_d5f5bd47091aaed0637d122cc5ec3a9e\"},{\"op\":\"add\",\"name\":\"todos.open\",\"hash\":\"sh1_6975ba00ae94465f74250a11139328f5\"},{\"op\":\"add\",\"name\":\"finishingATodoClosesIt\",\"hash\":\"sh1_c53d753f2280ee888c414e9d6edfa26a\"}],\"todos\":[],\"holes\":[]}",
+    "refs/env/dev": "{\"env\":\"dev\",\"seq\":4,\"ns\":\"sh1_ca5280dc8bd5d3272f71db7b03e5bd31\",\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\",\"Email\"],\"policy\":{\"requireTests\":false,\"blockHoles\":false}},\"history\":[],\"evidence\":\"sh1_27298a882538096026e965c054332d13\",\"prev\":\"sh1_732e0b2d41c7c6268a4de1c1115fc70e\",\"signer\":\"agent:a\",\"v\":2,\"entryHistory\":[],\"approvalHistory\":[],\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"sig\":{\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABADV7h2QF+O83Eqd62xJwvAkOOhPc6ZCa62M3qJ0pd0tbZJ3VqPHlss/ge+afB/zUtIC9LV9gt8RISQIFbze7pBw==\"}}",
+    "refs/env/prod": "{\"env\":\"prod\",\"seq\":0,\"ns\":null,\"entries\":{},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\"],\"policy\":{\"requireTests\":true,\"blockHoles\":true}},\"history\":[],\"evidence\":null,\"prev\":null,\"signer\":\"agent:a\",\"v\":2,\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"sig\":{\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAwZQnokaHd4F6HLkm/QpnTLhC6xFc1RLdIhKz+2DPqO0BNePG2Vu2FhGAgXGsdQowi/dDovahD3IIVFq1X0i8Dg==\"}}",
+    "refs/env/tbl": "{\"env\":\"tbl\",\"seq\":1,\"ns\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"entries\":{\"POST /todos/:id\":\"sh1_a27121537848e3d15b878d270f7e89e8\",\"GET /todos/open\":\"sh1_6975ba00ae94465f74250a11139328f5\"},\"config\":{\"routes\":{\"POST /todos/:id\":\"todos.add\",\"GET /todos/open\":\"todos.open\"},\"grants\":[\"Db\"],\"policy\":{\"requireTests\":false,\"blockHoles\":false}},\"history\":[],\"evidence\":\"sh1_48a6f5823743d8f5d021621a89a38232\",\"prev\":\"sh1_9d5f80913518a09c005c846a471bb02b\",\"signer\":\"agent:a\",\"v\":2,\"entryHistory\":[],\"approvalHistory\":[],\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"sig\":{\"keyId\":\"SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA/+1kpNXwt3lKtAOEmUKL/hU+Xk8YfMlMh1GAqr/HyTPwScJQbiOdUOWcFk+BrMxzOT6/SJpa/0lE+0q7j/d0Ag==\"}}",
+    "refs/ns/email": "{\"v\":1,\"ns\":\"sh1_70635bb612617e130930608d078215e7\",\"head\":\"sh1_99667e401dcc1a7df7667b11337ccb11\",\"seq\":1}",
+    "refs/ns/failing": "{\"v\":1,\"ns\":\"sh1_ee6d752c80d8e097a26ce342318f3fff\",\"head\":\"sh1_c703a8040240290e89d82777dd7e7d55\",\"seq\":1}",
+    "refs/ns/holes": "{\"v\":1,\"ns\":\"sh1_b66b07adcd4ae607b514ee6fb69c25a4\",\"head\":\"sh1_e8f8bec66d322dad26221a262d996a5e\",\"seq\":1}",
+    "refs/ns/main": "{\"v\":1,\"ns\":\"sh1_0fb7a0674985b2aeab6e32b552933104\",\"head\":\"sh1_3e28c883f715ff0068f086c7a5d4e10e\",\"seq\":3}",
+    "refs/ns/shape": "{\"v\":1,\"ns\":\"sh1_05e9bc3f1913abb841e352f93d059612\",\"head\":\"sh1_82648b3957ae630c81e0019751897da2\",\"seq\":1}",
+    "testcache/sh1_2ce6b3ae418c4d08903521121fbb60c1--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":false,\"error\":\"returned false\"}",
+    "testcache/sh1_2e8a7f6149e830383c734c3ef2c73c66--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "testcache/sh1_35ed8f7ef12769fa8e7f1745731ae38c--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "testcache/sh1_52ae4a3a92cc93f6f9615288f34e05fa--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":false,\"error\":\"returned false\"}",
+    "testcache/sh1_adb4df5a034f597f77e3f5d093226d10--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "testcache/sh1_c53d753f2280ee888c414e9d6edfa26a--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "testcache/sh1_c96b60cb4da1c3a3d912a97927e15fd3--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}"
+   },
+   "records": {
+    "dev": {
+     "env": "dev",
+     "seq": 4,
+     "ns": "sh1_ca5280dc8bd5d3272f71db7b03e5bd31",
+     "entries": {
+      "GET /hello/:name": "sh1_ec9a14b5c6b16b98851eced85d2e1734",
+      "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+      "GET /users/:id": "sh1_fd1e596daf1389a6852a1d7559863b85",
+      "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+     },
+     "config": {
+      "routes": {
+       "GET /hello/:name": "api.hello",
+       "POST /users/:id": "api.createUser",
+       "GET /users/:id": "api.getUser",
+       "GET /users": "api.countUsers"
+      },
+      "grants": [
+       "Db",
+       "Log",
+       "Email"
+      ],
+      "policy": {
+       "requireTests": false,
+       "blockHoles": false
+      }
+     },
+     "history": [],
+     "evidence": "sh1_27298a882538096026e965c054332d13",
+     "prev": "sh1_732e0b2d41c7c6268a4de1c1115fc70e",
+     "signer": "agent:a",
+     "v": 2,
+     "entryHistory": [],
+     "approvalHistory": [],
+     "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+     "sig": {
+      "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+      "format": "sshsig",
+      "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABADV7h2QF+O83Eqd62xJwvAkOOhPc6ZCa62M3qJ0pd0tbZJ3VqPHlss/ge+afB/zUtIC9LV9gt8RISQIFbze7pBw=="
+     }
+    },
+    "prod": {
+     "env": "prod",
+     "seq": 0,
+     "ns": null,
+     "entries": {},
+     "config": {
+      "routes": {
+       "GET /hello/:name": "api.hello",
+       "POST /users/:id": "api.createUser",
+       "GET /users/:id": "api.getUser",
+       "GET /users": "api.countUsers"
+      },
+      "grants": [
+       "Db",
+       "Log"
+      ],
+      "policy": {
+       "requireTests": true,
+       "blockHoles": true
+      }
+     },
+     "history": [],
+     "evidence": null,
+     "prev": null,
+     "signer": "agent:a",
+     "v": 2,
+     "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+     "sig": {
+      "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+      "format": "sshsig",
+      "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAwZQnokaHd4F6HLkm/QpnTLhC6xFc1RLdIhKz+2DPqO0BNePG2Vu2FhGAgXGsdQowi/dDovahD3IIVFq1X0i8Dg=="
+     }
+    },
+    "tbl": {
+     "env": "tbl",
+     "seq": 1,
+     "ns": "sh1_0fb7a0674985b2aeab6e32b552933104",
+     "entries": {
+      "POST /todos/:id": "sh1_a27121537848e3d15b878d270f7e89e8",
+      "GET /todos/open": "sh1_6975ba00ae94465f74250a11139328f5"
+     },
+     "config": {
+      "routes": {
+       "POST /todos/:id": "todos.add",
+       "GET /todos/open": "todos.open"
+      },
+      "grants": [
+       "Db"
+      ],
+      "policy": {
+       "requireTests": false,
+       "blockHoles": false
+      }
+     },
+     "history": [],
+     "evidence": "sh1_48a6f5823743d8f5d021621a89a38232",
+     "prev": "sh1_9d5f80913518a09c005c846a471bb02b",
+     "signer": "agent:a",
+     "v": 2,
+     "entryHistory": [],
+     "approvalHistory": [],
+     "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+     "sig": {
+      "keyId": "SHA256:mNz38BO4KWk6ISJg07kzBVr7j2O08Vaie/6G7gd0g+s",
+      "format": "sshsig",
+      "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgWaRaKE6dv2v3zoIIDi0bEjustLHdA6nIb6iGB4+7/tcAAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABA/+1kpNXwt3lKtAOEmUKL/hU+Xk8YfMlMh1GAqr/HyTPwScJQbiOdUOWcFk+BrMxzOT6/SJpa/0lE+0q7j/d0Ag=="
+     }
+    }
+   },
+   "evaluations": [
+    {
+     "name": "same version",
+     "env": "dev",
+     "ns": "sh1_0fb7a0674985b2aeab6e32b552933104",
+     "core": {
+      "env": "dev",
+      "kind": "promote",
+      "from": "sh1_ca5280dc8bd5d3272f71db7b03e5bd31",
+      "to": "sh1_0fb7a0674985b2aeab6e32b552933104",
+      "entries": {
+       "GET /hello/:name": "sh1_f95061a60127f8d313915cf5e74dbf03",
+       "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+       "GET /users/:id": "sh1_217db4ea17343d2fff2e93952c0b9f4f",
+       "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_c53d753f2280ee888c414e9d6edfa26a",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "GET /hello/:name",
+        "before": [],
+        "after": [],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "POST /users/:id",
+        "before": [
+         "Db",
+         "Log"
+        ],
+        "after": [
+         "Db",
+         "Log"
+        ],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "GET /users/:id",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "GET /users",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [],
+      "routes": null,
+      "grants": null,
+      "policyChange": null
+     },
+     "blocked": [],
+     "approval": null,
+     "tables": null
+    },
+    {
+     "name": "first promotion to prod",
+     "env": "prod",
+     "ns": "sh1_0fb7a0674985b2aeab6e32b552933104",
+     "core": {
+      "env": "prod",
+      "kind": "promote",
+      "from": null,
+      "to": "sh1_0fb7a0674985b2aeab6e32b552933104",
+      "entries": {
+       "GET /hello/:name": "sh1_f95061a60127f8d313915cf5e74dbf03",
+       "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+       "GET /users/:id": "sh1_217db4ea17343d2fff2e93952c0b9f4f",
+       "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_c53d753f2280ee888c414e9d6edfa26a",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "GET /hello/:name",
+        "before": [],
+        "after": [],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "POST /users/:id",
+        "before": [],
+        "after": [
+         "Db",
+         "Log"
+        ],
+        "added": [
+         "Db",
+         "Log"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users/:id",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [],
+      "routes": {
+       "added": [
+        "GET /hello/:name",
+        "POST /users/:id",
+        "GET /users/:id",
+        "GET /users"
+       ],
+       "removed": [],
+       "changed": []
+      },
+      "grants": null,
+      "policyChange": null
+     },
+     "blocked": [
+      "failing tests: createThenGet"
+     ],
+     "approval": null,
+     "tables": null
+    },
+    {
+     "name": "failing test",
+     "env": "prod",
+     "ns": "sh1_ee6d752c80d8e097a26ce342318f3fff",
+     "core": {
+      "env": "prod",
+      "kind": "promote",
+      "from": null,
+      "to": "sh1_ee6d752c80d8e097a26ce342318f3fff",
+      "entries": {
+       "GET /hello/:name": "sh1_f95061a60127f8d313915cf5e74dbf03",
+       "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+       "GET /users/:id": "sh1_217db4ea17343d2fff2e93952c0b9f4f",
+       "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+      },
+      "tests": [
+       {
+        "name": "broken",
+        "hash": "sh1_2ce6b3ae418c4d08903521121fbb60c1",
+        "pass": false
+       },
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_c53d753f2280ee888c414e9d6edfa26a",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "GET /hello/:name",
+        "before": [],
+        "after": [],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "POST /users/:id",
+        "before": [],
+        "after": [
+         "Db",
+         "Log"
+        ],
+        "added": [
+         "Db",
+         "Log"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users/:id",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [],
+      "routes": {
+       "added": [
+        "GET /hello/:name",
+        "POST /users/:id",
+        "GET /users/:id",
+        "GET /users"
+       ],
+       "removed": [],
+       "changed": []
+      },
+      "grants": null,
+      "policyChange": null
+     },
+     "blocked": [
+      "failing tests: broken, createThenGet"
+     ],
+     "approval": null,
+     "tables": null
+    },
+    {
+     "name": "hole",
+     "env": "prod",
+     "ns": "sh1_b66b07adcd4ae607b514ee6fb69c25a4",
+     "core": {
+      "env": "prod",
+      "kind": "promote",
+      "from": null,
+      "to": "sh1_b66b07adcd4ae607b514ee6fb69c25a4",
+      "entries": {
+       "GET /hello/:name": "sh1_84f79c4ef054a294f692e72596d5eaf4",
+       "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+       "GET /users/:id": "sh1_217db4ea17343d2fff2e93952c0b9f4f",
+       "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_c53d753f2280ee888c414e9d6edfa26a",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "GET /hello/:name",
+        "before": [],
+        "after": [],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "POST /users/:id",
+        "before": [],
+        "after": [
+         "Db",
+         "Log"
+        ],
+        "added": [
+         "Db",
+         "Log"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users/:id",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [
+       "sh1_84f79c4ef054a294f692e72596d5eaf4"
+      ],
+      "routes": {
+       "added": [
+        "GET /hello/:name",
+        "POST /users/:id",
+        "GET /users/:id",
+        "GET /users"
+       ],
+       "removed": [],
+       "changed": []
+      },
+      "grants": null,
+      "policyChange": null
+     },
+     "blocked": [
+      "1 hole(s) reachable from entry points",
+      "failing tests: createThenGet"
+     ],
+     "approval": null,
+     "tables": null
+    },
+    {
+     "name": "not granted",
+     "env": "prod",
+     "ns": "sh1_70635bb612617e130930608d078215e7",
+     "core": {
+      "env": "prod",
+      "kind": "promote",
+      "from": null,
+      "to": "sh1_70635bb612617e130930608d078215e7",
+      "entries": {
+       "GET /hello/:name": "sh1_acab2c32da483e0581818c13799907b6",
+       "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+       "GET /users/:id": "sh1_217db4ea17343d2fff2e93952c0b9f4f",
+       "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_c53d753f2280ee888c414e9d6edfa26a",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "GET /hello/:name",
+        "before": [],
+        "after": [
+         "Email"
+        ],
+        "added": [
+         "Email"
+        ],
+        "removed": []
+       },
+       {
+        "route": "POST /users/:id",
+        "before": [],
+        "after": [
+         "Db",
+         "Log"
+        ],
+        "added": [
+         "Db",
+         "Log"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users/:id",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       },
+       {
+        "route": "GET /users",
+        "before": [],
+        "after": [
+         "Db"
+        ],
+        "added": [
+         "Db"
+        ],
+        "removed": []
+       }
+      ],
+      "irreversible": [
+       "Email"
+      ],
+      "holes": [],
+      "routes": {
+       "added": [
+        "GET /hello/:name",
+        "POST /users/:id",
+        "GET /users/:id",
+        "GET /users"
+       ],
+       "removed": [],
+       "changed": []
+      },
+      "grants": null,
+      "policyChange": null
+     },
+     "blocked": [
+      "failing tests: createThenGet",
+      "GET /hello/:name needs Email, which prod does not grant"
+     ],
+     "approval": null,
+     "tables": null
+    },
+    {
+     "name": "table shape with no migration",
+     "env": "tbl",
+     "ns": "sh1_05e9bc3f1913abb841e352f93d059612",
+     "core": {
+      "env": "tbl",
+      "kind": "promote",
+      "from": "sh1_0fb7a0674985b2aeab6e32b552933104",
+      "to": "sh1_05e9bc3f1913abb841e352f93d059612",
+      "entries": {
+       "POST /todos/:id": "sh1_22110761146479e7f2a170acaf2b8e6a",
+       "GET /todos/open": "sh1_7242061c1fb1ff9abd79404133a22caf"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_2e8a7f6149e830383c734c3ef2c73c66",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "POST /todos/:id",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "GET /todos/open",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [],
+      "routes": null,
+      "grants": null,
+      "policyChange": null,
+      "tables": [
+       {
+        "name": "todos",
+        "row": "sh1_28f330e02171acb9e454e1e0d3a6ca2b",
+        "served": "sh1_b7faa7078c345eea469187ff7505969e",
+        "oneWay": true
+       }
+      ]
+     },
+     "blocked": [
+      "table todos: tbl holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#28f330e021); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`"
+     ],
+     "approval": null,
+     "tables": [
+      {
+       "name": "todos",
+       "row": "sh1_28f330e02171acb9e454e1e0d3a6ca2b",
+       "served": "sh1_b7faa7078c345eea469187ff7505969e",
+       "shapes": [
+        "sh1_b7faa7078c345eea469187ff7505969e"
+       ],
+       "rowName": "Todo",
+       "servedName": "an earlier Todo",
+       "oneWay": true
+      }
+     ]
+    },
+    {
+     "name": "table shape, one-way accepted",
+     "env": "tbl",
+     "ns": "sh1_05e9bc3f1913abb841e352f93d059612",
+     "oneWay": true,
+     "core": {
+      "env": "tbl",
+      "kind": "promote",
+      "from": "sh1_0fb7a0674985b2aeab6e32b552933104",
+      "to": "sh1_05e9bc3f1913abb841e352f93d059612",
+      "entries": {
+       "POST /todos/:id": "sh1_22110761146479e7f2a170acaf2b8e6a",
+       "GET /todos/open": "sh1_7242061c1fb1ff9abd79404133a22caf"
+      },
+      "tests": [
+       {
+        "name": "createThenGet",
+        "hash": "sh1_52ae4a3a92cc93f6f9615288f34e05fa",
+        "pass": false
+       },
+       {
+        "name": "finishingATodoClosesIt",
+        "hash": "sh1_2e8a7f6149e830383c734c3ef2c73c66",
+        "pass": true
+       },
+       {
+        "name": "greetsByName",
+        "hash": "sh1_adb4df5a034f597f77e3f5d093226d10",
+        "pass": true
+       }
+      ],
+      "effectDelta": [
+       {
+        "route": "POST /todos/:id",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       },
+       {
+        "route": "GET /todos/open",
+        "before": [
+         "Db"
+        ],
+        "after": [
+         "Db"
+        ],
+        "added": [],
+        "removed": []
+       }
+      ],
+      "irreversible": [],
+      "holes": [],
+      "routes": null,
+      "grants": null,
+      "policyChange": null,
+      "tables": [
+       {
+        "name": "todos",
+        "row": "sh1_28f330e02171acb9e454e1e0d3a6ca2b",
+        "served": "sh1_b7faa7078c345eea469187ff7505969e",
+        "oneWay": true
+       }
+      ]
+     },
+     "blocked": [
+      "table todos: tbl holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#28f330e021); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`"
+     ],
+     "approval": null,
+     "tables": [
+      {
+       "name": "todos",
+       "row": "sh1_28f330e02171acb9e454e1e0d3a6ca2b",
+       "served": "sh1_b7faa7078c345eea469187ff7505969e",
+       "shapes": [
+        "sh1_b7faa7078c345eea469187ff7505969e"
+       ],
+       "rowName": "Todo",
+       "servedName": "an earlier Todo",
+       "oneWay": true
+      }
+     ]
+    }
+   ],
+   "pending": []
+  },
+  {
+   "name": "strict",
+   "objects": {
+    "approvals/prod/req_fda64d62eacf7f00/asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz-hysLTjQ-W571WDkD1JvqsdvE": "{\"principal\":\"human:spring\",\"payload\":{\"v\":1,\"kind\":\"approve\",\"env\":\"prod\",\"request\":\"req_fda64d62eacf7f00\",\"prev\":\"sh1_22d509b86a6ce1afcdafa5dfab7253cb\",\"ns\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"entries\":\"sh1_5117358727c241254a3a1ea12778c439\",\"grants\":[\"Db\",\"Log\"],\"policy\":\"sh1_968cbad23ef49202b0cecb9e153374d1\",\"evidence\":\"sh1_90ee2407714f4c2b45513f42043f04d6\",\"initiator\":\"agent:a\",\"expires\":\"2026-12-19T13:43:02.130Z\",\"nonce\":\"W571WDkD1JvqsdvE\"},\"sig\":{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\\n0AAABAH8yFsDzdn82VGbHfOOKmUHZI/bcRWuGziPrlxAElp8qlFZxusRN3ZMZuH2HeOXv4\\nvs1dFC/g78DT8esGSHS1BgUAAAAE\\n-----END SSH SIGNATURE-----\\n\"}}",
+    "bundles/sh1_0d757f16f91a6483fdf314e80dc4c412": "{\"v\":1,\"roots\":[\"sh1_6518abd86cb4655d2e08979c78740203\",\"sh1_a96753ff99a5671389cbde3daef200e3\",\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"sh1_fd1e596daf1389a6852a1d7559863b85\"],\"defs\":{\"sh1_6518abd86cb4655d2e08979c78740203\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\",\"Log\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.put\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"local\",\"i\":0}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Log.info\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created user \"},{\"k\":\"local\",\"i\":2}]}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created \"},{\"k\":\"local\",\"i\":3}]}}}},\"labels\":{\"sinks\":[0],\"flows\":[0]}}},\"sh1_a96753ff99a5671389cbde3daef200e3\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Int.toText\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.length\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.keys\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"}]}]}]},{\"k\":\"lit\",\"v\":\" users\"}]}}}},\"sh1_c1ec180f449e449e2886edac1510ea6c\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hello, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}},\"sh1_ec9a14b5c6b16b98851eced85d2e1734\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}},\"sh1_fd1e596daf1389a6852a1d7559863b85\":{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}}}}",
+    "defs/sh1_35ed8f7ef12769fa8e7f1745731ae38c": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"lit\",\"v\":\"Ada\"}]},{\"k\":\"lit\",\"v\":\"Hello, Ada!\"}]}}}}",
+    "defs/sh1_6518abd86cb4655d2e08979c78740203": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"},{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\",\"Log\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}},{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.put\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":1}]},{\"k\":\"local\",\"i\":0}]},\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Log.info\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created user \"},{\"k\":\"local\",\"i\":2}]}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"created \"},{\"k\":\"local\",\"i\":3}]}}}},\"labels\":{\"sinks\":[0],\"flows\":[0]}}}",
+    "defs/sh1_a8b0e564e706236b70a336af2428a22f": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hey, \"},{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_a96753ff99a5671389cbde3daef200e3": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Int.toText\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"List.length\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.keys\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"}]}]}]},{\"k\":\"lit\",\"v\":\" users\"}]}}}}",
+    "defs/sh1_c1ec180f449e449e2886edac1510ea6c": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"Hello, \"},{\"k\":\"local\",\"i\":0}]},{\"k\":\"lit\",\"v\":\"!\"}]}}}}",
+    "defs/sh1_c96b60cb4da1c3a3d912a97927e15fd3": "{\"v\":1,\"def\":{\"kind\":\"test\",\"sig\":{\"t\":\"fn\",\"params\":[],\"ret\":{\"t\":\"Bool\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[],\"body\":{\"k\":\"let\",\"n\":\"_\",\"value\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_6518abd86cb4655d2e08979c78740203\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"},{\"k\":\"lit\",\"v\":\"Grace\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"==\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_fd1e596daf1389a6852a1d7559863b85\"},\"args\":[{\"k\":\"lit\",\"v\":\"1\"}]},{\"k\":\"lit\",\"v\":\"Hello, Grace!\"}]}}}}}",
+    "defs/sh1_ec9a14b5c6b16b98851eced85d2e1734": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"name\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}}}}",
+    "defs/sh1_fd1e596daf1389a6852a1d7559863b85": "{\"v\":1,\"def\":{\"kind\":\"fn\",\"sig\":{\"t\":\"fn\",\"params\":[{\"t\":\"Text\"}],\"ret\":{\"t\":\"Text\"},\"eff\":[\"Db\"]},\"body\":{\"k\":\"lam\",\"params\":[{\"n\":\"id\",\"t\":{\"t\":\"Text\"}}],\"body\":{\"k\":\"match\",\"scrut\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"Db.get\"},\"args\":[{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"user:\"},{\"k\":\"local\",\"i\":0}]}]},\"cases\":[{\"pat\":{\"p\":\"ctor\",\"ctor\":\"Some\",\"args\":[{\"p\":\"bind\",\"n\":\"name\"}]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"ref\",\"h\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},\"args\":[{\"k\":\"local\",\"i\":0}]}},{\"pat\":{\"p\":\"ctor\",\"ctor\":\"None\",\"args\":[]},\"body\":{\"k\":\"call\",\"f\":{\"k\":\"builtin\",\"name\":\"++\"},\"args\":[{\"k\":\"lit\",\"v\":\"no such user: \"},{\"k\":\"local\",\"i\":0}]}}]}}}}",
+    "evidence/sh1_600e25a46ee2b6a86c88a212b4f24b03": "{\"v\":1,\"env\":\"prod\",\"from\":null,\"to\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"pass\":true,\"cached\":true},{\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"pass\":true,\"cached\":true}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[],\"after\":[\"Db\",\"Log\"],\"added\":[\"Db\",\"Log\"],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[{\"principal\":\"human:spring\",\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\"}],\"blocked\":[],\"routes\":{\"added\":[\"GET /hello/:name\",\"POST /users/:id\",\"GET /users/:id\",\"GET /users\"],\"removed\":[],\"changed\":[]},\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.131Z\",\"approval\":{\"needed\":true,\"min\":1,\"notInitiator\":false,\"reasons\":[\"first promotion\",\"new routes: GET /hello/:name, POST /users/:id, GET /users/:id, GET /users\",\"effects widen: POST /users/:id +{Db, Log}; GET /users/:id +{Db}; GET /users +{Db}\"]}}",
+    "evidence/sh1_b8e750470e7268a0a09b9d3e840fb9e5": "{\"v\":1,\"env\":\"prod\",\"from\":null,\"to\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"pass\":true,\"cached\":true},{\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"pass\":true,\"cached\":true}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[],\"after\":[\"Db\",\"Log\"],\"added\":[\"Db\",\"Log\"],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"routes\":{\"added\":[\"GET /hello/:name\",\"POST /users/:id\",\"GET /users/:id\",\"GET /users\"],\"removed\":[],\"changed\":[]},\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.131Z\",\"approval\":{\"needed\":true,\"min\":1,\"notInitiator\":false,\"reasons\":[\"first promotion\",\"new routes: GET /hello/:name, POST /users/:id, GET /users/:id, GET /users\",\"effects widen: POST /users/:id +{Db, Log}; GET /users/:id +{Db}; GET /users +{Db}\"]}}",
+    "evidence/sh1_f6f9c12404442f1a43ee411d4f244895": "{\"v\":1,\"env\":\"prod\",\"from\":null,\"to\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"pass\":true,\"cached\":false},{\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"pass\":true,\"cached\":false}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[],\"after\":[\"Db\",\"Log\"],\"added\":[\"Db\",\"Log\"],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[],\"after\":[\"Db\"],\"added\":[\"Db\"],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"routes\":{\"added\":[\"GET /hello/:name\",\"POST /users/:id\",\"GET /users/:id\",\"GET /users\"],\"removed\":[],\"changed\":[]},\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.126Z\",\"approval\":{\"needed\":true,\"min\":1,\"notInitiator\":false,\"reasons\":[\"first promotion\",\"new routes: GET /hello/:name, POST /users/:id, GET /users/:id, GET /users\",\"effects widen: POST /users/:id +{Db, Log}; GET /users/:id +{Db}; GET /users +{Db}\"]}}",
+    "evidence/sh1_fce300b5b79b7cf17614e1f1e249f7a1": "{\"v\":1,\"env\":\"prod\",\"from\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"to\":\"sh1_eefd7327d86f533350972e7a0785a82a\",\"kind\":\"promote\",\"tests\":[{\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"pass\":true,\"cached\":true},{\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\",\"pass\":true,\"cached\":true}],\"effectDelta\":[{\"route\":\"GET /hello/:name\",\"before\":[],\"after\":[],\"added\":[],\"removed\":[]},{\"route\":\"POST /users/:id\",\"before\":[\"Db\",\"Log\"],\"after\":[\"Db\",\"Log\"],\"added\":[],\"removed\":[]},{\"route\":\"GET /users/:id\",\"before\":[\"Db\"],\"after\":[\"Db\"],\"added\":[],\"removed\":[]},{\"route\":\"GET /users\",\"before\":[\"Db\"],\"after\":[\"Db\"],\"added\":[],\"removed\":[]}],\"irreversible\":[],\"holes\":[],\"approvals\":[],\"blocked\":[],\"entries\":{\"GET /hello/:name\":\"sh1_a8b0e564e706236b70a336af2428a22f\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"time\":\"2026-12-19T12:43:02.137Z\",\"approval\":{\"needed\":true,\"min\":1,\"notInitiator\":false,\"reasons\":[\"prod approves every change to what it serves\"]}}",
+    "keys/bWb8RCq_eXY6oNcNo-SfGYx4gpmYVlXtrUTIdCz7zaU.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB6EpSPPmhn273tEEyyTs1Occ+W8rpefJgK7T/F53Glt\n",
+    "ns/sh1_470e0c68ba62d152fe1dd3557dd1729b": "{\"v\":1,\"names\":{}}",
+    "ns/sh1_9f77efe96752cfe3e9abbde6a7f917f1": "{\"v\":1,\"names\":{\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"api.hello\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"createThenGet\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"greet\":\"sh1_c1ec180f449e449e2886edac1510ea6c\",\"greetsByName\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\"}}",
+    "ns/sh1_eefd7327d86f533350972e7a0785a82a": "{\"v\":1,\"names\":{\"api.countUsers\":\"sh1_a96753ff99a5671389cbde3daef200e3\",\"api.createUser\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"api.getUser\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"api.hello\":\"sh1_a8b0e564e706236b70a336af2428a22f\",\"createThenGet\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\",\"greet\":\"sh1_c1ec180f449e449e2886edac1510ea6c\",\"greetsByName\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\"}}",
+    "patches/sh1_6cc16e903e760ca2ee9a34ed136bb33c": "{\"v\":1,\"base\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"result\":\"sh1_eefd7327d86f533350972e7a0785a82a\",\"parent\":\"sh1_ae0b40619e057cd051f80c46f045b532\",\"author\":\"agent:a\",\"intent\":\"hey\",\"time\":\"2026-12-19T12:43:02.135Z\",\"ops\":[{\"op\":\"replace\",\"name\":\"api.hello\",\"from\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"to\":\"sh1_a8b0e564e706236b70a336af2428a22f\"}],\"todos\":[],\"holes\":[]}",
+    "patches/sh1_ae0b40619e057cd051f80c46f045b532": "{\"v\":1,\"base\":\"sh1_470e0c68ba62d152fe1dd3557dd1729b\",\"result\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"parent\":null,\"author\":\"agent:a\",\"intent\":\"load app\",\"time\":\"2026-12-19T12:43:02.121Z\",\"ops\":[{\"op\":\"add\",\"name\":\"greet\",\"hash\":\"sh1_c1ec180f449e449e2886edac1510ea6c\"},{\"op\":\"add\",\"name\":\"api.hello\",\"hash\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\"},{\"op\":\"add\",\"name\":\"api.createUser\",\"hash\":\"sh1_6518abd86cb4655d2e08979c78740203\"},{\"op\":\"add\",\"name\":\"api.getUser\",\"hash\":\"sh1_fd1e596daf1389a6852a1d7559863b85\"},{\"op\":\"add\",\"name\":\"api.countUsers\",\"hash\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},{\"op\":\"add\",\"name\":\"greetsByName\",\"hash\":\"sh1_35ed8f7ef12769fa8e7f1745731ae38c\"},{\"op\":\"add\",\"name\":\"createThenGet\",\"hash\":\"sh1_c96b60cb4da1c3a3d912a97927e15fd3\"}],\"todos\":[],\"holes\":[]}",
+    "pending/prod/req_012a686ab39a336c": "{\"v\":1,\"id\":\"req_012a686ab39a336c\",\"env\":\"prod\",\"kind\":\"promote\",\"prev\":\"sh1_f5d608fed1d1ca358997aab966a19f44\",\"from\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"ns\":\"sh1_eefd7327d86f533350972e7a0785a82a\",\"entries\":{\"GET /hello/:name\":\"sh1_a8b0e564e706236b70a336af2428a22f\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\"],\"policy\":{\"requireTests\":true,\"blockHoles\":true}},\"evidence\":\"sh1_5620972cc80f5d7bece57615cec13032\",\"initiator\":\"agent:a\",\"initiatorKey\":\"SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU\",\"created\":\"2026-12-19T12:43:02.138Z\",\"needs\":{\"min\":1,\"notInitiator\":false,\"reasons\":[\"prod approves every change to what it serves\"]}}",
+    "pending/prod/req_76284088ea4dd420": "{\"v\":1,\"id\":\"req_76284088ea4dd420\",\"env\":\"prod\",\"kind\":\"configure\",\"prev\":\"sh1_f5d608fed1d1ca358997aab966a19f44\",\"from\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"ns\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\",\"Email\"],\"policy\":{\"requireTests\":true,\"blockHoles\":true}},\"evidence\":\"sh1_7bbddadeb238ffaa88c75751f288ff7b\",\"initiator\":\"agent:a\",\"initiatorKey\":\"SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU\",\"created\":\"2026-12-19T12:43:02.139Z\",\"needs\":{\"min\":2,\"notInitiator\":true,\"reasons\":[\"grants widen: +Email\",\"irreversible effects reachable, so 2 distinct human(s), not the initiator alone\"]}}",
+    "pending/prod/req_fda64d62eacf7f00": "{\"v\":1,\"id\":\"req_fda64d62eacf7f00\",\"env\":\"prod\",\"kind\":\"promote\",\"prev\":\"sh1_22d509b86a6ce1afcdafa5dfab7253cb\",\"from\":null,\"ns\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\"],\"policy\":{\"requireTests\":true,\"blockHoles\":true}},\"evidence\":\"sh1_90ee2407714f4c2b45513f42043f04d6\",\"initiator\":\"agent:a\",\"initiatorKey\":\"SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU\",\"created\":\"2026-12-19T12:43:02.127Z\",\"needs\":{\"min\":1,\"notInitiator\":false,\"reasons\":[\"first promotion\",\"new routes: GET /hello/:name, POST /users/:id, GET /users/:id, GET /users\",\"effects widen: POST /users/:id +{Db, Log}; GET /users/:id +{Db}; GET /users +{Db}\"]}}",
+    "refs/env/prod": "{\"env\":\"prod\",\"seq\":1,\"ns\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"entries\":{\"GET /hello/:name\":\"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\"POST /users/:id\":\"sh1_6518abd86cb4655d2e08979c78740203\",\"GET /users/:id\":\"sh1_fd1e596daf1389a6852a1d7559863b85\",\"GET /users\":\"sh1_a96753ff99a5671389cbde3daef200e3\"},\"config\":{\"routes\":{\"GET /hello/:name\":\"api.hello\",\"POST /users/:id\":\"api.createUser\",\"GET /users/:id\":\"api.getUser\",\"GET /users\":\"api.countUsers\"},\"grants\":[\"Db\",\"Log\"],\"policy\":{\"requireTests\":true,\"blockHoles\":true}},\"history\":[],\"evidence\":\"sh1_600e25a46ee2b6a86c88a212b4f24b03\",\"prev\":\"sh1_22d509b86a6ce1afcdafa5dfab7253cb\",\"signer\":\"agent:a\",\"v\":2,\"entryHistory\":[],\"approvalHistory\":[],\"approvals\":[{\"principal\":\"human:spring\",\"payload\":{\"v\":1,\"kind\":\"approve\",\"env\":\"prod\",\"request\":\"req_fda64d62eacf7f00\",\"prev\":\"sh1_22d509b86a6ce1afcdafa5dfab7253cb\",\"ns\":\"sh1_9f77efe96752cfe3e9abbde6a7f917f1\",\"entries\":\"sh1_5117358727c241254a3a1ea12778c439\",\"grants\":[\"Db\",\"Log\"],\"policy\":\"sh1_968cbad23ef49202b0cecb9e153374d1\",\"evidence\":\"sh1_90ee2407714f4c2b45513f42043f04d6\",\"initiator\":\"agent:a\",\"expires\":\"2026-12-19T13:43:02.130Z\",\"nonce\":\"W571WDkD1JvqsdvE\"},\"sig\":{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\\n0AAABAH8yFsDzdn82VGbHfOOKmUHZI/bcRWuGziPrlxAElp8qlFZxusRN3ZMZuH2HeOXv4\\nvs1dFC/g78DT8esGSHS1BgUAAAAE\\n-----END SSH SIGNATURE-----\\n\"}}],\"keyId\":\"SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU\",\"sig\":{\"keyId\":\"SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgHoSlI8+aGfbve0QTLJOzU5xz5byul58mArtP8XncaW0AAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAWNUMRKnYx19MsBmsblmizggezOs9V22smXqbRr2hPoafhaHOkJS0YRy0KcFS+UDKLuryTjzhXheJtqIvSuUQCg==\"}}",
+    "refs/ns/main": "{\"v\":1,\"ns\":\"sh1_eefd7327d86f533350972e7a0785a82a\",\"head\":\"sh1_6cc16e903e760ca2ee9a34ed136bb33c\",\"seq\":2}",
+    "testcache/sh1_35ed8f7ef12769fa8e7f1745731ae38c--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "testcache/sh1_c96b60cb4da1c3a3d912a97927e15fd3--sh1_4d759171ca4dc9142267b856fbf31aeb": "{\"pass\":true}",
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:43:02.108Z\",\"by\":\"human:spring\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"principal\":\"human:spring\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIJI4U2qBmTk+QWA+EJacdrpDhQ2BowboPPUcBf3VvtLWAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQAdFRgrl7+OU5m5iw8ENTqdCZ/sKiJPNTmLVPppEAiBJ04oaQSJ4X8jNjmhHNqK7VbGo\\nuXJPf4UbepCMqt0FwAcFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_f28c83d70332e9711eaff57886f969bd\",\"time\":\"2026-12-19T12:43:02.111Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:NutUqYPDsi77hdy+egucol2kfTsVfvM2uwlDl2ScR0s\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBAYR5ir4L9X/ajLCt3faflk2YLI1gBS6obu8Innro6k9ea09ysIEU/0f7+Xn13DKqVRrGanpdkVDq4f2bTrPebAAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:NutUqYPDsi77hdy+egucol2kfTsVfvM2uwlDl2ScR0s\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEBhHmKvgv1f9qMsK3d9p+WTZgsjWAFLqhu7wieeujqT15rT3K\\nwgRT/R/v5efXcMqpVGsZqel2RUOrh/ZtOs95sAAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgczl6oENVpBOqm2HnTqAwo/YRmnqrnPjWWcqVkTESUG8AAAAgW1\\n5PvPUtcIZXGV06iZpShnb9XpirgBL/u4PpXbLUJkEFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKwrnzEhjgBEtsVS2X9ABz1vRUi4czU76phZTMHGckv+EOFXswAOLE96Rwo6vU2S3gbd\\ntJcKOVAvOPIJdG9fewAFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_8834bf637f2e7717e9f4441ab3935b71\",\"time\":\"2026-12-19T12:43:02.115Z\",\"by\":\"human:spring\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQJ5EuGMN2zBVPKVPKU0uyALH8NeHGMke5BodoG/fX6BpC3Nw0VkQZH1gmlN5gkacir3N\\ncCl7VRtMuPHHLRQptQ8FAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "records": {
+    "prod": {
+     "env": "prod",
+     "seq": 1,
+     "ns": "sh1_9f77efe96752cfe3e9abbde6a7f917f1",
+     "entries": {
+      "GET /hello/:name": "sh1_ec9a14b5c6b16b98851eced85d2e1734",
+      "POST /users/:id": "sh1_6518abd86cb4655d2e08979c78740203",
+      "GET /users/:id": "sh1_fd1e596daf1389a6852a1d7559863b85",
+      "GET /users": "sh1_a96753ff99a5671389cbde3daef200e3"
+     },
+     "config": {
+      "routes": {
+       "GET /hello/:name": "api.hello",
+       "POST /users/:id": "api.createUser",
+       "GET /users/:id": "api.getUser",
+       "GET /users": "api.countUsers"
+      },
+      "grants": [
+       "Db",
+       "Log"
+      ],
+      "policy": {
+       "requireTests": true,
+       "blockHoles": true
+      }
+     },
+     "history": [],
+     "evidence": "sh1_600e25a46ee2b6a86c88a212b4f24b03",
+     "prev": "sh1_22d509b86a6ce1afcdafa5dfab7253cb",
+     "signer": "agent:a",
+     "v": 2,
+     "entryHistory": [],
+     "approvalHistory": [],
+     "approvals": [
+      {
+       "principal": "human:spring",
+       "payload": {
+        "v": 1,
+        "kind": "approve",
+        "env": "prod",
+        "request": "req_fda64d62eacf7f00",
+        "prev": "sh1_22d509b86a6ce1afcdafa5dfab7253cb",
+        "ns": "sh1_9f77efe96752cfe3e9abbde6a7f917f1",
+        "entries": "sh1_5117358727c241254a3a1ea12778c439",
+        "grants": [
+         "Db",
+         "Log"
+        ],
+        "policy": "sh1_968cbad23ef49202b0cecb9e153374d1",
+        "evidence": "sh1_90ee2407714f4c2b45513f42043f04d6",
+        "initiator": "agent:a",
+        "expires": "2026-12-19T13:43:02.130Z",
+        "nonce": "W571WDkD1JvqsdvE"
+       },
+       "sig": {
+        "keyId": "SHA256:asn7xJanA3DeygIPrzA3Lw8mxgDbQLufrOz+hysLTjQ",
+        "format": "sshsig",
+        "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgkjhTao\nGZOT5BYD4Qlpx2ukOFDYGjBug89RwF/dW+0tYAAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAH8yFsDzdn82VGbHfOOKmUHZI/bcRWuGziPrlxAElp8qlFZxusRN3ZMZuH2HeOXv4\nvs1dFC/g78DT8esGSHS1BgUAAAAE\n-----END SSH SIGNATURE-----\n"
+       }
+      }
+     ],
+     "keyId": "SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU",
+     "sig": {
+      "keyId": "SHA256:bWb8RCq/eXY6oNcNo+SfGYx4gpmYVlXtrUTIdCz7zaU",
+      "format": "sshsig",
+      "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgHoSlI8+aGfbve0QTLJOzU5xz5byul58mArtP8XncaW0AAAAOc2hhZG93bGFuZy1lbnYAAAAAAAAABnNoYTUxMgAAAFMAAAALc3NoLWVkMjU1MTkAAABAWNUMRKnYx19MsBmsblmizggezOs9V22smXqbRr2hPoafhaHOkJS0YRy0KcFS+UDKLuryTjzhXheJtqIvSuUQCg=="
+     }
+    }
+   },
+   "evaluations": [],
+   "pending": [
+    {
+     "env": "prod",
+     "id": "req_012a686ab39a336c",
+     "error": "prod needs 1 human approval(s) for this change (prod approves every change to what it serves). Request req_012a686ab39a336c is waiting.",
+     "core": "sh1_5620972cc80f5d7bece57615cec13032"
+    },
+    {
+     "env": "prod",
+     "id": "req_76284088ea4dd420",
+     "error": "prod needs 2 human approval(s) for this change (grants widen: +Email; irreversible effects reachable, so 2 distinct human(s), not the initiator alone). Request req_76284088ea4dd420 is waiting.",
+     "core": "sh1_7bbddadeb238ffaa88c75751f288ff7b"
+    }
+   ],
+   "trustRoot": "sh1_f28c83d70332e9711eaff57886f969bd"
+  }
+ ]
+}

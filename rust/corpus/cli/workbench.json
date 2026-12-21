@@ -1,0 +1,217 @@
+[
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  shadow edit app.shd                                   add definitions to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   map a route (live at the next promote)\n  shadow promote                                        promote main to dev\n  shadow serve                                          serve dev on http://localhost:8080\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #8ad34df2c4  #e2b336b7aa -> #7390cde14a\n  + greet  #c1ec180f44\n  + api.hello  #ec9a14b5c6\n  + api.createUser  #6518abd86c\n  + api.getUser  #fd1e596daf\n  + api.countUsers  #a96753ff99\n  + greetsByName  #35ed8f7ef1\n  + createThenGet  #c96b60cb4d\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#c1ec180f44    greet : fn(Text) -> Text\n#35ed8f7ef1    greetsByName : test\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#c1ec180f44    greet : fn(Text) -> Text\n#35ed8f7ef1    greetsByName : test\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#fd1e596daf    api.getUser : fn(Text) -> Text / {Db}   (exact)\n#ec9a14b5c6    api.hello : fn(Text) -> Text   (exact)\n#c1ec180f44    greet : fn(Text) -> Text   (exact)\n#7095f935de    std.Text.slug : fn(Text) -> Text   (exact)\nbuiltin        Http.get : fn(Text) -> Text / {Http}   (exact)\nbuiltin        Json.encode : fn(a) -> Text   (exact)\nbuiltin        Text.lower : fn(Text) -> Text   (exact)\nbuiltin        Text.trim : fn(Text) -> Text   (exact)\nbuiltin        Text.upper : fn(Text) -> Text   (exact)\n#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (takes 1 more parameter(s))\n#24889180ba    std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a   (takes 1 more parameter(s))\n#7530657147    std.Text.repeat : fn(Text, Int) -> Text   (takes 1 more parameter(s))\n#29317a2c1c    std.Text.truncate : fn(Text, Int) -> Text   (takes 1 more parameter(s))\nbuiltin        asPublic : fn(a, Text) -> a / {Declassify}   (takes 1 more parameter(s))\nbuiltin        declassify : fn(Secret<a>, Text) -> a / {Declassify}   (takes 1 more parameter(s))\nbuiltin        Http.fetch : fn(Origin, Text) -> Text / {Http}   (takes 1 more parameter(s))\nbuiltin        Option.withDefault : fn(Option<a>, a) -> a   (takes 1 more parameter(s))\nbuiltin        Payments.charge : fn(Text, Int) -> Text / {Payments}   (takes 1 more parameter(s))\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 2 more parameter(s))\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 2 more parameter(s))\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 2 more parameter(s))\nbuiltin        Text.join : fn(List<Text>, Text) -> Text   (takes 1 more parameter(s))\nbuiltin        List.fold : fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}   (takes 2 more parameter(s))\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#ec9a14b5c6    api.hello : fn(Text) -> Text   (exact)\n#c1ec180f44    greet : fn(Text) -> Text   (exact)\n#7095f935de    std.Text.slug : fn(Text) -> Text   (exact)\nbuiltin        Json.encode : fn(a) -> Text   (exact)\nbuiltin        Text.lower : fn(Text) -> Text   (exact)\nbuiltin        Text.trim : fn(Text) -> Text   (exact)\nbuiltin        Text.upper : fn(Text) -> Text   (exact)\n#24889180ba    std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a   (takes 1 more parameter(s))\n#7530657147    std.Text.repeat : fn(Text, Int) -> Text   (takes 1 more parameter(s))\n#29317a2c1c    std.Text.truncate : fn(Text, Int) -> Text   (takes 1 more parameter(s))\nbuiltin        Option.withDefault : fn(Option<a>, a) -> a   (takes 1 more parameter(s))\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 2 more parameter(s))\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 2 more parameter(s))\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 2 more parameter(s))\nbuiltin        Text.join : fn(List<Text>, Text) -> Text   (takes 1 more parameter(s))\nbuiltin        List.fold : fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}   (takes 2 more parameter(s))\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (exact)\nbuiltin        asPublic : fn(a, Text) -> a / {Declassify}   (exact)\n#d9693d312f    std.Text.padEnd : fn(Text, Int, Text) -> Text   (takes 1 more parameter(s))\n#0dec04026a    std.Text.padStart : fn(Text, Int, Text) -> Text   (takes 1 more parameter(s))\n#e572e47091    std.Text.replace : fn(Text, Text, Text) -> Text   (takes 1 more parameter(s))\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#ed48a2f27e    std.List.filterMap : <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}   (exact)\n#14e3b5c6f0    std.List.flatMap : <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}   (exact)\nbuiltin        List.map : fn(List<a>, fn(a) -> b / {e}) -> List<b> / {e}   (exact)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "(nothing found)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#a96753ff99    api.countUsers : fn() -> Text / {Db}   (calls Db.keys)\n#6518abd86c    api.createUser : fn(Text, Text) -> Text / {Db, Log}   (calls Db.put)\n#fd1e596daf    api.getUser : fn(Text) -> Text / {Db}   (calls Db.get)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: unknown effect 'Paymnts'. Known effects: Db, Http, Clock, Random, Log, Events, Email, Payments, Declassify\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: unknown type 'Notee' in the query\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "created prod: grants {Db, Log}, 2 route(s)\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n  routes: +GET /hello/:name, +GET /users/:id\npromoted: prod now serves #7390cde14a (pointer swap in 55 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "updated prod: grants {Db, Log}\nstaged route changes (live at the next promote): +POST /users/:id, ~GET /hello/:name\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod       GET /hello/:name -> api.hello  live #ec9a14b5c6; staged: points at greet after the next promote\n           reaches: api.hello, greet\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod       GET /users/:id -> api.getUser  live #fd1e596daf\n           reaches: api.getUser, greet\nprod       POST /users/:id -> api.createUser  not live; staged: goes live at the next promote\n           reaches: api.createUser\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"env\": \"prod\",\n    \"route\": \"GET /users/:id\",\n    \"name\": \"api.getUser\",\n    \"hash\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"live\": true,\n    \"reaches\": [\n      \"api.getUser\",\n      \"greet\"\n    ]\n  },\n  {\n    \"env\": \"prod\",\n    \"route\": \"POST /users/:id\",\n    \"name\": \"api.createUser\",\n    \"hash\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"live\": false,\n    \"reaches\": [\n      \"api.createUser\"\n    ],\n    \"staged\": \"added\"\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod       GET /users/:id -> api.getUser  live #fd1e596daf\n           reaches: api.getUser, greet\nprod       POST /users/:id -> api.createUser  not live; staged: goes live at the next promote\n           reaches: api.createUser\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "(no route matches)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"name\": \"api.countUsers\",\n    \"hash\": \"sh1_a96753ff99a5671389cbde3daef200e3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn() -> Text / {Db}\",\n    \"score\": 3\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"name\": \"api.countUsers\",\n    \"hash\": \"sh1_a96753ff99a5671389cbde3daef200e3\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn() -> Text / {Db}\",\n    \"score\": 0,\n    \"why\": \"calls Db.keys\"\n  },\n  {\n    \"name\": \"api.createUser\",\n    \"hash\": \"sh1_6518abd86cb4655d2e08979c78740203\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text, Text) -> Text / {Db, Log}\",\n    \"score\": 0,\n    \"why\": \"calls Db.put\"\n  },\n  {\n    \"name\": \"api.getUser\",\n    \"hash\": \"sh1_fd1e596daf1389a6852a1d7559863b85\",\n    \"kind\": \"fn\",\n    \"sig\": \"fn(Text) -> Text / {Db}\",\n    \"score\": 0,\n    \"why\": \"calls Db.get\"\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"env\": \"prod\",\n    \"route\": \"GET /hello/:name\",\n    \"name\": \"api.hello\",\n    \"hash\": \"sh1_ec9a14b5c6b16b98851eced85d2e1734\",\n    \"live\": true,\n    \"reaches\": [\n      \"api.hello\",\n      \"greet\"\n    ],\n    \"staged\": \"changed\",\n    \"stagedName\": \"greet\"\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "// Shadowlang workbench · branch main\n// pulled in: greet, api.hello\n// Save to patch only the definitions you changed. Each //@ line records the version you started from; keep it.\n\n//@ greet sh1_c1ec180f449e449e2886edac1510ea6c\nfn greet(name: Text): Text {\n  \"Hello, \" ++ name ++ \"!\"\n}\n\n//@ api.hello sh1_ec9a14b5c6b16b98851eced85d2e1734\nfn api.hello(name: Text): Text {\n  greet(name)\n}\n\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "// Shadowlang workbench · branch main\n// query: !Db\n// Save to patch only the definitions you changed. Each //@ line records the version you started from; keep it.\n\n// calls Db.keys\n//@ api.countUsers sh1_a96753ff99a5671389cbde3daef200e3\nfn api.countUsers(): Text / {Db} {\n  Int.toText(List.length(Db.keys(\"user:\"))) ++ \" users\"\n}\n\n// calls Db.put\n//@ api.createUser sh1_6518abd86cb4655d2e08979c78740203\nfn api.createUser(id: Text, name: Text): Text / {Db, Log} {\n  Db.put(\"user:\" ++ id, name);\n  Log.info(\"created user \" ++ id);\n  \"created \" ++ id\n}\n\n// calls Db.get\n//@ api.getUser sh1_fd1e596daf1389a6852a1d7559863b85\nfn api.getUser(id: Text): Text / {Db} {\n  match Db.get(\"user:\" ++ id) {\n    Some(name) => greet(name),\n    None => \"no such user: \" ++ id,\n  }\n}\n\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "// Shadowlang workbench · branch main\n// query: GET /users/7\n// Save to patch only the definitions you changed. Each //@ line records the version you started from; keep it.\n\n// handles GET /users/:id in prod\n//@ api.getUser sh1_fd1e596daf1389a6852a1d7559863b85\nfn api.getUser(id: Text): Text / {Db} {\n  match Db.get(\"user:\" ++ id) {\n    Some(name) => greet(name),\n    None => \"no such user: \" ++ id,\n  }\n}\n\n// reached from GET /users/:id\n//@ greet sh1_c1ec180f449e449e2886edac1510ea6c\nfn greet(name: Text): Text {\n  \"Hello, \" ++ name ++ \"!\"\n}\n\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "// Shadowlang workbench · branch main\n// greet and everything that uses it\n// Save to patch only the definitions you changed. Each //@ line records the version you started from; keep it.\n\n//@ greet sh1_c1ec180f449e449e2886edac1510ea6c\nfn greet(name: Text): Text {\n  \"Hello, \" ++ name ++ \"!\"\n}\n\n// uses greet\n//@ api.getUser sh1_fd1e596daf1389a6852a1d7559863b85\nfn api.getUser(id: Text): Text / {Db} {\n  match Db.get(\"user:\" ++ id) {\n    Some(name) => greet(name),\n    None => \"no such user: \" ++ id,\n  }\n}\n\n// uses greet\n//@ api.hello sh1_ec9a14b5c6b16b98851eced85d2e1734\nfn api.hello(name: Text): Text {\n  greet(name)\n}\n\n// uses greet\n//@ greetsByName sh1_35ed8f7ef12769fa8e7f1745731ae38c\ntest greetsByName {\n  greet(\"Ada\") == \"Hello, Ada!\"\n}\n\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0201]: no definition named 'nope'\nhelp: `shadow ls` lists every name; `shadow find <text>` searches by name, type or effect\n\nFor more information about this error, try `shadow explain S0201`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "wrote 2 definition(s) to wb.shd. Edit it, then: shadow save wb.shd\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "no definitions changed; nothing to patch\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "no definitions changed; nothing to patch\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "kept as a draft: greet does not parse yet. Nothing was patched.\n  wb.shd:6:10: parameter `name` needs a type: missing `: Type`\n    help: write it as `name: Type`, for example `name: Int`\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "patch rejected: 1 definition(s) failed to check\n  - greet: mismatched types: expected `Text`, found `Int` (line 8, col 16)\n    help: convert the number to text\n  wb.shd:8:16: mismatched types: expected `Text`, found `Int`\n    note: `++` joins two `Text` values\n    help: convert the number to text\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "{\n  \"status\": \"rejected\",\n  \"message\": \"patch rejected: 1 definition(s) failed to check\\n  - greet: mismatched types: expected `Text`, found `Int` (line 8, col 16)\\n    help: convert the number to text\",\n  \"diags\": [\n    {\n      \"line\": 7,\n      \"col\": 15,\n      \"endLine\": 7,\n      \"endCol\": 16,\n      \"severity\": \"error\",\n      \"code\": \"S0302\",\n      \"message\": \"mismatched types: expected `Text`, found `Int`\\nnote: `++` joins two `Text` values\\nhelp: convert the number to text\",\n      \"data\": {\n        \"fixes\": [\n          {\n            \"title\": \"convert the number to text\",\n            \"preferred\": false,\n            \"edits\": [\n              {\n                \"line\": 7,\n                \"col\": 15,\n                \"endLine\": 7,\n                \"endCol\": 15,\n                \"text\": \"Int.toText(\"\n              },\n              {\n                \"line\": 7,\n                \"col\": 16,\n                \"endLine\": 7,\n                \"endCol\": 16,\n                \"text\": \")\"\n              }\n            ]\n          }\n        ]\n      }\n    }\n  ]\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patched greet on main (#7390cde14a -> #4c117d6052)\npatch #6596a2742f  #7390cde14a -> #4c117d6052\n  ~ greet  #c1ec180f44 -> #3bd93705e5\n  ↻ api.getUser  #fd1e596daf -> #217db4ea17  (dependency changed)\n  ↻ api.hello  #ec9a14b5c6 -> #f95061a601  (dependency changed)\n  ↻ createThenGet  #c96b60cb4d -> #52ae4a3a92  (dependency changed)\n  ↻ greetsByName  #35ed8f7ef1 -> #2c823746d8  (dependency changed)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#6596a2742f  2026-12-19T16:28:16.199Z  human:local  warmer  (5 ops)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "no definitions changed; nothing to patch\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patched greeting, api.hello on main (#4c117d6052 -> #ec5100432a)\npatch #c11df25ff0  #4c117d6052 -> #ec5100432a\n  → greet renamed to greeting  (hash unchanged)\n  = unchanged: greeting, api.hello\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patched greetTwice on main (#ec5100432a -> #44dc5d0df9)\npatch #3fd7e7f106  #ec5100432a -> #44dc5d0df9\n  + greetTwice  #85ed72ea67\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "#a96753ff99      fn    api.countUsers : fn() -> Text / {Db}\n#6518abd86c      fn    api.createUser : fn(Text, Text) -> Text / {Db, Log}\n#217db4ea17      fn    api.getUser : fn(Text) -> Text / {Db}\n#f95061a601      fn    api.hello : fn(Text) -> Text\n#52ae4a3a92      test  createThenGet : fn() -> Bool\n#85ed72ea67      fn    greetTwice : fn(Text) -> Text\n#3bd93705e5      fn    greeting : fn(Text) -> Text\n#2c823746d8      test  greetsByName : fn() -> Bool\n#94f5305453      lib   std : shadowlang/std 0.1.0\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #70b849f234  #44dc5d0df9 -> #a59b0451da\n  ~ greetTwice  #85ed72ea67 -> #d044f47285\n",
+    "stderr": "\nwarning[unused_variable]: unused parameter `n`\n --> other.shd:1:15  (in `greetTwice`)\n  |\n1 | fn greetTwice(n: Text): Text { \"twice\" }\n  |               ^ never used in the body\n  |\n  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in greetTwice` silences it here\nhelp: if it is unused on purpose, name it `_n`\n  |\n1 | fn greetTwice(_n: Text): Text { \"twice\" }\n  |               ~~\n\nwarning: `other.shd` generated 1 warning (run `shadow fix other.shd` to apply 1 suggestion)\n"
+  },
+  {
+    "code": 1,
+    "stdout": "nothing was patched: greetTwice moved under you: it changed (#85ed72ea67 -> #d044f47285) on main since you opened it, by agent:claude (\"stub twice\").\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: `shadow save` needs `<file>`\n  = note: usage: shadow save <file>\nhelp: `shadow help` lists every command with its arguments\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  }
+]

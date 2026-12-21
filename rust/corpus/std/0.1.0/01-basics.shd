@@ -1,0 +1,125 @@
+// The standard library: shadowlang/std, pinned as `std`.
+// Everything here is pure or takes its effects from its callers, so the
+// library's footprint is empty. Builtins (List.map, Text.split, ...) stay
+// builtins; this covers what they leave out.
+
+// Two values side by side.
+type Pair<a, b> = { first: a, second: b }
+
+fn Pair.of<a, b>(x: a, y: b): Pair<a, b> { Pair { first: x, second: y } }
+
+fn Pair.swap<a, b>(p: Pair<a, b>): Pair<b, a> { Pair { first: p.second, second: p.first } }
+
+// ---------- Int ----------
+
+fn Int.min(x: Int, y: Int): Int { if x < y { x } else { y } }
+
+fn Int.max(x: Int, y: Int): Int { if x > y { x } else { y } }
+
+// `n` held between `lo` and `hi`.
+fn Int.clamp(n: Int, lo: Int, hi: Int): Int { Int.max(lo, Int.min(n, hi)) }
+
+fn Int.abs(n: Int): Int { if n < 0 { 0 - n } else { n } }
+
+// -1, 0 or 1.
+fn Int.sign(n: Int): Int { if n < 0 { 0 - 1 } else { if n > 0 { 1 } else { 0 } } }
+
+// `base` to the power `exp`; 1 for exponents below 1.
+fn Int.pow(base: Int, exp: Int): Int {
+  List.fold(List.range(0, exp), 1, fn(acc: Int, _i: Int) => acc * base)
+}
+
+// ---------- Option and Result ----------
+
+fn Option.isNone<a>(o: Option<a>): Bool { !Option.isSome(o) }
+
+fn Option.toList<a>(o: Option<a>): List<a> {
+  match o {
+    Some(x) => [x],
+    None => [],
+  }
+}
+
+// The first of two options that has a value.
+fn Option.orElse<a>(o: Option<a>, other: Option<a>): Option<a> {
+  match o {
+    Some(x) => Some(x),
+    None => other,
+  }
+}
+
+fn Option.filter<a, e>(o: Option<a>, keep: fn(a) -> Bool / {e}): Option<a> / {e} {
+  match o {
+    Some(x) => if keep(x) { Some(x) } else { None },
+    None => None,
+  }
+}
+
+// An Option as a Result, with the error to use for None.
+fn Option.okOr<a, x>(o: Option<a>, err: x): Result<a, x> {
+  match o {
+    Some(v) => Ok(v),
+    None => Err(err),
+  }
+}
+
+fn Result.isOk<a, x>(r: Result<a, x>): Bool {
+  match r {
+    Ok(v) => true,
+    Err(e) => false,
+  }
+}
+
+fn Result.map<a, b, x, e>(r: Result<a, x>, f: fn(a) -> b / {e}): Result<b, x> / {e} {
+  match r {
+    Ok(v) => Ok(f(v)),
+    Err(e) => Err(e),
+  }
+}
+
+fn Result.mapErr<a, x, y, e>(r: Result<a, x>, f: fn(x) -> y / {e}): Result<a, y> / {e} {
+  match r {
+    Ok(v) => Ok(v),
+    Err(e) => Err(f(e)),
+  }
+}
+
+fn Result.andThen<a, b, x, e>(r: Result<a, x>, f: fn(a) -> Result<b, x> / {e}): Result<b, x> / {e} {
+  match r {
+    Ok(v) => f(v),
+    Err(e) => Err(e),
+  }
+}
+
+fn Result.withDefault<a, x>(r: Result<a, x>, fallback: a): a {
+  match r {
+    Ok(v) => v,
+    Err(e) => fallback,
+  }
+}
+
+fn Result.toOption<a, x>(r: Result<a, x>): Option<a> {
+  match r {
+    Ok(v) => Some(v),
+    Err(e) => None,
+  }
+}
+
+// A list of results as a result of a list: the first error, or every value.
+fn Result.collect<a, x>(rs: List<Result<a, x>>): Result<List<a>, x> {
+  List.fold(rs, Ok([]), fn(acc: Result<List<a>, x>, r: Result<a, x>) =>
+    match acc {
+      Ok(vs) => match r {
+        Ok(v) => Ok(List.append(vs, v)),
+        Err(e) => Err(e),
+      },
+      Err(e) => Err(e),
+    })
+}
+
+test basicsWork {
+  Int.clamp(15, 0, 10) == 10 && Int.abs(0 - 3) == 3 && Int.pow(2, 10) == 1024 && Int.sign(0 - 7) == 0 - 1
+    && Option.toList(Some(1)) == [1] && Option.orElse(None, Some(2)) == Some(2)
+    && Result.collect([Ok(1), Ok(2)]) == Ok([1, 2]) && Result.collect([Ok(1), Err("no"), Err("later")]) == Err("no")
+    && Result.map(Ok(2), fn(n: Int) => n * 10) == Ok(20) && Pair.swap(Pair.of(1, "a")).first == "a"
+}

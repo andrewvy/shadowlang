@@ -1,0 +1,43 @@
+// Shapes the tutorials do not reach, so the golden corpus covers them:
+// origins, recursive and mutually recursive types, local effects with state,
+// and mutually recursive functions (stored as one cycle).
+
+origin Telemetry = "https://telemetry.example.com"
+
+fn telemetryOrigin(): Origin {
+  Telemetry
+}
+
+type Tree<a> = Leaf | Node(Tree<a>, a, Tree<a>)
+
+type Chain = End | Link(Int, Chain)
+
+fn size(t: Tree<Int>): Int {
+  match t {
+    Leaf => 0,
+    Node(l, _, r) => size(l) + 1 + size(r),
+  }
+}
+
+fn chainLength(c: Chain): Int {
+  match c {
+    End => 0,
+    Link(_, rest) => 1 + chainLength(rest),
+  }
+}
+
+fn isEven(n: Int): Bool {
+  if n == 0 { true } else { isOdd(n - 1) }
+}
+
+fn isOdd(n: Int): Bool {
+  if n == 0 { false } else { isEven(n - 1) }
+}
+
+test treeSize {
+  size(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == 2
+}
+
+test evenOdd {
+  isEven(10) && isOdd(7)
+}

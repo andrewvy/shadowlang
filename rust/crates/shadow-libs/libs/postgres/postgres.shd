@@ -1,0 +1,364 @@
+// shadowlang/postgres: a Postgres driver in pure Shadowlang, speaking the wire protocol
+// (version 3.0) over the runtime's Net effect.
+//
+// The runtime opens the socket to the one origin --db names, upgrades it to TLS when the
+// server agrees (the runtime checks the certificate), and keeps connections in a pool.
+// This library does the rest: start-up, sign-in, and the extended query protocol with
+// every value bound as a parameter, never spliced into SQL text.
+//
+// A connection is a value. Each call returns the connection as it is afterwards (bytes it
+// read ahead stay in `buf`), so the pool keeps the newest one.
+
+pub type pg.Tls = Disable | Prefer | Require
+
+pub type pg.Settings = { user: Text, password: Text, database: Text, tls: pg.Tls }
+
+pub type pg.Conn = { socket: Socket, buf: Bytes, tls: Bool }
+
+// One backend message: its type byte and its body.
+pub type pg.Msg = { tag: Int, body: Bytes }
+
+pub type pg.Column = { name: Text, oid: Int }
+
+// What a statement gave back: its columns, rows of text values (None is NULL), and its command tag.
+pub type pg.Rows = { columns: List<pg.Column>, rows: List<List<Option<Text>>>, tag: Text }
+
+pub type pg.Got<a> = { conn: pg.Conn, value: a }
+
+// ---------- bytes ----------
+
+pub fn pg.empty(): Bytes { Bytes.fromText("") }
+
+pub fn pg.i16(n: Int): Bytes { Option.withDefault(Bytes.ofInt(n, 2), pg.empty()) }
+
+pub fn pg.i32(n: Int): Bytes { Option.withDefault(Bytes.ofInt(n, 4), pg.empty()) }
+
+pub fn pg.zero(): Bytes { Option.withDefault(Bytes.ofUint(0, 1), pg.empty()) }
+
+// A C string: the text's UTF-8 bytes and a zero byte.
+pub fn pg.cstr(t: Text): Bytes { Bytes.join([Bytes.fromText(t), pg.zero()]) }
+
+pub fn pg.int(b: Bytes, at: Int, size: Int): Int { Option.withDefault(Bytes.readInt(b, at, size), 0) }
+
+// The C string at `at`, and where the next field starts.
+pub type pg.Str = { text: Text, next: Int }
+
+pub fn pg.str(b: Bytes, at: Int): pg.Str {
+  let end = Option.withDefault(Bytes.find(b, pg.zero(), at), Bytes.size(b));
+  pg.Str { text: Option.withDefault(Bytes.toText(Bytes.slice(b, at, end)), ""), next: end + 1 }
+}
+
+// A frontend message: its type letter, then its length (which counts itself), then the body.
+pub fn pg.msg(tag: Text, body: Bytes): Bytes {
+  Bytes.join([Bytes.fromText(tag), pg.i32(4 + Bytes.size(body)), body])
+}
+
+// ---------- reading ----------
+
+pub fn pg.send(c: pg.Conn, b: Bytes): Result<Unit, Text> / {Net} { Net.send(c.socket, b) }
+
+// How far a scan of the buffer got: the whole messages before `at`, and whether `stop` chose
+// the last of them (done) or the next one is not all here yet (blocked).
+pub type pg.Scan = { at: Int, msgs: List<pg.Msg>, done: Bool, blocked: Bool }
+
+// Scan on from `s.at`, up to 256 messages per round, until done or blocked.
+pub fn pg.scan(buf: Bytes, s: pg.Scan, stop: fn(pg.Msg) -> Bool): pg.Scan {
+  let size = Bytes.size(buf);
+  let r = List.fold(List.range(0, 256), s, fn(s, i) => {
+    if s.done || s.blocked {
+      s
+    } else {
+      let len = Option.withDefault(Bytes.readInt(buf, s.at + 1, 4), size);
+      let end = s.at + 1 + len;
+      if end > size {
+        pg.Scan { blocked: true, ..s }
+      } else {
+        let m = pg.Msg { tag: Option.withDefault(Bytes.get(buf, s.at), 0), body: Bytes.slice(buf, s.at + 5, end) };
+        pg.Scan { at: end, msgs: List.append(s.msgs, m), done: stop(m), blocked: false }
+      }
+    }
+  });
+  if r.done || r.blocked { r } else { pg.scan(buf, r, stop) }
+}
+
+// Read messages until `stop` picks one; they come back in order, ending with that one.
+pub fn pg.readUntil(c: pg.Conn, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
+  pg.readMore(c, pg.Scan { at: 0, msgs: [], done: false, blocked: false }, stop)
+}
+
+pub fn pg.readMore(c: pg.Conn, seen: pg.Scan, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
+  let s = pg.scan(c.buf, pg.Scan { blocked: false, ..seen }, stop);
+  if s.done {
+    Ok(pg.Got { conn: pg.Conn { buf: Bytes.slice(c.buf, s.at, Bytes.size(c.buf)), ..c }, value: s.msgs })
+  } else {
+    let more = Net.recv(c.socket, 262144)?;
+    if Bytes.size(more) == 0 {
+      Err("the server closed the connection")
+    } else {
+      // Keep only the unread part, so a long result is not copied again and again.
+      let rest = Bytes.slice(c.buf, s.at, Bytes.size(c.buf));
+      pg.readMore(pg.Conn { buf: Bytes.concat(rest, more), ..c }, pg.Scan { at: 0, ..s }, stop)
+    }
+  }
+}
+
+// ---------- errors ----------
+
+// An ErrorResponse's fields, as `code: message` (S is the severity, C the SQLSTATE code, M the message).
+pub fn pg.fields(b: Bytes): List<pg.Field> {
+  let size = Bytes.size(b);
+  let r = List.fold(List.range(0, size), pg.Fields { at: 0, out: [] }, fn(s, i) => {
+    let t = Option.withDefault(Bytes.get(b, s.at), 0);
+    if s.at >= size || t == 0 {
+      s
+    } else {
+      let v = pg.str(b, s.at + 1);
+      pg.Fields { at: v.next, out: List.append(s.out, pg.Field { code: t, text: v.text }) }
+    }
+  });
+  r.out
+}
+
+pub type pg.Field = { code: Int, text: Text }
+
+pub type pg.Fields = { at: Int, out: List<pg.Field> }
+
+pub fn pg.field(fs: List<pg.Field>, code: Int): Text {
+  List.fold(fs, "", fn(acc, f) => if f.code == code { f.text } else { acc })
+}
+
+// The server's error, as `ERROR 42P01: relation "x" does not exist`.
+pub fn pg.errorText(body: Bytes): Text {
+  let fs = pg.fields(body);
+  "${pg.field(fs, 83)} ${pg.field(fs, 67)}: ${pg.field(fs, 77)}"
+}
+
+pub fn pg.firstError(msgs: List<pg.Msg>): Option<Text> {
+  List.fold(msgs, None, fn(acc, m) => match acc {
+    Some(e) => Some(e),
+    None => if m.tag == 69 { Some(pg.errorText(m.body)) } else { None },
+  })
+}
+
+// ---------- connecting ----------
+
+// Open a connection and sign in. The origin is the one the runtime made from --db.
+pub fn pg.connect(o: Origin, s: pg.Settings): Result<pg.Conn, Text> / {Net, Random} {
+  let sock = Net.connect(o)?;
+  let c = pg.Conn { socket: sock, buf: pg.empty(), tls: false };
+  let c = pg.startTls(c, s.tls)?;
+  let body = Bytes.join([pg.i32(196608), pg.cstr("user"), pg.cstr(s.user), pg.cstr("database"), pg.cstr(s.database), pg.cstr("application_name"), pg.cstr("shadowlang"), pg.zero()]);
+  pg.send(c, Bytes.join([pg.i32(4 + Bytes.size(body)), body]))?;
+  pg.signIn(c, s)
+}
+
+// Ask for TLS first (an SSLRequest): the server answers one byte, S to go ahead or N.
+pub fn pg.startTls(c: pg.Conn, want: pg.Tls): Result<pg.Conn, Text> / {Net} {
+  match want {
+    Disable => Ok(c),
+    _ => {
+      pg.send(c, Bytes.join([pg.i32(8), pg.i32(80877103)]))?;
+      let yes = Net.recv(c.socket, 1)?;
+      if Bytes.get(yes, 0) == Some(83) {
+        Net.startTls(c.socket)?;
+        Ok(pg.Conn { tls: true, ..c })
+      } else {
+        match want {
+          Require => Err("the server does not offer TLS, and these settings require it"),
+          _ => Ok(c),
+        }
+      }
+    }
+  }
+}
+
+// Answer the server's sign-in requests until it is ready for queries.
+pub fn pg.signIn(c: pg.Conn, s: pg.Settings): Result<pg.Conn, Text> / {Net, Random} {
+  let got = pg.readUntil(c, fn(m) => m.tag == 90 || m.tag == 69 || (m.tag == 82 && pg.int(m.body, 0, 4) != 0))?;
+  let c = got.conn;
+  let Some(last) = List.get(got.value, List.length(got.value) - 1) else { Err("no reply from the server") };
+  if last.tag == 69 {
+    Err(pg.errorText(last.body))
+  } else {
+    if last.tag == 90 {
+      Ok(c)
+    } else {
+      let how = pg.int(last.body, 0, 4);
+      if how == 3 {
+        if c.tls {
+          pg.send(c, pg.msg("p", pg.cstr(s.password)))?;
+          pg.signIn(c, s)
+        } else {
+          Err("the server asks for the password in clear text over a connection without TLS; this driver refuses")
+        }
+      } else {
+        if how == 10 {
+          let offered = pg.mechanisms(last.body);
+          if List.contains(offered, "SCRAM-SHA-256") {
+            let done = pg.scram(c, s.password)?;
+            pg.signIn(done, s)
+          } else {
+            Err("the server offers ${Text.join(offered, ", ")}; this driver signs in with SCRAM-SHA-256")
+          }
+        } else {
+          Err("the server asks for a sign-in method this driver does not speak (code ${Int.toText(how)}); use SCRAM-SHA-256")
+        }
+      }
+    }
+  }
+}
+
+// ---------- SCRAM-SHA-256 (RFC 5802 and 7677) ----------
+
+// The mechanisms an AuthenticationSASL message offers: C strings after the code, ending with an empty one.
+pub fn pg.mechanisms(body: Bytes): List<Text> {
+  let r = List.fold(List.range(0, 8), pg.Strs { at: 4, out: [], done: false }, fn(acc, i) => {
+    if acc.done {
+      acc
+    } else {
+      let v = pg.str(body, acc.at);
+      if v.text == "" { pg.Strs { done: true, ..acc } } else { pg.Strs { at: v.next, out: List.append(acc.out, v.text), done: false } }
+    }
+  });
+  r.out
+}
+
+pub type pg.Strs = { at: Int, out: List<Text>, done: Bool }
+
+pub fn pg.hmac(key: Bytes, data: Bytes): Bytes { Option.withDefault(Crypto.hmac("sha256", key, data), pg.empty()) }
+
+pub fn pg.b64(t: Text): Bytes { Option.withDefault(Bytes.fromBase64(t), pg.empty()) }
+
+// The value of `name=` in a SCRAM message such as `r=...,s=...,i=4096`.
+pub fn pg.attr(msg: Text, name: Text): Text {
+  List.fold(Text.split(msg, ","), "", fn(acc, part) => if Text.startsWith(part, "${name}=") { Text.substring(part, 2, Text.length(part)) } else { acc })
+}
+
+pub fn pg.xorByte(a: Int, b: Int): Int {
+  List.fold(List.range(0, 8), 0, fn(acc, i) => {
+    let bit = List.fold(List.range(0, i), 1, fn(p, j) => p * 2);
+    if (a / bit) % 2 != (b / bit) % 2 { acc + bit } else { acc }
+  })
+}
+
+pub fn pg.xor(a: Bytes, b: Bytes): Bytes {
+  let xs = Bytes.toList(a);
+  let ys = Bytes.toList(b);
+  let out = List.map(List.range(0, List.length(xs)), fn(i) => pg.xorByte(Option.withDefault(List.get(xs, i), 0), Option.withDefault(List.get(ys, i), 0)));
+  Option.withDefault(Bytes.fromList(out), pg.empty())
+}
+
+// Sign in without sending the password: prove knowledge of it, and check the server's proof
+// that it knows the password's verifier.
+pub fn pg.scram(c: pg.Conn, password: Text): Result<pg.Conn, Text> / {Net, Random} {
+  let nonce = Bytes.base64(Random.bytes(18));
+  let firstBare = "n=,r=${nonce}";
+  let first = Bytes.fromText("n,,${firstBare}");
+  pg.send(c, pg.msg("p", Bytes.join([pg.cstr("SCRAM-SHA-256"), pg.i32(Bytes.size(first)), first])))?;
+  let got = pg.readUntil(c, fn(m) => m.tag == 82 || m.tag == 69)?;
+  let Some(m) = List.get(got.value, List.length(got.value) - 1) else { Err("no reply to SCRAM") };
+  if m.tag == 69 {
+    Err(pg.errorText(m.body))
+  } else {
+    let serverFirst = Option.withDefault(Bytes.toText(Bytes.slice(m.body, 4, Bytes.size(m.body))), "");
+    let serverNonce = pg.attr(serverFirst, "r");
+    let salt = pg.b64(pg.attr(serverFirst, "s"));
+    let iterations = Option.withDefault(Text.toInt(pg.attr(serverFirst, "i")), 0);
+    if !Text.startsWith(serverNonce, nonce) || iterations < 1 || iterations > 1000000 {
+      Err("the server's SCRAM reply does not fit the request")
+    } else {
+      let salted = Option.withDefault(Crypto.pbkdf2("sha256", Bytes.fromText(password), salt, iterations, 32), pg.empty());
+      let clientKey = pg.hmac(salted, Bytes.fromText("Client Key"));
+      let storedKey = Option.withDefault(Crypto.hash("sha256", clientKey), pg.empty());
+      let withoutProof = "c=biws,r=${serverNonce}";
+      let auth = Bytes.fromText("${firstBare},${serverFirst},${withoutProof}");
+      let proof = pg.xor(clientKey, pg.hmac(storedKey, auth));
+      pg.send(got.conn, pg.msg("p", Bytes.fromText("${withoutProof},p=${Bytes.base64(proof)}")))?;
+      let fin = pg.readUntil(got.conn, fn(m) => m.tag == 82 || m.tag == 69)?;
+      let Some(f) = List.get(fin.value, List.length(fin.value) - 1) else { Err("no reply to SCRAM") };
+      if f.tag == 69 {
+        Err(pg.errorText(f.body))
+      } else {
+        let serverFinal = Option.withDefault(Bytes.toText(Bytes.slice(f.body, 4, Bytes.size(f.body))), "");
+        let serverKey = pg.hmac(salted, Bytes.fromText("Server Key"));
+        if pg.int(f.body, 0, 4) == 12 && Crypto.equal(pg.b64(pg.attr(serverFinal, "v")), pg.hmac(serverKey, auth)) {
+          Ok(fin.conn)
+        } else {
+          Err("the server could not prove it knows the password; not signing in")
+        }
+      }
+    }
+  }
+}
+
+// ---------- queries ----------
+
+// Run one statement with its parameters bound (text format; None is NULL), and read every row.
+pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Got<pg.Rows>, Text> / {Net} {
+  let values = List.map(params, fn(p) => match p {
+    None => pg.i32(-1),
+    Some(t) => Bytes.join([pg.i32(Bytes.size(Bytes.fromText(t))), Bytes.fromText(t)]),
+  });
+  let parse = pg.msg("P", Bytes.join([pg.cstr(""), pg.cstr(sql), pg.i16(0)]));
+  let bind = pg.msg("B", Bytes.join([pg.cstr(""), pg.cstr(""), pg.i16(0), pg.i16(List.length(params)), Bytes.join(values), pg.i16(0)]));
+  let describe = pg.msg("D", Bytes.join([Bytes.fromText("P"), pg.cstr("")]));
+  let execute = pg.msg("E", Bytes.join([pg.cstr(""), pg.i32(0)]));
+  pg.send(c, Bytes.join([parse, bind, describe, execute, pg.msg("S", pg.empty())]))?;
+  let got = pg.readUntil(c, fn(m) => m.tag == 90)?;
+  match pg.firstError(got.value) {
+    Some(e) => Err(e),
+    None => Ok(pg.Got { conn: got.conn, value: pg.rows(got.value) }),
+  }
+}
+
+pub fn pg.rows(msgs: List<pg.Msg>): pg.Rows {
+  List.fold(msgs, pg.Rows { columns: [], rows: [], tag: "" }, fn(r, m) => {
+    if m.tag == 84 {
+      pg.Rows { columns: pg.columns(m.body), ..r }
+    } else {
+      if m.tag == 68 {
+        pg.Rows { rows: List.append(r.rows, pg.dataRow(m.body)), ..r }
+      } else {
+        if m.tag == 67 { pg.Rows { tag: pg.str(m.body, 0).text, ..r } } else { r }
+      }
+    }
+  })
+}
+
+pub type pg.Cols = { at: Int, out: List<pg.Column> }
+
+// A RowDescription: per column its name, then table, column number, type, size, modifier and format.
+pub fn pg.columns(b: Bytes): List<pg.Column> {
+  let r = List.fold(List.range(0, pg.int(b, 0, 2)), pg.Cols { at: 2, out: [] }, fn(s, i) => {
+    let name = pg.str(b, s.at);
+    pg.Cols { at: name.next + 18, out: List.append(s.out, pg.Column { name: name.text, oid: pg.int(b, name.next + 6, 4) }) }
+  });
+  r.out
+}
+
+pub type pg.Cells = { at: Int, out: List<Option<Text>> }
+
+// A DataRow: per value its length (-1 for NULL), then its bytes.
+pub fn pg.dataRow(b: Bytes): List<Option<Text>> {
+  let r = List.fold(List.range(0, pg.int(b, 0, 2)), pg.Cells { at: 2, out: [] }, fn(s, i) => {
+    let len = pg.int(b, s.at, 4);
+    if len < 0 {
+      pg.Cells { at: s.at + 4, out: List.append(s.out, None) }
+    } else {
+      pg.Cells { at: s.at + 4 + len, out: List.append(s.out, Bytes.toText(Bytes.slice(b, s.at + 4, s.at + 4 + len))) }
+    }
+  });
+  r.out
+}
+
+// Is the connection still good? A round trip with an empty query.
+pub fn pg.ping(c: pg.Conn): Result<pg.Conn, Text> / {Net} {
+  let got = pg.query(c, "", [])?;
+  Ok(got.conn)
+}
+
+// Say goodbye (Terminate) and close the socket.
+pub fn pg.close(c: pg.Conn): Unit / {Net} {
+  let bye = pg.send(c, pg.msg("X", pg.empty()));
+  Net.close(c.socket)
+}

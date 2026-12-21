@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Chain","variants":[["End",[]],["Link",[{"t":"Int"},{"t":"self"}]]]}}

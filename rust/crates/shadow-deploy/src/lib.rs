@@ -1,0 +1,44 @@
+//! Shadowlang deploys: keys, signatures, the trust log and Hub signatures.
+
+pub mod env;
+pub mod fly;
+pub mod gc;
+pub mod hub;
+pub mod keys;
+pub mod platform;
+pub mod records;
+pub mod requests;
+pub mod review;
+pub mod secrets;
+pub mod sigs;
+pub mod sshsig;
+pub mod timing;
+pub mod trust;
+pub mod util;
+pub mod webauthn;
+
+use shadow_core::error::ShadowError;
+
+pub type Error = Box<ShadowError>;
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn err(code: &str, message: impl Into<String>) -> Error {
+    Box::new(ShadowError::simple(code, message))
+}
+
+pub(crate) fn store_err(e: shadow_store::StoreError) -> Error {
+    let code = match &e {
+        shadow_store::StoreError::Auth(_) => "auth",
+        shadow_store::StoreError::Guard(_) => "guard",
+        shadow_store::StoreError::Config(_) => "config",
+        shadow_store::StoreError::Store(_) => "store",
+    };
+    err(code, e.to_string())
+}
+
+pub use hub::{HubKey, KeyEnv, NS_HUB, adopt_next_hub_key, env_allows, env_of_key, hub_bytes, load_hub_key, load_next_hub_key, verify_hub};
+pub use keys::{Keyring, Sign, SoftwareSigner, SshKeygenSigner, pub_key_path, published_key, sign_payload};
+pub use trust::{
+    BranchRule, EnvRule, NS_APPROVE, NS_MERGE, NS_TRUST, SigCheck, Signature, SignedEntry, Trust, TrustKey, TrustPolicy, append_trust, default_branch_rules,
+    signed_bytes, webauthn_challenge, write_trust_root,
+};

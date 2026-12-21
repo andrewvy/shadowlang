@@ -1,0 +1,1067 @@
+//! Change sets: a branch as a set of changes that commute (the merge requests design,
+//! "Changes that commute").
+//!
+//! A change is what someone wrote: name moves (add a name, move it from one hash to another,
+//! rename, delete) with the author, the intent and the time, the names its new definitions use
+//! (`uses`: hash -> the name that held it) and the changes it depends on. It is stored at
+//! `patches/<id>`, its id the hash of its record, so the same change has the same id on every
+//! branch, and stores, packs, the Hub's guard and a rehash treat it like any patch:
+//!
+//! ```text
+//! {"v":1,"kind":"change","author":"agent:a","intent":"Let authors reopen issues",
+//!  "time":"2026-12-19T12:00:00.000Z",
+//!  "moves":[{"op":"move","name":"board.close","from":"sh1_…","to":"sh1_…"},
+//!           {"op":"add","name":"board.reopen","hash":"sh1_…"}],
+//!  "uses":{"sh1_…":"board.render"},
+//!  "deps":["sh1_…"]}
+//! ```
+//!
+//! Callers are not part of a change. Wherever a change is applied, the definitions that reach a
+//! hash it moved away from (or a hash its new definitions use whose name now holds another) are
+//! re-derived against the result, exactly as an edit propagates to its dependents. So two
+//! changes commute when their moves touch different names (a rename touches both of its names):
+//! in either order they give the same names, and the derived callers come from those names.
+//!
+//! A change depends on the changes that last moved each name it touches and each name its new
+//! definitions use. A set always holds the dependencies of what it holds: it is the dependency
+//! closure of its frontier (the changes nothing else in it depends on).
+//!
+//! A branch still points at a namespace and a head patch, and patches still log what happened
+//! to the branch, with every op (callers included) for `shadow log` and name histories. A patch
+//! written since change sets carries `set` ([`SetInfo`]): the frontier after it, which change
+//! last moved each name (`by`, a map of names to change ids stored like a namespace, so it packs
+//! and caches like one), and the conflicts held. A patch written before change sets is read as a
+//! change itself (its ops without `propagate`), depending on the patch before it: today's patch
+//! chains read as chained changes, and every hash and namespace they made stays as it is.
+//!
+//! When two changes in a set move the same name to different results and neither depends on the
+//! other, the name is held as a conflict ([`Held`]): the branch keeps both candidates, the
+//! namespace holds the one made first (by time, then id), and a later change that touches the
+//! name depends on both and so resolves it.
+
+use crate::edit::{PatchObj, PatchOp, Todo, iso_now};
+use crate::{BranchPtr, CbResult, Codebase, EditResult, NsMap, err, err_with, key_of, obj, store_err};
+use futures::future::join_all;
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shadow_core::error::DiagParts;
+use shadow_core::hash::utf16_cmp;
+use shadow_core::{hash_of, short_hash};
+use shadow_lang::core::direct_deps;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+/// How many objects to read from the store at once while walking a set.
+const PARALLEL_READS: usize = 16;
+
+/// How far back past a head patch written by a build without change sets to look for the set.
+const LEGACY_LOOKBACK: usize = 8;
+
+/// One authored name move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum Move {
+    Add { name: String, hash: String },
+    Move { name: String, from: String, to: String },
+    Rename { from: String, to: String, hash: String },
+    Delete { name: String, hash: String },
+}
+
+impl Move {
+    /// The names this move touches (a rename touches both).
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            Move::Add { name, .. } | Move::Move { name, .. } | Move::Delete { name, .. } => vec![name],
+            Move::Rename { from, to, .. } => vec![from, to],
+        }
+    }
+
+    /// The hash this move puts in place, if it writes a new one.
+    pub fn new_hash(&self) -> Option<&str> {
+        match self {
+            Move::Add { hash, .. } => Some(hash),
+            Move::Move { to, .. } => Some(to),
+            _ => None,
+        }
+    }
+
+    /// A patch op as a move; `propagate` ops are derived, so they are none.
+    pub fn from_op(op: &PatchOp) -> Option<Move> {
+        Some(match op {
+            PatchOp::Add { name, hash } => Move::Add { name: name.clone(), hash: hash.clone() },
+            PatchOp::Replace { name, from, to } => Move::Move { name: name.clone(), from: from.clone(), to: to.clone() },
+            PatchOp::Rename { from, to, hash } => Move::Rename { from: from.clone(), to: to.clone(), hash: hash.clone() },
+            PatchOp::Delete { name, hash } => Move::Delete { name: name.clone(), hash: hash.clone() },
+            PatchOp::Propagate { .. } => return None,
+        })
+    }
+}
+
+/// A change as stored at `patches/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    pub v: u32,
+    /// Always "change": what tells a change from a patch under `patches/`.
+    pub kind: String,
+    pub author: String,
+    pub intent: String,
+    pub time: String,
+    pub moves: Vec<Move>,
+    /// Hashes the new definitions refer to, each with the name that held it when they were written.
+    #[serde(default)]
+    pub uses: IndexMap<String, String>,
+    /// Ids of the changes this one depends on, in UTF-16 order.
+    #[serde(default)]
+    pub deps: Vec<String>,
+}
+
+/// A change as read: a change record, or a patch from before change sets read as one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Change {
+    pub id: String,
+    /// A patch written before change sets, read as a change that depends on the patch before it.
+    pub legacy: bool,
+    pub author: String,
+    pub intent: String,
+    pub time: String,
+    pub moves: Vec<Move>,
+    pub uses: IndexMap<String, String>,
+    pub deps: Vec<String>,
+    /// For a patch from before change sets: the namespace it left, which names what it uses.
+    #[serde(skip)]
+    result: Option<String>,
+}
+
+/// What a change does to one name: its value before and after (None: no such name).
+pub type Effect = (Option<String>, Option<String>);
+
+impl Change {
+    fn from_record(id: String, r: ChangeRecord) -> Change {
+        Change { id, legacy: false, author: r.author, intent: r.intent, time: r.time, moves: r.moves, uses: r.uses, deps: r.deps, result: None }
+    }
+
+    /// Each name the change touches, in the order its moves touch them, with its effect.
+    pub fn touches(&self) -> IndexMap<String, Effect> {
+        fn put(out: &mut IndexMap<String, Effect>, name: &str, prior: Option<&str>, result: Option<&str>) {
+            let e = out.entry(name.to_string()).or_insert((prior.map(str::to_string), None));
+            e.1 = result.map(str::to_string);
+        }
+        let mut out = IndexMap::new();
+        for m in &self.moves {
+            match m {
+                Move::Add { name, hash } => put(&mut out, name, None, Some(hash)),
+                Move::Move { name, from, to } => put(&mut out, name, Some(from), Some(to)),
+                Move::Rename { from, to, hash } => {
+                    put(&mut out, from, Some(hash), None);
+                    put(&mut out, to, None, Some(hash));
+                }
+                Move::Delete { name, hash } => put(&mut out, name, Some(hash), None),
+            }
+        }
+        out
+    }
+
+    fn order_key(&self) -> (String, String) {
+        (self.time.clone(), self.id.clone())
+    }
+}
+
+/// Whether two changes commute: their moves touch different names.
+pub fn commute(a: &Change, b: &Change) -> bool {
+    let names: HashSet<String> = a.touches().into_keys().collect();
+    !b.touches().keys().any(|n| names.contains(n))
+}
+
+/// One candidate of a conflicted name: the change and what it leaves there (None: no such name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub change: String,
+    pub hash: Option<String>,
+}
+
+/// A name two independent changes moved to different results. The first candidate (made first,
+/// by time, then id) is the one the namespace holds until a change resolves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    pub name: String,
+    pub candidates: Vec<Candidate>,
+}
+
+/// What a patch written since change sets records about the branch's set after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetInfo {
+    /// The change this patch recorded (an edit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// The frontier: the changes in the set that no other change in it depends on.
+    pub heads: Vec<String>,
+    /// The newest patches from before change sets in the set; a name `by` does not list was
+    /// last moved by one of them or by their ancestors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy: Vec<String>,
+    /// Hash of the map (stored as a namespace) from each name to the change that last moved it.
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
+    /// Changes this patch added to the set (a merge or a pick).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+    /// Changes this patch removed from the set (a back-out).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+/// What a merge would do (`Codebase::preview`).
+#[derive(Debug, Clone)]
+pub struct Preview {
+    /// The target's namespace hash now.
+    pub base: String,
+    /// The changes the merge would add, in the order they would apply.
+    pub changes: Vec<Change>,
+    /// Names held as conflicts after the merge that one of `changes` takes part in.
+    pub held: Vec<Held>,
+    /// Callers that no longer check after the merge.
+    pub todos: Vec<Todo>,
+    /// The target's names before and after.
+    pub before: NsMap,
+    pub ns: NsMap,
+}
+
+/// A branch's change set, as its head patch describes it.
+#[derive(Debug, Clone, Default)]
+pub struct BranchSet {
+    pub heads: Vec<String>,
+    pub legacy: Vec<String>,
+    pub by: NsMap,
+    pub held: Vec<Held>,
+}
+
+impl BranchSet {
+    /// The changes a new change that touches or uses `name` must depend on.
+    pub fn last_moved(&self, name: &str) -> Vec<String> {
+        if let Some(h) = self.held.iter().find(|h| h.name == name) {
+            return h.candidates.iter().map(|c| c.change.clone()).collect();
+        }
+        match self.by.get(name) {
+            Some(c) => vec![c.clone()],
+            None => self.legacy.clone(),
+        }
+    }
+}
+
+/// Changes read from the store, with their dependencies.
+#[derive(Debug, Clone, Default)]
+pub struct Graph {
+    pub nodes: HashMap<String, Change>,
+}
+
+impl Graph {
+    /// These changes and everything they depend on.
+    pub fn closure<'a>(&self, roots: impl IntoIterator<Item = &'a String>) -> HashSet<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo: Vec<String> = roots.into_iter().cloned().collect();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(c) = self.nodes.get(&id) {
+                todo.extend(c.deps.iter().filter(|d| !seen.contains(*d)).cloned());
+            }
+        }
+        seen
+    }
+
+    /// The canonical order of a set of changes: dependencies first, then by time, then by id.
+    /// Changes that commute give the same result in any order; this one makes conflicts and
+    /// the namespace a set holds while they last the same everywhere.
+    pub fn order(&self, subset: &HashSet<String>) -> Vec<String> {
+        let mut waiting: HashMap<&str, usize> = HashMap::new();
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut ready: BinaryHeap<Reverse<(String, String)>> = BinaryHeap::new();
+        for id in subset {
+            let c = &self.nodes[id];
+            let deps: IndexSet<&String> = c.deps.iter().filter(|d| subset.contains(*d)).collect();
+            for d in &deps {
+                dependents.entry(d.as_str()).or_default().push(id.as_str());
+            }
+            if deps.is_empty() {
+                ready.push(Reverse(c.order_key()));
+            } else {
+                waiting.insert(id.as_str(), deps.len());
+            }
+        }
+        let mut out = Vec::with_capacity(subset.len());
+        while let Some(Reverse((_, id))) = ready.pop() {
+            for d in dependents.get(id.as_str()).cloned().unwrap_or_default() {
+                let n = waiting.get_mut(d).expect("a waiting change");
+                *n -= 1;
+                if *n == 0 {
+                    waiting.remove(d);
+                    ready.push(Reverse(self.nodes[d].order_key()));
+                }
+            }
+            out.push(id);
+        }
+        out
+    }
+
+    /// The changes of `subset` no other change in it depends on, in UTF-16 order.
+    pub fn frontier(&self, subset: &HashSet<String>) -> Vec<String> {
+        let depended: HashSet<&String> = subset.iter().flat_map(|id| self.nodes[id].deps.iter()).collect();
+        sorted(subset.iter().filter(|id| !depended.contains(id)).cloned().collect())
+    }
+
+    /// The patches from before change sets in `subset` that no other one of them comes before.
+    pub fn legacy_frontier(&self, subset: &HashSet<String>) -> Vec<String> {
+        let mut below_legacy: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for id in self.order(subset).iter().rev() {
+            let c = &self.nodes[id];
+            let below = below_legacy.contains(id);
+            if c.legacy && !below {
+                out.push(id.clone());
+            }
+            if c.legacy || below {
+                below_legacy.extend(c.deps.iter().cloned());
+            }
+        }
+        sorted(out)
+    }
+
+    /// The changes of `subset` that depend on `id`, directly or not.
+    pub fn dependents(&self, id: &str, subset: &HashSet<String>) -> HashSet<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        for x in self.order(subset) {
+            if x != id && self.nodes[&x].deps.iter().any(|d| d == id || out.contains(d)) {
+                out.insert(x);
+            }
+        }
+        out
+    }
+
+    /// For each name the changes of `subset` touch, the ones that touched it last: none of them
+    /// depends on another. More than one means independent changes moved the same name.
+    pub fn last_moved(&self, subset: &HashSet<String>) -> IndexMap<String, Vec<String>> {
+        // Newest first, so every change is seen after all the changes that depend on it, each
+        // passing down the names it and those above it touched.
+        let mut covered: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut out: IndexMap<String, Vec<String>> = IndexMap::new();
+        for id in self.order(subset).iter().rev() {
+            let c = &self.nodes[id];
+            let mut down = covered.remove(id).unwrap_or_default();
+            for n in c.touches().into_keys() {
+                if !down.contains(&n) {
+                    out.entry(n.clone()).or_default().push(id.clone());
+                }
+                down.insert(n);
+            }
+            for d in c.deps.iter().filter(|d| subset.contains(*d)) {
+                covered.entry(d.clone()).or_default().extend(down.iter().cloned());
+            }
+        }
+        out.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        for v in out.values_mut() {
+            v.sort_by_key(|id| self.nodes[id].order_key());
+        }
+        out
+    }
+
+    /// The conflicts a set holds, and which change last moved each name (for a conflict, the
+    /// candidate made first).
+    pub fn analyze(&self, subset: &HashSet<String>) -> (Vec<Held>, NsMap) {
+        let mut held = Vec::new();
+        let mut by = NsMap::new();
+        for (name, heads) in self.last_moved(subset) {
+            let candidates: Vec<Candidate> = heads.iter().map(|id| Candidate { change: id.clone(), hash: self.nodes[id].touches()[&name].1.clone() }).collect();
+            let results: HashSet<&Option<String>> = candidates.iter().map(|c| &c.hash).collect();
+            by.insert(name.clone(), heads[0].clone());
+            if results.len() > 1 {
+                held.push(Held { name, candidates });
+            }
+        }
+        (held, by)
+    }
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort_by(|a, b| utf16_cmp(a, b));
+    v.dedup();
+    v
+}
+
+fn is_record(v: &Value) -> bool {
+    v.get("kind").and_then(Value::as_str) == Some("change")
+}
+
+fn set_info(id: &str, v: &Value) -> CbResult<Option<SetInfo>> {
+    match v.get("set") {
+        None | Some(Value::Null) => Ok(None),
+        Some(s) => serde_json::from_value(s.clone()).map(Some).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(id)))),
+    }
+}
+
+/// The frontier of the set a patch leaves: its `set.heads`, or, for a patch from before change
+/// sets, the patch itself.
+fn frontier_of_patch(id: &str, v: &Value) -> CbResult<Vec<String>> {
+    Ok(match set_info(id, v)? {
+        Some(s) => s.heads,
+        None => vec![id.to_string()],
+    })
+}
+
+fn patch_of(id: &str, v: &Value) -> CbResult<PatchObj> {
+    serde_json::from_value(v.clone()).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(id))))
+}
+
+/// The moves an edit's ops make, without the callers it propagated to. A caller hashed in one
+/// unit with something written (mutual recursion) is written too: its hash cannot be derived.
+pub fn authored_moves(ops: &[PatchOp]) -> Vec<Move> {
+    let written: HashSet<&str> = ops
+        .iter()
+        .filter_map(|o| match o {
+            PatchOp::Add { hash, .. } => Some(hash.as_str()),
+            PatchOp::Replace { to, .. } => Some(to.as_str()),
+            _ => None,
+        })
+        .filter(|h| h.contains('.'))
+        .map(key_of)
+        .collect();
+    ops.iter()
+        .filter_map(|o| match o {
+            PatchOp::Propagate { name, from, to } if to.contains('.') && written.contains(key_of(to)) => {
+                Some(Move::Move { name: name.clone(), from: from.clone(), to: to.clone() })
+            }
+            o => Move::from_op(o),
+        })
+        .collect()
+}
+
+/// The ops a patch logs for a namespace moving from `before` to `after`: names moved by the
+/// changes applied are written ops, the rest were derived.
+fn ns_ops(before: &NsMap, after: &NsMap, written: &HashSet<String>) -> Vec<PatchOp> {
+    let names: IndexSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut ops = Vec::new();
+    for n in names {
+        match (before.get(n), after.get(n)) {
+            (Some(b), Some(a)) if b != a => {
+                let (name, from, to) = (n.clone(), b.clone(), a.clone());
+                ops.push(if written.contains(n) { PatchOp::Replace { name, from, to } } else { PatchOp::Propagate { name, from, to } });
+            }
+            (None, Some(a)) => ops.push(PatchOp::Add { name: n.clone(), hash: a.clone() }),
+            (Some(b), None) => ops.push(PatchOp::Delete { name: n.clone(), hash: b.clone() }),
+            _ => {}
+        }
+    }
+    ops
+}
+
+/// A page of a branch's changes, newest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChangeList {
+    pub branch: String,
+    pub changes: Vec<Change>,
+    /// Conflicts the branch holds.
+    pub held: Vec<Held>,
+    /// The branch has more changes than were listed.
+    pub more: bool,
+}
+
+impl Codebase {
+    async fn raw_patch(&self, id: &str) -> CbResult<Value> {
+        let o = self.store.get(&format!("patches/{id}")).await.map_err(store_err)?;
+        let Some(o) = o else { return Err(err("missing", format!("change {} is not in the store", short_hash(id)))) };
+        let v: Value = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(id))))?;
+        // Who wrote a change decides whether a branch rule asks for approval: read it only as hashed.
+        if !shadow_core::hash::hashes_to(id, &v) {
+            return Err(err("integrity", format!("change {} in the store does not hash to its key; refusing to read it", short_hash(id))));
+        }
+        Ok(v)
+    }
+
+    /// Read these patches or change records (those not read yet), a few at a time.
+    async fn read_raws(&self, raws: &mut HashMap<String, Value>, ids: Vec<String>) -> CbResult<()> {
+        let ids: Vec<String> = sorted(ids).into_iter().filter(|i| !raws.contains_key(i)).collect();
+        for chunk in ids.chunks(PARALLEL_READS) {
+            let reads = join_all(chunk.iter().map(|id| async move { (id.clone(), self.raw_patch(id).await) })).await;
+            for (id, r) in reads {
+                raws.insert(id, r?);
+            }
+        }
+        Ok(())
+    }
+
+    /// A change from its stored body; a patch from before change sets needs its parent's too.
+    fn change_from_raw(id: &str, v: &Value, raws: &HashMap<String, Value>) -> CbResult<Change> {
+        if is_record(v) {
+            let r: ChangeRecord = serde_json::from_value(v.clone()).map_err(|e| err("integrity", format!("change {} is unreadable: {e}", short_hash(id))))?;
+            return Ok(Change::from_record(id.to_string(), r));
+        }
+        let p = patch_of(id, v)?;
+        if p.set.is_some() {
+            return Err(err("integrity", format!("{} is a patch that records changes, not a change", short_hash(id))));
+        }
+        let deps = match &p.parent {
+            None => vec![],
+            Some(par) => frontier_of_patch(par, raws.get(par).ok_or_else(|| err("internal", "internal: parent not read"))?)?,
+        };
+        Ok(Change {
+            id: id.to_string(),
+            legacy: true,
+            author: p.author,
+            intent: p.intent,
+            time: p.time,
+            moves: p.ops.iter().filter_map(Move::from_op).collect(),
+            uses: IndexMap::new(),
+            deps,
+            result: Some(p.result),
+        })
+    }
+
+    /// One change by id.
+    pub async fn get_change(&self, id: &str) -> CbResult<Change> {
+        let mut raws = HashMap::new();
+        self.read_raws(&mut raws, vec![id.to_string()]).await?;
+        if !is_record(&raws[id])
+            && let Some(par) = raws[id].get("parent").and_then(Value::as_str).map(str::to_string)
+        {
+            self.read_raws(&mut raws, vec![par]).await?;
+        }
+        Self::change_from_raw(id, &raws[id], &raws)
+    }
+
+    /// Every change these reach (themselves and their dependencies, all the way down).
+    pub async fn explore(&self, roots: &[String]) -> CbResult<Graph> {
+        let mut g = Graph::default();
+        let mut raws: HashMap<String, Value> = HashMap::new();
+        let mut wave: Vec<String> = sorted(roots.to_vec());
+        while !wave.is_empty() {
+            self.read_raws(&mut raws, wave.clone()).await?;
+            let parents: Vec<String> =
+                wave.iter().filter(|id| !is_record(&raws[*id])).filter_map(|id| raws[id].get("parent").and_then(Value::as_str).map(str::to_string)).collect();
+            self.read_raws(&mut raws, parents).await?;
+            let mut next = Vec::new();
+            for id in &wave {
+                let c = Self::change_from_raw(id, &raws[id], &raws)?;
+                next.extend(c.deps.iter().filter(|d| !g.nodes.contains_key(*d)).cloned());
+                g.nodes.insert(id.clone(), c);
+            }
+            wave = sorted(next).into_iter().filter(|d| !g.nodes.contains_key(d)).collect();
+        }
+        Ok(g)
+    }
+
+    /// A branch's change set, as its head patch describes it.
+    pub async fn branch_set(&mut self, ptr: &BranchPtr) -> CbResult<BranchSet> {
+        let Some(head) = &ptr.head else { return Ok(BranchSet::default()) };
+        let v = self.raw_patch(head).await?;
+        if let Some(info) = set_info(head, &v)? {
+            let by = self.get_ns(&info.by).await?;
+            return Ok(BranchSet { heads: info.heads, legacy: info.legacy, by, held: info.held });
+        }
+        // A patch from before change sets heads the branch: it is a change that depends on
+        // everything before it. A build without change sets may have written it over a set, so
+        // look a little way back for one.
+        let mut later: IndexMap<String, String> = IndexMap::new();
+        let mut cur = Some((head.clone(), v));
+        for _ in 0..=LEGACY_LOOKBACK {
+            let Some((id, v)) = cur.take() else { break };
+            if let Some(info) = set_info(&id, &v)? {
+                let mut by = self.get_ns(&info.by).await?;
+                for (n, c) in &later {
+                    by.insert(n.clone(), c.clone());
+                }
+                let held = info.held.into_iter().filter(|h| !later.contains_key(&h.name)).collect();
+                return Ok(BranchSet { heads: vec![head.clone()], legacy: vec![head.clone()], by, held });
+            }
+            let p = patch_of(&id, &v)?;
+            for m in p.ops.iter().filter_map(Move::from_op) {
+                for n in m.names() {
+                    later.entry(n.to_string()).or_insert(id.clone());
+                }
+            }
+            if let Some(par) = &p.parent {
+                cur = Some((par.clone(), self.raw_patch(par).await?));
+            }
+        }
+        Ok(BranchSet { heads: vec![head.clone()], legacy: vec![head.clone()], by: NsMap::new(), held: vec![] })
+    }
+
+    /// Hashes the new definitions of these moves refer to, each with the name that holds it in
+    /// the first of `nss` that has it (the first in UTF-16 order if several do). Hashes the same
+    /// moves write are left out.
+    async fn uses_of(&mut self, moves: &[Move], nss: &[&NsMap]) -> CbResult<IndexMap<String, String>> {
+        let new: Vec<String> = moves.iter().filter_map(|m| m.new_hash().map(str::to_string)).collect();
+        // Only what the new definitions use directly is read.
+        self.load_shallow(new.iter()).await?;
+        let own: HashSet<&str> = new.iter().map(|h| key_of(h)).collect();
+        let revs: Vec<HashMap<&str, &str>> = nss
+            .iter()
+            .map(|ns| {
+                let mut rev: HashMap<&str, &str> = HashMap::new();
+                for (n, h) in ns.iter() {
+                    let e = rev.entry(h.as_str()).or_insert(n.as_str());
+                    if utf16_cmp(n, e) == std::cmp::Ordering::Less {
+                        *e = n.as_str();
+                    }
+                }
+                rev
+            })
+            .collect();
+        let mut out: IndexMap<String, String> = IndexMap::new();
+        for h in &new {
+            let (terms, types) = direct_deps(&self.def(h));
+            for x in terms.iter().chain(types.iter()) {
+                if own.contains(key_of(x)) {
+                    continue;
+                }
+                if let Some(n) = revs.iter().find_map(|r| r.get(x.as_str())) {
+                    out.insert(x.clone(), n.to_string());
+                }
+            }
+        }
+        out.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        Ok(out)
+    }
+
+    /// Record what an edit wrote as a change on top of the branch's set. Returns the set after
+    /// it; the change record and the `by` map go out with the next `flush`.
+    pub(crate) async fn record_change(
+        &mut self,
+        cur: &BranchPtr,
+        cur_ns: &NsMap,
+        r: &crate::Edited,
+        author: &str,
+        intent: &str,
+        time: &str,
+    ) -> CbResult<SetInfo> {
+        let set = self.branch_set(cur).await?;
+        let moves = authored_moves(&r.ops);
+        let uses = self.uses_of(&moves, &[&r.ns, cur_ns]).await?;
+        let mut rec = ChangeRecord { v: 1, kind: "change".into(), author: author.into(), intent: intent.into(), time: time.into(), moves, uses, deps: vec![] };
+        let touched: Vec<String> = Change::from_record(String::new(), rec.clone()).touches().into_keys().collect();
+        let mut deps: Vec<String> = Vec::new();
+        for n in touched.iter().chain(rec.uses.values()) {
+            deps.extend(set.last_moved(n));
+        }
+        rec.deps = sorted(deps);
+        let body = serde_json::to_value(&rec).expect("change json");
+        let id = hash_of(&body);
+        self.put_object(format!("patches/{id}"), body.to_string());
+        let mut heads: Vec<String> = set.heads.iter().filter(|h| !rec.deps.contains(h)).cloned().collect();
+        heads.push(id.clone());
+        let mut by = set.by.clone();
+        for n in &touched {
+            by.insert(n.clone(), id.clone());
+        }
+        let held = set.held.into_iter().filter(|h| !touched.contains(&h.name)).collect();
+        let by = self.put_ns(&by);
+        Ok(SetInfo { change: Some(id), heads: sorted(heads), legacy: set.legacy, by, held, added: vec![], removed: vec![] })
+    }
+
+    /// Hashes a patch from before change sets refers to, named as in the namespace it left.
+    async fn legacy_uses(&mut self, c: &Change) -> CbResult<IndexMap<String, String>> {
+        let Some(result) = &c.result else { return Ok(IndexMap::new()) };
+        let ns = self.get_ns(result).await?;
+        self.uses_of(&c.moves, &[&ns]).await
+    }
+
+    /// Apply changes, in this order, to a namespace. After each one, the callers of what it
+    /// moved, and its own new definitions where a name they use now holds another hash, are
+    /// re-derived. A move on a held name is applied only for the candidate the namespace holds.
+    pub(crate) async fn apply_changes(&mut self, mut ns: NsMap, order: &[String], g: &Graph, held: &[Held]) -> CbResult<(NsMap, Vec<Todo>)> {
+        let holder: HashMap<&str, &str> = held.iter().map(|h| (h.name.as_str(), h.candidates[0].change.as_str())).collect();
+        let mut todos = Vec::new();
+        for id in order {
+            let c = g.nodes[id].clone();
+            let uses = if c.legacy { self.legacy_uses(&c).await? } else { c.uses.clone() };
+            let before = ns.clone();
+            let mut applied: Vec<&Move> = Vec::new();
+            for m in &c.moves {
+                if m.names().iter().any(|n| holder.get(n).is_some_and(|w| *w != c.id)) {
+                    continue;
+                }
+                match m {
+                    Move::Add { name, hash } => {
+                        ns.insert(name.clone(), hash.clone());
+                    }
+                    Move::Move { name, to, .. } => {
+                        ns.insert(name.clone(), to.clone());
+                    }
+                    Move::Rename { from, to, hash } => {
+                        ns.shift_remove(from);
+                        ns.insert(to.clone(), hash.clone());
+                    }
+                    Move::Delete { name, .. } => {
+                        ns.shift_remove(name);
+                    }
+                }
+                applied.push(m);
+            }
+            let mut rebind: IndexMap<String, String> = IndexMap::new();
+            let mut follow = |old: &str, name: &str, ns: &NsMap| {
+                if let Some(now) = ns.get(name)
+                    && now != old
+                {
+                    rebind.entry(old.to_string()).or_insert(now.clone());
+                }
+            };
+            for m in &applied {
+                if let Move::Move { name, from, .. } = m {
+                    follow(from, name, &ns);
+                }
+                for n in m.names() {
+                    if let Some(b) = before.get(n) {
+                        follow(b, n, &ns);
+                    }
+                }
+            }
+            for (x, n) in &uses {
+                follow(x, n, &ns);
+            }
+            let e = self.derive_callers(&ns, &rebind).await?;
+            ns = e.ns;
+            todos.extend(e.todos);
+        }
+        Ok((ns, todos))
+    }
+
+    /// The namespace a set of changes gives, applied from nothing (tests and checks; a branch
+    /// applies only what it adds to the namespace it has).
+    pub async fn materialize(&mut self, heads: &[String]) -> CbResult<NsMap> {
+        let g = self.explore(heads).await?;
+        let all = g.closure(heads);
+        let (held, _) = g.analyze(&all);
+        let order = g.order(&all);
+        let r = self.apply_changes(NsMap::new(), &order, &g, &held).await;
+        if r.is_err() {
+            self.unsent.clear();
+        }
+        let (ns, _) = r?;
+        self.flush().await?;
+        Ok(ns)
+    }
+
+    /// A change by full id, `#prefix`, or the id of a patch that recorded it.
+    pub async fn change_id(&self, r: &str) -> CbResult<String> {
+        let full = match r.strip_prefix('#') {
+            Some(p) => {
+                // A prefix of the hex, in any hash version the store may hold (sh1_ before a rehash, sh2_ after).
+                let mut keys: Vec<String> = vec![];
+                for v in shadow_core::hash::VERSIONS {
+                    keys.extend(
+                        self.store.list(&format!("patches/{}_{p}", v.name)).await.map_err(store_err)?.into_iter().map(|k| k["patches/".len()..].to_string()),
+                    );
+                }
+                match keys.len() {
+                    1 => keys[0].clone(),
+                    0 => return Err(err("missing", format!("no change {r}"))),
+                    n => return Err(err("missing", format!("{r} matches {n} changes and patches; give more of the hash"))),
+                }
+            }
+            None => r.to_string(),
+        };
+        let v = self.raw_patch(&full).await?;
+        match set_info(&full, &v)? {
+            Some(SetInfo { change: Some(c), .. }) => Ok(c),
+            Some(_) => Err(err("missing", format!("{} is a merge or a back-out, not a change; `shadow changes` lists the changes", short_hash(&full)))),
+            None => Ok(full),
+        }
+    }
+
+    /// A branch's changes, newest first (by time), at most `limit`.
+    pub async fn changes(&mut self, branch: &str, limit: usize) -> CbResult<ChangeList> {
+        let Some((ptr, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
+        let set = self.branch_set(&ptr).await?;
+        let mut queue: BinaryHeap<(String, String)> = BinaryHeap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for h in &set.heads {
+            let c = self.get_change(h).await?;
+            seen.insert(h.clone());
+            queue.push((c.time.clone(), h.clone()));
+        }
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some((_, id)) = queue.pop() else { break };
+            let c = self.get_change(&id).await?;
+            for d in &c.deps {
+                if seen.insert(d.clone()) {
+                    let dc = self.get_change(d).await?;
+                    queue.push((dc.time.clone(), d.clone()));
+                }
+            }
+            out.push(c);
+        }
+        Ok(ChangeList { branch: branch.to_string(), changes: out, held: set.held, more: !queue.is_empty() })
+    }
+
+    /// The conflicts a branch holds.
+    pub async fn held(&mut self, branch: &str) -> CbResult<Vec<Held>> {
+        let Some((ptr, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
+        Ok(self.branch_set(&ptr).await?.held)
+    }
+
+    /// Merge one branch into another: add the changes `from` has and `into` lacks to `into`'s
+    /// set. Nothing is replayed or rewritten; callers are derived on the result, and a name both
+    /// sides moved independently is held as a conflict instead of refusing the merge.
+    pub async fn merge(&mut self, from: &str, into: &str, author: &str) -> CbResult<EditResult> {
+        let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
+        let heads = self.branch_set(&src).await?.heads;
+        let (from2, into2) = (from.to_string(), into.to_string());
+        let mut r = self
+            .bring(into, &heads, author, &move |cs: &[&Change]| {
+                format!("merge {from2} into {into2}: {}", cs.iter().map(|c| c.intent.as_str()).collect::<Vec<_>>().join("; "))
+            })
+            .await?;
+        if !r.noop {
+            r.docs = self.merge_docs(Some(from), into, &r.result, &r.ops).await?;
+        }
+        Ok(r)
+    }
+
+    /// Add the changes `heads` reach (and what they depend on) to branch `into`: a merge of
+    /// exactly what a request offered, whatever its branch holds now.
+    pub async fn merge_heads(&mut self, into: &str, heads: &[String], author: &str, intent: &str) -> CbResult<EditResult> {
+        let intent = intent.to_string();
+        self.bring(into, heads, author, &move |_: &[&Change]| intent.clone()).await
+    }
+
+    /// The changes a branch pointer moving from `old` to `new` would add, as stored (a branch
+    /// rule checks who wrote them).
+    pub async fn landing(&mut self, old: Option<&BranchPtr>, new: &BranchPtr) -> CbResult<Vec<Change>> {
+        let new_set = self.branch_set(new).await?;
+        let old_heads = match old {
+            Some(o) => self.branch_set(o).await?.heads,
+            None => vec![],
+        };
+        let roots: Vec<String> = old_heads.iter().chain(new_set.heads.iter()).cloned().collect();
+        let g = self.explore(&roots).await?;
+        let have = g.closure(&old_heads);
+        let new: HashSet<String> = g.closure(&new_set.heads).into_iter().filter(|c| !have.contains(c)).collect();
+        Ok(g.order(&new).iter().map(|id| g.nodes[id].clone()).collect())
+    }
+
+    /// What adding the changes `incoming` reaches to branch `into` would do, without writing
+    /// anything: the changes it would bring (in the order they would apply), the names held as
+    /// conflicts on the result that a brought change takes part in, and the namespace after.
+    pub async fn preview(&mut self, into: &str, incoming: &[String]) -> CbResult<Preview> {
+        let Some((dst, _)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
+        let dst_set = self.branch_set(&dst).await?;
+        let roots: Vec<String> = dst_set.heads.iter().chain(incoming.iter()).cloned().collect();
+        let g = self.explore(&roots).await?;
+        let have = g.closure(&dst_set.heads);
+        let new: HashSet<String> = g.closure(incoming).into_iter().filter(|c| !have.contains(c)).collect();
+        let dst_ns = self.get_ns(&dst.ns).await?;
+        if new.is_empty() {
+            return Ok(Preview { base: dst.ns.clone(), changes: vec![], held: vec![], todos: vec![], ns: dst_ns.clone(), before: dst_ns });
+        }
+        let target: HashSet<String> = have.union(&new).cloned().collect();
+        let order = g.order(&new);
+        let (held, _) = g.analyze(&target);
+        let applied = self.apply_changes(dst_ns.clone(), &order, &g, &held).await;
+        // Derived callers stay in the cache, for showing them; nothing is written.
+        self.unsent.clear();
+        let (ns, todos) = applied?;
+        let held = held.into_iter().filter(|h| h.candidates.iter().any(|c| new.contains(&c.change))).collect();
+        let changes = order.iter().map(|id| g.nodes[id].clone()).collect();
+        Ok(Preview { base: dst.ns, changes, held, todos, ns, before: dst_ns })
+    }
+
+    /// Add one change (and whatever it depends on that the branch lacks) to a branch.
+    pub async fn pick(&mut self, change: &str, into: &str, author: &str) -> CbResult<EditResult> {
+        let id = self.change_id(change).await?;
+        let (short, into2) = (short_hash(&id), into.to_string());
+        let mut r = self
+            .bring(into, std::slice::from_ref(&id), author, &move |cs: &[&Change]| {
+                let main = cs.iter().find(|c| short_hash(&c.id) == short).map(|c| c.intent.clone()).unwrap_or_default();
+                let with = if cs.len() > 1 { format!(" (with {} it depends on)", cs.len() - 1) } else { String::new() };
+                format!("pick {short} into {into2}: {main}{with}")
+            })
+            .await?;
+        if !r.noop {
+            r.docs = self.merge_docs(None, into, &r.result, &r.ops).await?;
+        }
+        Ok(r)
+    }
+
+    /// Add the changes `incoming` reaches to branch `into`'s set.
+    async fn bring(&mut self, into: &str, incoming: &[String], author: &str, intent_of: &(dyn Fn(&[&Change]) -> String + Send + Sync)) -> CbResult<EditResult> {
+        for _ in 0..8 {
+            let Some((dst, etag)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
+            let dst_set = self.branch_set(&dst).await?;
+            let roots: Vec<String> = dst_set.heads.iter().chain(incoming.iter()).cloned().collect();
+            let g = self.explore(&roots).await?;
+            let have = g.closure(&dst_set.heads);
+            let new: HashSet<String> = g.closure(incoming).into_iter().filter(|c| !have.contains(c)).collect();
+            if new.is_empty() {
+                return Ok(EditResult {
+                    noop: true,
+                    patch: None,
+                    base: dst.ns.clone(),
+                    result: dst.ns.clone(),
+                    ops: vec![],
+                    unchanged: vec![],
+                    todos: vec![],
+                    holes: vec![],
+                    rebased_from: None,
+                    warnings: vec![],
+                    docs: vec![],
+                });
+            }
+            let target: HashSet<String> = have.union(&new).cloned().collect();
+            let order = g.order(&new);
+            let (held, by) = g.analyze(&target);
+            let dst_ns = self.get_ns(&dst.ns).await?;
+            let applied = self.apply_changes(dst_ns.clone(), &order, &g, &held).await;
+            let (ns, todos) = match applied {
+                Ok(x) => x,
+                Err(e) => {
+                    self.unsent.clear();
+                    return Err(e);
+                }
+            };
+            let written: HashSet<String> = order.iter().flat_map(|id| g.nodes[id].touches().into_keys()).collect();
+            let ops = ns_ops(&dst_ns, &ns, &written);
+            let cs: Vec<&Change> = order.iter().map(|id| &g.nodes[id]).collect();
+            let info = SetInfo {
+                change: None,
+                heads: g.frontier(&target),
+                legacy: g.legacy_frontier(&target),
+                by: self.put_ns(&by),
+                held,
+                added: order.clone(),
+                removed: vec![],
+            };
+            if let Some(r) = self.move_branch(into, &dst, &etag, ns, ops, todos, author, intent_of(&cs), info).await? {
+                return Ok(r);
+            }
+        }
+        Err(err("contention", format!("branch '{into}' is too contended; try again")))
+    }
+
+    /// Remove a change from a branch's set. Changes on the branch that depend on it are removed
+    /// too when `with_dependents`; otherwise they are listed and nothing changes. The namespace
+    /// is rebuilt from the newest version of the branch that did not hold what is removed, with
+    /// the changes made since applied again.
+    pub async fn back_out(&mut self, change: &str, branch: &str, with_dependents: bool, author: &str) -> CbResult<EditResult> {
+        let id = self.change_id(change).await?;
+        for _ in 0..8 {
+            let Some((dst, etag)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
+            let set = self.branch_set(&dst).await?;
+            let g = self.explore(&set.heads).await?;
+            let all = g.closure(&set.heads);
+            if !all.contains(&id) {
+                return Err(err("missing", format!("change {} is not on '{branch}'", short_hash(&id))));
+            }
+            let above = g.dependents(&id, &all);
+            if !above.is_empty() && !with_dependents {
+                let mut list: Vec<&Change> = above.iter().map(|d| &g.nodes[d]).collect();
+                list.sort_by_key(|c| c.order_key());
+                let lines: Vec<String> = list.iter().map(|c| format!("{} {}", short_hash(&c.id), c.intent)).collect();
+                let detail: Vec<Value> = list.iter().map(|c| json!({ "change": c.id, "intent": c.intent })).collect();
+                return Err(err_with(
+                    "dependents",
+                    format!("cannot back out {}: {} change(s) on '{branch}' depend on it: {}", short_hash(&id), list.len(), lines.join("; ")),
+                    obj(&[("dependents", Value::Array(detail))]),
+                    DiagParts::default().help(vec![shadow_core::error::Help::msg("back them out too with `--with-dependents`")]),
+                ));
+            }
+            let mut gone: HashSet<String> = above;
+            gone.insert(id.clone());
+            let target: HashSet<String> = all.iter().filter(|c| !gone.contains(*c)).cloned().collect();
+            // The newest patch whose set lies within what stays.
+            let mut base_ns = NsMap::new();
+            let mut base_set: HashSet<String> = HashSet::new();
+            let mut p = dst.head.clone();
+            while let Some(h) = p {
+                let v = self.raw_patch(&h).await?;
+                let fr = frontier_of_patch(&h, &v)?;
+                if fr.iter().all(|c| target.contains(c)) {
+                    base_ns = self.get_ns(&patch_of(&h, &v)?.result).await?;
+                    base_set = g.closure(&fr);
+                    break;
+                }
+                p = v.get("parent").and_then(Value::as_str).map(str::to_string);
+            }
+            let again: HashSet<String> = target.iter().filter(|c| !base_set.contains(*c)).cloned().collect();
+            let order = g.order(&again);
+            let (held, by) = g.analyze(&target);
+            let dst_ns = self.get_ns(&dst.ns).await?;
+            let applied = self.apply_changes(base_ns, &order, &g, &held).await;
+            let (ns, todos) = match applied {
+                Ok(x) => x,
+                Err(e) => {
+                    self.unsent.clear();
+                    return Err(e);
+                }
+            };
+            let written: HashSet<String> = gone.iter().chain(order.iter()).flat_map(|id| g.nodes[id].touches().into_keys()).collect();
+            let ops = ns_ops(&dst_ns, &ns, &written);
+            let mut removed: Vec<String> = gone.into_iter().collect();
+            removed.sort_by_key(|c| g.nodes[c].order_key());
+            let c = &g.nodes[&id];
+            let with = if removed.len() > 1 { format!(" (with {} that depend on it)", removed.len() - 1) } else { String::new() };
+            let intent = format!("back out {}: {}{with}", short_hash(&id), c.intent);
+            let info =
+                SetInfo { change: None, heads: g.frontier(&target), legacy: g.legacy_frontier(&target), by: self.put_ns(&by), held, added: vec![], removed };
+            if let Some(r) = self.move_branch(branch, &dst, &etag, ns, ops, todos, author, intent, info).await? {
+                return Ok(r);
+            }
+        }
+        Err(err("contention", format!("branch '{branch}' is too contended; try again")))
+    }
+
+    /// Write the patch for a set operation and move the branch with compare-and-swap. None if
+    /// the branch moved meanwhile (the caller retries against it).
+    #[allow(clippy::too_many_arguments)]
+    async fn move_branch(
+        &mut self,
+        branch: &str,
+        dst: &BranchPtr,
+        etag: &str,
+        ns: NsMap,
+        ops: Vec<PatchOp>,
+        todos: Vec<Todo>,
+        author: &str,
+        intent: String,
+        info: SetInfo,
+    ) -> CbResult<Option<EditResult>> {
+        let ns_hash = self.put_ns(&ns);
+        let patch = PatchObj {
+            v: 1,
+            base: dst.ns.clone(),
+            result: ns_hash.clone(),
+            parent: dst.head.clone(),
+            author: author.to_string(),
+            intent,
+            time: iso_now(),
+            ops: ops.clone(),
+            todos: todos.clone(),
+            holes: vec![],
+            rebased_from: None,
+            set: Some(info),
+        };
+        let pv = serde_json::to_value(&patch).expect("patch json");
+        let ph = hash_of(&pv);
+        self.put_object(format!("patches/{ph}"), pv.to_string());
+        self.flush().await?;
+        let ptr = BranchPtr { v: 1, ns: ns_hash.clone(), head: Some(ph.clone()), seq: dst.seq + 1 };
+        let ok = self.store.put_if_match(&format!("refs/ns/{branch}"), &serde_json::to_string(&ptr).expect("ptr json"), Some(etag)).await.map_err(store_err)?;
+        if ok.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(EditResult {
+            noop: false,
+            patch: Some(ph),
+            base: dst.ns.clone(),
+            result: ns_hash,
+            ops,
+            unchanged: vec![],
+            todos,
+            holes: vec![],
+            rebased_from: None,
+            warnings: vec![],
+            docs: vec![],
+        }))
+    }
+}

@@ -1,0 +1,29 @@
+// Effects: anything that touches the outside world is declared in the signature.
+
+fn notes.add(id: Text, body: Text): Text / {Db, Log} {
+  Db.put("note:" ++ id, body);
+  Log.info("saved note " ++ id);
+  "saved " ++ id
+}
+
+fn notes.get(id: Text): Text / {Db} {
+  match Db.get("note:" ++ id) {
+    Some(body) => body,
+    None => "no note " ++ id,
+  }
+}
+
+fn notes.count(): Text / {Db} {
+  Int.toText(List.length(Db.keys("note:"))) ++ " notes"
+}
+
+// Calling an effectful function makes you effectful too.
+fn notes.addTwice(id: Text, body: Text): Text / {Db, Log} {
+  let _ = notes.add(id ++ "-a", body);
+  notes.add(id ++ "-b", body)
+}
+
+test notesRoundTrip {
+  let _ = notes.add("1", "buy milk");
+  notes.get("1") == "buy milk"
+}

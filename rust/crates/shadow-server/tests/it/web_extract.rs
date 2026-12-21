@@ -1,0 +1,151 @@
+//! HTTP library phase 5: extractors. A router handler's parameters (after a guard's value)
+//! are filled before it runs: `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or
+//! a type with an `impl Extract`. The first that fails is the answer.
+
+use crate::web;
+
+use serde_json::{Value, json};
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_store::{MemoryStore, ObjectStore};
+use std::sync::Arc;
+
+async fn parts(r: reqwest::Response) -> (u16, Value) {
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+fn err(code: &str, message: &str) -> Value {
+    json!({ "error": { "code": code, "message": message } })
+}
+
+/// The tutorial's items API (examples/tutorial/14-json-api.shd), served as getting-started.md shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tutorials_items_api_fills_its_handlers_parameters_from_the_request() {
+    const ITEMS: &str = include_str!("../../../../../examples/tutorial/14-json-api.shd");
+    let (srv, _dir) = web::serve_app_granting(ITEMS, &[("ROUTER", "items.router")], &["Db"], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let post = |body: &str, token: Option<&str>| {
+        let mut r = c.post(format!("{base}/lists/home/items")).body(body.to_string());
+        if let Some(t) = token {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        r.send()
+    };
+    assert_eq!(
+        parts(post(r#"{"title": "milk", "tags": [7]}"#, None).await.unwrap()).await,
+        (401, err("unauthorized", "send Authorization: Bearer <token>")),
+        "the Caller extractor runs first"
+    );
+    assert_eq!(
+        parts(post(r#"{"title": "milk", "tags": [7]}"#, Some("s3cret")).await.unwrap()).await,
+        (400, err("bad_request", "tags[0]: expected Text, found 7"))
+    );
+    assert_eq!(parts(post("not json", Some("s3cret")).await.unwrap()).await, (400, err("bad_request", "the body is not valid JSON")));
+    let (s, v) = parts(post(r#"{"title": "milk", "tags": ["shop"]}"#, Some("s3cret")).await.unwrap()).await;
+    assert_eq!((s, v), (201, json!({ "list": "home", "title": "milk", "due": 0, "tags": ["shop"], "by": "ann" })));
+    assert_eq!(parts(c.get(format!("{base}/search?q=milk")).send().await.unwrap()).await, (200, json!(["item:home:milk"])));
+    let (s, v) = parts(c.get(format!("{base}/search?q=milk&page=two")).send().await.unwrap()).await;
+    assert_eq!(s, 400, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().starts_with("query: page"), "{v}");
+    srv.stop().await;
+}
+
+const APP: &str = r#"
+type Who = { name: Text }
+type At = { org: Text, rest: Text }
+type Login = { user: Text, remember: Option<Text> }
+
+fn app.who(req: Request): Result<Who, HttpError> {
+  match Request.header(req, "x-who") { Some(n) => Ok(Who { name: n }), None => Err(HttpError.unauthorized("who?")) }
+}
+
+fn app.files(w: Who, at: Path<At>, req: Request): Text { w.name ++ " " ++ Request.method(req) ++ " " ++ at.value.org ++ ":" ++ at.value.rest }
+fn app.login(f: FormBody<Login>): Text { f.value.user ++ " " ++ Option.withDefault(f.value.remember, "-") }
+fn app.home(): Text { "home" }
+
+fn app.router(): Router {
+  Router.routes([
+    Route.get("/", app.home),
+    Route.post("/login", app.login),
+    Route.with(app.who, Router.routes([Route.get("/f/:org/*rest", app.files)])),
+  ])
+}
+
+test app.formAndGuard {
+  let login = Request.withHeader(Request.new("POST", "/login", "user=ann&remember=yes"), "content-type", "application/x-www-form-urlencoded");
+  let files = Request.withHeader(Request.new("GET", "/f/acme/a/b.txt", ""), "x-who", "bo");
+  Response.body(Router.handle(app.router(), login)) == "ann yes"
+    && Response.body(Router.handle(app.router(), files)) == "bo GET acme:a/b.txt"
+    && Response.status(Router.handle(app.router(), Request.new("GET", "/f/acme/x", ""))) == 401
+    && Response.body(Router.handle(app.router(), Request.new("GET", "/", ""))) == "home"
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
+    let (srv, _dir) = web::serve_app_granting(APP, &[("ROUTER", "app.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    let r = c.post(format!("{base}/login")).header("content-type", "application/x-www-form-urlencoded").body("user=ann").send().await.unwrap();
+    assert_eq!(parts(r).await, (200, json!("ann -")));
+    let r = c.get(format!("{base}/f/acme/docs/a%20b.txt")).header("x-who", "bo").send().await.unwrap();
+    assert_eq!(parts(r).await, (200, json!("bo GET acme:docs/a b.txt")));
+    assert_eq!(parts(c.get(format!("{base}/")).send().await.unwrap()).await, (200, json!("home")));
+    srv.stop().await;
+}
+
+async fn promote(app: &str) -> Result<(), String> {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let req = EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    envs.cb.edit("main", &req).await.map_err(|e| e.message())?;
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    let routes = [("ROUTER".to_string(), "bad.router".to_string())].into_iter().collect();
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:spring").await.unwrap();
+    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.map(|_| ()).map_err(|e| e.message())
+}
+
+#[tokio::test]
+async fn promote_checks_what_extractors_read() {
+    // Path<T> may only name the route's own parameters.
+    let e = promote(
+        r#"
+type At = { id: Text, slug: Text }
+fn bad.show(at: Path<At>): Text { at.value.id }
+fn bad.router(): Router { Router.routes([Route.get("/n/:id", bad.show)]) }
+"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("GET /n/:id in bad.router: the handler bad.show reads Path<At> from the path, but the route has no :slug (it has :id)"), "{e}");
+    // A plain first parameter needs a guard in front of the handler to pass it on: the checker
+    // says so at edit (Router<c>), and promote would too.
+    let e = promote(
+        r#"
+type Who = { name: Text }
+fn bad.me(w: Who): Text { w.name }
+fn bad.router(): Router { Router.routes([Route.get("/me", bad.me)]) }
+"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("expected `Router`, found `Router<Who>`"), "{e}");
+    // The checker refuses a parameter no extractor fills, at edit.
+    let e = promote(
+        r#"
+type Who = { name: Text }
+fn bad.me(r: Request, w: Who): Text { w.name }
+fn bad.router(): Router { Router.routes([Route.get("/me", bad.me)]) }
+"#,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.contains("`fn(Request, Who) -> Text` is not a handler a router can call"), "{e}");
+}

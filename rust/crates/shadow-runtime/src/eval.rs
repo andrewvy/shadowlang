@@ -1,0 +1,2079 @@
+//! The evaluator: a tree-walking interpreter over hash-linked definitions.
+//!
+//! Code is loaded by hash on demand, so any number of versions can be resident
+//! at once. Every effect goes through one handler chosen by the environment
+//! (`EffectHandler::perform`), which is where grants are enforced and where the
+//! effect calls of a run are recorded. Evaluation itself is pure and
+//! deterministic: the same code, arguments and effect results always take the
+//! same steps and use the same fuel.
+//!
+//! Evaluation is synchronous. A server runs it on a blocking thread and its
+//! handler waits for the store or the network there.
+//!
+//! A run may also have a wall-clock deadline (`Layer.timeout`), checked with the fuel. Only a
+//! server's runs keep time (`Runtime::keeping_time`): tests, `shadow run` and promote never
+//! set a deadline, so what they compute does not depend on how fast the machine is.
+
+use crate::builtins;
+use crate::value::*;
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, Type, TypeDef};
+use shadow_core::error::ShadowError;
+use shadow_core::hash::short_hash;
+use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, subst_params};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub type Error = Box<ShadowError>;
+
+/// A definition's type says it takes nothing and does nothing but compute (no effects, not
+/// even an effect variable).
+pub(crate) fn is_constant(sig: &Type) -> bool {
+    matches!(sig, Type::Fn { params, eff, .. } if params.is_empty() && eff.is_empty())
+}
+
+pub fn rt_error(code: &str, msg: impl Into<String>) -> Error {
+    Box::new(ShadowError::simple(code, msg))
+}
+
+pub fn rt_error_with(code: &str, msg: impl Into<String>, detail: &[(&str, &str)]) -> Error {
+    let mut e = ShadowError::simple(code, msg);
+    for (k, v) in detail {
+        e.detail.insert((*k).into(), serde_json::Value::String((*v).into()));
+    }
+    Box::new(e)
+}
+
+/// Where definitions come from: loaded by hash, on demand.
+pub trait Defs: Send + Sync {
+    fn get(&self, h: &str) -> Result<Arc<Def>, Error>;
+    /// The bytes of a source asset in the code store, by their sha-256 (hex), if this can read it.
+    fn asset_bytes(&self, _sha: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// The tags a table's row shape `t` has in the other hash versions this build reads, if
+    /// this can work them out from the code store (`shadow_codebase::rehash::shape_tags`):
+    /// rows stored under one of them are rows of this very shape.
+    fn shape_tags(&self, _t: &shadow_core::ast::Type) -> Vec<String> {
+        vec![]
+    }
+}
+
+/// The environment's effect handler: every granted effect call goes through it.
+pub trait EffectHandler: Send + Sync {
+    fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error>;
+    /// An effect that can't be undone (`Email.send`, `Payments.charge`) with an idempotency key:
+    /// the same key twice means the same call, made again after a crash (durable.rs). A handler
+    /// that can keep keys sends or charges once.
+    fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
+        let _ = key;
+        self.perform(op, args)
+    }
+    /// Whether the tables and the job queue are in one database, so that a transaction's jobs go
+    /// in with its writes: then `Table.write` takes changes to `JOBS_TABLE` too. Otherwise the
+    /// runtime queues a transaction's jobs once its writes are in.
+    fn jobs_with_tables(&self) -> bool {
+        false
+    }
+}
+
+/// The table that jobs queued inside a transaction (a handler of `Db.write`, such as db.atomic)
+/// are written to, as one more change of its batch. It is no table of the program's, so code
+/// can't name it. A change's key is the job's id in the transaction, its row a `JobEntry` as JSON text.
+pub const JOBS_TABLE: &str = "$jobs";
+
+pub fn is_jobs_table(t: &Value) -> bool {
+    t.as_str() == Some(JOBS_TABLE)
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectEvent {
+    pub op: String,
+    pub args: Vec<Value>,
+    pub result: Value,
+    /// Where in the run it happened: "" outside any `Task` branch, "2.1" in the first branch of
+    /// the run's second `Task` call, "2.1.1.3" in the third branch of that branch's first.
+    pub at: Str,
+}
+
+pub struct RuntimeOptions {
+    pub handler: Arc<dyn EffectHandler>,
+    /// Effects this environment grants. None = all (local dev).
+    pub granted: Option<HashSet<String>>,
+    /// Evaluation step budget per run, so a runaway patch cannot take down the runtime.
+    pub fuel: Option<i64>,
+}
+
+/// Default fuel for a run.
+pub const DEFAULT_FUEL: i64 = 5_000_000;
+/// The largest Text (in UTF-16 units) and List a program can build.
+pub const MAX_TEXT: usize = 16 * 1024 * 1024;
+pub const MAX_LIST: usize = 2_000_000;
+/// How often (in evaluation steps) a run with a deadline looks at the clock.
+pub const DEADLINE_STEPS: i64 = 1024;
+/// The error code of a run whose deadline passed.
+pub const TIMEOUT: &str = "timeout";
+/// Effect operations that change nothing outside the run (reads, the clock, randomness, a log
+/// line): a request that performed only these can be retried or restarted safely.
+pub const READ_OPS: [&str; 16] = [
+    "Table.get",
+    "Table.getMany",
+    "Table.peek",
+    "Table.keys",
+    "Table.rows",
+    "Table.count",
+    "Table.query",
+    "Table.queryCount",
+    "Db.get",
+    "Db.keys",
+    "Clock.now",
+    "Random.int",
+    "Random.bytes",
+    "Config.get",
+    "RateLimit.take",
+    "Log.info",
+];
+
+/// How evaluation stops early: an error, or control flow of handlers and `?`.
+pub enum Ctl {
+    Err(Error),
+    /// A clause ended its `handle` with a value (or `?` returned early from the function around the handle).
+    Abort {
+        id: u64,
+        value: Value,
+        early: bool,
+    },
+    /// `?` on Err or None: the enclosing function returns the value.
+    Early(Value),
+}
+
+impl From<Error> for Ctl {
+    fn from(e: Error) -> Ctl {
+        Ctl::Err(e)
+    }
+}
+
+pub type R<T> = Result<T, Ctl>;
+
+pub(crate) fn fail<T>(code: &str, msg: impl Into<String>) -> R<T> {
+    Err(Ctl::Err(rt_error(code, msg)))
+}
+
+/// What a running definition can see besides its locals: its cycle (for cref), its
+/// trait dictionaries, and the definition its code belongs to.
+#[derive(Clone)]
+pub(crate) struct Frame {
+    pub(crate) comp: Str,
+    pub(crate) dicts: Arc<[Value]>,
+    pub(crate) owner: Option<Arc<Def>>,
+}
+
+/// An installed handler of a local effect.
+struct Handler {
+    eff: String,
+    id: u64,
+    /// The `handle` expression, for its clauses.
+    handle: Option<ExprRef>,
+    env: Env,
+    fr: Frame,
+    has_state: bool,
+    state: RefCell<Value>,
+    /// A builtin handler (catch): its operation ends the handle with Err(the argument).
+    native: bool,
+    /// The rest of each clause that resumed with `let rest = resume(v); ...`, innermost last: they
+    /// run once the handled body is done, each given what the one after it ended with.
+    afters: RefCell<Vec<(ExprRef, Env)>>,
+}
+
+pub(crate) struct HNode {
+    h: Rc<Handler>,
+    next: Handlers,
+}
+pub(crate) type Handlers = Option<Rc<HNode>>;
+
+/// What a `Task` branch is waiting on while it is suspended (see task.rs): whether it may be
+/// dropped there when it is stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Wait {
+    /// Nothing in particular (a yield to other requests, loading code): it may.
+    Free,
+    /// An effect that changes nothing (READ_OPS, Http.fetch): it may.
+    Read,
+    /// Any other effect: it finishes first, so nothing is cut off halfway.
+    Write,
+    /// Branches of its own: they stop themselves.
+    Join,
+}
+
+/// Whether a branch stopped waiting on this effect could be dropped with nothing cut off halfway.
+pub(crate) fn changes_nothing(op: &str) -> bool {
+    READ_OPS.contains(&op) || op == "Http.fetch" || op == "Http.get"
+}
+
+/// A branch's stop flag; a branch is stopped when its own or any enclosing branch's is set.
+pub(crate) struct Stop {
+    flag: Cell<bool>,
+    parent: Option<Rc<Stop>>,
+}
+
+impl Stop {
+    pub(crate) fn new(parent: Option<Rc<Stop>>) -> Rc<Stop> {
+        Rc::new(Stop { flag: Cell::new(false), parent })
+    }
+    pub(crate) fn set(&self) {
+        self.flag.set(true);
+    }
+    pub(crate) fn stopped(&self) -> bool {
+        self.flag.get() || self.parent.as_ref().is_some_and(|p| p.stopped())
+    }
+}
+
+/// What each `Task` branch of a run has of its own; everything else (definitions, the handler,
+/// grants, fuel, the effect log, caches) its branches share. Swapped into the runtime while the
+/// branch runs (`Runtime::swap_own`).
+pub(crate) struct Own {
+    handlers: Handlers,
+    /// The handlers around the `Task` call: a branch may not perform an effect of the program's
+    /// own that is handled there (its state would depend on timing).
+    boundary: Handlers,
+    in_branch: bool,
+    deadline: Option<Instant>,
+    depth: u32,
+    pub(crate) stop: Option<Rc<Stop>>,
+    pub(crate) wait: Wait,
+    at: Str,
+    calls: u32,
+    /// Effects performed so far in this branch: with `at`, an effect's position in a workflow's journal.
+    effects: u32,
+}
+
+/// What calling a definition runs: its code (with its cycle's hash), or a jet.
+#[derive(Clone)]
+enum Called {
+    Code(Arc<Def>, Str),
+    Jet(crate::jets::Jet),
+}
+
+pub struct Runtime {
+    defs: Arc<dyn Defs>,
+    handler: Arc<dyn EffectHandler>,
+    pub(crate) granted: Option<HashSet<String>>,
+    fuel: Cell<i64>,
+    events: RefCell<Vec<EffectEvent>>,
+    handlers: RefCell<Handlers>,
+    impl_cache: RefCell<CodeMap<String, Value>>,
+    /// Structural dictionaries already built in this run, by the `Derive` node that asked
+    /// for them, with the dictionaries they were built from: the same node with the same
+    /// dictionaries gives the same dictionary, so it is built once.
+    derived: RefCell<CodeMap<usize, (Vec<Value>, Value)>>,
+    /// Definitions this run has called, with their cycle's hash.
+    def_cache: RefCell<CodeMap<String, Called>>,
+    /// Whether std definitions with a jet run natively (see jets.rs). Always, except in the
+    /// tests that compare each jet with its definition.
+    jets: bool,
+    /// The (shared) empty dictionary list.
+    pub(crate) no_dicts: Arc<[Value]>,
+    next_id: Cell<u64>,
+    /// Whether this run keeps wall-clock time (a server's), so a deadline can be set.
+    keeps_time: bool,
+    /// When the innermost `Layer.timeout` running now gives up, if one is.
+    deadline: Cell<Option<Instant>>,
+    /// The request id `Layer.requestId` gave the request running now: the prefix of its `Log` lines.
+    log_prefix: RefCell<Option<String>>,
+    /// The request ids this run numbered (`req-1`, ...) when it does not keep time.
+    request_ids: Cell<u64>,
+    /// Whether definitions run as compiled bytecode (compile.rs) rather than by walking the tree.
+    vm: bool,
+    /// Compiled calls in progress, tail calls not counted (see compile::MAX_CALL_DEPTH).
+    pub(crate) depth: Cell<u32>,
+    pub(crate) max_depth: Cell<u32>,
+    /// A register stack kept for the next closure that a builtin calls (`call_vm`), so a
+    /// `List.map` over many items doesn't fetch one from the thread's pool each time.
+    pub(crate) spare: Cell<Vec<Value>>,
+    /// The recipes being made now, innermost last, so one that waits on itself fails.
+    deriving: RefCell<Vec<String>>,
+    /// Recipes this run linked in markup (`<img src={recipe}>`), for the server to note so it
+    /// can make them when their URL is asked for.
+    linked: RefCell<Vec<Arc<DerivedVal>>>,
+    /// The running branch's own state (see `Own`): the handlers around its `Task` call, whether
+    /// it is a branch, its stop flag, what it waits on, its position and its `Task` calls so far.
+    boundary: RefCell<Handlers>,
+    in_branch: Cell<bool>,
+    stop: RefCell<Option<Rc<Stop>>>,
+    wait: Cell<Wait>,
+    at: RefCell<Str>,
+    calls: Cell<u32>,
+    effects: Cell<u32>,
+    /// Branches of this run started and not yet ended, for the cap on them (task.rs).
+    pub(crate) branches: Cell<usize>,
+    /// A workflow's journal (durable.rs): with one, every granted effect is answered from it or recorded in it.
+    journal: Option<Arc<dyn crate::durable::Journal>>,
+    /// Jobs a transaction queued, by their id in it, until its batch is written (`job_via_core`).
+    queued: RefCell<std::collections::HashMap<String, (String, Vec<Value>)>>,
+}
+
+/// The fuel a recipe's work gets, apart from the run that waits on it: what the waiting run
+/// pays is the same whether the output was made already or not.
+pub const DERIVE_FUEL: i64 = 50_000_000;
+/// How deep recipes may wait on recipes.
+pub const MAX_DERIVE_DEPTH: usize = 64;
+
+/// Whether runs use compiled code unless told otherwise: yes, unless `SHADOW_COMPILE=0`.
+pub(crate) fn compile_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHADOW_COMPILE").map_or(true, |v| v != "0"))
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        crate::profile::flush();
+    }
+}
+
+impl Runtime {
+    pub fn new(defs: Arc<dyn Defs>, opts: RuntimeOptions) -> Runtime {
+        Runtime {
+            defs,
+            handler: opts.handler,
+            granted: opts.granted,
+            deriving: RefCell::new(Vec::new()),
+            linked: RefCell::new(Vec::new()),
+            fuel: Cell::new(opts.fuel.unwrap_or(DEFAULT_FUEL)),
+            events: RefCell::new(Vec::new()),
+            handlers: RefCell::new(None),
+            impl_cache: RefCell::new(CodeMap::default()),
+            derived: RefCell::new(CodeMap::default()),
+            def_cache: RefCell::new(CodeMap::default()),
+            jets: true,
+            no_dicts: Arc::from(Vec::new()),
+            next_id: Cell::new(1),
+            keeps_time: false,
+            deadline: Cell::new(None),
+            log_prefix: RefCell::new(None),
+            request_ids: Cell::new(0),
+            vm: compile_default() && !crate::profile::on(),
+            depth: Cell::new(0),
+            max_depth: Cell::new(0),
+            spare: Cell::new(Vec::new()),
+            boundary: RefCell::new(None),
+            in_branch: Cell::new(false),
+            stop: RefCell::new(None),
+            wait: Cell::new(Wait::Free),
+            at: RefCell::new(Arc::from("")),
+            calls: Cell::new(0),
+            effects: Cell::new(0),
+            branches: Cell::new(0),
+            journal: None,
+            queued: RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// A run that uses compiled code (or the evaluator, with false), whatever SHADOW_COMPILE says.
+    pub fn compiled(mut self, on: bool) -> Runtime {
+        self.vm = on && self.jets && !crate::profile::on();
+        self
+    }
+
+    pub fn is_compiled(&self) -> bool {
+        self.vm
+    }
+
+    /// A run that keeps wall-clock time: `Layer.timeout` sets a deadline in it. Only a server
+    /// answering a request makes one; everywhere else a timeout layer just runs what it wraps.
+    pub fn keeping_time(mut self) -> Runtime {
+        self.keeps_time = true;
+        self
+    }
+
+    /// A workflow's run: its effects are answered from this journal and recorded in it (durable.rs).
+    pub fn with_journal(mut self, j: Arc<dyn crate::durable::Journal>) -> Runtime {
+        self.journal = Some(j);
+        self
+    }
+
+    pub(crate) fn journal(&self) -> Option<&Arc<dyn crate::durable::Journal>> {
+        self.journal.as_ref()
+    }
+
+    /// The running branch's path ("" outside any `Task` branch).
+    pub(crate) fn at_path(&self) -> Str {
+        self.at.borrow().clone()
+    }
+
+    /// Count one more effect of the running branch, and give its number (from 1).
+    pub(crate) fn next_effect(&self) -> u32 {
+        let n = self.effects.get() + 1;
+        self.effects.set(n);
+        n
+    }
+
+    /// A run that evaluates every definition as written, jets or not (for checking jets).
+    pub fn without_jets(mut self) -> Runtime {
+        self.jets = false;
+        self.vm = false;
+        self
+    }
+
+    /// Take `n` steps at once (a run of compiled operations), as `step` takes one.
+    #[inline]
+    pub(crate) fn charge_steps(&self, n: i64) -> R<()> {
+        let before = self.fuel.get();
+        let f = before - n;
+        self.fuel.set(f);
+        if f < 0 {
+            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+        }
+        if before / DEADLINE_STEPS != f / DEADLINE_STEPS {
+            self.between_steps()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn no_dicts(&self) -> Arc<[Value]> {
+        self.no_dicts.clone()
+    }
+
+    // ---------- branches (task.rs) ----------
+
+    /// The state of a new branch of the `Task` call being made now, its `i`th (from 0): it
+    /// starts where the call is (handlers, deadline, call depth) and is stopped with it.
+    pub(crate) fn branch_own(&self, call: u32, i: usize) -> Own {
+        let at = self.at.borrow();
+        let at: Str = if at.is_empty() { Arc::from(format!("{call}.{}", i + 1)) } else { Arc::from(format!("{at}.{call}.{}", i + 1)) };
+        let handlers = self.handlers.borrow().clone();
+        Own {
+            boundary: handlers.clone(),
+            handlers,
+            in_branch: true,
+            deadline: self.deadline.get(),
+            depth: self.depth.get(),
+            stop: Some(Stop::new(self.stop.borrow().clone())),
+            wait: Wait::Free,
+            at,
+            calls: 0,
+            effects: 0,
+        }
+    }
+
+    /// Exchange the runtime's own state with `o`'s: before a branch runs and after it stops.
+    pub(crate) fn swap_own(&self, o: &mut Own) {
+        std::mem::swap(&mut *self.handlers.borrow_mut(), &mut o.handlers);
+        std::mem::swap(&mut *self.boundary.borrow_mut(), &mut o.boundary);
+        o.in_branch = self.in_branch.replace(o.in_branch);
+        o.deadline = self.deadline.replace(o.deadline);
+        o.depth = self.depth.replace(o.depth);
+        std::mem::swap(&mut *self.stop.borrow_mut(), &mut o.stop);
+        o.wait = self.wait.replace(o.wait);
+        std::mem::swap(&mut *self.at.borrow_mut(), &mut o.at);
+        o.calls = self.calls.replace(o.calls);
+        o.effects = self.effects.replace(o.effects);
+    }
+
+    /// Fail as an effect call would if `effect` is not granted here (`op` names the caller).
+    pub(crate) fn require_granted(&self, effect: &str, op: &str) -> R<()> {
+        if let Some(g) = &self.granted
+            && !grant_covers(g.iter(), effect)
+        {
+            return Err(Ctl::Err(rt_error_with(
+                "denied",
+                format!("effect {effect} is not granted in this environment (called {op})"),
+                &[("effect", effect), ("op", op)],
+            )));
+        }
+        Ok(())
+    }
+
+    /// The number of the `Task` call being made now in the running branch (from 1).
+    pub(crate) fn next_call(&self) -> u32 {
+        let n = self.calls.get() + 1;
+        self.calls.set(n);
+        n
+    }
+
+    /// What the running branch waits on, set around a wait (task.rs sets Join).
+    pub(crate) fn set_wait(&self, w: Wait) -> Wait {
+        self.wait.replace(w)
+    }
+
+    /// The running branch's stop flag, if it is a branch.
+    pub(crate) fn stop_flag(&self) -> Option<Rc<Stop>> {
+        self.stop.borrow().clone()
+    }
+
+    /// Fail if the running branch was stopped (a sibling failed, a race was won, a timeout passed).
+    #[inline]
+    pub(crate) fn check_stop(&self) -> R<()> {
+        if let Some(s) = &*self.stop.borrow()
+            && s.stopped()
+        {
+            return fail(crate::task::STOPPED, "this branch of a Task call was stopped");
+        }
+        Ok(())
+    }
+
+    /// A constant's value, remembered per thread (see `constant`).
+    pub(crate) fn constant_of(&self, h: &str, compute: impl FnOnce() -> R<Value>) -> R<Value> {
+        self.constant(h, compute)
+    }
+
+    /// Call a definition the general way (what compiled code does when it can't go straight there).
+    pub(crate) fn apply_def_general(&self, h: &str, args: Vec<Value>) -> R<Value> {
+        self.apply_def(h, None, args)
+    }
+
+    /// A dictionary expression of definition `owner`, as the evaluator finds it.
+    pub(crate) fn eval_dict(&self, e: &Expr, comp: &Str, dicts: &Arc<[Value]>, owner: &Arc<Def>) -> R<Value> {
+        self.dict(e, &Env::default(), &Frame { comp: comp.clone(), dicts: dicts.clone(), owner: Some(owner.clone()) })
+    }
+
+    /// Evaluate a node of definition `owner` by walking it, in this environment.
+    pub(crate) fn eval_tree(&self, e: &Expr, env: &Env, comp: &Str, dicts: &Arc<[Value]>, owner: &Arc<Def>) -> R<Value> {
+        self.eval(e, env, &Frame { comp: comp.clone(), dicts: dicts.clone(), owner: Some(owner.clone()) })
+    }
+
+    /// Take `n` more steps of fuel (a jet's work), failing as evaluation does when it runs out.
+    pub(crate) fn charge(&self, n: usize) -> R<()> {
+        let f = self.fuel.get().saturating_sub(1 + n.min(i64::MAX as usize) as i64);
+        self.fuel.set(f);
+        if f < 0 {
+            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+        }
+        Ok(())
+    }
+
+    /// May this run perform `effect`? Every effect, when the run grants all (a test).
+    pub fn may(&self, effect: &str) -> bool {
+        self.granted.as_ref().is_none_or(|g| grant_covers(g.iter(), effect))
+    }
+
+    pub fn keeps_time(&self) -> bool {
+        self.keeps_time
+    }
+
+    /// The deadline in force, if any.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline.get()
+    }
+
+    /// Set (or clear) the deadline. Ignored by a run that does not keep time.
+    pub fn set_deadline(&self, d: Option<Instant>) {
+        if self.keeps_time {
+            self.deadline.set(d);
+        }
+    }
+
+    /// Set (or clear) the request id that prefixes `Log` lines; returns the one it replaces.
+    pub fn set_log_prefix(&self, p: Option<String>) -> Option<String> {
+        self.log_prefix.replace(p)
+    }
+
+    /// A new request id: random in a run that keeps time (a server's), numbered otherwise
+    /// (`req-1`, `req-2`, ...), so a test's answers stay a function of its inputs.
+    pub fn new_request_id(&self) -> String {
+        if !self.keeps_time {
+            self.request_ids.set(self.request_ids.get() + 1);
+            return format!("req-{}", self.request_ids.get());
+        }
+        use sha2::Digest;
+        static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+        let seed = format!("{now}:{n}:{}:{:p}", std::process::id(), &COUNT);
+        hex::encode(&sha2::Sha256::digest(seed.as_bytes())[..12])
+    }
+
+    /// The effect calls this run made, in order.
+    pub fn events(&self) -> Vec<EffectEvent> {
+        self.events.borrow().clone()
+    }
+
+    pub fn fuel_left(&self) -> i64 {
+        self.fuel.get()
+    }
+
+    pub fn defs(&self) -> &Arc<dyn Defs> {
+        &self.defs
+    }
+
+    /// Call a definition by hash.
+    pub fn call(&self, h: &str, args: Vec<Value>) -> Result<Value, Error> {
+        self.call_value(&Value::fn_ref(h), args)
+    }
+
+    /// Call a function value.
+    pub fn call_value(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+        match self.apply(f, args) {
+            Ok(v) => Ok(v),
+            Err(Ctl::Err(e)) => Err(e),
+            Err(Ctl::Early(v)) => Ok(v),
+            Err(Ctl::Abort { .. }) => Err(rt_error("runtime", "a handler ended outside its handle")),
+        }
+    }
+
+    // ---------- dictionaries ----------
+
+    fn dicts(&self, ds: &[Expr], env: &Env, fr: &Frame) -> R<Vec<Value>> {
+        let mut out = Vec::with_capacity(ds.len());
+        for d in ds {
+            out.push(self.dict(d, env, fr)?);
+        }
+        Ok(out)
+    }
+
+    /// A dictionary: a bound of the running definition, a structural one, or an impl applied to its own dictionaries.
+    fn dict(&self, e: &Expr, env: &Env, fr: &Frame) -> R<Value> {
+        match &e.k {
+            ExprKind::Dict { i } => return Ok(fr.dicts.get(*i as usize).cloned().unwrap_or_default()),
+            ExprKind::Derive { trait_, ty, d } => {
+                let ds = self.dicts(d, env, fr)?;
+                let node = e as *const Expr as usize;
+                if let Some((was, v)) = self.derived.borrow().get(&node)
+                    && was.len() == ds.len()
+                    && was.iter().zip(&ds).all(|(a, b)| same_dict(a, b))
+                {
+                    return Ok(v.clone());
+                }
+                let Some(td) = builtin_typedef(trait_) else { return fail("runtime", format!("no builtin trait {trait_}")) };
+                let mut f = Fields::new();
+                // A Handler's dictionary has no methods; it carries the impls of Respond the
+                // handler's value answers through (the value, the Ok, the Err), so a router
+                // run in a test (Router.handle) answers as promote's route would.
+                // After them, one dictionary per parameter, for the extractors that fill it.
+                if trait_ == "Handler" {
+                    let n = ds.len().min(3);
+                    f.insert("answers".into(), Value::list(ds[..n].to_vec()));
+                    f.insert("extractors".into(), Value::list(ds[n..].to_vec()));
+                }
+                for (m, _) in td.record.iter().flatten() {
+                    f.insert(m.as_str().into(), Value::Sd(Arc::new(Structural { trait_: trait_.clone(), m: m.clone(), ty: ty.clone(), dicts: ds.clone() })));
+                }
+                let v = Value::rec(f);
+                self.derived.borrow_mut().insert(node, (ds, v.clone()));
+                return Ok(v);
+            }
+            _ => {}
+        }
+        let key = match &e.k {
+            ExprKind::Ref { h, d: None } => Some(h.clone()),
+            _ => None,
+        };
+        if let Some(k) = &key
+            && let Some(v) = self.impl_cache.borrow().get(k)
+        {
+            return Ok(v.clone());
+        }
+        let f = self.eval(e, env, fr)?;
+        let v = self.apply(&f, vec![])?;
+        if let Some(k) = key {
+            self.impl_cache.borrow_mut().insert(k, v.clone());
+        }
+        Ok(v)
+    }
+
+    // ---------- calls ----------
+
+    pub(crate) fn apply(&self, f: &Value, args: Vec<Value>) -> R<Value> {
+        if crate::profile::on() {
+            let what = match f {
+                Value::Fn(fv) => format!("fn {}", fv.h),
+                Value::Builtin(b) => format!("builtin {}", b.name),
+                _ => return self.apply_now(f, args),
+            };
+            return crate::profile::time(|| what, || self.apply_now(f, args));
+        }
+        self.apply_now(f, args)
+    }
+
+    /// `apply` with one argument, without a Vec when `f` is compiled.
+    pub(crate) fn apply1(&self, f: &Value, a: Value) -> R<Value> {
+        match f {
+            Value::Clo(c) if c.vm.is_some() => self.call_vm(c, [a]),
+            _ => self.apply(f, vec![a]),
+        }
+    }
+
+    /// `apply` with two arguments, without a Vec when `f` is compiled.
+    pub(crate) fn apply2(&self, f: &Value, a: Value, b: Value) -> R<Value> {
+        match f {
+            Value::Clo(c) if c.vm.is_some() => self.call_vm(c, [a, b]),
+            _ => self.apply(f, vec![a, b]),
+        }
+    }
+
+    fn apply_now(&self, f: &Value, args: Vec<Value>) -> R<Value> {
+        match f {
+            Value::Fn(fv) => self.apply_def(&fv.h, fv.dicts.as_deref(), args),
+            Value::Clo(c) if c.vm.is_some() => self.call_vm(c, args),
+            Value::Clo(c) => {
+                self.apply_lam(c.lam.get(), c.env.clone(), Frame { comp: c.comp.clone(), dicts: c.dicts.clone(), owner: Some(c.lam.owner().clone()) }, args)
+            }
+            Value::Builtin(b) => self.builtin(&b.name, args, b.dicts.as_deref().unwrap_or(&[])),
+            Value::Mk(c) => Ok(Value::Ctor(Arc::new(CtorVal { c: c.clone(), a: args }))),
+            Value::Op(o) => self.perform_local(&o.eff, &o.op, args),
+            Value::Sd(s) => self.structural(s, &args),
+            _ => fail("runtime", format!("cannot call {}", stringify(&to_json(f)))),
+        }
+    }
+
+    /// A definition, and the cycle its code belongs to, as this run has seen them. Definitions
+    /// never change under a hash, so each is looked up once per run.
+    fn def_of(&self, h: &str) -> R<Called> {
+        if let Some(x) = self.def_cache.borrow().get(h) {
+            return Ok(x.clone());
+        }
+        let jet = if self.jets { crate::jets::jet(h) } else { None };
+        if let Some(j) = jet {
+            // A jet runs without the definition's code.
+            let c = Called::Jet(j);
+            self.def_cache.borrow_mut().insert(h.to_string(), c.clone());
+            return Ok(c);
+        }
+        let d = self.defs.get(h)?;
+        let comp: Str = match h.rfind('.') {
+            Some(i) => Arc::from(&h[..i]),
+            None => Arc::from(h),
+        };
+        let c = Called::Code(d, comp);
+        self.def_cache.borrow_mut().insert(h.to_string(), c.clone());
+        Ok(c)
+    }
+
+    /// Call the definition `h` with these dictionaries for its bounds.
+    fn apply_def(&self, h: &str, dicts: Option<&[Value]>, args: Vec<Value>) -> R<Value> {
+        let (d, comp) = match self.def_of(h)? {
+            Called::Code(d, comp) => (d, comp),
+            Called::Jet(j) => return j(self, &args),
+        };
+        let Some(t) = d.as_term() else {
+            return fail("runtime", format!("{} is a {}, not a function", short_hash(h), def_kind(&d)));
+        };
+        let dicts: Arc<[Value]> = match dicts {
+            Some(ds) if !ds.is_empty() => ds.into(),
+            _ => self.no_dicts.clone(),
+        };
+        // A test is never a constant: it may use effects its type doesn't name.
+        let constant = args.is_empty() && dicts.is_empty() && matches!(*d, Def::Fn(_)) && is_constant(&t.sig);
+        if self.vm
+            && let Some(code) = crate::compile::code_for(h, &d)
+            && code.nparams as usize == args.len()
+        {
+            if constant {
+                return self.constant(h, || self.run_code(code, None, dicts, args));
+            }
+            return self.run_code(code, None, dicts, args);
+        }
+        if constant {
+            return self.constant(h, || self.apply_lam(&t.body, Env::default(), Frame { comp, dicts, owner: Some(d.clone()) }, args));
+        }
+        self.apply_lam(&t.body, Env::default(), Frame { comp, dicts, owner: Some(d.clone()) }, args)
+    }
+
+    /// The value of a pure definition that takes nothing: the same every time, since it is
+    /// named by its hash and can do nothing but compute. It is computed once per thread, and
+    /// each later call charges the fuel that computing it took, so a run takes the same fuel
+    /// (and runs out at the same call) whether or not it was computed before.
+    fn constant(&self, h: &str, compute: impl FnOnce() -> R<Value>) -> R<Value> {
+        /// Constants by hash: each value and the fuel computing it took.
+        type Constants = CodeMap<Box<str>, (Value, i64)>;
+        thread_local! {
+            /// With and without jets (which take less fuel).
+            static CONSTANTS: RefCell<[Constants; 2]> = RefCell::default();
+        }
+        const CONSTANTS_MAX: usize = 4096;
+        let known = CONSTANTS.with(|c| c.borrow()[usize::from(self.jets)].get(h).cloned());
+        if let Some((v, used)) = known {
+            let f = self.fuel.get().saturating_sub(used);
+            self.fuel.set(f);
+            if f < 0 {
+                return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+            }
+            return Ok(v);
+        }
+        let before = self.fuel.get();
+        let v = compute()?;
+        let used = before - self.fuel.get();
+        CONSTANTS.with(|c| {
+            let mut c = c.borrow_mut();
+            let m = &mut c[usize::from(self.jets)];
+            if m.len() >= CONSTANTS_MAX {
+                m.clear();
+            }
+            m.insert(h.into(), (v.clone(), used));
+        });
+        Ok(v)
+    }
+
+    fn apply_lam(&self, lam: &Expr, mut env: Env, fr: Frame, args: Vec<Value>) -> R<Value> {
+        let ExprKind::Lam { body, .. } = &lam.k else { return fail("runtime", "a function's body is not a lambda") };
+        for a in args {
+            env = env.push(a);
+        }
+        match self.eval(body, &env, &fr) {
+            Err(Ctl::Early(v)) => Ok(v),
+            r => r,
+        }
+    }
+
+    pub(crate) fn call_method(&self, dict: &Value, m: &str, args: Vec<Value>) -> R<Value> {
+        match dict.field(m) {
+            Some(f) => {
+                let f = f.clone();
+                self.apply(&f, args)
+            }
+            None => fail("runtime", format!("dictionary has no method {m}")),
+        }
+    }
+
+    pub(crate) fn builtin(&self, name: &str, args: Vec<Value>, dicts: &[Value]) -> R<Value> {
+        // Operators (`+`, `==`, `++`, ..: every builtin name this short) are pure: straight there.
+        if name.len() <= 2
+            && let Some(r) = builtins::operator(name, &args)
+        {
+            return r;
+        }
+        if let Some(r) = builtins::call_known(self, name, &args, dicts) {
+            return r;
+        }
+        if name == "Table.update" {
+            return self.table_update(args);
+        }
+        if name == "Derived.url" {
+            // The URL a page links (as markup does), noted so the server can make it on first ask.
+            let Some(Value::Derived(d)) = args.first() else { return fail("runtime", "Derived.url needs a recipe") };
+            self.link(d);
+            return Ok(Value::text(format!("/_shadow/d/{}", d.hex())));
+        }
+        if name.starts_with("Task.") {
+            return self.task(name, args);
+        }
+        if name.starts_with("Durable.") {
+            return self.durable(name, args);
+        }
+        if name == "Signal.called" {
+            return crate::durable::signal_called(&args);
+        }
+        if is_effect_op(name) {
+            return self.perform(name, args);
+        }
+        if name == "catch" {
+            let id = self.fresh_id();
+            let h = Rc::new(Handler {
+                eff: "Fail".into(),
+                id,
+                handle: None,
+                env: Env::default(),
+                fr: Frame { comp: Arc::from(""), dicts: Arc::from(Vec::new()), owner: None },
+                has_state: false,
+                state: RefCell::new(Value::Unit),
+                native: true,
+                afters: RefCell::new(Vec::new()),
+            });
+            let f = args.into_iter().next().unwrap_or_default();
+            let (done, v) = self.with_handler(&h, || self.apply(&f, vec![]))?;
+            return Ok(if done { Value::ctor("Ok", vec![v]) } else { v });
+        }
+        builtins::call(self, name, args, dicts)
+    }
+
+    // ---------- effects ----------
+
+    fn record(&self, op: &str, args: Vec<Value>, result: Value) {
+        let at = self.at.borrow().clone();
+        self.events.borrow_mut().push(EffectEvent { op: op.to_string(), args, result, at });
+    }
+
+    fn perform(&self, op: &str, args: Vec<Value>) -> R<Value> {
+        // A stopped branch starts no new effect; one it has started finishes (or, if it changes
+        // nothing, may be dropped while it waits: task.rs).
+        self.check_stop()?;
+        let w = self.wait.replace(if changes_nothing(op) { Wait::Read } else { Wait::Write });
+        let r = crate::profile::time(
+            || format!("effect {op}"),
+            || match &self.journal {
+                Some(j) => self.perform_journaled(j.as_ref(), op, args, |args, key| self.perform_now(op, args, key)),
+                None => self.perform_now(op, args, None),
+            },
+        );
+        self.wait.set(w);
+        r
+    }
+
+    /// A `Durable` operation outside a workflow: a test's handler may answer it; a server refuses it.
+    pub(crate) fn perform_unjournaled(&self, op: &str, args: Vec<Value>) -> R<Value> {
+        if self.granted.is_some() {
+            return fail("runtime", format!("{op} runs only in a workflow (one started with Workflows.start)"));
+        }
+        self.check_stop()?;
+        self.perform_now(op, args, None)
+    }
+
+    fn perform_now(&self, op: &str, mut args: Vec<Value>, key: Option<&str>) -> R<Value> {
+        if op == "Log.info"
+            && let Some(p) = self.log_prefix.borrow().as_deref()
+            && let Some(t) = args.first().and_then(|a| a.as_str())
+        {
+            let line = format!("[{p}] {t}");
+            args[0] = Value::text(line);
+        }
+        // Db.write names a table per change: each one's grant is checked.
+        let effects = if op == "Db.write" { self.write_atoms(&args)? } else { vec![self.effect_atom(op, &args)?] };
+        for effect in &effects {
+            if let Some(g) = &self.granted
+                && !grant_covers(g.iter(), effect)
+            {
+                if op == "Derive.get" {
+                    return Err(Ctl::Err(rt_error_with(
+                        "denied",
+                        "a request never waits on a transform: link the recipe in markup, or wait on it in a job or schedule",
+                        &[("effect", effect), ("op", op)],
+                    )));
+                }
+                return Err(Ctl::Err(rt_error_with(
+                    "denied",
+                    format!("effect {effect} is not granted in this environment (called {op})"),
+                    &[("effect", effect), ("op", op)],
+                )));
+            }
+        }
+        // A transaction may run again, and may not go in at all: what can't be undone waits
+        // for it in a job, which goes in with its writes.
+        if irreversible(op) && self.wrapper_at("Db.write").is_some() {
+            return fail(
+                "runtime",
+                format!(
+                    "{op} ran inside a transaction (a handler of Db.write, such as db.atomic), which may run again or write nothing: queue a job that does it instead, since Jobs.enqueue inside a transaction goes in with its writes"
+                ),
+            );
+        }
+        if op.starts_with("Jobs.enqueue")
+            && let Some(r) = self.job_via_core(op, &args)
+        {
+            return r;
+        }
+        // Inside a handler that wraps Db.read or Db.write (Db.atomic), table operations are
+        // performed as those, so the handler sees them.
+        if op.starts_with("Table.")
+            && op != "Table.peek"
+            && let Some(r) = self.table_via_core(op, &args)
+        {
+            return r;
+        }
+        // A handler in the program that wraps this effect (`handle ... with Db { get(k) => .. }`)
+        // gets the operation first; inside its clause the operation goes on outwards.
+        if let Some((node, short)) = self.wrapper_checked(op)? {
+            return self.run_at(node, &short, args);
+        }
+        match op {
+            "Db.read" => {
+                // The table's rows for a plan, as the core's untyped rows.
+                let rows = self.handler.perform("Table.query", &args)?;
+                let out: Vec<Value> = rows
+                    .as_list()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| {
+                        crate::plan::table_row(
+                            Value::json(to_json(r.field("key").unwrap_or(&Value::Unit))),
+                            Value::json(to_json(r.field("value").unwrap_or(&Value::Unit))),
+                        )
+                    })
+                    .collect();
+                let result = Value::list(out);
+                self.record(op, args, Value::Int(result.as_list().map_or(0, |l| l.len() as i64)));
+                Ok(result)
+            }
+            "Db.write" => {
+                let changes = core_changes(args.first().unwrap_or(&Value::Unit)).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                let n = changes.len();
+                let table_of = |c: &Value| c.as_list().and_then(|l| l.first().cloned()).unwrap_or_default();
+                let (jobs, rows): (Vec<Value>, Vec<Value>) = changes.iter().cloned().partition(|c| is_jobs_table(&table_of(c)));
+                // Where jobs are kept apart from the tables, the jobs are queued once the rows are in.
+                let later = !jobs.is_empty() && !self.handler.jobs_with_tables();
+                let result = if !later {
+                    self.handler.perform("Table.write", &[Value::list(changes)])?
+                } else if rows.is_empty() {
+                    Value::Bool(true)
+                } else {
+                    self.handler.perform("Table.write", &[Value::list(rows)])?
+                };
+                self.record(op, vec![Value::Int(n as i64)], result.clone());
+                let mut queued = std::mem::take(&mut *self.queued.borrow_mut());
+                for c in &jobs {
+                    let id = c.as_list().and_then(|l| l.get(1).and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default();
+                    let Some((jop, jargs)) = queued.remove(&id) else { continue };
+                    if result.truthy() {
+                        if later {
+                            let r = self.handler.perform(&jop, &jargs)?;
+                            self.record(&jop, jargs, r);
+                        } else {
+                            self.record(&jop, jargs, Value::Unit);
+                        }
+                    }
+                }
+                // Jobs of a transaction still running (one inside another) wait for theirs.
+                self.queued.borrow_mut().extend(queued);
+                Ok(result)
+            }
+            "Http.fetch" | "Http.fetchAuth" => {
+                // The path cannot change the host: it must be a plain absolute path on the origin.
+                let origin = match args.first() {
+                    Some(Value::Origin(o)) => o.url.clone(),
+                    _ => return fail("runtime", format!("{op} needs an origin")),
+                };
+                if !origin.starts_with("http") {
+                    return fail("runtime", format!("Http.fetch needs an http:// or https:// origin; {origin} is for Net.connect"));
+                }
+                let path = args.get(1).and_then(|p| p.as_str()).unwrap_or_default().to_string();
+                let same_origin =
+                    url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
+                if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
+                    return fail("runtime", format!("Http.fetch path must be an absolute path on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
+                }
+                let url = Value::text(format!("{origin}{path}"));
+                if op == "Http.fetchAuth" {
+                    // The key goes as `Authorization: Bearer`. An environment secret is only its
+                    // name here: the server puts the value into the request, and only if the
+                    // secret is for this origin. The event keeps the secret's name, not a value.
+                    if let Some(g) = &self.granted
+                        && !grant_covers(g.iter(), "Secrets")
+                    {
+                        return Err(Ctl::Err(rt_error_with(
+                            "denied",
+                            format!("effect Secrets is not granted in this environment (called {op})"),
+                            &[("effect", "Secrets"), ("op", op)],
+                        )));
+                    }
+                    let key = args.get(2).cloned().unwrap_or_default();
+                    if !matches!(key, Value::Secret(_)) {
+                        return fail("runtime", "Http.fetchAuth sends a Secret<Text> (Secrets.get(\"name\"))");
+                    }
+                    let shown = Value::text(key.env_secret_name().map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into()));
+                    let result = self.handler.perform("Http.getAuth", &[url.clone(), Value::text(&origin), key])?;
+                    self.record("Http.getAuth", vec![url, shown], result.clone());
+                    return Ok(result);
+                }
+                let result = self.handler.perform("Http.get", std::slice::from_ref(&url))?;
+                self.record("Http.get", vec![url], result.clone());
+                Ok(result)
+            }
+            "Net.connect" => {
+                match args.first() {
+                    Some(Value::Origin(o)) if o.url.starts_with("tcp://") => {}
+                    Some(Value::Origin(o)) => {
+                        return fail("runtime", format!("Net.connect opens tcp:// origins, such as `origin db = \"tcp://db.internal:5432\"` (got {})", o.url));
+                    }
+                    _ => return fail("runtime", "Net.connect needs an origin"),
+                }
+                let result = self.handler.perform(op, &args)?;
+                self.record(op, args, result.clone());
+                Ok(result)
+            }
+            "Net.send" | "Net.recv" => {
+                // The event keeps how much went each way, never the bytes (passwords, rows).
+                let result = self.handler.perform(op, &args)?;
+                let size = |v: &Value| match v {
+                    Value::Bytes(b) => Value::Int(b.len() as i64),
+                    Value::Ctor(c) => c.a.first().map(|x| if let Value::Bytes(b) = x { Value::Int(b.len() as i64) } else { x.clone() }).unwrap_or_default(),
+                    other => other.clone(),
+                };
+                let shown = if op == "Net.send" { vec![args[0].clone(), size(args.get(1).unwrap_or(&Value::Unit))] } else { args.clone() };
+                self.record(op, shown, size(&result));
+                Ok(result)
+            }
+            "Http.forward" => {
+                // The request as it is, to the same path on the origin: the handler gets the origin's URL.
+                let origin = match args.first() {
+                    Some(Value::Origin(o)) => o.url.clone(),
+                    _ => return fail("runtime", "Http.forward needs an origin"),
+                };
+                if !origin.starts_with("http") {
+                    return fail("runtime", format!("Http.forward needs an http:// or https:// origin; {origin} is for Net.connect"));
+                }
+                let req = args.get(1).cloned().unwrap_or_default();
+                let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
+                if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '\\' || js_space(c)) {
+                    return fail("runtime", format!("Http.forward forwards a request whose path is absolute, such as \"/docs\" (got {})", quote(&path)));
+                }
+                let call = vec![Value::text(&origin), req];
+                let result = self.handler.perform("Http.forward", &call)?;
+                // The event keeps where it went and how it answered, not the request's headers (cookies, tokens).
+                self.record("Http.forward", vec![Value::text(format!("{origin}{path}"))], result.field("status").cloned().unwrap_or_default());
+                Ok(result)
+            }
+            "Derive.get" => {
+                let Some(Value::Derived(d)) = args.first() else { return fail("runtime", "Derive.get needs a recipe") };
+                let d = d.clone();
+                let v = self.derive(&d)?;
+                // The event names the recipe by its key; its output can be large.
+                self.record(op, vec![Value::text(&d.key)], Value::Unit);
+                Ok(v)
+            }
+            "Image.decode@1" => {
+                let Some(Value::Asset(a)) = args.first() else { return fail("runtime", "Image.decode needs an image asset") };
+                let sha = a.meta.sha256.clone();
+                let bytes = self.asset_bytes(&sha)?;
+                self.charge(crate::images::fuel_for(bytes.len() as u64 * 4))?;
+                let img = crate::images::decode(&bytes).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                self.charge(crate::images::fuel_for(img.width() as u64 * img.height() as u64))?;
+                self.record(op, vec![Value::text(&sha)], Value::Unit);
+                Ok(Value::Pixels(Arc::new(img)))
+            }
+            "Image.encode@1" => {
+                let Some(Value::Pixels(p)) = args.first() else { return fail("runtime", "Image.encode needs decoded pixels") };
+                let format = args.get(1).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let quality = args.get(2).and_then(|v| v.as_int()).unwrap_or(0);
+                self.charge(crate::images::fuel_for(p.width() as u64 * p.height() as u64 * 20))?;
+                let bytes = crate::images::encode(p, &format, quality).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                let meta = shadow_core::asset::sniff(&format!("out.{}", if format == "jpeg" { "jpg" } else { &format }), &bytes)
+                    .map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                // The environment keeps the bytes; the program gets an asset that names them.
+                self.handler.perform("Derive.write", &[Value::Bytes(Arc::new(bytes)), Value::text(&meta.media)])?;
+                self.record(op, vec![Value::text(&meta.sha256)], Value::Unit);
+                Ok(Value::Asset(Arc::new(AssetVal { h: String::new(), meta })))
+            }
+            "Asset.text" => {
+                let Some(Value::Asset(a)) = args.first() else { return fail("runtime", "Asset.text needs an asset") };
+                if !(a.meta.media.starts_with("text/") || a.meta.media == "image/svg+xml" || a.meta.media == "application/json") {
+                    return fail("runtime", format!("Asset.text reads text assets, not {}", a.meta.media));
+                }
+                let sha = a.meta.sha256.clone();
+                let bytes = self.asset_bytes(&sha)?;
+                self.charge(bytes.len() / 64)?;
+                self.record(op, vec![Value::text(&sha)], Value::Unit);
+                match std::str::from_utf8(&bytes) {
+                    Ok(t) => Ok(Value::text(t)),
+                    Err(_) => fail("runtime", "the asset is not UTF-8 text"),
+                }
+            }
+            "Css.of" | "Js.of" => {
+                // Text a recipe made, kept as a file like any other output.
+                let text = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let name = if op == "Css.of" { "out.css" } else { "out.js" };
+                self.charge(text.len() / 64)?;
+                let meta = shadow_core::asset::sniff(name, text.as_bytes()).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                self.handler.perform("Derive.write", &[Value::Bytes(Arc::new(text.into_bytes())), Value::text(&meta.media)])?;
+                self.record(op, vec![Value::text(&meta.sha256)], Value::Unit);
+                Ok(Value::Asset(Arc::new(AssetVal { h: String::new(), meta })))
+            }
+            "asPublic" => {
+                // Like declassify: the event keeps the reason, never the value.
+                let reason = args.get(1).cloned().unwrap_or_default();
+                self.record(op, vec![Value::text("<labelled>"), reason], Value::text("<public>"));
+                Ok(args.into_iter().next().unwrap_or_default())
+            }
+            "declassify" => {
+                let reason = args.get(1).cloned().unwrap_or_default();
+                self.record(op, vec![Value::text("<secret>"), reason], Value::text("<declassified>"));
+                // An environment secret's value is with the server: it hands it over only here.
+                if let Some(n) = args.first().and_then(Value::env_secret_name) {
+                    return Ok(self.handler.perform("Secrets.reveal", &[Value::text(n)])?);
+                }
+                match args.into_iter().next() {
+                    Some(Value::Secret(v)) => Ok((*v).clone()),
+                    _ => Ok(Value::Unit),
+                }
+            }
+            _ => {
+                let result = match key {
+                    Some(k) => self.handler.perform_keyed(op, &args, k)?,
+                    None => self.handler.perform(op, &args)?,
+                };
+                self.record(op, args, result.clone());
+                Ok(result)
+            }
+        }
+    }
+
+    /// An asset's bytes: a source asset from the code store, or a file a recipe made.
+    fn asset_bytes(&self, sha: &str) -> R<Arc<Vec<u8>>> {
+        if let Some(b) = self.defs.asset_bytes(sha) {
+            return Ok(Arc::new(b));
+        }
+        match self.handler.perform("Derive.read", &[Value::text(sha)])? {
+            Value::Ctor(c) if &*c.c == "Some" => match c.a.first() {
+                Some(Value::Bytes(b)) => Ok(b.clone()),
+                _ => fail("runtime", "Derive.read gave something other than bytes"),
+            },
+            _ => fail("runtime", format!("the bytes of asset {} are not in this environment", &sha[..12.min(sha.len())])),
+        }
+    }
+
+    /// Note a recipe linked in markup.
+    pub(crate) fn link(&self, d: &Arc<DerivedVal>) {
+        let mut l = self.linked.borrow_mut();
+        if !l.iter().any(|x| x.key == d.key) {
+            l.push(d.clone());
+        }
+    }
+
+    /// The recipes this run linked in markup, taken.
+    pub fn take_linked(&self) -> Vec<Arc<DerivedVal>> {
+        std::mem::take(&mut *self.linked.borrow_mut())
+    }
+
+    /// Make (or find) a recipe's output, as `Derive.get` would: for a server making one whose
+    /// URL was asked for.
+    pub fn realize(&self, d: &DerivedVal) -> Result<Value, Error> {
+        self.derive(d).map_err(|c| match c {
+            Ctl::Err(e) => e,
+            _ => rt_error("runtime", "a recipe's work ended early"),
+        })
+    }
+
+    /// A recipe's output: the one the environment kept for its key, or else made now, by running
+    /// the work on its own fuel, and handed to the environment to keep (whoever keeps one first wins).
+    fn derive(&self, d: &DerivedVal) -> R<Value> {
+        let key = Value::text(&d.key);
+        if let Value::Ctor(c) = self.handler.perform("Derive.lookup", std::slice::from_ref(&key))?
+            && &*c.c == "Some"
+        {
+            return Ok(c.a.first().cloned().unwrap_or_default());
+        }
+        {
+            let mut making = self.deriving.borrow_mut();
+            if making.contains(&d.key) {
+                return fail("runtime", format!("recipe {} waits on its own output", d.key));
+            }
+            if making.len() >= MAX_DERIVE_DEPTH {
+                return fail("runtime", format!("recipes wait on recipes more than {MAX_DERIVE_DEPTH} deep"));
+            }
+            making.push(d.key.clone());
+        }
+        let fuel = self.fuel.replace(DERIVE_FUEL);
+        let work = Value::Fn(Arc::new(FnVal { h: d.work.clone(), dicts: None }));
+        let out = self.apply(&work, vec![d.input.clone()]);
+        self.fuel.set(fuel);
+        self.deriving.borrow_mut().pop();
+        let out = out?;
+        if let Err(e) = recipe_json(&out) {
+            return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));
+        }
+        Ok(self.handler.perform("Derive.keep", &[key, out])?)
+    }
+
+    /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.fetch and Http.forward.
+    fn effect_atom(&self, op: &str, args: &[Value]) -> R<String> {
+        let effect = effect_of_op(op);
+        if (op.starts_with("Table.") || op == "Db.read")
+            && let Some(Value::Fn(f)) = args.first()
+        {
+            let d = self.defs.get(&f.h)?;
+            if let Def::Table(t) = &*d {
+                return Ok(format!("{effect}<{}>", t.name));
+            }
+        }
+        if (op == "Http.fetch" || op == "Http.fetchAuth" || op == "Http.forward" || op == "Net.connect")
+            && let Some(Value::Origin(o)) = args.first()
+        {
+            return Ok(format!("{effect}<{}>", o.url));
+        }
+        // A socket's operations are checked against the origin it was opened to.
+        if op.starts_with("Net.")
+            && let Some(o) = args.first().and_then(crate::net::socket_origin)
+        {
+            return Ok(format!("{effect}<{o}>"));
+        }
+        // Objects<key>: a grant narrowed to a prefix covers the keys under it.
+        if let Some(t) = crate::objects::effect_target(op, args) {
+            return Ok(t);
+        }
+        Ok(effect)
+    }
+
+    /// The grant each change of a Db.write needs: Db<table>.
+    fn write_atoms(&self, args: &[Value]) -> R<Vec<String>> {
+        let mut out = Vec::new();
+        for c in args.first().and_then(|l| l.as_list()).unwrap_or_default() {
+            let t = c.field("table").cloned().unwrap_or_default();
+            let a = if is_jobs_table(&t) { "Jobs".to_string() } else { self.effect_atom("Table.get", &[t])? };
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        if out.is_empty() {
+            out.push("Db".into());
+        }
+        Ok(out)
+    }
+
+    /// A job queued inside a transaction (a handler in the program wraps Db.write): one more
+    /// change of its batch, to `JOBS_TABLE`, so the job is queued only if the batch goes in, and
+    /// once however often the transaction runs. None outside a transaction.
+    fn job_via_core(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
+        self.wrapper_at("Db.write")?;
+        Some((|| -> R<Value> {
+            let int = |i: usize| args.get(i).and_then(|v| v.as_int());
+            let (at, key, f, x) = match op {
+                "Jobs.enqueue" => (None, None, args.first(), args.get(1)),
+                "Jobs.enqueueAt" => (int(0), None, args.get(1), args.get(2)),
+                _ => (None, args.first().and_then(|v| v.as_str()).map(str::to_string), args.get(1), args.get(2)),
+            };
+            let h = match f {
+                Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
+                _ => return fail("runtime", "a job must be a named function (S0406)"),
+            };
+            let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
+            let max = crate::background::MAX_JOB_ARG;
+            if arg.to_string().len() > max {
+                return fail("runtime", format!("a job's argument is larger than {max} bytes as JSON; keep the data in a table and pass its key"));
+            }
+            // A key given to enqueueOnce is the job's id, so the transaction queues it once.
+            let id = match &key {
+                Some(k) => format!("once:{k}"),
+                None => format!("job:{}", job_id()),
+            };
+            let entry = crate::background::JobEntry { f: h, arg, at: at.unwrap_or(0), key, enqueued: 0, hole: None };
+            let body = serde_json::to_string(&entry).unwrap_or_default();
+            self.queued.borrow_mut().insert(id.clone(), (op.to_string(), args.to_vec()));
+            let mut fs = crate::value::Fields::new();
+            fs.insert("expect".into(), Value::ctor("ExpectAny", vec![]));
+            fs.insert("key".into(), Value::json(serde_json::Value::String(id)));
+            fs.insert("table".into(), Value::text(JOBS_TABLE));
+            fs.insert("then".into(), Value::ctor("ThenPut", vec![Value::json(serde_json::Value::String(body))]));
+            self.perform("Db.write", vec![Value::list(vec![Value::rec(fs)])])?;
+            // Whether a job with this key is waiting already shows once the transaction is in.
+            Ok(if op == "Jobs.enqueueOnce" { Value::Bool(true) } else { Value::Unit })
+        })())
+    }
+
+    /// A table operation as the Db core's Db.read or Db.write, when a handler in the program
+    /// wraps that one; None otherwise (the operation goes to the environment as it is).
+    fn table_via_core(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
+        let read = matches!(op, "Table.get" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount");
+        let core = if read { "Db.read" } else { "Db.write" };
+        if let Err(e) = self.wrapper_checked(core) {
+            return Some(Err(e));
+        }
+        self.wrapper_for(core)?;
+        let t = args.first().cloned().unwrap_or_default();
+        let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+        let back = |j: &Value| -> R<Value> {
+            let j = crate::value::plain_json(j);
+            crate::value::from_json(&j).map_err(|e| Ctl::Err(rt_error("runtime", format!("a row from Db.read is not one this table holds: {e}"))))
+        };
+        Some((|| -> R<Value> {
+            if read {
+                let plan = match op {
+                    "Table.get" => {
+                        serde_json::json!({"cond": {"op": "eq", "path": ["$key"], "value": crate::http::to_wire_json(&arg(1), 0).unwrap_or(serde_json::Value::Null)}, "limit": 1})
+                    }
+                    "Table.query" | "Table.queryCount" => crate::value::plain_json(&arg(1)),
+                    _ => serde_json::json!({}),
+                };
+                let rows = self.perform("Db.read", vec![t, Value::json(plan)])?;
+                let rows = rows.as_list().unwrap_or_default();
+                let key = |r: &Value| back(r.field("key").unwrap_or(&Value::Unit));
+                let value = |r: &Value| back(r.field("value").unwrap_or(&Value::Unit));
+                return match op {
+                    "Table.get" => Ok(Value::opt(rows.first().map(value).transpose()?)),
+                    "Table.keys" => Ok(Value::list(rows.iter().map(key).collect::<R<Vec<_>>>()?)),
+                    "Table.rows" => Ok(Value::list(rows.iter().map(value).collect::<R<Vec<_>>>()?)),
+                    "Table.count" | "Table.queryCount" => Ok(Value::Int(rows.len() as i64)),
+                    _ => Ok(Value::list(rows.iter().map(|r| Ok(crate::plan::table_row(key(r)?, value(r)?))).collect::<R<Vec<_>>>()?)),
+                };
+            }
+            let j = |v: &Value| Value::json(to_json(v));
+            let row = |o: &Value| match o {
+                Value::Ctor(c) if &*c.c == "Some" => Some(c.a.first().cloned().unwrap_or_default()),
+                _ => None,
+            };
+            let (expect, then) = match op {
+                "Table.put" => (Value::ctor("ExpectAny", vec![]), Value::ctor("ThenPut", vec![j(&arg(2))])),
+                "Table.insert" => (Value::ctor("ExpectAbsent", vec![]), Value::ctor("ThenPut", vec![j(&arg(2))])),
+                "Table.delete" => (Value::ctor("ExpectAny", vec![]), Value::ctor("ThenDelete", vec![])),
+                "Table.swap" => (
+                    row(&arg(2)).map_or_else(|| Value::ctor("ExpectAbsent", vec![]), |r| Value::ctor("ExpectRow", vec![j(&r)])),
+                    row(&arg(3)).map_or_else(|| Value::ctor("ThenDelete", vec![]), |r| Value::ctor("ThenPut", vec![j(&r)])),
+                ),
+                _ => return fail("runtime", format!("{op} cannot run inside a handler of Db.write")),
+            };
+            let mut f = crate::value::Fields::new();
+            f.insert("expect".into(), expect);
+            f.insert("key".into(), j(&arg(1)));
+            f.insert("table".into(), t);
+            f.insert("then".into(), then);
+            let ok = self.perform("Db.write", vec![Value::list(vec![Value::rec(f)])])?;
+            Ok(match op {
+                "Table.put" | "Table.delete" => Value::Unit,
+                _ => ok,
+            })
+        })())
+    }
+
+    /// Table.update: read the row, run the pure function, and write only if the row
+    /// is still what was read (compare-and-swap); otherwise read again and retry.
+    fn table_update(&self, args: Vec<Value>) -> R<Value> {
+        let t = args.first().cloned().unwrap_or_default();
+        let k = args.get(1).cloned().unwrap_or_default();
+        let f = args.get(2).cloned().unwrap_or_default();
+        for i in 0..100 {
+            // First try the row as this server last saw it, with no read: the swap is a
+            // compare-and-swap, so if the row changed since, it fails and the loop reads it.
+            // (Not in a workflow: whether a row is remembered would change which effects it journals.)
+            let seen = if i == 0 && self.journal.is_none() { self.peek(&t, &k) } else { None };
+            let cur = match seen {
+                Some(v) => v,
+                None => self.perform("Table.get", vec![t.clone(), k.clone()])?,
+            };
+            let next = self.apply(&f, vec![cur.clone()])?;
+            if self.perform("Table.swap", vec![t.clone(), k.clone(), cur, next.clone()])?.truthy() {
+                return Ok(next);
+            }
+        }
+        fail("conflict", "Table.update gave up after 100 conflicting writes to the same row")
+    }
+
+    /// The row as the environment last saw it, if it remembers one; never reads the store.
+    fn peek(&self, t: &Value, k: &Value) -> Option<Value> {
+        match self.handler.perform("Table.peek", &[t.clone(), k.clone()]) {
+            Ok(Value::Unit) | Err(_) => None,
+            Ok(v) => Some(v),
+        }
+    }
+
+    fn fresh_id(&self) -> u64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
+    }
+
+    /// Run an operation of a local effect with the innermost handler for it.
+    fn perform_local(&self, eff: &str, op: &str, args: Vec<Value>) -> R<Value> {
+        let mut n = self.handlers.borrow().clone();
+        // Past the handlers a `Task` branch started with: the handler is outside the branch.
+        let mut outside = false;
+        let boundary = if self.in_branch.get() { self.boundary.borrow().clone() } else { None };
+        while let Some(node) = &n {
+            if let Some(b) = &boundary
+                && Rc::ptr_eq(b, node)
+            {
+                outside = true;
+            }
+            if node.h.eff == eff {
+                break;
+            }
+            n = node.next.clone();
+        }
+        if outside
+            && let Some(node) = &n
+            && !node.h.native
+        {
+            let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
+            return Err(Ctl::Err(rt_error_with(
+                "runtime",
+                format!(
+                    "{name}.{op} ran in a branch of a Task call but is handled outside it: handle it inside the branch, since state shared between branches would depend on timing"
+                ),
+                &[("effect", &name), ("op", op)],
+            )));
+        }
+        let Some(node) = n else {
+            let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
+            let shown = args.iter().map(show_value).collect::<Vec<_>>().join(", ");
+            return Err(Ctl::Err(rt_error_with(
+                "runtime",
+                format!("unhandled effect: {name}.{op}({shown}) ran with no handler for it"),
+                &[("effect", &name), ("op", op)],
+            )));
+        };
+        self.run_at(node, op, args)
+    }
+
+    /// The innermost handler that wraps the granted effect `op` belongs to with a clause for it.
+    fn wrapper_for(&self, op: &str) -> Option<(Rc<HNode>, String)> {
+        self.wrapper_at(op).map(|(node, short, _)| (node, short))
+    }
+
+    /// The innermost handler wrapping `op`, and whether it is past the handlers a `Task` branch
+    /// started with (outside the branch).
+    fn wrapper_at(&self, op: &str) -> Option<(Rc<HNode>, String, bool)> {
+        let n = self.handlers.borrow().clone()?;
+        let (eff, short) = op.split_once('.')?;
+        let boundary = if self.in_branch.get() { self.boundary.borrow().clone() } else { None };
+        let mut outside = false;
+        let mut n = Some(n);
+        while let Some(node) = n {
+            if let Some(b) = &boundary
+                && Rc::ptr_eq(b, &node)
+            {
+                outside = true;
+            }
+            if !node.h.native
+                && node.h.eff == eff
+                && let Some(href) = &node.h.handle
+                && let ExprKind::Handle { ops, .. } = &href.get().k
+                && ops.iter().any(|c| c.op == short)
+            {
+                return Some((node, short.to_string(), outside));
+            }
+            n = node.next.clone();
+        }
+        None
+    }
+
+    /// Like `wrapper_for`, refusing a wrapping handler outside the running `Task` branch: its
+    /// clauses (and their state) would see the branches' operations in an order that depends on timing.
+    fn wrapper_checked(&self, op: &str) -> R<Option<(Rc<HNode>, String)>> {
+        match self.wrapper_at(op) {
+            Some((_, _, true)) => fail(
+                "runtime",
+                format!(
+                    "{op} ran in a branch of a Task call but a handler around the Task call wraps it: handle it inside the branch, since what the handler sees would depend on timing"
+                ),
+            ),
+            Some((node, short, false)) => Ok(Some((node, short))),
+            None => Ok(None),
+        }
+    }
+
+    /// Run handler `node`'s clause for `op`, where its `handle` is.
+    fn run_at(&self, node: Rc<HNode>, op: &str, args: Vec<Value>) -> R<Value> {
+        let h = node.h.clone();
+        // The clause runs where the `handle` is: its own effects go to the handlers around it.
+        let prev = self.handlers.replace(node.next.clone());
+        let r = self.run_clause(&h, op, args);
+        *self.handlers.borrow_mut() = prev;
+        let r = r?;
+        if let Value::Resume(rv) = r {
+            if let Some(s) = &rv.s {
+                *h.state.borrow_mut() = s.clone();
+            }
+            return Ok(rv.v.clone());
+        }
+        Err(Ctl::Abort { id: h.id, value: r, early: false })
+    }
+
+    fn run_clause(&self, h: &Rc<Handler>, op: &str, args: Vec<Value>) -> R<Value> {
+        if h.native {
+            let err = args.into_iter().next().unwrap_or_default();
+            return Err(Ctl::Abort { id: h.id, value: Value::ctor("Err", vec![err]), early: false });
+        }
+        let Some(href) = &h.handle else { return fail("runtime", "a handler without clauses") };
+        let ExprKind::Handle { ops, .. } = &href.get().k else { return fail("runtime", "a handler without clauses") };
+        // Later clauses for the same operation win, as in a Map built from the list.
+        let Some(c) = ops.iter().rev().find(|c| c.op == op) else { return fail("runtime", format!("no clause for {op}")) };
+        let mut env = h.env.clone();
+        if h.has_state {
+            env = env.push(h.state.borrow().clone());
+        }
+        for a in args {
+            env = env.push(a);
+        }
+        match self.eval_clause(h, href, &c.body, env) {
+            Err(Ctl::Early(v)) => Err(Ctl::Abort { id: h.id, value: v, early: true }),
+            r => r,
+        }
+    }
+
+    /// Evaluate a clause's body, walking its `let`s, `if`s and `match`es itself so that a
+    /// `let rest = resume(v); ...` on the way can stop there: the resume goes back to the code
+    /// that performed the operation, and the rest of the clause waits in the handler until the
+    /// handled body is done. Steps and fuel are exactly those of `eval`.
+    fn eval_clause(&self, h: &Rc<Handler>, href: &ExprRef, body: &Expr, env: Env) -> R<Value> {
+        let mut e = body;
+        let mut env = env;
+        loop {
+            match &e.k {
+                ExprKind::Let { value, body, .. } if matches!(value.k, ExprKind::Resume { .. }) => {
+                    let r = self.eval(value, &env, &h.fr)?;
+                    h.afters.borrow_mut().push((ExprRef::new(href.owner(), body), env));
+                    return Ok(r);
+                }
+                ExprKind::Let { value, body, .. } => {
+                    let v = self.eval(value, &env, &h.fr)?;
+                    env = env.push(v);
+                    e = body;
+                }
+                ExprKind::If { c, t, e: el } => {
+                    self.step()?;
+                    e = if self.eval(c, &env, &h.fr)?.truthy() { t } else { el };
+                }
+                ExprKind::Match { scrut, cases, .. } => {
+                    self.step()?;
+                    let v = self.eval(scrut, &env, &h.fr)?;
+                    let mut arm = None;
+                    for c in cases {
+                        let mut binds = Vec::new();
+                        if match_pat(&c.pat, &v, &mut binds) {
+                            arm = Some((c, binds));
+                            break;
+                        }
+                    }
+                    let Some((c, binds)) = arm else { return fail("runtime", "no match arm matched") };
+                    for b in binds {
+                        env = env.push(b);
+                    }
+                    e = &c.body;
+                }
+                _ => return self.eval(e, &env, &h.fr),
+            }
+        }
+    }
+
+    /// The rest of a `handle` expression `e` once its state's first value is known: run `body`
+    /// (evaluated, or compiled code) with the handler installed, then the return clause. `env`
+    /// holds the locals in scope at the `handle`; its clauses run on the evaluator in it.
+    pub(crate) fn handle(&self, e: &Expr, env: &Env, fr: &Frame, init: Value, body: impl FnOnce() -> R<Value>) -> R<Value> {
+        let ExprKind::Handle { eff, state, ret, .. } = &e.k else { return fail("runtime", "not a handler") };
+        let Some(owner) = &fr.owner else { return fail("runtime", "a handler outside a definition") };
+        let h = Rc::new(Handler {
+            eff: eff.clone(),
+            id: self.fresh_id(),
+            handle: Some(ExprRef::new(owner, e)),
+            env: env.clone(),
+            fr: fr.clone(),
+            has_state: state.is_some(),
+            state: RefCell::new(init),
+            native: false,
+            afters: RefCell::new(Vec::new()),
+        });
+        let (done, mut v) = self.with_handler(&h, body)?;
+        if let Some(ret) = ret.as_deref().filter(|_| done) {
+            let ret: &HandleClause = ret;
+            let mut env2 = env.clone();
+            if h.has_state {
+                env2 = env2.push(h.state.borrow().clone());
+            }
+            env2 = env2.push(v);
+            v = self.eval(&ret.body, &env2, fr)?;
+        }
+        // Clauses that resumed mid-way finish now, innermost first, each with what the rest ended with.
+        loop {
+            let next = h.afters.borrow_mut().pop();
+            let Some((rest, at)) = next else { return Ok(v) };
+            v = self.eval(rest.get(), &at.push(v), fr)?;
+        }
+    }
+
+    /// Run `body` with `h` installed; an abort from one of its clauses ends here with its value.
+    fn with_handler(&self, h: &Rc<Handler>, body: impl FnOnce() -> R<Value>) -> R<(bool, Value)> {
+        let prev = self.handlers.borrow().clone();
+        *self.handlers.borrow_mut() = Some(Rc::new(HNode { h: h.clone(), next: prev.clone() }));
+        let r = body();
+        *self.handlers.borrow_mut() = prev;
+        match r {
+            Ok(v) => Ok((true, v)),
+            Err(Ctl::Abort { id, value, early }) if id == h.id => {
+                if early {
+                    Err(Ctl::Early(value))
+                } else {
+                    Ok((false, value))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // ---------- evaluation ----------
+
+    pub(crate) fn eval(&self, e: &Expr, env: &Env, fr: &Frame) -> R<Value> {
+        // Fuel counts operations of the canonical bytecode (docs/compiling.md): one step per node
+        // that is an operation; operands (literals, locals, references, `let` itself) are free.
+        if costs_fuel(&e.k) {
+            self.step()?;
+        }
+        if crate::co::in_coroutine() {
+            // A coroutine's stack is a large reservation: stop before it runs out.
+            if crate::co::deep_enough_to_stop() {
+                return fail("runtime", "Maximum call stack size exceeded");
+            }
+            return self.eval_node(e, env, fr);
+        }
+        // Deep recursion in a program grows the stack instead of overflowing it.
+        stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || self.eval_node(e, env, fr))
+    }
+
+    /// Take one step of fuel, failing when it runs out; between steps, check the deadline and let
+    /// other requests on this thread run.
+    #[inline]
+    pub(crate) fn step(&self) -> R<()> {
+        let f = self.fuel.get() - 1;
+        self.fuel.set(f);
+        if f < 0 {
+            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+        }
+        // The one place a run stops for time, as for fuel: between steps, so an effect call in
+        // progress finishes first (it may be a write; cutting it off would not undo it).
+        if f % DEADLINE_STEPS == 0 {
+            self.between_steps()?;
+        }
+        Ok(())
+    }
+
+    /// The checks made every DEADLINE_STEPS steps: the deadline, and a yield to other requests.
+    #[cold]
+    pub(crate) fn between_steps(&self) -> R<()> {
+        if let Some(d) = self.deadline.get()
+            && Instant::now() >= d
+        {
+            return fail(TIMEOUT, "the request ran out of time");
+        }
+        self.check_stop()?;
+        crate::co::tick_maybe();
+        Ok(())
+    }
+
+    fn eval_args(&self, args: &[Expr], env: &Env, fr: &Frame) -> R<Vec<Value>> {
+        let mut vs = Vec::with_capacity(args.len());
+        for a in args {
+            vs.push(self.eval(a, env, fr)?);
+        }
+        Ok(vs)
+    }
+
+    fn eval_node(&self, e: &Expr, env: &Env, fr: &Frame) -> R<Value> {
+        match &e.k {
+            ExprKind::Lit { v, .. } => Ok(lit(v)),
+            ExprKind::FieldPath { names } => Ok(path_value(names)),
+            ExprKind::Local { i } => Ok(env.get(*i).cloned().unwrap_or_default()),
+            ExprKind::Ref { h, d } => Ok(Value::Fn(Arc::new(FnVal {
+                h: h.clone(),
+                dicts: match d {
+                    Some(d) => Some(self.dicts(d, env, fr)?),
+                    None => None,
+                },
+            }))),
+            ExprKind::CRef { i, d } => Ok(Value::Fn(Arc::new(FnVal {
+                h: format!("{}.{i}", fr.comp),
+                dicts: match d {
+                    Some(d) => Some(self.dicts(d, env, fr)?),
+                    None => None,
+                },
+            }))),
+            ExprKind::BRef { name, .. } => fail("runtime", format!("unhashed reference {name}")),
+            ExprKind::Builtin { name, d } => Ok(Value::Builtin(Arc::new(BuiltinVal {
+                name: name.clone(),
+                dicts: match d {
+                    Some(d) => Some(self.dicts(d, env, fr)?),
+                    None => None,
+                },
+            }))),
+            ExprKind::Method { m, d, .. } => {
+                let Some(d) = d else { return fail("runtime", format!("method {m} has no impl (the definition was not checked)")) };
+                let dict = self.dict(d, env, fr)?;
+                Ok(dict.field(m).cloned().unwrap_or_default())
+            }
+            ExprKind::Dict { .. } | ExprKind::Derive { .. } => self.dict(e, env, fr),
+            ExprKind::Call { f, args, .. } => {
+                // short-circuit boolean operators
+                if let ExprKind::Builtin { name, .. } = &f.k
+                    && (name == "&&" || name == "||")
+                    && args.len() == 2
+                {
+                    let l = self.eval(&args[0], env, fr)?;
+                    if if name == "&&" { !l.truthy() } else { l.truthy() } {
+                        return Ok(l);
+                    }
+                    return self.eval(&args[1], env, fr);
+                }
+                if !crate::profile::on() {
+                    // A named definition or a builtin is called without making a function value first.
+                    match &f.k {
+                        ExprKind::Ref { h, d: None } => {
+                            let vs = self.eval_args(args, env, fr)?;
+                            return self.apply_def(h, None, vs);
+                        }
+                        ExprKind::Builtin { name, d: None } => {
+                            let vs = self.eval_args(args, env, fr)?;
+                            return self.builtin(name, vs, &[]);
+                        }
+                        _ => {}
+                    }
+                }
+                let fv = self.eval(f, env, fr)?;
+                let vs = self.eval_args(args, env, fr)?;
+                self.apply(&fv, vs)
+            }
+            ExprKind::Lam { .. } => {
+                let Some(owner) = &fr.owner else { return fail("runtime", "a lambda outside a definition") };
+                Ok(Value::Clo(Arc::new(Closure { lam: ExprRef::new(owner, e), env: env.clone(), comp: fr.comp.clone(), dicts: fr.dicts.clone(), vm: None })))
+            }
+            ExprKind::Let { value, body, .. } => {
+                let v = self.eval(value, env, fr)?;
+                self.eval(body, &env.push(v), fr)
+            }
+            ExprKind::If { c, t, e: el } => {
+                if self.eval(c, env, fr)?.truthy() {
+                    self.eval(t, env, fr)
+                } else {
+                    self.eval(el, env, fr)
+                }
+            }
+            ExprKind::Match { scrut, cases, .. } => {
+                let v = self.eval(scrut, env, fr)?;
+                for c in cases {
+                    let mut binds = Vec::new();
+                    if match_pat(&c.pat, &v, &mut binds) {
+                        let mut env2 = env.clone();
+                        for b in binds {
+                            env2 = env2.push(b);
+                        }
+                        return self.eval(&c.body, &env2, fr);
+                    }
+                }
+                fail("runtime", "no match arm matched")
+            }
+            ExprKind::Record { fields, .. } => {
+                let mut f = Fields::with_capacity(fields.len());
+                for (n, x) in fields {
+                    let v = self.eval(x, env, fr)?;
+                    f.insert(n.as_str().into(), v);
+                }
+                Ok(Value::rec(f))
+            }
+            ExprKind::Field { e: x, name } => {
+                let r = self.eval(x, env, fr)?;
+                Ok(r.field(name).cloned().unwrap_or_default())
+            }
+            ExprKind::Ctor { ctor, args, as_fn, .. } => {
+                if *as_fn {
+                    return Ok(Value::Mk(Arc::from(ctor.as_str())));
+                }
+                let mut a = Vec::with_capacity(args.len());
+                for x in args {
+                    a.push(self.eval(x, env, fr)?);
+                }
+                Ok(Value::ctor(ctor, a))
+            }
+            ExprKind::List { items } => {
+                let mut out = Vec::with_capacity(items.len());
+                for x in items {
+                    out.push(self.eval(x, env, fr)?);
+                }
+                Ok(Value::list(out))
+            }
+            ExprKind::Hole { name } => {
+                Err(Ctl::Err(rt_error_with("hole", format!("reached hole ?{}", if name.is_empty() { "hole" } else { name }), &[("hole", name)])))
+            }
+            ExprKind::Try { e: x } => {
+                let v = self.eval(x, env, fr)?;
+                if let Value::Ctor(c) = &v
+                    && (&*c.c == "Ok" || &*c.c == "Some")
+                {
+                    return Ok(c.a.first().cloned().unwrap_or_default());
+                }
+                Err(Ctl::Early(v))
+            }
+            ExprKind::Op { eff, op } => Ok(Value::Op(Arc::new(OpVal { eff: eff.clone(), op: op.clone() }))),
+            ExprKind::Origin { h } => {
+                let d = self.defs.get(h)?;
+                match &*d {
+                    Def::Type(TypeDef { origin: Some(url), .. }) => Ok(Value::Origin(Arc::new(OriginVal { h: h.clone(), url: url.clone() }))),
+                    _ => fail("runtime", format!("{} is not an origin", short_hash(h))),
+                }
+            }
+            ExprKind::Asset { h } => {
+                let d = self.defs.get(h)?;
+                match &*d {
+                    Def::Type(TypeDef { asset: Some(meta), .. }) => Ok(Value::Asset(Arc::new(AssetVal { h: h.clone(), meta: meta.clone() }))),
+                    _ => fail("runtime", format!("{} is not an asset", short_hash(h))),
+                }
+            }
+            ExprKind::Resume { v, s } => {
+                let v = self.eval(v, env, fr)?;
+                let s = match s {
+                    Some(s) => Some(self.eval(s, env, fr)?),
+                    None => None,
+                };
+                Ok(Value::Resume(Arc::new(ResumeVal { v, s })))
+            }
+            ExprKind::Handle { state, body, .. } => {
+                let init = match state {
+                    Some(st) => self.eval(&st.init, env, fr)?,
+                    None => Value::Unit,
+                };
+                self.handle(e, env, fr, init, || self.eval(body, env, fr))
+            }
+        }
+    }
+
+    // ---------- structural Eq, Order, Show, Hash, Render and forms ----------
+
+    pub(crate) fn type_def_of(&self, h: &str) -> R<Arc<TypeDef>> {
+        if let Some(td) = builtin_typedef(h) {
+            return Ok(Arc::new(td.clone()));
+        }
+        let d = self.defs.get(h)?;
+        match &*d {
+            Def::Type(td) => Ok(Arc::new(td.clone())),
+            _ => fail("runtime", format!("{} is not a type", short_hash(h))),
+        }
+    }
+
+    fn structural(&self, f: &Structural, args: &[Value]) -> R<Value> {
+        crate::structural::run(self, f, args)
+    }
+}
+
+/// Whether evaluating this node is an operation of the canonical bytecode, and so takes a step
+/// of fuel. Operands are free: literals, locals, references without dictionaries, builtins and
+/// operations named as values, a dictionary of the running definition, origins, and `let` (it only
+/// names a value). Every other node is one operation.
+pub(crate) fn costs_fuel(k: &ExprKind) -> bool {
+    !matches!(
+        k,
+        ExprKind::Lit { .. }
+            | ExprKind::FieldPath { .. }
+            | ExprKind::Local { .. }
+            | ExprKind::Ref { d: None, .. }
+            | ExprKind::CRef { d: None, .. }
+            | ExprKind::Builtin { d: None, .. }
+            | ExprKind::Op { .. }
+            | ExprKind::Dict { .. }
+            | ExprKind::Origin { .. }
+            | ExprKind::Asset { .. }
+            | ExprKind::Let { .. }
+            | ExprKind::Ctor { as_fn: true, .. }
+    )
+}
+
+pub(crate) fn def_kind(d: &Def) -> &'static str {
+    match d {
+        Def::Fn(_) => "fn",
+        Def::Test(_) => "test",
+        Def::Type(_) => "type",
+        Def::Table(_) => "table",
+        Def::Lib(_) => "lib",
+    }
+}
+
+/// A literal's value.
+pub(crate) fn lit(v: &serde_json::Value) -> Value {
+    use serde_json::Value as J;
+    match v {
+        J::Null => Value::Unit,
+        J::Bool(b) => Value::Bool(*b),
+        J::Number(n) => Value::Int(json_int(n).unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
+        J::String(s) => Value::text(s),
+        other => from_json(other).unwrap_or_default(),
+    }
+}
+
+pub(crate) fn lit_eq(p: &serde_json::Value, v: &Value) -> bool {
+    use serde_json::Value as J;
+    match (p, v) {
+        (J::Null, Value::Unit) => true,
+        (J::Bool(a), Value::Bool(b)) => a == b,
+        (J::Number(n), Value::Int(b)) => json_int(n) == Some(*b),
+        (J::String(a), Value::Text(b)) => a.as_str() == &**b,
+        _ => false,
+    }
+}
+
+fn match_pat(p: &Pat, v: &Value, binds: &mut Vec<Value>) -> bool {
+    match p {
+        Pat::Wild => true,
+        Pat::Bind { .. } => {
+            binds.push(v.clone());
+            true
+        }
+        Pat::Lit { v: l } => lit_eq(l, v),
+        Pat::Ctor { ctor, args, .. } => {
+            let Value::Ctor(c) = v else { return false };
+            if &*c.c != ctor.as_str() {
+                return false;
+            }
+            args.iter().enumerate().all(|(i, ap)| match_pat(ap, c.a.get(i).unwrap_or(&Value::Unit), binds))
+        }
+    }
+}
+
+/// Replace {t:"self"} in a type declaration's field with the type itself.
+pub(crate) fn unself_to(t: &Type, this: &Type) -> Type {
+    match t {
+        Type::SelfRef { .. } => this.clone(),
+        Type::List { a } => Type::List { a: Box::new(unself_to(a, this)) },
+        Type::Option { a } => Type::Option { a: Box::new(unself_to(a, this)) },
+        Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h: h.clone(), args: Some(args.iter().map(|a| unself_to(a, this)).collect()) },
+        other => other.clone(),
+    }
+}
+
+/// Field types of a value of named type h<args>, with the type's parameters replaced by args.
+pub(crate) struct FieldTypes {
+    pub record: Option<Vec<(String, Type)>>,
+    pub variants: Option<Vec<(String, Vec<Type>)>>,
+}
+
+pub(crate) fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
+    let this = if args.is_empty() { Type::Named { h: h.into(), args: None } } else { Type::Named { h: h.into(), args: Some(args.to_vec()) } };
+    let fix = |t: &Type| subst_params(&unself_to(t, &this), args);
+    FieldTypes {
+        record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
+        variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),
+    }
+}
+
+/// The `t` tag of a type, as messages name it.
+pub(crate) fn type_tag(t: &Type) -> String {
+    serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(String::from)).unwrap_or_default()
+}
+
+/// Size limits on what builtins build.
+pub(crate) fn sized(v: Value) -> R<Value> {
+    match &v {
+        Value::Text(s) if s.len() > MAX_TEXT && utf16_len(s) > MAX_TEXT => fail("limit", format!("a Text grew past {MAX_TEXT} characters")),
+        Value::List(xs) if xs.len() > MAX_LIST => fail("limit", format!("a List grew past {MAX_LIST} items")),
+        _ => Ok(v),
+    }
+}
+
+/// Whether two dictionaries are the same one (not just equal): dictionaries are records of
+/// methods, shared by reference.
+fn same_dict(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Rec(x), Value::Rec(y)) => Arc::ptr_eq(x, y),
+        (Value::Obj(x), Value::Obj(y)) => Arc::ptr_eq(x, y),
+        (Value::Unit, Value::Unit) => true,
+        _ => false,
+    }
+}
+
+/// A field path at run time: its names, outermost first.
+pub(crate) fn path_value(names: &[String]) -> Value {
+    Value::list(names.iter().map(Value::text).collect())
+}
+
+/// A Db.write's changes as the environment's table store takes them: per change the table,
+/// the key, what must be there first (Unit for anything, else an Option of the row) and what
+/// to leave (an Option of the row, or Unit to only check).
+/// An effect that can't be undone, which a transaction must not perform (see perform_now).
+fn irreversible(op: &str) -> bool {
+    let eff = effect_of_op(op);
+    eff != "Declassify" && shadow_lang::core::effect_info(&eff).is_some_and(|i| !i.reversible)
+}
+
+/// A random id for a job queued in a transaction.
+fn job_id() -> String {
+    use aes_gcm::aead::rand_core::RngCore;
+    let mut b = [0u8; 12];
+    aes_gcm::aead::OsRng.fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+fn core_changes(list: &Value) -> Result<Vec<Value>, String> {
+    let back = |j: &Value| from_json(&crate::value::plain_json(j));
+    let mut out = Vec::new();
+    for c in list.as_list().unwrap_or_default() {
+        let t = c.field("table").cloned().unwrap_or_default();
+        let key = back(c.field("key").unwrap_or(&Value::Unit))?;
+        let arg0 = |v: &Value| match v {
+            Value::Ctor(x) => x.a.first().cloned(),
+            _ => None,
+        };
+        let expect = match c.field("expect") {
+            Some(e) if e.is_ctor("ExpectAbsent") => Value::none(),
+            Some(e) if e.is_ctor("ExpectRow") => Value::some(back(&arg0(e).unwrap_or_default())?),
+            _ => Value::Unit,
+        };
+        let then = match c.field("then") {
+            Some(e) if e.is_ctor("ThenPut") => Value::some(back(&arg0(e).unwrap_or_default())?),
+            Some(e) if e.is_ctor("ThenDelete") => Value::none(),
+            _ => Value::Unit,
+        };
+        out.push(Value::list(vec![t, key, expect, then]));
+    }
+    Ok(out)
+}

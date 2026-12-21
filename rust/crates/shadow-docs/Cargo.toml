@@ -1,0 +1,13 @@
+[package]
+name = "shadow-docs"
+description = "Shadowlang's docs: `///` text to doc objects, checked links, and the renderers (terminal, Markdown, JSON)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
+pulldown-cmark = { version = "0.13", default-features = false }

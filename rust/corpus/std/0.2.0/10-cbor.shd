@@ -1,0 +1,174 @@
+// ---------- Cbor ----------
+// A decoder for the CBOR (RFC 8949) that WebAuthn and COSE use: integers that fit in an Int,
+// byte and text strings, arrays, maps, true, false and null. Refused: indefinite lengths, tags,
+// floats and other simple values, integers past Int, text that isn't UTF-8, and nesting deeper
+// than 64. Callers limit the input's size before decoding.
+
+/// A CBOR value of the kinds WebAuthn and COSE use: integers, byte and text strings, arrays and maps.
+pub type Cbor.Value = CInt(Int) | CBytes(Bytes) | CText(Text) | CArray(List<Cbor.Value>)
+  | CMap(List<Pair<Cbor.Value, Cbor.Value>>) | CBool(Bool) | CNull
+
+/// One item and the offset just after it.
+pub type Cbor.Item = { value: Cbor.Value, next: Int }
+
+/// Several items read one after another, and the offset after the last.
+pub type Cbor.Items = { values: List<Cbor.Value>, next: Int }
+
+/// A head: the major type, its argument, and the offset after the head.
+pub type Cbor.Head = { major: Int, arg: Int, next: Int }
+
+/// The head of the CBOR item at offset `at`: its major type and argument. Indefinite lengths are refused.
+pub fn Cbor.head(b: Bytes, at: Int): Result<Cbor.Head, Text> {
+  let Some(first) = Bytes.get(b, at) else { Err("CBOR: truncated") };
+  let major = first / 32;
+  let info = first % 32;
+  if info < 24 {
+    Ok(Cbor.Head { major: major, arg: info, next: at + 1 })
+  } else if info > 27 {
+    Err("CBOR: indefinite lengths are not supported")
+  } else {
+    let n = Int.pow(2, info - 24);
+    if at + 1 + n > Bytes.size(b) {
+      Err("CBOR: truncated")
+    } else {
+      let Some(arg) = Bytes.readUint(b, at + 1, n) else { Err("CBOR: integer too large") };
+      Ok(Cbor.Head { major: major, arg: arg, next: at + 1 + n })
+    }
+  }
+}
+
+/// The CBOR item at offset `at`, nested at most `depth` deep, and the offset after it.
+pub fn Cbor.item(b: Bytes, at: Int, depth: Int): Result<Cbor.Item, Text> {
+  if depth > 64 {
+    Err("CBOR: nested too deeply")
+  } else {
+    let h = Cbor.head(b, at)?;
+    match h.major {
+      0 => Ok(Cbor.Item { value: CInt(h.arg), next: h.next }),
+      1 => Ok(Cbor.Item { value: CInt(0 - 1 - h.arg), next: h.next }),
+      2 => Result.map(Cbor.string(b, h), fn(s: Bytes) => Cbor.Item { value: CBytes(s), next: h.next + h.arg }),
+      3 => {
+        let s = Cbor.string(b, h)?;
+        let Some(t) = Bytes.toText(s) else { Err("CBOR: text is not UTF-8") };
+        Ok(Cbor.Item { value: CText(t), next: h.next + h.arg })
+      },
+      4 => {
+        let xs = Cbor.items(b, h.next, h.arg, depth + 1)?;
+        Ok(Cbor.Item { value: CArray(xs.values), next: xs.next })
+      },
+      5 => {
+        let xs = Cbor.items(b, h.next, h.arg * 2, depth + 1)?;
+        let pairs = List.map(List.chunk(xs.values, 2), fn(p: List<Cbor.Value>) =>
+          Pair { first: Option.withDefault(List.get(p, 0), CNull), second: Option.withDefault(List.get(p, 1), CNull) });
+        Ok(Cbor.Item { value: CMap(pairs), next: xs.next })
+      },
+      7 => match h.arg {
+        20 => Ok(Cbor.Item { value: CBool(false), next: h.next }),
+        21 => Ok(Cbor.Item { value: CBool(true), next: h.next }),
+        22 => Ok(Cbor.Item { value: CNull, next: h.next }),
+        _ => Err("CBOR: unsupported simple value"),
+      },
+      _ => Err("CBOR: unsupported major type " ++ Int.toText(h.major)),
+    }
+  }
+}
+
+/// The bytes of a byte or text string whose head is `h`.
+pub fn Cbor.string(b: Bytes, h: Cbor.Head): Result<Bytes, Text> {
+  if h.next + h.arg > Bytes.size(b) { Err("CBOR: truncated") } else { Ok(Bytes.slice(b, h.next, h.next + h.arg)) }
+}
+
+/// `n` items from `at`. Every item takes at least a byte, so a count past the bytes left is refused
+/// before reading any.
+pub fn Cbor.items(b: Bytes, at: Int, n: Int, depth: Int): Result<Cbor.Items, Text> {
+  if n > Bytes.size(b) - at {
+    Err("CBOR: truncated")
+  } else {
+    List.fold(List.range(0, n), Ok(Cbor.Items { values: [], next: at }), fn(acc: Result<Cbor.Items, Text>, _i: Int) =>
+      match acc {
+        Err(e) => Err(e),
+        Ok(got) => Result.map(Cbor.item(b, got.next, depth), fn(x: Cbor.Item) => Cbor.Items { values: List.append(got.values, x.value), next: x.next }),
+      })
+  }
+}
+
+/// One item from the front of `b`, and where it ended: authenticator data puts extensions right
+/// after the COSE key.
+pub fn Cbor.decodePrefix(b: Bytes): Result<Pair<Cbor.Value, Int>, Text> {
+  Result.map(Cbor.item(b, 0, 0), fn(x: Cbor.Item) => Pair { first: x.value, second: x.next })
+}
+
+/// Exactly one item: bytes after it are refused.
+pub fn Cbor.decode(b: Bytes): Result<Cbor.Value, Text> {
+  let p = Cbor.decodePrefix(b)?;
+  if p.second != Bytes.size(b) { Err("CBOR: bytes after the item") } else { Ok(p.first) }
+}
+
+/// A map's value for `key`. A later duplicate key wins.
+pub fn Cbor.get(m: Cbor.Value, key: Cbor.Value): Option<Cbor.Value> {
+  match m {
+    CMap(entries) => Option.map(List.last(List.filter(entries, fn(p: Pair<Cbor.Value, Cbor.Value>) => p.first == key)), fn(p: Pair<Cbor.Value, Cbor.Value>) => p.second),
+    _ => None,
+  }
+}
+
+/// The Int in a CBOR integer, or None for any other kind.
+pub fn Cbor.int(v: Cbor.Value): Option<Int> { match v { CInt(n) => Some(n), _ => None } }
+
+/// The bytes of a CBOR byte string, or None for any other kind.
+pub fn Cbor.bytes(v: Cbor.Value): Option<Bytes> { match v { CBytes(b) => Some(b), _ => None } }
+
+/// The text of a CBOR text string, or None for any other kind.
+pub fn Cbor.text(v: Cbor.Value): Option<Text> { match v { CText(t) => Some(t), _ => None } }
+
+/// A map's Int-keyed field as Int or Bytes, as COSE keys are read.
+pub fn Cbor.intAt(m: Cbor.Value, key: Int): Option<Int> { Option.andThen(Cbor.get(m, CInt(key)), Cbor.int) }
+
+/// A map's Int-keyed field as Bytes, as COSE keys are read.
+pub fn Cbor.bytesAt(m: Cbor.Value, key: Int): Option<Bytes> { Option.andThen(Cbor.get(m, CInt(key)), Cbor.bytes) }
+
+// ---------- encoding ----------
+
+/// The encoding of `v`, with the shortest heads (RFC 8949 4.2.1); map entries keep their order.
+pub fn Cbor.encode(v: Cbor.Value): Bytes {
+  match v {
+    CInt(n) => if n >= 0 { Cbor.encodeHead(0, n) } else { Cbor.encodeHead(1, 0 - 1 - n) },
+    CBytes(b) => Bytes.concat(Cbor.encodeHead(2, Bytes.size(b)), b),
+    CText(t) => Bytes.concat(Cbor.encodeHead(3, Bytes.size(Bytes.fromText(t))), Bytes.fromText(t)),
+    CArray(xs) => List.fold(xs, Cbor.encodeHead(4, List.length(xs)), fn(acc: Bytes, x: Cbor.Value) => Bytes.concat(acc, Cbor.encode(x))),
+    CMap(ps) => List.fold(ps, Cbor.encodeHead(5, List.length(ps)), fn(acc: Bytes, p: Pair<Cbor.Value, Cbor.Value>) => Bytes.concat(Bytes.concat(acc, Cbor.encode(p.first)), Cbor.encode(p.second))),
+    CBool(b) => Cbor.ints([if b { 245 } else { 244 }]),
+    CNull => Cbor.ints([246]),
+  }
+}
+
+/// Bytes from a list of byte values (0 to 255); empty if any is out of range.
+pub fn Cbor.ints(xs: List<Int>): Bytes { Option.withDefault(Bytes.fromList(xs), Bytes.empty()) }
+
+/// A head for major type `major` with argument `n` (0 or more), in as few bytes as it fits.
+pub fn Cbor.encodeHead(major: Int, n: Int): Bytes {
+  let m = major * 32;
+  let big = fn(size: Int) => List.map(List.range(0, size), fn(i: Int) => n / Int.pow(256, size - 1 - i) % 256);
+  if n < 24 { Cbor.ints([m + n]) }
+  else if n < 256 { Cbor.ints([m + 24, n]) }
+  else if n < 65536 { Cbor.ints(List.concat([m + 25], big(2))) }
+  else if n < 4294967296 { Cbor.ints(List.concat([m + 26], big(4))) }
+  else { Cbor.ints(List.concat([m + 27], big(8))) }
+}
+
+test cborWorks {
+  let b = fn(xs: List<Int>) => Option.withDefault(Bytes.fromList(xs), Bytes.empty());
+  // {1: 2, 3: -7, "a": h'0102', "t": [true, null]}
+  let m = Cbor.decode(b([164, 1, 2, 3, 38, 97, 97, 66, 1, 2, 97, 116, 130, 245, 246]));
+  Result.isOk(m) && Option.andThen(Result.toOption(m), fn(v: Cbor.Value) => Cbor.intAt(v, 3)) == Some(0 - 7)
+    && Option.andThen(Result.toOption(m), fn(v: Cbor.Value) => Cbor.get(v, CText("t"))) == Some(CArray([CBool(true), CNull]))
+    && Cbor.decode(b([25, 1, 0])) == Ok(CInt(256)) && Cbor.decode(b([59, 0, 0, 0, 0, 0, 0, 0, 0])) == Ok(CInt(0 - 1))
+    && !Result.isOk(Cbor.decode(b([95]))) && !Result.isOk(Cbor.decode(b([193, 0]))) && !Result.isOk(Cbor.decode(b([249, 0, 0])))
+    && !Result.isOk(Cbor.decode(b([27, 128, 0, 0, 0, 0, 0, 0, 0]))) && !Result.isOk(Cbor.decode(b([130, 1])))
+    && !Result.isOk(Cbor.decode(b([1, 2]))) && Cbor.decodePrefix(b([1, 2])) == Ok(Pair { first: CInt(1), second: 1 })
+    && !Result.isOk(Cbor.decode(b([155, 0, 0, 0, 0, 0, 0, 255, 255])))
+    && Cbor.encode(CMap([Pair { first: CInt(1), second: CInt(2) }, Pair { first: CInt(3), second: CInt(0 - 7) }, Pair { first: CText("a"), second: CBytes(b([1, 2])) }, Pair { first: CText("t"), second: CArray([CBool(true), CNull]) }]))
+      == b([164, 1, 2, 3, 38, 97, 97, 66, 1, 2, 97, 116, 130, 245, 246])
+    && Cbor.encode(CInt(256)) == b([25, 1, 0]) && Cbor.encode(CInt(0 - 257)) == b([57, 1, 0]) && Cbor.encode(CInt(65536)) == b([26, 0, 1, 0, 0])
+    && Cbor.decode(Cbor.encode(CInt(9007199254740993))) == Ok(CInt(9007199254740993))
+}

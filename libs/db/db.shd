@@ -1,0 +1,452 @@
+// shadowlang/db: typed queries over tables, in pure Shadowlang.
+//
+// A query is a value built from a table and field paths, never SQL text:
+//
+//   db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.desc(.due)) |> db.all
+//
+// The library turns a query into a plan (plain JSON naming fields and holding values) and
+// hands it to the runtime's one query operation, Table.query. The runtime checks the plan
+// against the table's columns, and the table's driver answers it. Every query also carries
+// its meaning as Shadowlang functions: `db.eval` runs a query over a list with those, and
+// that is the answer every driver must give (the conformance suite compares them).
+//
+// The rules, the same on every database: None comes before every Some, false before true,
+// text is ordered by Unicode code point, and contains/startsWith are case-sensitive.
+
+// ---------- plans: what the runtime reads ----------
+
+// One condition of a plan. Every op uses the same record; members an op doesn't read stay empty.
+pub type db.Node = { op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<db.Node> }
+
+pub type db.SortJ = { path: List<Text>, desc: Bool }
+
+pub type db.After = { values: List<Json>, key: Json }
+
+pub type db.Plan = { cond: db.Node, order: List<db.SortJ>, after: Option<db.After>, limit: Option<Int>, offset: Int }
+
+pub fn db.node(op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<db.Node>): db.Node {
+  db.Node { op, path, value, values, args }
+}
+
+// ---------- the order of values ----------
+
+// Two plan values in a field's order: None first, false before true, text by code point.
+pub fn db.cmp(a: Json, b: Json): Ordering {
+  if Json.isNull(a) {
+    if Json.isNull(b) { Equal } else { Less }
+  } else {
+    if Json.isNull(b) {
+      Greater
+    } else {
+      match Json.int(a) {
+        Some(x) => Order.compare(x, Option.withDefault(Json.int(b), 0)),
+        None => match Json.bool(a) {
+          Some(x) => db.cmpBool(x, Option.withDefault(Json.bool(b), false)),
+          None => db.cmpText(Option.withDefault(Json.text(a), ""), Option.withDefault(Json.text(b), "")),
+        },
+      }
+    }
+  }
+}
+
+pub fn db.cmpBool(x: Bool, y: Bool): Ordering {
+  if x == y { Equal } else { if x { Greater } else { Less } }
+}
+
+// By code point: UTF-8 bytes order the same way. (Text's own Order compares UTF-16 units,
+// which differs only between characters above U+FFFF and those from U+E000 to U+FFFF.)
+pub fn db.cmpText(x: Text, y: Text): Ordering {
+  Order.compare(Bytes.toList(Bytes.fromText(x)), Bytes.toList(Bytes.fromText(y)))
+}
+
+// ---------- conditions ----------
+
+pub opaque type db.Cond<r> = { node: db.Node, test: fn(r) -> Bool } for db.compareWith, db.isIn, db.contains, db.startsWith, db.and, db.or, db.not, db.always, db.holds, db.condNode
+
+pub fn db.compareWith<r, a>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): db.Cond<r> {
+  let j = Json.from(v);
+  db.Cond { node: db.node(op, Field.path(f), j, [], []), test: fn(x: r) => keep(db.cmp(Json.from(Field.get(f, x)), j)) }
+}
+
+// The field equals the value. Comparing an Option field with None finds the rows without one.
+pub fn db.eq<r, a: Eq>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("eq", f, v, fn(o) => o == Equal) }
+
+pub fn db.ne<r, a: Eq>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ne", f, v, fn(o) => o != Equal) }
+
+pub fn db.lt<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("lt", f, v, fn(o) => o == Less) }
+
+pub fn db.le<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("le", f, v, fn(o) => o != Greater) }
+
+pub fn db.gt<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("gt", f, v, fn(o) => o == Greater) }
+
+pub fn db.ge<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ge", f, v, fn(o) => o != Less) }
+
+// The field is one of the values (at most 1,000).
+pub fn db.isIn<r, a: Eq>(f: Field<r, a>, vs: List<a>): db.Cond<r> {
+  let js = List.map(vs, fn(v) => Json.from(v));
+  db.Cond {
+    node: db.node("in", Field.path(f), Json.from(()), js, []),
+    test: fn(x: r) => {
+      let here = Json.from(Field.get(f, x));
+      !List.isEmpty(List.filter(js, fn(j) => db.cmp(here, j) == Equal))
+    },
+  }
+}
+
+// The text field contains the text, letter case and all.
+pub fn db.contains<r>(f: Field<r, Text>, t: Text): db.Cond<r> {
+  db.Cond { node: db.node("contains", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.contains(Field.get(f, x), t) }
+}
+
+pub fn db.startsWith<r>(f: Field<r, Text>, t: Text): db.Cond<r> {
+  db.Cond { node: db.node("startsWith", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.startsWith(Field.get(f, x), t) }
+}
+
+pub fn db.and<r>(a: db.Cond<r>, b: db.Cond<r>): db.Cond<r> {
+  db.Cond { node: db.node("and", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) && b.test(x) }
+}
+
+pub fn db.or<r>(a: db.Cond<r>, b: db.Cond<r>): db.Cond<r> {
+  db.Cond { node: db.node("or", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) || b.test(x) }
+}
+
+pub fn db.not<r>(a: db.Cond<r>): db.Cond<r> {
+  db.Cond { node: db.node("not", [], Json.from(()), [], [a.node]), test: fn(x: r) => !a.test(x) }
+}
+
+// Every row.
+pub fn db.always<r>(): db.Cond<r> { db.Cond { node: db.node("all", [], Json.from(()), [], []), test: fn(x: r) => true } }
+
+pub fn db.holds<r>(c: db.Cond<r>, x: r): Bool { c.test(x) }
+
+pub fn db.condNode<r>(c: db.Cond<r>): db.Node { c.node }
+
+// ---------- order ----------
+
+pub opaque type db.Sort<r> = { sort: db.SortJ, cell: fn(r) -> Json } for db.asc, db.desc, db.sortJ, db.sortCell, db.isDesc
+
+pub fn db.asc<r, a: Order>(f: Field<r, a>): db.Sort<r> {
+  db.Sort { sort: db.SortJ { path: Field.path(f), desc: false }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
+}
+
+pub fn db.desc<r, a: Order>(f: Field<r, a>): db.Sort<r> {
+  db.Sort { sort: db.SortJ { path: Field.path(f), desc: true }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
+}
+
+pub fn db.sortJ<r>(s: db.Sort<r>): db.SortJ { s.sort }
+
+pub fn db.sortCell<r>(s: db.Sort<r>, x: r): Json { s.cell(x) }
+
+pub fn db.isDesc<r>(s: db.Sort<r>): Bool { s.sort.desc }
+
+// ---------- queries ----------
+
+pub opaque type db.Query<k, r> = { table: Table<k, r>, conds: List<db.Cond<r>>, sorts: List<db.Sort<r>>, limit: Option<Int>, offset: Int, after: Option<db.After> } for db.from, db.where, db.orderBy, db.limit, db.offset, db.plan, db.all, db.rows, db.first, db.count, db.page, db.eval
+
+// Every query starts from one table.
+pub fn db.from<k, r>(t: Table<k, r>): db.Query<k, r> {
+  db.Query { table: t, conds: [], sorts: [], limit: None, offset: 0, after: None }
+}
+
+// Keep the rows the condition holds for. Several `where`s must all hold.
+pub fn db.where<k, r>(q: db.Query<k, r>, c: db.Cond<r>): db.Query<k, r> {
+  db.Query { conds: List.append(q.conds, c), ..q }
+}
+
+// Sort by a field; call again to break ties by another. The key always breaks the last tie.
+pub fn db.orderBy<k, r>(q: db.Query<k, r>, s: db.Sort<r>): db.Query<k, r> {
+  db.Query { sorts: List.append(q.sorts, s), ..q }
+}
+
+// At most n rows (n at most 10,000).
+pub fn db.limit<k, r>(q: db.Query<k, r>, n: Int): db.Query<k, r> { db.Query { limit: Some(n), ..q } }
+
+pub fn db.offset<k, r>(q: db.Query<k, r>, n: Int): db.Query<k, r> { db.Query { offset: n, ..q } }
+
+pub fn db.condOf<r>(cs: List<db.Cond<r>>): db.Node {
+  if List.isEmpty(cs) { db.condNode(db.always()) } else { db.node("and", [], Json.from(()), [], List.map(cs, fn(c) => db.condNode(c))) }
+}
+
+// The plan the runtime gets: plain JSON, never SQL.
+pub fn db.plan<k, r>(q: db.Query<k, r>): Json {
+  Json.from(db.Plan { cond: db.condOf(q.conds), order: List.map(q.sorts, fn(s) => db.sortJ(s)), after: q.after, limit: q.limit, offset: q.offset })
+}
+
+pub fn db.all<k, r>(q: db.Query<k, r>): List<r> / {Db} {
+  List.map(Table.query(q.table, db.plan(q)), fn(row) => row.value)
+}
+
+// Rows with their keys.
+pub fn db.rows<k, r>(q: db.Query<k, r>): List<TableRow<k, r>> / {Db} { Table.query(q.table, db.plan(q)) }
+
+pub fn db.first<k, r>(q: db.Query<k, r>): Option<r> / {Db} { List.get(db.all(db.limit(q, 1)), 0) }
+
+// How many rows the conditions keep (order, limit and offset don't count).
+pub fn db.count<k, r>(q: db.Query<k, r>): Int / {Db} { Table.queryCount(q.table, db.plan(q)) }
+
+// ---------- paging ----------
+
+// Where a page ended: opaque text, safe to hand to a client and take back.
+pub opaque type db.Cursor = { at: db.After } for db.page, db.cursorText, db.cursorFrom
+
+pub type db.Page<r> = { rows: List<r>, next: Option<db.Cursor> }
+
+// One page of n rows after the cursor (the first page with None), in the query's order.
+// Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
+pub fn db.page<k, r>(q: db.Query<k, r>, n: Int, after: Option<db.Cursor>): db.Page<r> / {Db} {
+  let at = Option.map(after, fn(c) => c.at);
+  let got = Table.query(q.table, db.plan(db.Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
+  let rows = db.take(got, n);
+  let next = if List.length(got) > n {
+    Option.map(List.get(rows, List.length(rows) - 1), fn(row) => db.Cursor { at: db.After { values: List.map(q.sorts, fn(s) => db.sortCell(s, row.value)), key: Json.from(row.key) } })
+  } else {
+    None
+  };
+  db.Page { rows: List.map(rows, fn(row) => row.value), next }
+}
+
+pub fn db.cursorText(c: db.Cursor): Text { Bytes.base64(Bytes.fromText(Json.encode(c.at))) }
+
+// A cursor back from its text, or None when the text is not one.
+pub fn db.cursorFrom(t: Text): Option<db.Cursor> {
+  let Some(b) = Bytes.fromBase64(t) else { None };
+  let Some(s) = Bytes.toText(b) else { None };
+  let Some(j) = Json.parse(s) else { None };
+  let Some(vs) = Option.andThen(Json.get(j, "values"), fn(v) => Json.list(v)) else { None };
+  let Some(key) = Json.get(j, "key") else { None };
+  Some(db.Cursor { at: db.After { values: vs, key } })
+}
+
+// ---------- the reference answer ----------
+
+// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
+// for tables they hold in a list, and every driver must answer the same.
+pub fn db.eval<k, r>(q: db.Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+  let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !db.holds(c, row.value))) && db.isAfter(q.sorts, q.after, row));
+  let sorted = db.sortWith(kept, fn(a, b) => db.cmpRows(q.sorts, a, b));
+  let skipped = db.drop(sorted, q.offset);
+  match q.limit {
+    Some(n) => db.take(skipped, n),
+    None => skipped,
+  }
+}
+
+pub fn db.cmpRows<k, r>(sorts: List<db.Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
+  let byKey = db.cmp(Json.from(a.key), Json.from(b.key));
+  List.fold(List.reverse(sorts), byKey, fn(later, s) => {
+    let o = db.cmp(db.sortCell(s, a.value), db.sortCell(s, b.value));
+    let o2 = if db.isDesc(s) { db.flip(o) } else { o };
+    if o2 == Equal { later } else { o2 }
+  })
+}
+
+pub fn db.flip(o: Ordering): Ordering {
+  match o {
+    Less => Greater,
+    Greater => Less,
+    Equal => Equal,
+  }
+}
+
+// Whether a row comes after the cursor position in the order.
+pub fn db.isAfter<k, r>(sorts: List<db.Sort<r>>, after: Option<db.After>, row: TableRow<k, r>): Bool {
+  match after {
+    None => true,
+    Some(at) => db.afterFrom(sorts, at.values, at.key, row),
+  }
+}
+
+// The row's position against the cursor's, field by field, then by key.
+pub fn db.afterFrom<k, r>(sorts: List<db.Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
+  let byKey = db.cmp(Json.from(row.key), key);
+  let o = List.fold(List.reverse(List.range(0, List.length(sorts))), byKey, fn(later, i) => match List.get(sorts, i) {
+    Some(s) => {
+      let c = db.cmp(db.sortCell(s, row.value), Option.withDefault(List.get(vals, i), Json.from(())));
+      let c2 = if db.isDesc(s) { db.flip(c) } else { c };
+      if c2 == Equal { later } else { c2 }
+    },
+    None => later,
+  });
+  o == Greater
+}
+
+// A stable insertion sort with a comparison.
+pub fn db.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
+  List.fold(xs, [], fn(sorted, x) => {
+    let before = List.filter(sorted, fn(y) => cmp(y, x) != Greater);
+    let after = List.filter(sorted, fn(y) => cmp(y, x) == Greater);
+    List.concat(List.append(before, x), after)
+  })
+}
+
+// The first n items.
+pub fn db.take<a>(xs: List<a>, n: Int): List<a> {
+  List.fold(xs, [], fn(acc, x) => if List.length(acc) < n { List.append(acc, x) } else { acc })
+}
+
+// All but the first n items.
+pub fn db.drop<a>(xs: List<a>, n: Int): List<a> {
+  let keep = List.length(xs) - n;
+  if keep <= 0 { [] } else { List.reverse(db.take(List.reverse(xs), keep)) }
+}
+
+// ---------- transactions ----------
+
+// db.atomic(f) runs f so that all its table writes happen together or not at all, and only if
+// no row it read changed meanwhile. Writes wait in a buffer (reads see them); at the end one
+// Db.write sends them with what each row must still be. On a conflict f runs again, up to ten
+// times. If f fails (Fail.fail), nothing is written.
+// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go
+// in. f can't send email, charge a card or do anything else that can't be undone: the runtime
+// refuses those inside a transaction, so queue a job that does it.
+// The key-value Db.get/put/delete are not part of the transaction.
+//
+// It is an ordinary handler of the Db core's two operations: every Table.* inside f is one of them.
+// Inside it, a lookup by key sees the transaction's own writes; other queries see the rows the
+// database has with this transaction's changes to them, but not rows it inserted.
+
+// A row the transaction saw in the database (None: not there).
+pub type db.Seen = { table: TableRef, key: Json, row: Option<Json> }
+
+pub type db.Tx = { seen: List<db.Seen>, writes: List<DbChange> }
+
+// What a key looks like to the transaction now, and the transaction after looking.
+pub type db.Look = { row: Option<Json>, tx: db.Tx }
+
+pub fn db.atomic<a, e>(f: fn() -> a / {Db, Fail<Text>, e}): a / {Db, Fail<Text>, e} { db.atomicTries(f, 10) }
+
+pub fn db.atomicTries<a, e>(f: fn() -> a / {Db, Fail<Text>, e}, n: Int): a / {Db, Fail<Text>, e} {
+  match db.attempt(f) {
+    Some(v) => v,
+    None => if n <= 1 { Fail.fail("db.atomic gave up: rows it read kept changing (10 tries)") } else { db.atomicTries(f, n - 1) },
+  }
+}
+
+// One try: Some(result) if its writes went in, None on a conflict.
+pub fn db.attempt<a, e>(f: fn() -> a / {Db, Fail<Text>, e}): Option<a> / {Db, Fail<Text>, e} {
+  handle f() with Db(tx: db.Tx = db.Tx { seen: [], writes: [] }) {
+    read(t, plan) => {
+      let rows = Db.read(t, plan);
+      let tx2 = List.fold(rows, tx, fn(acc, r) => db.saw(acc, t, r.key, Some(r.value)));
+      let tx3 = match db.keyOf(plan) {
+        Some(k) => if List.isEmpty(rows) { db.saw(tx2, t, k, None) } else { tx2 },
+        None => tx2,
+      };
+      let shown = List.fold(rows, [], fn(acc, r) => match db.lastWrite(tx3.writes, t, r.key) {
+        Some(ThenPut(v)) => List.append(acc, DbRow { key: r.key, value: v }),
+        Some(ThenDelete) => acc,
+        _ => List.append(acc, r),
+      });
+      let added = match db.keyOf(plan) {
+        Some(k) => if List.isEmpty(rows) {
+          match db.lastWrite(tx3.writes, t, k) {
+            Some(ThenPut(v)) => [DbRow { key: k, value: v }],
+            _ => [],
+          }
+        } else { [] },
+        None => [],
+      };
+      resume(List.concat(shown, added), tx3)
+    },
+    write(changes) => {
+      let r = List.fold(changes, db.Wrote { tx, ok: true }, fn(acc, c) => if acc.ok { db.writeOne(acc.tx, c) } else { acc });
+      resume(r.ok, r.tx)
+    },
+    return(v) => if Db.write(db.batch(tx)) { Some(v) } else { None },
+  }
+}
+
+pub type db.Wrote = { tx: db.Tx, ok: Bool }
+
+// Buffer one change, if what it expects holds for the transaction's view of the row.
+pub fn db.writeOne(tx: db.Tx, c: DbChange): db.Wrote / {Db} {
+  match c.expect {
+    ExpectAny => db.Wrote { tx: db.Tx { writes: List.append(tx.writes, c), ..tx }, ok: true },
+    _ => {
+      let look = db.view(tx, c.table, c.key);
+      let holds = match c.expect {
+        ExpectAbsent => look.row == None,
+        ExpectRow(r) => look.row == Some(r),
+        _ => true,
+      };
+      if holds {
+        db.Wrote { tx: db.Tx { writes: List.append(look.tx.writes, c), ..look.tx }, ok: true }
+      } else {
+        db.Wrote { tx: look.tx, ok: false }
+      }
+    },
+  }
+}
+
+// The row as the transaction sees it: its own last write, else what it saw, else a read now.
+pub fn db.view(tx: db.Tx, t: TableRef, k: Json): db.Look / {Db} {
+  match db.lastWrite(tx.writes, t, k) {
+    Some(ThenPut(v)) => db.Look { row: Some(v), tx },
+    Some(ThenDelete) => db.Look { row: None, tx },
+    _ => match db.seenRow(tx.seen, t, k) {
+      Some(row) => db.Look { row, tx },
+      None => {
+        let rows = Db.read(t, Json.from(db.Plan { cond: db.node("eq", ["$key"], k, [], []), order: [], after: None, limit: Some(1), offset: 0 }));
+        let row = Option.map(List.get(rows, 0), fn(r) => r.value);
+        db.Look { row, tx: db.saw(tx, t, k, row) }
+      },
+    },
+  }
+}
+
+// Remember the first time the transaction sees a row.
+pub fn db.saw(tx: db.Tx, t: TableRef, k: Json, row: Option<Json>): db.Tx {
+  match db.seenRow(tx.seen, t, k) {
+    Some(_) => tx,
+    None => db.Tx { seen: List.append(tx.seen, db.Seen { table: t, key: k, row }), ..tx },
+  }
+}
+
+pub fn db.seenRow(seen: List<db.Seen>, t: TableRef, k: Json): Option<Option<Json>> {
+  List.fold(seen, None, fn(acc, s) => if s.table == t && s.key == k { Some(s.row) } else { acc })
+}
+
+pub fn db.lastWrite(writes: List<DbChange>, t: TableRef, k: Json): Option<DbThen> {
+  List.fold(writes, None, fn(acc, w) => if w.table == t && w.key == k {
+    match w.then {
+      ThenKeep => acc,
+      other => Some(other),
+    }
+  } else { acc })
+}
+
+// The key a plan looks up, when it looks up just one.
+pub fn db.keyOf(plan: Json): Option<Json> {
+  let Some(c) = Json.get(plan, "cond") else { None };
+  let Some(op) = Option.andThen(Json.get(c, "op"), fn(o) => Json.text(o)) else { None };
+  let Some(path) = Json.get(c, "path") else { None };
+  if op == "eq" && path == Json.from(["$key"]) { Json.get(c, "value") } else { None }
+}
+
+// The one write that ends the transaction: per row it wrote, the last write, expecting the
+// row as first seen; per row it only read, a check that the row is still as seen.
+pub fn db.batch(tx: db.Tx): List<DbChange> {
+  let written = List.fold(tx.writes, [], fn(acc, w) => match db.seenRow(acc, w.table, w.key) {
+    Some(_) => acc,
+    None => List.append(acc, db.Seen { table: w.table, key: w.key, row: None }),
+  });
+  let writes = List.fold(written, [], fn(acc, s) => match db.lastWrite(tx.writes, s.table, s.key) {
+    Some(then) => List.append(acc, DbChange { table: s.table, key: s.key, expect: db.expectOf(tx.seen, s.table, s.key), then }),
+    None => acc,
+  });
+  let checks = List.fold(tx.seen, [], fn(acc, s) => match db.lastWrite(tx.writes, s.table, s.key) {
+    Some(_) => acc,
+    None => List.append(acc, DbChange { table: s.table, key: s.key, expect: db.expectOf(tx.seen, s.table, s.key), then: ThenKeep }),
+  });
+  List.concat(writes, checks)
+}
+
+pub fn db.expectOf(seen: List<db.Seen>, t: TableRef, k: Json): DbExpect {
+  match db.seenRow(seen, t, k) {
+    Some(row) => match row {
+      Some(r) => ExpectRow(r),
+      None => ExpectAbsent,
+    },
+    None => ExpectAny,
+  }
+}

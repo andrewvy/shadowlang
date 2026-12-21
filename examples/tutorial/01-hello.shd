@@ -1,0 +1,7 @@
+fn hello(): Text {
+  "Hello, world!"
+}
+
+fn greet(name: Text): Text {
+  "Hello, " ++ name ++ "!"
+}

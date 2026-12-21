@@ -1,0 +1,806 @@
+// shadowlang/ui: the design system Shadow Hub's pages are built from, as a library.
+//
+// System fonts (Inter and JetBrains Mono when installed), a calm grey base, blue links, amber
+// only when a person must act. No third-party resources and no script: every page works
+// without JavaScript. Built on shadowlang/css (pinned here as `css`), so every class is a
+// css.Style with a hashed name, and an app adds its own styles beside these.
+//
+// A page:  ui.page(title, ui.topBar(bar), head, body)  with head a ui.band(..), ui.crumbs(..)
+// or ui.noHead(); the body built from the components below. Classes an app puts on its own
+// markup are ui.styles.* (class={ui.styles.row()}).
+//
+// Load after shadowlang/css is pinned as `css`. Pure: no effects, no tables.
+
+// ---------- the theme ----------
+
+/// The colours and fonts. ui.theme() is the default; pass your own to ui.page to re-colour it.
+pub type Theme = {
+  ink: css.Color, text: css.Color, muted: css.Color, line: css.Color, field: css.Color, band: css.Color,
+  pill: css.Color, code: css.Color, link: css.Color, linkHover: css.Color, page: css.Color,
+  attn: css.Color, attnBg: css.Color, attnPill: css.Color, attnLine: css.Color,
+  ok: css.Color, okBg: css.Color, okLine: css.Color, bad: css.Color, badBg: css.Color, badLine: css.Color,
+  bar: css.Color, barText: css.Color,
+  font: List<Text>, mono: List<Text>,
+}
+
+pub fn theme(): Theme {
+  Theme {
+    ink: css.hex("#1c1c1f"), text: css.hex("#45454d"), muted: css.hex("#5c5c66"), line: css.hex("#e4e4e8"),
+    field: css.hex("#d4d4da"), band: css.hex("#f8f8f9"), pill: css.hex("#ececf0"), code: css.hex("#f2f2f4"),
+    link: css.hex("#1f5fae"), linkHover: css.hex("#164a8a"), page: css.hex("#fff"),
+    attn: css.hex("#7a4100"), attnBg: css.hex("#fff8e6"), attnPill: css.hex("#fbe7bd"), attnLine: css.hex("#e8cf8f"),
+    ok: css.hex("#116329"), okBg: css.hex("#e6f6ea"), okLine: css.hex("#b7dfc2"),
+    bad: css.hex("#9f1c13"), badBg: css.hex("#fdecec"), badLine: css.hex("#e2b4b0"),
+    bar: css.hex("#18181b"), barText: css.hex("#d6d6dc"),
+    font: ["Inter", "system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"],
+    mono: ["JetBrains Mono", "ui-monospace", "Menlo", "Consolas", "monospace"],
+  }
+}
+
+/// The theme's tokens, for an app's own styles: css.color(ui.t.muted()).
+pub fn t.ink(): css.Color { css.token("ink") }
+pub fn t.text(): css.Color { css.token("text") }
+pub fn t.muted(): css.Color { css.token("muted") }
+pub fn t.line(): css.Color { css.token("line") }
+pub fn t.field(): css.Color { css.token("field") }
+pub fn t.band(): css.Color { css.token("band") }
+pub fn t.pill(): css.Color { css.token("pill") }
+pub fn t.code(): css.Color { css.token("code") }
+pub fn t.link(): css.Color { css.token("link") }
+pub fn t.linkHover(): css.Color { css.token("link-hover") }
+pub fn t.page(): css.Color { css.token("page") }
+pub fn t.attn(): css.Color { css.token("attn") }
+pub fn t.attnBg(): css.Color { css.token("attn-bg") }
+pub fn t.attnPill(): css.Color { css.token("attn-pill") }
+pub fn t.attnLine(): css.Color { css.token("attn-line") }
+pub fn t.ok(): css.Color { css.token("ok") }
+pub fn t.okBg(): css.Color { css.token("ok-bg") }
+pub fn t.okLine(): css.Color { css.token("ok-line") }
+pub fn t.bad(): css.Color { css.token("bad") }
+pub fn t.badBg(): css.Color { css.token("bad-bg") }
+pub fn t.badLine(): css.Color { css.token("bad-line") }
+pub fn t.bar(): css.Color { css.token("bar") }
+pub fn t.barText(): css.Color { css.token("bar-text") }
+
+/// The :root rule defining the theme's tokens.
+pub fn root(th: Theme): css.Style {
+  css.global(":root", [
+    css.colorScheme(false),
+    css.define("ink", th.ink), css.define("text", th.text), css.define("muted", th.muted), css.define("line", th.line),
+    css.define("field", th.field), css.define("band", th.band), css.define("pill", th.pill), css.define("code", th.code),
+    css.define("link", th.link), css.define("link-hover", th.linkHover), css.define("page", th.page),
+    css.define("attn", th.attn), css.define("attn-bg", th.attnBg), css.define("attn-pill", th.attnPill), css.define("attn-line", th.attnLine),
+    css.define("ok", th.ok), css.define("ok-bg", th.okBg), css.define("ok-line", th.okLine),
+    css.define("bad", th.bad), css.define("bad-bg", th.badBg), css.define("bad-line", th.badLine),
+    css.define("bar", th.bar), css.define("bar-text", th.barText),
+  ])
+}
+
+/// The rules for plain elements (body, links, code, headings), which also undo the runtime's
+/// starter stylesheet where they differ.
+pub fn base(th: Theme): List<css.Style> {
+  [
+    css.global("*", [css.boxSizing(true)]),
+    css.global("body", [css.margin([css.zero()]), css.maxWidth(css.Length { length: "none" }), css.padding([css.zero()]),
+      css.fontFamily(th.font), css.fontSize(css.px(14)), css.lineHeight(css.dec(15, 1)), css.color(t.ink()), css.background(t.page())]),
+    css.global("a", [css.color(t.link()), css.textDecoration(NoDecoration)]),
+    css.global("a:hover", [css.color(t.linkHover()), css.textDecoration(Underline)]),
+    css.global("code, pre, kbd", [css.fontFamily(th.mono), css.raw("font-variant-ligatures", "none")]),
+    css.global(":not(pre) > code", [css.background(t.code()), css.radius([css.px(4)]), css.padding([css.px(1), css.px(5)]), css.fontSize(css.px(13))]),
+    css.global("pre", [css.margin([css.zero()]), css.background(t.code()), css.radius([css.px(6)]), css.padding([css.px(10), css.px(12)]),
+      css.overflowX(OverflowAuto), css.fontSize(css.px(13)), css.lineHeight(css.dec(16, 1))]),
+    css.global("h1, h2, h3", [css.lineHeight(css.dec(125, 2)), css.margin([css.zero()])]),
+    css.global("h1", [css.fontSize(css.px(24)), css.fontWeight(700)]),
+    css.global("h2", [css.fontSize(css.px(16)), css.fontWeight(600)]),
+    css.global("h3", [css.fontSize(css.px(14)), css.fontWeight(600)]),
+    css.global("p", [css.margin([css.zero()])]),
+    css.global("nav", [css.display(Flex), css.alignItems(Center), css.flexWrap(Wrap), css.padding([css.zero()]), css.margin([css.zero()]), css.borderNone()]),
+    css.global("form", [css.margin([css.zero()])]),
+  ]
+}
+
+// ---------- the classes ----------
+
+// Layout. Each is a function so the style is computed once and shared by every page.
+pub fn styles.stack(): css.Style { css.style("stack", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(16)])]) }
+pub fn styles.row(): css.Style { css.style("row", [css.display(Flex), css.gap([css.px(8)]), css.alignItems(Center), css.flexWrap(Wrap)]) }
+pub fn styles.scroll(): css.Style { css.style("scroll", [css.overflowX(OverflowAuto)]) }
+pub fn styles.lead(): css.Style { css.style("lead", [css.color(t.text())]) }
+pub fn styles.muted(): css.Style { css.style("muted", [css.color(t.muted())]) }
+pub fn styles.small(): css.Style { css.style("small", [css.fontSize(css.px(13))]) }
+pub fn styles.mono(): css.Style { css.style("mono", [css.fontFamily(theme().mono)]) }
+/// Hidden on screen, read by screen readers.
+pub fn styles.screenReader(): css.Style {
+  css.style("sr", [css.position(Absolute), css.width(css.px(1)), css.height(css.px(1)), css.overflow(OverflowHidden), css.raw("clip", "rect(0 0 0 0)")])
+}
+pub fn styles.main(): css.Style { css.style("main", [css.maxWidth(css.px(1200)), css.margin([css.zero(), css.auto()]), css.padding([css.px(28), css.px(24), css.px(56)])]) }
+pub fn styles.narrow(): css.Style {
+  css.style("narrow", [css.maxWidth(css.px(440)), css.width(css.pct(100)), css.margin([css.px(36), css.auto(), css.zero()]), css.display(Flex), css.flexDirection(Column), css.gap([css.px(20)])])
+}
+pub fn styles.narrowCenter(): css.Style { css.variant(styles.narrow(), "center", [css.alignItems(Center), css.textAlign(TextCenter)]) }
+pub fn styles.intro(): css.Style { css.style("intro", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(6)])]) }
+/// A page with a side column: ui.styles.cols() holding ui.styles.colMain() and ui.styles.aside().
+pub fn styles.cols(): css.Style { css.style("cols", [css.display(Flex), css.flexWrap(Wrap), css.gap([css.px(32)])]) }
+pub fn styles.colMain(): css.Style {
+  css.style("col-main", [css.flex(999, 1, css.px(560)), css.minWidth(css.zero()), css.display(Flex), css.flexDirection(Column), css.gap([css.px(26)])])
+}
+pub fn styles.aside(): css.Style {
+  css.style("aside", [css.flex(1, 1, css.px(260)), css.display(Flex), css.flexDirection(Column), css.gap([css.px(20)])]) |> css.inside("h2", [css.fontSize(css.px(14))])
+}
+pub fn styles.section(): css.Style {
+  css.style("sect", [css.borderTop(css.px(1), Solid, t.line()), css.paddingTop(css.px(14)), css.display(Flex), css.flexDirection(Column), css.gap([css.px(10)])])
+}
+pub fn styles.sectionHead(): css.Style { css.style("sect-head", [css.display(Flex), css.alignItems(Baseline), css.gap([css.px(10)]), css.flexWrap(Wrap)]) }
+pub fn styles.more(): css.Style { css.style("more", [css.marginLeft(css.auto()), css.fontSize(css.px(13))]) }
+
+// The top bar.
+pub fn styles.topbar(): css.Style { css.style("topbar", [css.background(t.bar()), css.color(white())]) }
+pub fn styles.topbarIn(): css.Style {
+  css.style("topbar-in", [css.maxWidth(css.px(1200)), css.margin([css.zero(), css.auto()]), css.padding([css.px(10), css.px(24)]), css.display(Flex), css.alignItems(Center), css.gap([css.px(20)]), css.flexWrap(Wrap)])
+}
+pub fn styles.logo(): css.Style {
+  css.style("logo", [css.display(Flex), css.alignItems(Center), css.gap([css.px(8)]), css.color(white()), css.fontWeight(700), css.fontSize(css.px(15))])
+    |> css.hover([css.color(white()), css.textDecoration(NoDecoration)])
+}
+pub fn styles.search(): css.Style {
+  css.style("search", [css.flex(1, 1, css.px(260)), css.maxWidth(css.px(420)), css.height(css.px(34)), css.radius([css.px(6)]), css.border(css.px(1), Solid, css.hex("#3a3a40")),
+    css.background(css.hex("#26262b")), css.padding([css.zero(), css.px(10)]), css.display(Flex), css.alignItems(Center), css.gap([css.px(8)]), css.fontSize(css.px(13)), css.color(css.hex("#b4b4bc"))])
+    |> css.hover([css.color(t.barText()), css.borderColor(t.muted()), css.textDecoration(NoDecoration)])
+    |> css.inside("span", List.concat([css.flex(1, 1, css.zero()), css.minWidth(css.zero())], css.ellipsis()))
+    |> css.narrow(css.px(640), [css.order(3), css.maxWidth(css.Length { length: "none" }), css.raw("flex-basis", "100%")])
+}
+pub fn styles.searchQuery(): css.Style { css.variant(styles.search(), "q", [css.color(white())]) }
+pub fn styles.barNav(): css.Style {
+  css.style("bar-nav", [css.gap([css.px(18)]), css.marginLeft(css.auto()), css.fontSize(css.px(13))])
+    |> css.child("a", [css.color(t.barText())])
+    |> css.on("& > a:hover", [css.color(white())])
+}
+pub fn styles.me(): css.Style { css.style("me", [css.display(Flex), css.alignItems(Center), css.gap([css.px(8)])]) |> css.on("&, &:hover", [css.color(white())]) }
+pub fn styles.signIn(): css.Style {
+  css.style("signin", [css.fontWeight(600), css.border(css.px(1), Solid, t.muted()), css.radius([css.px(6)]), css.padding([css.px(4), css.px(12)])])
+    |> css.on("&, &:hover", [css.color(white())])
+    |> css.hover([css.borderColor(css.hex("#b4b4bc")), css.textDecoration(NoDecoration)])
+}
+
+// Avatars.
+pub fn styles.avatar(): css.Style {
+  css.style("avatar", [css.width(css.px(26)), css.height(css.px(26)), css.round(), css.background(t.muted()), css.color(white()), css.display(InlineGrid),
+    css.placeItems(Center), css.fontWeight(700), css.fontSize(css.px(12)), css.flexNone()])
+}
+pub fn styles.avatarSmall(): css.Style { css.variant(styles.avatar(), "sm", [css.width(css.px(24)), css.height(css.px(24)), css.fontSize(css.px(11))]) }
+pub fn styles.avatarLarge(): css.Style { css.variant(styles.avatar(), "lg", [css.width(css.px(48)), css.height(css.px(48)), css.radius([css.px(10)]), css.fontSize(css.px(22))]) }
+
+// Head bands and tabs.
+pub fn styles.band(): css.Style { css.style("band", [css.borderBottom(css.px(1), Solid, t.line()), css.background(t.band())]) }
+pub fn styles.bandIn(): css.Style { css.style("band-in", [css.maxWidth(css.px(1200)), css.margin([css.zero(), css.auto()]), css.padding([css.px(24), css.px(24), css.zero()])]) }
+pub fn styles.bandTitle(): css.Style {
+  css.style("band-title", [css.display(Flex), css.alignItems(Center), css.gap([css.px(14)]), css.flexWrap(Wrap)]) |> css.inside("h1", [css.fontSize(css.px(22))])
+}
+pub fn styles.meta(): css.Style { css.style("meta", [css.color(t.muted()), css.fontSize(css.px(13))]) }
+pub fn styles.crumbs(): css.Style {
+  css.style("crumbs", [css.display(Flex), css.alignItems(Center), css.gap([css.px(8)]), css.flexWrap(Wrap), css.fontSize(css.px(20)), css.fontWeight(400)])
+    |> css.child("strong", [css.fontWeight(700)])
+}
+pub fn styles.sep(): css.Style { css.style("sep", [css.color(css.hex("#8a8a94"))]) }
+pub fn styles.tabs(): css.Style {
+  css.style("tabs", [css.gap([css.px(4)]), css.marginTop(css.px(18))])
+    |> css.child("*", [css.padding([css.px(10), css.px(14)]), css.color(t.muted()), css.raw("border-bottom", "2px solid transparent"), css.whiteSpace(WhiteNowrap)])
+    |> css.on("& > a:hover", [css.color(t.ink()), css.textDecoration(NoDecoration)])
+    |> css.on("& > [aria-current=page]", [css.color(t.ink()), css.fontWeight(600), css.borderBottomColor(t.ink())])
+}
+pub fn styles.count(): css.Style {
+  css.style("count", [css.background(t.pill()), css.color(t.text()), css.radius([css.px(10)]), css.padding([css.px(1), css.px(7)]), css.fontSize(css.px(12)), css.fontWeight(500), css.marginLeft(css.px(4))])
+}
+
+// Buttons. A <button> or a link: class={ui.styles.button()}, ui.styles.primary(), ..
+pub fn styles.button(): css.Style {
+  css.style("btn", [css.display(InlineFlex), css.alignItems(Center), css.justifyContent(Center), css.gap([css.px(6)]), css.height(css.px(32)), css.padding([css.zero(), css.px(12)]),
+    css.radius([css.px(6)]), css.border(css.px(1), Solid, t.field()), css.background(t.page()), css.color(t.ink()), css.raw("font", "inherit"), css.fontSize(css.px(13)),
+    css.fontWeight(600), css.cursor(CursorPointer), css.whiteSpace(WhiteNowrap), css.textDecoration(NoDecoration)])
+    |> css.hover([css.color(t.ink()), css.borderColor(css.hex("#b4b4bc")), css.textDecoration(NoDecoration)])
+    |> css.disabled([css.opacity(css.dec(6, 1)), css.cursor(CursorWait)])
+}
+pub fn styles.primary(): css.Style {
+  css.variant(styles.button(), "primary", [css.background(t.ink()), css.color(white()), css.borderColor(t.ink())]) |> css.hover([css.background(css.hex("#34343a")), css.color(white())])
+}
+pub fn styles.danger(): css.Style {
+  css.variant(styles.button(), "danger", [css.color(t.bad()), css.borderColor(t.badLine())]) |> css.hover([css.background(t.badBg()), css.color(t.bad())])
+}
+/// Size modifiers to combine with a button: class={css.all([ui.styles.primary(), ui.styles.big()])}.
+pub fn styles.big(): css.Style { css.style("big", [css.height(css.px(40)), css.padding([css.zero(), css.px(16)])]) }
+pub fn styles.wide(): css.Style { css.style("wide", [css.display(Flex), css.width(css.pct(100))]) }
+
+// Form fields.
+pub fn styles.field(): css.Style {
+  css.style("field", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(6)]), css.margin([css.zero()]), css.fontSize(css.px(13)), css.fontWeight(600)])
+    |> css.inside("input", [css.display(Block), css.height(css.px(36)), css.width(css.pct(100)), css.margin([css.zero()]), css.radius([css.px(6)]), css.border(css.px(1), Solid, t.field()),
+      css.background(t.page()), css.padding([css.zero(), css.px(10)]), css.raw("font", "inherit"), css.fontSize(css.px(14)), css.fontWeight(400), css.color(t.ink())])
+    |> css.on("& input:focus", [css.outline(css.px(2), Solid, t.link()), css.outlineOffset(css.px(1))])
+}
+pub fn styles.help(): css.Style { css.style("help", [css.fontWeight(400), css.color(t.muted()), css.fontSize(css.px(12))]) }
+/// The big one-code input (a device code): put it on the <input> inside ui.field.
+pub fn styles.codeInput(): css.Style {
+  css.style("code-input", [css.raw("height", "64px !important"), css.radius([css.px(8)]), css.textAlign(TextCenter), css.fontFamily(theme().mono), css.fontSize(css.px(30)),
+    css.fontWeight(500), css.letterSpacing(css.px(4)), css.textTransform(Uppercase)])
+}
+pub fn styles.form(): css.Style { css.variant(styles.stack(), "form", [css.gap([css.px(18)])]) }
+
+// Badges.
+pub fn styles.badge(): css.Style {
+  css.style("badge", [css.display(InlineBlock), css.borderNone(), css.radius([css.px(10)]), css.padding([css.px(1), css.px(8)]), css.fontSize(css.px(12)), css.fontWeight(600),
+    css.whiteSpace(WhiteNowrap), css.verticalAlignBaseline(), css.background(t.pill()), css.color(t.text())])
+}
+
+// Notices and empty states.
+pub fn styles.notice(): css.Style {
+  css.style("notice", [css.display(Flex), css.gap([css.px(10)]), css.alignItems(Start), css.border(css.px(1), Solid, t.line()), css.background(t.band()), css.radius([css.px(8)]),
+    css.padding([css.px(12), css.px(14)]), css.textAlign(TextLeft)])
+    |> css.child("svg", [css.flexNone(), css.marginTop(css.px(2))])
+    |> css.inside("strong", [css.fontWeight(600)])
+}
+pub fn styles.noticeText(): css.Style { css.style("notice-txt", [css.minWidth(css.zero()), css.display(Flex), css.flexDirection(Column), css.gap([css.px(2)])]) }
+pub fn styles.noticeBody(): css.Style { css.style("notice-body", [css.color(t.text())]) }
+pub fn styles.empty(): css.Style {
+  css.style("empty", [css.border(css.px(1), Dashed, t.field()), css.radius([css.px(8)]), css.padding([css.px(36), css.px(24)]), css.display(Flex), css.flexDirection(Column),
+    css.alignItems(Center), css.gap([css.px(8)]), css.textAlign(TextCenter)])
+    |> css.child("strong", [css.fontSize(css.px(16)), css.fontWeight(600)])
+    |> css.child("code", [css.marginTop(css.px(6)), css.padding([css.px(6), css.px(10)]), css.radius([css.px(6)])])
+}
+pub fn styles.emptyBody(): css.Style { css.style("empty-body", [css.color(t.muted()), css.maxWidth(css.px(460))]) }
+pub fn styles.cli(): css.Style {
+  css.style("cli", [css.fontSize(css.px(12)), css.lineHeight(css.dec(16, 1)), css.color(t.muted())]) |> css.inside("code", [css.color(t.ink()), css.fontSize(css.px(12))])
+}
+pub fn styles.copy(): css.Style { css.style("copy", [css.userSelect(SelectAll), css.cursor(CursorText)]) }
+
+// Lists of linked rows, people, tables, facts.
+pub fn styles.items(): css.Style {
+  css.style("items", [css.display(Flex), css.flexDirection(Column)])
+    |> css.child("*", [css.display(Block), css.borderTop(css.px(1), Solid, t.line()), css.padding([css.px(16), css.zero()]), css.color(css.inheritColor())])
+    |> css.on("& > :last-child", [css.borderBottom(css.px(1), Solid, t.line())])
+    |> css.on("& > a:hover", [css.textDecoration(NoDecoration)])
+}
+pub fn styles.itemTop(): css.Style { css.style("item-top", [css.display(Flex), css.alignItems(Center), css.gap([css.px(10)]), css.flexWrap(Wrap)]) }
+pub fn styles.itemName(): css.Style { css.style("item-name", [css.fontSize(css.px(16)), css.fontWeight(600), css.color(t.link())]) |> css.on("a:hover &", [css.textDecoration(Underline)]) }
+pub fn styles.itemWhen(): css.Style { css.style("item-when", [css.marginLeft(css.auto()), css.fontSize(css.px(12)), css.color(t.muted())]) }
+pub fn styles.itemDesc(): css.Style { css.style("item-desc", [css.marginTop(css.px(6)), css.color(t.text())]) }
+pub fn styles.people(): css.Style { css.style("people", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(8)]), css.fontSize(css.px(13))]) }
+pub fn styles.person(): css.Style { css.style("person", [css.display(Flex), css.alignItems(Center), css.gap([css.px(8)])]) }
+pub fn styles.role(): css.Style { css.style("role", [css.marginLeft(css.auto()), css.color(t.muted())]) }
+pub fn styles.table(): css.Style {
+  css.style("t", [css.width(css.pct(100)), css.raw("border-collapse", "separate"), css.raw("border-spacing", "0"), css.border(css.px(1), Solid, t.line()), css.radius([css.px(8)]), css.overflow(OverflowHidden)])
+    |> css.on("& th, & td", [css.borderBottom(css.px(1), Solid, t.line()), css.padding([css.px(9), css.px(12)]), css.textAlign(TextLeft), css.raw("vertical-align", "top")])
+    |> css.inside("th", [css.background(t.band()), css.fontSize(css.px(12)), css.color(t.muted()), css.fontWeight(600)])
+    |> css.on("& tbody tr:last-child td", [css.raw("border-bottom", "0")])
+}
+pub fn styles.facts(): css.Style {
+  css.style("facts", [css.margin([css.zero()])])
+    |> css.child("div", [css.display(Flex), css.gap([css.px(12)]), css.padding([css.px(8), css.zero()]), css.borderTop(css.px(1), Solid, t.line())])
+    |> css.inside("dt", [css.flex(0, 0, css.px(110)), css.color(t.muted())])
+    |> css.inside("dd", [css.margin([css.zero()]), css.minWidth(css.zero()), css.breakAnywhere()])
+}
+
+// Versions and who did something.
+pub fn styles.version(): css.Style {
+  css.style("version", [css.display(InlineFlex), css.alignItems(Center), css.gap([css.px(5)]), css.whiteSpace(WhiteNowrap)])
+    |> css.inside("strong", [css.fontWeight(600)])
+    |> css.inside("code", [css.color(css.hex("#6a6a73")), css.fontSize(css.px(11)), css.background(transparent()), css.padding([css.zero()])])
+}
+pub fn styles.swatch(n: Int): css.Style {
+  let colours = ["#2f7fc9", "#d9822b", "#8a5cd1", "#3f8f5a"];
+  css.style("sw" ++ Int.toText(n % 4), [css.width(css.px(10)), css.height(css.px(10)), css.radius([css.px(3)]), css.flexNone(),
+    css.background(css.hex(Option.withDefault(List.get(colours, n % 4), "#2f7fc9")))])
+}
+pub fn styles.hash(): css.Style { css.style("hash", [css.color(css.hex("#6a6a73")), css.fontSize(css.px(11)), css.background(transparent()), css.padding([css.zero()])]) }
+pub fn styles.principal(): css.Style {
+  css.style("principal", [css.display(InlineFlex), css.alignItems(Center), css.gap([css.px(4)]), css.whiteSpace(WhiteNowrap), css.verticalAlign(css.px(-2))])
+    |> css.child("svg", [css.flexNone()])
+}
+
+// Code: source listings and diffs.
+pub fn styles.source(): css.Style {
+  css.style("source", [css.background(t.band()), css.borderTop(css.px(1), Solid, t.line()), css.radius([css.zero()]), css.fontSize(css.of(css.dec(125, 1), Px)),
+    css.lineHeight(css.dec(165, 2)), css.color(css.hex("#3d3d45"))])
+}
+pub fn styles.diff(): css.Style {
+  css.style("diff", [css.padding([css.zero()]), css.background(t.page()), css.border(css.px(1), Solid, t.line()), css.radius([css.px(8)]), css.fontSize(css.px(12)), css.overflowX(OverflowAuto)])
+    |> css.child("span", [css.display(Block), css.padding([css.zero(), css.px(12)]), css.color(t.text())])
+}
+pub fn styles.added(): css.Style { css.style("add", [css.raw("background", "var(--ok-bg) !important"), css.raw("color", "var(--ok) !important")]) }
+pub fn styles.removed(): css.Style { css.style("del", [css.raw("background", "var(--bad-bg) !important"), css.raw("color", "var(--bad) !important")]) }
+// A terminal figure.
+pub fn styles.figure(): css.Style {
+  css.style("figure", [css.margin([css.zero()]), css.display(Flex), css.flexDirection(Column), css.gap([css.px(8)]), css.minWidth(css.zero())])
+    |> css.child("figcaption", [css.fontSize(css.px(13)), css.fontWeight(600)])
+}
+pub fn styles.terminal(): css.Style {
+  css.style("term", [css.background(t.bar()), css.border(css.px(1), Solid, css.hex("#2c2c31")), css.radius([css.px(8)]), css.overflow(OverflowHidden)])
+    |> css.child("pre", [css.background(transparent()), css.padding([css.px(14), css.px(16), css.px(16)]), css.color(t.barText()), css.fontSize(css.px(13)), css.lineHeight(css.dec(16, 1)), css.whiteSpace(WhitePreWrap)])
+}
+pub fn styles.dots(): css.Style {
+  css.style("dots", [css.display(Flex), css.gap([css.px(6)]), css.padding([css.px(9), css.px(12)]), css.borderBottom(css.px(1), Solid, css.hex("#2c2c31"))])
+    |> css.child("span", [css.width(css.px(9)), css.height(css.px(9)), css.round(), css.background(css.hex("#3a3a40"))])
+}
+pub fn styles.termPrompt(): css.Style { css.style("term-p", [css.color(css.hex("#9a9aa4"))]) }
+pub fn styles.termCommand(): css.Style { css.style("term-cmd", [css.color(white())]) }
+pub fn styles.termOk(): css.Style { css.style("term-ok", [css.color(css.hex("#7ee2a8"))]) }
+
+pub fn styles.tone(tone: Tone): css.Style {
+  match tone {
+    Neutral => css.style("tone-neutral", []),
+    Info => css.style("tone-info", []),
+    Attention => css.style("tone-attention", [css.borderColor(t.attnLine()), css.background(t.attnBg()), css.color(t.attn())]),
+    Success => css.style("tone-ok", [css.borderColor(t.okLine()), css.background(css.hex("#eef8f0")), css.color(t.ok())]),
+    Danger => css.style("tone-danger", [css.borderColor(t.badLine()), css.background(t.badBg()), css.color(t.bad())]),
+  }
+}
+
+pub fn styles.badgeTone(tone: Tone): css.Style {
+  match tone {
+    Attention => css.variant(styles.badge(), "attention", [css.background(t.attnPill()), css.color(css.hex("#6b3d00"))]),
+    Success => css.variant(styles.badge(), "ok", [css.background(t.okBg()), css.color(t.ok())]),
+    Danger => css.variant(styles.badge(), "danger", [css.background(t.badBg()), css.color(t.bad())]),
+    Info => css.variant(styles.badge(), "outline", [css.background(transparent()), css.border(css.px(1), Solid, t.field()), css.color(t.muted()), css.fontWeight(400), css.padding([css.zero(), css.px(8)])]),
+    Neutral => styles.badge(),
+  }
+}
+
+pub fn white(): css.Color { css.white() }
+pub fn transparent(): css.Color { css.transparent() }
+
+/// Every class above, in the order the sheet needs them (variants after their parents).
+pub fn styles.all(): List<css.Style> {
+  [
+    styles.stack(), styles.row(), styles.scroll(), styles.lead(), styles.muted(), styles.small(), styles.mono(), styles.screenReader(),
+    styles.main(), styles.narrow(), styles.narrowCenter(), styles.intro(), styles.cols(), styles.colMain(), styles.aside(), styles.section(), styles.sectionHead(), styles.more(),
+    styles.topbar(), styles.topbarIn(), styles.logo(), styles.search(), styles.searchQuery(), styles.barNav(), styles.me(), styles.signIn(),
+    styles.avatar(), styles.avatarSmall(), styles.avatarLarge(),
+    styles.band(), styles.bandIn(), styles.bandTitle(), styles.meta(), styles.crumbs(), styles.sep(), styles.tabs(), styles.count(),
+    styles.button(), styles.primary(), styles.danger(), styles.big(), styles.wide(),
+    styles.field(), styles.help(), styles.codeInput(), styles.form(),
+    styles.badge(), styles.badgeTone(Attention), styles.badgeTone(Success), styles.badgeTone(Danger), styles.badgeTone(Info),
+    styles.notice(), styles.noticeText(), styles.noticeBody(), styles.tone(Attention), styles.tone(Success), styles.tone(Danger),
+    styles.empty(), styles.emptyBody(), styles.cli(), styles.copy(),
+    styles.items(), styles.itemTop(), styles.itemName(), styles.itemWhen(), styles.itemDesc(), styles.people(), styles.person(), styles.role(), styles.table(), styles.facts(),
+    styles.version(), styles.swatch(0), styles.swatch(1), styles.swatch(2), styles.swatch(3), styles.hash(), styles.principal(),
+    styles.source(), styles.diff(), styles.added(), styles.removed(),
+    styles.figure(), styles.terminal(), styles.dots(), styles.termPrompt(), styles.termCommand(), styles.termOk(),
+  ]
+}
+
+/// The whole stylesheet: the theme's tokens, the element rules, every ui class, then the app's
+/// own styles (`extra`), which come last so they win.
+pub fn stylesheet(th: Theme, extra: List<css.Style>): Html {
+  css.stylesheet(List.concat(List.concat([root(th)], base(th)), List.concat(styles.all(), extra)))
+}
+
+// ---------- the page ----------
+
+/// A whole page: the stylesheet, a top bar, a head band, and the body in `<main>`.
+///
+/// ```
+/// let html = Html.render(ui.page("Hello", ui.topBar(ui.bar("Acme")), ui.noHead(), ui.notice(Success, "Saved", "")));
+/// Text.contains(html, "<title>Hello</title>") == true
+/// ```
+pub fn page(
+  /// The page's `<title>`.
+  title: Text,
+  /// The bar across the top: [ui.topBar], or [ui.none] for none.
+  top: Html,
+  /// The band under it: [ui.band], [ui.crumbs] or [ui.noHead].
+  head: Html,
+  /// What goes in `<main>`.
+  body: Html,
+): Html {
+  pageWith(theme(), [], title, top, head, body)
+}
+
+/// The same with your theme and your own styles added to the sheet.
+pub fn pageWith(th: Theme, extra: List<css.Style>, title: Text, top: Html, head: Html, body: Html): Html {
+  Html.page(title, <div>{stylesheet(th, extra)}{top}{head}<main class={styles.main()}>{body}</main></div>)
+}
+
+pub fn none(): Html { Html.fragment([]) }
+
+/// No head band.
+pub fn noHead(): Html { none() }
+
+// ---------- the top bar ----------
+
+/// A link in the top bar.
+pub type Link = { label: Text, href: Text }
+
+/// The visitor, when signed in: shown as an avatar and a name linking to `href`.
+pub type Me = { name: Text, href: Text }
+
+/// The search box is a link to the search page; `query` shows in it when the page is a search.
+pub type Search = { href: Text, placeholder: Text, query: Text }
+
+/// What the top bar shows: the product's name and mark (logo is Html, ui.mark() by default),
+/// where the name links, an optional search box, links, and the visitor or a sign-in link.
+pub type TopBar = { brand: Text, logo: Html<Never>, home: Text, search: Option<Search>, links: List<Link>, me: Option<Me>, signIn: Option<Link> }
+
+/// A plain top bar: a brand linking home, no search, no links, nobody signed in.
+pub fn bar(brand: Text): TopBar {
+  TopBar { brand, logo: mark(), home: "/", search: None, links: [], me: None, signIn: None }
+}
+
+/// The Shadowlang mark: a circle, half filled.
+pub fn mark(): Html<Never> {
+  <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="#fff" stroke-width="2" /><path d="M12 3a9 9 0 0 1 0 18z" fill="#9a9aa4" /></svg>
+}
+
+pub fn searchIcon(): Html {
+  <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.6" /><path d="M10.4 10.4L14 14" /></svg>
+}
+
+pub fn topBar(b: TopBar): Html {
+  <header class={styles.topbar()}><div class={styles.topbarIn()}>
+    <a class={styles.logo()} href={b.home}>{Html.map(fn(n: Never) => n, b.logo)}<span>{b.brand}</span></a>
+    {match b.search {
+      Some(s) => <a class={if s.query == "" { styles.search() } else { styles.searchQuery() }} href={s.href} aria-label="Search">
+        {searchIcon()}<span>{if s.query == "" { s.placeholder } else { s.query }}</span>
+      </a>,
+      None => none(),
+    }}
+    <nav class={styles.barNav()} aria-label={b.brand}>
+      {List.map(b.links, fn(l) => <a href={l.href}>{l.label}</a>)}
+      {match b.me {
+        Some(m) => <a class={styles.me()} href={m.href} title={"Signed in as " ++ m.name}>{avatar(m.name, Medium)}<span>{m.name}</span></a>,
+        None => match b.signIn { Some(l) => <a class={styles.signIn()} href={l.href}>{l.label}</a>, None => none() },
+      }}
+    </nav>
+  </div></header>
+}
+
+// ---------- layout pieces ----------
+
+/// A centered column for forms and short messages (sign-in, a device code, a 404).
+pub fn narrow(body: Html): Html { <div class={styles.narrow()}>{body}</div> }
+
+/// The same, with the text centered (a done page).
+pub fn narrowCenter(body: Html): Html { <div class={styles.narrowCenter()}>{body}</div> }
+
+/// A page's <h1> and its lead line ("" for none).
+pub fn intro(title: Text, lead: Text): Html {
+  <div class={styles.intro()}><h1>{title}</h1>{if lead == "" { none() } else { <p class={styles.lead()}>{lead}</p> }}</div>
+}
+
+/// A section under a hairline, with its heading.
+pub fn section(title: Text, body: Html): Html {
+  <section class={styles.section()}><div class={styles.sectionHead()}><h2>{title}</h2></div>{body}</section>
+}
+
+/// A section whose heading has a link on the right ("All projects").
+pub fn sectionMore(title: Text, more: Link, body: Html): Html {
+  <section class={styles.section()}><div class={styles.sectionHead()}><h2>{title}</h2><a class={styles.more()} href={more.href}>{more.label}</a></div>{body}</section>
+}
+
+/// A main column and a side column.
+pub fn columns(main: Html, side: Html): Html {
+  <div class={styles.cols()}><div class={styles.colMain()}>{main}</div><aside class={styles.aside()}>{side}</aside></div>
+}
+
+// ---------- heads and tabs ----------
+
+/// One tab. href None: shown, but not a link. count: shown beside the label when above 0.
+pub type Tab = { label: Text, href: Option<Text>, count: Int, current: Bool }
+
+/// A tab that links somewhere; current marks the page you're on.
+pub fn tab(label: Text, href: Text, count: Int, current: Bool): Tab { Tab { label, href: Some(href), count, current } }
+
+pub fn tabLabel(x: Tab): Html {
+  <>{x.label}{if x.count > 0 { <span class={styles.count()}>{Int.toText(x.count)}</span> } else { none() }}</>
+}
+
+/// A row of tabs; label names the row for screen readers.
+pub fn tabs(label: Text, ts: List<Tab>): Html {
+  <nav class={styles.tabs()} aria-label={label}>{List.map(ts, fn(x) => match x.href {
+    Some(h) => <a href={h} aria-current={if x.current { Some("page") } else { None }}>{tabLabel(x)}</a>,
+    None => <span aria-current={if x.current { Some("page") } else { None }}>{tabLabel(x)}</span>,
+  })}</nav>
+}
+
+/// A head band: an initial avatar, the title as the page's `<h1>`, a meta line, and tabs.
+pub fn band(
+  /// The page's `<h1>`; its first letter is the avatar.
+  title: Text,
+  /// A line under the title; "" for none.
+  meta: Text,
+  /// Names the row of tabs for screen readers.
+  label: Text,
+  /// The tabs, the current one marked `current: true`.
+  ts: List<Tab>,
+): Html {
+  <div class={styles.band()}><div class={styles.bandIn()}>
+    <div class={styles.bandTitle()}>
+      {avatar(title, Large)}
+      <div><h1>{title}</h1>{if meta == "" { none() } else { <div class={styles.meta()}>{meta}</div> }}</div>
+    </div>
+    {if List.isEmpty(ts) { none() } else { tabs(label, ts) }}
+  </div></div>
+}
+
+/// A head band with a path of links as the <h1> (org / project), the last one bold, then tabs.
+pub fn crumbs(path: List<Link>, label: Text, ts: List<Tab>): Html {
+  let n = List.length(path);
+  <div class={styles.band()}><div class={styles.bandIn()}>
+    <h1 class={styles.crumbs()}>{List.map(std.List.indexed(path), fn(p) => <>
+      {if p.first > 0 { <span class={styles.sep()} aria-hidden="true">/</span> } else { none() }}
+      {if p.first == n - 1 { <strong><a href={p.second.href}>{p.second.label}</a></strong> } else { <a href={p.second.href}>{p.second.label}</a> }}
+    </>)}</h1>
+    {if List.isEmpty(ts) { none() } else { tabs(label, ts) }}
+  </div></div>
+}
+
+// ---------- notices, empty states, badges, buttons ----------
+
+/// How a message should read: Neutral and Info grey, Attention amber (a person must act),
+/// Success green (done), Danger red (failed, denied).
+pub type Tone = Neutral | Info | Attention | Success | Danger
+
+pub fn icon(tone: Tone): Html {
+  <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{
+    match tone {
+      Attention => <><path d="M8 2.2L14.2 13H1.8z" /><path d="M8 6.5v3M8 11.3v.1" /></>,
+      Success => <><circle cx="8" cy="8" r="5.8" /><path d="M5.4 8.2l1.8 1.8 3.4-3.6" /></>,
+      Danger => <><circle cx="8" cy="8" r="5.8" /><path d="M6 6l4 4M10 6l-4 4" /></>,
+      _ => <><circle cx="8" cy="8" r="5.8" /><path d="M8 7.4v3.4M8 5.2v.1" /></>,
+    }
+  }</svg>
+}
+
+/// A boxed message.
+pub fn notice(
+  /// Its colour and icon: Success for done, Attention when a person must act, Danger for failures.
+  tone: Tone,
+  /// The first line, in bold.
+  heading: Text,
+  /// The second line; "" leaves it out.
+  body: Text,
+): Html {
+  <div class={css.all([styles.notice(), styles.tone(tone)])} role="note">{icon(tone)}<div class={styles.noticeText()}><strong>{heading}</strong>{if body == "" { none() } else { <span class={styles.noticeBody()}>{body}</span> }}</div></div>
+}
+
+/// When a list has nothing in it: what will show here, and the command that starts it ("" for none).
+pub fn empty(heading: Text, body: Text, command: Text): Html {
+  <div class={styles.empty()}><strong>{heading}</strong>{if body == "" { none() } else { <span class={styles.emptyBody()}>{body}</span> }}{if command == "" { none() } else { <code>{command}</code> }}</div>
+}
+
+/// A badge, for exceptions only. Info is an outlined badge.
+pub fn badge(tone: Tone, label: Text): Html { <span class={styles.badgeTone(tone)}>{label}</span> }
+
+/// What a button looks like.
+pub type ButtonKind = Primary | Secondary | Destructive
+
+pub fn buttonStyle(kind: ButtonKind): css.Style {
+  match kind { Primary => styles.primary(), Secondary => styles.button(), Destructive => styles.danger() }
+}
+
+/// A link that looks like a button.
+pub fn linkButton(kind: ButtonKind, href: Text, label: Text): Html { <a class={buttonStyle(kind)} href={href}>{label}</a> }
+
+/// A big (40 px) one.
+pub fn bigLinkButton(kind: ButtonKind, href: Text, label: Text): Html { <a class={css.all([buttonStyle(kind), styles.big()])} href={href}>{label}</a> }
+
+/// A command to copy: one click selects it all (no script).
+pub fn codeBlock(text: Text): Html { <pre class={styles.copy()}><code>{text}</code></pre> }
+
+/// The page's CLI line: the commands that do what the page shows.
+pub fn cli(commands: List<Text>): Html {
+  <p class={styles.cli()}>CLI: {List.map(std.List.indexed(commands), fn(p) => <>{if p.first > 0 { " · " } else { "" }}<code>{p.second}</code></>)}</p>
+}
+
+/// A labelled form field: the label above, the input, help below ("" for none).
+pub fn field(label: Text, input: Html, help: Text): Html {
+  <label class={styles.field()}>{label}{input}{if help == "" { none() } else { <span class={styles.help()}>{help}</span> }}</label>
+}
+
+/// One row of a facts list.
+pub type Fact = { label: Text, value: Text }
+
+/// Label / value rows under hairlines.
+pub fn facts(rows: List<Fact>): Html {
+  <dl class={styles.facts()}>{List.map(rows, fn(r) => <div><dt>{r.label}</dt><dd>{r.value}</dd></div>)}</dl>
+}
+
+/// One row of a list of linked rows: its name, when ("" for none), a description ("" for none).
+pub type Item = { href: Text, name: Text, when: Text, desc: Text, badges: List<Html<Never>> }
+
+pub fn item(href: Text, name: Text, when: Text, desc: Text): Item { Item { href, name, when, desc, badges: [] } }
+
+pub fn items(rows: List<Item>): Html {
+  <div class={styles.items()}>{List.map(rows, fn(r) => <a href={r.href}>
+    <div class={styles.itemTop()}><span class={styles.itemName()}>{r.name}</span>{List.map(r.badges, fn(b) => Html.map(fn(n: Never) => n, b))}{if r.when == "" { none() } else { <span class={styles.itemWhen()}>{r.when}</span> }}</div>
+    {if r.desc == "" { none() } else { <div class={styles.itemDesc()}>{r.desc}</div> }}
+  </a>)}</div>
+}
+
+/// A table: grey head row, hairlines. rows is the <tr> elements.
+pub fn table(heads: List<Text>, rows: Html): Html {
+  <div class={styles.scroll()}><table class={styles.table()}>
+    <thead><tr>{List.map(heads, fn(h) => <th scope="col">{h}</th>)}</tr></thead>
+    <tbody>{rows}</tbody>
+  </table></div>
+}
+
+// ---------- people ----------
+
+pub type AvatarSize = Small | Medium | Large
+
+/// The first letter of a name, upper case.
+pub fn initial(name: Text): Text { if name == "" { "?" } else { Text.upper(Text.substring(name, 0, 1)) } }
+
+/// A round avatar with the name's initial (Large is a rounded square).
+pub fn avatar(name: Text, size: AvatarSize): Html {
+  <span class={match size { Small => styles.avatarSmall(), Medium => styles.avatar(), Large => styles.avatarLarge() }} aria-hidden="true">{initial(name)}</span>
+}
+
+/// A person in a list: avatar, name, and their role on the right.
+pub fn person(name: Text, role: Text): Html {
+  <div class={styles.person()}>{avatar(name, Small)}<span>{name}</span><span class={styles.role()}>{role}</span></div>
+}
+
+/// Who someone or something is, as an icon and a name: a person (human:), an agent (agent:),
+/// an app server (runtime:) or a key (anything else). The full id shows on hover.
+pub fn principal(id: Text): Html {
+  let parts = Text.split(id, ":");
+  let kind = if List.length(parts) > 1 { Option.withDefault(std.List.first(parts), "") } else { "" };
+  let name = if List.length(parts) > 1 { Text.join(std.List.drop(parts, 1), ":") } else { id };
+  let label = if kind == "human" { "person" } else if kind == "agent" { "agent" } else if kind == "runtime" { "app server" } else { "key" };
+  <span class={styles.principal()} title={id}><svg width="14" height="14" viewBox="0 0 16 16" role="img" aria-label={label} fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">{
+    if label == "person" { <><circle cx="8" cy="5.5" r="2.6" /><path d="M3 14c0-2.8 2.2-4.6 5-4.6s5 1.8 5 4.6" /></> }
+    else if label == "agent" { <><rect x="2.5" y="5" width="11" height="8.5" rx="2.2" /><path d="M8 5V2.4M6 9.2v.1M10 9.2v.1" /></> }
+    else if label == "app server" { <><rect x="2.5" y="2.5" width="11" height="4.5" rx="1.2" /><rect x="2.5" y="9" width="11" height="4.5" rx="1.2" /><path d="M5 4.8h.1M5 11.3h.1" /></> }
+    else { <><circle cx="5.2" cy="10.8" r="2.7" /><path d="M7.2 8.8L13.5 2.5M11.2 4.8l1.8 1.8M9.6 6.4l1.4 1.4" /></> }
+  }</svg>{name}</span>
+}
+
+// ---------- times ----------
+
+/// An ISO 8601 time as people read it: "2026-12-19 08:24 UTC".
+pub fn time(iso: Text): Text {
+  if Text.length(iso) < 16 { iso } else { Text.substring(iso, 0, 10) ++ " " ++ Text.substring(iso, 11, 16) ++ " UTC" }
+}
+
+/// Just the day: "2026-12-19".
+pub fn date(iso: Text): Text { if Text.length(iso) < 10 { iso } else { Text.substring(iso, 0, 10) } }
+
+// ---------- versions ----------
+
+fn internal.adjectives(): List<Text> {
+  ["amber", "brisk", "quiet", "calm", "bold", "clear", "dusky", "early", "fair", "gentle", "hazy", "keen",
+   "lively", "mellow", "nimble", "olive", "proud", "rapid", "silver", "steady", "tidy", "vivid", "warm", "young"]
+}
+
+fn internal.nouns(): List<Text> {
+  ["fjord", "heron", "lantern", "meadow", "harbor", "falcon", "willow", "comet", "canyon", "ember", "glacier", "island",
+   "juniper", "kestrel", "lagoon", "maple", "orchard", "pebble", "quarry", "river", "summit", "thicket", "valley", "wren"]
+}
+
+/// Whether a text starts like a versioned content hash: "sh1_..", "sh2_..".
+pub fn isHash(h: Text): Bool {
+  Text.length(h) > 4 && Text.startsWith(h, "sh") && Text.substring(h, 3, 4) == "_" && Text.contains("0123456789", Text.substring(h, 2, 3))
+}
+
+/// A hash's characters after any "shN_" or "#" prefix, lower case.
+pub fn hashBody(hash: Text): Text {
+  let h = Text.lower(hash);
+  if isHash(h) { Text.substring(h, 4, Text.length(h)) } else if Text.startsWith(h, "#") { Text.substring(h, 1, Text.length(h)) } else { h }
+}
+
+fn internal.digit(body: Text, i: Int): Int {
+  let c = if Text.length(body) > i { Text.substring(body, i, i + 1) } else { "0" };
+  Text.length(Option.withDefault(List.get(Text.split("0123456789abcdefghijklmnopqrstuvwxyz", c), 0), ""))
+}
+
+/// A version's word name, picked from its hash ("amber-fjord"). The same hash gets the same
+/// name whatever its prefix (sh1_ or sh2_).
+pub fn versionName(hash: Text): Text {
+  let b = hashBody(hash);
+  let adj = Option.withDefault(List.get(internal.adjectives(), (internal.digit(b, 0) * 37 + internal.digit(b, 1)) % 24), "");
+  let noun = Option.withDefault(List.get(internal.nouns(), (internal.digit(b, 2) * 37 + internal.digit(b, 3)) % 24), "");
+  adj ++ "-" ++ noun
+}
+
+/// The first six characters of a hash.
+pub fn shortHash(hash: Text): Text { let b = hashBody(hash); if Text.length(b) > 6 { Text.substring(b, 0, 6) } else { b } }
+
+/// A codebase version: a swatch and word name picked from its hash, its short hash, the full
+/// hash on hover.
+pub fn version(hash: Text): Html {
+  <span class={styles.version()} title={hash}><span class={styles.swatch(internal.digit(hashBody(hash), 4))} aria-hidden="true"></span><strong>{versionName(hash)}</strong><code>{shortHash(hash)}</code></span>
+}
+
+/// A single definition's version: "v3" and its short hash.
+pub fn defVersion(n: Int, hash: Text): Html {
+  <span class={styles.version()} title={hash}><strong>{"v" ++ Int.toText(n)}</strong><code>{shortHash(hash)}</code></span>
+}
+
+// ---------- figures ----------
+
+/// One line of a terminal figure.
+pub type Line = Command(Text) | Output(Text) | Passed(Text)
+
+/// A terminal window with a caption: commands after a prompt, output in grey, passes ticked.
+pub fn terminal(caption: Text, lines: List<Line>): Html {
+  <figure class={styles.figure()}>
+    <figcaption>{caption}</figcaption>
+    <div class={styles.terminal()}>
+      <div class={styles.dots()} aria-hidden="true"><span></span><span></span><span></span></div>
+      <pre>{List.map(std.List.indexed(lines), fn(p) => <>
+        {if p.first > 0 { "\n" } else { "" }}
+        {match p.second {
+          Command(c) => <><span class={styles.termPrompt()}>$ </span><span class={styles.termCommand()}>{c}</span></>,
+          Passed(c) => <><span class={styles.termOk()}>✓ </span>{c}</>,
+          Output(c) => <span class={styles.termPrompt()}>{c}</span>,
+        }}
+      </>)}</pre>
+    </div>
+  </figure>
+}
+
+// ---------- tests ----------
+
+fn internal.hubBar(me: Option<Me>, query: Text): TopBar {
+  TopBar { brand: "Shadow Hub", logo: mark(), home: "/", search: Some(Search { href: "/search", placeholder: "Search names, types and projects", query }),
+    links: [Link { label: "Docs", href: "/docs" }, Link { label: "Registry", href: "/registry" }], me, signIn: Some(Link { label: "Sign in", href: "/signin" }) }
+}
+
+test theTopBarShowsTheVisitorOrSignIn {
+  let signedIn = Html.render(topBar(internal.hubBar(Some(Me { name: "ada", href: "/account" }), "")));
+  let signedOut = Html.render(topBar(internal.hubBar(None, "")));
+  Text.contains(signedIn, ">ada</span>") && Text.contains(signedIn, "href=\"/account\"") && !Text.contains(signedIn, ">Sign in<") &&
+  Text.contains(signedOut, ">Sign in</a>") && Text.contains(signedOut, "href=\"/signin\"") && !Text.contains(signedOut, "/account") &&
+  Text.contains(signedOut, "href=\"/search\"") && Text.contains(signedOut, ">Docs<") && Text.contains(signedOut, ">Registry<") &&
+  !Text.contains(Html.render(topBar(bar("Bugboard"))), "search")
+}
+
+test thePageCarriesTheWholeSheetAndNoThirdPartyResources {
+  let html = Html.render(page("T", topBar(bar("App")), noHead(), <p>hi</p>));
+  Text.contains(html, "--link: #1f5fae;") && Text.contains(html, "<p>hi</p></main>") && Text.contains(html, "." ++ css.nameOf(styles.primary()) ++ " {") &&
+  !Text.contains(html, "googleapis") && !Text.contains(html, "cdn") && !Text.contains(html, "<script src")
+}
+
+test theSheetHasNoProblems {
+  css.problems(List.concat(List.concat([root(theme())], base(theme())), styles.all())) == []
+}
+
+test everyClassNameIsDistinct {
+  let names = List.map(styles.all(), css.nameOf);
+  List.length(List.dedup(names)) == List.length(names)
+}
+
+test tabsLinkOnlyWhereThereIsAPage {
+  let html = Html.render(crumbs([Link { label: "acme", href: "/acme" }, Link { label: "app", href: "/acme/app" }], "Project", [
+    tab("Overview", "/acme/app", 0, true),
+    Tab { label: "Promotions", href: None, count: 2, current: false },
+  ]));
+  Text.contains(html, "<a href=\"/acme/app\" aria-current=\"page\">Overview</a>") &&
+  Text.contains(html, "<span>Promotions<span class=\"" ++ css.nameOf(styles.count()) ++ "\">2</span></span>") &&
+  Text.contains(html, "<strong><a href=\"/acme/app\">app</a></strong>") && Text.contains(html, "<a href=\"/acme\">acme</a>")
+}
+
+test noticesAndEmptyStatesLeaveOutWhatIsEmpty {
+  let n = Html.render(notice(Success, "Done", ""));
+  let e = Html.render(empty("Nothing yet", "", "shadow hub project create a/b"));
+  Text.contains(n, css.nameOf(styles.tone(Success))) && Text.contains(n, "<strong>Done</strong>") && !Text.contains(n, css.nameOf(styles.noticeBody())) &&
+  Text.contains(e, "<code>shadow hub project create a/b</code>") && !Text.contains(e, css.nameOf(styles.emptyBody())) &&
+  Html.render(cli(["a", "b"])) == "<p class=\"" ++ css.nameOf(styles.cli()) ++ "\">CLI: <code>a</code> · <code>b</code></p>"
+}
+
+test timesReadAsPeopleReadThem {
+  time("2026-12-19T08:24:05.123Z") == "2026-12-19 08:24 UTC" && date("2026-12-19T08:24:05.123Z") == "2026-12-19" && time("") == ""
+}
+
+test versionsGetAStableWordNameAndSwatch {
+  let a = Html.render(version("sh1_e0c00b9160aa"));
+  a == Html.render(version("sh1_e0c00b9160aa")) && Text.contains(a, "title=\"sh1_e0c00b9160aa\"") && Text.contains(a, "<code>e0c00b</code>") &&
+  versionName("e0c00b") != versionName("7a1d03") && versionName("sh2_e0c00b9160aa") == versionName("sh1_e0c00b9160aa") &&
+  isHash("sh2_ab") && !isHash("shx_ab") && !isHash("main") &&
+  Text.contains(Html.render(principal("agent:claude")), "aria-label=\"agent\"") && std.Text.endsWith(Html.render(principal("human:ada")), "</svg>ada</span>")
+}
+
+test theTerminalFigureMarksEachKindOfLine {
+  let html = Html.render(terminal("Ship it", [Command("shadow promote"), Passed("3 tests"), Output("done")]));
+  Text.contains(html, "<figcaption>Ship it</figcaption>") && Text.contains(html, ">shadow promote</span>") && Text.contains(html, "✓ </span>3 tests") && Text.contains(html, ">done</span>")
+}

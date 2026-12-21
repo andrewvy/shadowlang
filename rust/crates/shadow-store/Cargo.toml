@@ -1,0 +1,30 @@
+[package]
+name = "shadow-store"
+description = "Shadowlang object stores: memory, directory, and S3/R2/GCS/Tigris buckets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+url.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd = "0.14.5"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+# The fake bucket shared from shadow-codestore/tests/common/s3.rs.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+regex = "1"
+percent-encoding = "2"

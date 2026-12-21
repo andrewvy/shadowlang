@@ -1,0 +1,4 @@
+[env]
+# The shadow binary runs the evaluator on 64 MiB stacks; tests get 16 MiB, not the 2 MiB default,
+# so deep std code (CBOR, passkeys) does not overflow in debug builds on Windows.
+RUST_MIN_STACK = "16777216"

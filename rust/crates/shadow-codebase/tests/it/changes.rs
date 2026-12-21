@@ -1,0 +1,352 @@
+//! Change sets: changes that commute, callers derived when a set is applied, conflicts held as
+//! values, pick and back-out, and stores written before change sets reading as chained changes.
+
+use shadow_codebase::changes::commute;
+use shadow_codebase::{Codebase, EditRequest, EditResult, Move, NsMap, PatchOp};
+use shadow_core::ast::Def;
+use shadow_lang::core::direct_deps;
+use shadow_store::{MemoryStore, ObjectStore};
+use std::path::Path;
+use std::sync::Arc;
+
+async fn fresh() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    cb
+}
+
+async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str) -> EditResult {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: intent.into(), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap()
+}
+
+async fn ns(cb: &mut Codebase, branch: &str) -> (String, NsMap) {
+    let h = cb.ns_hash_of(branch).await.unwrap();
+    let m = cb.get_ns(&h).await.unwrap();
+    (h, m)
+}
+
+/// The change an edit recorded.
+async fn change_of(cb: &mut Codebase, r: &EditResult) -> String {
+    cb.change_id(r.patch.as_deref().unwrap()).await.unwrap()
+}
+
+async fn heads(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
+    cb.branch_set(&ptr).await.unwrap().heads
+}
+
+/// The hashes a definition refers to directly.
+async fn refs(cb: &mut Codebase, h: &str) -> Vec<String> {
+    let d = cb.get_def(h).await.unwrap();
+    let (t, ty) = direct_deps(&d);
+    t.into_iter().chain(ty).collect()
+}
+
+const BASE: &str = "fn f(): Int { 1 }\nfn g(): Int { 2 }\nfn c(): Int { f() + g() }\nfn k(): Int { 3 }\n";
+
+#[tokio::test]
+async fn an_edit_records_what_was_written_and_derives_the_rest() {
+    let mut cb = fresh().await;
+    let first = edit(&mut cb, "main", BASE, "base").await;
+    let r = edit(&mut cb, "main", "fn f(): Int { 10 }", "ten").await;
+    // The log patch still lists the caller it propagated to...
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Propagate { name, .. } if name == "c")));
+    // ...but the change holds only what was written, and depends on the change that added f.
+    let id = change_of(&mut cb, &r).await;
+    let c = cb.get_change(&id).await.unwrap();
+    assert!(!c.legacy);
+    assert_eq!(c.moves.len(), 1);
+    assert!(matches!(&c.moves[0], Move::Move { name, .. } if name == "f"));
+    assert_eq!(c.deps, vec![change_of(&mut cb, &first).await]);
+    assert_eq!(heads(&mut cb, "main").await, vec![id.clone()]);
+
+    // Applying the set from nothing gives the branch's namespace, derived callers included.
+    let (h, _) = ns(&mut cb, "main").await;
+    let hs = heads(&mut cb, "main").await;
+    let m = cb.materialize(&hs).await.unwrap();
+    assert_eq!(cb.put_ns(&m), h);
+}
+
+#[tokio::test]
+async fn disjoint_changes_give_the_same_namespace_in_every_order() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let edits = [("a", "fn f(): Int { 10 }"), ("b", "fn g(): Int { 20 }"), ("x", "fn x(): Int { k() * 2 }")];
+    let mut ids = vec![];
+    for (b, src) in edits {
+        cb.fork("main", b).await.unwrap();
+        let r = edit(&mut cb, b, src, b).await;
+        ids.push(change_of(&mut cb, &r).await);
+    }
+    for i in 0..ids.len() {
+        for j in 0..ids.len() {
+            if i != j {
+                let (a, b) = (cb.get_change(&ids[i]).await.unwrap(), cb.get_change(&ids[j]).await.unwrap());
+                assert!(commute(&a, &b), "{i} and {j} touch different names");
+            }
+        }
+    }
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let mut results = vec![];
+    for (n, order) in orders.iter().enumerate() {
+        let b = format!("perm{n}");
+        cb.fork("main", &b).await.unwrap();
+        for &i in order {
+            let r = cb.pick(&ids[i], &b, "human:me").await.unwrap();
+            assert!(!r.noop);
+            assert!(cb.held(&b).await.unwrap().is_empty());
+        }
+        results.push(ns(&mut cb, &b).await.0);
+    }
+    assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+    // ...and the same as applying the whole set from nothing.
+    let hs = heads(&mut cb, "perm0").await;
+    let m = cb.materialize(&hs).await.unwrap();
+    assert_eq!(cb.put_ns(&m), results[0]);
+    // The shared caller calls both new versions.
+    let (_, m) = ns(&mut cb, "perm3").await;
+    let c = refs(&mut cb, &m["c"]).await;
+    assert!(c.contains(&m["f"]) && c.contains(&m["g"]), "c calls the new f and the new g");
+}
+
+#[tokio::test]
+async fn two_edits_sharing_a_caller_merge_cleanly() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "feature").await.unwrap();
+    edit(&mut cb, "main", "fn f(): Int { 10 }", "main edits f").await;
+    edit(&mut cb, "feature", "fn g(): Int { 20 }", "feature edits g").await;
+    // Both sides re-hashed c; before change sets this was a conflict on c.
+    let r = cb.merge("feature", "main", "human:me").await.unwrap();
+    assert!(!r.noop);
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Replace { name, .. } if name == "g")));
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Propagate { name, .. } if name == "c")), "{:?}", r.ops);
+    assert!(cb.held("main").await.unwrap().is_empty());
+    let (h, m) = ns(&mut cb, "main").await;
+    let c = refs(&mut cb, &m["c"]).await;
+    assert!(c.contains(&m["f"]) && c.contains(&m["g"]));
+    // Merging the other way round gives the same namespace.
+    cb.merge("main", "feature", "human:me").await.unwrap();
+    assert_eq!(ns(&mut cb, "feature").await.0, h);
+    // Nothing left to bring.
+    assert!(cb.merge("feature", "main", "human:me").await.unwrap().noop);
+}
+
+#[tokio::test]
+async fn a_same_name_edit_is_held_until_a_change_resolves_it() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "a").await.unwrap();
+    cb.fork("main", "b").await.unwrap();
+    let ra = edit(&mut cb, "a", "fn f(): Int { 10 }", "f is ten").await;
+    let rb = edit(&mut cb, "b", "fn f(): Int { 20 }", "f is twenty").await;
+    let (ida, idb) = (change_of(&mut cb, &ra).await, change_of(&mut cb, &rb).await);
+    assert!(!commute(&cb.get_change(&ida).await.unwrap(), &cb.get_change(&idb).await.unwrap()));
+    edit(&mut cb, "b", "fn k(): Int { 30 }", "k is thirty").await;
+
+    cb.merge("a", "main", "human:me").await.unwrap();
+    let r = cb.merge("b", "main", "human:me").await.unwrap();
+    assert!(!r.noop, "the merge goes through");
+    let held = cb.held("main").await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].name, "f");
+    let cands: Vec<&str> = held[0].candidates.iter().map(|c| c.change.as_str()).collect();
+    let (ca, cb_) = (cb.get_change(&ida).await.unwrap(), cb.get_change(&idb).await.unwrap());
+    let mut first = [(ca.time.clone(), ida.as_str()), (cb_.time.clone(), idb.as_str())];
+    first.sort();
+    assert_eq!(cands, first.iter().map(|x| x.1).collect::<Vec<_>>(), "made first (then lower id), held first");
+    // The namespace holds the first candidate; the rest of b arrived.
+    let (_, m) = ns(&mut cb, "main").await;
+    assert_eq!(Some(&m["f"]), held[0].candidates[0].hash.as_ref());
+    let (_, mb) = ns(&mut cb, "b").await;
+    assert_eq!(m["k"], mb["k"]);
+    // Merging in the other order holds the same conflict and gives the same namespace.
+    cb.fork("b", "b2").await.unwrap();
+    cb.merge("a", "b2", "human:me").await.unwrap();
+    assert_eq!(cb.held("b2").await.unwrap(), held);
+    assert_eq!(ns(&mut cb, "b2").await.0, ns(&mut cb, "main").await.0);
+
+    // A change that touches the name depends on both candidates and clears the conflict.
+    let fix = edit(&mut cb, "main", "fn f(): Int { 15 }", "settle on fifteen").await;
+    let idf = change_of(&mut cb, &fix).await;
+    let c = cb.get_change(&idf).await.unwrap();
+    assert!(c.deps.contains(&ida) && c.deps.contains(&idb), "{:?}", c.deps);
+    assert!(cb.held("main").await.unwrap().is_empty());
+    // The resolution travels: merged into b2, it clears the conflict there too.
+    cb.merge("main", "b2", "human:me").await.unwrap();
+    assert!(cb.held("b2").await.unwrap().is_empty());
+    assert_eq!(ns(&mut cb, "b2").await.0, ns(&mut cb, "main").await.0);
+}
+
+#[tokio::test]
+async fn pick_brings_dependencies_and_back_out_respects_them() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let (before, _) = ns(&mut cb, "main").await;
+    cb.fork("main", "dev").await.unwrap();
+    let ra = edit(&mut cb, "dev", "fn helper(): Int { 7 }", "helper").await;
+    let rb = edit(&mut cb, "dev", "fn user(): Int { helper() + k() }", "user").await;
+    let (ida, idb) = (change_of(&mut cb, &ra).await, change_of(&mut cb, &rb).await);
+    assert!(cb.get_change(&idb).await.unwrap().deps.contains(&ida), "user uses helper");
+
+    // A change cannot sit in a set without what it depends on: picking user brings helper.
+    let r = cb.pick(&idb, "main", "human:me").await.unwrap();
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Add { name, .. } if name == "helper")));
+    let (_, m) = ns(&mut cb, "main").await;
+    let (_, md) = ns(&mut cb, "dev").await;
+    assert_eq!(m["user"], md["user"]);
+    let list = cb.changes("main", 50).await.unwrap();
+    let listed: Vec<&str> = list.changes.iter().map(|c| c.id.as_str()).collect();
+    assert!(listed.contains(&ida.as_str()) && listed.contains(&idb.as_str()));
+    // A short id works too.
+    assert!(cb.pick(&shadow_core::short_hash(&idb), "main", "human:me").await.unwrap().noop);
+
+    // Backing out helper alone would leave user without it.
+    let e = cb.back_out(&ida, "main", false, "human:me").await.unwrap_err();
+    assert_eq!(e.code, "dependents");
+    assert!(e.message().contains("user"), "{}", e.message());
+    cb.back_out(&ida, "main", true, "human:me").await.unwrap();
+    assert_eq!(ns(&mut cb, "main").await.0, before);
+}
+
+#[tokio::test]
+async fn backing_out_one_change_keeps_later_work() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "only").await.unwrap();
+    edit(&mut cb, "main", "fn f(): Int { 10 }", "f").await;
+    let rg = edit(&mut cb, "main", "fn g(): Int { 20 }", "g").await;
+    edit(&mut cb, "main", "fn x(): Int { k() }", "x").await;
+    let idg = change_of(&mut cb, &rg).await;
+    let r = cb.back_out(&idg, "main", false, "human:me").await.unwrap();
+    assert!(r.ops.iter().any(|o| matches!(o, PatchOp::Replace { name, .. } if name == "g")));
+    let (h, m) = ns(&mut cb, "main").await;
+    assert!(m.contains_key("x"));
+    // The same as making only the other two edits.
+    edit(&mut cb, "only", "fn f(): Int { 10 }", "f").await;
+    edit(&mut cb, "only", "fn x(): Int { k() }", "x").await;
+    assert_eq!(ns(&mut cb, "only").await.0, h);
+    assert!(!heads(&mut cb, "main").await.contains(&idg));
+    assert_eq!(cb.back_out(&idg, "main", false, "human:me").await.unwrap_err().code, "missing");
+    // And applying what is left from nothing agrees.
+    let hs = heads(&mut cb, "main").await;
+    let m2 = cb.materialize(&hs).await.unwrap();
+    assert_eq!(cb.put_ns(&m2), h);
+}
+
+#[tokio::test]
+async fn types_and_their_users_are_derived_too() {
+    let mut cb = fresh().await;
+    edit(
+        &mut cb,
+        "main",
+        "type P = { x: Int }\nfn mk(): P { P { x: 1 } }\nfn get(p: P): Int { p.x }\nfn use(): Int { get(mk()) }\nfn k(): Int { 3 }\n",
+        "base",
+    )
+    .await;
+    cb.fork("main", "t").await.unwrap();
+    edit(&mut cb, "t", "type P = { x: Int, y: Int }\nfn mk(): P { P { x: 1, y: 2 } }", "P gets y").await;
+    edit(&mut cb, "main", "fn k(): Int { 4 }", "k").await;
+    cb.merge("t", "main", "human:me").await.unwrap();
+    let (h, m) = ns(&mut cb, "main").await;
+    let (_, mt) = ns(&mut cb, "t").await;
+    assert_eq!(m["get"], mt["get"], "get was derived against the new P on both");
+    let hs = heads(&mut cb, "main").await;
+    let m2 = cb.materialize(&hs).await.unwrap();
+    assert_eq!(cb.put_ns(&m2), h);
+    assert!(matches!(&*cb.get_def(&m["P"]).await.unwrap(), Def::Type(_)));
+}
+
+/// A store from the frozen corpus, written before change sets.
+async fn tutorial() -> Codebase {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/stores/tutorial");
+    let store = MemoryStore::new();
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else {
+                let key = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((key, std::fs::read_to_string(&p).unwrap()));
+            }
+        }
+    }
+    let mut files = vec![];
+    walk(&root, &root, &mut files);
+    for (k, b) in files {
+        if k.starts_with("refs/") {
+            store.put_if_match(&k, &b, None).await.unwrap();
+        } else {
+            store.put_if_absent(&k, &b).await.unwrap();
+        }
+    }
+    Codebase::new(Arc::new(store))
+}
+
+const TUTORIAL_NS: &str = "sh1_764b7f939a9fe2b2dbf9fa5f021230b9";
+
+#[tokio::test]
+async fn a_store_from_before_change_sets_reads_as_chained_changes() {
+    let mut cb = tutorial().await;
+    let (h, m) = ns(&mut cb, "main").await;
+    assert_eq!(h, TUTORIAL_NS);
+    cb.load_ns(&m).await.unwrap();
+    let (ptr, _) = cb.get_branch("main").await.unwrap().unwrap();
+    let set = cb.branch_set(&ptr).await.unwrap();
+    assert_eq!(set.heads, vec![ptr.head.clone().unwrap()]);
+    let g = cb.explore(&set.heads).await.unwrap();
+    assert_eq!(g.nodes.len(), 16);
+    let order = g.order(&g.closure(&set.heads));
+    assert!(g.nodes.values().all(|c| c.legacy && c.deps.len() <= 1), "a chain");
+    assert!(order.windows(2).all(|w| g.nodes[&w[1]].deps == vec![w[0].clone()]), "each depends on the one before");
+    let list = cb.changes("main", 5).await.unwrap();
+    assert_eq!(list.changes.len(), 5);
+    assert!(list.more);
+    assert_eq!(list.changes[0].id, set.heads[0]);
+
+    // New work on top, merged and backed out again, leaves every hash as it was.
+    cb.fork("main", "feature").await.unwrap();
+    let r = edit(&mut cb, "feature", "fn tutorial.extra(): Int { 41 + 1 }", "extra").await;
+    let id = change_of(&mut cb, &r).await;
+    assert_eq!(cb.get_change(&id).await.unwrap().deps, set.heads, "depends on the chain it was made on");
+    cb.merge("feature", "main", "human:me").await.unwrap();
+    let (_, m2) = ns(&mut cb, "main").await;
+    for (n, h) in &m {
+        assert_eq!(m2.get(n), Some(h), "{n} keeps its hash");
+    }
+    assert!(m2.contains_key("tutorial.extra"));
+    cb.back_out(&id, "main", false, "human:me").await.unwrap();
+    assert_eq!(ns(&mut cb, "main").await.0, TUTORIAL_NS);
+    // The log still reads the old patches.
+    assert!(cb.log("main", 100).await.unwrap().len() >= 18);
+}
+
+#[tokio::test]
+async fn a_legacy_patch_written_over_a_set_joins_it() {
+    // A build without change sets writes a patch with no `set` over one that has it.
+    let mut cb = fresh().await;
+    let r1 = edit(&mut cb, "main", BASE, "base").await;
+    let (ptr, etag) = cb.get_branch("main").await.unwrap().unwrap();
+    let (_, m) = ns(&mut cb, "main").await;
+    let r = cb.compute_edit(&m, &EditRequest { source: Some("fn k(): Int { 9 }".into()), ..Default::default() }).await.unwrap();
+    let result = cb.put_ns(&r.ns);
+    cb.flush().await.unwrap();
+    let old = serde_json::json!({ "v": 1, "base": ptr.ns, "result": result, "parent": ptr.head, "author": "agent:old", "intent": "old build", "time": "2026-12-19T00:00:00.000Z", "ops": r.ops, "todos": [], "holes": [] });
+    let ph = shadow_core::hash_of(&old);
+    cb.store.put_if_absent(&format!("patches/{ph}"), &old.to_string()).await.unwrap();
+    let next = serde_json::json!({ "v": 1, "ns": result, "head": ph, "seq": ptr.seq + 1 });
+    cb.store.put_if_match("refs/ns/main", &next.to_string(), Some(&etag)).await.unwrap().unwrap();
+
+    let first = change_of(&mut cb, &r1).await;
+    let c = cb.get_change(&ph).await.unwrap();
+    assert!(c.legacy);
+    assert_eq!(c.deps, vec![first.clone()]);
+    let r3 = edit(&mut cb, "main", "fn k(): Int { 10 }", "k again").await;
+    let id3 = change_of(&mut cb, &r3).await;
+    assert_eq!(cb.get_change(&id3).await.unwrap().deps, vec![ph.clone()]);
+    let hs = heads(&mut cb, "main").await;
+    let m3 = cb.materialize(&hs).await.unwrap();
+    assert_eq!(cb.put_ns(&m3), ns(&mut cb, "main").await.0);
+}

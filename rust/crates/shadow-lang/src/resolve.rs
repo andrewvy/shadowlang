@@ -1,0 +1,1866 @@
+//! Name resolution: surface AST -> hash-linked core AST.
+//!
+//! Locals become de Bruijn indices, top-level names become hashes (or "bref"
+//! placeholders for definitions in the same patch), and builtins stay builtins.
+//! After this step names are gone from the code itself; they live only in
+//! namespaces. Core nodes carry their source spans beside them (never hashed),
+//! for the typechecker's diagnostics.
+
+use crate::core::{builtin, builtin_ctor, builtin_typedef, eff_param, effect_info, is_builtin_type, local_eff, normalize_origin, tables, wrappable_ops};
+use crate::parser::parse_type;
+use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl};
+use serde_json::{Map, Value, json};
+use shadow_core::ast::{
+    Case, DeclSpans, Expr, ExprKind, HandleClause, HandleState, Impl, Label, NodeSpan, Param, Pat, TParam, TermDef, TermLabels, Type, TypeDef,
+};
+use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError, Span};
+use shadow_core::hash::utf16_cmp;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
+pub type RResult<T> = Result<T, Box<ShadowError>>;
+
+/// What a patch can see: its namespace plus the definitions it declares.
+pub trait NameCtx {
+    /// A term name visible to this patch: a hash in the namespace, or a pending definition.
+    fn term(&self, name: &str) -> Option<Expr>;
+    /// A type name -> type hash.
+    fn type_(&self, name: &str) -> Option<String>;
+    /// All constructors with this name (bare "Circle" or qualified "Shape.Circle"): (type, ctor).
+    fn ctors(&self, name: &str) -> Vec<(String, String)>;
+    /// Every visible name, for "did you mean" suggestions.
+    fn all_names(&self) -> Vec<String>;
+    /// How many type parameters a user type takes.
+    fn type_arity(&self, _h: &str) -> Option<usize> {
+        None
+    }
+    /// The declaration of a type (or trait) hash in scope.
+    fn type_def(&self, _h: &str) -> Option<TypeDef> {
+        None
+    }
+    /// The full names a name could mean when the file's imports make it ambiguous (a builtin is
+    /// listed as `builtin.<name>`), or None when it means one thing or nothing.
+    fn ambiguous(&self, _name: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// Is this name a pinned library's alias (`std`)? A library is not a value, so `std.x` where
+    /// std has no `x` is an unknown name, not field `x` of the library.
+    fn is_library(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// S0913: a short name that a `use` line makes mean two things.
+fn ambiguous_err(ctx: &dyn NameCtx, name: &str, pos: Pos) -> Option<Box<ShadowError>> {
+    let cands = ctx.ambiguous(name)?;
+    let span = Span::new(pos, Pos::new(pos.line, pos.col + jlen(name)));
+    Some(rerr(
+        format!("`{name}` is ambiguous: it could be {}", cands.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" or ")),
+        pos,
+        DiagParts::default()
+            .id("S0913")
+            .span(span)
+            .label("this file's imports give this name two meanings")
+            .help(cands.iter().map(|c| Help::fix(format!("write `{c}`"), vec![Edit { span, text: c.clone() }], Applicability::Maybe)).collect()),
+    ))
+}
+
+// ---------- small helpers ----------
+
+/// Length in UTF-16 code units, as JavaScript counts columns.
+pub fn jlen(s: &str) -> u32 {
+    s.encode_utf16().count() as u32
+}
+
+pub fn js_cmp(a: &str, b: &str) -> Ordering {
+    utf16_cmp(a, b)
+}
+
+fn err(code: &str, msg: impl Into<String>, pos: Option<Pos>, detail: Map<String, Value>, parts: DiagParts) -> Box<ShadowError> {
+    Box::new(ShadowError::new(code, msg, pos, detail, parts))
+}
+
+fn rerr(msg: impl Into<String>, pos: Pos, parts: DiagParts) -> Box<ShadowError> {
+    err("resolve", msg, Some(pos), Map::new(), parts)
+}
+
+fn detail(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+fn sp(e: &SExpr) -> Span {
+    Span { start: e.start.unwrap_or(e.pos), end: e.end }
+}
+
+fn name_span(p: Option<Pos>, name: &str) -> Option<Span> {
+    p.map(|p| Span::new(p, Pos::new(p.line, p.col + jlen(name))))
+}
+
+fn st_span(t: &SType) -> Span {
+    Span { start: t.pos(), end: t.end() }
+}
+
+fn node(start: Pos, end: Option<Pos>) -> NodeSpan {
+    NodeSpan { start, end, ..Default::default() }
+}
+
+fn with_span(mut e: Expr, s: NodeSpan) -> Expr {
+    e.span = Some(Arc::new(s));
+    e
+}
+
+fn tick_list(xs: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    xs.into_iter().map(|x| format!("`{}`", x.as_ref())).collect::<Vec<_>>().join(", ")
+}
+
+fn starts_lower(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+}
+
+fn starts_upper(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+}
+
+/// `^([A-Z][A-Za-z]*)<(.*)>$`: an indexed effect such as `Db<links>`.
+fn indexed(e: &str) -> Option<(&str, &str)> {
+    if !starts_upper(e) || !e.ends_with('>') {
+        return None;
+    }
+    let lt = e.find('<')?;
+    if !e[..lt].bytes().all(|b| b.is_ascii_alphabetic()) || e[..lt].contains('\n') {
+        return None;
+    }
+    let inner = &e[lt + 1..e.len() - 1];
+    if lt + 1 > e.len() - 1 || inner.contains('\n') {
+        return None;
+    }
+    Some((&e[..lt], inner))
+}
+
+fn is_effect_name(name: &str) -> bool {
+    crate::core::effect_info(name).is_some() && !name.contains('<')
+}
+
+/// Values from other languages that look like names: (use instead, why).
+fn foreign_value(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "True" => ("true", "booleans are lowercase"),
+        "False" => ("false", "booleans are lowercase"),
+        "nil" => ("None", "absent values are `None` in an `Option<T>`"),
+        "self" | "this" => ("", "there are no methods; pass the record as a parameter"),
+        _ => return None,
+    })
+}
+
+fn edit_distance(a: &[u16], b: &[u16]) -> usize {
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    d[0] = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Up to three close matches for a name, best first.
+pub fn suggest(name: &str, candidates: &[String]) -> Vec<String> {
+    let lower: Vec<u16> = name.to_lowercase().encode_utf16().collect();
+    let mut scored: Vec<(f64, &String)> = candidates
+        .iter()
+        .map(|c| {
+            let cl = c.to_lowercase();
+            let last: Vec<u16> = cl.rsplit('.').next().unwrap_or("").encode_utf16().collect();
+            let cl: Vec<u16> = cl.encode_utf16().collect();
+            let score = (edit_distance(&lower, &cl) as f64).min(edit_distance(&lower, &last) as f64 + 0.5);
+            (score, c)
+        })
+        .collect();
+    let limit = 2f64.max(jlen(name) as f64 / 3.0);
+    scored.retain(|(s, _)| *s <= limit);
+    scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    scored.into_iter().take(3).map(|(_, c)| c.clone()).collect()
+}
+
+fn lit_value(v: &LitV) -> Value {
+    match v {
+        LitV::Num(n) => serde_json::to_value(n).expect("number"),
+        LitV::Text(t) => Value::String(t.clone()),
+        LitV::Bool(b) => Value::Bool(*b),
+    }
+}
+
+fn binop_name(op: &str) -> String {
+    op.to_string()
+}
+
+fn sort_by_name<T>(v: &mut [(String, T)]) {
+    v.sort_by(|a, b| js_cmp(&a.0, &b.0));
+}
+
+// ---------- traits and effects ----------
+
+/// A trait's declaration by key: a user trait's hash or a builtin name.
+fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<TypeDef> {
+    match builtin_typedef(key) {
+        Some(td) => Some(td.clone()),
+        None => ctx.type_def(key),
+    }
+}
+
+/// The key of the trait with this name, or None if the name is not a trait.
+fn trait_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
+    if let Some(h) = ctx.type_(name) {
+        return trait_def_of(ctx, &h).filter(|t| t.trait_).map(|_| h);
+    }
+    builtin_typedef(name).filter(|t| t.trait_).map(|_| name.to_string())
+}
+
+/// Resolve a trait name, or fail with S0320.
+fn trait_key(ctx: &dyn NameCtx, name: &str, pos: Pos) -> RResult<String> {
+    if let Some(k) = trait_key_of(ctx, name) {
+        return Ok(k);
+    }
+    let mut traits: Vec<String> = ctx.all_names().into_iter().filter(|n| trait_key_of(ctx, n).is_some()).collect();
+    traits.extend(tables().typedefs.iter().filter(|(_, t)| t.trait_).map(|(n, _)| n.clone()));
+    let s = suggest(name, &traits);
+    let is_type = ctx.type_(name).is_some() || builtin_typedef(name).is_some() || is_builtin_type(name);
+    let span = name_span(Some(pos), name).expect("span");
+    Err(err(
+        "resolve",
+        if is_type { format!("`{name}` is a type, not a trait") } else { format!("unknown trait `{name}`") },
+        Some(pos),
+        detail(&[("name", json!(name))]),
+        DiagParts::default()
+            .id("S0320")
+            .span(span)
+            .label(if is_type { "a type, not a trait" } else { "not found on this branch" })
+            .help(if s.is_empty() {
+                vec![]
+            } else {
+                vec![Help::fix(format!("a trait with a similar name exists: `{}`", s[0]), vec![Edit { span, text: s[0].clone() }], Applicability::Maybe)]
+            })
+            .notes(vec![format!("traits on this branch: {}", tick_list(&traits))]),
+    ))
+}
+
+/// A local effect's declaration by key: a user effect's hash or a builtin name (Fail).
+pub fn effect_def_of(ctx: &dyn NameCtx, h: &str) -> Option<TypeDef> {
+    let td = match builtin_typedef(h) {
+        Some(t) => Some(t.clone()),
+        None => ctx.type_def(h),
+    };
+    td.filter(|t| t.effect)
+}
+
+/// The key of the local effect with this name, or None.
+fn effect_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
+    let h = ctx.type_(name).or_else(|| builtin_typedef(name).map(|_| name.to_string()))?;
+    effect_def_of(ctx, &h).map(|_| h)
+}
+
+/// Canonical order of an effect set: granted effects by name, then parameters by position.
+pub fn sort_effects(eff: &mut [String]) {
+    eff.sort_by(|a, b| {
+        let pa = a.starts_with('$') || a.starts_with('?');
+        let pb = b.starts_with('$') || b.starts_with('?');
+        if pa != pb {
+            return if pa { Ordering::Greater } else { Ordering::Less };
+        }
+        js_cmp(a, b)
+    });
+}
+
+fn dedup_keep_order(v: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    v.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+
+/// The resolver for one declaration: the context, and the type parameters in scope.
+pub struct Resolver<'a> {
+    ctx: &'a dyn NameCtx,
+    /// Type parameters of the definition being resolved, for annotations inside its body.
+    pub tnames: Vec<String>,
+    /// True while resolving an operation clause's body, where `resume` is allowed.
+    in_clause: bool,
+}
+
+/// The type being declared, for self-references: its name and arity.
+type SelfTy<'s> = Option<(&'s str, usize)>;
+
+/// Resolve a written type. `params` are the type parameters in scope; they become
+/// `param` types by position, and lowercase names in effect sets become effect parameters.
+pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[String]) -> RResult<Type> {
+    let (name, args, pos) = match st {
+        SType::Fn { params: ps, ret, effects, pos, .. } => {
+            return Ok(Type::Fn {
+                params: ps.iter().map(|p| resolve_type(p, ctx, self_ty, params)).collect::<RResult<_>>()?,
+                ret: Box::new(resolve_type(ret, ctx, self_ty, params)?),
+                eff: resolve_effects(effects, params, *pos, Some(st), Some(ctx))?,
+            });
+        }
+        SType::Name { name, args, pos, .. } => (name.as_str(), args, *pos),
+    };
+    if let Some(pi) = params.iter().position(|p| p == name) {
+        if !args.is_empty() {
+            return Err(rerr(
+                format!("type parameter `{name}` takes no type arguments"),
+                pos,
+                DiagParts::default()
+                    .id("S0311")
+                    .span(st_span(st))
+                    .label("a type parameter stands for a whole type")
+                    .note("higher-kinded type parameters (a parameter applied to arguments, as in `f<a>`) are not supported"),
+            ));
+        }
+        return Ok(Type::Param { i: pi as u32 });
+    }
+    let arity = |n: usize| -> RResult<()> {
+        if args.len() != n {
+            return Err(rerr(
+                format!("`{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()),
+                pos,
+                DiagParts::default().id("S0302").span(st_span(st)).label(if n > 0 { format!("write `{name}<T>`") } else { "no type arguments here".into() }),
+            ));
+        }
+        Ok(())
+    };
+    let resolve_args = || args.iter().map(|a| resolve_type(a, ctx, self_ty, params)).collect::<RResult<Vec<_>>>();
+    if name == "Never" && args.is_empty() && ctx.type_("Never").is_none() {
+        return Ok(Type::Never);
+    }
+    // Bare `Html` / `Attribute` outside a function's signature: markup with no events.
+    if MSG_TYPES.contains(&name) && args.is_empty() && ctx.type_(name).is_none() {
+        return Ok(Type::Named { h: name.to_string(), args: Some(vec![Type::Never]) });
+    }
+    // Bare `Router` / `Route`: routes that need no guard's value, `Router<Unit>`.
+    if CTX_TYPES.contains(&name) && args.is_empty() && ctx.type_(name).is_none() {
+        return Ok(Type::Named { h: name.to_string(), args: Some(vec![Type::Unit]) });
+    }
+    if is_builtin_type(name) {
+        if name == "List" || name == "Option" {
+            arity(1)?;
+            let a = Box::new(resolve_type(&args[0], ctx, self_ty, params)?);
+            return Ok(if name == "List" { Type::List { a } } else { Type::Option { a } });
+        }
+        arity(0)?;
+        return Ok(match name {
+            "Int" => Type::Int,
+            "Text" => Type::Text,
+            "Bool" => Type::Bool,
+            "Unit" => Type::Unit,
+            "Request" => Type::Request,
+            "Response" => Type::Response,
+            _ => Type::Json,
+        });
+    }
+    if let Some((self_name, self_params)) = self_ty
+        && name == self_name
+    {
+        arity(self_params)?;
+        return Ok(if args.is_empty() { Type::SelfRef { args: None } } else { Type::SelfRef { args: Some(resolve_args()?) } });
+    }
+    if let Some(e) = ambiguous_err(ctx, name, pos) {
+        return Err(e);
+    }
+    let h = ctx.type_(name).or_else(|| builtin_typedef(name).map(|_| name.to_string()));
+    if let Some(h) = &h {
+        if effect_def_of(ctx, h).is_some() {
+            return Err(err(
+                "resolve",
+                format!("`{name}` is an effect, not a type"),
+                Some(pos),
+                detail(&[("name", json!(name))]),
+                DiagParts::default()
+                    .id("S0330")
+                    .span(st_span(st))
+                    .label("an effect goes in `/ {..}`")
+                    .note("a function that may perform it says so after its return type, as in `fn parse(t: Text): Int / {Fail<Text>}`"),
+            ));
+        }
+        let n = match builtin_typedef(h) {
+            Some(td) => td.params.as_ref().map_or(0, |p| p.len()),
+            None => ctx.type_arity(h).unwrap_or(0),
+        };
+        arity(n)?;
+        return Ok(if args.is_empty() { Type::Named { h: h.clone(), args: None } } else { Type::Named { h: h.clone(), args: Some(resolve_args()?) } });
+    }
+    let mut cands: Vec<String> = ctx.all_names().into_iter().filter(|n| ctx.type_(n).is_some()).collect();
+    cands.extend(tables().builtin_types.iter().cloned());
+    let close = suggest(name, &cands);
+    if starts_lower(name) && !name.contains('.') && close.is_empty() {
+        return Err(err(
+            "resolve",
+            format!("unknown type parameter `{name}`"),
+            Some(pos),
+            detail(&[("name", json!(name))]),
+            DiagParts::default()
+                .id("S0311")
+                .span(st_span(st))
+                .label("not declared")
+                .note("lowercase type names are type parameters; declare them after the function name, as in `fn first<a>(xs: List<a>): Option<a>`"),
+        ));
+    }
+    arity(0)?;
+    let s = close;
+    Err(err(
+        "resolve",
+        format!("unknown type `{name}`"),
+        Some(pos),
+        detail(&[("name", json!(name)), ("suggestions", json!(s))]),
+        DiagParts::default()
+            .id("S0202")
+            .span(st_span(st))
+            .label("not found on this branch")
+            .help(if !s.is_empty() {
+                vec![Help::fix(
+                    format!("a type with a similar name exists: `{}`", s[0]),
+                    vec![Edit { span: st_span(st), text: s[0].clone() }],
+                    Applicability::Maybe,
+                )]
+            } else {
+                vec![Help::msg(format!("declare it in the same patch: `type {name} = {{ field: Text }}`"))]
+            })
+            .notes(if s.len() > 1 { vec![format!("other close matches: {}", s[1..].join(", "))] } else { vec![] }),
+    ))
+}
+
+/// Type arguments for a local effect, checked against its arity.
+fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &[String], pos: Pos, optional: bool) -> RResult<Option<Vec<Type>>> {
+    let n = effect_def_of(ctx, h).and_then(|t| t.params).map_or(0, |p| p.len());
+    if optional && args.is_empty() {
+        return Ok(None);
+    }
+    if args.len() != n {
+        return Err(rerr(
+            format!("effect `{name}` takes {n} type argument{}, found {}", if n == 1 { "" } else { "s" }, args.len()),
+            pos,
+            DiagParts::default().id("S0302").label(if n > 0 {
+                format!("write `{name}<{}>`", vec!["T"; n].join(", "))
+            } else {
+                "no type arguments here".into()
+            }),
+        ));
+    }
+    Ok(Some(args.iter().map(|a| resolve_type(a, ctx, None, params)).collect::<RResult<_>>()?))
+}
+
+/// Effect names as written: granted effects stay names, lowercase names are effect
+/// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms.
+fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&SType>, ctx: Option<&dyn NameCtx>) -> RResult<Vec<String>> {
+    let mut out = Vec::new();
+    for e in effects {
+        if let Some((base, arg)) = indexed(e)
+            && is_effect_name(base)
+        {
+            out.push(indexed_effect(base, arg, pos, at, ctx)?);
+            continue;
+        }
+        let local_named = ctx.is_some_and(|c| crate::core::effect_info(e).is_none() && !starts_lower(e) && effect_key_of(c, e).is_some());
+        if e.contains('<') || local_named {
+            let st = parse_type(e)?;
+            let SType::Name { name, args, .. } = &st else { unreachable!("effect parses as a name") };
+            let h = ctx.and_then(|c| effect_key_of(c, name));
+            let (Some(c), Some(h)) = (ctx, h) else {
+                return Err(err(
+                    "resolve",
+                    format!("unknown effect `{name}`"),
+                    Some(pos),
+                    detail(&[("name", json!(name))]),
+                    DiagParts { span: at.map(st_span), ..Default::default() }
+                        .id("S0402")
+                        .label("not a local effect")
+                        .note("only local effects (declared with `effect Name<a> { ... }`, or the builtin `Fail<e>`) take type arguments"),
+                ));
+            };
+            let a = effect_args(c, &h, name, args, params, pos, false)?;
+            out.push(local_eff(&h, a.as_deref()));
+            continue;
+        }
+        if starts_lower(e) {
+            let Some(i) = params.iter().position(|p| p == e) else {
+                return Err(err(
+                    "resolve",
+                    format!("unknown effect parameter `{e}`"),
+                    Some(pos),
+                    detail(&[("name", json!(e))]),
+                    DiagParts { span: at.map(st_span), ..Default::default() }
+                        .id("S0311")
+                        .label("not declared")
+                        .note("lowercase names in an effect set are effect parameters; declare them after the function name, as in `fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e}`"),
+                ));
+            };
+            out.push(eff_param(i));
+            continue;
+        }
+        out.push(e.clone());
+    }
+    let mut out = dedup_keep_order(out);
+    sort_effects(&mut out);
+    Ok(out)
+}
+
+/// A granted effect narrowed to one target: `Db<links>` names a table, `Http<stripe>` an origin.
+fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<&SType>, ctx: Option<&dyn NameCtx>) -> RResult<String> {
+    let fail = |msg: String, label: &str, notes: Vec<String>| -> Box<ShadowError> {
+        rerr(msg, pos, DiagParts { span: at.map(st_span), ..Default::default() }.id("S0405").label(label).notes(notes))
+    };
+    if base == "Db" {
+        let ok = arg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+        if !ok {
+            return Err(fail(format!("`Db<{arg}>` does not name a table"), "write `Db<tableName>`", vec![]));
+        }
+        return Ok(format!("Db<{arg}>"));
+    }
+    if base == "Http" || base == "Net" {
+        let h = if arg.starts_with('"') { None } else { ctx.and_then(|c| c.type_(arg)) };
+        let ok = match (&h, ctx) {
+            (Some(h), Some(c)) => c.type_def(h).is_some_and(|t| t.origin.is_some()),
+            _ => false,
+        };
+        if !ok {
+            return Err(fail(
+                format!("`{arg}` is not an origin declaration"),
+                "declare it with `origin name = \"https://...\"` and write `Http<name>`",
+                vec![],
+            ));
+        }
+        return Ok(format!("{base}<{}>", h.unwrap()));
+    }
+    Err(fail(
+        format!("`{base}` cannot be narrowed to one target"),
+        "only `Db<table>`, `Http<origin>` and `Net<origin>` take a target",
+        vec!["write the bare effect, as in `/ {Clock}`".into()],
+    ))
+}
+
+/// Which declared parameters are effect parameters: those written inside an effect set. Bounds become trait keys.
+fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Option<&dyn NameCtx>) -> RResult<Vec<TParam>> {
+    let mut eff_names: HashSet<String> = HashSet::new();
+    let mut type_names: HashSet<String> = HashSet::new();
+    fn add_eff(e: &str, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) -> RResult<()> {
+        // A local effect's type arguments are types: `Fail<e>` uses `e` as a type.
+        if indexed(e).is_some() && is_effect_name(&e[..e.find('<').unwrap()]) {
+            return Ok(());
+        }
+        if e.contains('<') {
+            if let SType::Name { args, .. } = parse_type(e)? {
+                for a in &args {
+                    walk(a, eff_names, type_names)?;
+                }
+            }
+            return Ok(());
+        }
+        eff_names.insert(e.to_string());
+        Ok(())
+    }
+    fn walk(t: &SType, eff_names: &mut HashSet<String>, type_names: &mut HashSet<String>) -> RResult<()> {
+        match t {
+            SType::Fn { params, ret, effects, .. } => {
+                for e in effects {
+                    add_eff(e, eff_names, type_names)?;
+                }
+                for p in params {
+                    walk(p, eff_names, type_names)?;
+                }
+                walk(ret, eff_names, type_names)
+            }
+            SType::Name { name, args, .. } => {
+                type_names.insert(name.clone());
+                for a in args {
+                    walk(a, eff_names, type_names)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    for t in types {
+        walk(t, &mut eff_names, &mut type_names)?;
+    }
+    for e in effects {
+        add_eff(e, &mut eff_names, &mut type_names)?;
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tp in tps {
+        if !seen.insert(tp.name.clone()) {
+            return Err(rerr(format!("type parameter `{}` is declared twice", tp.name), tp.pos, DiagParts::default().id("S0205").label("second declaration")));
+        }
+        if eff_names.contains(&tp.name) && type_names.contains(&tp.name) {
+            return Err(rerr(
+                format!("`{}` is used both as a type and as an effect", tp.name),
+                tp.pos,
+                DiagParts::default()
+                    .id("S0311")
+                    .label("declared here")
+                    .note("a parameter used inside `/ {..}` stands for a set of effects; one used elsewhere stands for a type. Use two names."),
+            ));
+        }
+        if eff_names.contains(&tp.name) {
+            if !tp.bounds.is_empty() {
+                return Err(rerr(
+                    format!("effect parameter `{}` cannot have trait bounds", tp.name),
+                    tp.pos,
+                    DiagParts::default().id("S0311").label("bounds are for type parameters"),
+                ));
+            }
+            out.push(TParam { n: tp.name.clone(), eff: true, bounds: None });
+            continue;
+        }
+        let Some(ctx) = ctx.filter(|_| !tp.bounds.is_empty()) else {
+            out.push(TParam { n: tp.name.clone(), eff: false, bounds: None });
+            continue;
+        };
+        let keys = tp.bounds.iter().map(|b| trait_key(ctx, b, tp.pos)).collect::<RResult<Vec<_>>>()?;
+        out.push(TParam { n: tp.name.clone(), eff: false, bounds: Some(dedup_keep_order(keys)) });
+    }
+    Ok(out)
+}
+
+/// Resolve a type, trait or effect declaration.
+pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
+    let blank = |name: &str| TypeDef {
+        name: name.to_string(),
+        params: None,
+        record: None,
+        variants: None,
+        trait_: false,
+        opaque: None,
+        effect: false,
+        origin: None,
+        labels: None,
+        asset: None,
+    };
+    match d {
+        Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
+            format!("asset `{name}` needs the bytes of {path}"),
+            *pos,
+            DiagParts::default().id("S0105").label("an asset's file is read when you save the source file with `shadow edit <file>`"),
+        )),
+        Decl::Type { name, origin: Some(origin), pos, .. } => {
+            let Some(url) = normalize_origin(origin) else {
+                return Err(rerr(
+                    format!("`{origin}` is not an origin"),
+                    *pos,
+                    DiagParts::default().id("S0405").label("an origin is a scheme and a host, with no path, query or user name").help(vec![Help::msg(
+                        "as in `origin stripe = \"https://api.stripe.com\"`; paths go in each call: `Http.fetch(stripe, \"/v1/charges\")`",
+                    )]),
+                ));
+            };
+            Ok(TypeDef { origin: Some(url), ..blank(name) })
+        }
+        Decl::Trait { name, methods, effect: true, params, .. } => {
+            let tnames = params.clone().unwrap_or_default();
+            let mut seen = HashSet::new();
+            let mut record = Vec::new();
+            for m in methods {
+                if !seen.insert(m.name.clone()) {
+                    return Err(rerr(format!("operation `{}` is declared twice", m.name), m.pos, DiagParts::default().id("S0205").label("second declaration")));
+                }
+                let ret = match &m.ret {
+                    SType::Name { name, args, .. } if name == "Never" && args.is_empty() => Type::Never,
+                    r => resolve_type(r, ctx, None, &tnames)?,
+                };
+                let ps = m.params.iter().map(|p| resolve_type(&p.ty, ctx, None, &tnames)).collect::<RResult<Vec<_>>>()?;
+                record.push((m.name.clone(), Type::Fn { params: ps, ret: Box::new(ret), eff: vec![] }));
+            }
+            sort_by_name(&mut record);
+            Ok(TypeDef { params: (!tnames.is_empty()).then_some(tnames), effect: true, record: Some(record), ..blank(name) })
+        }
+        Decl::Trait { name, param, methods, .. } => {
+            let mut seen = HashSet::new();
+            let mut record = Vec::new();
+            for m in methods {
+                if !seen.insert(m.name.clone()) {
+                    return Err(rerr(format!("method `{}` is declared twice", m.name), m.pos, DiagParts::default().id("S0205").label("second declaration")));
+                }
+                record.push((m.name.clone(), method_type(m, ctx, std::slice::from_ref(param))?));
+            }
+            sort_by_name(&mut record);
+            Ok(TypeDef { params: Some(vec![param.clone()]), trait_: true, record: Some(record), ..blank(name) })
+        }
+        Decl::Type { name, params, record: Some(fields), opaque, pos, .. } => {
+            let mut seen = HashSet::new();
+            for (f, _) in fields {
+                if !seen.insert(f.clone()) {
+                    return Err(rerr(format!("duplicate field '{f}'"), *pos, DiagParts::default()));
+                }
+            }
+            let ps = params.clone().unwrap_or_default();
+            let self_ty = Some((name.as_str(), ps.len()));
+            let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_type(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
+            sort_by_name(&mut record);
+            Ok(TypeDef {
+                params: params.clone().filter(|p| !p.is_empty()),
+                record: Some(record),
+                opaque: opaque_of(opaque),
+                labels: field_labels(fields),
+                ..blank(name)
+            })
+        }
+        Decl::Type { name, params, variants, opaque, .. } => {
+            let ps = params.clone().unwrap_or_default();
+            let self_ty = Some((name.as_str(), ps.len()));
+            let variants = variants
+                .iter()
+                .flatten()
+                .map(|(c, ts)| Ok((c.clone(), ts.iter().map(|t| resolve_type(t, ctx, self_ty, &ps)).collect::<RResult<Vec<_>>>()?)))
+                .collect::<RResult<Vec<_>>>()?;
+            Ok(TypeDef { params: params.clone().filter(|p| !p.is_empty()), variants: Some(variants), opaque: opaque_of(opaque), ..blank(name) })
+        }
+        _ => unreachable!("resolve_type_decl takes types and traits"),
+    }
+}
+
+fn label_of(s: &str) -> Label {
+    match s {
+        "Secret" => Label::Secret,
+        "Personal" => Label::Personal,
+        _ => Label::Public,
+    }
+}
+
+/// The highest label written anywhere in a type (`List<Text @Personal>` is Personal), or None.
+pub fn written_label(st: &SType) -> Option<Label> {
+    fn walk(t: &SType, out: &mut Option<Label>) {
+        match t {
+            SType::Fn { params, ret, .. } => {
+                for p in params {
+                    walk(p, out);
+                }
+                walk(ret, out);
+            }
+            SType::Name { label, args, .. } => {
+                if let Some(l) = label {
+                    *out = Some(out.unwrap_or(Label::Public).max(label_of(l)));
+                }
+                for a in args {
+                    walk(a, out);
+                }
+            }
+        }
+    }
+    let mut out = None;
+    walk(st, &mut out);
+    out
+}
+
+/// Record field labels as written, without the Public ones.
+fn field_labels(fields: &[(String, SType)]) -> Option<BTreeMap<String, Label>> {
+    let labels: BTreeMap<String, Label> = fields.iter().filter_map(|(f, t)| written_label(t).filter(|l| *l != Label::Public).map(|l| (f.clone(), l))).collect();
+    (!labels.is_empty()).then_some(labels)
+}
+
+/// Who may see inside an opaque type: names, sorted, so the order written does not change the hash.
+fn opaque_of(o: &Option<Vec<String>>) -> Option<Vec<String>> {
+    o.as_ref().map(|names| {
+        let mut v = dedup_keep_order(names.clone());
+        v.sort_by(|a, b| js_cmp(a, b));
+        v
+    })
+}
+
+/// The function type of a trait or impl method as written.
+fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RResult<Type> {
+    for e in &m.effects {
+        if starts_lower(e) {
+            return Err(rerr(
+                "trait methods cannot be generic in their effects",
+                m.pos,
+                DiagParts::default().id("S0311").label(format!("`{e}` is not allowed here")).note("name the effects the method may perform, as in `/ {Db}`"),
+            ));
+        }
+    }
+    let params = m.params.iter().map(|p| resolve_type(&p.ty, ctx, None, tnames)).collect::<RResult<Vec<_>>>()?;
+    let ret = resolve_type(&m.ret, ctx, None, tnames)?;
+    let mut eff = dedup_keep_order(m.effects.clone());
+    sort_effects(&mut eff);
+    Ok(Type::Fn { params, ret: Box::new(ret), eff })
+}
+
+/// Types that have the builtin traits already: no impl of a builtin trait may be written for them.
+fn is_builtin_head(t: &Type) -> bool {
+    match t {
+        Type::Named { h, .. } => builtin_typedef(h).is_some(),
+        _ => true,
+    }
+}
+
+/// An impl becomes a term that takes no parameters and returns the trait's dictionary.
+fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
+    let Decl::Impl { name, named, trait_, head: shead, tparams: stps, methods: smethods, pos } = d else { unreachable!() };
+    let pos = *pos;
+    let tk = trait_key(ctx, trait_, pos)?;
+    let td = trait_def_of(ctx, &tk).expect("trait");
+    let tparams = tparam_kinds(stps.as_deref().unwrap_or_default(), &[shead], &[], Some(ctx))?;
+    let tnames: Vec<String> = tparams.iter().map(|p| p.n.clone()).collect();
+    let head = resolve_type(shead, ctx, None, &tnames)?;
+    let fail = |msg: String, p: Pos, label: &str, notes: Vec<String>| -> Box<ShadowError> {
+        err("resolve", msg, Some(p), detail(&[("def", json!(name))]), DiagParts::default().id("S0323").span(Span::start(p)).label(label).notes(notes))
+    };
+    if matches!(head, Type::Fn { .. } | Type::Param { .. }) {
+        let what = if matches!(head, Type::Fn { .. }) { "a function type" } else { "a type parameter" };
+        return Err(fail(format!("an impl is for a type, not {what}"), shead.pos(), "write a named type here, as in `impl Show<User>`", vec![]));
+    }
+    if !td.trait_ {
+        return Err(fail(format!("`{trait_}` is not a trait"), pos, "not a trait", vec![]));
+    }
+    if builtin_typedef(&tk).is_some() && is_builtin_head(&head) {
+        return Err(fail(
+            format!("builtin types already have `{trait_}`"),
+            shead.pos(),
+            "a builtin type",
+            vec!["`Eq`, `Order`, `Show` and `Hash` are built in for `Int`, `Text`, `Bool`, `Unit`, `Json`, `List`, `Option`, `Result` and `Ordering`".into()],
+        ));
+    }
+    // Every type parameter must appear in the head, or nothing would pick it.
+    let mut used = HashSet::new();
+    fn walk(t: &Type, used: &mut HashSet<u32>) {
+        match t {
+            Type::Param { i } => {
+                used.insert(*i);
+            }
+            Type::List { a } | Type::Option { a } => walk(a, used),
+            Type::Named { args, .. } => {
+                for a in args.iter().flatten() {
+                    walk(a, used);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(&head, &mut used);
+    for (i, p) in tparams.iter().enumerate() {
+        if !used.contains(&(i as u32)) {
+            return Err(fail(format!("type parameter `{}` does not appear in `{trait_}<..>`", p.n), pos, "unused type parameter", vec![]));
+        }
+    }
+    let methods: Vec<(String, Type)> = td.record.clone().unwrap_or_default();
+    let mut given: HashSet<String> = HashSet::new();
+    let mut r = Resolver::new(ctx);
+    r.tnames = tnames.clone();
+    let mut fields: Vec<(String, Expr)> = Vec::new();
+    for m in smethods {
+        let Some((_, want)) = methods.iter().find(|(n, _)| *n == m.name) else {
+            return Err(fail(
+                format!("`{trait_}` has no method `{}`", m.name),
+                m.pos,
+                "not a method of the trait",
+                vec![format!("`{trait_}` has {}", tick_list(methods.iter().map(|(n, _)| n)))],
+            ));
+        };
+        let Type::Fn { params: want_params, eff: want_eff, .. } = want else { unreachable!("method types are functions") };
+        if !given.insert(m.name.clone()) {
+            return Err(fail(format!("method `{}` is given twice", m.name), m.pos, "second definition", vec![]));
+        }
+        if m.params.len() != want_params.len() {
+            return Err(fail(
+                format!("`{}` takes {} parameter{} in `{trait_}`", m.name, want_params.len(), if want_params.len() == 1 { "" } else { "s" }),
+                m.pos,
+                &format!("found {}", m.params.len()),
+                vec![],
+            ));
+        }
+        let extra: Vec<&String> = m.effects.iter().filter(|e| !want_eff.contains(e)).collect();
+        if !extra.is_empty() {
+            return Err(fail(format!("`{trait_}.{}` may not perform {}", m.name, tick_list(&extra)), m.pos, "the trait's signature does not allow it", vec![]));
+        }
+        let ps = m
+            .params
+            .iter()
+            .map(|p| Ok(Param { n: p.name.clone(), t: resolve_type(&p.ty, ctx, None, &tnames)?, inferred: false }))
+            .collect::<RResult<Vec<_>>>()?;
+        let scope: Vec<String> = m.params.iter().map(|p| p.name.clone()).collect();
+        let body = r.expr(m.body.as_ref().expect("impl methods have bodies"), &scope)?;
+        let ret = resolve_type(&m.ret, ctx, None, &tnames)?;
+        let inner = Expr::new(ExprKind::Let {
+            n: "result".into(),
+            t: Some(ret),
+            value: Box::new(body),
+            body: Box::new(Expr::new(ExprKind::Local { i: 0 })),
+            fields: 0,
+        });
+        let lam = with_span(Expr::new(ExprKind::Lam { params: ps, body: Box::new(inner) }), node(m.pos, None));
+        fields.push((m.name.clone(), lam));
+    }
+    let missing: Vec<&String> = methods.iter().map(|(n, _)| n).filter(|n| !given.contains(*n)).collect();
+    if !missing.is_empty() {
+        return Err(fail(
+            format!("the impl is missing {}", tick_list(&missing)),
+            pos,
+            &format!("`{trait_}` needs {}", if missing.len() == 1 { "this method" } else { "these methods" }),
+            vec![],
+        ));
+    }
+    sort_by_name(&mut fields);
+    Ok(TermDef {
+        sig: Type::Fn { params: vec![], ret: Box::new(Type::Named { h: tk.clone(), args: Some(vec![head]) }), eff: vec![] },
+        body: Expr::new(ExprKind::Lam { params: vec![], body: Box::new(Expr::new(ExprKind::Record { type_: tk.clone(), fields, short: vec![] })) }),
+        tparams: (!tparams.is_empty()).then_some(tparams),
+        impl_: Some(Impl { trait_: tk, named: *named }),
+        labels: None,
+        spans: Some(Arc::new(DeclSpans { name: Span::start(pos), ret: st_span(shead), eff: None, params: None })),
+    })
+}
+
+/// A table declaration with its types resolved. Migration functions stay as references until the batch is hashed.
+#[derive(Debug, Clone)]
+pub struct ResolvedTable {
+    pub name: String,
+    pub key: Type,
+    pub row: Type,
+    pub from: Vec<ResolvedMigration>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedMigration {
+    pub from: Type,
+    pub up: Expr,
+    pub down: Option<Expr>,
+    pub pos: Pos,
+}
+
+pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable> {
+    let Decl::Table { name, ty, from, pos } = d else { unreachable!() };
+    let t = resolve_type(ty, ctx, None, &[])?;
+    let (key, row) = match &t {
+        Type::Named { h, args: Some(a) } if h == "Table" && a.len() == 2 => (a[0].clone(), a[1].clone()),
+        _ => {
+            return Err(rerr(
+                "a table's type is `Table<Key, Row>`",
+                *pos,
+                DiagParts::default().id("S0302").label("write `Table<Text, Row>` or `Table<Int, Row>`"),
+            ));
+        }
+    };
+    if !matches!(key, Type::Text | Type::Int) {
+        return Err(rerr(
+            "table keys are `Text` or `Int`",
+            *pos,
+            DiagParts::default().id("S0302").label("use a Text or Int key; put compound keys together as Text"),
+        ));
+    }
+    fn has_fn(x: &Type) -> bool {
+        match x {
+            Type::Fn { .. } => true,
+            Type::List { a } | Type::Option { a } => has_fn(a),
+            Type::Named { args, .. } => args.iter().flatten().any(has_fn),
+            _ => false,
+        }
+    }
+    if has_fn(&row) {
+        return Err(rerr(
+            "table rows are data; a function cannot be stored",
+            *pos,
+            DiagParts::default().id("S0302").label("remove the function from the row type"),
+        ));
+    }
+    let func = |n: &str, p: Pos| -> RResult<Expr> {
+        ctx.term(n).ok_or_else(|| {
+            let cands: Vec<String> = ctx.all_names().into_iter().filter(|x| ctx.term(x).is_some()).collect();
+            let close = suggest(n, &cands);
+            err(
+                "resolve",
+                format!("unknown migration function `{n}`"),
+                Some(p),
+                detail(&[("name", json!(n))]),
+                DiagParts::default().id("S0201").label("not defined").help(if close.is_empty() {
+                    vec![]
+                } else {
+                    vec![Help::msg(format!("did you mean `{}`?", close[0]))]
+                }),
+            )
+        })
+    };
+    let mut out = Vec::new();
+    for m in from {
+        let f = resolve_type(&m.ty, ctx, None, &[])?;
+        let up = func(&m.up, m.pos)?;
+        let down = m.down.as_ref().map(|d| func(d, m.pos)).transpose()?;
+        out.push(ResolvedMigration { from: f, up, down, pos: m.pos });
+    }
+    Ok(ResolvedTable { name: name.clone(), key, row, from: out })
+}
+
+/// Builtin types with a context parameter (what a guard passes on), which may be written bare
+/// for `Unit`: a router whose routes need no guard's value.
+pub const CTX_TYPES: [&str; 2] = ["Router", "Route"];
+
+/// Builtin types with a message parameter, which may be written bare.
+const MSG_TYPES: [&str; 2] = ["Html", "Attribute"];
+
+/// Bare `Html` and `Attribute` in a function's signature mean `Html<msg>` for a type
+/// parameter the function gets, when its result is markup (bare `Html` somewhere in the return
+/// type): such a function fits in any view, and passes its parameters' events through. When the
+/// result is not markup (a `Response`, `Text`), events could go nowhere, so a bare `Html`
+/// parameter means `Html<Never>`, as it does everywhere else: `fn shell(body: Html): Response`
+/// can hand `body` to `Response.html`. Returns (params' types, ret, tparams) to use.
+fn implicit_msg(
+    params: &[crate::surface::SParam],
+    ret: &SType,
+    tparams: &Option<Vec<STParam>>,
+    pos: Pos,
+    ctx: &dyn NameCtx,
+) -> Option<(Vec<SType>, SType, Vec<STParam>)> {
+    if MSG_TYPES.iter().any(|n| ctx.type_(n).is_some()) {
+        return None;
+    }
+    let taken: HashSet<&str> = tparams.iter().flatten().map(|t| t.name.as_str()).collect();
+    let mut name = "msg".to_string();
+    let mut i = 2;
+    while taken.contains(name.as_str()) {
+        name = format!("msg{i}");
+        i += 1;
+    }
+    let mut used = false;
+    fn fix(t: &SType, name: &str, used: &mut bool) -> SType {
+        match t {
+            SType::Fn { params, ret, effects, pos, end } => SType::Fn {
+                params: params.iter().map(|p| fix(p, name, used)).collect(),
+                ret: Box::new(fix(ret, name, used)),
+                effects: effects.clone(),
+                pos: *pos,
+                end: *end,
+            },
+            SType::Name { name: n, args, pos, end, label } => {
+                if MSG_TYPES.contains(&n.as_str()) && args.is_empty() {
+                    *used = true;
+                    return SType::Name {
+                        name: n.clone(),
+                        args: vec![SType::Name { name: name.to_string(), args: vec![], pos: *pos, end: None, label: None }],
+                        pos: *pos,
+                        end: *end,
+                        label: label.clone(),
+                    };
+                }
+                if args.is_empty() {
+                    return t.clone();
+                }
+                SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, name, used)).collect(), pos: *pos, end: *end, label: label.clone() }
+            }
+        }
+    }
+    let r = fix(ret, &name, &mut used);
+    if !used {
+        return None;
+    }
+    let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &name, &mut used)).collect();
+    let mut tps = tparams.clone().unwrap_or_default();
+    tps.push(STParam { name, bounds: vec![], pos });
+    Some((ps, r, tps))
+}
+
+/// Resolve a function, test or impl declaration.
+pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)> {
+    match d {
+        Decl::Impl { .. } => Ok((resolve_impl_decl(d, ctx)?, false)),
+        Decl::Test { body, .. } => {
+            let mut r = Resolver::new(ctx);
+            let body = r.expr(body, &[])?;
+            Ok((
+                TermDef {
+                    sig: Type::Fn { params: vec![], ret: Box::new(Type::Bool), eff: vec![] },
+                    body: Expr::new(ExprKind::Lam { params: vec![], body: Box::new(body) }),
+                    tparams: None,
+                    impl_: None,
+                    labels: None,
+                    spans: None,
+                },
+                true,
+            ))
+        }
+        Decl::Fn { params: sparams, ret: sret, effects, body, pos, eff_span, tparams: stps, .. } => {
+            let fixed = implicit_msg(sparams, sret, stps, *pos, ctx);
+            let (ptypes, ret_t, stps): (Vec<SType>, SType, Vec<STParam>) = match fixed {
+                Some(f) => f,
+                None => (sparams.iter().map(|p| p.ty.clone()).collect(), sret.clone(), stps.clone().unwrap_or_default()),
+            };
+            let mut r = Resolver::new(ctx);
+            let mut sig_types: Vec<&SType> = ptypes.iter().collect();
+            sig_types.push(&ret_t);
+            let tparams = tparam_kinds(&stps, &sig_types, effects, Some(ctx))?;
+            let tnames: Vec<String> = tparams.iter().map(|p| p.n.clone()).collect();
+            r.tnames = tnames.clone();
+            let params = sparams
+                .iter()
+                .zip(&ptypes)
+                .map(|(p, t)| Ok(Param { n: p.name.clone(), t: resolve_type(t, ctx, None, &tnames)?, inferred: false }))
+                .collect::<RResult<Vec<_>>>()?;
+            let mut seen = HashSet::new();
+            for p in sparams {
+                if !seen.insert(p.name.clone()) {
+                    return Err(rerr(format!("duplicate parameter '{}'", p.name), *pos, DiagParts::default()));
+                }
+            }
+            let scope: Vec<String> = sparams.iter().map(|p| p.name.clone()).collect();
+            let body = r.expr(body, &scope)?;
+            let ret = resolve_type(&ret_t, ctx, None, &tnames)?;
+            let eff = resolve_effects(effects, &tnames, *pos, None, Some(ctx))?;
+            // Labels written in the signature. The checker adds what it finds (flows, sinks).
+            let pl: Vec<Option<Label>> = ptypes.iter().map(written_label).collect();
+            let rl = written_label(&ret_t);
+            let mut labels = TermLabels::default();
+            if pl.iter().any(|l| l.is_some_and(|l| l != Label::Public)) {
+                labels.params = Some(pl.iter().map(|l| l.filter(|l| *l != Label::Public)).collect());
+            }
+            if let Some(l) = rl.filter(|l| *l != Label::Public) {
+                labels.ret = Some(l);
+            }
+            let has_labels = labels.params.is_some() || labels.ret.is_some();
+            let spans = DeclSpans {
+                name: Span::start(*pos),
+                ret: st_span(&ret_t),
+                eff: *eff_span,
+                params: Some(sparams.iter().map(|p| name_span(p.pos, &p.name).unwrap_or(Span::start(*pos))).collect()),
+            };
+            Ok((
+                TermDef {
+                    sig: Type::Fn { params: params.iter().map(|p| p.t.clone()).collect(), ret: Box::new(ret), eff },
+                    body: Expr::new(ExprKind::Lam { params, body: Box::new(body) }),
+                    tparams: (!tparams.is_empty()).then_some(tparams),
+                    impl_: None,
+                    labels: has_labels.then_some(labels),
+                    spans: Some(Arc::new(spans)),
+                },
+                false,
+            ))
+        }
+        _ => unreachable!("resolve_term_decl takes fn, test and impl"),
+    }
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(ctx: &'a dyn NameCtx) -> Resolver<'a> {
+        Resolver { ctx, tnames: vec![], in_clause: false }
+    }
+
+    fn local(scope: &[String], name: &str) -> Option<u32> {
+        scope.iter().rev().position(|s| s == name).map(|i| i as u32)
+    }
+
+    fn type_def(&self, h: &str) -> Option<TypeDef> {
+        match builtin_typedef(h) {
+            Some(t) => Some(t.clone()),
+            None => self.ctx.type_def(h),
+        }
+    }
+
+    fn ctor_arity(&self, ty: &str, ctor: &str) -> usize {
+        if ty == "Option" {
+            return usize::from(ctor == "Some");
+        }
+        self.type_def(ty).and_then(|td| td.variants.and_then(|v| v.into_iter().find(|(n, _)| n == ctor).map(|(_, ts)| ts.len()))).unwrap_or(0)
+    }
+
+    fn ctor_of(&self, name: &str, pos: Pos) -> RResult<(String, String)> {
+        if name == "Some" || name == "None" {
+            return Ok(("Option".into(), name.into()));
+        }
+        let cs = self.ctx.ctors(name);
+        if cs.is_empty()
+            && let Some(b) = builtin_ctor(name)
+        {
+            return Ok(b);
+        }
+        if cs.len() > 1 {
+            let names = self.ctx.all_names();
+            let types: Vec<String> = cs
+                .iter()
+                .map(|(t, _)| names.iter().find(|n| self.ctx.type_(n).as_deref() == Some(t.as_str())).cloned().unwrap_or_else(|| "Type".into()))
+                .collect();
+            let span = Span::new(pos, Pos::new(pos.line, pos.col + jlen(name)));
+            return Err(rerr(
+                format!("constructor `{name}` is ambiguous"),
+                pos,
+                DiagParts::default().id("S0204").label(format!("{} types have a constructor named `{name}`", cs.len())).help(
+                    types
+                        .iter()
+                        .map(|t| Help::fix(format!("qualify it: `{t}.{name}`"), vec![Edit { span, text: format!("{t}.{name}") }], Applicability::Maybe))
+                        .collect(),
+                ),
+            ));
+        }
+        Ok(cs.into_iter().next().expect("one constructor"))
+    }
+
+    /// Resolve a dotted path: local + fields, or the longest known top-level prefix + fields.
+    fn path(&self, parts: &[String], scope: &[String], pos: Pos, whole: Option<Span>) -> RResult<Expr> {
+        let mut base: Option<Expr> = None;
+        let mut used = 0;
+        if let Some(li) = Self::local(scope, &parts[0]) {
+            base = Some(Expr::new(ExprKind::Local { i: li }));
+            used = 1;
+        } else {
+            let mut n = parts.len();
+            while n >= 1 && base.is_none() {
+                let name = parts[..n].join(".");
+                if let Some(e) = ambiguous_err(self.ctx, &name, pos) {
+                    return Err(e);
+                }
+                if n < parts.len() && self.ctx.is_library(&name) {
+                    // `std.Text.chars` that std doesn't export: fall through to "unknown name".
+                    break;
+                } else if let Some(t) = self.ctx.term(&name) {
+                    base = Some(t);
+                } else if builtin(&name).is_some() {
+                    base = Some(Expr::new(ExprKind::Builtin { name: name.clone(), d: None }));
+                } else if let Some(b) = name.strip_prefix("builtin.").filter(|b| builtin(b).is_some()) {
+                    // `builtin.Text.chars`: a builtin by its full name, when an import makes the short one ambiguous.
+                    base = Some(Expr::new(ExprKind::Builtin { name: b.to_string(), d: None }));
+                } else if let Some(full) = crate::core::versioned_builtin(&name) {
+                    base = Some(Expr::new(ExprKind::Builtin { name: full, d: None }));
+                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.origin.is_some())) {
+                    base = Some(Expr::new(ExprKind::Origin { h }));
+                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.asset.is_some())) {
+                    base = Some(Expr::new(ExprKind::Asset { h }));
+                } else if name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some() {
+                    let (ty, ctor) = self.ctor_of(&name, pos)?;
+                    base = Some(Expr::new(ExprKind::Ctor { type_: ty, ctor, args: vec![], as_fn: false }));
+                } else if n >= 2 {
+                    // `Show.show`: a trait's method. The checker picks the impl from the argument types.
+                    let prefix = parts[..n - 1].join(".");
+                    let tk = trait_key_of(self.ctx, &prefix);
+                    let m = &parts[n - 1];
+                    if let Some(tk) = &tk {
+                        let td = trait_def_of(self.ctx, tk).expect("trait");
+                        let rec = td.record.unwrap_or_default();
+                        if !rec.iter().any(|(x, _)| x == m) {
+                            return Err(rerr(
+                                format!("trait `{prefix}` has no method `{m}`"),
+                                pos,
+                                DiagParts { span: whole, ..Default::default() }
+                                    .id("S0201")
+                                    .label("not a method of the trait")
+                                    .note(format!("its methods are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                            ));
+                        }
+                        base = Some(Expr::new(ExprKind::Method { trait_: tk.clone(), m: m.clone(), d: None }));
+                    }
+                    // `Fail.fail`: an operation of a local effect.
+                    let ek = if tk.is_some() { None } else { effect_key_of(self.ctx, &prefix) };
+                    if let Some(ek) = ek {
+                        let td = effect_def_of(self.ctx, &ek).expect("effect");
+                        let rec = td.record.unwrap_or_default();
+                        if !rec.iter().any(|(x, _)| x == m) {
+                            return Err(rerr(
+                                format!("effect `{prefix}` has no operation `{m}`"),
+                                pos,
+                                DiagParts { span: whole, ..Default::default() }
+                                    .id("S0201")
+                                    .label("not an operation of the effect")
+                                    .note(format!("its operations are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                            ));
+                        }
+                        base = Some(Expr::new(ExprKind::Op { eff: ek, op: m.clone() }));
+                    }
+                }
+                if base.is_some() {
+                    used = n;
+                }
+                n -= 1;
+            }
+        }
+        let Some(mut base) = base else {
+            let name = parts.join(".");
+            let mut cands: Vec<String> = self.ctx.all_names();
+            cands.extend(
+                tables()
+                    .builtins
+                    .iter()
+                    .map(|(n, _)| n)
+                    .filter(|b| b.bytes().any(|c| c.is_ascii_alphabetic()))
+                    .map(|b| crate::core::unversioned(b).to_string()),
+            );
+            cands.extend(scope.iter().cloned());
+            let cands = dedup_keep_order(cands);
+            let s = suggest(&name, &cands);
+            let span = whole.unwrap_or(Span::new(pos, Pos::new(pos.line, pos.col + jlen(&name))));
+            let help = if let Some((use_, why)) = foreign_value(&name) {
+                if use_.is_empty() {
+                    vec![Help::msg(why)]
+                } else {
+                    vec![Help::fix(format!("{why}: write `{use_}`"), vec![Edit { span, text: use_.into() }], Applicability::Machine)]
+                }
+            } else if !s.is_empty() {
+                let what = if scope.contains(&s[0]) {
+                    "a local binding"
+                } else if builtin(&s[0]).is_some() || crate::core::versioned_builtin(&s[0]).is_some() {
+                    "a builtin"
+                } else {
+                    "a definition"
+                };
+                vec![Help::fix(format!("{what} with a similar name exists: `{}`", s[0]), vec![Edit { span, text: s[0].clone() }], Applicability::Maybe)]
+            } else {
+                vec![Help::msg("define it in the same patch, or find it by type with `shadow find \": Text -> Int\"`")]
+            };
+            // `page` when a library mounts `ui.page`: write it in full, or import it.
+            let mut help = help;
+            let tail = format!(".{name}");
+            let mut fulls: Vec<&String> = cands.iter().filter(|c| c.ends_with(&tail) && !scope.contains(c)).collect();
+            fulls.sort_by_key(|c| c.len());
+            if let Some(full) = fulls.first() {
+                let prefix = &full[..full.len() - tail.len()];
+                let first = name.split('.').next().unwrap_or(&name);
+                help.push(Help::msg(format!("`{full}` exists: write it in full, or import it with `use {prefix}.{first}` at the top of the file")));
+            }
+            return Err(err(
+                "resolve",
+                format!("unknown name `{name}`"),
+                Some(pos),
+                detail(&[("name", json!(name)), ("suggestions", json!(s))]),
+                DiagParts::default().id("S0201").span(span).label("not found on this branch").help(help),
+            ));
+        };
+        // Field names after the resolved prefix: `b.shape` where `b` is a local.
+        let mut col = pos.col + jlen(&parts[..used].join(".")) + 1;
+        for f in &parts[used..] {
+            let name = Span::new(Pos::new(pos.line, col), Pos::new(pos.line, col + jlen(f)));
+            base = with_span(
+                Expr::new(ExprKind::Field { e: Box::new(base), name: f.clone() }),
+                NodeSpan { start: pos, end: name.end, name: Some(name), ..Default::default() },
+            );
+            col += jlen(f) + 1;
+        }
+        Ok(base)
+    }
+
+    pub fn expr(&mut self, e: &SExpr, scope: &[String]) -> RResult<Expr> {
+        let mut r = self.expr_inner(e, scope)?;
+        if r.span.is_none() {
+            let s = sp(e);
+            r.span = Some(Arc::new(node(s.start, s.end)));
+        }
+        Ok(r)
+    }
+
+    fn with_clause<T>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.in_clause;
+        self.in_clause = on;
+        let r = f(self);
+        self.in_clause = saved;
+        r
+    }
+
+    fn exprs(&mut self, es: &[SExpr], scope: &[String]) -> RResult<Vec<Expr>> {
+        es.iter().map(|x| self.expr(x, scope)).collect()
+    }
+
+    fn expr_inner(&mut self, e: &SExpr, scope: &[String]) -> RResult<Expr> {
+        let k = |k: ExprKind| Ok(Expr::new(k));
+        match &e.kind {
+            SExprKind::Int { v } => k(ExprKind::Lit { v: serde_json::to_value(v).expect("number"), raw: false }),
+            SExprKind::Text { v, raw } => k(ExprKind::Lit { v: Value::String(v.clone()), raw: *raw }),
+            SExprKind::Bool { v } => k(ExprKind::Lit { v: Value::Bool(*v), raw: false }),
+            SExprKind::Unit => k(ExprKind::Lit { v: Value::Null, raw: false }),
+            SExprKind::FieldPath { names } => k(ExprKind::FieldPath { names: names.clone() }),
+            SExprKind::Path { parts } => {
+                let r = self.path(parts, scope, e.pos, Some(sp(e)))?;
+                // A constructor with fields, not called: the constructor as a function (`List.map(xs, Some)`).
+                if let ExprKind::Ctor { type_, ctor, args, .. } = &r.k
+                    && args.is_empty()
+                    && self.ctor_arity(type_, ctor) > 0
+                {
+                    return k(ExprKind::Ctor { type_: type_.clone(), ctor: ctor.clone(), args: vec![], as_fn: true });
+                }
+                Ok(r)
+            }
+            SExprKind::Call { f, args, using, pipe } => {
+                let pipe = *pipe;
+                if let SExprKind::Path { parts } = &f.kind
+                    && parts.len() == 1
+                    && parts[0] == "resume"
+                    && Self::local(scope, "resume").is_none()
+                    && self.ctx.term("resume").is_none()
+                {
+                    if !self.in_clause {
+                        return Err(rerr(
+                            "`resume` is only allowed in a handler's operation clause",
+                            e.pos,
+                            DiagParts::default()
+                                .id("S0332")
+                                .span(sp(e))
+                                .label("not inside `op(x) => ...` of a `handle`")
+                                .note("`resume(v)` gives `v` back to the code that performed the operation; it is the last thing a clause does"),
+                        ));
+                    }
+                    if args.is_empty() || args.len() > 2 {
+                        return Err(rerr(
+                            "`resume` takes the value to give back, and optionally the handler's new state",
+                            e.pos,
+                            DiagParts::default().id("S0332").span(sp(e)).label("write `resume(v)` or `resume(v, newState)`"),
+                        ));
+                    }
+                    let mut vs = self.exprs(args, scope)?.into_iter();
+                    let v = Box::new(vs.next().expect("value"));
+                    return k(ExprKind::Resume { v, s: vs.next().map(Box::new) });
+                }
+                let fx = self.expr(f, scope)?;
+                let args = self.exprs(args, scope)?;
+                if let ExprKind::Ctor { type_, ctor, args: a0, .. } = &fx.k
+                    && a0.is_empty()
+                {
+                    return k(ExprKind::Ctor { type_: type_.clone(), ctor: ctor.clone(), args, as_fn: false });
+                }
+                if let Some(us) = using.as_ref().filter(|u| !u.is_empty()) {
+                    let mut out = Vec::new();
+                    for u in us {
+                        let x = self.expr(u, scope)?;
+                        if !matches!(x.k, ExprKind::Ref { .. } | ExprKind::BRef { .. }) {
+                            return Err(rerr(
+                                "`using` takes the name of an impl",
+                                u.pos,
+                                DiagParts::default()
+                                    .id("S0325")
+                                    .span(sp(u))
+                                    .label("not an impl")
+                                    .help(vec![Help::msg("declare one with `impl name: Trait<Type> { ... }`")]),
+                            ));
+                        }
+                        out.push(x);
+                    }
+                    return k(ExprKind::Call { f: Box::new(fx), args, using: Some(out), pipe });
+                }
+                k(ExprKind::Call { f: Box::new(fx), args, using: None, pipe })
+            }
+            SExprKind::Field { e: inner, name } => {
+                let x = self.expr(inner, scope)?;
+                let end = e.end.unwrap_or(e.pos);
+                let s = sp(e);
+                Ok(with_span(
+                    Expr::new(ExprKind::Field { e: Box::new(x), name: name.clone() }),
+                    NodeSpan { start: s.start, end: s.end, name: Some(Span::new(Pos::new(end.line, end.col - jlen(name)), end)), ..Default::default() },
+                ))
+            }
+            SExprKind::Binop { op, l, r } => {
+                let l = self.expr(l, scope)?;
+                let r = self.expr(r, scope)?;
+                let s = sp(e);
+                Ok(with_span(
+                    Expr::new(ExprKind::Call {
+                        f: Box::new(Expr::new(ExprKind::Builtin { name: binop_name(op), d: None })),
+                        args: vec![l, r],
+                        using: None,
+                        pipe: false,
+                    }),
+                    NodeSpan { start: s.start, end: s.end, op: Some(Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(op)))), ..Default::default() },
+                ))
+            }
+            SExprKind::Unop { op, e: inner } => {
+                let x = self.expr(inner, scope)?;
+                let name = if op == "-" { "neg" } else { "!" };
+                k(ExprKind::Call { f: Box::new(Expr::new(ExprKind::Builtin { name: name.into(), d: None })), args: vec![x], using: None, pipe: false })
+            }
+            SExprKind::If { c, t, e: el } => {
+                let c = self.expr(c, scope)?;
+                let t = self.expr(t, scope)?;
+                let el = self.expr(el, scope)?;
+                k(ExprKind::If { c: Box::new(c), t: Box::new(t), e: Box::new(el) })
+            }
+            SExprKind::Block { stmts, result } => self.block(stmts, result.as_deref(), scope, None),
+            SExprKind::Match { scrut, cases, trailing_comma } => {
+                let scrut = self.expr(scrut, scope)?;
+                let mut out = Vec::new();
+                for c in cases {
+                    let pat = self.pat(&c.pat)?;
+                    let mut binds = Vec::new();
+                    collect_binds(&c.pat, &mut binds);
+                    let mut inner = scope.to_vec();
+                    inner.extend(binds);
+                    let body = self.expr(&c.body, &inner)?;
+                    out.push(Case { pat, body, span: c.start.map(|s| Span { start: s, end: c.end }) });
+                }
+                let s = sp(e);
+                Ok(with_span(
+                    Expr::new(ExprKind::Match { scrut: Box::new(scrut), cases: out, let_else: false }),
+                    NodeSpan { start: s.start, end: s.end, trailing_comma: trailing_comma.unwrap_or(false), ..Default::default() },
+                ))
+            }
+            SExprKind::Lam { params, body } => {
+                let ps = params
+                    .iter()
+                    .map(|p| {
+                        // A parameter without a type gets a placeholder the checker replaces.
+                        let t = if p.inferred { Type::Var { id: shadow_core::ast::UNWRITTEN } } else { resolve_type(&p.ty, self.ctx, None, &self.tnames)? };
+                        Ok(Param { n: p.name.clone(), t, inferred: p.inferred })
+                    })
+                    .collect::<RResult<Vec<_>>>()?;
+                let mut inner = scope.to_vec();
+                inner.extend(params.iter().map(|p| p.name.clone()));
+                let b = self.with_clause(false, |r| r.expr(body, &inner))?;
+                let s = sp(e);
+                Ok(with_span(
+                    Expr::new(ExprKind::Lam { params: ps, body: Box::new(b) }),
+                    NodeSpan {
+                        start: s.start,
+                        end: s.end,
+                        params: Some(params.iter().map(|p| name_span(p.pos, &p.name).unwrap_or(s)).collect()),
+                        ..Default::default()
+                    },
+                ))
+            }
+            SExprKind::List { items } => {
+                let items = self.exprs(items, scope)?;
+                k(ExprKind::List { items })
+            }
+            SExprKind::Record { type_name, fields, base, short } => {
+                // A builtin record anyone may build (Passkey, CookieOptions), unless a type of the program has its name.
+                let builtin_record = || {
+                    builtin_typedef(type_name).filter(|td| td.record.is_some() && td.opaque.is_none() && !td.trait_ && !td.effect).map(|_| type_name.clone())
+                };
+                let Some(h) = self.ctx.type_(type_name).or_else(builtin_record) else {
+                    let cands: Vec<String> = self.ctx.all_names().into_iter().filter(|n| self.ctx.type_(n).is_some()).collect();
+                    let s = suggest(type_name, &cands);
+                    let span = Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(type_name)));
+                    return Err(err(
+                        "resolve",
+                        format!("unknown record type `{type_name}`"),
+                        Some(e.pos),
+                        detail(&[("name", json!(type_name)), ("suggestions", json!(s))]),
+                        DiagParts::default().id("S0202").span(span).label("not found on this branch").help(if s.is_empty() {
+                            vec![]
+                        } else {
+                            vec![Help::fix(
+                                format!("a type with a similar name exists: `{}`", s[0]),
+                                vec![Edit { span, text: s[0].clone() }],
+                                Applicability::Maybe,
+                            )]
+                        }),
+                    ));
+                };
+                if let Some(b) = base {
+                    return self.record_update(e, type_name, fields, b, &h, scope, short);
+                }
+                let mut fs = fields.iter().map(|(f, x)| Ok((f.clone(), self.expr(x, scope)?))).collect::<RResult<Vec<_>>>()?;
+                sort_by_name(&mut fs);
+                let mut short = short.clone();
+                short.sort_by(|a, b| js_cmp(a, b));
+                k(ExprKind::Record { type_: h, fields: fs, short })
+            }
+            SExprKind::Hole { name } => k(ExprKind::Hole { name: name.clone() }),
+            SExprKind::Try { e: inner } => {
+                let x = self.expr(inner, scope)?;
+                k(ExprKind::Try { e: Box::new(x) })
+            }
+            SExprKind::Handle { .. } => self.handle(e, scope),
+        }
+    }
+
+    /// `T { f: x, ..base }` is sugar: each field of `T` not written becomes `base.g`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_update(
+        &mut self,
+        e: &SExpr,
+        type_name: &str,
+        fields: &[(String, SExpr)],
+        base: &SExpr,
+        h: &str,
+        scope: &[String],
+        short: &[String],
+    ) -> RResult<Expr> {
+        let td = self.type_def(h);
+        let span = Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(type_name)));
+        let rec_fields = match &td {
+            Some(td) if td.record.is_some() && !td.trait_ && !td.effect => td.record.clone().unwrap(),
+            _ => {
+                return Err(rerr(
+                    format!("`{type_name}` is not a record type, so `..` has no fields to copy"),
+                    e.pos,
+                    DiagParts::default().id("S0314").span(span).label("not a record"),
+                ));
+            }
+        };
+        let written: HashSet<&String> = fields.iter().map(|(f, _)| f).collect();
+        let rest: Vec<String> = rec_fields.iter().map(|(f, _)| f.clone()).filter(|f| !written.contains(f)).collect();
+        if rest.is_empty() {
+            return Err(rerr(
+                format!("`..` copies nothing: every field of `{type_name}` is already written"),
+                base.pos,
+                DiagParts::default().id("S0314").span(sp(base)).label("nothing left to copy").help(vec![Help::msg("remove the `..`")]),
+            ));
+        }
+        let local = matches!(&base.kind, SExprKind::Path { parts } if parts.len() == 1 && Self::local(scope, &parts[0]).is_some());
+        let mut name = "base".to_string();
+        let mut i = 2;
+        while !local && scope.contains(&name) {
+            name = format!("base{i}");
+            i += 1;
+        }
+        let mut inner = scope.to_vec();
+        if !local {
+            inner.push(name.clone());
+        }
+        let b = if local { self.expr(base, scope)? } else { Expr::new(ExprKind::Local { i: 0 }) };
+        let mut fs = fields.iter().map(|(f, x)| Ok((f.clone(), self.expr(x, &inner)?))).collect::<RResult<Vec<_>>>()?;
+        fs.extend(rest.into_iter().map(|f| (f.clone(), Expr::new(ExprKind::Field { e: Box::new(b.clone()), name: f }))));
+        sort_by_name(&mut fs);
+        let mut short = short.to_vec();
+        short.sort_by(|a, b| js_cmp(a, b));
+        let rec = Expr::new(ExprKind::Record { type_: h.to_string(), fields: fs, short });
+        if local {
+            return Ok(rec);
+        }
+        let value = self.expr(base, scope)?;
+        Ok(Expr::new(ExprKind::Let { n: name, t: None, value: Box::new(value), body: Box::new(rec), fields: 0 }))
+    }
+
+    fn handle(&mut self, e: &SExpr, scope: &[String]) -> RResult<Expr> {
+        let SExprKind::Handle { body, eff, eff_args, eff_pos, state, clauses } = &e.kind else { unreachable!() };
+        // A granted effect that can be undone may be wrapped: its clauses forward to the handler
+        // outside, and the `handle` still performs the effect (see the checker).
+        let wrap = effect_key_of(self.ctx, eff).is_none() && effect_info(eff).is_some();
+        if wrap {
+            let eff_span = Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff)));
+            if wrappable_ops(eff).is_empty() {
+                let undoable = effect_info(eff).is_some_and(|i| i.reversible);
+                return Err(rerr(
+                    format!("`{eff}` can't be wrapped by a handler"),
+                    *eff_pos,
+                    DiagParts::default()
+                        .id("S0330")
+                        .span(eff_span)
+                        .label(if undoable { "it has no operations a handler can wrap" } else { "it can't be undone" })
+                        .note(if undoable {
+                            "a handler wraps operations whose types are fixed, such as `Db.get`".to_string()
+                        } else {
+                            format!("`{eff}` always goes to the environment, so code that was approved to perform it really does")
+                        }),
+                ));
+            }
+            if !eff_args.is_empty() {
+                return Err(rerr(
+                    format!("a handler wraps all of `{eff}`"),
+                    *eff_pos,
+                    DiagParts::default()
+                        .id("S0330")
+                        .span(eff_span)
+                        .label("no type arguments here")
+                        .note("write `handle ... with Db { .. }`; the operations it wraps keep their own narrowing"),
+                ));
+            }
+        }
+        let Some(h) = (if wrap { Some(eff.clone()) } else { effect_key_of(self.ctx, eff) }) else {
+            let mut known: Vec<String> = self.ctx.all_names().into_iter().filter(|n| effect_key_of(self.ctx, n).is_some()).collect();
+            known.push("Fail".into());
+            let s = suggest(eff, &known);
+            return Err(err(
+                "resolve",
+                format!("`{eff}` is not a local effect"),
+                Some(*eff_pos),
+                detail(&[("name", json!(eff))]),
+                DiagParts::default()
+                    .id("S0330")
+                    .span(Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff))))
+                    .label("expected an effect declared with `effect`")
+                    .note("granted effects such as `Db` or `Email` are handled by the environment, never by the program")
+                    .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a local effect with a similar name exists: `{}`", s[0]))] }),
+            ));
+        };
+        let (args, ops): (Option<Vec<Type>>, Vec<(String, Type)>) = if wrap {
+            (None, wrappable_ops(eff))
+        } else {
+            let td = effect_def_of(self.ctx, &h).expect("effect");
+            (effect_args(self.ctx, &h, eff, eff_args, &self.tnames.clone(), *eff_pos, true)?, td.record.clone().unwrap_or_default())
+        };
+        let state_names: Vec<String> = state.iter().map(|s| s.name.clone()).collect();
+        let mut out: Vec<HandleClause> = Vec::new();
+        let mut ret: Option<HandleClause> = None;
+        let mut seen: HashSet<String> = HashSet::new();
+        let bad = |p: Pos, msg: String, label: &str, notes: Vec<String>| rerr(msg, p, DiagParts::default().id("S0331").label(label).notes(notes));
+        for c in clauses {
+            if !seen.insert(c.op.clone()) {
+                return Err(bad(c.pos, format!("`{}` is handled twice", c.op), "second clause", vec![]));
+            }
+            let mut inner = scope.to_vec();
+            inner.extend(state_names.iter().cloned());
+            inner.extend(c.names.iter().cloned());
+            if c.op == "return" {
+                if c.names.len() != 1 {
+                    return Err(bad(c.pos, "the `return` clause takes one parameter, the body's value".into(), "write `return(v) => ...`", vec![]));
+                }
+                let b = self.with_clause(false, |r| r.expr(&c.body, &inner))?;
+                ret = Some(HandleClause { op: "return".into(), names: c.names.clone(), body: b });
+                continue;
+            }
+            let Some((_, Type::Fn { params: sig_params, .. })) = ops.iter().find(|(n, _)| *n == c.op) else {
+                return Err(bad(
+                    c.pos,
+                    format!("effect `{eff}` has no operation `{}`", c.op),
+                    "not an operation",
+                    vec![format!("its operations are {}", tick_list(ops.iter().map(|(n, _)| n)))],
+                ));
+            };
+            if c.names.len() != sig_params.len() {
+                return Err(bad(
+                    c.pos,
+                    format!(
+                        "`{}` takes {} parameter{}, the clause names {}",
+                        c.op,
+                        sig_params.len(),
+                        if sig_params.len() == 1 { "" } else { "s" },
+                        c.names.len()
+                    ),
+                    "one name per parameter",
+                    vec![],
+                ));
+            }
+            let b = self.with_clause(true, |r| r.expr(&c.body, &inner))?;
+            out.push(HandleClause { op: c.op.clone(), names: c.names.clone(), body: b });
+        }
+        // A wrapping handler passes the operations it has no clause for straight on.
+        let missing: Vec<&(String, Type)> = ops.iter().filter(|(o, _)| !wrap && !seen.contains(o)).collect();
+        if !missing.is_empty() {
+            let adds: Vec<String> = missing
+                .iter()
+                .map(|(m, t)| {
+                    let n = match t {
+                        Type::Fn { params, .. } => params.len(),
+                        _ => 0,
+                    };
+                    format!("`{m}({}) => ...`", (1..=n).map(|i| format!("x{i}")).collect::<Vec<_>>().join(", "))
+                })
+                .collect();
+            return Err(rerr(
+                format!("the handler does not handle {}", tick_list(missing.iter().map(|(m, _)| m))),
+                e.pos,
+                DiagParts::default()
+                    .id("S0331")
+                    .span(sp(e))
+                    .label(format!("every operation of `{eff}` needs a clause"))
+                    .help(vec![Help::msg(format!("add {}", adds.join(" and ")))]),
+            ));
+        }
+        out.sort_by(|a, b| js_cmp(&a.op, &b.op));
+        let state = match state {
+            Some(s) => {
+                let init = self.with_clause(false, |r| r.expr(&s.init, scope))?;
+                let t = match &s.ty {
+                    Some(t) => Some(resolve_type(t, self.ctx, None, &self.tnames)?),
+                    None => None,
+                };
+                Some(HandleState { n: s.name.clone(), init: Box::new(init), t })
+            }
+            None => None,
+        };
+        let body = self.with_clause(false, |r| r.expr(body, scope))?;
+        Ok(Expr::new(ExprKind::Handle { eff: h, args, state, body: Box::new(body), ops: out, ret: ret.map(Box::new) }))
+    }
+
+    fn block(&mut self, stmts: &[SStmt], result: Option<&SExpr>, scope: &[String], last_semi: Option<Pos>) -> RResult<Expr> {
+        let Some((s, rest)) = stmts.split_first() else {
+            if let Some(r) = result {
+                return self.expr(r, scope);
+            }
+            let unit = Expr::new(ExprKind::Lit { v: Value::Null, raw: false });
+            return Ok(match last_semi {
+                Some(p) => with_span(unit, NodeSpan { start: p, end: Some(Pos::new(p.line, p.col + 1)), semi: true, ..Default::default() }),
+                None => unit,
+            });
+        };
+        match s {
+            SStmt::Let { name, ty, value, pos, name_pos, end } => {
+                let t = ty.as_ref().map(|t| resolve_type(t, self.ctx, None, &self.tnames)).transpose()?;
+                let v = self.expr(value, scope)?;
+                let mut inner = scope.to_vec();
+                inner.push(name.clone());
+                let body = self.block(rest, result, &inner, None)?;
+                Ok(with_span(
+                    Expr::new(ExprKind::Let { n: name.clone(), t, value: Box::new(v), body: Box::new(body), fields: 0 }),
+                    NodeSpan { start: *pos, end: *end, stmt: true, name: name_span(*name_pos, name), value: Some(sp(value)), ..Default::default() },
+                ))
+            }
+            SStmt::LetElse { pat, value, els, pos, end } => {
+                let v = self.expr(value, scope)?;
+                let p = self.pat(pat)?;
+                let mut binds = Vec::new();
+                collect_binds(pat, &mut binds);
+                let mut inner = scope.to_vec();
+                inner.extend(binds);
+                let rest_body = self.block(rest, result, &inner, None)?;
+                let els = self.expr(els, scope)?;
+                let cases = vec![Case { pat: p, body: rest_body, span: None }, Case { pat: Pat::Wild, body: els, span: None }];
+                Ok(with_span(
+                    Expr::new(ExprKind::Match { scrut: Box::new(v), cases, let_else: true }),
+                    NodeSpan { start: *pos, end: *end, stmt: true, value: Some(sp(value)), ..Default::default() },
+                ))
+            }
+            SStmt::LetFields { fields, value, pos, end } => {
+                let v = self.expr(value, scope)?;
+                let mut inner = scope.to_vec();
+                inner.push("_".into());
+                inner.extend(fields.iter().map(|f| f.1.clone()));
+                let mut body = self.block(rest, result, &inner, None)?;
+                // Field k is read from the held value, which k names bound since sit above.
+                for (k, (field, name, _)) in fields.iter().enumerate().rev() {
+                    let read = Expr::new(ExprKind::Field { e: Box::new(Expr::new(ExprKind::Local { i: k as u32 })), name: field.clone() });
+                    body = Expr::new(ExprKind::Let { n: name.clone(), t: None, value: Box::new(read), body: Box::new(body), fields: 0 });
+                }
+                Ok(with_span(
+                    Expr::new(ExprKind::Let { n: "_".into(), t: None, value: Box::new(v), body: Box::new(body), fields: fields.len() as u32 }),
+                    NodeSpan { start: *pos, end: *end, stmt: true, value: Some(sp(value)), ..Default::default() },
+                ))
+            }
+            SStmt::Expr { e, semi } => {
+                let v = self.expr(e, scope)?;
+                let mut inner = scope.to_vec();
+                inner.push("_".into());
+                let body = self.block(rest, result, &inner, if rest.is_empty() { *semi } else { None })?;
+                let end = match semi {
+                    Some(p) => Some(Pos::new(p.line, p.col + 1)),
+                    None => e.end,
+                };
+                Ok(with_span(
+                    Expr::new(ExprKind::Let { n: "_".into(), t: None, value: Box::new(v), body: Box::new(body), fields: 0 }),
+                    NodeSpan { start: e.first(), end, stmt: true, value: Some(sp(e)), ..Default::default() },
+                ))
+            }
+        }
+    }
+
+    fn pat(&self, p: &SPat) -> RResult<Pat> {
+        Ok(match p {
+            SPat::Wild => Pat::Wild,
+            SPat::Bind { name } => Pat::Bind { n: name.clone() },
+            SPat::Lit { v } => Pat::Lit { v: lit_value(v) },
+            SPat::Ctor { name, args, pos } => {
+                // The scrutinee's type picks the constructor, so a bare name is enough here.
+                let known = name == "Some" || name == "None" || !self.ctx.ctors(name).is_empty() || builtin_ctor(name).is_some();
+                let span = Span::new(*pos, Pos::new(pos.line, pos.col + jlen(name)));
+                if !known {
+                    return Err(err(
+                        "resolve",
+                        format!("unknown constructor `{name}`"),
+                        Some(*pos),
+                        detail(&[("name", json!(name))]),
+                        DiagParts::default()
+                            .id("S0203")
+                            .span(span)
+                            .label("no type on this branch has this constructor")
+                            .help(vec![Help::msg("match on a constructor of the value's type, or use a lowercase name to bind any value")]),
+                    ));
+                }
+                Pat::Ctor {
+                    ctor: name.rsplit('.').next().unwrap_or(name).to_string(),
+                    args: args.iter().map(|a| self.pat(a)).collect::<RResult<_>>()?,
+                    span: Some(span),
+                }
+            }
+        })
+    }
+}
+
+pub fn collect_binds(p: &SPat, out: &mut Vec<String>) {
+    match p {
+        SPat::Bind { name } => out.push(name.clone()),
+        SPat::Ctor { args, .. } => {
+            for a in args {
+                collect_binds(a, out);
+            }
+        }
+        _ => {}
+    }
+}

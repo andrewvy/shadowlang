@@ -1,0 +1,459 @@
+{
+  "name": "shadowlang",
+  "displayName": "Shadowlang",
+  "description": "Navigate and edit a content-addressed Shadowlang codebase: exact go-to-definition and references from the store, search by type, effect or route, and workbench files that save as hash-guarded patches.",
+  "version": "0.1.0",
+  "publisher": "shadowlang",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:shadowlang",
+    "onFileSystem:shadow",
+    "onView:shadowlang.codebase",
+    "onView:shadowlang.branches",
+    "onView:shadowlang.environments"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "shadowlang",
+        "aliases": [
+          "Shadowlang",
+          "shadow"
+        ],
+        "extensions": [
+          ".shd"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "shadowlang",
+        "scopeName": "source.shadowlang",
+        "path": "./syntaxes/shadowlang.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "shadowlang.find",
+        "title": "Find code (name, : type, !effect, GET /route)",
+        "category": "Shadow",
+        "icon": "$(search)"
+      },
+      {
+        "command": "shadowlang.workbench",
+        "title": "Open a workbench (pull definitions into one file)",
+        "category": "Shadow"
+      },
+      {
+        "command": "shadowlang.workbenchCallers",
+        "title": "Open this definition and its callers in a workbench",
+        "category": "Shadow"
+      },
+      {
+        "command": "shadowlang.switchBranch",
+        "title": "Switch branch",
+        "category": "Shadow",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "shadowlang.fork",
+        "title": "Fork a branch",
+        "category": "Shadow",
+        "icon": "$(repo-forked)"
+      },
+      {
+        "command": "shadowlang.merge",
+        "title": "Merge a branch into another",
+        "category": "Shadow",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "shadowlang.diff",
+        "title": "Compare branches",
+        "category": "Shadow",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "shadowlang.history",
+        "title": "Show branch history",
+        "category": "Shadow",
+        "icon": "$(history)"
+      },
+      {
+        "command": "shadowlang.switchEnvironment",
+        "title": "Switch environment",
+        "category": "Shadow",
+        "icon": "$(server-environment)"
+      },
+      {
+        "command": "shadowlang.createEnvironment",
+        "title": "Create an environment",
+        "category": "Shadow",
+        "icon": "$(add)"
+      },
+      {
+        "command": "shadowlang.editGrants",
+        "title": "Edit the effects an environment grants",
+        "category": "Shadow",
+        "icon": "$(key)"
+      },
+      {
+        "command": "shadowlang.addRoute",
+        "title": "Add or change a route",
+        "category": "Shadow",
+        "icon": "$(add)"
+      },
+      {
+        "command": "shadowlang.removeRoute",
+        "title": "Remove a route",
+        "category": "Shadow",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "shadowlang.check",
+        "title": "Check what promoting would do",
+        "category": "Shadow",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "shadowlang.promote",
+        "title": "Promote the branch to this environment",
+        "category": "Shadow",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "shadowlang.rollback",
+        "title": "Roll back this environment",
+        "category": "Shadow",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "shadowlang.reviewRequest",
+        "title": "Review this approval request",
+        "category": "Shadow",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "shadowlang.serve",
+        "title": "Serve this environment locally",
+        "category": "Shadow",
+        "icon": "$(play)"
+      },
+      {
+        "command": "shadowlang.runTests",
+        "title": "Run tests",
+        "category": "Shadow",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "shadowlang.runDefinition",
+        "title": "Run a definition",
+        "category": "Shadow",
+        "icon": "$(run)"
+      },
+      {
+        "command": "shadowlang.rename",
+        "title": "Rename a definition",
+        "category": "Shadow",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "shadowlang.delete",
+        "title": "Delete a definition",
+        "category": "Shadow",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "shadowlang.refresh",
+        "title": "Refresh",
+        "category": "Shadow",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "shadowlang.restart",
+        "title": "Restart the language server",
+        "category": "Shadow"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "shadowlang.find",
+        "key": "ctrl+alt+f",
+        "mac": "cmd+alt+f"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "shadowlang.workbenchCallers",
+          "when": "editorLangId == shadowlang",
+          "group": "navigation@9"
+        },
+        {
+          "command": "shadowlang.runDefinition",
+          "when": "resourceScheme == shadow",
+          "group": "shadow@1"
+        },
+        {
+          "command": "shadowlang.rename",
+          "when": "resourceScheme == shadow",
+          "group": "shadow@2"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "shadowlang.find",
+          "when": "view == shadowlang.codebase",
+          "group": "navigation@1"
+        },
+        {
+          "command": "shadowlang.runTests",
+          "when": "view == shadowlang.codebase",
+          "group": "navigation@2"
+        },
+        {
+          "command": "shadowlang.refresh",
+          "when": "view == shadowlang.codebase",
+          "group": "navigation@9"
+        },
+        {
+          "command": "shadowlang.switchBranch",
+          "when": "view == shadowlang.branches",
+          "group": "navigation@1"
+        },
+        {
+          "command": "shadowlang.fork",
+          "when": "view == shadowlang.branches",
+          "group": "navigation@2"
+        },
+        {
+          "command": "shadowlang.merge",
+          "when": "view == shadowlang.branches",
+          "group": "navigation@3"
+        },
+        {
+          "command": "shadowlang.diff",
+          "when": "view == shadowlang.branches",
+          "group": "navigation@4"
+        },
+        {
+          "command": "shadowlang.refresh",
+          "when": "view == shadowlang.branches",
+          "group": "navigation@9"
+        },
+        {
+          "command": "shadowlang.switchEnvironment",
+          "when": "view == shadowlang.environments",
+          "group": "navigation@1"
+        },
+        {
+          "command": "shadowlang.createEnvironment",
+          "when": "view == shadowlang.environments",
+          "group": "navigation@2"
+        },
+        {
+          "command": "shadowlang.refresh",
+          "when": "view == shadowlang.environments",
+          "group": "navigation@9"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "shadowlang.runDefinition",
+          "when": "view == shadowlang.codebase && viewItem == def",
+          "group": "inline@1"
+        },
+        {
+          "command": "shadowlang.workbenchCallers",
+          "when": "view == shadowlang.codebase && viewItem == def",
+          "group": "1_open@1"
+        },
+        {
+          "command": "shadowlang.rename",
+          "when": "view == shadowlang.codebase && viewItem =~ /^(def|test)$/",
+          "group": "2_edit@1"
+        },
+        {
+          "command": "shadowlang.delete",
+          "when": "view == shadowlang.codebase && viewItem =~ /^(def|test)$/",
+          "group": "2_edit@2"
+        },
+        {
+          "command": "shadowlang.removeRoute",
+          "when": "view == shadowlang.codebase && viewItem == route",
+          "group": "2_edit@1"
+        },
+        {
+          "command": "shadowlang.switchBranch",
+          "when": "view == shadowlang.branches && viewItem == branch",
+          "group": "inline@1"
+        },
+        {
+          "command": "shadowlang.fork",
+          "when": "view == shadowlang.branches && viewItem == branch",
+          "group": "1_branch@1"
+        },
+        {
+          "command": "shadowlang.merge",
+          "when": "view == shadowlang.branches && viewItem == branch",
+          "group": "1_branch@2"
+        },
+        {
+          "command": "shadowlang.diff",
+          "when": "view == shadowlang.branches && viewItem == branch",
+          "group": "1_branch@3"
+        },
+        {
+          "command": "shadowlang.history",
+          "when": "view == shadowlang.branches && viewItem == branch",
+          "group": "1_branch@4"
+        },
+        {
+          "command": "shadowlang.promote",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "inline@1"
+        },
+        {
+          "command": "shadowlang.switchEnvironment",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "inline@2"
+        },
+        {
+          "command": "shadowlang.check",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "1_deploy@1"
+        },
+        {
+          "command": "shadowlang.promote",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "1_deploy@2"
+        },
+        {
+          "command": "shadowlang.rollback",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "1_deploy@3"
+        },
+        {
+          "command": "shadowlang.serve",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "1_deploy@4"
+        },
+        {
+          "command": "shadowlang.addRoute",
+          "when": "view == shadowlang.environments && viewItem == env",
+          "group": "2_config@1"
+        },
+        {
+          "command": "shadowlang.editGrants",
+          "when": "view == shadowlang.environments && viewItem =~ /^(env|grants)$/",
+          "group": "2_config@2"
+        },
+        {
+          "command": "shadowlang.editGrants",
+          "when": "view == shadowlang.environments && viewItem == grants",
+          "group": "inline"
+        },
+        {
+          "command": "shadowlang.removeRoute",
+          "when": "view == shadowlang.environments && viewItem == envRoute",
+          "group": "inline"
+        },
+        {
+          "command": "shadowlang.reviewRequest",
+          "when": "view == shadowlang.environments && viewItem == request",
+          "group": "inline@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "shadowlang.refresh",
+          "when": "false"
+        },
+        {
+          "command": "shadowlang.reviewRequest",
+          "when": "false"
+        }
+      ]
+    },
+    "views": {
+      "shadowlang": [
+        {
+          "id": "shadowlang.codebase",
+          "name": "Codebase"
+        },
+        {
+          "id": "shadowlang.branches",
+          "name": "Branches"
+        },
+        {
+          "id": "shadowlang.environments",
+          "name": "Environments"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Shadowlang",
+      "properties": {
+        "shadowlang.home": {
+          "type": "string",
+          "default": "",
+          "description": "The workspace store (SHADOW_HOME). Empty: .shadow in the first workspace folder, else $SHADOW_HOME."
+        },
+        "shadowlang.path": {
+          "type": "string",
+          "default": "",
+          "description": "The shadow binary the extension runs (`shadow lsp`, `shadow serve`). Empty: rust/target/release/shadow (or debug) in a workspace folder that is the shadowlang repo or in the repo this extension sits in, else `shadow` on the PATH."
+        },
+        "shadowlang.branch": {
+          "type": "string",
+          "default": "main",
+          "description": "The branch you browse and edit."
+        },
+        "shadowlang.identity": {
+          "type": "string",
+          "default": "",
+          "description": "Who your saves are recorded as, e.g. human:spring. Empty: $SHADOW_AS, else human:<your user name>."
+        },
+        "shadowlang.workbenchDir": {
+          "type": "string",
+          "default": ".shadow/work",
+          "description": "Where workbench files are written, relative to the first workspace folder."
+        },
+        "shadowlang.environment": {
+          "type": "string",
+          "default": "",
+          "description": "The environment whose routes the codebase tree shows. Empty: all environments."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "shadowlang",
+          "title": "Shadowlang",
+          "icon": "media/shadow.svg"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "check": "tsc -p jsconfig.json"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.91.0",
+    "typescript": "^5.9.0"
+  }
+}

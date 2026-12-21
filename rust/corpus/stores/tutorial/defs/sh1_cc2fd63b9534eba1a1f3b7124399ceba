@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Tree","params":["a"],"variants":[["Leaf",[]],["Node",[{"t":"self","args":[{"t":"param","i":0}]},{"t":"param","i":0},{"t":"self","args":[{"t":"param","i":0}]}]]]}}

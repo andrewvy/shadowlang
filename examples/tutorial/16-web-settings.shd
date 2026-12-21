@@ -1,0 +1,58 @@
+// An API that a page on another origin calls from the browser, with an import
+// route that takes larger bodies, and pages with the headers browsers want.
+// Promote it with `shadow env set dev --router board.router`.
+
+type Card = { title: Text }
+
+fn board.cards(_req: Request): List<Card> { [Card { title: "Write the guide" }] }
+
+fn board.add(card: Body<Card>): Card { card.value }
+
+// Reads the raw body: a CSV of titles, one per line.
+fn board.import(req: Request): Text / {Log} {
+  let lines = Text.split(Request.body(req), "\n");
+  Log.info("importing " ++ Text.of(List.length(lines)) ++ " cards");
+  "imported " ++ Text.of(List.length(lines))
+}
+
+fn board.home(req: Request): Text { "board, request " ++ Option.withDefault(Request.id(req), "?") }
+
+fn board.router(): Router {
+  // The page at https://board.example may call these from the browser.
+  let api = Router.cors(
+    Router.routes([Route.get("/cards", board.cards), Route.post("/cards", board.add)]),
+    Cors { origins: ["https://board.example"], methods: ["GET", "POST"], headers: ["content-type"], credentials: false, maxAge: 600 },
+  );
+  // Up to 4 MiB for imports; every other route keeps 1 MiB.
+  let imports = Router.limit(Router.routes([Route.post("/import", board.import)]), Limits { body: 4 * 1024 * 1024 });
+  let pages = Router.routes([Route.get("/", board.home)]);
+  let headers = SecurityHeaders { hsts: 31536000, frameAncestors: ["none"], referrerPolicy: "strict-origin-when-cross-origin" };
+  let app = Router.layer(Router.layer(Router.all([api, imports, pages]), Layer.etag), Layer.requestId);
+  Router.layer(app, Layer.securityHeaders(headers))
+}
+
+fn board.from(origin: Text, method: Text, path: Text, body: Text): Request {
+  Request.withHeader(Request.new(method, path, body), "origin", origin)
+}
+
+test preflightAnsweredByThePolicy {
+  let ask = Request.withHeader(board.from("https://board.example", "OPTIONS", "/cards", ""), "access-control-request-method", "POST");
+  let res = Router.handle(board.router(), ask);
+  Response.status(res) == 204 && Response.header(res, "access-control-allow-methods") == Some("GET, POST")
+}
+
+test otherOriginsAreNotAllowed {
+  let res = Router.handle(board.router(), board.from("https://elsewhere.example", "GET", "/cards", ""));
+  Response.status(res) == 200 && Response.header(res, "access-control-allow-origin") == None
+}
+
+test pagesGetIdsAndHeaders {
+  let res = Router.handle(board.router(), Request.new("GET", "/", ""));
+  Response.body(res) == "board, request req-1" && Response.header(res, "x-frame-options") == Some("DENY")
+}
+
+test unchangedAnswersAre304 {
+  let first = Router.handle(board.router(), Request.new("GET", "/cards", ""));
+  let tag = Option.withDefault(Response.header(first, "etag"), "");
+  Response.status(Router.handle(board.router(), Request.withHeader(Request.new("GET", "/cards", ""), "if-none-match", tag))) == 304
+}

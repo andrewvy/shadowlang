@@ -1,0 +1,148 @@
+//! Statements as SQL text, for a driver written in Rust (the bundled SQLite driver). Every
+//! value is a bound parameter; names are quoted. A driver written in Shadowlang has its own
+//! writer (the Postgres one is in `shadowlang/postgres`).
+
+use crate::driver::{Cmp, Conflict, Dialect, Expr, Kind, Lock, Order, SqlValue, Stmt, quote};
+
+/// One statement's SQL, as the database runs it: text and its parameters.
+pub type Sql = (String, Vec<SqlValue>);
+
+struct W<'a> {
+    d: &'a Dialect,
+    params: Vec<SqlValue>,
+}
+
+impl W<'_> {
+    fn param(&mut self, v: &SqlValue) -> String {
+        self.params.push(v.clone());
+        (self.d.param)(self.params.len())
+    }
+
+    fn col(&self, c: &str, kind: Kind) -> String {
+        if kind == Kind::Text { format!("{}{}", quote(c), self.d.text_order) } else { quote(c) }
+    }
+
+    fn expr(&mut self, e: &Expr) -> String {
+        match e {
+            Expr::True => "1 = 1".into(),
+            Expr::False => "1 = 0".into(),
+            Expr::Cmp { col, kind, op, value } => {
+                let sym = match op {
+                    Cmp::Eq => "=",
+                    Cmp::Ne => "<>",
+                    Cmp::Lt => "<",
+                    Cmp::Le => "<=",
+                    Cmp::Gt => ">",
+                    Cmp::Ge => ">=",
+                };
+                let p = self.param(value);
+                format!("{} {sym} {p}", self.col(col, *kind))
+            }
+            Expr::IsNull(c) => format!("{} IS NULL", quote(c)),
+            Expr::NotNull(c) => format!("{} IS NOT NULL", quote(c)),
+            Expr::In { col, values, .. } if values.is_empty() => {
+                let _ = col;
+                "1 = 0".into()
+            }
+            Expr::In { col, values, .. } => {
+                let ps: Vec<String> = values.iter().map(|v| self.param(v)).collect();
+                format!("{} IN ({})", quote(col), ps.join(", "))
+            }
+            Expr::Contains { col, text } => {
+                let p = self.param(&SqlValue::Text(text.clone()));
+                format!("{}({}, {p}) > 0", self.d.find_text, quote(col))
+            }
+            Expr::StartsWith { col, text } => {
+                let p = self.param(&SqlValue::Text(text.clone()));
+                format!("{}({}, {p}) = 1", self.d.find_text, quote(col))
+            }
+            Expr::And(xs) if xs.is_empty() => "1 = 1".into(),
+            Expr::Or(xs) if xs.is_empty() => "1 = 0".into(),
+            Expr::And(xs) => format!("({})", xs.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(" AND ")),
+            Expr::Or(xs) => format!("({})", xs.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(" OR ")),
+            Expr::Not(x) => format!("(NOT {})", self.expr(x)),
+        }
+    }
+
+    fn order(&self, o: &Order) -> String {
+        format!("{} {}", self.col(&o.col, o.kind), if o.desc { "DESC NULLS LAST" } else { "ASC NULLS FIRST" })
+    }
+}
+
+fn names(cols: &[String]) -> String {
+    cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ")
+}
+
+/// The SQL for a statement: usually one, more for a transaction that takes a lock.
+pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
+    let one = |t: String| vec![(t, vec![])];
+    let mut w = W { d, params: vec![] };
+    let text = match s {
+        Stmt::Begin { lock } => {
+            let list = if *lock == Lock::Migration { d.begin_migration } else { d.begin_shared };
+            return list.iter().map(|t| (t.to_string(), vec![])).collect();
+        }
+        Stmt::Commit => return one("COMMIT".into()),
+        Stmt::Rollback => return one("ROLLBACK".into()),
+        Stmt::Create { table, columns, key, if_missing } => {
+            let inline = key.len() == 1;
+            let mut cols = vec![];
+            for c in columns {
+                let q = quote(&c.name);
+                if inline && key[0] == c.name {
+                    cols.push(format!("{q} {} PRIMARY KEY NOT NULL", (d.type_of)(c.kind)));
+                    continue;
+                }
+                let check = (d.check)(c.kind, &q).map(|c| format!(" CHECK ({c})")).unwrap_or_default();
+                cols.push(format!("{q} {}{}{check}", (d.type_of)(c.kind), if c.nullable { "" } else { " NOT NULL" }));
+            }
+            if key.len() > 1 {
+                cols.push(format!("PRIMARY KEY ({})", names(key)));
+            }
+            let ine = if *if_missing { "IF NOT EXISTS " } else { "" };
+            return one(format!("CREATE TABLE {ine}{} (\n  {}\n){}", quote(table), cols.join(",\n  "), d.table_suffix));
+        }
+        Stmt::Drop { table, if_exists } => return one(format!("DROP TABLE {}{}", if *if_exists { "IF EXISTS " } else { "" }, quote(table))),
+        Stmt::Rename { from, to } => return one(format!("ALTER TABLE {} RENAME TO {}", quote(from), quote(to))),
+        Stmt::Select { table, columns, cond, order, limit, offset, lock } => {
+            let wher = w.expr(cond);
+            let mut t = format!("SELECT {} FROM {} WHERE {wher}", names(columns), quote(table));
+            if !order.is_empty() {
+                t.push_str(&format!(" ORDER BY {}", order.iter().map(|o| w.order(o)).collect::<Vec<_>>().join(", ")));
+            }
+            if limit.is_some() || *offset > 0 {
+                let lim = match limit {
+                    Some(n) => w.param(&SqlValue::Int(*n)),
+                    None => d.no_limit.to_string(),
+                };
+                let off = w.param(&SqlValue::Int(*offset));
+                t.push_str(&format!(" LIMIT {lim} OFFSET {off}"));
+            }
+            if *lock {
+                t.push_str(d.for_update);
+            }
+            t
+        }
+        Stmt::Count { table, cond } => {
+            let wher = w.expr(cond);
+            format!("SELECT COUNT(*) AS n FROM {} WHERE {wher}", quote(table))
+        }
+        Stmt::Insert { table, columns, values, key, conflict } => {
+            let ps: Vec<String> = values.iter().map(|v| w.param(v)).collect();
+            let mut t = format!("INSERT INTO {} ({}) VALUES ({})", quote(table), names(columns), ps.join(", "));
+            let target = if key.is_empty() { String::new() } else { format!(" ({})", names(key)) };
+            let set: Vec<String> = columns.iter().filter(|c| !key.contains(c)).map(|c| format!("{} = excluded.{}", quote(c), quote(c))).collect();
+            match conflict {
+                Conflict::Fail => {}
+                Conflict::Update if !set.is_empty() => t.push_str(&format!(" ON CONFLICT{target} DO UPDATE SET {}", set.join(", "))),
+                Conflict::Ignore | Conflict::Update => t.push_str(&format!(" ON CONFLICT{target} DO NOTHING")),
+            }
+            t
+        }
+        Stmt::Delete { table, cond } => {
+            let wher = w.expr(cond);
+            format!("DELETE FROM {} WHERE {wher}", quote(table))
+        }
+    };
+    vec![(text, w.params)]
+}

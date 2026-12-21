@@ -1,0 +1,254 @@
+//! Opening a local workspace: a store directory, a key directory and config.json.
+
+use serde_json::{Map, Value, json};
+use shadow_codebase::Codebase;
+use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::keys::expand_home;
+use shadow_deploy::{Keyring, Sign, SshKeygenSigner};
+use shadow_store::bucket::{is_bucket_url, open_bucket};
+use shadow_store::cache::{CachedStore, cache_dir_for};
+use shadow_store::http::HttpStore;
+use shadow_store::{DirStore, ObjectStore};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub type Error = Box<ShadowError>;
+pub type R<T> = Result<T, Error>;
+
+pub fn err(code: &str, message: impl Into<String>) -> Error {
+    Box::new(ShadowError::simple(code, message))
+}
+
+pub fn err_help(code: &str, message: impl Into<String>, id: &str, help: &[&str]) -> Error {
+    Box::new(ShadowError::new(code, message, None, Map::new(), DiagParts::default().id(id).help(help.iter().map(|h| Help::msg(*h)).collect())))
+}
+
+/// The environment `shadow init` creates, and the one commands use when none is named.
+pub const DEV_ENV: &str = "dev";
+
+pub struct Workspace {
+    pub root: PathBuf,
+    pub store: Arc<dyn ObjectStore>,
+    /// The Hub, when the store is one (for approval and setup links).
+    pub hub: Option<Arc<HttpStore>>,
+    pub envs: Environments,
+    pub identity: String,
+    /// config.json as read, kept whole so fields this build does not know survive a write.
+    pub config: Map<String, Value>,
+}
+
+pub fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+pub fn workspace_root() -> PathBuf {
+    match std::env::var_os("SHADOW_HOME") {
+        Some(h) => PathBuf::from(h),
+        None => std::env::current_dir().unwrap_or_default().join(".shadow"),
+    }
+}
+
+pub fn read_config(root: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(root.join("config.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+pub fn write_config(root: &Path, c: &Map<String, Value>) -> R<()> {
+    std::fs::create_dir_all(root).map_err(|e| err("io", format!("{}: {e}", root.display())))?;
+    let text = serde_json::to_string_pretty(c).unwrap_or_default() + "\n";
+    std::fs::write(root.join("config.json"), text).map_err(|e| err("io", format!("{}: {e}", root.display())))
+}
+
+fn cfg_str<'a>(c: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
+    c.get(k).and_then(Value::as_str)
+}
+
+fn store_token(root: &Path, url: &str) -> Option<String> {
+    env_var("SHADOW_STORE_TOKEN")
+        .or_else(|| std::fs::read_to_string(root.join("store-token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+        // A Shadow Hub project, signed in with `shadow hub login`: act as yourself, with your org role.
+        .or_else(|| crate::hubaccount::hub_token_for(url, "p"))
+}
+
+pub enum Opened {
+    Plain(Arc<dyn ObjectStore>),
+    Hub(Arc<HttpStore>),
+}
+
+pub fn open_store(root: &Path, url: Option<&str>) -> R<Opened> {
+    match url {
+        None => {
+            let dir = root.join("store");
+            Ok(Opened::Plain(Arc::new(DirStore::open(&dir).map_err(|e| err("store", format!("{}: {e}", dir.display())))?)))
+        }
+        Some(u) if is_bucket_url(u) => {
+            let vars: HashMap<String, String> = std::env::vars().collect();
+            Ok(Opened::Plain(Arc::new(open_bucket(u, &vars).map_err(|e| err("store", e.to_string()))?)))
+        }
+        Some(u) => {
+            let allow = env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1");
+            Ok(Opened::Hub(Arc::new(HttpStore::new(u, store_token(root, u), allow).map_err(|e| err("config", e.to_string()))?)))
+        }
+    }
+}
+
+pub fn open_workspace(root: Option<PathBuf>, identity: Option<&str>) -> R<Workspace> {
+    open_workspace_with(root, identity, Ok)
+}
+
+/// The app's own data store (SHADOW_DATA or --data): a bucket address or a folder.
+pub fn open_data_store(address: &str) -> R<Arc<dyn ObjectStore>> {
+    if is_bucket_url(address) {
+        let vars: HashMap<String, String> = std::env::vars().collect();
+        return Ok(Arc::new(open_bucket(address, &vars).map_err(|e| err("store", e.to_string()))?));
+    }
+    if address.contains("://") {
+        return Err(err("config", format!("the data store must be a bucket or a folder, not {address}")));
+    }
+    let dir = shadow_deploy::keys::expand_home(address);
+    Ok(Arc::new(DirStore::open(&dir).map_err(|e| err("store", format!("{}: {e}", dir.display())))?))
+}
+
+/// The workspace's code is in its own folder on this disk (no SHADOW_STORE, no `store` in its
+/// config), not in a Hub or bucket across a network.
+pub fn code_is_local(root: Option<&Path>) -> bool {
+    let root = root.map(Path::to_path_buf).unwrap_or_else(workspace_root);
+    env_var("SHADOW_STORE").is_none() && cfg_str(&read_config(&root), "store").is_none()
+}
+
+/// Like open_workspace, with the store wrapped by `wrap` (used to serve through a kept copy).
+pub fn open_workspace_with(root: Option<PathBuf>, identity: Option<&str>, wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>) -> R<Workspace> {
+    let root = root.unwrap_or_else(workspace_root);
+    let config = read_config(&root);
+    let url = env_var("SHADOW_STORE").or_else(|| cfg_str(&config, "store").map(str::to_string));
+    let (store, hub): (Arc<dyn ObjectStore>, Option<Arc<HttpStore>>) = match open_store(&root, url.as_deref())? {
+        Opened::Plain(s) => (s, None),
+        Opened::Hub(h) => (h.clone(), Some(h)),
+    };
+    // A store across a network keeps a local copy of its immutable objects (shadow_store::cache).
+    // `hub` stays the Hub itself (environment calls, watch); the codebase and environments read
+    // through the cache, and a kept copy (`shadow serve --data`) wraps the cached store.
+    let store: Arc<dyn ObjectStore> = match &url {
+        Some(u) if env_var("SHADOW_NO_CACHE").as_deref() != Some("1") => Arc::new(CachedStore::new(store, cache_dir_for(&root, u))),
+        _ => store,
+    };
+    // A bucket or folder may hold its code in packs (format 2, `shadow store upgrade`), and a Hub
+    // may offer pack endpoints (its /v1/info says so); over the cache, so packs are kept on disk.
+    let store: Arc<dyn ObjectStore> = shadow_store::packed::packed(store);
+    let store = wrap(store)?;
+    let mut cb = Codebase::new(store.clone());
+    // Code on this disk: an edit reads the namespace index kept beside it and loads only what
+    // it reaches (SHADOW_NO_INDEX=1 loads everything, as before).
+    if url.is_none() && env_var("SHADOW_NO_INDEX").as_deref() != Some("1") {
+        cb.set_index_dir(Some(root.join("cache").join("nsindex")));
+    }
+    let keys = Keyring::new(root.join("keys"), store.clone())?;
+    let trust_root = env_var("SHADOW_TRUST_ROOT").or_else(|| cfg_str(&config, "trustRoot").map(str::to_string));
+    let who = identity
+        .map(str::to_string)
+        .or_else(|| env_var("SHADOW_AS"))
+        .or_else(|| cfg_str(&config, "identity").map(str::to_string))
+        .unwrap_or_else(|| "human:local".into());
+    let hub_key = env_var("SHADOW_HUB_KEY").or_else(|| cfg_str(&config, "hubKey").map(str::to_string));
+    // Behind a Hub, environment changes are one call each, made next to the bucket.
+    let remote: Option<Arc<dyn shadow_deploy::env::RemoteEnvs>> = match &hub {
+        Some(h) if env_var("SHADOW_LOCAL_PROMOTE").as_deref() != Some("1") => Some(h.clone()),
+        _ => None,
+    };
+    let opts = EnvOptions { trust_root, hub_key: hub_key.map(Some), remote, ..Default::default() };
+    Ok(Workspace { root, store, hub, envs: Environments::new(cb, keys, opts), identity: who, config })
+}
+
+pub struct Init {
+    pub ws: Workspace,
+    pub created_dev: bool,
+    pub pinned_std: bool,
+}
+
+/// Create a workspace: branch `main` with std pinned, a signing key, and a relaxed `dev`
+/// environment that grants every reversible effect. Running it again changes nothing.
+pub async fn init_workspace(root: Option<PathBuf>, dev_env: bool, std_lib: bool) -> R<Init> {
+    let root = root.unwrap_or_else(workspace_root);
+    std::fs::create_dir_all(&root).map_err(|e| err("io", format!("{}: {e}", root.display())))?;
+    let mut ws = open_workspace(Some(root), None)?;
+    let mut pinned_std = false;
+    if ws.envs.cb.get_branch("main").await?.is_none() {
+        ws.envs.cb.init().await?;
+        if std_lib {
+            shadow_libs::add_std(&mut ws.envs.cb, "main", &ws.identity).await?;
+            pinned_std = true;
+        }
+    }
+    ws.envs.keys.ensure(&ws.identity).await?;
+    let mut created_dev = false;
+    if dev_env && ws.envs.get(DEV_ENV).await?.is_none() {
+        // Every reversible effect, except ones newer than the Hubs a workspace may still talk to:
+        // a Hub that doesn't know an effect refuses an environment granting it (grant those with
+        // `shadow env set dev --grant ...`).
+        let grants: Vec<String> = shadow_lang::core::tables()
+            .effects
+            .iter()
+            .filter(|(n, e)| e.reversible && shadow_lang::core::grantable(n) && !NEWER_EFFECTS.contains(&n.as_str()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        let who = ws.identity.clone();
+        ws.envs.create(DEV_ENV, None, Some(grants), None, &who).await?;
+        let ns = ws.envs.cb.ns_hash_of("main").await?;
+        ws.envs.promote(DEV_ENV, &ns, &who, PromoteOptions::default()).await?;
+        created_dev = true;
+    }
+    Ok(Init { ws, created_dev, pinned_std })
+}
+
+/// Effects `init` does not grant `dev` by default (see above).
+const NEWER_EFFECTS: &[&str] = &["Config", "RateLimit", "CodeStore", "Objects", "Seal", "Secrets", "Workflows", "Durable"];
+
+/// Remember the trust root (and Hub key) the first time this workspace sees one.
+pub async fn remember_trust_root(ws: &mut Workspace) {
+    let trust = ws.envs.trust().await.ok().flatten();
+    if cfg_str(&ws.config, "hubKey").is_none()
+        && env_var("SHADOW_HUB_KEY").is_none()
+        && let Ok(Some(k)) = ws.envs.hub(trust.as_deref()).await
+    {
+        ws.config.insert("hubKey".into(), json!(k));
+        let _ = write_config(&ws.root, &ws.config);
+    }
+    if cfg_str(&ws.config, "trustRoot").is_some() || env_var("SHADOW_TRUST_ROOT").is_some() {
+        return;
+    }
+    if let Some(t) = trust {
+        ws.config.insert("trustRoot".into(), json!(t.root));
+        let _ = write_config(&ws.root, &ws.config);
+    }
+}
+
+pub fn human_keys(ws: &Workspace) -> Map<String, Value> {
+    ws.config.get("humanKeys").and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+/// The signer for a human approval on this machine: a security key through ssh-keygen, from
+/// --key or config.humanKeys; under a development trust root only, a software key.
+pub async fn human_signer(ws: &mut Workspace, principal: &str, key_file: Option<&str>) -> R<Box<dyn Sign>> {
+    let file = key_file.map(str::to_string).or_else(|| human_keys(ws).get(principal).and_then(Value::as_str).map(str::to_string));
+    if let Some(f) = file {
+        return Ok(Box::new(SshKeygenSigner::new(principal, &expand_home(&f).to_string_lossy())?));
+    }
+    let trust = ws.envs.trust().await?;
+    if trust.is_some_and(|t| t.dev) && ws.envs.keys.has(principal) {
+        return Ok(Box::new(ws.envs.keys.load(principal)?));
+    }
+    Err(err(
+        "auth",
+        format!(
+            "no security key for {principal} on this machine. Pass --key ~/.ssh/id_ed25519_sk, or record it once with: shadow key use {principal} ~/.ssh/id_ed25519_sk. To approve with a passkey instead, open the approval link."
+        ),
+    ))
+}

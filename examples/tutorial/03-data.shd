@@ -1,0 +1,46 @@
+// Records, variants, pattern matching and Option.
+
+type Priority = Low | Medium | High
+
+type Task = {
+  title: Text,
+  done: Bool,
+  priority: Priority,
+}
+
+fn priorityLabel(p: Priority): Text {
+  match p {
+    Low => "low",
+    Medium => "medium",
+    High => "HIGH",
+  }
+}
+
+fn showTask(t: Task): Text {
+  let box = if t.done { "[x]" } else { "[ ]" };
+  box ++ " " ++ t.title ++ " (" ++ priorityLabel(t.priority) ++ ")"
+}
+
+fn sampleTasks(): List<Task> {
+  [
+    Task { title: "Write the parser", done: true, priority: High },
+    Task { title: "Add generics", done: false, priority: Medium },
+    Task { title: "Pick a logo", done: false, priority: Low },
+  ]
+}
+
+fn openTasks(ts: List<Task>): List<Task> {
+  List.filter(ts, fn(t: Task) => !t.done)
+}
+
+fn report(): Text {
+  Text.join(List.map(openTasks(sampleTasks()), showTask), "\n")
+}
+
+// Option is how Shadowlang says "maybe there is no value". There is no null.
+fn parseAge(input: Text): Text {
+  match Text.toInt(input) {
+    Some(n) => if n >= 18 { "adult" } else { "minor" },
+    None => "not a number: " ++ input,
+  }
+}

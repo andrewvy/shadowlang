@@ -1,0 +1,281 @@
+//! Durable workflows in the runtime (durable.rs): a run with a journal replays its effects,
+//! sleeps and waits by suspending, and runs again from the start to resume.
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_runtime::co;
+use shadow_runtime::durable::{Entry, Journal, REPLAY, Suspended, suspended};
+use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
+use shadow_store::MemoryStore;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+const SRC: &str = r#"
+fn w.approved(): Signal<Bool> { Signal.called("approved") }
+
+fn w.onboard(id: Text): Text / {Db, Email, Durable} {
+  Db.put("step", "1");
+  Email.send(id, "welcome");
+  Durable.sleep(1000);
+  match Durable.wait(w.approved(), 5000) {
+    Some(true) => {
+      Email.send(id, "activated");
+      "activated"
+    },
+    _ => {
+      Email.send(id, "reminder");
+      "reminded"
+    },
+  }
+}
+
+fn w.both(): List<Text> / {Db, Durable} {
+  Durable.all([fn() => { Durable.sleep(100); Db.put("a", "1"); "a" }, fn() => { Durable.sleep(300); "b" }])
+}
+
+fn w.flaky(): Text / {Db} {
+  match Db.get("flaky") {
+    Some(v) => v,
+    None => "none",
+  }
+}
+
+fn w.race(): Text / {Db} { Task.race([fn() => "x"]) }
+fn w.notInAWorkflow(): Unit / {Durable} { Durable.sleep(5) }
+"#;
+
+struct Fixture {
+    defs: Arc<dyn Defs>,
+    ns: HashMap<String, String>,
+}
+
+fn fixture() -> Fixture {
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    tokio.block_on(async {
+        let mut cb = Codebase::new(store.clone());
+        cb.init().await.unwrap();
+        cb.edit("main", &EditRequest { source: Some(SRC.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() })
+            .await
+            .map_err(|e| format!("{}: {:?}", e.text, e.pos))
+            .unwrap();
+        let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+        for h in ns.values() {
+            cb.get_def(h).await.unwrap();
+        }
+        let ns = ns.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        Fixture { defs: FrozenDefs::of(&cb) as Arc<dyn Defs>, ns }
+    })
+}
+
+/// A journal in memory, with a clock the test moves.
+#[derive(Default)]
+struct Mem {
+    entries: Mutex<HashMap<String, Entry>>,
+    signals: Mutex<HashMap<(String, u32), serde_json::Value>>,
+    now: AtomicI64,
+    attempt: AtomicU32,
+}
+
+impl Journal for Mem {
+    fn run(&self) -> &str {
+        "wf1"
+    }
+    fn attempt(&self) -> u32 {
+        self.attempt.load(Ordering::SeqCst).max(1)
+    }
+    fn get(&self, pos: &str) -> Option<Entry> {
+        self.entries.lock().unwrap().get(pos).cloned()
+    }
+    fn put(&self, pos: &str, e: Entry, replace: bool) -> Result<Entry, Error> {
+        let mut m = self.entries.lock().unwrap();
+        if !replace && let Some(old) = m.get(pos) {
+            return Ok(old.clone());
+        }
+        m.insert(pos.to_string(), e.clone());
+        Ok(e)
+    }
+    fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+    fn next_index(&self, signal: &str) -> u32 {
+        1 + self.entries.lock().unwrap().values().filter(|e| e.signal.as_deref() == Some(signal)).filter_map(|e| e.index).max().unwrap_or(0)
+    }
+    fn signal(&self, signal: &str, index: u32) -> Result<Option<serde_json::Value>, Error> {
+        Ok(self.signals.lock().unwrap().get(&(signal.to_string(), index)).cloned())
+    }
+    fn now(&self) -> i64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+/// The test handler, counting the effects it really performs and the idempotency keys it is given.
+struct Counting {
+    inner: TestHandler,
+    log: Mutex<Vec<String>>,
+    keys: Mutex<Vec<String>>,
+    fail_flaky: Mutex<bool>,
+}
+
+impl EffectHandler for Counting {
+    fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        let a0 = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if op == "Db.get" && a0 == "flaky" && std::mem::replace(&mut *self.fail_flaky.lock().unwrap(), false) {
+            return Err(shadow_runtime::eval::rt_error("store", "the store did not answer"));
+        }
+        self.log.lock().unwrap().push(format!("{op} {}", args.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")));
+        self.inner.perform(op, args)
+    }
+    fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
+        self.keys.lock().unwrap().push(key.to_string());
+        self.perform(op, args)
+    }
+}
+
+fn counting(f: &Fixture) -> Arc<Counting> {
+    Arc::new(Counting { inner: TestHandler::new(Some(f.defs.clone())), log: Mutex::new(vec![]), keys: Mutex::new(vec![]), fail_flaky: Mutex::new(false) })
+}
+
+enum Out {
+    Done(String),
+    Suspended(Suspended),
+    Failed(String),
+}
+
+/// Run a workflow once, as a server's runner does: in a coroutine, with the journal.
+fn run(f: &Fixture, h: &Arc<Counting>, j: &Arc<Mem>, name: &str, args: Vec<Value>) -> Out {
+    let (defs, h, j, hash) = (f.defs.clone(), h.clone(), j.clone(), f.ns[name].clone());
+    let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    let granted: HashSet<String> = ["Db", "Email"].iter().map(|s| s.to_string()).collect();
+    local
+        .block_on(
+            &tokio,
+            co::run(move || {
+                let rt = Runtime::new(defs, RuntimeOptions { handler: h, granted: Some(granted), fuel: Some(1_000_000) }).with_journal(j);
+                match rt.call(&hash, args) {
+                    Ok(v) => Out::Done(shadow_runtime::value::stringify(&shadow_runtime::to_json(&v))),
+                    Err(e) => match suspended(&e) {
+                        Some(s) => Out::Suspended(s),
+                        None => Out::Failed(format!("{}: {}", e.code, e.message())),
+                    },
+                }
+            }),
+        )
+        .unwrap()
+}
+
+fn log(h: &Counting) -> Vec<String> {
+    std::mem::take(&mut *h.log.lock().unwrap())
+}
+
+#[test]
+fn a_workflow_replays_its_journal_then_sleeps_waits_and_finishes() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    let id = || vec![Value::text("ann@example.com")];
+
+    // First run: two effects, then the sleep suspends it until 1000.
+    let Out::Suspended(s) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should sleep") };
+    assert_eq!(s, Suspended { until: Some(1000), waits: vec![] });
+    assert_eq!(log(&h), vec!["Db.put step 1", "Email.send ann@example.com welcome"]);
+
+    // Woken early: everything before the sleep comes from the journal; nothing runs again.
+    j.now.store(500, Ordering::SeqCst);
+    assert!(matches!(run(&f, &h, &j, "w.onboard", id()), Out::Suspended(_)));
+    assert!(log(&h).is_empty());
+
+    // After the sleep it waits for the signal, until 1000 + 5000.
+    j.now.store(1000, Ordering::SeqCst);
+    let Out::Suspended(s) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should wait") };
+    assert_eq!(s, Suspended { until: Some(6000), waits: vec![("approved".into(), 1)] });
+
+    // The signal comes: it takes the activated path, sending that email once.
+    j.signals.lock().unwrap().insert(("approved".into(), 1), serde_json::json!(true));
+    j.now.store(1200, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
+    assert_eq!(v, r#""activated""#);
+    assert_eq!(log(&h), vec!["Email.send ann@example.com activated"]);
+    // Email gets an idempotency key: the run and the effect's position.
+    assert_eq!(*h.keys.lock().unwrap(), vec!["wf1:#2", "wf1:#5"]);
+
+    // Running it again (a crash after it finished, before that was recorded) does nothing again.
+    let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
+    assert_eq!(v, r#""activated""#);
+    assert!(log(&h).is_empty());
+}
+
+#[test]
+fn a_wait_that_times_out_gives_none() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    let id = || vec![Value::text("bo@example.com")];
+    assert!(matches!(run(&f, &h, &j, "w.onboard", id()), Out::Suspended(_)));
+    j.now.store(1000, Ordering::SeqCst);
+    assert!(matches!(run(&f, &h, &j, "w.onboard", id()), Out::Suspended(_)));
+    j.now.store(6000, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
+    assert_eq!(v, r#""reminded""#);
+    // A signal sent after the wait gave up changes nothing: the journal says None.
+    j.signals.lock().unwrap().insert(("approved".into(), 1), serde_json::json!(true));
+    let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
+    assert_eq!(v, r#""reminded""#);
+}
+
+#[test]
+fn durable_all_lets_branches_sleep_without_stopping_each_other() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    let Out::Suspended(s) = run(&f, &h, &j, "w.both", vec![]) else { panic!("should sleep") };
+    assert_eq!(s.until, Some(100), "the earliest branch to wake");
+    j.now.store(100, Ordering::SeqCst);
+    let Out::Suspended(s) = run(&f, &h, &j, "w.both", vec![]) else { panic!("should sleep") };
+    assert_eq!(s.until, Some(300), "the first branch finished; the second still sleeps");
+    assert_eq!(log(&h), vec!["Db.put a 1"]);
+    j.now.store(300, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.both", vec![]) else { panic!("should finish") };
+    assert_eq!(v, r#"["a","b"]"#);
+    assert!(log(&h).is_empty(), "the first branch's write came from the journal");
+    // Branch positions: the first Task call's branches are 1.1 and 1.2.
+    let mut keys: Vec<String> = j.entries.lock().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, vec!["1.1#1", "1.1#2", "1.2#1"]);
+}
+
+#[test]
+fn a_failed_attempt_tries_its_effect_again() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    *h.fail_flaky.lock().unwrap() = true;
+    j.attempt.store(1, Ordering::SeqCst);
+    let Out::Failed(e) = run(&f, &h, &j, "w.flaky", vec![]) else { panic!("should fail") };
+    assert!(e.starts_with("store:"), "{e}");
+    assert!(j.get("#1").unwrap().err.is_some(), "the failure is journaled");
+    // The runner tries the run again as attempt 2: the failure from attempt 1 is not replayed.
+    j.attempt.store(2, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.flaky", vec![]) else { panic!("should finish") };
+    assert_eq!(v, r#""none""#);
+    assert_eq!(j.get("#1").unwrap().ok, Some(serde_json::json!({"$": "ctor", "c": "None", "a": []})));
+}
+
+#[test]
+fn what_a_workflow_cannot_do() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    let Out::Failed(e) = run(&f, &h, &j, "w.race", vec![]) else { panic!("race should be refused") };
+    assert!(e.contains("Task.race can't run in a workflow"), "{e}");
+
+    // Code that changed under its journal is caught, not replayed wrongly.
+    j.entries.lock().unwrap().insert("#1".into(), Entry { op: "Db.get".into(), ok: Some(serde_json::json!(null)), attempt: 1, ..Default::default() });
+    let Out::Failed(e) = run(&f, &h, &j, "w.onboard", vec![Value::text("x")]) else { panic!("should fail") };
+    assert!(e.starts_with(&format!("{REPLAY}:")) && e.contains("was Db.get, and now it is Db.put"), "{e}");
+
+    // Outside a workflow, a server's run refuses Durable; a test's handler may answer it.
+    let (defs, h2, hash) = (f.defs.clone(), h.clone(), f.ns["w.notInAWorkflow"].clone());
+    let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: h2.clone(), granted: Some(HashSet::new()), fuel: None });
+    let e = rt.call(&hash, vec![]).err().unwrap();
+    assert!(e.message().contains("Durable.sleep runs only in a workflow"), "{}", e.message());
+    let rt = Runtime::new(defs, RuntimeOptions { handler: h2, granted: None, fuel: None });
+    assert!(rt.call(&hash, vec![]).is_ok());
+}

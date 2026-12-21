@@ -1,0 +1,13 @@
+{
+  "value": {
+    "files": {
+      "hub.key": "-----BEGIN-----\nkéy\n",
+      "n": 1
+    }
+  },
+  "address": "s3://my-bucket/apps/one?endpoint=https://S3.Example.com/",
+  "bkey": "{\"accessKeyId\":\"AKIAEXAMPLE1234\",\"secretAccessKey\":\"s3cr3t/+=\"}",
+  "sealedControl": "1wvn8o1ljvHAbOZMmuwbKsHRF2XmVPX3GVhRPhtFdXPYhCwCIVsUPIygPJDmDNAhUqM2wsImWYTJM0Kb1bNPLDz9Kgb/y6vQ0yePVuzae4cD",
+  "sealedBucket": "kad6c921+gpL2Eyk/+bNUQMl/+qxz4zRjnUMF81Hqkz9ep8X/WKICEYoXF0PwgWj2B6e1j9H6DEfM5lfgvqspMzv9xmxTl8ytsKMi0AB2oeq5k9eRhniXjIMzA==",
+  "canonical": "s3|https://s3.example.com|my-bucket/apps/one/"
+}

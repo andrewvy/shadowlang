@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Me","record":[["email",{"t":"Text"}],["id",{"t":"Int"}],["name",{"t":"Text"}]],"labels":{"email":"Personal"}}}

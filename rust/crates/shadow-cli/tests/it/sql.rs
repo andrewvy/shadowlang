@@ -1,0 +1,182 @@
+//! `shadow serve --db`: typed tables in SQLite, served by one server after another. Each
+//! migrates what the one before wrote, up through a migration and back down on rollback.
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+const V1: &str = r#"type Link = { url: Text, hits: Int }
+table links: Table<Text, Link>
+fn add(code: Text, url: Text): Bool / {Db} { Table.insert(links, code, Link { url: url, hits: 0 }) }
+fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }
+"#;
+
+const V2: &str = r#"type Link = { url: Text, hits: Int, title: Text }
+fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }
+fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
+table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
+fn add(code: Text, url: Text): Bool / {Db} { Table.insert(links, code, Link { url: url, hits: 0, title: "new" }) }
+fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }
+"#;
+
+fn shadow(work: &Path, args: &[&str]) -> String {
+    let o =
+        Command::new(env!("CARGO_BIN_EXE_shadow")).args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap();
+    assert!(o.status.success(), "shadow {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+/// A running server and what it has logged.
+struct Srv {
+    child: Child,
+    base: String,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+impl Srv {
+    fn start(work: &Path, db: &str) -> Srv {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+            .args(["serve", "--port", &port, "--host", "127.0.0.1", "--db", db])
+            .current_dir(work)
+            .env("SHADOW_HOME", work.join(".shadow"))
+            .env("NO_COLOR", "1")
+            .env_remove("SHADOW_DB")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let log = Arc::new(Mutex::new(vec![]));
+        loop {
+            let l = lines.next().expect("the server says where it listens").unwrap();
+            let ready = l.starts_with("serving dev on ");
+            log.lock().unwrap().push(l);
+            if ready {
+                break;
+            }
+        }
+        // Keep reading its log so it never blocks on a full pipe.
+        let l2 = log.clone();
+        std::thread::spawn(move || {
+            for l in lines.map_while(Result::ok) {
+                l2.lock().unwrap().push(l);
+            }
+        });
+        Srv { child, base: format!("http://127.0.0.1:{port}"), log }
+    }
+
+    async fn get(&self, path: &str) -> String {
+        reqwest::get(format!("{}{path}", self.base)).await.unwrap().text().await.unwrap()
+    }
+
+    async fn post(&self, path: &str, body: &str) -> String {
+        reqwest::Client::new().post(format!("{}{path}", self.base)).body(body.to_string()).send().await.unwrap().text().await.unwrap()
+    }
+
+    fn logged(&self, what: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|l| l.contains(what))
+    }
+
+    fn stop(mut self) -> Vec<String> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.log.lock().unwrap().clone()
+    }
+}
+
+fn json(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or_else(|e| panic!("{s}: {e}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_tables_from_sqlite_and_migrates_them_between_servers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", tmp.path().join("app.db").display());
+    between_servers(tmp.path(), &db, "sqlite").await;
+}
+
+/// The same on Postgres, through the driver written in Shadowlang, when SHADOW_TEST_POSTGRES=host:port
+/// names a server with a role `trusty` that signs in without a password and may create databases.
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_tables_from_postgres_and_migrates_them_between_servers() {
+    let Ok(addr) = std::env::var("SHADOW_TEST_POSTGRES") else {
+        eprintln!("skipped: set SHADOW_TEST_POSTGRES=host:port to run against a Postgres server");
+        return;
+    };
+    let name = format!("shadow_cli_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
+    let drivers = [&shadow_db_postgres::DRIVER];
+    let admin = shadow_db::open_database(&format!("postgres://trusty@{addr}/trusty?sslmode=disable"), &drivers, None, None).unwrap();
+    admin.connect().unwrap().inspect(&format!("CREATE DATABASE {name}")).unwrap();
+    admin.close().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    between_servers(tmp.path(), &format!("postgres://trusty@{addr}/{name}?sslmode=disable"), "postgres").await;
+}
+
+async fn between_servers(work: &Path, db: &str, engine: &str) {
+    std::fs::write(work.join("v1.shd"), V1).unwrap();
+    std::fs::write(work.join("v2.shd"), V2).unwrap();
+    shadow(work, &["init"]);
+    shadow(work, &["edit", "v1.shd"]);
+    shadow(work, &["env", "set", "dev", "--route", "POST /l/:code=add", "--route", "GET /l/:code=get"]);
+    shadow(work, &["promote"]);
+
+    // The first server creates the table and writes a row.
+    let s = Srv::start(work, db);
+    assert_eq!(s.post("/l/x", "https://x").await, "true");
+    assert_eq!(s.post("/l/x", "https://again").await, "false");
+    assert!(s.logged("table links created as"), "{:?}", s.stop());
+    let log = s.stop();
+    assert!(log.iter().any(|l| l.starts_with(&format!("tables of dev live in {engine}:"))), "{log:?}");
+
+    // A new row shape with migrations: the next server migrates the table.
+    shadow(work, &["rename", "Link", "LinkV1"]);
+    shadow(work, &["edit", "v2.shd"]);
+    shadow(work, &["promote"]);
+    let s = Srv::start(work, db);
+    assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://x", "hits": 0, "title": "" }));
+    assert_eq!(s.post("/l/y", "https://y").await, "true");
+    assert!(s.logged("table links migrated from"), "{:?}", s.stop());
+    s.stop();
+
+    // A fresh server reads what was migrated.
+    let s = Srv::start(work, db);
+    assert_eq!(json(&s.get("/l/y").await), serde_json::json!({ "url": "https://y", "hits": 0, "title": "new" }));
+    s.stop();
+
+    // Roll back: the table goes back down through `down`.
+    shadow(work, &["rollback", "dev"]);
+    let s = Srv::start(work, db);
+    assert_eq!(json(&s.get("/l/y").await), serde_json::json!({ "url": "https://y", "hits": 0 }));
+    assert!(s.logged("table links migrated from") && s.logged("(2 rows)"), "{:?}", s.stop());
+    s.stop();
+    let s = Srv::start(work, db);
+    assert_eq!(json(&s.get("/l/x").await), serde_json::json!({ "url": "https://x", "hits": 0 }));
+    s.stop();
+
+    // A database belongs to one environment.
+    shadow(work, &["env", "create", "prod", "--grant", "Db", "--route", "GET /l/:code=get"]);
+    let o = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["serve", "prod", "--port", "0", "--db", db])
+        .current_dir(work)
+        .env("SHADOW_HOME", work.join(".shadow"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains("holds the tables of environment dev, not prod"), "{err}");
+
+    // gc reads the rows from the database; migrate has nothing to rewrite there.
+    let gc = shadow(work, &["gc", "dev", "--db", db]);
+    assert!(gc.starts_with("dev\n  events: removed 0 old entries"), "{gc}");
+    let o = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["migrate", "dev"])
+        .current_dir(work)
+        .env("SHADOW_HOME", work.join(".shadow"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && err.contains(&format!("dev keeps its tables in {engine}")), "{err}");
+}

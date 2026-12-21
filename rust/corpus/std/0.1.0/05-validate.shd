@@ -1,0 +1,56 @@
+// ---------- Validate ----------
+// Checks that gather every problem instead of stopping at the first. A
+// problem names the field and what is wrong, never the value, so checking
+// personal data does not copy it into error messages.
+
+type Validate.Problem = { field: Text, message: Text }
+
+fn Validate.problem(field: Text, message: Text): List<Validate.Problem> { [Validate.Problem { field: field, message: message }] }
+
+fn Validate.required(field: Text, value: Text): List<Validate.Problem> {
+  if Text.isBlank(value) { Validate.problem(field, "is required") } else { [] }
+}
+
+fn Validate.maxLength(field: Text, value: Text, max: Int): List<Validate.Problem> {
+  if Text.length(value) > max { Validate.problem(field, "must be at most " ++ Int.toText(max) ++ " characters") } else { [] }
+}
+
+fn Validate.minLength(field: Text, value: Text, min: Int): List<Validate.Problem> {
+  if Text.length(value) < min { Validate.problem(field, "must be at least " ++ Int.toText(min) ++ " characters") } else { [] }
+}
+
+// One @, something before it, and a dot in the part after it, with no spaces.
+fn Validate.email(field: Text, value: Text): List<Validate.Problem> {
+  let parts = Text.split(value, "@");
+  let ok = List.length(parts) == 2 && !Text.contains(value, " ")
+    && Option.withDefault(Option.map(List.get(parts, 0), fn(p: Text) => p != ""), false)
+    && Option.withDefault(Option.map(List.get(parts, 1), fn(d: Text) => Text.contains(d, ".") && !Text.startsWith(d, ".") && !Text.endsWith(d, ".")), false);
+  if ok { [] } else { Validate.problem(field, "must be an email address") }
+}
+
+fn Validate.range(field: Text, n: Int, lo: Int, hi: Int): List<Validate.Problem> {
+  if n < lo || n > hi { Validate.problem(field, "must be between " ++ Int.toText(lo) ++ " and " ++ Int.toText(hi)) } else { [] }
+}
+
+fn Validate.oneOf(field: Text, value: Text, options: List<Text>): List<Validate.Problem> {
+  if List.contains(options, value) { [] } else { Validate.problem(field, "must be one of " ++ Text.join(options, ", ")) }
+}
+
+// Every problem from every check, or Ok when there are none.
+fn Validate.all(checks: List<List<Validate.Problem>>): Result<Unit, List<Validate.Problem>> {
+  let problems = List.flatten(checks);
+  if List.isEmpty(problems) { Ok(()) } else { Err(problems) }
+}
+
+// "title is required", one line per problem.
+fn Validate.messages(problems: List<Validate.Problem>): List<Text> {
+  List.map(problems, fn(p: Validate.Problem) => p.field ++ " " ++ p.message)
+}
+
+test validationWorks {
+  let bad = Validate.all([Validate.required("title", " "), Validate.email("email", "ada@"), Validate.range("age", 200, 0, 150)]);
+  let good = Validate.all([Validate.required("title", "Notes"), Validate.email("email", "ada@example.com"), Validate.maxLength("title", "Notes", 80)]);
+  good == Ok(())
+    && Result.mapErr(bad, Validate.messages) == Err(["title is required", "email must be an email address", "age must be between 0 and 150"])
+    && Validate.oneOf("size", "xl", ["s", "m"]) == Validate.problem("size", "must be one of s, m")
+}

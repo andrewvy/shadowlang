@@ -1,0 +1,2483 @@
+# Getting started with Shadowlang
+
+Shadowlang is a typed, functional language for web applications. Three things set it apart: your code lives in a store of definitions rather than in files, every function says in its type what it does to the outside world, and shipping a version means moving a pointer. Documentation is part of the codebase too: docs are values tied to the hash of the code they describe, so they can't silently go out of date, their examples run as tests, and every form of documentation, from editor hovers to release changelogs, is generated from them.
+
+This guide takes you from "Hello, world!" to a small web API, then rolls it back and watches the safety checks stop a risky change. Each lesson builds on the last one. The output shown comes from real runs, except that your hashes will be different.
+
+Plan for about an hour. You should be comfortable with a terminal and have written code in at least one other language.
+
+**Contents**
+
+1. [Set up](#1-set-up)
+2. [Hello, world](#2-hello-world)
+   - [What just happened](#what-just-happened)
+   - [Hello, web](#hello-web)
+3. [Values, functions and lists](#3-values-functions-and-lists)
+4. [Records, variants and pattern matching](#4-records-variants-and-pattern-matching)
+5. [Tests and typed holes](#5-tests-and-typed-holes)
+   - [Docs are values too](#docs-are-values-too)
+6. [Effects: talking to the outside world](#6-effects-talking-to-the-outside-world)
+   - [Doing things at once](#doing-things-at-once)
+7. [Changing code that already exists](#7-changing-code-that-already-exists)
+   - [Renaming](#renaming)
+   - [Replacing a definition](#replacing-a-definition)
+   - [When a change breaks callers](#when-a-change-breaks-callers)
+   - [History](#history)
+8. [Reading error messages](#8-reading-error-messages)
+   - [Warnings, and `shadow fix`](#warnings-and-shadow-fix)
+9. [Shipping: environments, promote and rollback](#9-shipping-environments-promote-and-rollback)
+   - [Real answers: status codes, headers and JSON](#real-answers-status-codes-headers-and-json)
+   - [Reading JSON bodies: extractors and HttpError](#reading-json-bodies-extractors-and-httperror)
+   - [One router for the whole app: guards, layers and a fallback](#one-router-for-the-whole-app-guards-layers-and-a-fallback)
+   - [Data that outlives a deploy: typed tables](#data-that-outlives-a-deploy-typed-tables)
+   - [Cookies, uploads and live updates](#cookies-uploads-and-live-updates)
+   - [Web pages: markup, forms and live updates](#web-pages-markup-forms-and-live-updates)
+   - [Live views: pages that keep state](#live-views-pages-that-keep-state)
+   - [Work outside requests: schedules and jobs](#work-outside-requests-schedules-and-jobs)
+   - [Work that takes days: workflows](#work-that-takes-days-workflows)
+10. [The safety net: approvals](#10-the-safety-net-approvals)
+    - [Approvals: "should this code be allowed to do that?"](#approvals-should-this-code-be-allowed-to-do-that)
+    - [New routes go live through promote too](#new-routes-go-live-through-promote-too)
+    - [Where your app's data lives](#where-your-apps-data-lives)
+    - [Hashes, signatures and how code is kept](#hashes-signatures-and-how-code-is-kept)
+11. [Working alongside agents](#11-working-alongside-agents)
+12. [More power: generics, traits, your own effects and labels](#12-more-power-generics-traits-your-own-effects-and-labels)
+    - [Generics](#generics)
+    - [Effect variables](#effect-variables)
+    - [Traits](#traits)
+    - [Your own effects](#your-own-effects)
+    - [Effects narrowed to one table or one website](#effects-narrowed-to-one-table-or-one-website)
+    - [Labels: personal and secret data](#labels-personal-and-secret-data)
+13. [Sharing code: the standard library and libraries](#13-sharing-code-the-standard-library-and-libraries)
+    - [Using the standard library](#using-the-standard-library)
+    - [Publishing a library](#publishing-a-library)
+    - [Adding a library](#adding-a-library)
+    - [Upgrading](#upgrading)
+    - [Libraries and environments](#libraries-and-environments)
+14. [Cheat sheet](#14-cheat-sheet)
+    - [Syntax](#syntax)
+    - [Types](#types)
+    - [Built-in functions](#built-in-functions)
+    - [Commands](#commands)
+    - [Limits of the prototype](#limits-of-the-prototype)
+    - [Coming soon](#coming-soon)
+
+The example files live in [`examples/tutorial/`](../examples/tutorial).
+
+---
+
+## 1. Set up
+
+You need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition). Check with `cargo --version`. From the repository folder, build and install the `shadow` command:
+
+```sh
+cargo install --path rust/crates/shadow-cli
+```
+
+That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. Check with `shadow version`.
+
+If you would rather not install it, the repository's `bin/` folder has wrappers that build `shadow` the first time you run them:
+
+```sh
+# macOS / Linux
+export PATH="$PWD/bin:$PATH"
+```
+
+```powershell
+# Windows PowerShell
+$env:Path = "$PWD\bin;$env:Path"      # gives you shadow.cmd
+```
+
+Now create a workspace. A workspace is a `.shadow` folder holding the code store and your signing keys. Set `SHADOW_HOME` to keep it somewhere else.
+
+```sh
+mkdir my-first-shadow && cd my-first-shadow
+shadow init
+```
+
+```
+initialized /home/you/my-first-shadow/.shadow (branch main, identity human:local)
+pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
+created environment dev: serves main, grants {Db, Http, Clock, Random, Log}, no approvals needed
+...
+```
+
+`init` makes the `main` branch, where your code lives, pins the standard library there as `std` (section 13), and makes a `dev` environment for running it locally. `human:local` is the name your changes are recorded under in the history. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+
+> **Windows tip:** in PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`.
+
+---
+
+## 2. Hello, world
+
+Create a file called `hello.shd` with your editor:
+
+```shadow
+fn hello(): Text {
+  "Hello, world!"
+}
+
+fn greet(name: Text): Text {
+  "Hello, " ++ name ++ "!"
+}
+```
+
+A few things to notice:
+
+- `fn name(params): ReturnType { body }` defines a function. Top-level functions always spell out their types.
+- A block's value is its last expression. There is no `return`.
+- `++` joins text. `"Hello, ${name}!"` is the same join, written inside the text: `${...}` holds any `Text`, `Int` or `Bool` (or a type with `impl ToText`), and `\${` writes the characters themselves.
+- `"""` starts **raw text**, which ends at the next `"""`. Inside it, `"` and `\` are plain characters and `${` is not special, so JSON and CSS read as written. It may span lines: a line break right after the opening quotes is dropped, and when the closing quotes sit on their own line, their indent comes off every line.
+
+Now add the file to the codebase and run it:
+
+```sh
+shadow edit hello.shd
+shadow run hello
+shadow run greet Ada
+```
+
+```
+patch #f4ff607f41  #470e0c68ba -> #86b0fdce39
+  + hello  #a1d4477289
+  + greet  #c1ec180f44
+Hello, world!
+Hello, Ada!
+```
+
+### What just happened
+
+This is the one idea that makes Shadowlang different, so it's worth a minute.
+
+`shadow edit` did not save your file anywhere. It parsed the file, typechecked it, and stored each definition **by a hash of its content**. `#c1ec180f44` is `greet`'s hash. The name `greet` is just a label pointing at that hash. The table of all your names and their hashes is a *namespace*, and it has a hash of its own. Your edit became a *patch*, which works like a commit: it moved the branch `main` from namespace `#470e0c68ba` to `#86b0fdce39`. If you know git, a namespace is like a tree object and a patch like a commit, except that the unit is a definition, not a line of text.
+
+```sh
+shadow ls
+```
+
+```
+#c1ec180f44      fn    greet : fn(Text) -> Text
+#a1d4477289      fn    hello : fn() -> Text
+```
+
+Your `hello.shd` is now just a scratch file. You could delete it. To see the code again, ask the codebase:
+
+```sh
+shadow view greet
+```
+
+Try running `shadow edit hello.shd` a second time:
+
+```
+no change: hello, greet hashed to the same definition(s). Nothing to redeploy.
+```
+
+Same code, same hash, nothing to do. That stays true if you reformat the file, add comments, or rename a parameter (`name` to `who`). None of those change what the code means, so none of them change the hash.
+
+### Hello, web
+
+Shadowlang is built for web applications, so the same two functions can answer HTTP requests as they are. There is no server code to write and no framework to set up. Map a URL to each function, then promote and serve:
+
+```sh
+shadow env set dev --route "GET /=hello" --route "GET /hello/:name=greet"
+shadow promote
+shadow serve
+```
+
+In a second terminal:
+
+```sh
+curl localhost:8080/                  # Hello, world!
+curl localhost:8080/hello/Ada         # Hello, Ada!
+```
+
+A route is `"METHOD /path=function"`. Each `:name` in the path becomes an argument, so `/hello/Ada` calls `greet("Ada")`, and a function that returns `Text` answers `200 OK` with plain text. `promote` checked that each function fits its route before `dev` started serving it. `dev` is the environment `shadow init` made for trying things locally (section 9 covers environments).
+
+Change `greet`, run `shadow edit hello.shd` and `shadow promote` again, and the running server answers with the new version within a second, without a restart. Stop it with Ctrl-C when you're done. Section 9 builds a small notes API this way, and goes on to status codes, JSON, routers, tables and web pages.
+
+---
+
+## 3. Values, functions and lists
+
+Save this as `basics.shd` (it's also in [`examples/tutorial/02-basics.shd`](../examples/tutorial/02-basics.shd)):
+
+```shadow
+// Numbers, text, booleans, let, if, and lists.
+
+fn square(n: Int): Int {
+  n * n
+}
+
+fn describe(n: Int): Text {
+  let kind = if n % 2 == 0 { "even" } else { "odd" };
+  Int.toText(n) ++ " is " ++ kind
+}
+
+fn fizz(n: Int): Text {
+  if n % 15 == 0 {
+    "FizzBuzz"
+  } else if n % 3 == 0 {
+    "Fizz"
+  } else if n % 5 == 0 {
+    "Buzz"
+  } else {
+    Int.toText(n)
+  }
+}
+
+fn fizzbuzz(upTo: Int): Text {
+  let numbers = List.range(1, upTo + 1);
+  let words = List.map(numbers, fizz);
+  Text.join(words, " ")
+}
+
+fn sumOfSquares(xs: List<Int>): Int {
+  List.fold(xs, 0, fn(total: Int, x: Int) => total + square(x))
+}
+
+fn factorial(n: Int): Int {
+  if n <= 1 { 1 } else { n * factorial(n - 1) }
+}
+```
+
+```sh
+shadow edit basics.shd
+shadow run fizzbuzz 15
+shadow run describe 7
+shadow run sumOfSquares "[1,2,3]"
+shadow run factorial 10
+```
+
+```
+1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz
+7 is odd
+14
+3628800
+```
+
+The pieces:
+
+| You write | Meaning |
+| --- | --- |
+| `Int`, `Text`, `Bool`, `Unit` | Whole numbers, strings, `true`/`false`, and "nothing" written `()` |
+| `List<Int>` | A list. Literals look like `[1, 2, 3]` |
+| `let x = value;` | Name a value inside a block. Bindings never change. |
+| `if c { a } else { b }` | An expression: both branches must have the same type. `else if` chains work. |
+| `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
+| `xs \|> List.map(fizz) \|> List.length` | A pipe: the value on the left goes in as the first argument, so this is `List.length(List.map(xs, fizz))`. `x \|> f` is `f(x)`. It binds looser than any other operator (`a + b \|> f` is `f(a + b)`), and code prints back the way you wrote it, pipe or nested call. |
+| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `std.List.take`, `std.List.sortBy` and friends. |
+
+There are no loops and no variables that change. Where you'd write a loop, use `List.map`, `List.filter` or `List.fold` (a "reduce" that carries a running value, here the total), or recursion. Recursion works as you'd expect (`factorial` calls itself). Functions that call each other also work, and they get stored as a single unit with one hash.
+
+**Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point.
+
+When you pass arguments to `shadow run`, Text parameters take your words as typed. Everything else is read as JSON, which is why the list is quoted: `"[1,2,3]"`.
+
+---
+
+## 4. Records, variants and pattern matching
+
+Real programs need their own types. Save [`examples/tutorial/03-data.shd`](../examples/tutorial/03-data.shd):
+
+```shadow
+type Priority = Low | Medium | High
+
+type Task = {
+  title: Text,
+  done: Bool,
+  priority: Priority,
+}
+
+fn priorityLabel(p: Priority): Text {
+  match p {
+    Low => "low",
+    Medium => "medium",
+    High => "HIGH",
+  }
+}
+
+fn showTask(t: Task): Text {
+  let box = if t.done { "[x]" } else { "[ ]" };
+  box ++ " " ++ t.title ++ " (" ++ priorityLabel(t.priority) ++ ")"
+}
+
+fn sampleTasks(): List<Task> {
+  [
+    Task { title: "Write the parser", done: true, priority: High },
+    Task { title: "Add generics", done: false, priority: Medium },
+    Task { title: "Pick a logo", done: false, priority: Low },
+  ]
+}
+
+fn openTasks(ts: List<Task>): List<Task> {
+  List.filter(ts, fn(t: Task) => !t.done)
+}
+
+fn report(): Text {
+  Text.join(List.map(openTasks(sampleTasks()), showTask), "\n")
+}
+
+// Option is how Shadowlang says "maybe there is no value". There is no null.
+fn parseAge(input: Text): Text {
+  match Text.toInt(input) {
+    Some(n) => if n >= 18 { "adult" } else { "minor" },
+    None => "not a number: " ++ input,
+  }
+}
+```
+
+```sh
+shadow edit 03-data.shd
+shadow run report
+shadow run parseAge 42
+shadow run parseAge abc
+```
+
+```
+[ ] Add generics (medium)
+[ ] Pick a logo (low)
+adult
+not a number: abc
+```
+
+- `type Task = { ... }` is a **record**. Build one with `Task { title: ..., done: ..., priority: ... }` (in any field order) and read fields with `t.title`. A field may be named with a keyword, such as `type` or `fn`, which JSON formats often need: `type Cred = { type: Text, alg: Int }`, `Cred { type: "public-key", alg: -7 }`, `c.type`. A field named like the value you put in it can be written once: `Task { title, done, priority: High }`. A record with one such field takes a trailing comma, `Note { body, }`.
+- `let { title, done: finished } = t;` reads fields into names in one step.
+- `type Priority = Low | Medium | High` is a **variant** (also called an enum, a tagged union or a sum type). `Low`, `Medium` and `High` are its *constructors*, and they can carry values too: `type Shape = Circle(Int) | Rect(Int, Int)`.
+- `match` picks the first arm whose pattern fits. Patterns can be constructors (`Some(n)`), literals (`0`, `"yes"`, `true`), a name that captures the value, or `_` for "anything".
+- `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`.
+- `Option<T>` is either `Some(value)` or `None`. Functions that might not have an answer, like `Text.toInt` or `List.get`, return one.
+- `let Some(n) = Text.toInt(input) else { "not a number" };` takes the value out, or makes the whole block the `else` value when it doesn't match. It works with any one pattern, as in `let Ok(user) = load(id) else { Response.notFound() };`.
+
+---
+
+## 5. Tests and typed holes
+
+Tests are definitions too. Each one is a block that returns `Bool`. Save [`examples/tutorial/04-tests.shd`](../examples/tutorial/04-tests.shd):
+
+```shadow
+test squareOfThree {
+  square(3) == 9
+}
+
+test fizzbuzzFirstFifteen {
+  fizzbuzz(15) == "1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz"
+}
+
+test openTasksSkipsDone {
+  List.length(openTasks(sampleTasks())) == 2
+}
+
+// A typed hole: the code still typechecks and the patch tells you what type belongs here.
+fn shout(t: Text): Text {
+  if Text.length(t) == 0 { "" } else { ?loud }
+}
+```
+
+```sh
+shadow edit 04-tests.shd
+shadow test
+shadow test
+```
+
+```
+patch #3af4e4caf0  #c6b9c3ba38 -> #2a00bea53e
+  + squareOfThree  #f6260be8ce
+  + fizzbuzzFirstFifteen  #1d4d4de895
+  + openTasksSkipsDone  #a17b16706a
+  + shout  #84f79c4ef0
+  ? hole ?loud in shout has type Text
+✓ fizzbuzzFirstFifteen
+✓ openTasksSkipsDone
+✓ squareOfThree
+✓ fizzbuzzFirstFifteen  (cached)
+✓ openTasksSkipsDone  (cached)
+✓ squareOfThree  (cached)
+```
+
+**Why the second run says "cached".** A test's hash includes the hashes of everything it calls, all the way down. If the hash hasn't changed, nothing the test depends on has changed, so its old result is still right. Change `fizz` and only the tests that reach `fizz` run again.
+
+**Holes.** `?loud` is a typed hole: a placeholder for code you haven't written yet. The program still typechecks, the patch tells you the hole needs a `Text`, and everything that doesn't reach the hole runs normally. If a running program does reach it, you get a clear `reached hole ?loud` error. Holes let you (or an agent) sketch a design top-down and fill it in later. You can't ship a hole that live traffic could reach; section 9 covers that.
+
+
+### Docs are values too
+
+In most languages a doc comment is text that tools scrape out of files, so it drifts from the code it describes. In Shadowlang a doc is a value in the codebase, like a function. It is stored by hash and tied to the hash of the definition it describes. Write one with `///` above a definition (plain `//` stays a private note that is never stored):
+
+```shadow
+/// The square of `n`.
+///
+/// ```
+/// square(3) == 9
+/// square(-4) == 16
+/// ```
+///
+/// To add up the squares of a list, use [sumOfSquares].
+fn square(n: Int): Int { n * n }
+```
+
+```sh
+shadow edit basics.shd --intent "document square"
+shadow doc square
+```
+
+Because the codebase knows exactly what each doc describes, a lot comes for free:
+
+- **Docs can't silently go stale.** A doc records the hash of the definition it was written for. Change `square` and the doc is flagged as possibly out of date, in `shadow doc`, in the patch and on the Hub, until someone looks at it again. Fixing a typo in a doc changes no code hash, reruns no test and needs no promote.
+- **Examples are tests.** Each `==` line in a code block runs with `shadow test`, cached by hash like any other test, so an example that stops being true fails the build. A plain expression shows its computed result, and an example with effects is typechecked.
+- **Links follow the code.** `[sumOfSquares]` is saved as a hash, so a rename never breaks it and the doc always shows the current name.
+- **Generated in every form, from one source.** The same doc becomes `shadow doc` in the terminal, your editor's hover, answers for agents over MCP, the Hub's pages and plain Markdown or a static site (`shadow doc --out`). Each one fills in what the code already knows: the signature, the effects, the labels, and the version a name first appeared in. For an app, the Hub also builds pages from its routes, tables and environments, so your API reference writes itself from the code you ship.
+- **Releases come with real changelogs.** Since both the code and its docs are hashed, the difference between two library releases is exact: `shadow lib diff` and `shadow lib upgrade` list each name that was added, removed or changed type, its doc changes beside it, and whether the release should be a major, minor or patch version.
+
+`///` also works above types, tables, tests, record fields, variants and a function's parameters (put the parameters one per line, each doc above its own). A namespace gets its overview page from a `doc` declaration (`///` lines above `doc math`), and longer guides are Markdown files in a `docs/` folder, checked the same way.
+
+---
+
+## 6. Effects: talking to the outside world
+
+So far every function has been *pure*: same input, same output, no side effects. Anything that touches the outside world is an **effect**, and it must appear in the function's signature after a `/`. If you have used Java's checked exceptions, or `async` in JavaScript, the idea is similar: the type says what the function may do, and callers inherit it. Save [`examples/tutorial/05-effects.shd`](../examples/tutorial/05-effects.shd):
+
+```shadow
+fn notes.add(id: Text, body: Text): Text / {Db, Log} {
+  Db.put("note:" ++ id, body);
+  Log.info("saved note " ++ id);
+  "saved " ++ id
+}
+
+fn notes.get(id: Text): Text / {Db} {
+  match Db.get("note:" ++ id) {
+    Some(body) => body,
+    None => "no note " ++ id,
+  }
+}
+
+fn notes.count(): Text / {Db} {
+  Int.toText(List.length(Db.keys("note:"))) ++ " notes"
+}
+
+// Calling an effectful function makes you effectful too.
+fn notes.addTwice(id: Text, body: Text): Text / {Db, Log} {
+  let _ = notes.add(id ++ "-a", body);
+  notes.add(id ++ "-b", body)
+}
+
+test notesRoundTrip {
+  let _ = notes.add("1", "buy milk");
+  notes.get("1") == "buy milk"
+}
+```
+
+- `/ {Db, Log}` says "this function reads or writes the database and writes logs". The typechecker checks this claim. If you forget `Log`, the patch is rejected and the error tells you exactly what to add.
+- Effects travel upward. `notes.addTwice` calls `notes.add`, so it needs `{Db, Log}` too.
+- `expr;` runs something for its effect and throws the result away. `let _ = expr;` does the same thing.
+- Dotted names like `notes.add` are just names. They group related code; there are no modules to import.
+- Tests may use any effect. They run against fake, in-memory handlers, so `notesRoundTrip` never touches a real database. `shadow run` uses the same fakes.
+
+The built-in effects are listed below. The last column says whether an effect can be taken back once it has happened: a bad database write can be corrected, but a sent email can't be unsent. Effects that can't be undone get extra checks before they ship (section 10).
+
+| Effect | Operations | Can it be undone? |
+| --- | --- | --- |
+| `Db` | `Db.get`, `Db.put`, `Db.delete`, `Db.keys`, and every `Table.*` operation | Yes |
+| `Http` | `Http.get` | Yes (reads only) |
+| `Clock` | `Clock.now` | Yes |
+| `Random` | `Random.int`, `Random.bytes` | Yes |
+| `Log` | `Log.info` | Yes |
+| `Config` | `Config.get` (settings the operator gave the server) | Yes |
+| `RateLimit` | `RateLimit.take` (counters the server keeps) | Yes |
+| `Objects` | `Objects.get`, `Objects.putIfAbsent`, `Objects.putIfMatch`, `Objects.list`, `Objects.delete` (an object store the server names) | Yes |
+| `Seal` | `Seal.seal`, `Seal.open` (secrets sealed under the server's master key) | Yes |
+| `Secrets` | `Secrets.get`, `Http.fetchAuth`, `Secrets.hmacSha256`, `Secrets.matches` (API keys sealed to the environment, used without reading them) | Yes |
+| `Events` | `Events.publish` | Yes |
+| `Jobs` | `Jobs.enqueue` and friends (work that runs after the request, section 9) | Yes |
+| `Email` | `Email.send` | **No** |
+| `Payments` | `Payments.charge` | **No** |
+
+Why go to this trouble? Because effects double as **permissions**. An environment such as `prod` grants a set of effects, and code that needs more simply can't be shipped there without a human saying yes. You'll see this in section 10.
+
+### Doing things at once
+
+There is no `async` or `await`. An effect call such as `Db.get` simply waits, and only your request pauses while it does: the server keeps answering everyone else. When you want to wait for several things at the same time, hand the work to `Task` as functions:
+
+```shadow
+fn notes.pair(a: Text, b: Text): Text / {Db} {
+  let both = Task.both(fn() => notes.get(a), fn() => notes.get(b));
+  both.first ++ "\n" ++ both.second
+}
+
+fn notes.many(ids: List<Text>): List<Text> / {Db} {
+  Task.map(ids, fn(id: Text) => notes.get(id))
+}
+```
+
+`Task.both` and `Task.all` run their functions at once and give back every result, in order. `Task.map` is `List.map` with up to 8 calls in flight. `Task.race` keeps the first to succeed, and `Task.timeout(800, f)` answers `None` if `f` takes longer than 800 ms. For rows, `Table.getMany(table, keys)` reads them all in one trip.
+
+- **There are no future or promise values.** You get plain results back, so nothing can be forgotten, stored, or keep running after the request ends. Work that should outlive the request is a job (section 9).
+- **Concurrency isn't an effect.** A `Task` call performs exactly what its functions perform, so `notes.pair` needs only `{Db}`. `Task.timeout` adds `Clock`, because it reads the time.
+- **A failure stops the others**, and the whole call fails with that error. A function that is stopped finishes the effect it already started (a write, an email) and then ends, so nothing is cut off halfway.
+- **Tests stay predictable.** Under `shadow test` and `shadow run`, the functions run one after another in order.
+
+In a live view, `Sub.task` does the same for slow work: it runs the work and sends the result back to `update` as a message, so the page never waits.
+
+---
+
+## 7. Changing code that already exists
+
+Because names point at hashes, some changes that are scary elsewhere are free here.
+
+### Renaming
+
+```sh
+shadow rename square math.square
+shadow view sumOfSquares
+```
+
+```
+patch #46f4b5c9c3  #e99a7e9e2d -> #007cecbc82
+  → square renamed to math.square  (hash unchanged)
+fn sumOfSquares(xs: List<Int>): Int {
+  List.fold(xs, 0, fn(total: Int, x: Int) => total + math.square(x))
+}
+```
+
+No hash changed, so nothing needs retesting or redeploying. Every place that used `square` now *shows* `math.square`, because names are looked up when code is displayed, not when it is stored.
+
+### Replacing a definition
+
+To change a function, write the new version under the same name and `shadow edit` it. Make `High` print more calmly:
+
+```shadow
+fn priorityLabel(p: Priority): Text {
+  match p {
+    Low => "low",
+    Medium => "medium",
+    High => "high!",
+  }
+}
+```
+
+```
+patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
+  ~ priorityLabel  #0ce4e4048f -> #0013e10484
+  ↻ showTask  #a8142374cc -> #7e69c81962  (dependency changed)
+  ↻ report  #ac41be9dfa -> #26be6c409d  (dependency changed)
+```
+
+`~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
+
+### When a change breaks callers
+
+Now try a change that breaks the callers: give `math.square` a second parameter.
+
+```shadow
+fn math.square(n: Int, times: Int): Int {
+  n * n * times
+}
+```
+
+```
+patch #06a6e9892a  #f5ba15fdfb -> #d30d0c5166
+  ~ math.square  #bf1e019c9f -> #2a455c91a2
+  ! todo squareOfThree still uses the old version: squareOfThree: math.square takes 2 argument(s) but was given 1
+  ! todo sumOfSquares still uses the old version: sumOfSquares: math.square takes 2 argument(s) but was given 1
+```
+
+Nothing is broken. `sumOfSquares` keeps calling the *old* `square` by its hash, so `shadow run sumOfSquares "[1,2,3]"` still prints `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them.
+
+### History
+
+Every patch is kept, with who made it and why:
+
+```sh
+shadow log
+```
+
+```
+#06a6e9892a  2026-12-18T19:54:34Z  human:local  experiment  (1 op)
+#bee9eab9ed  2026-12-18T19:54:34Z  human:local  calmer labels  (3 ops)
+#46f4b5c9c3  2026-12-18T19:54:34Z  human:local  rename square to math.square  (1 op)
+...
+```
+
+Add `--intent "why I did this"` to any `edit` to record your reason. Other useful questions to ask the codebase:
+
+```sh
+shadow callers greet       # who uses greet?
+shadow deps fizzbuzz       # what does fizzbuzz use?
+shadow pack fizzbuzz       # fizzbuzz plus everything it depends on, as text
+```
+
+---
+
+## 8. Reading error messages
+
+Every error has the same shape: a code, a one-line message, the lines it points at with a label under the exact spot, and a `help:` line with the fix, often shown as the corrected line. Here are the common ones.
+
+**Wrong type**
+
+```shadow
+fn bad(n: Int): Text {
+  n + 1
+}
+```
+
+```
+error[S0302]: mismatched types
+ --> bad.shd:2:3  (in `bad`)
+  |
+1 | fn bad(n: Int): Text {
+  |                 ---- expected `Text` because of this return type
+2 |   n + 1
+  |   ^^^^^ expected `Text`, found `Int`
+  |
+help: convert the number to text
+  |
+2 |   Int.toText(n + 1)
+  |   ~~~~~~~~~~~~~~~~~
+
+error: patch rejected: 1 definition failed to check; nothing was written
+
+For more information about this error, try `shadow explain S0302`.
+```
+
+The `^^^` line is the problem; the `---` line is why. `shadow explain S0302` prints a longer explanation with examples.
+
+**Undeclared effect**
+
+```shadow
+fn save(x: Text): Text {
+  Db.put("k", x);
+  x
+}
+```
+
+```
+error[S0401]: undeclared effect `Db` in `save`
+ --> save.shd:2:3  (in `save`)
+  |
+1 | fn save(x: Text): Text {
+  |                   ---- the signature declares no effects
+2 |   Db.put("k", x);
+  |   ^^^^^^^^^^^^^^ `Db.put` performs `Db`
+  |
+help: declare it in the signature: `/ {Db}`
+  |
+1 | fn save(x: Text): Text / {Db} {
+  |                        +++++++
+```
+
+**Typo in a name**
+
+```
+error[S0201]: unknown name `gret`
+ --> typo.shd:2:3  (in `hello`)
+  |
+2 |   gret("Ada")
+  |   ^^^^ not found on this branch
+  |
+help: a definition with a similar name exists: `greet`
+```
+
+Fields, types, constructors, effects, branches, environments and even commands (`shadow promte`) get the same close-match help.
+
+**Habits from other languages**
+
+```
+error[S0102]: `return` is not Shadowlang
+ --> ret.shd:2:3
+  |
+2 |   return n * 2
+  |   ^^^^^^ not a keyword here
+  |
+help: the last expression of a block is its value; drop `return`
+```
+
+The same kind of hint appears for `const`, `var`, `function`, `def`, `null`, `throw`, loops, `class`, `import`, `'single quotes'`, `->` before a return type, `and`/`or`/`not`, `elif`, `True`, `===`, `let mut`, and `+` on text.
+
+**A `match` that misses a case**
+
+```
+error[S0306]: match is not exhaustive; missing: Medium
+ --> label.shd:2:9  (in `priorityLabel`)
+  |
+2 |   match p {
+  |         ^ `Medium` not covered
+  |
+help: add an arm for `Medium`; the typed hole keeps the patch checking until you fill it
+  |
+4 |     High => "HIGH", Medium => ?todo,
+  |                    +++++++++++++++++
+```
+
+Fixes that would leave something for you to decide use a typed hole such as `?todo`. The patch still checks, and the hole shows up as a to-do until you fill it.
+
+When a patch fails, *nothing* in it is applied, and every failing definition is listed, so you can fix them all and resubmit. Add `--json` to any command to get the same errors as structured data with exact edits, which is what agents and the VS Code quick fixes use. Fixes marked `"applicability": "machine"` are safe to apply as they are.
+
+### Warnings, and `shadow fix`
+
+Some code checks but is probably not what you meant. Shadowlang flags it with a *lint*, the way Clippy does for Rust. Save this as `tidy.shd`:
+
+```shadow
+fn describe(n: Int, unit: Text): Text {
+  let label = Int.toText(n);
+  if n > 1 == true { label ++ " items" } else { label ++ " item" }
+}
+```
+
+```sh
+shadow edit tidy.shd
+```
+
+```
+patch #c66383e907  #470e0c68ba -> #0e42158e9f
+  + describe  #a2ee815e52
+
+warning[unused_variable]: unused parameter `unit`
+ --> tidy.shd:1:21  (in `describe`)
+  |
+1 | fn describe(n: Int, unit: Text): Text {
+  |                     ^^^^ never used in the body
+  |
+  = note: `unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in describe` silences it here
+help: if it is unused on purpose, name it `_unit`
+  |
+1 | fn describe(n: Int, _unit: Text): Text {
+  |                     ~~~~~
+
+warning[bool_comparison]: comparing with `true`
+ --> tidy.shd:3:6  (in `describe`)
+  |
+3 |   if n > 1 == true { label ++ " items" } else { label ++ " item" }
+  |      ^^^^^^^^^^^^^ this comparison is not needed
+  |
+  = note: `bool_comparison` is a warning by default (complexity lints); `shadow lint allow bool_comparison --in describe` silences it here
+help: write `n > 1`
+  |
+3 |   if n > 1 { label ++ " items" } else { label ++ " item" }
+  |      ~~~~~
+
+warning: `tidy.shd` generated 2 warnings (run `shadow fix tidy.shd` to apply 2 suggestions)
+```
+
+Warnings never block a patch: it went in. To apply the fixes, do what the last line says:
+
+```sh
+shadow fix tidy.shd
+```
+
+```
+fixed tidy.shd: 2 fixes
+  tidy.shd:1  [unused_variable] if it is unused on purpose, name it `_unit` (in describe)
+  tidy.shd:3  [bool_comparison] write `n > 1` (in describe)
+
+the file checks with no warnings
+```
+
+`shadow fix` rewrites the file, checks it again, and repeats until nothing more applies. It never patches the branch: run `shadow edit tidy.shd` afterwards. It only applies fixes marked safe to apply as they are. `--maybe` adds fixes that are probably right (such as removing an effect you declared but don't use yet), `--holes` adds ones that leave a `?todo` for you, and `--dry-run` shows the diff without writing. It also applies the safe fixes for errors, such as `->` before a return type.
+
+Every lint has a level: `allow` (off), `warn`, or `deny` (the patch is rejected). Lints come in groups that set the default:
+
+| Group | Default | What it catches |
+|---|---|---|
+| `correctness` | deny | code that is almost certainly wrong, such as `a.day == a.day` (`eq_op`) |
+| `suspicious` | warn | unused parameters, bindings and effects, unreachable match arms, statements with no effect, `if` with two equal branches |
+| `style` | warn | names in the wrong case, `let x = e; x`, `fn(n: Int) => f(n)` where `f` would do |
+| `complexity` | warn | `ok == true`, `if c { true } else { false }` |
+| `pedantic` | allow | stricter rules you turn on yourself, such as `shadowed_name` |
+
+```sh
+shadow lint list                                    # every lint, its group and level
+shadow lint set style allow                         # this workspace: no style warnings
+shadow lint set unused_effect deny                  # this workspace: reject unused effects
+shadow lint allow unused_variable --in describe --reason "kept for the API"
+shadow edit tidy.shd -D unused_variable             # one run: -A allow, -W warn, -D deny
+shadow lint                                         # lint everything on the branch
+shadow explain unused_effect                        # what a lint means and why
+```
+
+Levels live in `.shadow/config.json`, so they apply to everything you run in this workspace, including VS Code and agents using `shadow mcp`. In VS Code warnings show as yellow squiggles, each fix is a quick fix, and **Source Action → Apply N safe fixes** does what `shadow fix` does.
+
+---
+
+## 9. Shipping: environments, promote and rollback
+
+An **environment** such as `prod` is a pointer to a namespace hash, plus three settings: which URL routes call which functions, which effects it grants, and how strict its policy is. Deploying is just moving that pointer, and rolling back is just moving it back.
+
+You already have one: `init` made `dev`. To try your code locally, map a route and promote; `promote`, `check` and `serve` use `dev` when you don't name an environment:
+
+```sh
+shadow env set dev --route "GET /notes/:id=notes.get"
+shadow promote
+shadow serve
+```
+
+`dev` is relaxed: it never waits for a human and failing tests don't block it. `prod` is where the safety checks bite, so the rest of this section uses it.
+
+Create `prod`. It grants only `Db` and `Log`, and maps three routes to the notes functions from section 6:
+
+```sh
+shadow env create prod --grant Db,Log \
+  --route "POST /notes/:id=notes.add" \
+  --route "GET /notes/:id=notes.get" \
+  --route "GET /notes=notes.count"
+
+shadow promote prod
+```
+
+```
+created prod: grants {Db, Log}, 3 route(s)
+note: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a Hub).
+promote prod: (empty) -> #e99a7e9e2d
+  tests: 4/4 pass (4 run, 0 cached by hash)
+  effects POST /notes/:id: {Db, Log}  (+Db +Log)
+  effects GET /notes/:id: {Db}  (+Db)
+  effects GET /notes: {Db}  (+Db)
+promoted: prod now serves #e99a7e9e2d (pointer swap in 15 ms incl. evidence)
+```
+
+Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses, and checked that `prod` grants all of them. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
+
+Start the server in a second terminal (same folder, same `SHADOW_HOME`) and send it some traffic:
+
+```sh
+shadow serve prod --port 8080
+```
+
+```sh
+curl -X POST localhost:8080/notes/1 -d "buy milk"     # saved 1
+curl localhost:8080/notes/1                            # buy milk
+curl localhost:8080/notes/2                            # no note 2
+```
+
+`:id` in a route becomes the function's first argument, and the body of a POST becomes the last one. Each response carries `x-shadow-ns` and `x-shadow-hash` headers saying exactly which version answered.
+
+`shadow serve` listens on every address the machine has, IPv6 and IPv4, so other machines on your network can reach it too. On a machine with no IPv6 it falls back to IPv4 (`0.0.0.0`) by itself, and on Windows it always uses IPv4. Pass `--host 127.0.0.1` to keep it to this machine. `GET /.well-known/shadow/health` says which version is being served (`{"env":"prod","ns":"sh1_...","seq":1,"status":"serving #e99a7e9e2d",...}`), and answers `503` until there is one, so it is the path to give a load balancer's health check.
+
+Now change the missing-note message. Save this as `notes-get.shd`:
+
+```shadow
+fn notes.get(id: Text): Text / {Db} {
+  match Db.get("note:" ++ id) {
+    Some(body) => body,
+    None => "note " ++ id ++ " not found",
+  }
+}
+```
+
+```sh
+shadow edit notes-get.shd --intent "clearer missing-note message"
+shadow promote prod
+```
+
+```sh
+curl localhost:8080/notes/2                            # note 2 not found
+```
+
+The server never restarted. It reads the pointer again every second, so it was serving the new version before you finished typing. (A script that promotes and then calls the server at once can pass `--notify http://localhost:8080` to `promote`, which tells the server to look now.) A request that was already running when you promoted finishes on the version it started with, and a request never writes anything from a version older than the one live when it arrived.
+
+Changed your mind?
+
+```sh
+shadow rollback prod
+curl localhost:8080/notes/2                            # no note 2
+```
+
+```
+rolled back prod to #e99a7e9e2d in 4.5 ms
+```
+
+There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
+
+### Real answers: status codes, headers and JSON
+
+So far every handler returned `Text`, which the server sends as `200 OK`. A missing note should be a `404`, a bad request a `400`, and a client that wants data should get JSON. Save [`examples/tutorial/06-http.shd`](../examples/tutorial/06-http.shd); here are the important parts:
+
+```shadow
+type Note = { id: Text, body: Text }
+
+// Some(note) is sent as JSON; None becomes a 404.
+fn notes.find(id: Text): Option<Note> / {Db} {
+  Option.map(Db.get("note:" ++ id), fn(body: Text) => Note { id: id, body: body })
+}
+
+// Pick the status code yourself with Response.
+fn notes.create(id: Text, body: Text): Response / {Db, Log} {
+  if Text.trim(body) == "" {
+    Response.badRequest("a note needs some text")
+  } else {
+    match Db.get("note:" ++ id) {
+      Some(_) => Response.conflict("note " ++ id ++ " already exists"),
+      None => {
+        Db.put("note:" ++ id, body);
+        Log.info("saved note " ++ id);
+        Response.withHeader(Response.created("saved " ++ id), "Location", "/notes/" ++ id)
+      },
+    }
+  }
+}
+
+// Take one Request to see the query string, headers and body.
+fn notes.search(req: Request): List<Text> / {Db} {
+  let q = Option.withDefault(Request.query(req, "q"), "");
+  List.filter(Db.keys("note:"), fn(k: Text) => Text.contains(k, q))
+}
+```
+
+Load it, map the routes on `dev`, and promote:
+
+```sh
+shadow edit examples/tutorial/06-http.shd --intent "real HTTP answers"
+shadow env set dev --route "POST /notes/:id=notes.create" --route "GET /notes/:id=notes.find" \
+  --route "POST /import=notes.import" --route "GET /search=notes.search"
+shadow promote
+shadow serve --port 8081
+```
+
+```sh
+curl -i -X POST localhost:8081/notes/1 -d "buy milk"   # 201 Created, location: /notes/1
+curl -i -X POST localhost:8081/notes/1 -d "buy eggs"   # 409 Conflict: note 1 already exists
+curl -i -X POST localhost:8081/notes/2 -d ""           # 400 Bad Request
+curl localhost:8081/notes/1                             # {"body":"buy milk","id":"1"}
+curl -i localhost:8081/notes/3                          # 404 Not Found
+curl -X POST localhost:8081/import -d '{"id": "4", "body": "call mom"}'   # 201, {"body":"call mom","id":"4"}
+curl "localhost:8081/search?q=1"                        # ["note:1"]
+```
+
+`notes.import` in the file reads a JSON body: `Request.json(req)` gives an `Option<Json>`, and `Json.get`, `Json.text` and `Option.andThen` pick fields out of it without a pile of nested `match`es. For an API there is a shorter way, which also answers a body that doesn't fit: see [Reading JSON bodies](#reading-json-bodies-extractors-and-httperror) below.
+
+What a handler returns decides the answer:
+
+| Handler returns | The client gets |
+| --- | --- |
+| `Text` | `200`, plain text |
+| `Response` | exactly that status, headers and body |
+| `Option<T>` | `None` is a `404`; `Some(x)` is answered as `x` |
+| `Unit` | `204 No Content` |
+| `Result<T, HttpError>` or `Result<T, Response>` | `Ok(x)` is answered as `x` would be; `Err(e)` is the error (below) |
+| `HttpError` | its JSON error, `{"error": {"code": ..., "message": ...}}`, with its status |
+| anything else (records, lists, numbers, variants) | `200`, JSON |
+
+Errors answer with a JSON body in the shape Shadow Hub uses for its own errors, `{"error": {"code": "not_found", "message": "no note n7"}}`, and `content-type: application/json`. That goes for `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict`, and for `Response.error(status, message)`, which takes any status from 400 to 599. For a page, answer with HTML instead (`Response.html`, below). The code is a short word for the status: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found` (404), `method_not_allowed` (405), `timeout` (408), `conflict` (409), `gone` (410), `too_large` (413), `invalid` (422), `rate_limited` (429), `internal` (500), `not_implemented` (501), `bad_gateway` (502), `unavailable` (503), `gateway_timeout` (504) and a few more; any other status gets `client_error` or `server_error`.
+
+A handler takes either one `Text` or `Int` per `:param` (plus the body, as `Text`, for `POST`, `PUT` and `PATCH`), or a single `Request`. `promote` refuses a route whose handler takes anything else, and two routes that match the same requests, like `GET /:code` and `GET /:id`. A literal path wins over a parameter, so `GET /notes` and `GET /:code` can live side by side. Routes in a router can instead ask for typed parameters such as `Body<T>` and `Path<T>`, as the next part shows.
+
+The server keeps you safe from a few classic mistakes:
+
+- A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
+- Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). A `Content-Type` that a browser would run, such as HTML, SVG, XML or JavaScript, is refused too: make pages with markup and `Response.html`, which escapes what goes in, and send files with `Response.file`.
+- If your code fails, the client sees only `500 internal error (error <id>)`. The real error goes to the server log under the same id, so you can find it.
+
+`Response`, `Request` and `Json` are ordinary values, so tests can check them. `shadow run` takes a request as text, like `shadow run notes.search "GET /search?q=1"`, or as JSON with `method`, `path`, `headers` and `body`:
+
+```shadow
+test createdNotesAre201ThenConflict {
+  let first = notes.create("7", "call mom");
+  let again = notes.create("7", "call dad");
+  Response.status(first) == 201 && Response.status(again) == 409 && Response.header(first, "location") == Some("/notes/7")
+}
+```
+
+### Reading JSON bodies: extractors and HttpError
+
+An API handler usually needs to know who is calling, read a path parameter and decode a JSON body, and each step can fail with its own answer. Ask for each one as a typed parameter, called an *extractor*, and the server fills them in before the handler runs, as in axum:
+
+```shadow
+type NewItem = { title: Text, due: Option<Int>, tags: List<Text> }
+type Item = { list: Text, title: Text, due: Int, tags: List<Text>, by: Text }
+type ListAt = { list: Text }           // the route's :list
+
+fn items.create(who: Caller, at: Path<ListAt>, body: Body<NewItem>): Result<Response, HttpError> / {Db} {
+  let new = body.value;
+  if Text.trim(new.title) == "" {
+    Err(HttpError.new(422, "title: must not be empty"))
+  } else {
+    let item = Item { list: at.value.list, title: new.title, due: Option.withDefault(new.due, 0), tags: new.tags, by: who.name };
+    Db.put("item:" ++ item.list ++ ":" ++ item.title, Json.encode(item));
+    Ok(Response.json(201, item))
+  }
+}
+
+fn items.router(): Router {
+  Router.routes([Route.post("/lists/:list/items", items.create)])
+}
+```
+
+`Caller` is your own type, so you say how to get one from a request with an `Extract` impl:
+
+```shadow
+type Caller = { name: Text }
+
+// Who is calling: the bearer token's owner, or a 401.
+impl Extract<Caller> {
+  fn extract(req: Request): Result<Caller, HttpError> {
+    match Request.bearer(req) {
+      Some(t) => if t == "s3cret" { Ok(Caller { name: "ann" }) } else { Err(HttpError.unauthorized("unknown token")) },
+      None => Err(HttpError.unauthorized("send Authorization: Bearer <token>")),
+    }
+  }
+}
+```
+
+Serve it with `shadow env set dev --router items.router` and `shadow promote` (routers are covered in the next part). Then `curl -X POST localhost:8081/lists/home/items -H "authorization: Bearer s3cret" -d '{"title": "milk", "tags": [7]}'` answers `400 {"error":{"code":"bad_request","message":"tags[0]: expected Text, found 7"}}`, and the handler never runs.
+
+The extractors are run left to right, and the first one that fails is the answer:
+
+| Parameter | Filled from |
+| --- | --- |
+| `Body<T>` | the body, decoded from JSON into `T` |
+| `Query<T>` | the query string, into a record of `Text`, `Int`, `Bool`, `Option<Text>` and `Option<Int>` fields (`?page=two` is a `400`, `query: page must be a whole number`) |
+| `Path<T>` | the route's `:params` and `*rest`, into a record with one field per parameter. Promote checks that every field is a parameter of the route, so a typo is caught before anything is served. |
+| `FormBody<T>` | a urlencoded or multipart form body, into a record of the same kinds of fields as `Query` |
+| your own type | its `impl Extract<T>`. The impl reads only the request and performs no effects; for a check that needs `Db` or `Config`, such as looking a session up, use a guard (below). |
+| `Request` | the whole request, for anything the others don't cover |
+
+`Body`, `Query`, `Path` and `FormBody` are records with one field, `value`. Each failure is a `400` whose message names the place: `title: missing (expected Text)`, `due: expected Int, found "7"`, `tags[1]: expected Text, found 7`, `the body is not valid JSON`. Fields of an `Option` type may be missing or `null`, and fields the record doesn't name are ignored. Because the server knows which routes read a body, a route whose handler takes no `Body`, `FormBody` or `Request` refuses a request with a body before reading it, and `shadow env show` and the approval screen say what each route reads (`POST /lists/:list/items  from items.router: items.create (reads Caller, path ListAt, body NewItem)`).
+
+- What decodes: `Int`, `Text`, `Bool`, `Json` (anything), `Bytes` (base64 text), `List`, `Option`, records of those, and variants written the way `Json.from` writes them (`"Bug"`, or `{"tag": "Other", "values": ["x"]}`). This is the built-in trait `Decode`, which a type gets from its structure like `Eq`. A record with a function inside has none, and neither has an opaque type: write `impl Decode<Email> { fn decode(j: Json): Result<Email, Text> { ... } }` (and name `Decode.Email` in the type's `for` list) to decode one through your own checks, or decode a `Text` and build it after.
+- Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. `?` works as in Rust: on an `Err` it returns that error from the function at once, and otherwise it unwraps the `Ok` value.
+- `HttpError` is a record, `{ status: Int, code: Text, message: Text }`. Make one with `HttpError.new(status, message)` (the code is the status's word, as for `Response.error`), `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, or as a record literal for a code of your own. `Response.fromError(e)` turns one into a `Response` by hand. Its status must be 400 to 599.
+
+A `Result` whose error is not an `HttpError` (or a `Response`) has no answer of its own, so `promote` refuses it as a handler. `?` on such a `Result` inside a handler says how to convert it: `std.Result.mapErr(r, HttpError.badRequest)?`. When nothing says which record to decode into, the checker asks for the annotation (`S0324`). A `--route` handler (one without a router) keeps the positional `:param` and body arguments from the start of this section.
+
+Or give your own type an answer with the built-in trait `Respond`. Promote looks for an impl for the handler's declared return type (or, for a `Result`, for its `Ok` and its `Err` types) and serves the route through it:
+
+```shadow
+type OAuthError = { error: Text, description: Text }
+impl Respond<OAuthError> { fn respond(e: OAuthError): Response { Response.json(400, e) } }
+
+fn auth.token(form: FormBody<TokenForm>): Result<Text, OAuthError> { ... }   // Err(e) answers 400 {"error": ...}
+```
+
+`promote` says `POST /token answers auth.token through err Respond.OAuthError`, and the route's hash includes the impl's, so changing the impl changes the routes it answers (and they need approval like any other change). The same goes for `Extract` impls. Only your own types are looked up: `Text`, `HttpError`, `Response` and the other built-in types answer as before.
+
+### One router for the whole app: guards, layers and a fallback
+
+Once an app has more than a few routes, two things repeat: the `--route` lines, and the first lines of every handler (who is calling, logging). A **router** is the routes as a value, built by one function. A **guard** runs before the handlers under it and hands them a value, and a **layer** wraps them, like middleware in Express or axum. Here is a notes API with both:
+
+```shadow
+type Caller = { name: Text, admin: Bool }
+type NoteAt = { id: Text }
+
+// A guard: Ok(caller) goes to every handler under it, as its first argument;
+// Err is the answer, and the handler never runs.
+fn notes.caller(req: Request): Result<Caller, HttpError> { ... }
+
+// A guard inside another gets the outer one's value first.
+fn notes.admin(c: Caller, _req: Request): Result<Caller, HttpError> {
+  if c.admin { Ok(c) } else { Err(HttpError.forbidden("admins only")) }
+}
+
+// A layer: generic over what it wraps, so a route's effects are Log and the handler's.
+// <e> is an effect variable (section 12): whatever effects `next` has, the layer has too.
+fn notes.logged<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Log, e} {
+  let res = next(req);
+  Log.info(Request.method(req) ++ " " ++ Request.path(req) ++ " " ++ Int.toText(Response.status(res)));
+  res
+}
+
+fn notes.list(_c: Caller): List<Text> / {Db} { Db.keys("note:") }
+fn notes.show(_c: Caller, at: Path<NoteAt>): Option<Json> / {Db} { Option.andThen(Db.get("note:" ++ at.value.id), Json.parse) }
+
+fn notes.router(): Router {
+  let signedIn: Router<Caller> = Router.routes([
+    Route.get("/", notes.list),
+    Route.post("/", notes.create),
+    Route.get("/:id", notes.show),
+    Route.with(notes.admin, Router.routes([Route.delete("/:id", notes.remove)])),
+  ]);
+  let app = Router.all([
+    Router.routes([Route.get("/", notes.home), Route.any("/health", notes.health)]),
+    Router.routes([Router.nest("/notes", Router.routes([Route.with(notes.caller, signedIn)]))]),
+  ]);
+  Router.fallback(Router.layer(app, notes.logged), notes.missing)
+}
+```
+
+The other handlers (`notes.create`, `notes.remove`, `notes.home`, `notes.health`, `notes.missing`) are ordinary functions of the same kind. Save it all as `notes.shd`, then:
+
+```sh
+shadow edit notes.shd --intent "notes router"
+shadow env set dev --router notes.router --grant Db,Log
+shadow promote dev
+```
+
+`Router<Caller>` is a router whose handlers expect a `Caller` first, and `Route.with(notes.caller, signedIn)` is what supplies one. The checker follows this, so a handler under the wrong guard is a type error at `shadow edit`, pointing at the router function. A bare `Router` means `Router<Unit>`: routes that need nothing in front of them, which is what `--router` takes.
+
+`promote` runs `notes.router()` once and checks every route it produces as if it were a `--route`: the handler's extractors and return type, overlapping routes, and the effects of everything in front of the handler against the grants (`GET /notes: {Db, Log}`: `Db` from the handler, `Log` from the layer). The server then serves that table, so a router costs nothing per request. `shadow env show dev` says what runs for each route:
+
+```
+  GET /notes  #961b69ea10  from notes.router: layer notes.logged -> guard notes.caller -> notes.list
+  DELETE /notes/:id  #3641d16d7c  from notes.router: layer notes.logged -> guard notes.caller -> guard notes.admin -> notes.remove
+  FALLBACK  #7b85b5b9b9  from notes.router: notes.missing
+```
+
+`curl localhost:8081/notes` answers `401 {"error":{"code":"unauthorized","message":"send Authorization: Bearer <token>"}}` (the guard's `Err`). With `-H "authorization: Bearer bob-token" -X DELETE .../notes/milk-run` it is `403 ... admins only` (the inner guard). `curl -X PUT localhost:8081/notes` is `405` with `Allow: GET, HEAD, POST, OPTIONS`, and `curl localhost:8081/nope` is the fallback's answer.
+
+- `Route.get/post/put/patch/delete(pattern, handler)`, and `Route.any` for every method (a route for the method itself wins over it). Patterns are those of `--route`: `:name` segments and a last `*rest`.
+- `Router.routes([...])` makes a router, `Router.nest("/notes", r)` mounts one under a prefix, and `Router.all([a, b, c])` joins a list of routers (at most one of them may have a fallback). `Router.merge(a, b)` joins two.
+- `Route.with(guard, r)`: a guard is `fn(req: Request): Result<c, HttpError>` (or `Result<c, Response>`). Its `Ok` value is the first argument of each handler under it, followed by the handler's extractors. A guard inside another takes the outer one's value first: `fn(outer: C, req: Request): Result<d, HttpError>`.
+- `Router.layer(r, layer)`: a layer is `fn(req: Request, next: fn(Request) -> Response / {e}): Response / {..., e}`. It wraps every route of `r` (the fallback too, if `r` has it). The last layer added is the outermost.
+- `Router.fallback(r, handler)` answers what no route matches. Only the outermost router has one. Without one, an unmatched request gets a JSON `404` (`{"error":{"code":"not_found","message":"no route for GET /nope"}}`), or plain text if the client asks for HTML.
+- **Methods.** A path that matches with the wrong method gets `405` with an `Allow` header, before the fallback. A `GET` route also answers `HEAD` (with no body), and `OPTIONS` gets `204` with `Allow` unless a route or a CORS policy answers it.
+- Handlers, guards, layers and extractor impls in a router must be named functions, not lambdas, so the evidence can name them. A router function takes nothing and performs no effects (`fn notes.router(): Router`). Routes from a router and `--route`s can be mixed, but not for the same route. `--no-router` stops using it, and `--unroute "GET /x"` drops one `--route`.
+- Builtin layers:
+  - `Layer.rateLimit(key, perMinute, burst)`, with `key` a function from the request to a text, such as `fn app.ip(req: Request): Text { "ip:" ++ Request.clientIp(req) }`. Over the limit it answers `429` with `retry-after`, and the routes need the `RateLimit` grant. `Layer.rateLimitBy(rule, refuse)` does the same with the bucket and rate from `rule: fn(Request) -> RateRule` per request (which may have effects such as `Config`), and the refusal from `refuse: fn(Int) -> HttpError`, given the seconds to wait.
+  - `Layer.sameOrigin(["https://app.example"])` refuses a state-changing request whose `Origin` header is not listed: the rule against cross-site form posts riding on a cookie. `Layer.requireHeader("x-app-page", "1")` refuses a request without that header.
+  - `Layer.timeout(2000)` stops what it wraps after 2000 ms of wall time and answers `503`, with `retry-after` only if nothing had been changed yet. Writes already made are not undone. It only counts time when serving: in tests it does nothing.
+  - `Layer.requestId` takes `x-request-id` from the request (if your proxy sets one) or makes one, puts it on the response, and starts every `Log` line of that request with it. `Request.id(req)` reads it (`None` without the layer). In tests the ids are numbered, `req-1`, `req-2`, so answers stay the same from run to run.
+  - `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })` adds the headers pages usually want, with checked values, unless the handler set them itself: `hsts` is the `Strict-Transport-Security` max-age in seconds (0 for none), `frameAncestors` lists who may show the page in a frame (`["none"]`, `["self"]` or origins), and `referrerPolicy` is a `Referrer-Policy` value such as `"strict-origin-when-cross-origin"`. `nosniff` and the page's Content-Security-Policy are always set.
+  - `Layer.etag` gives a `200` answer to `GET` an `ETag` (the body's sha256) and answers `304` when the browser already has it. Because handlers are pure, the same code and request give the same body, so this is exact.
+- The server compresses text, JSON and HTML answers of 1 KiB or more with `gzip` or `br` when the client accepts it. Event streams, sockets and files that are already compressed are left alone. A compressed answer's `ETag` becomes weak (`W/"..."`), and `Layer.etag` still matches it.
+- Routers work the same through a Shadow Hub (`shadow env set --router` behind `shadow hub login`), but need a Hub of this version or newer: an older Hub refuses to promote router code and `shadow` says so (`the Hub is older than this shadow`).
+
+**Body limits and CORS.** Some rules have to act before any code runs, so they are route settings rather than layers. Write them on a router, and they apply to every route in it:
+
+```shadow
+fn app.router(): Router {
+  let api = Router.cors(Router.routes([...]), Cors {
+    origins: ["https://app.example"], methods: ["GET", "POST"], headers: ["content-type"],
+    credentials: false, maxAge: 600,
+  });
+  let imports = Router.limit(Router.routes([Route.post("/import", app.import)]), Limits { body: 8 * 1024 * 1024 });
+  Router.all([api, imports])
+}
+```
+
+`Router.limit(r, Limits { body })` is the largest body the routes of `r` read, from 0 to 32 MiB. Without it the limit is 1 MiB, and 10 MiB for multipart uploads. `Router.cors(r, Cors { ... })` lets pages from the listed origins call those routes from the browser: the server answers the browser's preflight `OPTIONS` request from the policy, and adds `Access-Control-Allow-Origin` to answers for a listed origin. Any other origin gets no CORS headers, so the browser blocks it. A limit on an inner router wins over one around it, and a route takes one CORS policy. Promote refuses `credentials: true` with `origins: ["*"]` (browsers refuse it too) and two different policies on one path, since the browser's preflight asks the path. CORS opens reading to other origins, not writing: keep `Layer.sameOrigin` on cookie-authenticated routes that change things. `Router.handle` applies the same settings, so a test can send a preflight or an oversized body. Settings are signed into the environment record with the routes and listed in the evidence (`POST /import reads up to 8 MiB`, `cors https://app.example`), so an approver sees them.
+
+**Testing a whole router.** Guards, extractors and handlers are plain functions, so tests can call them one at a time (`notes.admin(Caller { name: "bob", admin: false }, req)`). To test what the server would do, with guards, layers, `405`s and the fallback, send a request through the router:
+
+```shadow
+test deleteNeedsAToken {
+  let res = Router.handle(notes.router(), Request.new("DELETE", "/notes/n1", ""));
+  Response.status(res) == 401          // notes.caller refuses before notes.admin runs
+}
+```
+
+`Router.handle` flattens the router exactly as promote does and runs the matching route with the test's fake effects. It performs the `Test` effect, which no environment can grant, so only tests can call it.
+
+### Data that outlives a deploy: typed tables
+
+`Db` stores plain text under text keys, so nothing checks what you put there. A **table** holds rows of one declared type, and the type checker knows it. Save [`examples/tutorial/07-tables.shd`](../examples/tutorial/07-tables.shd):
+
+```shadow
+type Todo = { title: Text, done: Bool }
+
+// The table's name is where its rows live. Keys are Text or Int.
+table todos: Table<Text, Todo>
+
+// insert only creates: it answers false when the id is taken.
+fn todos.add(id: Text, title: Text): Response / {Db} {
+  if Table.insert(todos, id, Todo { title: title, done: false }) {
+    Response.created("added " ++ id)
+  } else {
+    Response.conflict("todo " ++ id ++ " already exists")
+  }
+}
+
+fn todos.get(id: Text): Option<Todo> / {Db} {
+  Table.get(todos, id)
+}
+
+// update reads the row, runs a pure function, and writes only if nobody
+// changed the row in between; otherwise it reads again and retries.
+fn todos.finish(id: Text): Option<Todo> / {Db} {
+  Table.update(todos, id, fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { title: x.title, done: true }))
+}
+
+fn todos.open(): List<Todo> / {Db} {
+  List.filter(Table.rows(todos), fn(t: Todo) => !t.done)
+}
+```
+
+Table operations use the `Db` effect, so the same grants apply. `Table.get`, `put`, `delete`, `keys`, `rows` and `count` do what they say. Two of them matter when many requests, or many servers, write at once:
+
+- `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
+- `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
+
+Serve it and try it:
+
+```sh
+shadow edit 07-tables.shd --intent "todos table"
+shadow env set dev --route "POST /todos/:id=todos.add" --route "GET /todos/:id=todos.get" --route "GET /todos=todos.open"
+shadow promote
+shadow serve --port 8080
+```
+
+```sh
+curl -X POST localhost:8080/todos/1 -d "water plants"   # added 1
+curl -X POST localhost:8080/todos/1 -d "again"          # todo 1 already exists (409)
+curl localhost:8080/todos                               # [{"done":false,"title":"water plants"}]
+```
+
+**Changing the row type.** Rows written today will still be there after the next deploy, so changing `Todo` needs a plan for them. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
+
+```shadow
+type Todo = { title: Text, done: Bool, due: Text }
+```
+
+The edit goes through, but `promote` stops it:
+
+```
+  table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#626d2df8a2)  (one-way: the version served now cannot read new rows)
+  BLOCKED (1):
+    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`
+```
+
+The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
+
+```sh
+shadow rename '#b7faa7078c' TodoV1
+```
+
+```shadow
+fn todoFromV1(old: TodoV1): Todo {
+  Todo { title: old.title, done: old.done, due: "" }
+}
+
+fn todoToV1(t: Todo): TodoV1 {
+  TodoV1 { title: t.title, done: t.done }
+}
+
+table todos: Table<Text, Todo> {
+  from TodoV1 up todoFromV1 down todoToV1
+}
+```
+
+```
+promote dev: #0ecdc767e6 -> #8e79472f3a
+  ...
+  table todos: rows TodoV1 (#b7faa7078c) -> Todo (#626d2df8a2)
+promoted: dev now serves #8e79472f3a (pointer swap in 16 ms incl. evidence)
+```
+
+Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished.
+
+```sh
+curl localhost:8080/todos/1     # {"done":false,"due":"","title":"water plants"}
+curl -X POST localhost:8080/todos/2 -d "call mom"   # added 2, written as the new Todo
+```
+
+Migrations must be pure functions of one row (no effects), so the server can run them inside that transaction and run them again if it has to. The `down` function is what makes rollback safe. Roll back, and the server brings the table back through `down` before the old version serves, so it reads rows the new one wrote:
+
+```sh
+shadow rollback dev
+curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done":false,"title":"call mom"}]
+```
+
+Without a `down`, the change is **one-way**. `promote` then wants `--one-way`, and on a strict environment it also asks a human. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
+
+**Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
+
+```
+$ sqlite3 .shadow/data/dev/app.db
+sqlite> .schema todos
+CREATE TABLE "todos" (
+  "key" TEXT PRIMARY KEY NOT NULL,
+  "done" INTEGER NOT NULL CHECK ("done" IN (0, 1)),
+  "due" TEXT NOT NULL,
+  "title" TEXT NOT NULL
+) STRICT;
+```
+
+`Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. Lists, variants, nested records and `Json` are kept as plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
+
+**Your own managed database.** To keep the rows in a Postgres you run or rent instead, give the server its connection:
+
+```sh
+shadow serve prod --db postgres://app@db.example.com/myapp    # or SHADOW_DB=postgres://...
+```
+
+The same types become `BIGINT`, `TEXT`, `BOOLEAN`, `BYTEA` and `JSONB`. This is also how several machines serve one environment: they all point at the same database.
+
+A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that.
+
+Either way, migrations run on swap as above. If any row fails, nothing changes, and the server keeps serving the version it had and says why in its log. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.
+
+A database belongs to one environment: pointing `dev` at `prod`'s database is refused. Database support comes in separate **drivers**, versioned on their own, so a new database release never waits for a new Shadowlang. The SQLite and Postgres drivers are built into `shadow`, and a URL's scheme picks the driver.
+
+### Cookies, uploads and live updates
+
+[`examples/tutorial/08-live.shd`](../examples/tutorial/08-live.shd) is a small chat room. Load it and map its routes:
+
+```sh
+shadow edit 08-live.shd --intent "live chat"
+shadow env set dev --route "POST /login=chat.login" --route "POST /rooms/:room=chat.post" \
+  --route "GET /rooms/:room/events=chat.follow" --route "GET /rooms/:room/socket=chat.socket" \
+  --route "POST /files=chat.upload" --route "GET /files/:sha=chat.file"
+shadow promote
+```
+
+**Cookies.** `Response.withCookie(res, name, value)` sets one with safe defaults, and `Request.cookie(req, name)` reads it back. `Response.withCookieFor` adds a lifetime in seconds, and `Response.expireCookie` removes one. A value with spaces, quotes, commas or semicolons is refused, so a cookie can't smuggle in extra attributes. Cookies are `Secure`, except when the request came over plain HTTP to a loopback address (`localhost`, `127.0.0.1` or `[::1]`, with no proxy headers): browsers and HTTP clients drop `Secure` cookies sent over `http://`, so a local `shadow serve` leaves it off and sign-in works there too. Over HTTPS, or from any other host, it stays.
+
+```sh
+curl -si -X POST localhost:8080/login -d "name=ada"
+```
+
+```
+set-cookie: name=ada; Path=/; HttpOnly; SameSite=Lax
+hello ada
+```
+
+To choose the attributes yourself, `Response.withCookieOpts(res, name, value, opts)` takes a `CookieOptions` record. Start from `Cookie.defaults()` and change what you need: `CookieOptions { sameSite: "Strict", maxAge: Some(604800), ..Cookie.defaults() }` is a week-long session cookie that browsers never send with a request from another site. `sameSite` is `Strict`, `Lax` or `None`; `httpOnly: false` lets the page's script read the cookie; `path` must start with `/`, and a name starting with `__Host-` needs path `/`. `Secure` is not an option: every cookie has it, with the same loopback exception as above. `maxAge: Some(0)` removes the cookie.
+
+`Request.form(req, name)` reads a field from a urlencoded form, like the one above, or from a multipart form.
+
+**Uploads.** A `multipart/form-data` request may be up to 10 MiB. Each file is an `Upload` record with `field`, `filename`, `contentType`, `size` and `sha256`. Its bytes stay in the server's memory for that request only. `Files.save(upload)` keeps them, stored under their sha256, and needs `Db`. `Response.file(sha, contentType)` serves a stored file, always with `nosniff`. HTML, SVG, XML and scripts are sent as downloads, never shown inline, so an uploaded page can't run as your site.
+
+```sh
+curl -F "file=@pic.png" localhost:8080/files      # /files/f97e15e9de21b51c...
+```
+
+**Live updates.** `Events.publish(topic, text)` sends a message to everyone following a topic. It uses the new `Events` effect, which environments grant like any other. There are two ways to follow:
+
+- `Response.events(topics)` answers with server-sent events. A browser reads them with `new EventSource("/rooms/lobby/events")` and `onmessage`. Events have no name; each one's id (`lastEventId` in the browser) is `topic@seq`, so a stream that follows several topics can still tell them apart. `Response.namedEvents(topics)` names each event after its topic instead (an `event: room.lobby` line): read those with `addEventListener("room.lobby", ...)`, since `onmessage` doesn't see named events.
+- `Response.socket(topics, onMessage)` accepts a WebSocket. Each message the client sends runs `onMessage`, and the texts it returns go back to that client. `onMessage`'s effects count as the route's effects, so promote checks them like any others.
+- `Response.socketWith(topics, onOpen, onMessage)` does the same, and also runs `onOpen()` once as soon as the socket opens; the texts it returns are sent before any reply or topic event (return `[]` to send nothing). It runs with the same grants as `onMessage`, and if it fails the socket closes with 1011. `Response.binarySocketWith` is its binary twin (below).
+
+```sh
+curl -N localhost:8080/rooms/lobby/events &
+curl -X POST localhost:8080/rooms/lobby -b "name=ada" -d "anyone around?"
+```
+
+```
+id: room.lobby@1
+data: ada: anyone around?
+```
+
+Topics live in the store, so every server of an environment delivers every message, whichever server it was published on. Each event has an id. A browser that reconnects sends the last one back and gets what it missed, as long as `shadow gc` hasn't removed it yet (below). Only pages from your own site can open a WebSocket, because browsers send cookies along with cross-site sockets. A socket stays on the version that accepted it, like a request that is still running.
+
+**Binary messages.** `Response.socket` takes text only. `Response.binarySocket(topics, onMessage)` also takes binary messages: `onMessage` gets a `SocketMessage`, either `TextMessage(text)` or `BinaryMessage(bytes)`, and returns a list of them. `Bytes` is raw data: `Bytes.fromText` and `Bytes.toText` (UTF-8, `None` if it isn't), `Bytes.size`, `Bytes.get(b, i)`, `Bytes.slice(b, from, to)`, `Bytes.concat`, `Bytes.fromList`/`toList` (numbers 0 to 255), `Bytes.base64`/`fromBase64` and `Bytes.hex`, plus `std.Bytes` and `std.Crypto` for base64url and hashes. Tables can hold `Bytes`, and JSON shows them as base64. Messages of either kind are capped at 64 KiB.
+
+```shadow
+fn pipe.socket(name: Text): Response {
+  Response.binarySocket([], fn(m: SocketMessage) => {
+    match m {
+      TextMessage(t) => [TextMessage("got " ++ t)],
+      BinaryMessage(b) => [TextMessage(std.Crypto.Digest.text(std.Crypto.sha256(b)))],
+    }
+  })
+}
+```
+
+**Cleaning up.** Event topics and saved files grow until something removes them. `shadow gc` does:
+
+```sh
+shadow gc dev --dry-run
+shadow gc dev --events 7d --files 1d
+```
+
+```
+dev
+  events: removed 1204 old entries from 3 topics
+    room.lobby: 1180 (kept 1181..1422)
+  files: 12 stored, 9 in use, removed 2, 1 unused but inside the grace period
+```
+
+Event entries older than `--events` (7 days by default) go. A browser that was away longer resumes from the oldest message kept. A file stays as long as its sha256 appears anywhere in the environment's data (a table row, an event) or in code the environment serves or could roll back to. Others go once their last `Files.save` is more than `--files` ago (1 day by default), so a request that saved a file but hasn't stored its row yet never loses it. Run it from a scheduled job; it is safe to run on several machines at once.
+
+**Number parameters.** A path parameter can be `Int` as well as `Text`: `fn items.get(id: Int)` behind `GET /items/:id` gets `42` for `/items/42`, and `/items/abc` is answered `400` before your code runs.
+
+**The rest of the path.** A route's last segment can be `*name`: `GET /files/*path` matches `/files/a` and `/files/a/b/c`, and the handler's `path` parameter (always `Text`) gets the rest of the path, decoded, joined by `/`. It needs at least one segment, and a route that matches without a wildcard wins over one that needs it.
+
+**Settings.** Values that differ between deployments, such as a public URL or whether sign-ups are open, come from `Config.get(name)`, which answers an `Option<Text>`. The operator sets them when starting the server, with `shadow serve prod --config publicUrl=https://hub.example --config signups=open` or with `SHADOW_CONFIG_publicUrl=...` variables (a flag wins over a variable of the same name). They are fixed while the server runs. `Config.get` performs the `Config` effect, so the environment must grant it, and a function that reads a setting says so in its type, like one that reads the clock. Tests see no settings (`shadow run --config name=value` gives some). Names are letters, digits, `_`, `.` and `-`. Keep secrets out of them: any code the environment lets read settings can log one. `shadow init` does not grant `Config` (or `RateLimit`) to `dev`, because older Hubs refuse an environment that grants them; add them with `shadow env set dev --grant Db,Http,Clock,Random,Log,Config,RateLimit,Events`.
+
+**Rate limits.** `RateLimit.take(key, perMinute, burst)` answers 0 and uses a token when the call may go ahead, or answers the whole seconds to wait. Each key has a token bucket that holds `burst` tokens and refills at `perMinute`; a refused take uses nothing. The server keeps the buckets in memory, apart for each environment: a restart, or another machine, starts afresh, so use it to slow down guessing and floods, not to count anything that must add up. Keys are up to 512 bytes; `perMinute` and `burst` are 1 to 1,000,000. In tests the clock stands still, so a spent bucket stays spent.
+
+```shadow
+fn signin(req: Request): Response / {RateLimit} {
+  let wait = RateLimit.take("ip:" ++ Request.clientIp(req), 30, 10);
+  if wait > 0 { Response.withHeader(Response.text(429, "slow down"), "retry-after", Int.toText(wait)) } else { Response.ok("go on") }
+}
+```
+
+**Objects.** A program that keeps files, blobs or its own data layout reaches an object store through the `Objects` effect: `Objects.get(key)` answers `Option<StoredObject>` (`{ body, etag }`), `Objects.putIfAbsent(key, body)` writes only a new key (`false` if it exists), `Objects.putIfMatch(key, body, etag)` writes only if the object still has that tag (`None` as the tag: only if there is no object) and answers the new tag or `None` when someone changed it meanwhile, `Objects.list(prefix, cursor)` answers an `ObjectPage` (`{ keys, next }`: at most 1000 keys in byte order after the cursor; pass `next` back for the rest), and `Objects.delete(key)` answers whether there was one. Bodies are text (base64 for bytes). The store is the one `shadow serve prod --objects <bucket or folder>` names (`s3://`, `r2://`, `gs://` or a path; or `SHADOW_OBJECTS`), the same backends as `--data`; tests get an empty store in memory. Keys are parts joined by `/` (none empty, `.` or `..`, no `\` or control characters, up to 1024 bytes). An environment can grant `Objects<uploads/>` instead of all of `Objects`: then every call's key (a listing's prefix) must start with `uploads/`, checked as the call runs, so code typed `/ {Objects}` is fine there. A compare-and-swap loop:
+
+```shadow
+fn bump(key: Text): Int / {Objects} {
+  match Objects.get(key) {
+    None => if Objects.putIfAbsent(key, "1") { 1 } else { bump(key) },
+    Some(o) => {
+      let n = Option.withDefault(Text.toInt(o.body), 0) + 1;
+      match Objects.putIfMatch(key, Int.toText(n), Some(o.etag)) { Some(_) => n, None => bump(key) }
+    },
+  }
+}
+```
+
+**Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
+
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.fetchAuth(stripe, "/v1/balance", Secrets.get("stripeKey"))` sends it as `Authorization: Bearer`, and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmacSha256(key, message)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret waits for a human like a code change, and the approval covers exactly the ciphertext they were shown: `shadow approve <request>`, then `shadow env finish prod <request>`. In tests each secret is a placeholder named for it.
+
+**Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
+
+**The platform's checks.** The rules servers and the CLI use for trust and environment records are builtins too, pure: `Trust.verify(log, pinnedRoot)` replays a trust log (its entries `{entry, sigs}` in order) and answers a summary (`root`, `head`, `seq`, `humans`, `keys`, `hubKey`, ..) or why it is refused; `Trust.checkSig(log, pinnedRoot, payload, namespace, sig, now)` checks one signature (SSHSIG or passkey) by a key in that log and answers `{keyId, principal, human, present}`; `Records.verify(record, log, pinnedRoot, publishedKey)` checks an environment record's own signature (by its enrolled key, else by the published key, the object at `Records.keyPath(record)`); `Records.hash(record)` is what the next record's `prev` names.
+
+**Who is calling.** `Request.clientIp(req)` is the address of the machine on the other end of the connection. Behind a proxy that is the proxy, so tell the server which header the proxy puts the real address in: `shadow serve prod --client-ip-header x-real-ip`. Only that header is believed, never `X-Forwarded-For` or any other a caller could send itself; if it holds a list, the last address (the one your proxy added) is used.
+
+**HTTP/2.** `shadow serve --tls-cert cert.pem --tls-key key.pem` serves HTTP/2 over TLS, and still answers HTTP/1.1 (and WebSockets) on the same port. Without a certificate it serves plain HTTP/1.1, which is what you want behind a proxy that handles TLS.
+
+
+### Web pages: markup, forms and live updates
+
+A handler can answer with a web page. You write HTML right in the code, and the checker treats it like any other value of type `Html`. [`examples/tutorial/11-html.shd`](../examples/tutorial/11-html.shd) is a guestbook. Load it and map its routes:
+
+```sh
+shadow edit 11-html.shd --intent "guestbook"
+shadow env set dev --route "GET /=book.page" --route "GET /entries=book.list" \
+  --route "POST /entries=book.sign" --route "GET /events=book.events"
+shadow promote
+shadow serve
+```
+
+Open `http://localhost:8080/` in a browser, sign the book, and the list updates in every open tab.
+
+**Markup.** Markup starts wherever a value can start, with `<` right before a tag name:
+
+```shadow
+fn book.entry(e: GuestEntry): Html {
+  <li><strong>{e.name}</strong>: {e.message}</li>
+}
+```
+
+- Text between tags is written as is. `{value}` puts a value in: `Text`, `Int`, `Html`, or a `List` or `Option` of them (`None` shows nothing). So `<ul>{List.map(all, book.entry)}</ul>` makes a list.
+- Attributes are quoted text (`class="muted"`) or a `{value}` (`href={url}`). An attribute's value may be `Text`, `Int`, `Bool` or an `Option` of them. `false` and `None` leave the attribute out, so `checked={done}` does what you mean. An attribute on its own, like `required`, is `true`.
+- Every element closes with its own name, or with `/>` when it has no children. `<br>`, `<input>`, `<img>` and the other void elements need neither.
+- `<>...</>` groups elements without a wrapper. `&amp;`, `&lt;`, `&middot;` and friends work in text.
+- Like JSX, line breaks and the indentation around them are dropped, and text on one line is kept as written.
+- Components are plain functions that return `Html`, called inside braces: `{layout("Home", body)}`. Element names are always lower case, so `<Layout>` is an error that says so.
+
+`Html.page(title, body)` wraps a body in a whole page, with the doctype, the character set, the viewport, the title, a small stylesheet so the page looks decent before you style it (classes `row`, `card`, `muted`, `badge`), and the live script (below). `Html.render(html)` gives the HTML as text, for tests.
+
+**Answering with a page.** A handler that returns `Html` answers `200` with it. `Response.html(status, html)` picks the status. A fragment, such as `book.list`, is a fine answer too.
+
+**Escaping is automatic.** All text is escaped when the page is sent, so a name like `<b>Ada</b>` shows up as those characters and never as bold text. There is no way to put raw HTML into a page. Links in `href`, `src`, `action` and similar attributes keep only `http`, `https`, `mailto` and `tel` addresses or paths; a `javascript:` link becomes `about:invalid` and goes nowhere. Markup can't build `<script>`, `<base>`, `<object>`, `<embed>` or `on*` attributes like `onclick` (`S0111` says what to do instead). Every page also carries a Content-Security-Policy that lets no script run except the live script, by its hash, as a second line of defence.
+
+**Labels.** Markup is ordinary code, so labels (`@Personal`, `@Secret`: section 12) follow data into a page. A function that puts a `@Personal` field into its `Html` must say so in its signature, and so must every function that passes that page along:
+
+```shadow
+fn card(u: User): Html { <p>{u.name}</p> }                       // fine: name is Public
+fn me(u: User): Html @Personal { <p>{u.name} ({u.email})</p> }   // must be labelled
+```
+
+**Your own types.** A record has no look of its own, so `{issue}` is an error with a hint. Show a field, or give the type one look for everyone with an impl:
+
+```shadow
+impl Render<Tag> { fn render(t: Tag): Html { <span class="badge">{t.name}</span> } }
+```
+
+`AttributeValue` is the same idea for attribute values.
+
+**Forms and live updates.** Pages get their behaviour from a few `live` attributes, read by the live script. Without the script, the page still works as a plain page.
+
+| Attribute | What it does |
+| --- | --- |
+| `<form live action="/issues" method="post">` | Sends the form with `fetch` as JSON (empty fields are `null`), then reloads the page. |
+| `live="text"` / `live="multipart"` | Sends the form's one text field as the plain body, or sends the form as multipart (for file inputs). |
+| `live-then="/issues/{id}"` | After a 2xx answer, goes here instead of reloading. `{id}` is filled from the JSON answer. |
+| `live-done="/welcome"` | After a 2xx answer, goes to this path on the same site (anything else reloads). On a submit button it applies to that button only, like `formaction`. |
+| `<form live live-passkey="signup" action="/v1/signup/begin">` | Signs up or in with a passkey. The form goes to `action`, whose JSON answer holds the `publicKey` options (challenge and ids in base64url); the browser asks for a passkey (`signup`, `create` or `register` make one, anything else uses one); then the form's fields plus `registration` or `assertion` (each part base64url) go to the same URL with `/begin` changed to `/finish`, or to `live-finish`. Check them with the `passkey` library (`shadow lib add shadowlang/passkey`). The script adds no header of its own: every program on a site runs the same script, so nothing it sends can tell one program's pages from another's. |
+| `<p live-error>` | Where an error answer's text is shown. The script adds one at the top of the form if there is none. |
+| `<section live-src="/entries" live-events="/events" live-topic="guestbook">` | Reloads the section's content from `live-src` whenever the event stream at `live-events` sends an event on one of the topics (space separated). |
+
+So a form can call the same JSON API your tests and scripts use, and a list can follow `Events.publish` without any code of your own in the browser.
+
+### Live views: pages that keep state
+
+For a page that reacts to every click and keystroke, write a live view. It is The Elm Architecture, run by the server: a model (the page's state), messages (what happened, such as a click), an `update` that makes the next model, and a `view` that draws it. If you know React with `useReducer`, it is the same shape, except that the state and the reducer live on the server and you write no JavaScript. Phoenix LiveView works the same way. [`examples/tutorial/12-live-views.shd`](../examples/tutorial/12-live-views.shd) is a shopping list:
+
+```sh
+shadow edit 12-live-views.shd --intent "shopping list"
+shadow env set dev --route "GET /shop=shop.page"
+shadow promote
+shadow serve
+```
+
+Open `http://localhost:8080/shop` in two tabs and add items.
+
+```shadow
+type ShopMsg = Typed(Text) | Added(NewItem) | Toggled(Int) | Cleared | Shared(Text)
+
+fn shop.update(m: Shopping, msg: ShopMsg): Shopping / {Events} {
+  match msg {
+    Typed(t) => Shopping { draft: t, ..m },
+    ...
+  }
+}
+
+fn shop.view(m: Shopping): Html<ShopMsg> {
+  <form on:submit={Added}><input name="text" value={m.draft} on:input={Typed} /><button>Add</button></form>
+}
+
+fn shop.page(): Response / {Events} {
+  Live.appWith("Shopping", shop.init, shop.update, shop.view, shop.subs)
+}
+```
+
+- **Messages are typed.** `Html<ShopMsg>` is a page whose events send `ShopMsg` values. `on:click={Cleared}` sends a message; `on:input={Typed}` and `on:keydown={Pressed}` send a function of the text (the field's value, the key's name); `on:submit={Added}` reads the form's fields into a record, here `NewItem { text: Text }`, and an `Int` field that isn't a number is an error the page shows. A message of the wrong type is a type error. Events: `click`, `dblclick`, `focus`, `blur`, `mouseenter`, `mouseleave`, `input`, `change`, `keydown`, `keyup`, `submit`.
+- **A constructor is a function** when it isn't called, so `Typed` is a `fn(Text) -> ShopMsg`. This works everywhere: `List.map(xs, Some)`.
+- **`T { f: x, ..m }`** is `m` with `f` changed: every field not written is copied from `m`.
+- **Helpers stay simple.** In a function that returns markup, bare `Html` means "any message type": `fn heading(n: Int): Html` has no events and fits in any view, and `fn card(body: Html): Html` passes on whatever events `body` has. Everywhere else (a function that returns something else, like `fn shell(body: Html): Response`, a record field, a `let`) bare `Html` has no events at all, and `Response.html` takes only that kind. A part with its own message type goes in through `Html.map(Wrapped, part)`.
+- **`update` does the work.** It may perform the route's effects (`Db`, `Events`, `Log`...), declared in its signature as usual. There is no command type to learn. `view` must be pure.
+- **Subscriptions.** `Live.appWith` takes a fifth function, `subscriptions(model)`, listing what else sends messages: `Sub.topic("issues", Changed)` for each event on a topic, `Sub.every(5000, Tick)` for a timer, `Sub.task("search:" ++ q, fn() => search(q), Found)` for slow work whose result comes back as a message (the page keeps answering meanwhile). It is asked again after every update, so a view can start and stop following things: a task starts when its key appears, and when its key goes its answer is dropped. Subscriptions may name the route's effects, for the work their tasks do.
+- **Keys.** Give list rows a `key` attribute and a row keeps its element (and its focus) when rows are added, removed or reordered.
+- `live-debounce="300"` on an input waits for a pause in typing before sending.
+
+**How it runs.** The first `GET` runs `init` and `view` and answers a plain page, so the page shows before any script runs. The live script then opens a WebSocket to the same URL; the server runs `init` again for that connection and keeps the model in memory. Each event goes to the server, `update` makes the new model, and the server sends only what changed in the page. Every connection has its own model, and a lost connection reconnects and starts from `init`.
+
+**Events are capabilities.** The page never holds a message. An event is sent as a number naming a handler of a recent render, and the server looks the message up in its own table, so a browser can only trigger what the view offered it, with the values the view chose. Numbers from a render too old to remember get the current page back instead. Text from the browser (a field, a form) is checked, size-limited and decoded on the server.
+
+**Deploys.** Open pages follow promotes. If the new version's `update` takes the same model and message types (same hashes), the model carries over and the page changes in place. If they changed, the page reloads and starts from `init`.
+
+**Testing.** `update` and `view` are plain functions: call them in tests, and use `Html.render(view(m))` to look at the page as text.
+
+### Work outside requests: schedules and jobs
+
+Some work shouldn't make a request wait (sending a welcome mail), and some work has no request at all (a nightly report). Jobs and schedules cover both. They run inside your own `shadow serve` processes, on your own infrastructure: the servers share the work through the app's data store (section 10), so any number of them can run and each job or scheduled run happens once. Nothing runs on the Hub, and a Hub that is down doesn't stop them. [`examples/tutorial/13-background.shd`](../examples/tutorial/13-background.shd) has both:
+
+```shadow
+fn members.welcome(id: Text): Unit / {Db, Log} {
+  ...
+}
+
+fn members.join(id: Text, email: Text): Response / {Db, Jobs, Log} {
+  if Table.insert(members, id, Member { email: email, welcomed: false }) {
+    Jobs.enqueue(members.welcome, id);
+    Response.created(id)
+  } else {
+    Response.conflict(id ++ " has already joined")
+  }
+}
+```
+
+**Jobs.** `Jobs.enqueue(f, x)` queues `f(x)` to run after the request has answered. `f` must be a top-level function that takes one argument, and `x` must be plain data (no functions). `Jobs.enqueueAt(at, f, x)` waits until `at` (milliseconds since 1970, like `Clock.now()`), and `Jobs.enqueueOnce(key, f, x)` queues only if no job with that key is waiting or running, returning `true` when it queued.
+
+- **Effects add up.** Queuing a job needs the `Jobs` effect, and the job's own effects count as the caller's: `members.join` declares `Db` and `Log` because `members.welcome` performs them. So promote checks a job's effects against the environment's grants like any other call.
+- **Jobs run the current code.** A job is queued by name. If a promote changes `members.welcome`, jobs still waiting run the new version. Promote refuses to remove or change the argument type of a function that has jobs waiting; drop them with `shadow jobs drop <env> <function>` or `shadow promote --drop-pending <function>`.
+- **Failures are retried.** A job that fails is tried again after 10 s, 20 s, 40 s and so on, up to 5 attempts. After that it is listed by `shadow jobs` as failed, with the error id from the server log, and `shadow jobs retry <env> <n>` runs it again. Since a job can run again after a crash, write jobs so that running twice is harmless (here: check `welcomed` first).
+- **Jobs queued in a transaction go in with it.** Inside `db.atomic` (from the `db` library), a job is queued only if the transaction's writes go in, and once however many times the transaction runs. With tables in a SQL database, the job is written in the same transaction as the rows. A transaction can't send email or charge a card, because it may run again or write nothing: queue a job that does it.
+- **In tests, jobs are queued but never run.** Test the job function on its own.
+
+**Schedules.** A schedule maps a time to a function, the way a route maps a path to one. Add it to an environment, and it goes live at the next promote like a route:
+
+```sh
+shadow env set dev --schedule "report=daily at 08:00 Europe/Paris=members.report"
+shadow promote
+shadow schedules dev
+```
+
+The function takes nothing, or one `Int`: the planned time of the run. Times are written in plain words:
+
+| Schedule | Means |
+| --- | --- |
+| `every minute`, `every 15 minutes`, `every hour`, `every 6 hours` | at fixed steps (counted from midnight UTC, 1970) |
+| `daily at 08:00 UTC`, `daily at 09:00, 17:30 America/New_York` | every day, in that time zone |
+| `weekdays at 07:00 Asia/Tokyo`, `weekends at 10:00 UTC` | Monday to Friday, or Saturday and Sunday |
+| `weekly on monday, thursday at 12:00 UTC` | those days |
+| `monthly on day 1 at 00:00 UTC` | that day of the month |
+| `cron 30 2 * * 1-5 Europe/Berlin` | a cron line, then its time zone |
+
+A time of day always needs a time zone. When clocks move forward, a time that doesn't exist runs at the next minute that does; when they move back, a time that happens twice runs once. `shadow schedules` lists each schedule's next three runs and how its last five went. `shadow env set dev --unschedule report` removes one.
+
+- **One run at a time.** If a run is still going when the next is due, the next is skipped. If every server was down, only the latest missed run happens when one comes back, not each one missed.
+- **A failed run is tried again**, 10 and then 20 seconds later, so up to 3 attempts in all.
+
+**Running them.** `shadow serve` runs jobs and schedules unless you pass `--no-background` (for a server that should only answer requests), and runs at most 4 at a time (`--jobs N`). Like requests, each run starts on the version currently promoted, and a run that started keeps its version until it finishes. With `--data`, the queue lives in the app's own store next to its other data.
+
+### Work that takes days: workflows
+
+A job runs once, start to finish. Some work has to wait in the middle: send a welcome mail, wait three days, then send a reminder unless the person has activated their account. A workflow is a function that can do that. It sleeps and waits for things to happen, and it keeps going through restarts and deploys:
+
+```shadow
+fn onboarding.activated(): Signal<Bool> { Signal.called("activated") }
+
+fn onboarding.run(id: Text): Unit / {Db, Email, Durable} {
+  Email.send(id, "Welcome!");
+  Durable.sleep(3 * 24 * 3600 * 1000);
+  match Durable.wait(onboarding.activated(), 7 * 24 * 3600 * 1000) {
+    Some(true) => Email.send(id, "Glad you're here"),
+    _ => Email.send(id, "Still want to try it?"),
+  }
+}
+
+fn onboarding.start(id: Text, body: Text): Response / {Db, Email, Workflows} {
+  Response.created(Workflows.start(onboarding.run, id))
+}
+
+fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
+  if Workflows.signal(run, onboarding.activated(), true) { Response.ok("thanks") } else { Response.notFound("no such run") }
+}
+```
+
+- **Starting one.** `Workflows.start(f, x)` starts `f(x)` and returns the run's id. Like a job, `f` must be a top-level function of one argument, `x` must be plain data, and the workflow's effects count as the caller's, so the environment must grant them. A new workspace's `dev` doesn't grant `Workflows` yet: `shadow env show dev` lists what it grants, and `shadow env set dev --grant` with that list plus `Workflows` adds it.
+- **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is a name with a type: `Signal.called("activated")` in a definition whose type says what it carries (`Signal<Bool>` here), so the sender and the waiter agree. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended.
+- **Only workflows have `Durable`.** No environment grants it, so a route or a job that sleeps is refused at promote.
+- **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Email.send` and `Payments.charge` get a key per call, and the same call made twice sends once.
+- **Doing things at once.** Inside a workflow, `Durable.all(fs)` is `Task.all` where one branch can sleep or wait without stopping the others. `Task.race` and `Task.timeout` are refused there, since which branch wins depends on timing; use `Durable.wait` with a time limit instead.
+- **A run keeps its code.** A workflow that started stays on the version of the function it started with, even after promotes and rollbacks, so the record of what it did always matches the code that reads it. Runs started after a promote use the new code. A run still obeys the environment's grants as they are now.
+- **Failures are retried** like jobs: up to 5 attempts, with growing waits in between. `shadow workflows [env]` lists the runs that haven't ended and what each is waiting for, and `shadow workflows cancel <env> <run>` stops one.
+- **In tests**, `Workflows.start` starts nothing. Call the workflow function directly: its sleeps end at once and its waits give `None`.
+
+---
+
+## 10. The safety net: approvals
+
+Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, holes still reachable from a route, and route changes. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
+
+Shadowlang doesn't record or replay production traffic. For logs, metrics and request traces, use the observability tools you already have; `Log.info` writes to the server's log like any other program.
+
+### Approvals: "should this code be allowed to do that?"
+
+Now suppose a helper agent decides `notes.add` should email you about every new note. It saves this as `notes-email.shd`:
+
+```shadow
+fn notes.add(id: Text, body: Text): Text / {Db, Log, Email} {
+  Db.put("note:" ++ id, body);
+  Log.info("saved note " ++ id);
+  Email.send("me@example.com", "New note: " ++ body);
+  "saved " ++ id
+}
+```
+
+```sh
+shadow edit notes-email.shd --as agent:helper --intent "email me new notes"
+shadow promote prod --as agent:helper
+```
+
+```
+patch #b280311b35  #213bdc1126 -> #771b1650f4
+  ~ notes.add  #604fe26580 -> #a5fe67f1da
+  ↻ notesRoundTrip  #0265932792 -> #b6f0f41770  (dependency changed)
+  ! todo notes.addTwice still uses the old version: undeclared effect `Email` in `notes.addTwice`
+promote prod: #e99a7e9e2d -> #771b1650f4
+  ...
+  effects POST /notes/:id: {Db, Email, Log}  (+Email)
+  irreversible effects reachable: Email
+  BLOCKED (1):
+    - POST /notes/:id needs Email, which prod does not grant
+      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Email` (`shadow env show prod` lists the current grants)
+      or: remove the Email call from the code behind POST /notes/:id
+```
+
+Two things happened:
+
+1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so emailing can't sneak in through a caller that never asked for it.
+2. **`prod` doesn't grant `Email`**, and `Email` can't be undone once it's sent.
+
+Here is the uncomfortable part. On this store nothing stops the agent from running `shadow env set prod --grant Db,Log,Email` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
+
+So a **strict** environment asks for something an agent can't produce: a person touching their own security key, or approving with a passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
+
+**1. Put the store behind a Hub.** In a second terminal, in the same folder:
+
+```sh
+shadow hub serve
+```
+
+```
+hub for .shadow/service on http://localhost:7070
+hub key: ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
+  servers that read the bucket directly must be started with SHADOW_HUB_KEY=ed25519+mldsa65:g3ATZ1K-LGf_yg9iVyy5…
+admin token (shown once): shd_<the admin token it printed>
+no trust root yet. The setup link (it holds a secret) is in .shadow/service/setup-link; open it and use your passkey
+or from a client with a security key: shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk (using the admin token)
+```
+
+The Hub key is shortened here: it is an Ed25519 key and an ML-DSA-65 key together, about 2,600 characters, because the Hub signs with both.
+
+The service is a Hub. It holds code, environment records, approvals and the trust log, never your app's data, which stays with the servers that run it (see *Where your app's data lives*, below). It signs every environment record it accepts with its own key and never lets a record go backwards, and your workspace remembers that key the first time it connects. Someone who can write the files or bucket behind the service still can't put code live or roll you back by copying an old record in. Behind the service, `env create`, `env set`, `promote` and `rollback` are one call each: the service builds the evidence next to the store and writes the record for the principal your token names, so an agent's machine needs no signing key of its own.
+
+Back in your first terminal, send your commands through it:
+
+```sh
+export SHADOW_STORE=http://localhost:7070          # PowerShell: $env:SHADOW_STORE = "http://localhost:7070"
+export SHADOW_STORE_TOKEN=shd_<the admin token it printed>
+```
+
+**2. Say who counts as a human.** This is the *trust root*: the first entry of a signed log of people and their keys. Pick one way:
+
+- **A passkey.** Open the setup link saved in `.shadow/service/setup-link`, enter `human:you`, and approve with your passkey.
+- **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks.
+- **Just trying it out?** `shadow trust init --human human:you --dev` uses a software key. Nothing checks for a person then, so a dev root is only for learning.
+
+```
+trust root sh1_ffa709386e69c9ca1c3599fe15e8cea7
+  1 entry; threshold 1 human(s); touch required
+  keys:
+    human:you            human sk-ssh-ed25519@openssh.com  SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE
+pinned in .shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_ffa709386e69c9ca1c3599fe15e8cea7
+```
+
+Every machine that runs your code checks records against this root hash, so a different root swapped in later is noticed.
+
+To have those machines check the service's signature too, name the service in the log with `shadow trust hub` (sign it the same way). From then on a server that pins only `SHADOW_TRUST_ROOT` refuses any environment record the service didn't sign.
+
+A project made before Hub keys were hybrid has an Ed25519-only key (`ed25519:...`). Its Hub keeps the hybrid key it would move to ready, and `shadow trust hub --next` names that one in the log (signed the same way): the Hub signs with it from that moment and signs its environment records again.
+
+On a real deployment the service runs on a server next to your app and is the only thing that holds the bucket's keys. Start it there with the keys in its environment, `shadow hub serve --dir /srv/shadow --objects s3://myapp/shadow --host 0.0.0.0 --public-url https://shadow.example.com`, and give your app's servers a token that can only serve, `shadow hub token --dir /srv/shadow node:web1 --scopes runtime --env prod`. Give each environment its own bucket with `--env-objects prod=s3://myapp-prod/shadow`, so a key for one can't touch another.
+
+If someone already runs a Shadow Hub for many projects, you don't run a service at all. Sign in once and make a project from inside your workspace:
+
+```sh
+shadow hub login https://hub.example.com
+shadow hub project create you/myapp
+```
+
+```
+Your one-time code: BXKD-TRMV
+
+Opened https://hub.example.com/device in your browser.
+Type the code there, then confirm with your passkey.
+
+⠹ Waiting for you to confirm in your browser · 9:41 left · Ctrl-C to cancel
+✓ Signed in to hub.example.com as you.
+  Your session is kept in your system keychain. Next: shadow hub project create you/<name>
+✓ Created you/myapp.
+✓ This workspace now keeps its code and environments there, starting with branch main and a dev environment.
+Opened its setup page in your browser: add the passkey that will approve changes to live.
+  Then: shadow promote
+```
+
+Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. CI doesn't sign in: give it a project token in `SHADOW_STORE_TOKEN`.
+
+**The Hub in a browser.** A Shadow Hub is invitation-only unless its operator opens sign-ups. Open your invite link (or paste its code on `/signup`), pick a handle and make the account with a passkey: there are no passwords. Then add a second passkey kept somewhere else, because losing your only one loses the account. After that, `/signin` takes a passkey you already use, and `/account` lists your passkeys and organizations. The pages show what the CLI does, for the projects of your organizations:
+
+- **Your organizations** (`/<org>`): its projects, a form for a new one, and members with their roles, join dates and invite links.
+- **A project** (`/<org>/<project>`): an overview with its environments and a summary of its code. **Environments** lists each version an environment ran and who approved it, with a **Roll back to this** button. **Promotions** shows each change waiting for approval with the same evidence `shadow approve` prints, rebuilt when you open it, and an **Approve with passkey** button. **Tokens** lists the tokens agents, CI and app servers use, and revokes them. **Trust** is the signed log of who can approve.
+- **Code** (`/<org>/<project>/code`): every name by kind, and for one definition its source, versions, history, the environments that serve it, what it uses and what uses it, its tests and its routes. Add `?at=` with a branch, `env:prod` or a hash to see another state.
+- **Search** (`/search`, once signed in) looks through your projects' code the way `shadow find` does: by name, by type (`: Text -> Int`), by effect (`!Email`) or by route (`GET /notes`).
+
+Most pages also print the command that does the same thing from a terminal. Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
+
+**3. Make `prod` strict.**
+
+```sh
+shadow trust env prod --strict
+```
+
+```
+prod already serves #e99a7e9e2d. Signing this also approves that version as it is; every change after it needs approval.
+trust entry 1 (env) is in the log
+```
+
+Now try the agent's change again:
+
+```sh
+shadow env set prod --grant Db,Log,Email --as agent:helper
+```
+
+```
+prod needs 1 human approval(s) for this change (grants widen: +Email). Request req_4465e5ba8bfe5bb2 is waiting.
+
+A person approves it on their own device, with their security key or passkey:
+  shadow approve req_4465e5ba8bfe5bb2 --env prod
+  or open http://localhost:7070/approve/prod/req_4465e5ba8bfe5bb2#k=zAceFltjnGld7TWxCdxBSW1LzPiP1HFz
+Then run the same command again to finish.
+```
+
+Nothing changed yet. The request waits, and `shadow requests` lists everything that's waiting. You approve it either on the page (with your passkey) or in the terminal:
+
+```sh
+shadow approve req_4465e5ba8bfe5bb2 --env prod
+```
+
+Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. Here's the screen for the promote that follows:
+
+```
+PROMOTE prod: #e99a7e9e2d -> #4422946494   request req_55cd3cc0ad29b776
+needs 1 human approval(s)
+
+What changes for the outside world
+  ! POST /notes/:id gains {Email}  (now {Db, Email, Log})
+  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)
+
+Checks (run just now, not taken from a cache)
+  tests: 4/4 pass
+
+Code: 0 added, 2 changed, 0 removed
+  ~ notes.add
+  ~ notesRoundTrip
+
+Why it is needed: effects widen: POST /notes/:id +{Email}
+
+Asked for by agent:helper (key SHA256:NdQMyRkRaYaMpiSfq1HykI1VzkHFnHaorHmbDnY+SOs). Their own words follow; Shadowlang did not check them:
+  agent:helper: "email me new notes"
+
+approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE, valid until 2026-12-19T05:04:56Z. Finish with: shadow promote prod
+```
+
+Once you've approved, anyone can finish, the agent included, because the approval is what counts:
+
+```sh
+shadow env set prod --grant Db,Log,Email --as agent:helper
+shadow promote prod --as agent:helper     # waits again: you approve it the same way
+shadow promote prod --as agent:helper
+```
+
+```
+  approved by human:you (SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE)
+promoted: prod now serves #4422946494 (pointer swap in 88 ms incl. evidence)
+```
+
+What makes this hold:
+
+- **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
+- **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
+- **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
+- **Riskier changes need more people.** Once two or more people are enrolled, code that can reach `Email` or `Payments` needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
+
+For real protection, run the service where the agent's files aren't: another machine, a container, or a separate user account. `shadow hub serve --dir <path>` serves a store anywhere, `--public-url` and `--tls-cert`/`--tls-key` put it behind HTTPS, and `shadow hub token <principal> --scopes runtime` makes a read-only token for a machine that only runs code.
+
+Two more rules worth knowing: environments whose name starts with `sandbox` can never be granted `Email` or `Payments`, and on `prod` a promote is blocked while any typed hole is reachable from a route.
+
+`shadow check prod` gathers all of this evidence without moving anything. It's a good habit before a promote.
+
+### New routes go live through promote too
+
+Adding a route is a new way in from the outside, so it gets the same checks as a code change. `shadow env set` only stages it:
+
+```sh
+shadow env set prod --route "GET /stats=notes.count" --as agent:helper
+```
+
+```
+updated prod: grants {Db, Log, Email}
+staged route changes (live at the next promote, which needs a human's approval): +GET /stats
+```
+
+Nothing that `prod` serves has changed yet. `shadow env show prod` lists the route as staged. The next `shadow promote prod` runs the tests, works out the new route's effects, and waits for your approval (`new routes: GET /stats`). Pointing a route at a different function works the same way. Removing a route is staged as well. A rollback puts back exactly the routes that were served before.
+
+### Where your app's data lives
+
+A Hub holds your code, your environment records, approvals and the trust log. It never holds your app's data. Rows, events, files and the job queue live with the servers that run the app, on the machine's own disk unless you say otherwise: `shadow serve prod` keeps rows, events and the job queue in a SQLite database, `.shadow/data/prod/app.db`, and uploaded files beside it, in the folder it runs from.
+
+`--data` (or `SHADOW_DATA`) moves that folder, for example to a mounted volume so it survives a new machine image. `--db` (or `SHADOW_DB`) puts the rows, events and queue in your own managed Postgres instead (section 9).
+
+```sh
+shadow serve prod                                            # .shadow/data/prod/ on this machine
+shadow serve prod --data /data/prod                          # a mounted volume
+shadow serve prod --db postgres://app@db.example.com/myapp   # your own managed Postgres
+```
+
+SQLite serves one machine. To run several servers for one environment, point them all at the same Postgres with `--db`, and at a bucket for uploaded files with `--data s3://myapp-data/prod`: that is how they share rows and the job queue. Two machines with their own SQLite files would each keep their own rows and run their own queue.
+
+The same store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
+
+Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
+
+### Hashes, signatures and how code is kept
+
+- **Hashes name their version.** New code is hashed as `sh2_` (all 256 bits of SHA-256). Stores made with older builds use `sh1_` (cut to 128 bits), which stays readable; `shadow store rehash` moves a store over in one step, and on a strict environment that step takes one approval. Approvals still waiting at the switch have to be given again, and cached test results run once more.
+- **Signatures survive a broken algorithm.** New software keys and Hub keys sign with Ed25519 and ML-DSA-65 together, so a signature holds as long as either algorithm does, and passkeys that offer ML-DSA are preferred. `shadow trust algorithms` decides which signature algorithms count for people (`--human`), agents (`--agent`) and the Hub (`--hub`), retires one (`--retire`: no new keys, old signatures stay valid) or distrusts a broken one everywhere at once (`--distrust`), and can require post-quantum signatures (`--require-post-quantum on`). It is a signed entry in the trust log like any other, and it refuses a policy that would leave nobody able to sign.
+- **Code can be kept in packs.** `shadow store upgrade` keeps code in zstd-compressed packs (store format 2) instead of one object per definition. On the Hub's own codebase, loading it from a remote store got about ten times faster and the local store about six times smaller. `shadow store repack` merges packs and `shadow store info` reports what a store holds. Older builds can't read an upgraded store, and a store a Hub serves stays as it is until Hubs offer packs.
+
+---
+
+## 11. Working alongside agents
+
+Shadowlang is built so that people and AI agents can edit the same codebase safely.
+
+**Branches.** `shadow fork main sandbox/me` makes a private copy instantly, because it only copies a pointer. Work there with `--on sandbox/me`, compare with `shadow diff main sandbox/me`, and bring the work back with `shadow merge sandbox/me main`. A merge only conflicts when both sides changed the *same definition*. Editing nearby lines never causes one. A branch is a set of changes, so you can also move one change at a time: `shadow changes` lists a branch's changes, `shadow pick <change> --into main` brings one over with whatever it depends on, and `shadow back-out <change>` removes one while later work stays. When both sides changed the same name, the branch keeps both versions as a held conflict, `shadow changes` shows it, and promote refuses a version that reaches it until a later edit to that name settles it.
+
+Try it by filling in the `?loud` hole from section 5 on a branch. Save this as `shout.shd`:
+
+```shadow
+fn shout(t: Text): Text {
+  if Text.length(t) == 0 { "" } else { Text.upper(t) ++ "!" }
+}
+```
+
+```sh
+shadow fork main sandbox/me
+shadow edit shout.shd --on sandbox/me --intent "fill the hole"
+shadow run shout hey --on sandbox/me        # HEY!
+shadow merge sandbox/me main
+```
+
+**Hash-guarded edits.** An agent reads the codebase at some namespace hash and later sends an edit with `--base <that hash>`. If someone else changed *other* definitions in the meantime, the edit is replayed on top automatically. If someone changed a definition this edit also touches, it is rejected:
+
+```
+error[S0501]: stale base: greet changed since #5a3ac92270. Re-read and re-plan.
+```
+
+Nobody's work is silently overwritten, and there are never text-merge conflicts to untangle.
+
+**Connecting an agent.** `shadow mcp` runs an MCP server that any MCP-capable agent (Claude Code, for example) can use. It provides tools to list, view and query the code, submit edits, run tests, check evidence, and request a promotion. Add it to the agent's MCP config:
+
+```json
+{
+  "mcpServers": {
+    "shadowlang": {
+      "command": "shadow",
+      "args": ["mcp"],
+      "env": { "SHADOW_HOME": "/path/to/your/.shadow", "SHADOW_AS": "agent:claude" }
+    }
+  }
+}
+```
+
+The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
+
+**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x --into main`; `shadow request show <n>` shows the changes and whether the result typechecks and passes its tests; you approve with `shadow request approve <n>` (your key) or on the request's page (your passkey); then `shadow request merge <n>`. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+
+---
+
+## 12. More power: generics, traits, your own effects and labels
+
+Everything so far used the types the language gives you. This section shows how to write your own generic code, give types behaviour with traits, define effects of your own, narrow an effect to one table or one website, and mark data as personal or secret. Save [`examples/tutorial/09-types.shd`](../examples/tutorial/09-types.shd) and load it:
+
+```
+shadow edit 09-types.shd --intent "generics, traits, effects, labels"
+shadow test
+```
+
+### Generics
+
+A type or function can take type parameters in `<..>`. Callers never write them: the checker works them out at each call.
+
+```shadow
+type Pair<a, b> = { first: a, second: b }
+
+fn swap<a, b>(p: Pair<a, b>): Pair<b, a> {
+  Pair { first: p.second, second: p.first }
+}
+```
+
+`Result<a, e>` is built in, with `Ok(value)` and `Err(problem)`. Put `?` after a `Result` (or an `Option`) to hand back the `Err` (or `None`) at once and carry on with the value otherwise:
+
+```shadow
+fn ageGap(a: Text, b: Text): Result<Int, Text> {
+  let x = readAge(a)?;
+  let y = readAge(b)?;
+  Ok(if x > y { x - y } else { y - x })
+}
+```
+
+Renaming a type parameter changes no hash. A function that serves a route can't be generic: a route must say exactly what it takes and returns.
+
+### Effect variables
+
+A function that calls a callback performs whatever the callback does. Say so with an effect variable, written in the effect set like a type parameter:
+
+```shadow
+fn twice<a, e>(x: a, f: fn(a) -> a / {e}): a / {e} {
+  f(f(x))
+}
+```
+
+`twice(n, fn(x: Int) => x * 2)` is pure. `twice(msg, fn(t: Text) => { Log.info(t); t })` performs `Log`, and the caller has to declare it. An effect can never hide inside a function value: passing a callback that sends email to a function that promises to be pure is an error (`S0403`). The built-in `List.map`, `List.filter`, `List.fold` and friends work the same way.
+
+### Traits
+
+A **trait** names something a type can do, like an interface, a Rust trait or a Haskell type class. `Eq`, `Order`, `Hash` and `Show` are built in, and work on your own records and variants without any code, as long as they contain no functions. Write an **impl** to give a type your own version, or to give it a trait of your own:
+
+```shadow
+trait Describe<a> {
+  fn describe(x: a): Text
+}
+
+impl Describe<Planet> {
+  fn describe(p: Planet): Text { p.name ++ " (" ++ Int.toText(p.moons) ++ " moons)" }
+}
+
+fn describeAll<a: Describe>(xs: List<a>): Text {
+  Text.join(List.map(xs, fn(x: a) => Describe.describe(x)), ", ")
+}
+```
+
+`<a: Describe>` is a **bound**: `describeAll` takes a list of anything that has a `Describe` impl, and the checker refuses a call with a type that has none (`S0321`).
+
+Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so adding an impl somewhere later never changes what existing code does. For another way of doing it, write a **named impl** and ask for it with `using`:
+
+```shadow
+impl byName: Order<Planet> {
+  fn compare(x: Planet, y: Planet): Ordering { Order.compare(x.name, y.name) }
+}
+
+fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
+```
+
+An `opaque type Token = { .. } for issue, spend` can be built, read and matched only by the definitions listed after `for`. `Secret<a>` is opaque to everyone. It has no `Show`, so a secret can't end up in text by accident. Read one with `declassify(s, "reason")`, which performs the irreversible `Declassify` effect.
+
+### Your own effects
+
+`Fail<e>` is built in. `Fail.fail(problem)` stops, and `catch` turns everything that might fail into a `Result`:
+
+```shadow
+fn port(t: Text): Int / {Fail<Text>} {
+  match Text.toInt(t) {
+    Some(n) => n,
+    None => Fail.fail("bad port: " ++ t),
+  }
+}
+
+fn ports(xs: List<Text>): Result<List<Int>, Text> {
+  catch(fn() => List.map(xs, port))
+}
+```
+
+Declare an effect of your own with `effect`. The code that performs it says *what* it needs, and a `handle` around that code says *how*:
+
+```shadow
+effect Counter {
+  fn next(): Int
+}
+
+fn numbered(xs: List<Text>): List<Text> / {Counter} {
+  List.map(xs, fn(x: Text) => Int.toText(Counter.next()) ++ ". " ++ x)
+}
+
+fn countFrom(start: Int, xs: List<Text>): List<Text> {
+  handle numbered(xs) with Counter(n = start) {
+    next() => resume(n, n + 1),
+  }
+}
+```
+
+A clause does one of two things. It can give a value back to the code that asked, with `resume(value)` (`resume(value, newState)` also updates the handler's state). Or it can end the whole `handle` with its own value. An operation that returns `Never` (the type with no values, so the call never comes back), like `Fail.fail`, can only do the second. An optional `return(v) => ..` clause transforms the body's result.
+
+`resume` usually is a clause's last step. It can also be the value of a `let`, and then the clause carries on: `resume` runs the rest of the handled code first and gives back what the `handle` ended with. That's how a handler wraps the work that comes after an operation, or does something once it's finished:
+
+```shadow
+effect Span {
+  fn enter(name: Text): Unit
+}
+
+fn outline(): Text {
+  handle Int.toText(steps()) with Span {
+    enter(name) => {
+      let rest = resume(());
+      "${name}(${rest})"
+    },
+  }
+}
+```
+
+If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is `"load(save(42))"`: each clause finishes after everything that ran after it, the innermost first. The code after `resume` runs where the `handle` is, so it may use effects from outside it, such as `Log`. A clause resumes at most once on any path (`S0332`), so the rest of the handled code never runs twice.
+
+A handler's state takes its type from its starting value. When that is an empty list, write the type: `with Users(seen: List<User> = [])`.
+
+A route can't leave one of your effects unhandled.
+
+A handler can also **wrap** a built-in effect that can be undone, such as `Db`. Its clauses see each operation first, and inside a clause the same operation goes on outwards, in the end to the environment. Operations it has no clause for pass straight through. Here reads are counted on their way to the database:
+
+```shadow
+fn countingReads<a, e>(f: fn() -> a / {Db, e}): a / {Db, Log, e} {
+  handle f() with Db(n = 0) {
+    get(k) => resume(Db.get(k), n + 1),
+    return(v) => { Log.info("reads: ${n}"); v },
+  }
+}
+```
+
+Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Email`, `Payments` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send an email really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through.
+
+[`examples/tutorial/16-effects.shd`](../examples/tutorial/16-effects.shd) goes further, from basic to advanced: swapping a table-backed handler for a fake in tests (dependency injection), fakes that record the emails they would have sent, handlers that stop early, a cache stacked on top of another handler, generic effects, and picking a handler from the server's settings.
+
+### Effects narrowed to one table or one website
+
+A table operation performs `Db<todos>`, not just `Db`, and you can declare that in the signature. A function that talks to another service names it with an **origin**:
+
+```shadow
+origin stripe = "https://api.stripe.com"
+
+fn charge(path: Text): Text / {Http<stripe>} { Http.fetch(stripe, path) }
+```
+
+`Http.fetch` only reaches that origin. It refuses a path like `//evil.example` or `@evil.example`. An environment can grant `Http<https://api.stripe.com>` or `Db<todos>` instead of all of `Http` or `Db`, and `Objects<uploads/>` (every key under a prefix) instead of all of `Objects`. Changing the origin's URL changes the effect of every function that uses it, so the change shows up at the next promote.
+
+### Labels: personal and secret data
+
+A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. Unlabelled data is Public.
+
+```shadow
+type Member = { id: Text, email: Text @Personal, apiKey: Text @Secret }
+
+fn contact(m: Member): Text @Personal { m.email }
+```
+
+The checker follows labelled data and enforces a few rules:
+
+- **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. The rule also holds through a function that logs or publishes its parameter, and through a callback.
+- **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
+- **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
+- **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
+
+Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere public, say why in the code with `asPublic(value, "reason")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
+
+Code without labels keeps exactly the hashes it had before labels existed.
+
+---
+
+## 13. Sharing code: the standard library and libraries
+
+Code moves between codebases as **libraries**: a signed release of one codebase's names, pinned in another by hash. The standard library is one too, and `shadow init` pins it for you, which is why section 1 printed:
+
+```
+pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
+```
+
+### Using the standard library
+
+A library's names are used in full, under its alias. Save [`examples/tutorial/10-libraries.shd`](../examples/tutorial/10-libraries.shd) and load it:
+
+```shadow
+fn topWords(text: Text, n: Int): List<std.Pair<Text, Int>> {
+  let counts = std.List.frequencies(std.Text.words(Text.lower(text)));
+  let byCount = std.List.sortBy(std.Map.toList(counts), fn(p: std.Pair<Text, Int>) => 0 - p.second);
+  std.List.take(byCount, n)
+}
+```
+
+```
+shadow edit 10-libraries.shd --intent "use std"
+shadow run topWords "the cat and the hat" 1
+```
+
+```
+[{ first: "the", second: 2 }]
+```
+
+`std.Pair` is the one exception to "in full": every file can write `Pair`, `Pair { first, second }` and `Pair.of`, as it writes `Option` and `Result`, unless the branch defines a `Pair` of its own.
+
+### Shorter names: `use`
+
+Writing `std.List` every time gets long. A file can start with `use` lines, and its code then writes those names short:
+
+```shadow
+use std.List
+use std.{Map, Text.words}
+
+fn topWords(text: Text, n: Int): List<std.Pair<Text, Int>> {
+  let counts = List.frequencies(words(Text.lower(text)));
+  let byCount = List.sortBy(Map.toList(counts), fn(p: std.Pair<Text, Int>) => 0 - p.second);
+  List.take(byCount, n)
+}
+```
+
+- `use std.List` lets the file write `List.take` for `std.List.take`. It sits beside the builtin `List.map` and `List.fold`, so the two read as one `List`.
+- `use std.{Map, Text.words}` imports several names at once, each under its last part: `Map.toList`, `words`.
+- `use std.Text.slug as slugify` imports one name under a name you pick.
+- Full names always work too, with or without imports.
+
+Imports are only a way of writing. `shadow edit` turns every name into the hash it stands for before anything is stored, so this `topWords` has exactly the same hash as the one above, and `shadow view` shows it with full names. A `use` line is never saved: it belongs to the file you are editing. In a workbench file, `use` lines go at the top, above the first `//@` marker, and apply to every definition in it.
+
+A short name must mean one thing in its file. Importing a name the branch already uses is refused:
+
+```
+error[S0912]: `use std.List.take` would make `take` mean two things
+ --> words.shd:1:1
+  |
+1 | use std.List.take
+  | ^^^^^^^^^^^^^ this file defines `take`
+  |
+help: import it under another name: `use std.List.take as listTake`
+help: or write `std.List.take` in full where you use it
+```
+
+When a `use` line makes a name mean both a builtin and something of yours (say `use my.Text`, where `my.Text.chars` sits beside the builtin `Text.chars`), the call is refused (S0913) and the help offers both full names; the builtin's is `builtin.Text.chars`. std itself never repeats a builtin's name, so importing part of std makes nothing ambiguous. Code you already saved is never affected by any of this: it holds hashes, not names.
+
+An import nothing in the file uses gets an `unused_import` warning. Writing `List.take` without the import gets an error whose help names `std.List.take` and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
+
+`shadow lib show std` lists every name with its type. What's in it:
+
+| Part | Names |
+| --- | --- |
+| `std.Pair` | `Pair { first, second }`, `Pair.of`, `Pair.swap` |
+| `std.Int` | `min`, `max`, `clamp`, `abs`, `sign`, `pow` |
+| `std.Option` | `isNone`, `toList`, `orElse`, `filter`, `okOr` |
+| `std.Result` | `isOk`, `map`, `mapErr`, `andThen`, `withDefault`, `toOption`, `collect` (the first `Err` wins) |
+| `std.List` | `take`, `drop`, `first`, `last`, `find`, `findIndex`, `any`, `all`, `count`, `flatMap`, `flatten`, `filterMap`, `partition`, `zip`, `indexed`, `chunk`, `repeat`, `sortBy`, `groupBy`, `frequencies` |
+| `std.Text` | `isBlank`, `repeat`, `replace`, `padStart`, `padEnd`, `words`, `lines`, `endsWith`, `truncate`, `slug` |
+| `std.Map` | an opaque sorted map: `empty`, `insert`, `get`, `remove`, `has`, `size`, `isEmpty`, `keys`, `values`, `toList`, `fromList`, `update`, `map`, `filter`, `merge` |
+| `std.Set` | an opaque sorted set: `empty`, `insert`, `remove`, `has`, `size`, `isEmpty`, `toList`, `fromList`, `union`, `intersect`, `difference` |
+| `std.Dec` | exact decimal numbers for money: `of(999, 2)` is 9.99, `parse`, `add`, `sub`, `mul`, `div(a, b, places)`, `round`, `fixed(d, 2)` ("9.90"), `toUnits` (cents), `fromJson`, `toJson` |
+| `std.Time`, `std.Duration`, `std.Date` | instants and durations (`Time.iso`, `Time.parseIso`, `Time.add`, `Duration.minutes(5)`), calendar dates (`Date.of`, `Date.addMonths`, `Date.weekday`), and time zones (`Zone`, `Time.inZone`, `Time.fromLocal`) |
+| `std.Url` | `encode`, `decode`, `query(pairs)`, `parseQuery`, `parse` into parts, `isLocalPath` (the check before a redirect) |
+| `std.Validate` | `required`, `minLength`, `maxLength`, `email`, `range`, `oneOf`, `problem`, `all` (collects every problem), `messages` |
+| `std.Bytes` | `base64url`, `fromBase64url`, `fromHex`, `startsWith`, `byteAt` |
+| `std.Crypto` | hashes, HMAC and signature checks (`shadow lib show std` lists them) |
+
+Every function in it is pure. Functions that take a callback (`std.List.find`) have the callback's effects and no others. `std.Map` is opaque: only its own functions see inside, whatever you name yours.
+
+There is no floating-point number. Prices, ratings and anything else written with a point are `std.Dec`, which is exact, so `0.1 + 0.2` is `0.3`:
+
+```shadow
+fn receipt(prices: List<Text>): Text {
+  let total = std.Dec.sum(std.List.filterMap(prices, std.Dec.parse));
+  "Total: ${std.Dec.fixed(total, 2)} (${std.Dec.toUnits(total, 2)} cents)"
+}
+```
+
+Times work the same way: `std.Time.fromMs(Clock.now())` is the instant now (std itself never reads the clock), `std.Time.iso` writes it as `2026-12-20T15:03:19.000Z`, and `std.Time.add(t, std.Duration.days(30))` is a month of days later. A named time zone such as `Europe/Oslo` comes from the `shadowlang/tzdata` library, which ships the IANA time zone data as `std.Zone` values.
+
+A library's variants can be used by their bare names (`HalfEven`, `Monday`). If your own code has a constructor with the same name, yours wins, so a new std never breaks it; write the library's in full (`std.Dec.Rounding.Down`) to pick that one.
+
+Many std functions, such as `std.List.take`, `std.List.find` and `std.Text.replace` (all of `std.Int` but `pow`, and most of `std.List` and `std.Text`), also run as native Rust code, called *jets*. The runtime finds a jet by the definition's hash, so your own function named `List.take` is never mistaken for one, and a jet gives exactly the values, errors and effects the definition would, calling its callbacks in the same order. You don't have to do anything to use them.
+
+Evaluation runs on a step budget called *fuel*, so a runaway loop stops with an error instead of hanging the server. A jet charges fuel in proportion to its work, but less than evaluating the definition step by step, so a loop that ran out of fuel in std's own code can finish with the jet. To see where a served program spends its time, run `shadow serve` with `SHADOW_PROFILE=<file>`: every two seconds the file gets each function (by hash), builtin and effect with its calls and time, slowest first. Profiling only reads the clock, so the program runs exactly the same steps with it on.
+
+A pure function that takes nothing, like a page's fixed markup (`fn landing(): Html { <div>...</div> }`), is computed once per server thread and remembered by its hash: it can only ever compute the same value. Each later call still charges the fuel computing it took, so a run finishes, or runs out of fuel, exactly where it would have.
+
+Library names are read-only. Defining `std.List.take` yourself is refused:
+
+```
+error[S0901]: `std.List.take` belongs to the library `std` (shadowlang/std 0.1.0), which this codebase cannot edit
+help: define your own version under another name, such as `my.List.take`
+```
+
+The standard library is built from the toolchain's source on your machine, so it is the same release, with the same hash, everywhere that runs the same toolchain. (`shadow init --no-std` skips it, and `shadow lib add std` adds it later.)
+
+### Publishing a library
+
+Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). Libraries can't hold tables: take a `Table<k, r>` as an argument instead.
+
+Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
+
+```sh
+export SHADOW_REGISTRY=~/shadow-registry     # or "registry" in .shadow/config.json, or --registry
+```
+
+In the library's own workspace:
+
+```shadow
+pub fn hello(name: Text): Text { "Hello, " ++ tidy(name) ++ "!" }
+fn tidy(name: Text): Text { std.Text.truncate(Text.trim(name), 40) }
+pub fn welcome(_name: Text): Unit / {Log} { Log.info("welcomed someone") }
+test helloTidies { hello("  Ada ") == "Hello, Ada!" }
+```
+
+```
+shadow lib publish you/greetings 1.0.0
+```
+
+```
+published you/greetings 1.0.0 (release #ae888f46de) to /home/you/shadow-registry, signed by SHA256:GNDke0DT...
+  2 exports, performs {Log}
+```
+
+A library's front page is its `README.md`. Save one with `shadow edit README.md` (and longer guides with `shadow edit docs/<slug>.md`, linked from it as `[the guide](slug.md)`), and run `shadow lib name you/greetings` once so its docs can write your names the way your users will (`greetings.hello("Ada")`). The README ships in the release: its first paragraph is the summary `shadow lib search` shows, and `shadow doc greetings` or the Hub's registry page shows the rest. `--notes changes.md` adds release notes.
+
+The release is signed with your workspace key (`--key ~/.ssh/id_ed25519_sk` signs with a security key instead). The first key to publish a name owns it in that registry; nobody else can publish versions of it. A version, once published, never changes.
+
+On a Hub, `shadow hub registry public` uses the public registry, which anyone can read, and `shadow hub registry <org>` uses your org's private one. A library is looked up in its owner's registry first (`acme/auth` in acme's, if you can read it), then in the public one. Org names are unique on a Hub, so nobody else can slip in an `acme/auth` of their own. A library in the public registry can't depend on one from a private registry (S0916).
+
+### Adding a library
+
+```
+shadow lib add you/greetings
+```
+
+```
+error[S0904]: you/greetings 1.0.0 performs effects this codebase has not allowed it: `Log`
+  = note: its exported code performs {Log}
+  = note: libraries are pure unless allowed; environments must still grant whatever they do
+help: if that is what you expect from it, allow it: `--allow "Log"`
+```
+
+A library may do only what you allow. Its **footprint** is every effect its exported code performs, narrowed where the code narrows it (`Http<https://api.example.com>`, never just `Http` when it only talks to one site). If `Log` is what you expect from it, allow it:
+
+```
+shadow lib add you/greetings --allow Log
+```
+
+```
+added greetings: you/greetings 1.0.0 (#ae888f46de), signed by SHA256:GNDke0DT... (software key)
+  2 names under greetings.*, every definition re-checked here; performs {Log}
+```
+
+"Re-checked here" means what it says. Installing doesn't trust what the registry says about types, effects or labels. Every definition is checked again on your machine and must come out byte-for-byte the same as the stored one, so a release can't hide an effect behind a false signature. Then use it like any other name:
+
+```shadow
+fn greetAll(names: List<Text>): List<Text> { List.map(names, greetings.hello) }
+```
+
+Each pin remembers the registry it came from, and upgrades go back there. `shadow lib ls` lists what's pinned, `shadow lib test greetings` runs the library's own tests, and `shadow lib verify` checks every pin again from its hash up. `shadow ls` shows each library as one row.
+
+### Upgrading
+
+The publisher changes `hello` to take a greeting and tries to call it a minor release:
+
+```
+error[S0905]: you/greetings 1.1.0 is a minor step from 1.0.0, but this release changes the type of `hello`, which needs a major step
+help: publish it as 2.0.0
+```
+
+The version number is checked against the change: removing or retyping an export is major, adding one is minor, new code behind the same types is a patch. After `shadow lib publish you/greetings 2.0.0`, you see what an upgrade would do before doing it:
+
+```
+shadow lib diff greetings
+```
+
+```
+greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software key)
+  ! hello  (type changed: callers are re-checked)
+  this is a major change
+```
+
+`shadow lib upgrade greetings` is one patch, like any other change (section 7): the pin moves, your code moves to the new definitions, and code that no longer checks stays on the old version as a to-do:
+
+```
+  ~ greetings  #1e6897846c -> #0e3fe01ef9
+  ! todo greetAll still uses the old version: mismatched types
+```
+
+An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
+
+A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), the second when a type of yours has a constructor with the same name.
+
+When a library's API uses another library's types, as `shadowlang/ui` takes `css.Color` values, adding it pins that library too, because you need it to make those values:
+
+```
+shadow lib add shadowlang/ui
+```
+
+```
+added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (software key)
+  168 names under ui.*, every definition re-checked here; performs {}
+also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
+```
+
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+
+The project keeps a few **blessed libraries** under `shadowlang/*`, published from the Hub's public registry: `shadowlang/css` (styles as values with hashed class names), `shadowlang/ui` (Shadow Hub's design system), `shadowlang/highlight` and `shadowlang/markdown`. Their source and docs are in the repository's `libs/` folder.
+
+### Libraries and environments
+
+When a promote changes which library code is served, the evidence says so: which library, which versions, who signed it and what it may do. On a strict environment, code from a publisher that environment has never served needs a person's approval, and the approval screen shows the publisher:
+
+```
+  ! library greetings: you/greetings 1.0.0 added, signed by SHA256:GNDke0DT... (a publisher this environment has not served before), may perform {Log}
+```
+
+Allowing an effect in a pin doesn't grant it anywhere: the environment still has to grant `Log` for code that uses `greetings.welcome` to run there.
+
+---
+
+## 14. Cheat sheet
+
+### Syntax
+
+```shadow
+// comment
+fn name(a: Int, b: Text): Text / {Db, Log} { ... }   // function with effects
+test name { expr == expected }                       // test
+type Point = { x: Int, y: Int }                      // record type
+type Shape = Circle(Int) | Rect(Int, Int) | Empty    // variant type
+table todos: Table<Text, Todo>                       // typed table (Text or Int keys)
+table todos: Table<Text, Todo> { from TodoV1 up todoFromV1 down todoToV1 }   // with a migration
+type Pair<a, b> = { first: a, second: b }            // generic type
+fn first<a, b>(p: Pair<a, b>): a { p.first }         // generic function
+fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { ... }   // effect variable
+trait Describe<a> { fn describe(x: a): Text }        // trait
+impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl everyone gets
+impl byName: Order<Planet> { ... }                   // named impl: List.sort(xs, using byName)
+fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
+effect Counter { fn next(): Int }                    // your own effect
+origin stripe = "https://api.stripe.com"             // a website, for Http<stripe>
+type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
+opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
+std.List.take(xs, 2)                                 // a library's name, used in full
+use std.List                                         // at the top of a file: List.take(xs, 2)
+use std.{Map, Text.words}  use std.Text.slug as slug // several names; one name, renamed
+<p class="note">Hi {name}</p>                        // markup: an Html value, escaped when sent
+<input checked={done} required />  <>...</>          // Bool attributes, fragment
+<button on:click={Add}>+</button>                     // an event of a live view (Html<Msg>)
+<input on:input={Typed} />  <form on:submit={Saved}> // events with text, or the form as a record
+
+let x = 1;                      // binding (inside a block)
+expr;                           // run for effect, discard result
+if c { a } else if d { b } else { e }
+match v { Circle(r) => r, Rect(w, _) => w, _ => 0 }
+fn(x: Int) => x * 2             // lambda
+List.map(xs, fn(x) => x * 2)    // lambda whose types come from List.map
+"Hi ${name}, ${n} left"         // text with values in it (\${ for the characters)
+xs |> List.map(f) |> List.length // pipe: List.length(List.map(xs, f))
+"""{"raw": "text"}"""           // raw text: no escapes, may span lines
+"tab\t, line\n, \u{1F600}"       // escapes: \n \t \r \" \\ \${ and \u{code point}
+let Some(x) = e else { d };     // unwrap, or the block is d
+let { a, b: c } = r;            // read fields a and b into a and c
+Task { title, done }            // short for Task { title: title, done: done }
+Point { x: 1, y: 2 }            // record literal; p.x reads a field
+Point { x: 5, ..p }             // p with x changed
+List.map(xs, Some)              // a constructor not called is a function
+[1, 2, 3]                       // list
+Some(1)   None                  // Option
+?name                           // typed hole
+readAge(t)?                     // the value of Ok/Some, or return the Err/None now
+handle body() with Counter(n = 0) { next() => resume(n, n + 1), return(v) => v }
+handle body() with Span { enter(n) => { let rest = resume(()); rest } }   // carry on after the rest
+handle body() with Users(seen: List<User> = []) { ... }   // state with a written type
+```
+
+Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `+` `-` `++`, `*` `/` `%`. Unary: `!` and `-`. Integer division rounds toward zero.
+
+### Types
+
+`Int`, `Text`, `Bool`, `Unit`, `List<T>`, `Option<T>`, `Result<T, E>`, `Secret<T>`, `Ordering` (`Less`, `Equal`, `Greater`), `Request`, `Response`, `Json`, `Table<K, R>`, `Bytes`, `SocketMessage` (`TextMessage`, `BinaryMessage`), `Html<msg>`, `Attribute<msg>` (bare `Html` in a signature: any message type; elsewhere: none), `Sub<msg>`, `Never`, your own record and variant types (generic or not), and function types like `fn(Int, Int) -> Int` or `fn(Text) -> Unit / {Log}`. Any type can carry a label: `Text @Personal`, `Text @Secret`.
+
+Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Decode` for what `Request.decode` and `Json.decode` read from JSON, and `Respond` for your own types a handler returns. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
+
+### Built-in functions
+
+| Group | Functions |
+| --- | --- |
+| Text | `Text.length` (in characters: `"👍🏽"` is 1), `Text.upper`, `Text.lower`, `Text.trim`, `Text.contains`, `Text.startsWith`, `Text.split` (these match whole characters only, so `"👍🏽"` does not contain `"👍"`), `Text.join`, `Text.chars` (its characters, as `Text.length` counts them), `Text.substring(t, start, end)` (the characters from `start` up to `end`, each clamped to the text, and none when `end <= start`: `Text.substring("shs_abc", 4, 7) == "abc"`), `Text.codePoints` (the Unicode code points, as `Int`s), `Text.fromCodePoints` (returns `Option<Text>`), `Text.toInt` (returns `Option<Int>`), `Int.toText`; in std, `std.Text.reverse`, `.graphemes` (the same as `chars`), `.bytes` (UTF-8, as `Bytes`) |
+| List | `List.length`, `List.isEmpty`, `List.get` (returns `Option`), `List.append`, `List.concat`, `List.reverse`, `List.range(from, toExclusive)`, `List.sum`, `List.map`, `List.filter`, `List.fold` |
+| Option | `Option.withDefault`, `Option.isSome`, `Option.map`, `Option.andThen` |
+| Response | `Response.ok`, `.created`, `.noContent()`, `.redirect(url)`, `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, `.text(status, body)`, `.json(status, value)`, `.error(status, message)` (a JSON error body), `.fromError(e)` (the same, from an `HttpError`), `.withHeader(r, name, value)`, `.status`, `.body`, `.header` |
+| HttpError | the record `{ status, code, message }`; `HttpError.new(status, message)`, `.badRequest(message)`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict` |
+| Request | `Request.method`, `.path`, `.param`, `.query`, `.header`, `.body`, `.json`, `.cookie`, `.form`, `.files`, `.bearer` (the token of `Authorization: Bearer`, an `Option`), `.need(req, name)` (a path parameter as `Result<Text, HttpError>`), `.decode` (the JSON body as the record the caller wants, `Result<a, HttpError>`), `.decodeQuery` (the query string as one), `.clientIp` (the caller's address: from the header named by `shadow serve --client-ip-header`, else the socket's peer; `""` in tests); for tests `Request.new(method, path, body)`, `.withHeader`, `.withParam`, `.withCookie`, `.withFile(req, field, filename, type, content)`, `.withClientIp(req, ip)` |
+| Routers | `Route.get/post/put/patch/delete/any(pattern, handler)`, `Router.routes(list)`, `Router.nest(prefix, r)`, `Router.all(list)`, `Router.merge(a, b)`, `Route.with(guard, r)`, `Router.layer(r, layer)`, `Router.fallback(r, handler)`, `Router.limit(r, Limits { body })`, `Router.cors(r, Cors { origins, methods, headers, credentials, maxAge })`, `Router<c>` (a bare `Router` is `Router<Unit>`); in tests `Router.handle(r, req)` (effect `Test`); handler parameters `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or your own type with `impl Extract<T> { fn extract(req: Request): Result<T, HttpError> { ... } }`; builtin layers `Layer.rateLimit(key, perMinute, burst)` (effect `RateLimit`), `Layer.rateLimitBy(rule, refuse)` (with `RateRule { key, perMinute, burst }`), `Layer.sameOrigin(origins)`, `Layer.requireHeader(name, value)`, `Layer.timeout(ms)` (`503` when serving takes longer), `Layer.requestId` (with `Request.id(req)`), `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })`, `Layer.etag`; `impl Respond<T> { fn respond(x: T): Response { ... } }` answers a handler's `T` (or a `Result`'s `Ok`/`Err` type) |
+| Live and files | `Response.withCookie(r, name, value)`, `.withCookieFor(r, name, value, seconds)`, `.expireCookie(r, name)`, `.withCookieOpts(r, name, value, opts)` with a `CookieOptions { path, sameSite, httpOnly, maxAge }` record (`Cookie.defaults()` is `Path=/`, `SameSite=Lax`, `HttpOnly`, no `Max-Age`; `sameSite` is `Strict`, `Lax` or `None`; a `__Host-` cookie needs path `/`; Secure as for every cookie), `.file(sha, type)`, `.events(topics)`, `.namedEvents(topics)`, `.socket(topics, onMessage)`, `.binarySocket(topics, onMessage)`, `.socketWith(topics, onOpen, onMessage)`, `.binarySocketWith(topics, onOpen, onMessage)`; `Files.save(upload)` (effect `Db`), `Events.publish(topic, text)` (effect `Events`) |
+| Html | `Html.page(title, body)`, `Html.render(html)`, `Html.map(f, html)`, `Html.static(html)`, `Response.html(status, html)`; markup turns into `Html.el`, `Html.attr`, `Html.text`, `Html.of`, `Html.fragment`, `Html.on`, `Html.onText` and `Html.onSubmit` |
+| Jobs (effect `Jobs`) | `Jobs.enqueue(f, x)`, `Jobs.enqueueAt(at, f, x)`, `Jobs.enqueueOnce(key, f, x)` (returns `Bool`) |
+| Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `Signal.called(name)` (a `Signal<a>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
+| Live views | `Live.app(title, init, update, view)`, `Live.appWith(title, init, update, view, subscriptions)`, `Sub.topic(topic, f)`, `Sub.every(ms, msg)`, `Sub.task(key, work, done)` |
+| Task | `Task.both(f, g)` (a record `{ first, second }`), `Task.all(fs)`, `Task.map(xs, f)` (8 at once), `Task.mapUpTo(n, xs, f)` (1 to 16), `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, effect `Clock`); at most 16 functions of one request wait at once |
+| Bytes | `Bytes.fromText`, `.toText` (returns `Option`), `.size`, `.get(b, i)`, `.slice(b, from, to)`, `.concat`, `.fromList`, `.toList`, `.base64`, `.fromBase64`, `.hex`, `.readUint(b, at, n)` and `.readInt` (big-endian, n = 1, 2, 4 or 8; `None` past the end); `std.Bytes.base64url`, `.fromBase64url`, `.fromHex`, `.startsWith` |
+| Keys, hashes, trust | `Signing.newKey()` (effect `Random`), `Signing.publicKey(key)`, `Signing.sign(key, bytes)`, `Signing.verify(publicKey, bytes, sig)`, `Signing.sshsig(key, bytes, namespace)`, `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` (keys are `Secret<Text>`); `Json.canonical`, `Json.without(j, field)`, `Hash.of(j)`, `Hash.matches(h, j)`; `Trust.verify(log, pinnedRoot)`, `Trust.checkSig(log, pinnedRoot, payload, namespace, sig, now)`, `Records.verify(record, log, pinnedRoot, publishedKey)`, `Records.keyPath`, `Records.hash` |
+| Passkeys and crypto | The shadowlang/passkeys library checks passkey sign-up and sign-in (WebAuthn), and refuses a passkey that did not verify the user; `std.Crypto` has digests, HMAC and signature checks over the `Crypto.*` builtins |
+| Json | `Json.parse`, `Json.encode(value)`, `Json.from(value)`, `Json.get(j, key)`, `Json.at(j, i)`, `Json.text`, `Json.int`, `Json.bool`, `Json.list`, `Json.keys`, `Json.isNull`, `Json.decode(j)` (into the record the caller wants, `Result<a, HttpError>`) |
+| Table (effect `Db`) | `Table.get`, `.getMany(t, keys)` (a list of `Option`s, in the keys' order), `.put`, `.insert` (create only, returns `Bool`), `.delete`, `.keys`, `.rows`, `.count`, `.update(t, key, fn)` (retries on conflict), `.swap(t, key, expected, next)` |
+| Effects | `Db.get/put/delete/keys`, `Http.get`, `Http.fetch(origin, path)` (fails after 30 s with no answer), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Email.send`, `Payments.charge` |
+| Traits and data | `Eq.eq`, `Order.compare`, `Hash.hash`, `Show.show`, `List.sort`, `List.contains`, `List.dedup`, `List.max`, `List.min`, `Secret.wrap`, `Secret.pick(s, name)`, `Secret.equals(s, text)`, `Secret.map(s, f)` (effect `Declassify`), `declassify(s, "reason")` and `asPublic(x, "reason")` (effect `Declassify`) |
+
+### Commands
+
+| Task | Command |
+| --- | --- |
+| Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
+| Add or change code | `shadow edit file.shd [--intent "why"]` |
+| Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
+| Explain | `shadow explain S0302`, `shadow explain unused_effect` |
+| Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
+| Look around | `shadow ls`, `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
+| Run and test | `shadow run name args...`, `shadow test` |
+| Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
+| Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name` |
+| History | `shadow log`, `shadow diff a b` |
+| Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches`, `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
+| Environments | `shadow env create/set/show/ls`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
+| Ship | `shadow check [env]`, `shadow promote [env] [--one-way] [--notify url]`, `shadow rollback env`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
+| Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env. Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
+| Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` |
+| Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
+| Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
+| Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
+| Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow request open/show/approve/merge`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
+| Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
+| Shadow Hub | `shadow hub login <url>`, `shadow hub project create <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub me`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
+| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
+| Agents | `shadow mcp` |
+
+Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it grants nothing), `--json`.
+
+### Limits of the prototype
+
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` (like the other derived traits) doesn't use the `impl`s of types inside the record, and reports only the first field that doesn't fit. Libraries can't hold tables, and there's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables kept in the store migrate rows lazily as they are read (or all at once with `shadow migrate`); tables in SQLite migrate on swap. Tables have no indexes yet. A table's key type can't change. Outside `db.atomic`, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. `Email` and `Payments` are simulated: they write to an outbox in the store instead of sending anything. The [README](../README.md) has the full list.
+
+### Coming soon
+
+These are built and tested on branches but not merged into `main` yet, so a build of `main` doesn't have the commands below. Details may still change before they land.
+
+- **Secrets.** `shadow secret keygen prod` makes the environment's key pair: the public half goes in its record, and the private half goes only to its servers (`SHADOW_ENV_KEY` or `--env-key-file`). `shadow secret set prod <name> --for <origin>` (or `--for signing`) seals a value read from stdin on your own machine, so the store and the Hub only ever hold ciphertext. Code uses a secret without reading it: `Http.fetchAuth(origin, path, "name")` adds it to a request to that origin only, and `Secrets.hmacSha256` signs with it. Sealing is post-quantum (X-Wing: X25519 with ML-KEM-768). Typed settings (`config name: T = default`) that promote and roll back like routes are planned next; until approvals cover secret changes, secrets work only on relaxed environments.

@@ -1,0 +1,18 @@
+//! shadow-libs's integration tests in one binary, so a change links one test program instead of
+//! 12. Tests that change process-wide state (the hash version written, environment
+//! variables) stay in binaries of their own next to this folder.
+
+#[path = "../common/mod.rs"]
+mod common;
+mod compile_bench;
+mod constants;
+mod crypto_builtins;
+mod imports;
+mod interpolation_and_pipes;
+mod jets;
+mod manage;
+mod passkeys;
+mod passkeys_differential;
+mod std_cache;
+mod std_crypto;
+mod unicode_text;

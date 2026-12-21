@@ -1,0 +1,40 @@
+//! Serve a small app for the tests of web features (web_*.rs).
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_server::{ServeOptions, Server, serve};
+use shadow_store::{MemoryStore, ObjectStore};
+use std::sync::Arc;
+
+/// Options for a server on 127.0.0.1, on a free port.
+pub fn local() -> ServeOptions {
+    ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, ..Default::default() }
+}
+
+/// Edit `app` into a fresh codebase, promote it to prod with these routes (and the Events
+/// grant), and serve prod.
+#[allow(dead_code)]
+pub async fn serve_app(app: &str, routes: &[(&str, &str)], opts: ServeOptions) -> (Server, tempfile::TempDir) {
+    serve_app_granting(app, routes, &["Events"], opts).await
+}
+
+/// The same, granting these effects.
+#[allow(dead_code)]
+pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let req = EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    envs.cb.edit("main", &req).await.unwrap();
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    let routes = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:spring").await.unwrap();
+    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let server_envs =
+        Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+    (srv, dir)
+}

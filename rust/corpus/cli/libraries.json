@@ -1,0 +1,237 @@
+[
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\pub\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #4056327f79  #e2b336b7aa -> #c7bfe2740c\n  + shout  #4e5c7a4c47\n  + ping  #29ddf5224a\n  + twice  #730a490cc1\n  + internal.pad  #19fa88930b\n  + shoutWorks  #213b3edbc3\n  + padFails  #036c45dc11\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: `shadow lib publish` needs a name and a version: shadow lib publish acme/text 1.0.0\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: `Acme/Text` is not a library name\nhelp: library names are owner/name in lowercase, such as `acme/text`\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "published acme/text 1.0.0 (release #c03795902f) to <work>\\registry, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\n  3 exports, performs {Log}\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0905]: acme/text 1.0.0 is already published, and versions never change\nhelp: publish a higher version number\n\nFor more information about this error, try `shadow explain S0905`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "acme/text 1.0.0  (1 version)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"name\": \"acme/text\",\n    \"latest\": \"1.0.0\",\n    \"versions\": 1\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "nothing in <work>\\registry matches \"nope\"\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\app\\.shadow (branch main, identity human:local)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "no libraries pinned. Add one with `shadow lib add <owner/name>`, or the standard library with `shadow lib add std`.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "acme/text 1.0.0  release #c03795902f\n  signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  performs {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n  versions: 1.0.0\n\n  ping : fn(Text) -> Unit / {Log}\n  shout : fn(Text) -> Text\n  twice : fn(Text) -> Text\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0906]: no library `acme/txt` in the registry at <work>\\registry\nhelp: `shadow lib search` lists the libraries a registry has\n\nFor more information about this error, try `shadow explain S0906`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0904]: acme/text 1.0.0 performs effects this codebase has not allowed it: `Log`\n  = not allowed\n  = note: its exported code performs {Log}\n  = note: libraries are pure unless allowed; environments must still grant whatever they do\nhelp: if that is what you expect from it, allow it: `--allow \"Log\"`\n\nFor more information about this error, try `shadow explain S0904`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "added text: acme/text 1.0.0 (#c03795902f), signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  3 names under text.*, every definition re-checked here; performs {Log}\npatch #3187a3fe13  #470e0c68ba -> #aa8e089183\n  + text  #087e031ff4\n  (3 library names mounted, moved or unmounted)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0910]: `text` is already pinned to acme/text 1.0.0\nhelp: to move to another release: `shadow lib upgrade text`\n\nFor more information about this error, try `shadow explain S0910`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "text         acme/text 1.0.0  3 names, may perform {Log}, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"alias\": \"text\",\n    \"name\": \"acme/text\",\n    \"version\": \"1.0.0\",\n    \"release\": \"sh1_c03795902fcf28ca96feb0b239723b47\",\n    \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\",\n    \"human\": false,\n    \"allow\": [\n      \"Log\"\n    ],\n    \"exports\": 3\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "acme/text 1.0.0  release #c03795902f, pinned here as text\n  signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  performs {Log}; this codebase allows {Log}\n  depends on shadowlang/std 0.1.0 (as std)\n\n  text.ping : fn(Text) -> Unit / {Log}\n  text.shout : fn(Text) -> Text\n  text.twice : fn(Text) -> Text\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #17096c71c3  #aa8e089183 -> #4ff66ff4b2\n  + hello  #939858102c\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "ADA!ADA!\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "FAIL padFails: returned false\nok   shoutWorks\n1/2 pass\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #531bda9dae  #c7bfe2740c -> #068a71f45d\n  ~ shout  #4e5c7a4c47 -> #d6b95b5d8d\n  ↻ shoutWorks  #213b3edbc3 -> #845463b605  (dependency changed)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "published acme/text 1.0.1 (release #cca1b0f462) to <work>\\registry, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\n  3 exports, performs {Log}, follows 1.0.0\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "{\n  \"from\": \"1.0.0\",\n  \"to\": \"1.0.1\",\n  \"diff\": {\n    \"added\": [],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [\n      \"shout\"\n    ],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  },\n  \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\"\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "text: acme/text 1.0.0 -> 1.0.1, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  ~ shout  (new code, same type)\n  this is a patch change\npatch #874acb05c6  #4ff66ff4b2 -> #ae9e34869a\n  ~ text  #087e031ff4 -> #5b67602d05\n  ↻ hello  #939858102c -> #4bf74a10e9  (dependency changed)\n  (1 library name mounted, moved or unmounted)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "text is already at 1.0.1\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "ADA!!ADA!!\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0907]: acme/text 1.0.0 does not follow 1.0.1, the release pinned here\n  = note: each release names the one it follows; a release that does not lead back to yours is a rollback or a fork\nhelp: if you really want an unrelated release, remove the library and add it again\n\nFor more information about this error, try `shadow explain S0907`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0908]: cannot remove the library `text`: `hello` uses `text.twice`, `hello` uses `text.shout`\n  = still used\nhelp: replace or delete those definitions first; `shadow callers <name>` lists every user\n\nFor more information about this error, try `shadow explain S0908`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "ok   text: acme/text 1.0.1, performs {Log}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "[\n  {\n    \"alias\": \"text\",\n    \"name\": \"acme/text\",\n    \"version\": \"1.0.1\",\n    \"footprint\": [\n      \"Log\"\n    ],\n    \"ok\": true\n  }\n]\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #b2f7f70d89  #068a71f45d -> #c42a7217fb\n  + whisper  #18f11f6634\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0905]: acme/text 1.0.2 is a patch step from 1.0.1, but this release adds `whisper`, which needs a minor step\n  = note: callers that compiled against the old version may stop checking; the version number is how they find out\nhelp: publish it as 1.1.0\n\nFor more information about this error, try `shadow explain S0905`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "{\n  \"name\": \"acme/text\",\n  \"version\": \"1.1.0\",\n  \"release\": \"sh1_3e5acfc0b7afce3dc95d06e31ab44a72\",\n  \"publisher\": \"SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew\",\n  \"footprint\": [\n    \"Log\"\n  ],\n  \"previous\": {\n    \"version\": \"1.0.1\",\n    \"hash\": \"sh1_cca1b0f462f44ed93f45ee190bd536db\"\n  },\n  \"diff\": {\n    \"added\": [\n      \"whisper\"\n    ],\n    \"removed\": [],\n    \"retyped\": [],\n    \"reimplemented\": [],\n    \"footprint\": {\n      \"before\": [\n        \"Log\"\n      ],\n      \"after\": [\n        \"Log\"\n      ],\n      \"added\": []\n    }\n  }\n}\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: unknown `shadow lib` command `delete`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "text: acme/text 1.0.1 -> 1.1.0, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n  + whisper\n  this is a minor change\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "added std: shadowlang/std 0.1.0 (#2d5344ed9b), built by this toolchain from source\n  75 names under std.*, every definition re-checked here; performs {}\npatch #1c6dbdd8f7  #ae9e34869a -> #b82cdef719\n  + std  #94f5305453\n  (75 library names mounted, moved or unmounted)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "shadowlang/std 0.1.0  release #2d5344ed9b, pinned here as std\n  built by this toolchain from source\n  performs {}; this codebase allows {}\n\n  std.Int.abs : fn(Int) -> Int\n  std.Int.clamp : fn(Int, Int, Int) -> Int\n  std.Int.max : fn(Int, Int) -> Int\n  std.Int.min : fn(Int, Int) -> Int\n  std.Int.pow : fn(Int, Int) -> Int\n  std.Int.sign : fn(Int) -> Int\n  std.List.all : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}\n  std.List.any : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}\n  std.List.chunk : <a> fn(List<a>, Int) -> List<List<a>>\n  std.List.count : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Int / {e}\n  std.List.drop : <a> fn(List<a>, Int) -> List<a>\n  std.List.filterMap : <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}\n  std.List.find : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}\n  std.List.findIndex : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<Int> / {e}\n  std.List.first : <a> fn(List<a>) -> Option<a>\n  std.List.flatMap : <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}\n  std.List.flatten : <a> fn(List<List<a>>) -> List<a>\n  std.List.frequencies : <a: Order> fn(List<a>) -> Map<a, Int>\n  std.List.groupBy : <a, k: Order, e> fn(List<a>, fn(a) -> k / {e}) -> Map<k, List<a>> / {e}\n  std.List.indexed : <a> fn(List<a>) -> List<Pair<Int, a>>\n  std.List.last : <a> fn(List<a>) -> Option<a>\n  std.List.partition : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Pair<List<a>, List<a>> / {e}\n  std.List.repeat : <a> fn(a, Int) -> List<a>\n  std.List.sortBy : <a, k: Order> fn(List<a>, fn(a) -> k) -> List<a>\n  std.List.take : <a> fn(List<a>, Int) -> List<a>\n  std.List.zip : <a, b> fn(List<a>, List<b>) -> List<Pair<a, b>>\n  std.Map  (type)\n  std.Map.empty : <k, v> fn() -> Map<k, v>\n  std.Map.fromList : <k: Order, v> fn(List<Pair<k, v>>) -> Map<k, v>\n  std.Map.get : <k: Order, v> fn(Map<k, v>, k) -> Option<v>\n  std.Map.has : <k: Order, v> fn(Map<k, v>, k) -> Bool\n  std.Map.insert : <k: Order, v> fn(Map<k, v>, k, v) -> Map<k, v>\n  std.Map.isEmpty : <k, v> fn(Map<k, v>) -> Bool\n  std.Map.keys : <k, v> fn(Map<k, v>) -> List<k>\n  std.Map.remove : <k: Order, v> fn(Map<k, v>, k) -> Map<k, v>\n  std.Map.size : <k, v> fn(Map<k, v>) -> Int\n  std.Map.toList : <k, v> fn(Map<k, v>) -> List<Pair<k, v>>\n  std.Map.update : <k: Order, v, e> fn(Map<k, v>, k, fn(Option<v>) -> Option<v> / {e}) -> Map<k, v> / {e}\n  std.Map.values : <k, v> fn(Map<k, v>) -> List<v>\n  std.Option.filter : <a, e> fn(Option<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}\n  std.Option.isNone : <a> fn(Option<a>) -> Bool\n  std.Option.okOr : <a, x> fn(Option<a>, x) -> Result<a, x>\n  std.Option.orElse : <a> fn(Option<a>, Option<a>) -> Option<a>\n  std.Option.toList : <a> fn(Option<a>) -> List<a>\n  std.Pair  (type)\n  std.Pair.of : <a, b> fn(a, b) -> Pair<a, b>\n  std.Pair.swap : <a, b> fn(Pair<a, b>) -> Pair<b, a>\n  std.Result.andThen : <a, b, x, e> fn(Result<a, x>, fn(a) -> Result<b, x> / {e}) -> Result<b, x> / {e}\n  std.Result.collect : <a, x> fn(List<Result<a, x>>) -> Result<List<a>, x>\n  std.Result.isOk : <a, x> fn(Result<a, x>) -> Bool\n  std.Result.map : <a, b, x, e> fn(Result<a, x>, fn(a) -> b / {e}) -> Result<b, x> / {e}\n  std.Result.mapErr : <a, x, y, e> fn(Result<a, x>, fn(x) -> y / {e}) -> Result<a, y> / {e}\n  std.Result.toOption : <a, x> fn(Result<a, x>) -> Option<a>\n  std.Result.withDefault : <a, x> fn(Result<a, x>, a) -> a\n  std.Text.chars : fn(Text) -> List<Text>\n  std.Text.endsWith : fn(Text, Text) -> Bool\n  std.Text.isBlank : fn(Text) -> Bool\n  std.Text.lines : fn(Text) -> List<Text>\n  std.Text.padEnd : fn(Text, Int, Text) -> Text\n  std.Text.padStart : fn(Text, Int, Text) -> Text\n  std.Text.repeat : fn(Text, Int) -> Text\n  std.Text.replace : fn(Text, Text, Text) -> Text\n  std.Text.slug : fn(Text) -> Text\n  std.Text.truncate : fn(Text, Int) -> Text\n  std.Text.words : fn(Text) -> List<Text>\n  std.Validate.Problem  (type)\n  std.Validate.all : fn(List<List<Validate.Problem>>) -> Result<Unit, List<Validate.Problem>>\n  std.Validate.email : fn(Text, Text) -> List<Validate.Problem>\n  std.Validate.maxLength : fn(Text, Text, Int) -> List<Validate.Problem>\n  std.Validate.messages : fn(List<Validate.Problem>) -> List<Text>\n  std.Validate.minLength : fn(Text, Text, Int) -> List<Validate.Problem>\n  std.Validate.oneOf : fn(Text, Text, List<Text>) -> List<Validate.Problem>\n  std.Validate.problem : fn(Text, Text) -> List<Validate.Problem>\n  std.Validate.range : fn(Text, Int, Int, Int) -> List<Validate.Problem>\n  std.Validate.required : fn(Text, Text) -> List<Validate.Problem>\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "std          shadowlang/std 0.1.0  75 names, may perform {}, built by this toolchain from source\ntext         acme/text 1.0.1  3 names, may perform {Log}, signed by SHA256:ugIScJfSdRD0wc+8iBJdYeLJdqQf3GeSdcGRhF06Aew (software key)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: `shadow lib add` needs a library name, such as acme/text or std\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0801]: unknown `shadow lib` command `frob`\n  = note: Libraries (shadow lib)\n  shadow lib ls                             libraries pinned on the branch\n  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow \"Log,Http<https://..>\"]\n                 [--require-human]          install a release: every definition is re-checked here;\n                                            a library may perform only the effects you --allow\n  shadow lib show <alias|owner/name>        exports, publisher, effects, versions\n  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything\n  shadow lib upgrade <alias> [--version v] [--allow ..]\n                                            one patch: callers move to the new code, to-dos for what breaks\n  shadow lib remove <alias>                 refused while code uses it\n  shadow lib test <alias>                   run the library's own tests\n  shadow lib verify                         re-check every pinned release from its hash up\n  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n  shadow lib search [text]                  names in the registry\n  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or \"registry\" in .shadow/config.json\n\nFor more information about this error, try `shadow explain S0801`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "patch #27e9aa7618  #b82cdef719 -> #34e4c7a3f0\n  - hello\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "removed text\npatch #596626297f  #34e4c7a3f0 -> #e2b336b7aa\n  - text\n  (3 library names mounted, moved or unmounted)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "std          shadowlang/std 0.1.0  75 names, may perform {}, built by this toolchain from source\n",
+    "stderr": ""
+  }
+]

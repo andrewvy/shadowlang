@@ -1,0 +1,93 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Shadowlang",
+  "scopeName": "source.shadowlang",
+  "patterns": [
+    { "include": "#marker" },
+    { "include": "#comment" },
+    { "include": "#markup" },
+    { "include": "#declaration" },
+    { "include": "#effects" },
+    { "include": "#rawstring" },
+    { "include": "#string" },
+    { "include": "#hole" },
+    { "include": "#number" },
+    { "include": "#keyword" },
+    { "include": "#type" },
+    { "include": "#call" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "marker": {
+      "match": "^(//@)\\s+(\\S+)\\s+(sh1_[0-9a-f]+(?:\\.\\d+)?)\\s*$",
+      "captures": {
+        "1": { "name": "comment.line.marker.shadowlang punctuation.definition.comment" },
+        "2": { "name": "comment.line.marker.shadowlang entity.name.function" },
+        "3": { "name": "comment.line.marker.shadowlang constant.other.hash" }
+      }
+    },
+    "comment": { "match": "//.*$", "name": "comment.line.double-slash.shadowlang" },
+    "markup": {
+      "patterns": [
+        { "match": "</([a-z][A-Za-z0-9-]*)?>", "name": "entity.name.tag.shadowlang" },
+        {
+          "begin": "(?<![A-Za-z0-9_)\\]\"])(<)([a-z][A-Za-z0-9-]*)?(?=[\\s/>])",
+          "end": "(/?>)",
+          "beginCaptures": { "1": { "name": "punctuation.definition.tag.shadowlang" }, "2": { "name": "entity.name.tag.shadowlang" } },
+          "endCaptures": { "1": { "name": "punctuation.definition.tag.shadowlang" } },
+          "patterns": [
+            { "include": "#string" },
+            { "begin": "\\{", "end": "\\}", "patterns": [{ "include": "$self" }] },
+            { "match": "[A-Za-z_:][A-Za-z0-9_:.-]*", "name": "entity.other.attribute-name.shadowlang" }
+          ]
+        }
+      ]
+    },
+    "declaration": {
+      "match": "^\\s*(fn|type|table|test|trait|impl|effect|origin|opaque type)\\s+([A-Za-z][A-Za-z0-9_'.]*)",
+      "captures": {
+        "1": { "name": "keyword.declaration.shadowlang" },
+        "2": { "name": "entity.name.function.shadowlang" }
+      }
+    },
+    "effects": {
+      "begin": "/\\s*\\{",
+      "end": "\\}",
+      "beginCaptures": { "0": { "name": "punctuation.section.effects.shadowlang" } },
+      "endCaptures": { "0": { "name": "punctuation.section.effects.shadowlang" } },
+      "patterns": [
+        { "match": "\\b(Email|Payments)\\b", "name": "invalid.deprecated.irreversible-effect.shadowlang" },
+        { "match": "\\b[A-Z][A-Za-z0-9]*\\b", "name": "storage.modifier.effect.shadowlang" }
+      ]
+    },
+    "rawstring": { "begin": "\"\"\"", "end": "\"\"\"(?!\")", "name": "string.quoted.triple.shadowlang" },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.shadowlang",
+      "patterns": [
+        { "match": "\\\\.", "name": "constant.character.escape.shadowlang" },
+        {
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.shadowlang" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.shadowlang" } },
+          "contentName": "meta.embedded.interpolation.shadowlang",
+          "patterns": [{ "include": "$self" }]
+        }
+      ]
+    },
+    "hole": { "match": "\\?[A-Za-z_][A-Za-z0-9_]*", "name": "markup.underline.hole.shadowlang" },
+    "number": { "match": "\\b[0-9][0-9_]*\\b", "name": "constant.numeric.shadowlang" },
+    "keyword": {
+      "patterns": [
+        { "match": "\\b(fn|type|table|test|trait|impl|effect|origin|opaque|for|using|handle|with|resume|let|if|else|match)\\b", "name": "keyword.control.shadowlang" },
+        { "match": "@(Personal|Secret|Public)\\b", "name": "storage.modifier.label.shadowlang" },
+        { "match": "\\b(true|false)\\b", "name": "constant.language.shadowlang" }
+      ]
+    },
+    "type": { "match": "\\b[A-Z][A-Za-z0-9_]*\\b", "name": "entity.name.type.shadowlang" },
+    "call": { "match": "\\b([a-z][A-Za-z0-9_']*(?:\\.[A-Za-z][A-Za-z0-9_']*)*)\\s*(?=\\()", "captures": { "1": { "name": "entity.name.function.call.shadowlang" } } },
+    "operator": { "match": "=>|->|==|!=|<=|>=|&&|\\|\\||\\|>|\\+\\+|[-+*/%<>=!|]", "name": "keyword.operator.shadowlang" }
+  }
+}

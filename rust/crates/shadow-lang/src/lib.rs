@@ -1,0 +1,17 @@
+//! Shadowlang's front end: lexer, parser, resolver, typechecker, lints and diagnostics.
+//!
+//! The surface syntax tree serializes to stable JSON, and errors carry stable codes, text and
+//! spans, which the frozen corpus checks input by input (`tests/it/parse.rs`).
+
+pub mod core;
+pub mod diagnostics;
+pub mod labels;
+pub mod lexer;
+pub mod lint;
+pub mod parser;
+pub mod print;
+pub mod resolve;
+pub mod surface;
+pub mod typecheck;
+
+pub use parser::{parse_file, parse_program, parse_program_docs, parse_program_imports, parse_type};

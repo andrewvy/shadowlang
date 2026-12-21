@@ -1,0 +1,29 @@
+[package]
+name = "shadow-lsp"
+description = "The language server (LSP over stdio) for .shd files, backed by the store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-lang.workspace = true
+shadow-codebase.workspace = true
+shadow-runtime.workspace = true
+shadow-deploy.workspace = true
+shadow-tools.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "io-std"] }
+async-trait.workspace = true
+indexmap.workspace = true
+regex = "1"
+
+[dev-dependencies]
+shadow-libs.workspace = true
+indexmap.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "process"] }
+tempfile = "3"
+regex = "1"
+serde_json.workspace = true

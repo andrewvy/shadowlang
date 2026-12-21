@@ -1,0 +1,2212 @@
+//! HTTP runtime. A node holds no deployment: it
+//! follows the environment pointer, picks the entry hash for the route, and runs it.
+//! A request is pinned to the version it started on, so a promote in the middle of
+//! a request changes nothing for that request.
+//!
+//! The pointer is kept in memory. Each request starts a read of it in the background
+//! (one at a time), a timer reads it every second, and a push reads it at once (a
+//! promote made by this process, or POST /.well-known/shadow/refresh). Before a
+//! request's first write (any effect other than a read), the server makes sure the
+//! pointer has not moved since the request arrived; if it did, nothing has been
+//! written yet and the request starts again on the new version.
+//!
+//! Each request's evaluation runs in a coroutine on an evaluation thread
+//! (crate::pool): waiting on the store or the network holds no thread.
+
+use crate::defs::ServerDefs;
+use crate::events::{Delivered, EventHub, HOLE_MS};
+use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
+use crate::kept::KeptStore;
+use crate::live::{LiveIo, LiveSession, Step, SubChange};
+use crate::pool::Pool;
+use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, TEXT, parse_multipart, render, render_as};
+use base64::Engine;
+use bytes::Bytes;
+use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
+use hyper::body::{Frame, Incoming};
+use hyper::header::{HeaderName, HeaderValue};
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use shadow_codebase::Codebase;
+use shadow_core::ast::{Def, ExprKind, Type};
+use shadow_core::hash::short_hash;
+use shadow_db::{Database, SqlTables};
+use shadow_deploy::env::Environments;
+use shadow_deploy::records::EnvRecord;
+use shadow_runtime::co::co_await;
+use shadow_runtime::eval::{Defs, EffectHandler, Error, READ_OPS, Runtime, RuntimeOptions, rt_error};
+use shadow_runtime::html::live_page;
+use shadow_runtime::http::{Answers, answers, make_request, type_tag_of};
+use shadow_runtime::router::Routing;
+use shadow_runtime::value::{Fields, Value};
+use shadow_store::ObjectStore;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode};
+
+pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
+/// GET: what this server serves, and whether it can reach the Hub.
+pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
+const FUEL: i64 = 2_000_000;
+pub(crate) const RESTART: &str = "restart";
+
+pub struct ServeOptions {
+    /// The address to listen on.
+    pub host: String,
+    pub port: u16,
+    /// How often to look for events published on other machines.
+    pub poll_ms: u64,
+    /// Most open event streams and sockets at once.
+    pub max_streams: usize,
+    /// How often to read the pointer again in the background.
+    pub pointer_ms: u64,
+    /// Evaluation threads (0: one per CPU).
+    pub eval_threads: usize,
+    /// Pull and keep: the store passed to `serve` is this one, and each verified record is kept in the app's own store.
+    pub kept: Option<Arc<KeptStore>>,
+    /// Keep typed tables in this SQL database (a driver's connection) instead of the
+    /// store. Before serving a version, the server migrates its tables there in one
+    /// transaction (shadow-db). The server opens the engine itself, so migrations load
+    /// code the way requests do.
+    pub db: Option<Box<dyn Database>>,
+    /// The Hub the store is served by: it tells this server the moment the pointer moves or an
+    /// event is published (GET /v1/watch). The timers stay as a safety net.
+    pub watch: Option<Arc<shadow_store::http::HttpStore>>,
+    /// Serve HTTP/2 over TLS with this certificate, and HTTP/1.1 on the same port.
+    pub tls: Option<Tls>,
+    /// Keep cookies Secure even for plain-HTTP requests to a loopback address: for a server
+    /// that only a proxy on this machine reaches (the Hub's own pages), where the browser's
+    /// side of the connection is HTTPS.
+    pub always_secure_cookies: bool,
+    /// The header a proxy in front of this server puts the caller's address in (on Fly:
+    /// fly-client-ip). `Request.clientIp` reads it, and only it; without one, the socket's peer.
+    pub client_ip_header: Option<String>,
+    /// Operator settings `Config.get` answers (`shadow serve --config name=value`, SHADOW_CONFIG_*).
+    pub config: shadow_runtime::handlers::Config,
+    /// How often this server looks for schedule runs and jobs that are due (0: it runs none).
+    pub background_ms: u64,
+    /// Most schedule runs and jobs this server runs at once.
+    pub background_concurrency: usize,
+    /// What serves the `CodeStore` effect (`shadow serve --code-store`): crate shadow-codestore's store service.
+    pub code_store: Option<Arc<dyn crate::codestore::CodeStoreHost>>,
+    /// What the `Objects` effect reads and writes (`shadow serve --objects <bucket or folder>`).
+    pub objects: Option<Arc<dyn shadow_store::ObjectStore>>,
+    /// Where the `Seal` effect's master key comes from (SHADOW_MASTER_KEY, --master-key-file).
+    pub master_key: Option<shadow_runtime::seal::MasterKey>,
+    /// This environment's private key (an X-Wing seed, base64), which opens the secrets its
+    /// record names (`shadow serve --env-key-file`, SHADOW_ENV_KEY).
+    pub env_key: Option<String>,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        ServeOptions {
+            host: "0.0.0.0".into(),
+            port: 8080,
+            poll_ms: 500,
+            max_streams: 1000,
+            pointer_ms: 1000,
+            eval_threads: 0,
+            kept: None,
+            db: None,
+            watch: None,
+            tls: None,
+            always_secure_cookies: false,
+            client_ip_header: None,
+            config: Default::default(),
+            background_ms: 1000,
+            background_concurrency: 4,
+            code_store: None,
+            objects: None,
+            master_key: None,
+            env_key: None,
+        }
+    }
+}
+
+/// The pointer as last read and verified.
+#[derive(Clone)]
+pub struct Held {
+    pub etag: String,
+    pub rec: Arc<EnvRecord>,
+}
+
+pub(crate) type Read = Result<Option<Held>, String>;
+pub(crate) type ReadFut = Shared<BoxFuture<'static, Read>>;
+
+pub(crate) struct State {
+    pub(crate) env: String,
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) envs: tokio::sync::Mutex<Environments>,
+    pub(crate) defs: ServerDefs,
+    pub(crate) handler: Arc<LiveHandler>,
+    pub(crate) hub: Arc<EventHub>,
+    pub(crate) uploads: Arc<Uploads>,
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) log: Log,
+    pub(crate) held: watch::Sender<Option<Held>>,
+    pub(crate) check: Mutex<Option<(Instant, ReadFut)>>,
+    pub(crate) pushed: Mutex<Option<ReadFut>>,
+    pub(crate) open: AtomicUsize,
+    pub(crate) max_streams: usize,
+    pub(crate) stop: watch::Sender<bool>,
+    pub(crate) rt: tokio::runtime::Handle,
+    pub(crate) kept: Option<Arc<KeptStore>>,
+    pub(crate) tables: Option<Arc<SqlTables>>,
+    /// The last version whose tables failed to migrate: its record's etag, when, and why.
+    pub(crate) migration_failed: Mutex<Option<(String, Instant, String)>>,
+    pub(crate) always_secure_cookies: bool,
+    client_ip_header: Option<String>,
+    pub(crate) assets: crate::assets::AssetCache,
+    /// Recipes this server has noted as linked (so each is written once), and those it is making.
+    pub(crate) linked: Mutex<HashSet<String>>,
+    pub(crate) realizing: Mutex<HashSet<String>>,
+    /// Long-lived things kept open between requests, such as a driver's connection pool, by key
+    /// (shadow_runtime::resources): shared by every version served that uses the same one.
+    pub(crate) resources: Arc<shadow_runtime::resources::Resources>,
+    env_key: Option<String>,
+    /// The secrets fingerprint that last failed to open, so the reason is logged once.
+    secrets_failed: Mutex<Option<String>>,
+}
+
+/// How long a version whose tables failed to migrate waits before the next try (at once when the pointer moves again).
+const MIGRATION_RETRY: Duration = Duration::from_secs(30);
+
+fn same_version(a: &EnvRecord, b: &EnvRecord) -> bool {
+    a.ns == b.ns && a.entries.iter().eq(b.entries.iter())
+}
+
+pub(crate) fn error_id() -> String {
+    let iso = shadow_deploy::util::iso(now_ms());
+    let digits: String = iso.chars().filter(|c| !matches!(c, '-' | ':' | '.' | 'T' | 'Z')).take(14).collect();
+    format!("{digits}-{}", rand36())
+}
+
+impl State {
+    pub(crate) fn current(&self) -> Option<Held> {
+        self.held.borrow().clone()
+    }
+
+    /// Load a version's code before any request runs on it.
+    async fn warm(&self, rec: &EnvRecord) {
+        if rec.ns.is_none() {
+            return;
+        }
+        let entries: Vec<String> = rec.entries.values().cloned().collect();
+        let warmed = self.defs.warm(&entries).await;
+        // The outputs promote made for the version's static recipes: noted, and their files read
+        // ahead of requests like the assets.
+        let mut outputs = vec![];
+        if let Some(eh) = &rec.evidence
+            && let Ok(Some(o)) = self.store.get(&format!("evidence/{eh}")).await
+            && let Ok(e) = serde_json::from_str::<serde_json::Value>(&o.body)
+        {
+            let mut statics = self.handler.statics.write().unwrap();
+            for x in e["outputs"].as_array().into_iter().flatten() {
+                if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {
+                    if let Some(sha) = v["meta"]["sha256"].as_str() {
+                        outputs.push(sha.to_string());
+                    }
+                    statics.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        for sha in outputs {
+            if let Err(e) = self.store.get(&shadow_runtime::handlers::cache_output_key(&sha)).await {
+                (self.log)(&format!("{}: reading output {} ahead of requests failed ({e})", self.env, &sha[..12.min(sha.len())]));
+            }
+        }
+        // Read every asset the version declares, so pull and keep holds them before the swap.
+        for sha in self.defs.asset_shas() {
+            if let Err(e) = self.store.get(&shadow_core::asset::asset_key(&sha)).await {
+                (self.log)(&format!("{}: reading asset {} ahead of requests failed ({e})", self.env, &sha[..12]));
+            }
+        }
+        match warmed {
+            Ok(true) => {}
+            Ok(false) => {
+                // An older promote wrote none: write it, so the next machine to start loads fast.
+                let defs = self.defs.clone();
+                self.rt.spawn(async move {
+                    let _ = defs.put_bundle(&entries).await;
+                });
+            }
+            Err(e) => (self.log)(&format!(
+                "{}: loading code for {} ahead of requests failed ({}); it loads as requests need it",
+                self.env,
+                short_hash(rec.ns.as_deref().unwrap_or_default()),
+                e.text
+            )),
+        }
+    }
+
+    /// Migrate on swap: bring the SQL tables to the version's shapes before any request
+    /// runs on it. If that fails, nothing changed in the database and the server keeps
+    /// the version it serves (retrying every 30 s, or at once when the pointer moves again).
+    async fn prepare_tables(&self, etag: &str, rec: &EnvRecord) -> bool {
+        let (Some(tables), Some(ns)) = (self.tables.clone(), rec.ns.clone()) else { return true };
+        if let Some((e, at, _)) = &*self.migration_failed.lock().unwrap()
+            && e == etag
+            && at.elapsed() < MIGRATION_RETRY
+        {
+            return false;
+        }
+        let entries = rec.entries.clone();
+        let ns2 = ns.clone();
+        let r = self.pool.run(move || tables.prepare(&entries, &ns2)).await;
+        let r = match r {
+            Ok(Ok(steps)) => Ok(steps),
+            Ok(Err(e)) => Err(e.message()),
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(steps) => {
+                for s in steps.iter().filter(|s| s.action != "kept") {
+                    (self.log)(&format!(
+                        "{}: table {} {}{} {} {}{} for {}",
+                        self.env,
+                        s.table,
+                        s.action,
+                        s.from.as_deref().map(|f| format!(" from {}", short_hash(f))).unwrap_or_default(),
+                        if s.action == "created" { "as" } else { "to" },
+                        short_hash(&s.to),
+                        s.rows.map(|n| format!(" ({n} row{})", if n == 1 { "" } else { "s" })).unwrap_or_default(),
+                        short_hash(&ns)
+                    ));
+                }
+                *self.migration_failed.lock().unwrap() = None;
+                true
+            }
+            Err(message) => {
+                let mut f = self.migration_failed.lock().unwrap();
+                if f.as_ref().is_none_or(|(e, _, _)| e != etag) {
+                    let on = self.current().and_then(|h| h.rec.ns.clone()).map(|n| short_hash(&n)).unwrap_or_else(|| "nothing".into());
+                    (self.log)(&format!(
+                        "{}: not serving {}: migrating its tables failed, so nothing changed and the server stays on {on}: {message}",
+                        self.env,
+                        short_hash(&ns)
+                    ));
+                }
+                *f = Some((etag.to_string(), Instant::now(), message));
+                false
+            }
+        }
+    }
+
+    async fn read_inner(&self) -> Read {
+        let key = format!("refs/env/{}", self.env);
+        let Some(o) = self.store.get(&key).await.map_err(|e| e.to_string())? else { return Ok(None) };
+        let cur = self.current();
+        if let Some(h) = &cur
+            && h.etag == o.etag
+        {
+            return Ok(cur);
+        }
+        // Verified: signature, and approvals for strict environments.
+        let got = self.envs.lock().await.get(&self.env).await.map_err(|e| e.text.clone())?;
+        let Some((rec, etag)) = got else { return Ok(None) };
+        // Two reads can overlap; never go back to an older record.
+        if let Some(h) = &cur
+            && rec.seq < h.rec.seq
+        {
+            return Ok(cur);
+        }
+        if cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
+            self.warm(&rec).await;
+            if !self.prepare_tables(&etag, &rec).await {
+                return Ok(cur);
+            }
+        }
+        // Open the secrets the record names before serving it. A secret that can't be fetched,
+        // checked or opened keeps the last good version serving, as a failed migration does.
+        let fp = shadow_deploy::secrets::SecretSet::fingerprint_of(&rec);
+        if self.handler.secrets.read().unwrap().fingerprint != fp {
+            match shadow_deploy::secrets::SecretSet::load(self.store.as_ref(), &self.env, &rec, self.env_key.as_deref()).await {
+                Ok(set) => {
+                    if !set.names().is_empty() {
+                        (self.log)(&format!("{}: opened {} secret(s): {}", self.env, set.names().len(), set.names().join(", ")));
+                    }
+                    *self.handler.secrets.write().unwrap() = Arc::new(set);
+                    *self.secrets_failed.lock().unwrap() = None;
+                }
+                Err(e) => {
+                    let mut f = self.secrets_failed.lock().unwrap();
+                    if f.as_deref() != Some(fp.as_str()) {
+                        let on = cur.as_ref().map(|h| format!("seq {}", h.rec.seq)).unwrap_or_else(|| "nothing".into());
+                        (self.log)(&format!("{}: not serving seq {}: {}; the server stays on {on}", self.env, rec.seq, e.message()));
+                        *f = Some(fp);
+                    }
+                    return Ok(cur);
+                }
+            }
+        }
+        if let Some(k) = &self.kept
+            && etag == o.etag
+            && let Err(e) = k.keep_record(&self.env, &o.body).await
+        {
+            (self.log)(&format!("{}: keeping the record in the app's own store failed: {e}", self.env));
+        }
+        let new = Held { etag, rec: Arc::new(rec) };
+        self.held.send_if_modified(|h| match h {
+            Some(x) if new.rec.seq < x.rec.seq => false,
+            _ => {
+                *h = Some(new.clone());
+                true
+            }
+        });
+        Ok(self.current())
+    }
+
+    fn read_pointer(self: &Arc<Self>) -> ReadFut {
+        let started = Instant::now();
+        let me = self.clone();
+        let task = self.rt.spawn(async move { me.read_inner().await });
+        let fut: ReadFut = async move { task.await.unwrap_or_else(|e| Err(e.to_string())) }.boxed().shared();
+        *self.check.lock().unwrap() = Some((started, fut.clone()));
+        let me = Arc::downgrade(self);
+        let done = fut.clone();
+        self.rt.spawn(async move {
+            let _ = done.clone().await;
+            if let Some(me) = me.upgrade() {
+                let mut c = me.check.lock().unwrap();
+                if c.as_ref().is_some_and(|(_, f)| f.ptr_eq(&done)) {
+                    *c = None;
+                }
+            }
+        });
+        fut
+    }
+
+    /// The pointer as of a read that began at or after `since`.
+    pub(crate) fn pointer_since(self: &Arc<Self>, since: Instant) -> ReadFut {
+        if let Some((started, f)) = self.check.lock().unwrap().as_ref()
+            && *started >= since
+        {
+            return f.clone();
+        }
+        self.read_pointer()
+    }
+
+    /// The pointer has just moved: requests that arrive while it is read again wait for it.
+    fn push(self: &Arc<Self>) -> ReadFut {
+        let p = self.pointer_since(Instant::now());
+        *self.pushed.lock().unwrap() = Some(p.clone());
+        let me = Arc::downgrade(self);
+        let done = p.clone();
+        self.rt.spawn(async move {
+            let _ = done.clone().await;
+            if let Some(me) = me.upgrade() {
+                let mut c = me.pushed.lock().unwrap();
+                if c.as_ref().is_some_and(|f| f.ptr_eq(&done)) {
+                    *c = None;
+                }
+            }
+        });
+        p
+    }
+}
+
+// ---------- routes ----------
+
+#[derive(Clone)]
+pub struct Match {
+    pub route: String,
+    pub hash: String,
+    pub args: Vec<String>,
+    pub params: Vec<(String, String)>,
+    /// A HEAD answered by the path's GET route: the body is not sent.
+    pub head: bool,
+    /// The route's body limit and CORS policy (`Router.limit`, `Router.cors`).
+    pub settings: shadow_runtime::router::RouteSettings,
+}
+
+/// The route a request reaches, by the table's rules (`shadow_runtime::router::route_request`):
+/// the most specific route for the method, `ANY`, a `HEAD` answered by `GET`; else, when the
+/// path has no route for the method, None (the server answers `405` or `OPTIONS` itself); else
+/// the `FALLBACK` entry, if there is one.
+pub fn match_route(rec: &EnvRecord, method: &str, pathname: &str) -> Option<Match> {
+    found(rec, &routing(rec, method, pathname))
+}
+
+fn routing(rec: &EnvRecord, method: &str, pathname: &str) -> Routing {
+    shadow_runtime::router::route_request(rec.entries.keys().map(String::as_str), method, pathname)
+}
+
+fn found(rec: &EnvRecord, r: &Routing) -> Option<Match> {
+    match r {
+        Routing::Route(m) => Some(Match {
+            route: m.key.clone(),
+            hash: rec.entries.get(&m.key)?.clone(),
+            args: m.args.clone(),
+            params: m.params.clone(),
+            head: m.head,
+            settings: settings_of(rec, &m.key),
+        }),
+        Routing::Fallback => {
+            let key = shadow_runtime::router::FALLBACK;
+            let hash = rec.entries.get(key)?;
+            Some(Match { route: key.to_string(), hash: hash.clone(), args: vec![], params: vec![], head: false, settings: settings_of(rec, key) })
+        }
+        _ => None,
+    }
+}
+
+fn settings_of(rec: &EnvRecord, key: &str) -> shadow_runtime::router::RouteSettings {
+    rec.route_settings.as_ref().and_then(|m| m.get(key)).cloned().unwrap_or_default()
+}
+
+/// A preflight for a route with a CORS policy: the policy answers it, before any code runs.
+fn preflight(rec: &EnvRecord, method: &str, path: &str, headers: &[(String, String)], base: Vec<(String, String)>) -> Option<Outcome> {
+    let (origin, asked) = shadow_runtime::router::preflight_of(method, header(headers, "origin"), header(headers, "access-control-request-method"))?;
+    let Routing::Route(m) = routing(rec, asked, path) else { return None };
+    let policy = settings_of(rec, &m.key).cors?;
+    let a = render(&policy.preflight(origin, asked, header(headers, "access-control-request-headers"))).ok()?;
+    let mut hs = a.headers;
+    hs.extend(base);
+    Some(Outcome::Plain { status: a.status, headers: hs, body: Bytes::new() })
+}
+
+/// The outcome with these headers added (a route's CORS headers).
+fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
+    if extra.is_empty() {
+        return o;
+    }
+    match o {
+        Outcome::Plain { status, mut headers, body } => {
+            headers.extend(extra.iter().cloned());
+            Outcome::Plain { status, headers, body }
+        }
+        Outcome::Body { status, mut headers, body } => {
+            headers.extend(extra.iter().cloned());
+            Outcome::Body { status, headers, body }
+        }
+        Outcome::Stream { spec, mut headers, rec, route } => {
+            headers.extend(extra.iter().cloned());
+            Outcome::Stream { spec, headers, rec, route }
+        }
+    }
+}
+
+/// The server's own answer for a request no route takes: `405` with `Allow`, `204` for
+/// `OPTIONS`, or the `404` (JSON, or plain text for a browser).
+fn unrouted(r: &Routing, method: &str, path: &str, accept: Option<&str>, base: Vec<(String, String)>) -> Outcome {
+    let v = shadow_runtime::router::method_answer(r, method, path).unwrap_or_else(|| shadow_runtime::router::no_route(method, path, accept));
+    match v.ok().and_then(|v| render(&v).ok()) {
+        Some(a) => {
+            let mut headers = a.headers;
+            headers.extend(base);
+            Outcome::Plain { status: a.status, headers, body: Bytes::from(a.body) }
+        }
+        None => plain(404, "no route\n", base),
+    }
+}
+
+pub(crate) fn sig_params(d: &Def) -> Option<&[Type]> {
+    match d.as_term()?.sig {
+        Type::Fn { ref params, .. } => Some(params),
+        _ => None,
+    }
+}
+
+/// Does this entry take the whole Request (one parameter of type Request)?
+fn takes_request(d: &Def) -> bool {
+    sig_params(d).is_some_and(|p| p.len() == 1 && type_tag_of(&p[0]) == "Request")
+}
+
+// ---------- answers ----------
+
+type Body = BoxBody<Bytes, Infallible>;
+
+pub enum Outcome {
+    Plain {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    },
+    /// A body CodeStore kept for this answer (a project's watch stream).
+    Body {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Body,
+    },
+    Stream {
+        spec: StreamSpec,
+        headers: Vec<(String, String)>,
+        rec: Arc<EnvRecord>,
+        route: String,
+    },
+}
+
+fn plain(status: u16, body: &str, extra: Vec<(String, String)>) -> Outcome {
+    let mut headers = vec![("content-type".to_string(), TEXT.to_string())];
+    headers.extend(extra);
+    Outcome::Plain { status, headers, body: Bytes::from(body.to_string()) }
+}
+
+fn h(k: &str, v: impl Into<String>) -> (String, String) {
+    (k.to_string(), v.into())
+}
+
+fn full(b: impl Into<Bytes>) -> Body {
+    Full::new(b.into()).boxed()
+}
+
+fn response(status: u16, headers: &[(String, String)], body: Body) -> Response<Body> {
+    let mut r = Response::new(body);
+    *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let hm = r.headers_mut();
+    for (k, v) in headers {
+        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            hm.append(n, v);
+        }
+    }
+    // Browsers take a body for what its content type says, never for what it looks like.
+    if !hm.contains_key("x-content-type-options") {
+        hm.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    }
+    r
+}
+
+fn text_response(status: u16, body: &str) -> Response<Body> {
+    response(status, &[h("content-type", TEXT)], full(body.to_string()))
+}
+
+/// A request as `answer` needs it; the body is read only once a route matched.
+pub struct Req {
+    pub method: String,
+    pub uri: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Incoming>,
+    /// The caller's address (see `client_ip`).
+    pub client_ip: String,
+}
+
+fn lower_headers(hm: &hyper::HeaderMap) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in hm {
+        let v = String::from_utf8_lossy(v.as_bytes()).to_string();
+        match out.iter_mut().find(|(n, _)| n == k.as_str()) {
+            Some(e) => {
+                e.1.push_str(", ");
+                e.1.push_str(&v);
+            }
+            None => out.push((k.as_str().to_string(), v)),
+        }
+    }
+    out
+}
+
+fn header<'a>(hs: &'a [(String, String)], k: &str) -> Option<&'a str> {
+    hs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
+}
+
+/// How much of a body that is too large the server still reads (and drops) before it
+/// answers 413. Closing a connection with unread data resets it (at once on Windows),
+/// and the client then never sees the answer.
+const DRAIN_CAP: usize = 16 * 1024 * 1024;
+
+async fn read_body(body: Option<Incoming>, headers: &[(String, String)], limit: usize) -> Option<Vec<u8>> {
+    let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    let Some(mut body) = body else { return if declared > limit as f64 { None } else { Some(vec![]) } };
+    if declared > limit as f64 {
+        drain(&mut body, 0).await;
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else { return Some(out) };
+        if let Some(d) = frame.data_ref() {
+            if out.len() + d.len() > limit {
+                let seen = out.len() + d.len();
+                drop(out);
+                drain(&mut body, seen).await;
+                return None;
+            }
+            out.extend_from_slice(d);
+        }
+    }
+    Some(out)
+}
+
+/// Read and drop the rest of a body, up to DRAIN_CAP bytes in all, for at most a few seconds.
+async fn drain(body: &mut Incoming, mut seen: usize) {
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while seen <= DRAIN_CAP {
+            match body.frame().await {
+                Some(Ok(f)) => seen += f.data_ref().map_or(0, |d| d.len()),
+                _ => break,
+            }
+        }
+    })
+    .await;
+}
+
+fn path_and_query(uri: &str) -> (String, String) {
+    let base = url::Url::parse("http://x").expect("base url");
+    match base.join(uri) {
+        Ok(u) => (u.path().to_string(), u.query().map(|q| format!("?{q}")).unwrap_or_default()),
+        Err(_) => (uri.to_string(), String::new()),
+    }
+}
+
+/// Holds uploaded bytes for the length of a request.
+struct Held2(Arc<Uploads>, Vec<String>);
+impl Drop for Held2 {
+    fn drop(&mut self) {
+        for s in &self.1 {
+            self.0.release(s);
+        }
+    }
+}
+
+/// The effect handler of one request: before its first write, has the pointer moved since it arrived?
+pub(crate) struct Gated {
+    pub(crate) st: Arc<State>,
+    pub(crate) pinned: String,
+    pub(crate) arrived: Instant,
+    pub(crate) attempt: u32,
+    pub(crate) fresh: Mutex<Option<ReadFut>>,
+    pub(crate) checked: AtomicBool,
+    pub(crate) moved: Mutex<Option<Held>>,
+}
+
+impl EffectHandler for Gated {
+    fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        self.check(op)?;
+        self.st.handler.perform(op, args)
+    }
+    fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
+        self.check(op)?;
+        self.st.handler.perform_keyed(op, args, key)
+    }
+    fn jobs_with_tables(&self) -> bool {
+        self.st.handler.jobs_with_tables()
+    }
+}
+
+impl Gated {
+    fn check(&self, op: &str) -> Result<(), Error> {
+        // Effects that only read go ahead; everything else waits for the pointer check.
+        // (`RateLimit.take` changes only the server's own counters, never the store.)
+        if !self.checked.load(Ordering::Relaxed) && !READ_OPS.contains(&op) {
+            let f = self.fresh.lock().unwrap().get_or_insert_with(|| self.st.pointer_since(self.arrived)).clone();
+            let now = co_await(f).map_err(|e| rt_error("store", e))?;
+            if let Some(now) = now
+                && now.etag != self.pinned
+                && self.attempt < 3
+            {
+                *self.moved.lock().unwrap() = Some(now);
+                return Err(rt_error(RESTART, "the environment moved to a new version before this request wrote anything"));
+            }
+            self.checked.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// What one evaluation decided.
+enum EvalOut {
+    Done(Outcome),
+    File { status: u16, headers: Vec<(String, String)>, sha: String },
+    Restart(Held),
+}
+
+/// A submitted form: its fields as name and value, and its uploaded files.
+type Form = (Vec<(String, String)>, Vec<Value>);
+
+struct Job {
+    st: Arc<State>,
+    pin: Held,
+    m: Match,
+    method: String,
+    uri: String,
+    headers: Vec<(String, String)>,
+    client_ip: String,
+    body: String,
+    /// The body's bytes when they are not text, for CodeStore to send on as they came (a pack).
+    raw: Option<Arc<Vec<u8>>>,
+    form: Option<Form>,
+    upgrade: bool,
+    arrived: Instant,
+    attempt: u32,
+    fresh: Option<ReadFut>,
+}
+
+fn grants(rec: &EnvRecord) -> HashSet<String> {
+    rec.config.grants.iter().cloned().collect()
+}
+
+/// A runtime for a request, socket or live view: never granted `Derive`, so no request waits on
+/// a transform (pages link recipes; jobs and schedules wait on them).
+pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
+    let mut granted = grants(rec);
+    granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: Some(FUEL) }).keeping_time()
+}
+
+/// A runtime for a job or a scheduled run: the environment's grants as they are.
+pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(FUEL) }).keeping_time()
+}
+
+fn fail_500(st: &State, route: &str, hash: &str, e: &Error, base: &[(String, String)]) -> Outcome {
+    // The message stays in the server log under an id; clients get the id and no internals.
+    let id = error_id();
+    (st.log)(&format!("{} {route} failed (error {id}, {}): {}", st.env, short_hash(hash), e.text));
+    let mut hs = base.to_vec();
+    hs.push(h("x-shadow-error", id.clone()));
+    plain(500, &format!("internal error (error {id})\n"), hs)
+}
+
+/// Run the route for one request and decide the answer (in an evaluation coroutine).
+fn evaluate(j: Job) -> EvalOut {
+    let st = j.st.clone();
+    let rec = j.pin.rec.clone();
+    let ns = rec.ns.clone().unwrap_or_default();
+    let base = vec![h("x-shadow-env", st.env.clone()), h("x-shadow-ns", short_hash(&ns)), h("x-shadow-hash", short_hash(&j.m.hash))];
+    let mut request = make_request(&j.method, &j.uri, &j.body, j.headers.clone(), j.m.params.clone());
+    if let Value::Obj(f) = &request {
+        let mut f: Fields = (**f).clone();
+        f.insert("clientIp".into(), Value::text(&j.client_ip));
+        if let Some(raw) = &j.raw {
+            f.insert(crate::codestore::RAW_BODY.into(), Value::Bytes(raw.clone()));
+        }
+        request = Value::obj(f);
+    }
+    if let Some((fields, files)) = &j.form
+        && let Value::Obj(f) = &request
+    {
+        let mut f: Fields = (**f).clone();
+        let mut form = Fields::new();
+        for (k, v) in fields {
+            form.insert(k.as_str().into(), Value::text(v));
+        }
+        f.insert("form".into(), Value::obj(form));
+        f.insert("files".into(), Value::list(files.clone()));
+        request = Value::obj(f);
+    }
+    let d = match st.defs.get(&j.m.hash) {
+        Ok(d) => d,
+        Err(e) => return EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base)),
+    };
+    let whole = takes_request(&d);
+    let mut args: Vec<Value> = if whole {
+        vec![request.clone()]
+    } else {
+        let mut a: Vec<Value> = j.m.args.iter().map(Value::text).collect();
+        if BODY_METHODS.contains(&j.method.as_str()) {
+            a.push(request.field("body").cloned().unwrap_or_default());
+        }
+        a
+    };
+    if !whole && let Some(sig) = sig_params(&d) {
+        // Int path parameters: parsed here, 400 if the text is not a whole number.
+        for i in 0..j.m.args.len() {
+            if sig.get(i).map(type_tag_of).as_deref() != Some("Int") {
+                continue;
+            }
+            let t = &j.m.args[i];
+            let digits = t.strip_prefix('-').unwrap_or(t);
+            let n = if !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit()) {
+                t.parse::<i64>().ok().filter(|n| n.unsigned_abs() < (1u64 << 53))
+            } else {
+                None
+            };
+            let Some(n) = n else {
+                let name = j.m.params.get(i).map(|p| p.0.clone()).unwrap_or_default();
+                return EvalOut::Done(plain(400, &format!("{name} must be a whole number\n"), base));
+            };
+            args[i] = Value::Int(n);
+        }
+    }
+    let gated = Arc::new(Gated {
+        st: st.clone(),
+        pinned: j.pin.etag.clone(),
+        arrived: j.arrived,
+        attempt: j.attempt,
+        fresh: Mutex::new(j.fresh.clone()),
+        checked: AtomicBool::new(false),
+        moved: Mutex::new(None),
+    });
+    let rt = runtime(&st, gated.clone(), &rec);
+    let out = match rt.call(&j.m.hash, args) {
+        Ok(v) => v,
+        Err(e) => {
+            if e.code == RESTART
+                && let Some(now) = gated.moved.lock().unwrap().take()
+            {
+                return EvalOut::Restart(now);
+            }
+            return EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base));
+        }
+    };
+    // A Result or HttpError the handler declared answers by its type: Err is the error's answer.
+    let rule = match d.as_term().map(|t| &t.sig) {
+        Some(Type::Fn { ret, .. }) => answers(ret),
+        _ => Answers::ByValue,
+    };
+    note_linked(&st, &rt);
+    let r = match render_as(&out, rule) {
+        Ok(r) => r,
+        Err(e) => {
+            (st.log)(&format!("{} {}: {}", st.env, j.m.route, e.text));
+            return EvalOut::Done(plain(500, "internal error\n", base));
+        }
+    };
+    let mut headers = base.clone();
+    headers.extend(r.headers.iter().cloned());
+    match r.stream {
+        Some(StreamSpec::Live(spec)) if !j.upgrade => {
+            // A live view's first answer is a plain page: init and view once, in this request.
+            let page = rt.call_value(&spec.init, vec![]).and_then(|model| rt.call_value(&spec.view, vec![model])).and_then(|h| {
+                live_page(&spec.title, h.field("n").unwrap_or(&Value::Unit)).map_err(|c| match c {
+                    shadow_runtime::eval::Ctl::Err(e) => e,
+                    _ => rt_error("runtime", "a handler ended outside its handle"),
+                })
+            });
+            note_linked(&st, &rt);
+            match page.and_then(|p| render(&p)) {
+                Ok(p) => {
+                    headers.extend(p.headers);
+                    EvalOut::Done(Outcome::Plain { status: 200, headers, body: Bytes::from(p.body) })
+                }
+                Err(e) => EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base)),
+            }
+        }
+        Some(StreamSpec::Socket { .. }) if !j.upgrade => {
+            let mut hs = base;
+            hs.push(h("upgrade", "websocket"));
+            EvalOut::Done(plain(426, "this route answers WebSocket connections\n", hs))
+        }
+        Some(StreamSpec::Events { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers server-sent events, not WebSockets\n", base)),
+        Some(spec) => EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone() }),
+        None if j.upgrade => EvalOut::Done(plain(400, "this route does not answer WebSocket connections\n", base)),
+        None => match (r.file, r.passthrough.and_then(|id| st.handler.streams.take(&id))) {
+            (_, Some(body)) => EvalOut::Done(Outcome::Body { status: r.status, headers, body }),
+            (Some(sha), None) => EvalOut::File { status: r.status, headers, sha },
+            (None, None) => EvalOut::Done(Outcome::Plain { status: r.status, headers, body: Bytes::from(r.body) }),
+        },
+    }
+}
+
+/// Note the recipes a page linked, once per server, so each one's URL can be made on first ask.
+/// Only recipes the app itself linked are ever made from a URL.
+fn note_linked(st: &Arc<State>, rt: &Runtime) {
+    let linked = rt.take_linked();
+    let new: Vec<_> = {
+        let mut seen = st.linked.lock().unwrap();
+        linked.into_iter().filter(|d| seen.insert(d.key.clone())).collect()
+    };
+    if new.is_empty() {
+        return;
+    }
+    let (store, env) = (st.store.clone(), st.env.clone());
+    let wrote = co_await(async move {
+        for d in new {
+            let body = serde_json::json!({ "work": d.work, "input": shadow_runtime::value::to_json(&d.input) }).to_string();
+            store.put_if_absent(&crate::handler::recipe_key(&env, d.hex()), &body).await?;
+        }
+        Ok::<_, shadow_store::StoreError>(())
+    });
+    if let Err(e) = wrote {
+        (st.log)(&format!("{}: could not note a linked recipe: {e}", st.env));
+    }
+}
+
+/// The first source asset in a recipe's input: what a page shows until the output is made.
+fn first_asset(v: &Value) -> Option<Arc<shadow_runtime::value::AssetVal>> {
+    match v {
+        Value::Asset(a) => Some(a.clone()),
+        Value::Derived(d) => first_asset(&d.input),
+        Value::List(xs) => xs.iter().find_map(first_asset),
+        Value::Ctor(c) => c.a.iter().find_map(first_asset),
+        Value::Rec(r) => r.to_fields().values().find_map(first_asset),
+        _ => None,
+    }
+}
+
+impl State {
+    /// `GET /_shadow/d/<key>`: a recipe's output, served for good once it is made. Before then the
+    /// page gets the source image for a minute while the output is made, so no request waits.
+    async fn derived(self: &Arc<Self>, hex: &str, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
+        let env = self.env.clone();
+        let not_found = || plain(404, "no such recipe\n", vec![h("x-shadow-env", env.as_str())]);
+        let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| serde_json::from_str::<serde_json::Value>(&o.body).ok());
+        let made = self.handler.statics.read().unwrap().get(hex).cloned();
+        let made = match made {
+            Some(j) => Some(j),
+            None => read(self.store.get(&crate::handler::derived_key(&env, hex)).await.map_err(|e| e.to_string())?),
+        };
+        if let Some(j) = made {
+            let Ok(Value::Asset(a)) = shadow_runtime::value::from_json(&j) else { return Ok(not_found()) };
+            let sha = a.meta.sha256.clone();
+            let declared = self.defs.declares_asset(&sha);
+            let ext = shadow_core::asset::ext_for(&a.meta.media);
+            return Ok(match self.assets.serve(self.store.as_ref(), &sha, ext, declared, &env).await? {
+                crate::assets::Served::Found { media, body } => {
+                    let body = if head { Bytes::new() } else { body };
+                    Outcome::Plain { status: 200, headers: crate::assets::headers(&media), body }
+                }
+                crate::assets::Served::NotFound => not_found(),
+            });
+        }
+        let Some(j) = read(self.store.get(&crate::handler::recipe_key(&env, hex)).await.map_err(|e| e.to_string())?) else { return Ok(not_found()) };
+        let input = shadow_runtime::value::from_json(&j["input"])?;
+        let d = shadow_runtime::value::DerivedVal::new(j["work"].as_str().unwrap_or_default().to_string(), input)?;
+        if d.hex() != hex {
+            return Ok(not_found());
+        }
+        let fallback = first_asset(&d.input);
+        self.realize_later(d, rec.clone());
+        // An upload has no URL of its own: show its bytes here for now, if they are an image.
+        if let Some(a) = fallback.as_ref().filter(|a| a.h == "file") {
+            let blob = self.store.get(&crate::handler::blob_key(&env, &a.meta.sha256)).await.map_err(|e| e.to_string())?;
+            use base64::Engine;
+            let bytes = blob
+                .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.body.trim()).ok())
+                .filter(|b| shadow_core::asset::sha256_hex(b) == a.meta.sha256);
+            let sniffed = bytes.as_ref().and_then(|b| shadow_core::asset::sniff("upload", b).ok()).filter(|m| m.kind == "Image" && m.media != "image/svg+xml");
+            return Ok(match (bytes, sniffed) {
+                (Some(b), Some(m)) => {
+                    let mut hs = crate::assets::headers(&m.media);
+                    hs.retain(|(k, _)| k != "cache-control");
+                    hs.push(h("cache-control", "public, max-age=60"));
+                    Outcome::Plain { status: 200, headers: hs, body: if head { Bytes::new() } else { Bytes::from(b) } }
+                }
+                _ => plain(503, "not made yet\n", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
+            });
+        }
+        Ok(match fallback {
+            Some(a) => Outcome::Plain { status: 307, headers: vec![h("location", a.url()), h("cache-control", "public, max-age=60")], body: Bytes::new() },
+            None => plain(503, "not made yet\n", vec![h("retry-after", "2"), h("cache-control", "no-store")]),
+        })
+    }
+
+    /// Make a recipe in the background, once at a time per key, as a job would.
+    fn realize_later(self: &Arc<Self>, d: shadow_runtime::value::DerivedVal, rec: Arc<EnvRecord>) {
+        if !self.realizing.lock().unwrap().insert(d.key.clone()) {
+            return;
+        }
+        let st = self.clone();
+        tokio::spawn(async move {
+            let (st2, key) = (st.clone(), d.key.clone());
+            let r = st.pool.run(move || background_runtime(&st2, st2.handler.clone(), &rec).realize(&d).map(|_| ())).await;
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => (st.log)(&format!("{}: recipe {} failed: {}", st.env, short_hash(&key), e.text)),
+                Err(e) => (st.log)(&format!("{}: recipe {} failed: {e}", st.env, short_hash(&key))),
+            }
+            st.realizing.lock().unwrap().remove(&key);
+        });
+    }
+
+    /// Run the route for one request and decide the answer; nothing is written yet.
+    async fn answer(self: &Arc<Self>, req: Req, upgrade: bool) -> Result<Outcome, String> {
+        let arrived = Instant::now();
+        let method = req.method.clone();
+        // Requests that usually write start the pointer check now, so it is done by their first write.
+        let mut fresh: Option<ReadFut> = if method == "GET" || method == "HEAD" || upgrade { None } else { Some(self.pointer_since(arrived)) };
+        let pushed = self.pushed.lock().unwrap().clone();
+        if let Some(p) = pushed {
+            let _ = p.await;
+        }
+        // Read the pointer again in the background, so the next request sees a promote that just landed.
+        if self.check.lock().unwrap().is_none() {
+            drop(self.read_pointer());
+        }
+        let mut pin = match self.current() {
+            Some(h) => Some(h),
+            None => fresh.get_or_insert_with(|| self.pointer_since(arrived)).clone().await?,
+        };
+        let env = self.env.clone();
+        let Some(mut held) = pin.take().filter(|p| p.rec.ns.is_some()) else {
+            let failed = self.migration_failed.lock().unwrap().is_some();
+            let msg = if failed {
+                format!("{env} cannot serve yet: migrating its tables failed (see the server log)\n")
+            } else {
+                format!("{env} has nothing promoted yet\n")
+            };
+            return Ok(plain(503, &msg, vec![]));
+        };
+        let (path, query) = path_and_query(&req.uri);
+        if (method == "GET" || method == "HEAD")
+            && let Some((sha, ext)) = crate::assets::parse(&path)
+        {
+            let declared = self.defs.declares_asset(sha);
+            return Ok(match self.assets.serve(self.store.as_ref(), sha, ext, declared, &env).await? {
+                crate::assets::Served::Found { media, body } => {
+                    let body = if method == "HEAD" { Bytes::new() } else { body };
+                    Outcome::Plain { status: 200, headers: crate::assets::headers(&media), body }
+                }
+                crate::assets::Served::NotFound => plain(404, "no such asset\n", vec![h("x-shadow-env", env)]),
+            });
+        }
+        if (method == "GET" || method == "HEAD")
+            && let Some(hex) = crate::assets::parse_derived(&path)
+        {
+            return self.derived(hex, &held.rec, method == "HEAD").await;
+        }
+        let uri = format!("{path}{query}");
+        if let Some(o) = preflight(&held.rec, &method, &path, &req.headers, vec![h("x-shadow-env", env.clone())]) {
+            return Ok(o);
+        }
+        let routed = routing(&held.rec, &method, &path);
+        let Some(mut m) = found(&held.rec, &routed) else {
+            let base = vec![h("x-shadow-env", env), h("x-shadow-ns", short_hash(held.rec.ns.as_deref().unwrap_or_default()))];
+            return Ok(unrouted(&routed, &method, &path, header(&req.headers, "accept"), base));
+        };
+        let ctype = header(&req.headers, "content-type").unwrap_or_default().to_string();
+        let multipart = ctype.to_lowercase().starts_with("multipart/form-data");
+        // A store's objects and batches come through CodeStore whole.
+        let code_store = held.rec.config.grants.iter().any(|g| g == "CodeStore");
+        let limit = match m.settings.body {
+            Some(b) => b as usize,
+            None if multipart => MAX_UPLOAD,
+            None if code_store => crate::codestore::MAX_CODE_STORE_BODY,
+            None => MAX_BODY,
+        };
+        // The route's CORS headers, for an answer to a page on another origin.
+        let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
+        let Some(raw) = read_body(req.body, &req.headers, limit).await else {
+            return Ok(plain(413, &format!("request body larger than {limit} bytes\n"), vec![h("x-shadow-env", env)]));
+        };
+        let mut kept = Held2(self.uploads.clone(), vec![]);
+        let mut form = None;
+        let body = if multipart {
+            let Some(parts) = parse_multipart(&raw, &ctype) else {
+                return Ok(plain(400, "malformed multipart form\n", vec![h("x-shadow-env", env)]));
+            };
+            let infos = parts.files.iter().map(|f| f.info()).collect();
+            for f in parts.files {
+                kept.1.push(f.sha256.clone());
+                self.uploads.hold(&f.sha256, f.bytes);
+            }
+            form = Some((parts.fields, infos));
+            String::new()
+        } else {
+            String::from_utf8_lossy(&raw).to_string()
+        };
+        // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
+        let raw_body = (code_store && !multipart && std::str::from_utf8(&raw).is_err()).then(|| Arc::new(raw.to_vec()));
+        for attempt in 0.. {
+            let job = Job {
+                st: self.clone(),
+                pin: held.clone(),
+                m: m.clone(),
+                method: method.clone(),
+                uri: uri.clone(),
+                headers: req.headers.clone(),
+                client_ip: req.client_ip.clone(),
+                body: body.clone(),
+                raw: raw_body.clone(),
+                form: form.clone(),
+                upgrade,
+                arrived,
+                attempt,
+                fresh: fresh.clone(),
+            };
+            let t0 = Instant::now();
+            let out = self
+                .pool
+                .run(move || {
+                    let t1 = Instant::now();
+                    let r = evaluate(job);
+                    shadow_runtime::profile::add("server evaluate", t1.elapsed());
+                    r
+                })
+                .await?;
+            shadow_runtime::profile::add_global("server pool.run", t0.elapsed());
+            shadow_runtime::profile::add_global("server answer until run", t0.duration_since(arrived));
+            match out {
+                EvalOut::Done(o) => return Ok(with_headers(o, &cors)),
+                EvalOut::File { status, headers, sha } => {
+                    let o = self.store.get(&format!("data/{}/blobs/{sha}", self.env)).await.map_err(|e| e.to_string())?;
+                    let Some(o) = o else {
+                        return Ok(plain(404, "no such file\n", headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-")).collect()));
+                    };
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(o.body.trim()).unwrap_or_default();
+                    return Ok(with_headers(Outcome::Plain { status, headers, body: Bytes::from(bytes) }, &cors));
+                }
+                EvalOut::Restart(now) => {
+                    held = now;
+                    fresh = None; // a later write in the new run checks again
+                    let ns = short_hash(held.rec.ns.as_deref().unwrap_or_default());
+                    let routed = routing(&held.rec, &method, &path);
+                    match found(&held.rec, &routed) {
+                        Some(m2) if held.rec.ns.is_some() => m = m2,
+                        _ => {
+                            return Ok(unrouted(
+                                &routed,
+                                &method,
+                                &path,
+                                header(&req.headers, "accept"),
+                                vec![h("x-shadow-env", self.env.clone()), h("x-shadow-ns", ns)],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        drop(kept);
+        unreachable!()
+    }
+}
+
+// ---------- connections ----------
+
+/// Counts an open stream or socket while it lives.
+struct OpenGuard(Arc<State>);
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn open_one(st: &Arc<State>) -> Option<OpenGuard> {
+    if st.open.fetch_add(1, Ordering::Relaxed) >= st.max_streams {
+        st.open.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(OpenGuard(st.clone()))
+}
+
+/// How a request reached this server: put in its extensions as it is accepted.
+#[derive(Clone, Copy)]
+struct Conn {
+    tls: bool,
+    /// This server's side of the connection.
+    local: SocketAddr,
+    /// The other side.
+    peer: SocketAddr,
+}
+
+/// The caller's address for `Request.clientIp`: the configured proxy header when the request
+/// carries it (the last address, if it holds a list: the one the nearest proxy added), else the
+/// socket's peer. Any other header, such as X-Forwarded-For when none is configured, is ignored.
+fn client_ip(st: &State, conn: Option<Conn>, headers: &[(String, String)]) -> String {
+    if let Some(name) = &st.client_ip_header
+        && let Some(v) = header(headers, name)
+        && let Some(last) = v.rsplit(',').map(str::trim).find(|x| !x.is_empty())
+    {
+        return last.to_string();
+    }
+    conn.map(|c| c.peer.ip().to_canonical().to_string()).unwrap_or_default()
+}
+
+/// A Host header naming this machine: localhost (or a name under .localhost), 127.x.x.x or [::1].
+fn loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, p)| if p.bytes().all(|b| b.is_ascii_digit()) { h } else { host })
+    };
+    let name = name.to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+    name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// Cookies are Secure, except for a request that came over plain HTTP to a loopback address
+/// (`shadow serve` on your own machine): browsers and HTTP clients drop Secure cookies sent
+/// over http://, which made sign-in impossible to try locally. The connection, the Host it
+/// names and the absence of proxy headers must all say so; anything else keeps Secure.
+fn plain_loopback(st: &State, conn: Option<Conn>, headers: &[(String, String)]) -> bool {
+    let Some(c) = conn else { return false };
+    if st.always_secure_cookies || c.tls || !c.local.ip().to_canonical().is_loopback() {
+        return false;
+    }
+    if ["forwarded", "x-forwarded-proto", "x-forwarded-for", "x-forwarded-host"].iter().any(|k| header(headers, k).is_some()) {
+        return false;
+    }
+    header(headers, "host").is_some_and(loopback_host)
+}
+
+/// Drop the Secure attribute from every Set-Cookie.
+fn without_secure(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .map(|(k, v)| {
+            if k != "set-cookie" {
+                return (k, v);
+            }
+            let v = v.split(';').filter(|a| !a.trim().eq_ignore_ascii_case("secure")).collect::<Vec<_>>().join(";");
+            (k, v)
+        })
+        .collect()
+}
+
+async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let conn = req.extensions().get::<Conn>().copied();
+    let method = req.method().as_str().to_string();
+    let uri = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
+    if method == "POST" && uri.split('?').next() == Some(REFRESH_PATH) {
+        return Ok(refresh_now(&st).await);
+    }
+    if method == "GET" && uri.split('?').next() == Some(HEALTH_PATH) {
+        return Ok(health(&st));
+    }
+    let headers = lower_headers(req.headers());
+    let ip = client_ip(&st, conn, &headers);
+    let wants_upgrade = header(&headers, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+    if wants_upgrade {
+        return Ok(upgrade(st, req, method, uri, headers, ip).await);
+    }
+    let body = Some(req.into_body());
+    let last_event = header(&headers, "last-event-id").map(String::from);
+    let relax = plain_loopback(&st, conn, &headers);
+    let cookies = |hs: Vec<(String, String)>| if relax { without_secure(hs) } else { hs };
+    let accept = header(&headers, "accept-encoding").map(String::from);
+    match st.answer(Req { method, uri, headers, body, client_ip: ip }, false).await {
+        Ok(Outcome::Plain { status, headers, body }) => {
+            let (headers, body) = compress(status, cookies(headers), body, accept.as_deref());
+            Ok(response(status, &headers, full(body)))
+        }
+        Ok(Outcome::Body { status, headers, body }) => Ok(response(status, &cookies(headers), body)),
+        Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => Ok(serve_events(&st, topics, named, cookies(headers), last_event)),
+        Ok(Outcome::Stream { .. }) => Ok(text_response(500, "internal error\n")),
+        Err(e) => {
+            (st.log)(&format!("{}: {e}", st.env));
+            Ok(text_response(500, "internal error\n"))
+        }
+    }
+}
+
+/// The smallest body worth compressing.
+const COMPRESS_MIN: usize = 1024;
+
+/// Text, JSON, HTML, JavaScript, XML and SVG compress well; images, archives and streams don't
+/// (they are compressed already, or sent as they happen).
+fn compressible(content_type: &str) -> bool {
+    let t = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    (t.starts_with("text/") && t != "text/event-stream")
+        || matches!(t.as_str(), "application/json" | "application/javascript" | "application/xml" | "image/svg+xml" | "application/manifest+json")
+        || (t.starts_with("application/") && (t.ends_with("+json") || t.ends_with("+xml")))
+}
+
+/// The coding to answer with, from `Accept-Encoding`: brotli when the client takes it, else
+/// gzip, else none. A coding with `q=0` is refused.
+fn coding_for(accept: &str) -> Option<&'static str> {
+    let mut br = false;
+    let mut gzip = false;
+    for part in accept.split(',') {
+        let mut it = part.split(';');
+        let name = it.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let q = it.find_map(|p| p.trim().strip_prefix("q=").map(|q| q.trim().parse::<f32>().unwrap_or(0.0))).unwrap_or(1.0);
+        if q <= 0.0 {
+            continue;
+        }
+        match name.as_str() {
+            "br" => br = true,
+            "gzip" | "x-gzip" => gzip = true,
+            "*" => {
+                br = true;
+                gzip = true;
+            }
+            _ => {}
+        }
+    }
+    if br {
+        Some("br")
+    } else if gzip {
+        Some("gzip")
+    } else {
+        None
+    }
+}
+
+/// Compress an answer's body for a client that accepts it (decision D7: on for text of 1 KiB
+/// or more, in the server, so no program needs to think about it). An `ETag` becomes weak,
+/// since the bytes sent are no longer the body it names.
+fn compress(status: u16, mut headers: Vec<(String, String)>, body: Bytes, accept: Option<&str>) -> (Vec<(String, String)>, Bytes) {
+    let get = |hs: &[(String, String)], k: &str| hs.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+    if body.len() < COMPRESS_MIN
+        || matches!(status, 100..=199 | 204 | 206 | 304)
+        || get(&headers, "content-encoding").is_some()
+        || !get(&headers, "content-type").is_some_and(|t| compressible(&t))
+    {
+        return (headers, body);
+    }
+    headers.push(h("vary", "accept-encoding"));
+    let Some(coding) = accept.and_then(coding_for) else { return (headers, body) };
+    let out = match coding {
+        "br" => {
+            let mut out = Vec::with_capacity(body.len() / 3);
+            let params = brotli::enc::BrotliEncoderParams { quality: 5, lgwin: 22, ..Default::default() };
+            brotli::BrotliCompress(&mut &body[..], &mut out, &params).ok().map(|_| out)
+        }
+        _ => {
+            use std::io::Write;
+            let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(6));
+            enc.write_all(&body).ok().and_then(|_| enc.finish().ok())
+        }
+    };
+    let Some(out) = out.filter(|o| o.len() < body.len()) else { return (headers, body) };
+    for (k, v) in headers.iter_mut() {
+        if k.eq_ignore_ascii_case("etag") && !v.starts_with("W/") {
+            *v = format!("W/{v}");
+        }
+    }
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+    headers.push(h("content-encoding", coding));
+    (headers, Bytes::from(out))
+}
+
+/// GET /.well-known/shadow/health: "serving #x", and with pull and keep, whether the Hub answers.
+fn health(st: &Arc<State>) -> Response<Body> {
+    let cur = st.current();
+    let ns = cur.as_ref().and_then(|x| x.rec.ns.clone());
+    let down = st.kept.as_ref().and_then(|k| k.hub_down_since());
+    let mut status = match &ns {
+        Some(n) => format!("serving {}", short_hash(n)),
+        None => "serving nothing yet".to_string(),
+    };
+    if let Some(t) = down {
+        status.push_str(&format!(", Hub unreachable since {}", shadow_deploy::util::iso(t)));
+    }
+    let body = serde_json::json!({
+        "env": st.env,
+        "ns": ns,
+        "seq": cur.as_ref().map(|x| x.rec.seq),
+        "hub": if st.kept.is_none() { serde_json::Value::Null } else { serde_json::json!({ "reachable": down.is_none(), "downSince": down.map(shadow_deploy::util::iso) }) },
+        "status": status,
+    })
+    .to_string()
+        + "\n";
+    let code = if cur.is_some() { 200 } else { 503 };
+    response(code, &[h("content-type", "application/json"), h("cache-control", "no-store")], full(body))
+}
+
+/// POST /.well-known/shadow/refresh: read the pointer now. It only ever causes a verified re-read.
+async fn refresh_now(st: &Arc<State>) -> Response<Body> {
+    match st.push().await {
+        Ok(cur) => {
+            let mut body = serde_json::json!({ "env": st.env, "ns": cur.as_ref().and_then(|x| x.rec.ns.clone()), "seq": cur.as_ref().map(|x| x.rec.seq) });
+            // Only whether a migration failed, never its message: that stays in the server log.
+            if st.migration_failed.lock().unwrap().is_some() {
+                body["migrationFailed"] = serde_json::Value::Bool(true);
+            }
+            let body = body.to_string() + "\n";
+            response(200, &[h("content-type", "application/json"), h("cache-control", "no-store")], full(body))
+        }
+        Err(e) => {
+            (st.log)(&format!("{}: refresh failed: {e}", st.env));
+            text_response(502, "could not read the pointer\n")
+        }
+    }
+}
+
+/// Server-sent events. Each event has an id, `topic@seq`, which a reconnecting browser sends
+/// back. Events have no name (no `event:` line) unless the route asked for named ones, since
+/// a browser's EventSource.onmessage only sees unnamed events. (Response.namedEvents names
+/// them after their topic.)
+fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<(String, String)>, last: Option<String>) -> Response<Body> {
+    let Some(guard) = open_one(st) else { return text_response(503, "too many open streams\n") };
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let st2 = st.clone();
+    // Last-Event-ID is "topic@seq": resume that topic after seq.
+    let last = last.and_then(|l| {
+        let (t, s) = l.rsplit_once('@')?;
+        if t.is_empty() || t.contains('@') || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((t.to_string(), s.parse::<i64>().ok()?))
+    });
+    tokio::spawn(async move {
+        let _guard = guard;
+        let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
+        if tx.send(Bytes::from_static(b": open\n\n")).await.is_err() {
+            return;
+        }
+        let mut subs = Vec::new();
+        for topic in &topics {
+            let after = last.as_ref().filter(|(t, _)| t == topic).map(|(_, s)| *s);
+            match st2.hub.subscribe(topic, dtx.clone(), after).await {
+                Ok(s) => subs.push(s),
+                Err(e) => (st2.log)(&format!("{}: following {topic} failed: {e}", st2.env)),
+            }
+        }
+        let mut beat = tokio::time::interval(Duration::from_secs(15));
+        beat.tick().await;
+        let mut stop = st2.stop.subscribe();
+        loop {
+            tokio::select! {
+                Some(e) = drx.recv() => {
+                    let data: Vec<String> = e.data.split('\n').map(|l| format!("data: {}", l.strip_suffix('\r').unwrap_or(l))).collect();
+                    let name = if named { format!("event: {}\n", e.topic) } else { String::new() };
+                    let msg = format!("id: {}@{}\n{name}{}\n\n", e.topic, e.seq, data.join("\n"));
+                    if tx.send(Bytes::from(msg)).await.is_err() { break; }
+                }
+                _ = beat.tick() => if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() { break; },
+                _ = tx.closed() => break,
+                _ = stopped(&mut stop) => break,
+            }
+        }
+        drop(subs);
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
+    let mut hs: Vec<(String, String)> = headers.into_iter().filter(|(k, _)| k != "content-type").collect();
+    hs.push(h("content-type", "text/event-stream; charset=utf-8"));
+    hs.push(h("cache-control", "no-cache"));
+    hs.push(h("x-accel-buffering", "no"));
+    response(200, &hs, BodyExt::boxed(StreamBody::new(stream)))
+}
+
+fn same_origin(origin: &str, host: Option<&str>) -> bool {
+    let Ok(u) = url::Url::parse(origin) else { return false };
+    let Some(hn) = u.host_str() else { return false };
+    let mine = match u.port() {
+        Some(p) => format!("{hn}:{p}"),
+        None => hn.to_string(),
+    };
+    Some(mine.as_str()) == host
+}
+
+async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri: String, headers: Vec<(String, String)>, client_ip: String) -> Response<Body> {
+    let Some(key) = header(&headers, "sec-websocket-key").filter(|_| method == "GET").map(String::from) else {
+        return text_response(400, "not a WebSocket upgrade\n");
+    };
+    // Browsers send cookies with cross-site WebSocket requests, so a page on another site could
+    // act as the user. Only pages from this host may open a socket.
+    if let Some(origin) = header(&headers, "origin")
+        && !same_origin(origin, header(&headers, "host"))
+    {
+        return text_response(403, "WebSocket from another origin\n");
+    }
+    let Some(guard) = open_one(&st) else { return text_response(503, "too many open sockets\n") };
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    let o = match st.answer(Req { method: method.clone(), uri: uri.clone(), headers: headers.clone(), body: None, client_ip: client_ip.clone() }, true).await {
+        Ok(o) => o,
+        Err(e) => {
+            (st.log)(&format!("{}: {e}", st.env));
+            return text_response(500, "internal error\n");
+        }
+    };
+    let (spec, out_headers, rec, route) = match o {
+        Outcome::Plain { status, headers, body } => return response(status, &headers, full(body)),
+        Outcome::Body { status, headers, body } => return response(status, &headers, body),
+        Outcome::Stream { spec, headers, rec, route } => (spec, headers, rec, route),
+    };
+    let mut hs = vec![
+        h("upgrade", "websocket"),
+        h("connection", "Upgrade"),
+        h("sec-websocket-accept", tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes())),
+    ];
+    hs.extend(out_headers.into_iter().filter(|(k, _)| k.starts_with("x-shadow-") || k == "set-cookie"));
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let Ok(up) = on_upgrade.await else { return };
+        let cfg = WebSocketConfig { max_message_size: Some(16 * 1024 * 1024), max_frame_size: Some(16 * 1024 * 1024), ..Default::default() };
+        let ws = WebSocketStream::from_raw_socket(TokioIo::new(up), Role::Server, Some(cfg)).await;
+        match spec {
+            StreamSpec::Live(spec) => serve_live(st2, ws, spec, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
+            StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, ws, topics, on_open, on_message, binary, rec, route).await,
+            StreamSpec::Events { .. } => {}
+        }
+    });
+    let mut r = response(101, &hs, full(Bytes::new()));
+    r.headers_mut().remove("x-content-type-options");
+    r
+}
+
+type Ws = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
+
+fn close_msg(code: u16, reason: &str) -> Message {
+    Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.to_string().into() }))
+}
+
+/// Split a socket: a writer task takes messages from a channel, so topic events and replies can be sent from anywhere.
+fn split(ws: Ws) -> (mpsc::UnboundedSender<Message>, futures::stream::SplitStream<Ws>) {
+    let (mut sink, stream) = ws.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    tokio::spawn(async move {
+        while let Some(m) = rx.recv().await {
+            let closing = matches!(m, Message::Close(_));
+            if sink.send(m).await.is_err() || closing {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    (tx, stream)
+}
+
+/// What a socket handler returned, as messages to send: a list of them, a single one, or Unit for none.
+fn socket_messages(v: &Value, binary: bool) -> Vec<Message> {
+    let items = match v {
+        Value::Unit => &[][..],
+        _ => v.as_list().unwrap_or(std::slice::from_ref(v)),
+    };
+    items
+        .iter()
+        .filter_map(|r| {
+            if !binary {
+                return Some(Message::Text(r.as_str().unwrap_or_default().to_string()));
+            }
+            let Value::Ctor(c) = r else { return None };
+            if r.is_ctor("BinaryMessage") {
+                match c.a.first() {
+                    Some(Value::Bytes(b)) => Some(Message::Binary(b.to_vec())),
+                    _ => None,
+                }
+            } else {
+                Some(Message::Text(c.a.first().and_then(|x| x.as_str()).unwrap_or_default().to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Run a socket's handler (onOpen or onMessage) on the version that accepted the socket, with
+/// its grants and fuel, and send what it returns. A failure is logged under an id and closes the
+/// socket with 1011; false then.
+#[allow(clippy::too_many_arguments)]
+async fn socket_step(
+    st: &Arc<State>,
+    rec: &Arc<EnvRecord>,
+    route: &str,
+    what: &str,
+    f: &Value,
+    args: Vec<Value>,
+    binary: bool,
+    out: &mpsc::UnboundedSender<Message>,
+) -> bool {
+    let (st2, f, rec2) = (st.clone(), f.clone(), rec.clone());
+    let r = st
+        .pool
+        .run(move || {
+            let rt = runtime(&st2, st2.handler.clone(), &rec2);
+            rt.call_value(&f, args)
+        })
+        .await;
+    match r {
+        Ok(Ok(v)) => {
+            for m in socket_messages(&v, binary) {
+                let _ = out.send(m);
+            }
+            true
+        }
+        Ok(Err(e)) => {
+            let id = error_id();
+            (st.log)(&format!("{} {route} socket {what} failed (error {id}): {}", st.env, e.text));
+            let _ = out.send(close_msg(1011, &format!("internal error (error {id})")));
+            false
+        }
+        Err(e) => {
+            (st.log)(&format!("{} {route} socket {what} failed: {e}", st.env));
+            let _ = out.send(close_msg(1011, "internal error"));
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_socket(
+    st: Arc<State>,
+    ws: Ws,
+    topics: Vec<String>,
+    on_open: Option<Value>,
+    on_message: Value,
+    binary: bool,
+    rec: Arc<EnvRecord>,
+    route: String,
+) {
+    let (out, mut input) = split(ws);
+    let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
+    let mut subs = Vec::new();
+    for t in &topics {
+        if let Ok(s) = st.hub.subscribe(t, dtx.clone(), None).await {
+            subs.push(s);
+        }
+    }
+    // onOpen runs once, before anything else is sent: topic events wait in the channel until it is done.
+    if let Some(f) = &on_open
+        && !socket_step(&st, &rec, &route, "open", f, vec![], binary, &out).await
+    {
+        return;
+    }
+    let out2 = out.clone();
+    let fwd = tokio::spawn(async move {
+        while let Some(e) = drx.recv().await {
+            if out2.send(Message::Text(e.data)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut stop = st.stop.subscribe();
+    // Messages run one at a time, in order, on the version that accepted the socket.
+    loop {
+        let arg = tokio::select! {
+            m = input.next() => match m {
+                Some(Ok(Message::Text(t))) => if binary { Value::ctor("TextMessage", vec![Value::text(t)]) } else { Value::text(t) },
+                Some(Ok(Message::Binary(b))) => {
+                    if !binary { let _ = out.send(close_msg(1003, "this socket takes text messages")); break; }
+                    match shadow_runtime::bytes::bytes_value(b.to_vec()) {
+                        Ok(v) => Value::ctor("BinaryMessage", vec![v]),
+                        Err(_) => { let _ = out.send(close_msg(1009, "message too big")); break; }
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => continue,
+            },
+            _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
+        };
+        if !socket_step(&st, &rec, &route, "message", &on_message, vec![arg], binary, &out).await {
+            break;
+        }
+    }
+    drop(subs);
+    fwd.abort();
+}
+
+/// What a live session's step needs: a fresh runtime per call.
+struct ServerIo {
+    st: Arc<State>,
+    rec: Arc<EnvRecord>,
+    route: String,
+    out: std::cell::RefCell<Vec<String>>,
+}
+
+impl LiveIo for ServerIo {
+    fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+        runtime(&self.st, self.st.handler.clone(), &self.rec).call_value(f, args)
+    }
+    fn send(&self, text: String) {
+        self.out.borrow_mut().push(text);
+    }
+    fn fail(&self, wher: &str, e: &Error) -> String {
+        let id = error_id();
+        (self.st.log)(&format!("{} {} live {wher} failed (error {id}): {}", self.st.env, self.route, e.text));
+        id
+    }
+    fn form(&self, fields: serde_json::Map<String, serde_json::Value>, dict: &Value) -> Result<Result<Value, String>, Error> {
+        let f = dict.field("fromForm").cloned().unwrap_or_default();
+        let r = self.apply(&f, vec![Value::json(serde_json::Value::Object(fields))])?;
+        let Value::Ctor(c) = &r else { return Ok(Ok(Value::Unit)) };
+        if &*c.c == "Err" {
+            return Ok(Err(c.a.first().map(shadow_runtime::show_value).map(|s| s.trim_matches('"').to_string()).unwrap_or_default()));
+        }
+        Ok(Ok(c.a.first().cloned().unwrap_or_default()))
+    }
+}
+
+/// The types a live view keeps between versions: update's model and message.
+fn live_types(defs: &ServerDefs, update: &Value) -> Option<String> {
+    match update {
+        Value::Fn(f) => {
+            let d = defs.get(&f.h).ok()?;
+            sig_params(&d).map(|p| serde_json::to_string(p).unwrap_or_default())
+        }
+        Value::Clo(c) => match &c.lam.get().k {
+            ExprKind::Lam { params, .. } => Some(serde_json::to_string(&params.iter().map(|p| &p.t).collect::<Vec<_>>()).unwrap_or_default()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>, route: String, again: Req) {
+    let (out, mut input) = split(ws);
+    let (dtx, mut drx) = mpsc::unbounded_channel::<Delivered>();
+    let (ttx, mut trx) = mpsc::unbounded_channel::<String>();
+    let mut topics: HashMap<String, crate::events::Subscription> = HashMap::new();
+    let mut timers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let (ktx, mut krx) = mpsc::unbounded_channel::<(String, Result<Value, Error>)>();
+    let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut session = Some(LiveSession::new(spec));
+    let mut rec = rec;
+    let mut held_rx = st.held.subscribe();
+    held_rx.mark_unchanged();
+    let mut stop = st.stop.subscribe();
+
+    // One step at a time, in order, in an evaluation coroutine.
+    macro_rules! step {
+        ($s:expr) => {{
+            let (st2, rec2, route2) = (st.clone(), rec.clone(), route.clone());
+            let mut sess = session.take().expect("a session between steps");
+            let s = $s;
+            match st
+                .pool
+                .run(move || {
+                    let io = ServerIo { st: st2, rec: rec2, route: route2, out: Default::default() };
+                    sess.run(&io, s);
+                    let msgs = io.out.into_inner();
+                    (sess, msgs)
+                })
+                .await
+            {
+                Ok((mut sess, msgs)) => {
+                    for m in msgs {
+                        let _ = out.send(Message::Text(m));
+                    }
+                    for c in std::mem::take(&mut sess.changes) {
+                        match c {
+                            SubChange::Topic { key, topic } => {
+                                if let Ok(s) = st.hub.subscribe(&topic, dtx.clone(), None).await {
+                                    topics.insert(key, s);
+                                }
+                            }
+                            SubChange::Every { key, ms } => {
+                                let (ttx, k) = (ttx.clone(), key.clone());
+                                let t = tokio::spawn(async move {
+                                    let mut iv = tokio::time::interval(Duration::from_millis(ms));
+                                    iv.tick().await;
+                                    loop {
+                                        iv.tick().await;
+                                        if ttx.send(k.clone()).is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                if let Some(old) = timers.insert(key, t) {
+                                    old.abort();
+                                }
+                            }
+                            SubChange::Task { key, work } => {
+                                // Its own coroutine, so the page keeps answering while it runs.
+                                let (st3, rec3, route3, ktx, k) = (st.clone(), rec.clone(), route.clone(), ktx.clone(), key.clone());
+                                let t = tokio::spawn(async move {
+                                    let pool = st3.pool.clone();
+                                    let out = pool.run(move || {
+                                        let io = ServerIo { st: st3, rec: rec3, route: route3, out: Default::default() };
+                                        io.apply(&work, vec![])
+                                    });
+                                    let out = match out.await {
+                                        Ok(r) => r,
+                                        Err(e) => Err(shadow_runtime::eval::rt_error("runtime", e)),
+                                    };
+                                    let _ = ktx.send((k, out));
+                                });
+                                if let Some(old) = tasks.insert(key, t) {
+                                    old.abort();
+                                }
+                            }
+                            SubChange::Stop { key } => {
+                                topics.remove(&key);
+                                if let Some(t) = timers.remove(&key) {
+                                    t.abort();
+                                }
+                                if let Some(t) = tasks.remove(&key) {
+                                    t.abort();
+                                }
+                            }
+                        }
+                    }
+                    session = Some(sess);
+                    true
+                }
+                Err(e) => {
+                    (st.log)(&format!("{} {} live view stopped: {e}", st.env, route));
+                    let _ = out.send(close_msg(1011, "internal error"));
+                    false
+                }
+            }
+        }};
+    }
+
+    if step!(Step::Start) {
+        loop {
+            tokio::select! {
+                m = input.next() => match m {
+                    Some(Ok(Message::Text(t))) => { if !step!(Step::Receive(t)) { break; } }
+                    Some(Ok(Message::Binary(_))) => { let _ = out.send(close_msg(1003, "a live view takes text messages")); break; }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                },
+                Some(e) = drx.recv() => { if !step!(Step::Topic(format!("topic:{}", e.topic), e.data)) { break; } }
+                Some(k) = trx.recv() => { if !step!(Step::Every(k)) { break; } }
+                Some((k, out)) = krx.recv() => { if !step!(Step::Task(k, out)) { break; } }
+                Ok(()) = held_rx.changed() => {
+                    // A promote moves the view to the new version. If update still takes the same model and
+                    // message types, the model carries over and the browser gets only what the new view
+                    // changed. Otherwise the page reloads and starts again from init.
+                    let next = held_rx.borrow_and_update().clone();
+                    let Some(next) = next else { continue };
+                    if next.rec.ns.is_none() || next.rec.ns == rec.ns { continue; }
+                    let was = rec.clone();
+                    rec = next.rec.clone();
+                    let o2 = st.answer(Req { method: again.method.clone(), uri: again.uri.clone(), headers: again.headers.clone(), body: None, client_ip: again.client_ip.clone() }, true).await;
+                    let Ok(Outcome::Stream { spec: StreamSpec::Live(spec2), .. }) = o2 else {
+                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
+                        continue;
+                    };
+                    let before = session.as_ref().map(|s| s.spec.update.clone()).unwrap_or_default();
+                    let after = spec2.update.clone();
+                    let defs = st.defs.clone();
+                    let same = st.pool.run(move || {
+                        let b = live_types(&defs, &before);
+                        b.is_some() && b == live_types(&defs, &after)
+                    }).await.unwrap_or(false);
+                    if !same {
+                        let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
+                        continue;
+                    }
+                    (st.log)(&format!("{} {route} live view moved from {} to {}, keeping its model", st.env, short_hash(was.ns.as_deref().unwrap_or_default()), short_hash(next.rec.ns.as_deref().unwrap_or_default())));
+                    if !step!(Step::Swap(spec2)) { break; }
+                }
+                _ = stopped(&mut stop) => { let _ = out.send(close_msg(1001, "server stopping")); break; }
+            }
+        }
+    }
+    if let Some(mut s) = session {
+        s.close();
+    }
+    for (_, t) in timers.into_iter().chain(tasks) {
+        t.abort();
+    }
+}
+
+// ---------- TLS ----------
+
+/// A certificate (chain) and its private key, both PEM: what --tls-cert and --tls-key name.
+/// With one, a server speaks HTTP/2 over TLS, and HTTP/1.1 on the same port (ALPN h2, http/1.1).
+#[derive(Clone)]
+pub struct Tls {
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+}
+
+/// How long a client has to finish the TLS handshake.
+pub const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+
+impl Tls {
+    /// Read the certificate and key files.
+    pub fn read(cert: impl AsRef<std::path::Path>, key: impl AsRef<std::path::Path>) -> std::io::Result<Tls> {
+        let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| std::io::Error::new(e.kind(), format!("could not read {}: {e}", p.display())));
+        Ok(Tls { cert: read(cert.as_ref())?, key: read(key.as_ref())? })
+    }
+
+    /// A TLS acceptor offering HTTP/2 first, then HTTP/1.1.
+    pub fn acceptor(&self) -> std::io::Result<tokio_rustls::TlsAcceptor> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let bad = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
+        let certs =
+            CertificateDer::pem_slice_iter(&self.cert).collect::<Result<Vec<_>, _>>().map_err(|e| bad(format!("the TLS certificate is not PEM: {e}")))?;
+        if certs.is_empty() {
+            return Err(bad("the TLS certificate file holds no certificate (PEM)".into()));
+        }
+        let key = PrivateKeyDer::from_pem_slice(&self.key).map_err(|e| bad(format!("the TLS key file holds no private key (PEM): {e}")))?;
+        // ring, as reqwest's rustls: no C toolchain to build. Deprecated only for lacking post-quantum key exchange.
+        #[expect(deprecated, reason = "ring is deprecated only for lacking post-quantum key exchange")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| bad(e.to_string()))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| bad(format!("the TLS certificate and key do not go together: {e}")))?;
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+    }
+}
+
+/// HTTP/2 carries the host in :authority, which hyper keeps in the URI. Handlers read the
+/// Host header, so set it from there when the client sent none.
+pub fn host_from_authority<B>(req: &mut Request<B>) {
+    if req.headers().contains_key(hyper::header::HOST) {
+        return;
+    }
+    if let Some(a) = req.uri().authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()) {
+        req.headers_mut().insert(hyper::header::HOST, a);
+    }
+}
+
+// ---------- the server ----------
+
+pub struct Server {
+    pub addr: SocketAddr,
+    st: Arc<State>,
+    done: tokio::task::JoinHandle<()>,
+}
+
+impl Server {
+    /// Stop serving: close open streams and sockets, then wait (up to 10 s) for open requests to finish.
+    pub async fn stop(self) {
+        let _ = self.st.stop.send(true);
+        let _ = self.done.await;
+    }
+
+    /// The SQL engine this server keeps its tables in, if any.
+    pub fn tables(&self) -> Option<Arc<SqlTables>> {
+        self.st.tables.clone()
+    }
+
+    /// The version being served, as last read.
+    pub fn serving(&self) -> Option<Held> {
+        self.st.current()
+    }
+}
+
+/// Resolves once the server is stopping, even if the stop was sent before this was called.
+pub(crate) async fn stopped(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+/// Serve `env` on a port. `cb` loads code (and is shared by nothing else); `envs` reads and verifies the pointer.
+pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: ServeOptions, log: Log) -> std::io::Result<Server> {
+    // Signatures, the trust log and records, for the builtins that check them.
+    shadow_deploy::platform::install();
+    // A certificate that can't be used is refused before anything starts.
+    let acceptor = opts.tls.as_ref().map(Tls::acceptor).transpose()?;
+    let store = cb.store.clone();
+    let defs = ServerDefs::new(cb);
+    // A database that holds another environment's tables is refused here, before listening.
+    let tables = match opts.db.take() {
+        None => None,
+        Some(db) => {
+            let (d, st, name) = (defs.clone(), store.clone(), env.to_string());
+            let t = tokio::task::spawn_blocking(move || SqlTables::open(db, Arc::new(d), &name, Some(st))).await.map_err(std::io::Error::other)?;
+            Some(Arc::new(t.map_err(|e| std::io::Error::other(e.message()))?))
+        }
+    };
+    let hub = EventHub::new(store.clone(), env, opts.poll_ms, HOLE_MS);
+    let uploads = Arc::new(Uploads::default());
+    let handler = Arc::new(
+        LiveHandler::new(store.clone(), env, Arc::new(defs.clone()), hub.clone(), uploads.clone(), log.clone())
+            .with_sql(tables.clone())
+            .with_config(opts.config.clone())
+            .with_code_store(opts.code_store.clone())
+            .with_objects(opts.objects.clone(), opts.master_key.clone()),
+    );
+    let (stop, _) = watch::channel(false);
+    let (held, _) = watch::channel(None);
+    let st: Arc<State> = Arc::new_cyclic(|weak: &Weak<State>| {
+        let w = weak.clone();
+        let name = env.to_string();
+        // A promote made in this process: read the pointer at once.
+        envs.on_write(move |e| {
+            if e == name
+                && let Some(st) = w.upgrade()
+            {
+                // push runs the read itself; its future is only for requests that wait on it.
+                drop(st.push());
+            }
+        });
+        State {
+            env: env.to_string(),
+            store,
+            envs: tokio::sync::Mutex::new(envs),
+            defs,
+            handler,
+            hub,
+            uploads,
+            pool: Pool::new(opts.eval_threads),
+            log: log.clone(),
+            held,
+            check: Mutex::new(None),
+            pushed: Mutex::new(None),
+            open: AtomicUsize::new(0),
+            max_streams: opts.max_streams,
+            stop,
+            rt: tokio::runtime::Handle::current(),
+            kept: opts.kept.clone(),
+            tables,
+            migration_failed: Mutex::new(None),
+            always_secure_cookies: opts.always_secure_cookies,
+            client_ip_header: opts.client_ip_header.as_ref().map(|h| h.to_ascii_lowercase()),
+            assets: Default::default(),
+            linked: Default::default(),
+            realizing: Default::default(),
+            resources: Arc::new(shadow_runtime::resources::Resources::new()),
+            env_key: opts.env_key.clone(),
+            secrets_failed: Mutex::new(None),
+        }
+    });
+    // Read the pointer and load the served code before taking requests, so the first one is as quick as any.
+    if let Err(e) = st.read_pointer().await {
+        log(&format!("{env}: reading the pointer failed: {e}"));
+    }
+    // Behind a hub: on (re)connecting, read everything again in case something was missed.
+    if let Some(h) = &opts.watch {
+        let (on_key, on_open) = (Arc::downgrade(&st), Arc::downgrade(&st));
+        let pointer = format!("refs/env/{env}");
+        let watching = h.watch(
+            env,
+            move |key| {
+                let Some(st) = on_key.upgrade() else { return };
+                if key == pointer {
+                    drop(st.push());
+                } else {
+                    let hub = st.hub.clone();
+                    st.rt.spawn(async move { hub.poll().await });
+                }
+            },
+            move || {
+                let Some(st) = on_open.upgrade() else { return };
+                drop(st.push());
+                let hub = st.hub.clone();
+                st.rt.spawn(async move { hub.poll().await });
+            },
+        );
+        let mut watch_stop = st.stop.subscribe();
+        tokio::spawn(async move {
+            stopped(&mut watch_stop).await;
+            watching.abort();
+        });
+    }
+    let timer_st = Arc::downgrade(&st);
+    let mut timer_stop = st.stop.subscribe();
+    let every = Duration::from_millis(opts.pointer_ms.max(10));
+    tokio::spawn(async move {
+        // While the pointer can't be read (the Hub is down), ask less and less often, up to every 30 s.
+        let mut wait = every;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = stopped(&mut timer_stop) => break,
+            }
+            let Some(st) = timer_st.upgrade() else { break };
+            let f = st.read_pointer();
+            let log = st.log.clone();
+            let env = st.env.clone();
+            drop(st);
+            match f.await {
+                Ok(_) => wait = every,
+                Err(e) => {
+                    if wait == every {
+                        log(&format!("{env}: reading the pointer failed: {e}"));
+                    }
+                    wait = (wait * 2).min(Duration::from_secs(30)).max(every);
+                }
+            }
+        }
+    });
+    // Schedules and jobs run here, in the app's own servers: never on the Hub.
+    crate::background::spawn(&st, opts.background_ms, opts.background_concurrency);
+    let listener = bind_listener(&opts.host, opts.port).await?;
+    let addr = listener.local_addr()?;
+    let st2 = st.clone();
+    // Subscribe before spawning: a stop sent right after serve() returns must not be missed.
+    let mut stop = st2.stop.subscribe();
+    let done = tokio::spawn(async move {
+        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+        let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        loop {
+            tokio::select! {
+                r = listener.accept() => {
+                    let Ok((stream, peer)) = r else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let st3 = st2.clone();
+                    let local = stream.local_addr().unwrap_or(addr);
+                    if let Some(acc) = &acceptor {
+                        // The handshake runs in the connection's own task, so a slow client holds up no one.
+                        let (acc, builder, watcher) = (acc.clone(), builder.clone(), graceful.watcher());
+                        tokio::spawn(async move {
+                            let Ok(Ok(tls)) = tokio::time::timeout(TLS_HANDSHAKE, acc.accept(stream)).await else { return };
+                            let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                                host_from_authority(&mut req);
+                                req.extensions_mut().insert(Conn { tls: true, local, peer });
+                                handle(st3.clone(), req)
+                            });
+                            let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc).into_owned();
+                            let _ = watcher.watch(conn).await;
+                        });
+                        continue;
+                    }
+                    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                        req.extensions_mut().insert(Conn { tls: false, local, peer });
+                        handle(st3.clone(), req)
+                    });
+                    let conn = builder.serve_connection_with_upgrades(TokioIo::new(stream), svc).into_owned();
+                    let fut = graceful.watch(conn);
+                    tokio::spawn(async move { let _ = fut.await; });
+                }
+                _ = stopped(&mut stop) => break,
+            }
+        }
+        drop(listener);
+        let _ = tokio::time::timeout(Duration::from_secs(10), graceful.shutdown()).await;
+        // Drained: close what was kept open (driver code closes its connections, in a coroutine).
+        let res = st2.resources.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(10), st2.pool.run(move || res.close_all())).await;
+    });
+    Ok(Server { addr, st, done })
+}
+
+/// Bind a listening socket. The default host `::` (every IPv6 and, on most systems, IPv4 address)
+/// fails on machines without IPv6 ("Address family not supported by protocol"): there, listen on
+/// every IPv4 address (0.0.0.0) instead. Any other host, and any other error, is left as it is.
+pub async fn bind_listener(host: &str, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    bind_with_fallback(host, port, |h, p| async move { tokio::net::TcpListener::bind((h.as_str(), p)).await }).await
+}
+
+/// `bind_listener` with the binding step passed in, so the fallback can be tested anywhere.
+pub async fn bind_with_fallback<L, F, Fut>(host: &str, port: u16, bind: F) -> std::io::Result<L>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<L>>,
+{
+    let any6 = matches!(host, "::" | "[::]");
+    let h = if host == "[::]" { "::".to_string() } else { host.to_string() };
+    match bind(h, port).await {
+        Err(e) if any6 && no_ipv6(&e) => bind("0.0.0.0".to_string(), port).await,
+        r => r,
+    }
+}
+
+/// The errors a machine without IPv6 gives for binding `::`.
+pub fn no_ipv6(e: &std::io::Error) -> bool {
+    // EAFNOSUPPORT: 97 on Linux, 47 on macOS and the BSDs, WSAEAFNOSUPPORT 10047 on Windows.
+    matches!(e.raw_os_error(), Some(97) | Some(47) | Some(10047))
+        || e.kind() == std::io::ErrorKind::AddrNotAvailable
+        || e.kind() == std::io::ErrorKind::Unsupported
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn rec(routes: &[&str]) -> EnvRecord {
+        let entries: serde_json::Map<String, serde_json::Value> =
+            routes.iter().enumerate().map(|(i, r)| (r.to_string(), serde_json::json!(format!("h{i}")))).collect();
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "env": "t", "seq": 1, "ns": "n", "entries": entries, "history": [], "evidence": null, "prev": null, "signer": "agent:t",
+            "config": { "routes": {}, "grants": [], "policy": { "requireTests": false, "blockHoles": false } }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_trailing_wildcard_takes_the_rest_of_the_path_and_loses_to_exact_routes() {
+        let r = rec(&["GET /p/:org/:project/*rest", "GET /p/:org/:project", "GET /p/acme/web/v1/info", "PUT /p/:org/:project/*rest"]);
+        let m = match_route(&r, "GET", "/p/acme/web/v1/o/data%2Fdev%2Fkv%2Fa").unwrap();
+        assert_eq!(m.route, "GET /p/:org/:project/*rest");
+        assert_eq!(m.params, vec![("org".into(), "acme".into()), ("project".into(), "web".into()), ("rest".into(), "v1/o/data/dev/kv/a".into())]);
+        assert_eq!(m.args.len(), 3);
+        // It needs at least one segment; exact routes win when both match.
+        assert_eq!(match_route(&r, "GET", "/p/acme/web").unwrap().route, "GET /p/:org/:project");
+        assert_eq!(match_route(&r, "GET", "/p/acme/web/").unwrap().route, "GET /p/:org/:project");
+        assert_eq!(match_route(&r, "GET", "/p/acme/web/v1/info").unwrap().route, "GET /p/acme/web/v1/info");
+        assert_eq!(match_route(&r, "PUT", "/p/a/b/c").unwrap().params[2], ("rest".to_string(), "c".to_string()));
+        assert!(match_route(&r, "DELETE", "/p/a/b/c").is_none());
+        assert!(match_route(&r, "GET", "/p/a/b/%E0%A4%A").is_none(), "a part that does not decode");
+        assert!(shadow_runtime::http::route_signature_problem("GET /p/:org/:project/*rest", &["Text".into(), "Text".into(), "Text".into()]).is_none());
+        assert!(shadow_runtime::http::route_signature_problem("GET /p/:org/*rest", &["Text".into(), "Int".into()]).is_some(), "the rest is Text");
+    }
+
+    #[test]
+    fn any_answers_every_method_and_loses_to_the_methods_own_route_and_the_fallback_comes_last() {
+        let r = rec(&["ANY /files/*path", "GET /files/*path", "ANY /x", "ROUTER", "FALLBACK"]);
+        assert_eq!(match_route(&r, "GET", "/files/a/b").unwrap().route, "GET /files/*path");
+        assert_eq!(match_route(&r, "DELETE", "/files/a/b").unwrap().route, "ANY /files/*path");
+        assert_eq!(match_route(&r, "PATCH", "/x").unwrap().route, "ANY /x");
+        let m = match_route(&r, "POST", "/nowhere").unwrap();
+        assert_eq!((m.route.as_str(), m.hash.as_str()), ("FALLBACK", "h4"));
+        assert!(match_route(&rec(&["ANY /x", "ROUTER"]), "GET", "/y").is_none(), "no fallback: no match");
+        use shadow_runtime::http::route_signature_problem as sig;
+        assert!(sig("ANY /x", &["Request".into()]).is_none());
+        assert!(sig("ANY /x/:id", &["Text".into()]).unwrap().contains("ANY /x/:id answers any method, so its handler takes one Request"));
+        assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request; this one takes nothing"));
+        assert!(sig("ROUTER", &[]).is_none());
+    }
+}

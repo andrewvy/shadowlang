@@ -1,0 +1,25 @@
+[package]
+name = "shadow-bench"
+description = "Repeatable storage benchmarks: load, upload and edit the Hub codebase through a store with network latency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-codebase.workspace = true
+shadow-libs.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+zstd = { version = "0.14.5", features = ["zdict_builder"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+# The fake Hub shared from shadow-store/tests/common/fakehub.rs (`shadow-bench hub`).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+percent-encoding = "2"
+url.workspace = true

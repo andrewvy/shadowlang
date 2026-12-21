@@ -1,0 +1,886 @@
+{
+ "errors": [
+  [
+   "S0100",
+   {
+    "title": "syntax error",
+    "text": "The text does not parse. The label points at the first token that does not fit; the expected token is named in the message.\n\nShadowlang syntax is close to TypeScript and Rust:\n\n    fn area(w: Int, h: Int): Int { w * h }\n    type Shape = Circle(Int) | Rect(Int, Int)\n    test areaWorks { area(2, 3) == 6 }",
+    "next": "fix the text at the span and resend the whole definition"
+   }
+  ],
+  [
+   "S0101",
+   {
+    "title": "unexpected character",
+    "text": "The lexer found a character that is not part of the language, such as `@`, `#` or `$`.\n\nText goes in double quotes, comments start with `//`.",
+    "next": "remove the character or put it inside a text literal"
+   }
+  ],
+  [
+   "S0102",
+   {
+    "title": "a form from another language",
+    "text": "The parser recognized a habit from TypeScript, Python or Rust. Shadowlang has no `return` (a block's last expression is its value), no `null` (use `Option<T>`), no loops (use `List.map`, `List.fold` or recursion), and no mutation. Imports are `use` lines at the top of a file: `use ui.{page}`, `use std.List`.\n\nInstead of:\n\n    function total(xs) { let sum = 0; for (x of xs) sum += x; return sum; }\n\nwrite:\n\n    fn total(xs: List<Int>): Int { List.fold(xs, 0, fn(acc: Int, x: Int) => acc + x) }",
+    "next": "apply the help edit if there is one, otherwise rewrite the form as the help says"
+   }
+  ],
+  [
+   "S0103",
+   {
+    "title": "unterminated text literal",
+    "text": "A text literal must close on the same line. Write a line break inside text as `\\n`:\n\n    \"first line\\nsecond line\"",
+    "next": "close the quote on the same line"
+   }
+  ],
+  [
+   "S0104",
+   {
+    "title": "unbalanced delimiters",
+    "text": "A `(`, `{` or `[` is never closed, or a closing delimiter does not match the one it closes. The label points at the opening delimiter; the fix usually belongs where that block, call or list ends.",
+    "next": "add or remove the delimiter the labels point at"
+   }
+  ],
+  [
+   "S0105",
+   {
+    "title": "incomplete signature",
+    "text": "Top-level functions carry full signatures: every parameter has a type, the return type follows `:`, and effects follow `/` in braces.\n\n    fn save(id: Text, body: Text): Unit / {Db, Log} { ... }\n\nBodies are inferred; signatures are not, so that a definition can be checked on its own.",
+    "next": "complete the signature as the help shows"
+   }
+  ],
+  [
+   "S0106",
+   {
+    "title": "expected a definition",
+    "text": "A source file holds only definitions: `fn`, `type` and `test`. A top-level constant is a function with no parameters:\n\n    fn limit(): Int { 100 }",
+    "next": "wrap the code in a `fn`, `type` or `test`"
+   }
+  ],
+  [
+   "S0107",
+   {
+    "title": "`if` without `else`",
+    "text": "`if` is an expression, so it must produce a value on both branches:\n\n    if n > 0 { \"positive\" } else { \"not positive\" }\n\nUse `else { () }` when the branches only perform effects.",
+    "next": "add an else branch"
+   }
+  ],
+  [
+   "S0108",
+   {
+    "title": "invalid escape in text",
+    "text": "A `\\u` escape in text names a Unicode code point: `\\u{` then 1 to 6 hex digits then `}`, such as `\"\\u{1F600}\"` for 😀 or `\"\\u{E9}\"` for é. JSON's four-digit form, `\\u00e9`, also works. A surrogate (D800 to DFFF) or a value past 10FFFF is not a code point.\n\nThe other escapes are `\\n`, `\\t`, `\\r`, `\\b`, `\\f`, `\\\"`, `\\\\` and `\\${`.",
+    "next": "fix the escape, or write `\\\\u` for a backslash followed by `u`"
+   }
+  ],
+  [
+   "S0110",
+   {
+    "title": "markup does not parse",
+    "text": "Markup is HTML written in code. It starts where an expression can start, with `<` right before a tag name:\n\n    fn card(t: Todo): Html {\n      <li class=\"todo\" data-id={t.id}>\n        <a href={\"/todos/\" ++ Int.toText(t.id)}>{t.title}</a>\n      </li>\n    }\n\nEvery element closes with its own name (`</li>`), or with `/>` when it has no children (`<br>`, `<input>` and the other void elements need neither). Attribute values are quoted text or a `{value}`. Text is literal; `{value}` puts a value in (Text, Int, Html, or a List or Option of them). A fragment `<>...</>` groups elements without a wrapper.\n\nElement names are lower case. Components are ordinary functions that return Html, called inside braces: `{layout(\"Home\", body)}`.",
+    "next": "close each element with its own name, quote attribute values or put them in braces, and call components inside braces"
+   }
+  ],
+  [
+   "S0111",
+   {
+    "title": "markup that could run script",
+    "text": "Markup cannot build `<script>`, `<base>`, `<object>`, `<embed>`, SVG animation elements, `on*` event handler attributes, `srcdoc` or `http-equiv`. Every HTML response also carries a Content-Security-Policy that runs only the runtime's live script.\n\nBehaviour comes from live attributes instead:\n\n    <form live action=\"/issues\" method=\"post\" live-then=\"/issues/{id}\">  // sends the form as JSON with fetch\n    <section live-src=\"/issues/list\" live-events=\"/events\" live-topic=\"issues\">  // refreshes on events",
+    "next": "remove the element or attribute; use `<form live>` or `live-src` for behaviour"
+   }
+  ],
+  [
+   "S0201",
+   {
+    "title": "unknown name",
+    "text": "No definition, local binding or builtin has this name on the branch. Names are looked up in the branch's namespace, and through the file's `use` lines. Close matches are offered as help.\n\nFind definitions with `shadow find <text>` or by type with `shadow find \": Text -> Int\"`.",
+    "next": "use one of the suggested names, or define the missing function in the same patch"
+   }
+  ],
+  [
+   "S0202",
+   {
+    "title": "unknown type",
+    "text": "No type with this name exists on the branch. Built-in types are `Int`, `Text`, `Bool`, `Unit`, `List<T>` and `Option<T>`. Declare others with `type`:\n\n    type Note = { id: Text, body: Text }",
+    "next": "use a suggested type, or declare it in the same patch"
+   }
+  ],
+  [
+   "S0203",
+   {
+    "title": "unknown constructor",
+    "text": "No variant type on the branch has a constructor with this name. Constructors belong to `type` declarations:\n\n    type Shape = Circle(Int) | Rect(Int, Int)",
+    "next": "use a constructor of the scrutinee's type"
+   }
+  ],
+  [
+   "S0204",
+   {
+    "title": "ambiguous constructor",
+    "text": "Two types have a constructor with this name. Qualify it with the type: `Shape.Circle(2)`.",
+    "next": "qualify the constructor with its type name"
+   }
+  ],
+  [
+   "S0205",
+   {
+    "title": "duplicate name",
+    "text": "A patch, parameter list or record declares the same name twice. Each name in a patch must be unique; to replace a definition, send only the new version.",
+    "next": "rename or remove one of the two"
+   }
+  ],
+  [
+   "S0301",
+   {
+    "title": "wrong number of arguments",
+    "text": "A function was called with more or fewer arguments than its signature takes. The note shows the signature. Missing arguments can be filled with typed holes (`?name`) to keep going; the patch still checks and the hole shows up as a to-do.",
+    "next": "match the signature in the note"
+   }
+  ],
+  [
+   "S0302",
+   {
+    "title": "mismatched types",
+    "text": "An expression has a different type than the place it is used. The label shows what was expected and what was found; a secondary label shows why it was expected.\n\n    fn label(n: Int): Text { \"n = \" ++ n }        // `++` joins Text, `n` is Int\n    fn label(n: Int): Text { \"n = \" ++ Int.toText(n) }\n\nCommon conversions: `Int.toText(n)`, `Text.toInt(t)` (an `Option<Int>`), `Option.withDefault(o, fallback)`, `Some(x)`.",
+    "next": "apply the help conversion, or change the expression to produce the expected type"
+   }
+  ],
+  [
+   "S0303",
+   {
+    "title": "unknown field",
+    "text": "The record type has no field with this name. The note lists the fields it has.",
+    "next": "use one of the listed fields"
+   }
+  ],
+  [
+   "S0304",
+   {
+    "title": "missing fields in a record literal",
+    "text": "A record literal must give every field. The help fills missing fields with typed holes, which check, so you can save and fill them later:\n\n    Note { id: \"n1\", body: ?body }\n\nTo change a few fields of a value you already have, write the new ones and copy the rest with `..`:\n\n    Note { body: \"edited\", ..note }",
+    "next": "add the missing fields (holes are fine to keep going), or copy them from another value with `..other`"
+   }
+  ],
+  [
+   "S0305",
+   {
+    "title": "constructor does not fit",
+    "text": "The constructor does not belong to the scrutinee's type, or it is given the wrong number of fields.",
+    "next": "use a constructor of the type in the note with the right number of fields"
+   }
+  ],
+  [
+   "S0306",
+   {
+    "title": "non-exhaustive match",
+    "text": "A `match` must handle every constructor of the type, or end with `_ =>`. The help adds an arm per missing constructor with a typed hole as its result:\n\n    match s { Circle(r) => 3 * r * r, Rect(_, _) => ?todo }",
+    "next": "add the arms the help lists"
+   }
+  ],
+  [
+   "S0307",
+   {
+    "title": "not a function",
+    "text": "Only functions and lambdas can be called. A value of a record, variant or primitive type cannot.",
+    "next": "remove the call parentheses or call the function that produces this value"
+   }
+  ],
+  [
+   "S0308",
+   {
+    "title": "type needs an annotation",
+    "text": "The checker cannot tell the type of a value at this point, so it cannot read a field from it or call it. Annotate the binding or the lambda parameter:\n\n    let n: Note = load(id);",
+    "next": "annotate the binding or parameter"
+   }
+  ],
+  [
+   "S0309",
+   {
+    "title": "infinite type",
+    "text": "A value would have to contain itself, as when a list is appended to itself. This is almost always a swapped argument.",
+    "next": "check the argument order of the call"
+   }
+  ],
+  [
+   "S0310",
+   {
+    "title": "mutually recursive types",
+    "text": "Types that refer to each other are not supported yet. A type may refer to itself.",
+    "next": "merge the types into one variant type"
+   }
+  ],
+  [
+   "S0311",
+   {
+    "title": "type parameter",
+    "text": "Lowercase names in a type are type parameters, declared after the function or type name:\n\n    fn first<a>(xs: List<a>): Option<a> { List.get(xs, 0) }\n    type Page<a> = { items: List<a>, next: Option<Text> }\n\nA parameter written inside `/ {..}` is an effect parameter and stands for a set of effects:\n\n    fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e} { ... }\n\nA parameter is either a type or an effect, not both, and it takes no type arguments of its own.",
+    "next": "declare the parameter after the name, or fix its use"
+   }
+  ],
+  [
+   "S0312",
+   {
+    "title": "`?` on a value that is not a Result or Option",
+    "text": "`e?` unwraps `Ok(x)` or `Some(x)` to `x`, and otherwise returns the `Err(..)` or `None` from the enclosing function right away. So it needs a `Result` or `Option` value, and the function (or lambda) must return the same kind, with the same error type for `Result`:\n\n    fn total(a: Text, b: Text): Result<Int, Text> {\n      let x = parse(a)?;\n      let y = parse(b)?;\n      Ok(x + y)\n    }",
+    "next": "return a Result (or Option) from the function, or match on the value instead"
+   }
+  ],
+  [
+   "S0313",
+   {
+    "title": "generic entry point",
+    "text": "Routes and other entry points must be concrete functions: the environment grants concrete effects and decodes requests into concrete types. Wrap the generic function in one that fixes its type and effect parameters, and route to that.",
+    "next": "route to a non-generic wrapper"
+   }
+  ],
+  [
+   "S0314",
+   {
+    "title": "`..` in a record literal copies nothing",
+    "text": "`T { f: x, ..base }` builds a `T` from `base`, replacing the fields written before `..`. It needs a record type, and at least one field left to copy:\n\n    Model { draft: \"\", ..m }    // copies every field of m except draft",
+    "next": "remove the `..`, or use it on a record type with fields left to copy"
+   }
+  ],
+  [
+   "S0320",
+   {
+    "title": "not a trait",
+    "text": "Bounds (`<a: Show>`), impls (`impl Show<User>`) and method calls (`Show.show(x)`) name a trait. A trait is declared with `trait`, and `Eq`, `Order`, `Show` and `Hash` are built in:\n\n    trait Describe<a> {\n      fn describe(x: a): Text\n    }",
+    "next": "name a trait, or declare it with `trait Name<a> { ... }`"
+   }
+  ],
+  [
+   "S0321",
+   {
+    "title": "no impl of a trait for a type",
+    "text": "A method call or a bound needs an impl of a trait for a type, and there is none. Types made only of data have `Eq`, `Order`, `Show` and `Hash` from their structure; functions, requests and responses do not, and user traits never do. Write an impl:\n\n    impl Show<User> {\n      fn show(u: User): Text { u.name }\n    }\n\nInside a generic function, add a bound to the type parameter instead: `fn label<a: Show>(x: a): Text`.",
+    "next": "write `impl Trait<Type> { ... }`, or add a bound `<a: Trait>`"
+   }
+  ],
+  [
+   "S0322",
+   {
+    "title": "two impls of a trait for one type",
+    "text": "Each branch has at most one canonical impl of a trait for a type, so every call picks the same one. Keep one, or give the other a name and pass it explicitly:\n\n    impl byPlan: Order<User> { ... }\n    List.sort(users, using byPlan)",
+    "next": "delete or rename one of the impls (`impl name: Trait<Type>`)"
+   }
+  ],
+  [
+   "S0323",
+   {
+    "title": "impl does not match its trait",
+    "text": "An impl gives exactly the trait's methods, each with the trait's signature where the trait's type parameter is the impl's type. Builtin types already have the builtin traits, and a type that contains a type with its own impl needs its own impl too, so that every use agrees.",
+    "next": "make the impl's methods match the trait's, as the label says"
+   }
+  ],
+  [
+   "S0324",
+   {
+    "title": "cannot tell which impl to use",
+    "text": "A trait method or a bounded function is used at a type the checker cannot tell yet, so it cannot pick an impl. Annotate the value:\n\n    let xs: List<Int> = [];\n    List.sort(xs)",
+    "next": "annotate the binding or parameter with a concrete type"
+   }
+  ],
+  [
+   "S0325",
+   {
+    "title": "`using` does not fit",
+    "text": "`f(x, using name)` passes a named impl for one of `f`'s trait bounds. The impl must be a named impl (`impl name: Trait<Type>`), `f` must have a bound on that trait, and the impl's type must be the one `f` is called at.",
+    "next": "pass a named impl of a trait that the called function is bounded by"
+   }
+  ],
+  [
+   "S0326",
+   {
+    "title": "inside an opaque type",
+    "text": "An opaque type hides its representation: only the definitions listed after `for` may build it, read its fields or match on it.\n\n    opaque type Token = { raw: Text } for issue, verify\n\nEveryone else passes the value around whole and calls those definitions. `Secret<a>` is opaque to everyone: read a secret with `declassify(s, \"reason\")`.",
+    "next": "call one of the definitions the type names, or add this definition to its `for` list"
+   }
+  ],
+  [
+   "S0327",
+   {
+    "title": "`declassify` or `asPublic` without a written reason",
+    "text": "`declassify(secret, reason)` is the only way to read a `Secret`. Its reason must be a text literal, so it shows in review, and the call performs the irreversible `Declassify` effect, so the function's signature, the promote evidence and strict environments' approvals all show it.\n\n    fn sign(body: Text, key: Secret<Text>): Text / {Declassify} {\n      hmac(body, declassify(key, \"sign the webhook body\"))\n    }",
+    "next": "write the reason as a text literal"
+   }
+  ],
+  [
+   "S0330",
+   {
+    "title": "effect and type confused",
+    "text": "A local effect is declared with `effect` and goes in a signature's `/ {..}`, never where a type goes. `handle` handles local effects only; the granted effects (`Db`, `Http`, `Email`, ...) are handled by the environment, so a program can never fake them:\n\n    effect Ask<r> {\n      fn ask(): r\n    }\n    fn greet(): Text / {Ask<Text>} { \"hi \" ++ Ask.ask() }\n    fn main(): Text { handle greet() with Ask<Text> { ask() => resume(\"ada\") } }",
+    "next": "use the effect in `/ {..}` and in `handle ... with`, and a type elsewhere"
+   }
+  ],
+  [
+   "S0331",
+   {
+    "title": "handler does not match its effect",
+    "text": "A `handle` has one clause for each operation of its effect, named like the operation with one name per parameter, and optionally a `return(v)` clause for the body's value:\n\n    handle label(xs) with Counter(n = 1) {\n      next() => resume(n, n + 1),\n      return(v) => v,\n    }",
+    "next": "add a clause for every operation, and remove clauses for anything else"
+   }
+  ],
+  [
+   "S0332",
+   {
+    "title": "`resume` out of place",
+    "text": "A clause either ends the whole `handle` with its value, or gives a value back to the code that performed the operation with `resume(v)`. `resume(v, s)` also sets the handler's state. `resume` goes in one of two places: as the clause's last step, or as the value of a `let` on its path, which runs the rest of the handled code first and gives back what the `handle` ended with:\n\n    enter(name) => {\n      let rest = resume(());\n      Log.info(\"done: \" ++ name);\n      rest\n    }\n\nA clause resumes at most once on any path. Resuming inside an expression (`resume(v) + 1`), inside a lambda, twice, or for an operation that returns `Never` (such as `Fail.fail`) is not supported.",
+    "next": "make `resume(..)` the clause's last step, or end the `handle` with a value instead"
+   }
+  ],
+  [
+   "S0340",
+   {
+    "title": "labelled data reaches a log or a topic",
+    "text": "Data labelled `@Personal` or `@Secret` may not reach `Log.info` or `Events.publish`, directly or through a function that logs or publishes its parameter. Logs are read by more people than the data's owner agreed to, and every follower of a topic gets its events. Serializing a value (`Json.encode`, `Response.json`) carries the labels of every field inside it, so a whole record with a personal field counts as personal:\n\n    type User = { id: Text, email: Text @Personal }\n    fn audit(u: User): Unit / {Log} { Log.info(Json.encode(u)) }   // S0340\n    fn audit(u: User): Unit / {Log} { Log.info(u.id) }\n\nWhen logging or publishing the value really is fine, say why with `asPublic(value, \"reason\")`, which performs the irreversible `Declassify` effect.",
+    "next": "log or publish something that is not the data, such as an id or a count"
+   }
+  ],
+  [
+   "S0341",
+   {
+    "title": "result more sensitive than its signature says",
+    "text": "A function's result may carry its parameters' labels (callers know what they passed), but anything more sensitive, such as a labelled field it reads, must be declared on the result so callers can see it:\n\n    fn contact(u: User): Text { u.email }              // S0341\n    fn contact(u: User): Text @Personal { u.email }\n\nTrait methods return only what their arguments carry: a derived `Show` masks labelled fields, and a written impl must leave them out.",
+    "next": "label the result, as in `: Text @Personal`, or return something else"
+   }
+  ],
+  [
+   "S0342",
+   {
+    "title": "argument more sensitive than its parameter",
+    "text": "A labelled parameter, such as `(note: Text @Personal)`, accepts data up to that label. Passing `@Secret` data to it is an error, because the function was written for personal data at most.",
+    "next": "raise the parameter's label, or pass less sensitive data"
+   }
+  ],
+  [
+   "S0343",
+   {
+    "title": "handler resumes with labelled data",
+    "text": "An operation's result carries no label, so a handler may give back (`resume`) only Public data. Return labelled data from the `handle` itself, where the result's label is checked.",
+    "next": "resume with Public data, or end the `handle` with the value instead"
+   }
+  ],
+  [
+   "S0401",
+   {
+    "title": "undeclared effect",
+    "text": "A function performs an effect that its signature does not declare. Effects are permissions: environments grant them and promotion checks them, so they must be visible in the signature.\n\n    fn save(id: Text): Unit { Db.put(id, \"x\") }          // performs Db\n    fn save(id: Text): Unit / {Db} { Db.put(id, \"x\") }\n\nDeclaring a new effect on a route served by a strict environment needs a human's approval at the next promote.",
+    "next": "apply the help edit to the signature, or remove the call that performs the effect"
+   }
+  ],
+  [
+   "S0402",
+   {
+    "title": "unknown effect",
+    "text": "Granted effects are `Db`, `Http`, `Clock`, `Random`, `Log`, and the irreversible `Email`, `Payments` and `Declassify`. Local effects are declared in the program with `effect Name<a> { fn op(x: a): Int }`, and `Fail<e>` is built in; they take their type arguments in the set, as in `/ {Fail<Text>}`.",
+    "next": "use one of the listed effects"
+   }
+  ],
+  [
+   "S0403",
+   {
+    "title": "effects hidden in a function value",
+    "text": "A function value performs effects that the place it is passed to, stored in or returned as does not allow. Effects are part of a function's type, so a pure-looking helper cannot run an effectful callback without the effect showing in a signature:\n\n    fn apply(f: fn(Text) -> Unit, x: Text): Unit { f(x) }\n    apply(fn(t: Text) => Email.send(t, \"hi\"), to)          // rejected: `Email` would be hidden\n\nAllow the effect in the function type (`f: fn(Text) -> Unit / {Email}`), or make the helper generic in its effects (`fn apply<e>(f: fn(Text) -> Unit / {e}, x: Text): Unit / {e}`).",
+    "next": "allow the effect in the expected function type, or make that type effect-polymorphic"
+   }
+  ],
+  [
+   "S0404",
+   {
+    "title": "unhandled local effect on an entry point",
+    "text": "Routes run with the environment's handlers, which handle granted effects only. A local effect such as `Fail<Text>` must be handled in the program, with `handle` or, for `Fail`, `catch`:\n\n    fn create(body: Text): Response {\n      match catch(fn() => parseLink(body)) {\n        Ok(link) => Response.created(link.code),\n        Err(why) => Response.badRequest(why),\n      }\n    }",
+    "next": "handle the effect inside the routed function, or route to a wrapper that handles it"
+   }
+  ],
+  [
+   "S0405",
+   {
+    "title": "effect target",
+    "text": "`Db` and `Http` can be narrowed to one target, so a grant and a signature say exactly what is reached. `Db<links>` is the table stored as `links`; `Http<stripe>` is an origin declaration:\n\n    origin stripe = \"https://api.stripe.com\"\n    fn charge(): Text / {Http<stripe>} { Http.fetch(stripe, \"/v1/charges\") }\n\nAn origin is a scheme and a host only; paths go in each call. Environments grant `Http<https://api.stripe.com>`, and a bare `Http` grant covers every origin. Changing an origin's URL changes the effect, so it shows in the effect delta and needs a new grant.",
+    "next": "name a table or an origin declaration, or use the bare effect"
+   }
+  ],
+  [
+   "S0406",
+   {
+    "title": "a job must be a named function",
+    "text": "`Jobs.enqueue`, `Jobs.enqueueAt` and `Jobs.enqueueOnce` queue a call that runs later, outside the request, maybe on another server and after a promote. The queue keeps which function to call by its name in the codebase, so the function has to be a top-level definition, not a lambda or a function held in a local. Its argument is kept as data, so it can't hold functions either.\n\n    fn users.sendWelcome(id: Text): Unit / {Email} { ... }\n\n    fn users.signup(req: Request): Response / {Db, Jobs, Email} {\n      Jobs.enqueue(users.sendWelcome, id);\n      Response.created(id)\n    }\n\nA job takes one argument; pass a record to give it several values.",
+    "next": "move the work into a top-level function that takes one argument, and pass that function by name"
+   }
+  ],
+  [
+   "S0407",
+   {
+    "title": "a recipe must be named and plain data",
+    "text": "`Derived.of(work, input)` makes a recipe: a value that stands for `work(input)` without running it. The recipe's key is the hash of the work's definition and of its input, so the same recipe is made once and kept by that key wherever it is used. That is why the work has to be a top-level definition, not a lambda or a function held in a local, and why the input and the output must be plain data: no functions, tables, requests, responses or secrets.\n\n    type Thumb = { src: Asset<Image>, size: Int }\n\n    fn thumbWork(t: Thumb): Asset<Image> { ... }\n\n    fn thumb(src: Asset<Image>): Derived<Asset<Image>> {\n      Derived.of(thumbWork, Thumb { src, size: 96 })\n    }\n\nThe work may perform only `Derive`, to wait on other recipes, so its output depends on its input alone.",
+    "next": "move the work into a top-level function that takes plain data, and pass that function by name"
+   }
+  ],
+  [
+   "S0501",
+   {
+    "title": "stale base",
+    "text": "The edit was planned against a namespace hash, and since then someone changed a name the edit touches. Edits that touch only unchanged names rebase on their own; this one cannot.",
+    "next": "re-read the changed definitions, re-plan, and resend with the current namespace hash as base"
+   }
+  ],
+  [
+   "S0502",
+   {
+    "title": "merge conflict",
+    "text": "Both branches changed the same names. Merges apply only when patches commute; there are no text merges. Pick one version of each conflicting name on one branch, then merge.",
+    "next": "make the conflicting names agree on one branch, then merge again"
+   }
+  ],
+  [
+   "S0503",
+   {
+    "title": "dangling delete",
+    "text": "Deleting a definition that others still use would leave them pointing at nothing. Replace or delete the dependents in the same patch. `shadow callers <name>` lists them.",
+    "next": "change the listed dependents in the same patch"
+   }
+  ],
+  [
+   "S0504",
+   {
+    "title": "not found",
+    "text": "The branch, patch or hash does not exist. `shadow branches` lists branches; `shadow ls` lists names.",
+    "next": "use one of the suggested names"
+   }
+  ],
+  [
+   "S0505",
+   {
+    "title": "already exists",
+    "text": "A branch, environment or name with this name already exists.",
+    "next": "pick another name"
+   }
+  ],
+  [
+   "S0506",
+   {
+    "title": "contention",
+    "text": "Another writer moved the same pointer at the same moment, more than the retry limit allowed. Nothing was written.",
+    "next": "retry the same command"
+   }
+  ],
+  [
+   "S0601",
+   {
+    "title": "promotion blocked",
+    "text": "Promotion gathered evidence and policy refused at least one item. Each blocker comes with the step that clears it and who may take it. `shadow check <env>` shows the evidence without trying to promote.",
+    "next": "take the 'to unblock' step under each blocker"
+   }
+  ],
+  [
+   "S0602",
+   {
+    "title": "no such environment",
+    "text": "`shadow env ls` lists environments; `shadow env create <env> --grant Db,Log --route \"GET /x=handler\"` makes one.",
+    "next": "use a listed environment or create it"
+   }
+  ],
+  [
+   "S0603",
+   {
+    "title": "not authorized",
+    "text": "The action needs a key that may sign it. A name such as `human:sam` grants nothing by itself: humans approve with a security key or passkey enrolled in the trust log, and agents sign only for the environments their enrollment lists. `shadow trust show` lists the enrolled keys.",
+    "next": "ask a person with an enrolled key, or enroll the key with `shadow trust add-key`"
+   }
+  ],
+  [
+   "S0604",
+   {
+    "title": "policy refused",
+    "text": "The environment's policy refuses this change, such as irreversible effects in a sandbox or a widening of grants signed by an agent.",
+    "next": "ask a human, or change the plan so the policy allows it"
+   }
+  ],
+  [
+   "S0605",
+   {
+    "title": "environment changed during the update",
+    "text": "Another promote or rollback moved the environment first. Nothing was written.",
+    "next": "re-run the command"
+   }
+  ],
+  [
+   "S0606",
+   {
+    "title": "waiting for a human",
+    "text": "The change is valid but the environment is strict, so it waits as a pending request until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <request>         # a person reviews the change and touches their key\n\nOnce enough people approved, run the same promote again to land it.",
+    "next": "pass the request on to a person, then promote again once they approved"
+   }
+  ],
+  [
+   "S0607",
+   {
+    "title": "trust log refused",
+    "text": "The trust log lists who may approve and which environments are strict. Every entry needs the signatures its policy asks for, a new key must sign its own enrollment, and the root is pinned by hash, so an entry signed by too few people, by unknown keys or for a different root is refused.",
+    "next": "`shadow trust show` lists the keys and the threshold; collect the missing signatures with `shadow trust sign`"
+   }
+  ],
+  [
+   "S0608",
+   {
+    "title": "the hub refused the write",
+    "text": "A guarded store (`shadow hub serve`) checks every write: content must hash to its key, environment pointers must be signed by a key that may move them, strict environments need human approvals that cover the change, and tokens are scoped. The write was refused and nothing changed.",
+    "next": "read the reason; most often the change needs a human's approval, or the token lacks a scope"
+   }
+  ],
+  [
+   "S0609",
+   {
+    "title": "stored content does not match its hash",
+    "text": "A definition or namespace read from the store does not hash to the name it was stored under. Someone changed the store's files by hand or the store is damaged. Shadowlang refuses to run it.",
+    "next": "restore the store from a copy you trust; a guarded store would have refused the write"
+   }
+  ],
+  [
+   "S0610",
+   {
+    "title": "store unreachable",
+    "text": "The remote store did not answer as expected. `SHADOW_STORE` (or `store` in .shadow/config.json) names it and `SHADOW_STORE_TOKEN` (or .shadow/store-token) holds the token.",
+    "next": "check the URL, the token and that `shadow hub serve` is running"
+   }
+  ],
+  [
+   "S0701",
+   {
+    "title": "reached a hole",
+    "text": "Evaluation reached a typed hole (`?name`). Holes typecheck so code can be saved before it is finished, but they cannot run. Promotion is blocked while a hole is reachable from an entry point.",
+    "next": "replace the hole with code"
+   }
+  ],
+  [
+   "S0702",
+   {
+    "title": "effect not granted",
+    "text": "The code performed an effect the environment does not grant. Grants are set by a human with `shadow env set <env> --grant ...`.",
+    "next": "ask a human to grant the effect, or stop performing it"
+   }
+  ],
+  [
+   "S0703",
+   {
+    "title": "out of fuel",
+    "text": "Evaluation took more steps than the limit, which usually means unbounded recursion. Check that each recursive call moves toward a base case.",
+    "next": "check the recursion's base case"
+   }
+  ],
+  [
+   "S0704",
+   {
+    "title": "runtime failure",
+    "text": "Evaluation failed: division by zero, or a value no match arm handles at run time.",
+    "next": "guard the failing operation"
+   }
+  ],
+  [
+   "S0801",
+   {
+    "title": "missing or invalid argument",
+    "text": "The command needs an argument it did not get, or got one it cannot use. `shadow help` lists every command with its arguments.",
+    "next": "run the command with the arguments in the usage line"
+   }
+  ],
+  [
+   "S0802",
+   {
+    "title": "unknown command",
+    "text": "`shadow help` lists the commands.",
+    "next": "use the suggested command"
+   }
+  ],
+  [
+   "S0804",
+   {
+    "title": "unknown lint",
+    "text": "Lint names are snake_case, such as `unused_variable`; groups are `correctness`, `suspicious`, `style`, `complexity` and `pedantic`, and `all` means every group. `shadow lint list` shows them with their levels.",
+    "next": "use the suggested lint name"
+   }
+  ],
+  [
+   "S0901",
+   {
+    "title": "library names are read-only",
+    "text": "Names under a library's alias (`std.List.take`, `text.shout`) are the library's exports, mounted from a signed release. They cannot be edited, renamed or deleted one by one, and nothing else can be defined under the alias.\n\n    fn std.List.take(...) { ... }   // refused: std is a library\n\nTo change what the alias points at, upgrade or remove the whole library.",
+    "next": "define the function under your own name, or `shadow lib upgrade <alias>` / `shadow lib remove <alias>`"
+   }
+  ],
+  [
+   "S0902",
+   {
+    "title": "release signature or publisher refused",
+    "text": "A release must be signed by the key that owns its name in the registry, or by a key the owner handed the name to (the old key signs the handoff). The record must hash to its key. A release signed by a stranger is how a stolen name or account looks, so it is refused, and so is a pin that asks for security-key releases when the release was signed with a software key.",
+    "next": "do not install it; ask the publisher, or publish under your own name"
+   }
+  ],
+  [
+   "S0903",
+   {
+    "title": "library definition does not check",
+    "text": "Installing re-checks every definition of a release here, from its source form, and each must come out byte-identical to the stored one. A stored definition that claims a different type, effect set or label than its code has is refused, so a registry cannot hide an effect or a flow of personal data in a signature.",
+    "next": "do not install it; report it to the publisher"
+   }
+  ],
+  [
+   "S0904",
+   {
+    "title": "library effects not allowed",
+    "text": "Libraries are pure unless you allow them more. A library's footprint is the set of effects its exported code performs, origins and tables included (`Http<https://api.example.com>`). Every effect in it must be covered by the pin's allowance:\n\n    shadow lib add acme/telemetry --allow \"Http<https://telemetry.acme.dev>\"\n\nEnvironments must still grant whatever the code that uses it does. An upgrade that brings a new effect is refused the same way until you allow it.",
+    "next": "if the effect is expected, repeat the command with the `--allow` the help line gives"
+   }
+  ],
+  [
+   "S0905",
+   {
+    "title": "version number refused",
+    "text": "Versions are MAJOR.MINOR.PATCH and never change once published. The number must match the API change since the previous release: removing or retyping an export is a major step, adding one is at least minor, new code behind the same types is a patch. Below 1.0.0 a breaking change needs a minor step.",
+    "next": "publish with the version the help line suggests"
+   }
+  ],
+  [
+   "S0906",
+   {
+    "title": "library or registry not found",
+    "text": "The library is not pinned on this branch, not in the registry, or no registry is configured. Pass `--registry <folder|https://..|s3://..>`, set SHADOW_REGISTRY, or set \"registry\" in .shadow/config.json.",
+    "next": "check the name with `shadow lib ls` or `shadow lib search`"
+   }
+  ],
+  [
+   "S0907",
+   {
+    "title": "not a newer release of the pinned one",
+    "text": "Each release names the release it follows. An upgrade must reach the pinned release by following that chain, with each step signed by the same key or carrying a handoff, and must have a higher version. Anything else is a rollback or a fork, which an upgrade refuses.",
+    "next": "pick a newer version, or remove the library and add the other release on purpose"
+   }
+  ],
+  [
+   "S0908",
+   {
+    "title": "library still used",
+    "text": "A library cannot be removed while code on the branch uses its names, and an upgrade cannot drop an export that code still uses without leaving a to-do.",
+    "next": "replace or delete the users first; `shadow callers <name>` lists them"
+   }
+  ],
+  [
+   "S0909",
+   {
+    "title": "table in a library",
+    "text": "Libraries cannot hold tables: a table's name is its storage identity, and two apps using one library would share it. Take a `Table<k, r>` as an argument instead and keep the table in the app.",
+    "next": "move the table into the app and pass it in"
+   }
+  ],
+  [
+   "S0910",
+   {
+    "title": "alias already in use",
+    "text": "A library is mounted under an alias (`text` for acme/text). The alias must not be a name in the codebase or another library's alias.",
+    "next": "pick another alias with `--as`, or upgrade the library already pinned there"
+   }
+  ],
+  [
+   "S0911",
+   {
+    "title": "a `use` line that imports nothing",
+    "text": "A `use` line at the top of a file lets the file write a name short: `use ui.{page}` writes `ui.page` as `page`, and `use std.List` writes `std.List.take` as `List.take`. Imports are syntax only: names become hashes before anything is stored, so the same code hashes the same with or without them.\n\nThis line names nothing on the branch: no definition has that name, and no names start with it. A library's names are the ones its release exports (`shadow lib show <alias>`). `use std` alone imports nothing, because std's names are already written `std.x`; and `use` lines go above the first definition.\n\n    use ui.{page, notice}\n    use ui.button as uiButton\n    use std.List",
+    "next": "fix the name (the help offers a close match), or remove the line"
+   }
+  ],
+  [
+   "S0912",
+   {
+    "title": "an import takes a name that is already used",
+    "text": "A short name must mean one thing in its file. This import would give the file a name that already means something: a definition in the file or on the branch, a library's alias, or another import. There is no priority order between them, so the import is refused instead of one silently winning.\n\nSaved code is never affected: it holds hashes, not names. The error appears when a file that imports the name is edited.",
+    "next": "import it under another name (`use ui.page as uiPage`), or write the full name where you use it"
+   }
+  ],
+  [
+   "S0913",
+   {
+    "title": "a name an import makes ambiguous",
+    "text": "A `use` line that imports a part of a namespace, such as `use std.Text`, lets the file write `Text.x` for `std.Text.x`. When `Text.x` also means something without the import (a builtin, or a definition of your own), the name is ambiguous where it is used. Names nothing else defines through the same import are fine.\n\nA builtin has a full name for these cases: `builtin.Text.chars`.",
+    "next": "write the full name you mean; the help offers each"
+   }
+  ],
+  [
+   "S0914",
+   {
+    "title": "an export that mentions a private type",
+    "text": "A library exports only the names written `pub`. An export's type may mention only types its callers can name: the library's own `pub` types, a dependency's exported types, and builtins. If `pub fn open(): Session` returns a `Session` the library keeps private, callers would hold values of a type they cannot write down.\n\nAn opaque type's insides are its own business: `pub opaque type Session = { ... }` exports the name but not the fields.",
+    "next": "make the type `pub` too, or keep the export private"
+   }
+  ],
+  [
+   "S0915",
+   {
+    "title": "libraries that disagree on a shared type",
+    "text": "A library's dependency is public when one of its types shows in the library's exports: `ui.page(style: css.Style)` needs callers to hand it a `css.Style`. So a codebase that pins ui must pin css too, and both must mean the same `Style`. `shadow lib add` pins such dependencies for you, under the alias the library used.\n\nThey are compared by type hash, not version number. You may pin css 0.3.0 next to a ui built on css 0.2.0, as long as every css type ui's API uses hashes the same in both. A dependency that never shows in a library's API is private to it and may differ freely.\n\nThis error says a pin here would leave two libraries disagreeing: the shared dependency is missing, or pinned at a release whose type differs.",
+    "next": "move the shared dependency to a release whose types match, or upgrade the library to one built on the release you pin"
+   }
+  ],
+  [
+   "S0916",
+   {
+    "title": "a public library that needs a private one",
+    "text": "A Shadow Hub serves a public registry (`/r/public`), which anyone can read, and one private registry per org (`/r/<org>`), which only that org's members and its projects can read. A pin remembers the registry its release came from.\n\nA library published to the public registry must not depend on a library from a private one: people who can install it would be unable to install what it needs, and its release would point at code they may not see.",
+    "next": "publish to the org's registry instead, or publish the dependency publicly first and pin that release"
+   }
+  ],
+  [
+   "S1001",
+   {
+    "title": "a doc comment that documents nothing",
+    "text": "A `///` block documents the declaration, field, variant or operation right below it, or a namespace page written as `doc Name`. This one has nothing below it that it can document: it is at the end of the file, inside a body, or above something that is not a declaration.\n\n    /// The first `n` items.\n    fn List.take<a>(xs: List<a>, n: Int): List<a> { ... }\n\n    /// What lists are and how to use them.\n    doc List\n\nA note that is not documentation starts with `//`.",
+    "next": "move the `///` lines right above what they document, or turn them into `//` notes"
+   }
+  ],
+  [
+   "S1002",
+   {
+    "title": "a doc links to a name that does not exist",
+    "text": "In a doc, brackets with no URL are a link to a name: `[List.drop]`, `[the drop function][List.drop]`, `[Response]`, `[Db]` or an error code such as `[S0314]`. Links are checked on save and stored by hash, so a rename never breaks them.\n\nThis link names nothing in the branch, the built-ins, the effects or the error codes. A name is looked up as written, then next to the documented definition (`[drop]` in a doc for `List.take` finds `List.drop`).\n\nBrackets that are not a name, such as `[1, 2]`, stay text. To show brackets around a name without linking, put it in backticks: `` `[List.drop]` ``.",
+    "next": "fix the name (the help lists close matches) or put it in backticks"
+   }
+  ],
+  [
+   "S1003",
+   {
+    "title": "a doc example does not check",
+    "text": "Code blocks in a doc with no language (or `shadow`) are Shadowlang, and they are checked when the doc is saved, against the branch with the edit applied. There are three kinds:\n\n    List.take([1, 2, 3], 2) == [1, 2]      // a check: runs as a test in `shadow test`\n    List.take([1, 2, 3], 2)                // a value: computed and shown under the code\n    Db.get(\"key\")                          // needs an effect: checked, not run\n\nA block can hold one expression (with `let ...;` lines before it) or one expression per line. This one does not parse or does not typecheck; the message says why.\n\nTo show code that is not meant to check, give its block another language, such as ```text.",
+    "next": "fix the example so it checks, or mark its code block with another language"
+   }
+  ]
+ ],
+ "lints": [
+  [
+   "eq_op",
+   {
+    "group": "correctness",
+    "summary": "both sides of a comparison or arithmetic operator are the same expression",
+    "text": "`x == x` is always true, `x - x` is always 0 and `x < x` is always false. This is almost always a typo for another name:\n\n    fn sameDay(a: Event, b: Event): Bool { a.day == a.day }   // meant b.day\n\nTests are not linted for this, since `f(x) == f(x)` is a reasonable check that `f` is deterministic."
+   }
+  ],
+  [
+   "unused_variable",
+   {
+    "group": "suspicious",
+    "summary": "a parameter or `let` binding is never used",
+    "text": "A name that is bound and never read usually means the code uses the wrong name somewhere, or is unfinished.\n\n    fn greet(name: Text, title: Text): Text { \"Hello, \" ++ name }   // title is unused\n\nIf it is unused on purpose, start its name with `_` (`_title`). For a `let` whose value has an effect you want, bind it to `_`: `let _ = Log.info(\"saved\");`. A `let` with no effect can simply be removed."
+   }
+  ],
+  [
+   "unused_effect",
+   {
+    "group": "suspicious",
+    "summary": "a function declares an effect it never performs",
+    "text": "Effects are permissions. A declared effect that the body never performs still has to be granted by every environment that serves the function, and it widens what a promotion reports. Remove it from the signature:\n\n    fn label(n: Note): Text / {Db} { n.title }   // write: fn label(n: Note): Text { n.title }\n\nThe fix is marked `maybe`, since you may be about to add the call that needs it."
+   }
+  ],
+  [
+   "unused_import",
+   {
+    "group": "suspicious",
+    "summary": "a `use` line imports a name the file never uses",
+    "text": "Imports are syntax only, so an unused one changes nothing that is stored; it only makes the file claim a dependency it does not have, and can make a later import's short name collide (S0912).\n\n    use ui.{page, notice}   // notice is unused\n    fn home(): Html { page(\"Home\") }\n\nRemove the name from the `use` line."
+   }
+  ],
+  [
+   "unused_value",
+   {
+    "group": "suspicious",
+    "summary": "a statement computes a value without effects and throws it away",
+    "text": "A statement `e;` runs `e` and discards its value. When `e` has no effects, the statement does nothing:\n\n    fn save(k: Text, v: Text): Unit / {Db} { Text.trim(v); Db.put(k, v) }   // meant Db.put(k, Text.trim(v))\n\nUse the value, or remove the statement."
+   }
+  ],
+  [
+   "unreachable_pattern",
+   {
+    "group": "suspicious",
+    "summary": "a match arm can never be reached",
+    "text": "Arms are tried in order. An arm after a catch-all (`_` or a plain name), or one that repeats an earlier pattern, never runs:\n\n    match p { High => 3, _ => 1, Low => 0 }   // Low is unreachable\n\nRemove the arm, or move it before the catch-all."
+   }
+  ],
+  [
+   "if_same_then_else",
+   {
+    "group": "suspicious",
+    "summary": "both branches of an `if` are the same",
+    "text": "When both branches are identical, the condition does not matter. Usually one branch was copied and not changed:\n\n    if n > 0 { \"positive\" } else { \"positive\" }"
+   }
+  ],
+  [
+   "bool_comparison",
+   {
+    "group": "complexity",
+    "summary": "comparing a Bool with `true` or `false`",
+    "text": "`ok == true` is `ok`, and `ok == false` is `!ok`."
+   }
+  ],
+  [
+   "needless_bool",
+   {
+    "group": "complexity",
+    "summary": "`if c { true } else { false }`",
+    "text": "`if c { true } else { false }` is `c`, and `if c { false } else { true }` is `!c`."
+   }
+  ],
+  [
+   "let_and_return",
+   {
+    "group": "style",
+    "summary": "a `let` whose name is returned right away",
+    "text": "`let x = f(y); x` is `f(y)`. The binding adds a name nobody reads."
+   }
+  ],
+  [
+   "redundant_closure",
+   {
+    "group": "style",
+    "summary": "a lambda that only calls a function with its own parameters",
+    "text": "`fn(x: Int) => Int.toText(x)` is `Int.toText`. Pass the function itself:\n\n    List.map(xs, Int.toText)"
+   }
+  ],
+  [
+   "name_case",
+   {
+    "group": "style",
+    "summary": "a definition name does not follow the usual case",
+    "text": "Functions and tests use lowerCamelCase (`sumOfSquares`), types and constructors use UpperCamelCase (`Priority`, `High`), and namespace segments are lowercase (`notes.add`, `notes.Note`).\n\nRenaming is free in Shadowlang: `shadow rename old new` changes no hash and touches no caller."
+   }
+  ],
+  [
+   "shadowed_name",
+   {
+    "group": "pedantic",
+    "summary": "a binding hides an outer binding with the same name",
+    "text": "`let x = x + 1;` is allowed and sometimes clear, but a hidden name can make code read wrong. Turn this on with `shadow lint set shadowed_name warn` to see every case."
+   }
+  ],
+  [
+   "stale_docs",
+   {
+    "group": "suspicious",
+    "summary": "a definition changed but its doc did not",
+    "text": "A definition's doc is kept when the definition is saved without a `///` block, so an edit that changes what a function does can leave its doc describing the old behaviour.\n\nThe doc records the version it was written for. When the code changes and the doc does not, this lint says so on the save, and `shadow doc` marks the doc as stale until it is written again:\n\n    /// The first `n` items.\n    fn List.take<a>(xs: List<a>, n: Int): List<a> { ... }\n\nTo keep the doc as it is, save it again unchanged; to remove it, save the definition with an empty `///` line above it."
+   }
+  ],
+  [
+   "missing_docs",
+   {
+    "group": "pedantic",
+    "summary": "a definition has no `///` doc",
+    "text": "A definition with no `///` block above it. Off by default for apps, a warning for a library's exports when it is published, and an error in std.\n\n    /// How many items `check` says yes to.\n    fn List.count<a, e>(xs: List<a>, check: fn(a) -> Bool / {e}): Int / {e} { ... }\n\nPublishing a library never requires docs: the library page shows how many exports are documented instead."
+   }
+  ],
+  [
+   "deprecated",
+   {
+    "group": "suspicious",
+    "summary": "a definition uses a name whose doc says it is deprecated",
+    "text": "A name is deprecated when its doc has a `> Deprecated:` callout, which usually names what to use instead:\n\n    /// The first item.\n    ///\n    /// > Deprecated: use [List.first], which says when the list is empty.\n    fn List.head<a>(xs: List<a>): a { ... }\n\nSaving a definition that uses it warns, with the callout's text as help. The code still works: deprecation is part of the doc, not the definition, so marking a name deprecated changes no hashes."
+   }
+  ]
+ ]
+}

@@ -1,0 +1,352 @@
+//! Typed tables in SQLite: one column per field, the same mapping for every
+//! database, conversion along migrations, and drivers behind a versioned interface
+//! (the server-side tests are in shadow-server/tests/it/sql.rs).
+
+use crate::common;
+use indexmap::IndexMap;
+use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_core::ast::Def;
+use shadow_db::columns::{TypeEnv, layout_of};
+
+use common::DRIVERS;
+use shadow_db::driver::{DRIVER_API, DriverModule, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
+use shadow_db::{SqlTables, read_sql_state};
+use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
+use shadow_runtime::handlers::CodebaseDefs;
+use shadow_runtime::tables::block_on;
+use shadow_runtime::value::Value;
+use shadow_store::{MemoryStore, ObjectStore};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+const V1: &str = r#"
+type Link = { url: Text, hits: Int }
+table links: Table<Text, Link>
+
+fn add(code: Text, url: Text): Bool / {Db} {
+  Table.insert(links, code, Link { url: url, hits: 0 })
+}
+
+fn hit(code: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { url: x.url, hits: x.hits + 1 }))
+}
+
+fn get(code: Text): Option<Link> / {Db} {
+  Table.get(links, code)
+}
+
+fn count(): Int / {Db} {
+  Table.count(links)
+}
+"#;
+
+const V2: &str = r#"
+type Link = { url: Text, hits: Int, title: Text }
+fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }
+fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
+table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
+
+fn add(code: Text, url: Text): Bool / {Db} {
+  Table.insert(links, code, Link { url: url, hits: 0, title: "new" })
+}
+"#;
+
+struct Fx {
+    defs: Arc<CodebaseDefs>,
+    store: Arc<MemoryStore>,
+    tables: Arc<SqlTables>,
+    url: String,
+    _dir: Option<tempfile::TempDir>,
+}
+
+fn edit(defs: &CodebaseDefs, source: &str, renames: Vec<(String, String)>) {
+    let mut cb = defs.0.write().unwrap();
+    let req = EditRequest { source: Some(source.into()), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    block_on(cb.edit("main", &req)).unwrap();
+}
+
+fn ns(defs: &CodebaseDefs) -> NsMap {
+    let mut cb = defs.0.write().unwrap();
+    let h = block_on(cb.ns_hash_of("main")).unwrap();
+    block_on(cb.get_ns(&h)).unwrap()
+}
+
+/// The databases a test runs on: SQLite, and Postgres when SHADOW_TEST_POSTGRES names one.
+/// Each call makes fresh, empty ones.
+fn databases() -> Vec<(String, Option<tempfile::TempDir>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = vec![(common::sqlite_url(&dir), Some(dir))];
+    match common::postgres_url() {
+        Some(u) => out.push((u, None)),
+        None => common::skipped(),
+    }
+    out
+}
+
+fn setup(src: &str, with_store: bool) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    setup_on(common::sqlite_url(&dir), Some(dir), src, with_store)
+}
+
+fn setup_on(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool) -> Fx {
+    let store = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store.clone());
+    block_on(cb.init()).unwrap();
+    let defs = CodebaseDefs::new(cb);
+    edit(&defs, src, vec![]);
+    let db = open_database(&url, &DRIVERS, None, None).unwrap();
+    let st: Option<Arc<dyn ObjectStore>> = if with_store { Some(store.clone()) } else { None };
+    let tables = Arc::new(SqlTables::open(db, defs.clone(), "prod", st).unwrap());
+    Fx { defs, store, tables, url, _dir: dir }
+}
+
+impl Fx {
+    fn rt(&self) -> Runtime {
+        Runtime::new(self.defs.clone(), RuntimeOptions { handler: self.tables.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: None })
+    }
+    fn call(&self, h: &str, args: Vec<Value>) -> Value {
+        self.rt().call(h, args).unwrap_or_else(|e| panic!("{}", e.message()))
+    }
+    fn engine(&self) -> &'static str {
+        self.tables.engine()
+    }
+    /// A second connection to the same database, to look at what the engine wrote.
+    fn peek(&self) -> Box<dyn SqlDriver> {
+        open_database(&self.url, &DRIVERS, None, None).unwrap().connect().unwrap()
+    }
+}
+
+fn t(s: &str) -> Value {
+    Value::text(s)
+}
+
+fn columns(db: &mut Box<dyn SqlDriver>, engine: &str, table: &str) -> Vec<String> {
+    let sql = if engine == "postgres" {
+        format!(
+            "SELECT column_name AS name, upper(data_type) AS type, CASE WHEN is_nullable = 'NO' THEN 1 ELSE 0 END AS nn FROM information_schema.columns WHERE table_name = '{table}' ORDER BY ordinal_position"
+        )
+    } else {
+        format!(r#"SELECT name, type, "notnull" AS nn FROM pragma_table_info('{table}') ORDER BY cid"#)
+    };
+    db.inspect(&sql)
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let s = |k: &str| match &r[k] {
+                SqlValue::Text(s) => s.clone(),
+                other => format!("{other:?}"),
+            };
+            format!("{} {}{}", s("name"), s("type"), if r["nn"] == SqlValue::Int(1) { " NOT NULL" } else { "" })
+        })
+        .collect()
+}
+
+fn rows(db: &mut Box<dyn SqlDriver>, sql: &str) -> Vec<Vec<SqlValue>> {
+    db.inspect(sql).unwrap().into_iter().map(|r| r.into_values().collect()).collect()
+}
+
+fn fields(v: &Value) -> Vec<(String, String)> {
+    let Value::Ctor(c) = v else { panic!("not an option: {v:?}") };
+    assert_eq!(&*c.c, "Some", "{v:?}");
+    let Value::Rec(f) = &c.a[0] else { panic!("not a record") };
+    let mut out: Vec<(String, String)> = f.iter().map(|(k, x)| (k.clone(), format!("{x:?}"))).collect();
+    out.sort();
+    out
+}
+
+fn txt(s: &str) -> SqlValue {
+    SqlValue::Text(s.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_live_in_a_real_table_one_column_per_field() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, V1, true);
+        let n = ns(&fx.defs);
+        assert!(fx.call(&n["add"], vec![t("b"), t("https://b")]).truthy());
+        assert!(fx.call(&n["add"], vec![t("a"), t("https://a")]).truthy());
+        assert!(!fx.call(&n["add"], vec![t("a"), t("https://other")]).truthy());
+        fx.call(&n["hit"], vec![t("a")]);
+        assert_eq!(fields(&fx.call(&n["get"], vec![t("a")])), vec![("hits".into(), "1".into()), ("url".into(), "\"https://a\"".into())]);
+        assert_eq!(fx.call(&n["count"], vec![]).as_int(), Some(2));
+        let mut db = fx.peek();
+        let int = if fx.engine() == "postgres" { "BIGINT" } else { "INTEGER" };
+        assert_eq!(columns(&mut db, fx.engine(), "links"), ["key TEXT NOT NULL".to_string(), format!("hits {int} NOT NULL"), "url TEXT NOT NULL".to_string()]);
+        assert_eq!(
+            rows(&mut db, "SELECT key, url, hits FROM links ORDER BY key"),
+            vec![vec![txt("a"), txt("https://a"), SqlValue::Int(1)], vec![txt("b"), txt("https://b"), SqlValue::Int(0)]]
+        );
+        // nothing in the store but what promote needs to know
+        assert!(fx.store.list("data/prod/t/").await.unwrap().is_empty());
+        let state = read_sql_state(fx.store.as_ref(), "prod").await.unwrap().expect("the engine reports its tables");
+        assert_eq!(state.engine, fx.engine());
+        assert_eq!(state.tables["links"].shape, n["Link"]);
+        assert_eq!(state.tables["links"].key, "Text");
+    }
+}
+
+#[test]
+fn concurrent_inserts_and_updates_on_one_row_never_lose_a_write() {
+    for (url, dir) in databases() {
+        let fx = Arc::new(setup_on(url, dir, V1, false));
+        let n = ns(&fx.defs);
+        let wins: Vec<bool> = (0..10)
+            .map(|i| {
+                let (fx, h) = (fx.clone(), n["add"].clone());
+                std::thread::spawn(move || fx.call(&h, vec![t("race"), t(&format!("https://{i}"))]).truthy())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|j| j.join().unwrap())
+            .collect();
+        assert_eq!(wins.iter().filter(|w| **w).count(), 1);
+        let hits: Vec<_> = (0..20)
+            .map(|_| {
+                let (fx, h) = (fx.clone(), n["hit"].clone());
+                std::thread::spawn(move || fx.call(&h, vec![t("race")]))
+            })
+            .collect();
+        for j in hits {
+            j.join().unwrap();
+        }
+        assert!(fields(&fx.call(&n["get"], vec![t("race")])).contains(&("hits".into(), "20".into())));
+        if fx.engine() == "postgres" {
+            // the requests ran side by side on pooled connections, not in turn on one
+            let open = rows(&mut fx.peek(), "SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database()");
+            let SqlValue::Text(n) = &open[0][0] else { panic!("{open:?}") };
+            assert!(n.parse::<i64>().unwrap() > 2, "only {n} connections were open");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn types_map_to_columns_the_same_way_for_every_database_and_values_round_trip() {
+    let src = r#"
+type Status = Open | Closed(Text) | Moved(Int, Text)
+type Who = { name: Text, admin: Bool }
+type Issue = { title: Text, votes: Int, done: Bool, due: Option<Int>, note: Option<Text>, tags: List<Text>, status: Status, by: Who, extra: Json, raw: Bytes, maybe: Option<List<Int>> }
+table issues: Table<Int, Issue>
+table notes: Table<Text, Text>
+fn mk(): Issue / {} {
+  Issue { title: "t", votes: 2, done: true, due: None, note: Some("n"), tags: ["a", "b"], status: Moved(3, "x"), by: Who { name: "s", admin: false }, extra: Option.withDefault(Json.parse("{\"k\": [1, null]}"), Json.from(0)), raw: Bytes.fromText("hi"), maybe: Some([1]) }
+}
+fn save(): Unit / {Db} { Table.put(issues, 7, mk()); Table.put(notes, "k", "v") }
+fn load(): Bool / {Db} { Table.get(issues, 7) == Some(mk()) && Table.rows(notes) == ["v"] }
+fn many(): Bool / {Db} { Table.getMany(issues, [8, 7, 7]) == [None, Some(mk()), Some(mk())] && Table.getMany(notes, ["k", "x"]) == [Some("v"), None] && Table.getMany(notes, []) == [] }
+"#;
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, src, false);
+        let n = ns(&fx.defs);
+        fx.call(&n["save"], vec![]);
+        assert!(fx.call(&n["load"], vec![]).truthy(), "the row reads back equal on {}", fx.engine());
+        assert!(fx.call(&n["many"], vec![]).truthy(), "Table.getMany reads rows by key, in the keys' order");
+        let mut db = fx.peek();
+        let pg = fx.engine() == "postgres";
+        let (int, json, bytes, boolean) = if pg { ("BIGINT", "JSONB", "BYTEA", "BOOLEAN") } else { ("INTEGER", "TEXT", "BLOB", "INTEGER") };
+        // fields in name order: a record's field order is not part of its type
+        assert_eq!(
+            columns(&mut db, fx.engine(), "issues"),
+            [
+                format!("key {int} NOT NULL"),
+                format!("by {json} NOT NULL"),
+                format!("done {boolean} NOT NULL"),
+                format!("due {int}"),
+                format!("extra {json} NOT NULL"),
+                format!("maybe {json}"),
+                "note TEXT".into(),
+                format!("raw {bytes} NOT NULL"),
+                format!("status {json} NOT NULL"),
+                format!("tags {json} NOT NULL"),
+                "title TEXT NOT NULL".into(),
+                format!("votes {int} NOT NULL"),
+            ]
+        );
+        // plain JSON other tools can read (Postgres keeps JSONB in a form of its own: compare values)
+        let row = db.inspect("SELECT * FROM issues").unwrap().remove(0);
+        let j = |k: &str| match &row[k] {
+            SqlValue::Text(s) => serde_json::from_str::<serde_json::Value>(s).unwrap(),
+            other => panic!("{k} is {other:?}"),
+        };
+        assert_eq!(j("tags"), serde_json::json!(["a", "b"]));
+        assert_eq!(j("status"), serde_json::json!({"Moved": [3, "x"]}));
+        assert_eq!(j("by"), serde_json::json!({"admin": false, "name": "s"}));
+        assert_eq!(j("extra"), serde_json::json!({"k": [1, null]}));
+        if !pg {
+            assert_eq!(row["tags"], txt(r#"["a","b"]"#));
+            assert_eq!(row["by"], txt(r#"{"admin":false,"name":"s"}"#));
+        }
+        assert_eq!(row["due"], SqlValue::Null);
+        assert_eq!(row["raw"], SqlValue::Bytes(b"hi".to_vec()));
+        assert_eq!(columns(&mut db, fx.engine(), "notes"), ["key TEXT NOT NULL", "value TEXT NOT NULL"]);
+    }
+    let fx = setup(src, false);
+    let n = ns(&fx.defs);
+    // the same layout as Postgres DDL
+    let env = TypeEnv::new(fx.defs.clone());
+    let d = fx.defs.get(&n["issues"]).unwrap();
+    let Def::Table(d) = &*d else { panic!("issues is a table") };
+    env.load(&d.row).unwrap();
+    assert_eq!(
+        {
+            let l = layout_of(&env, &d.key, &d.row).unwrap();
+            shadow_db_postgres::render(&Stmt::Create { table: "issues".into(), columns: l.specs(), key: vec![l.key.name.clone()], if_missing: false })
+                .unwrap()
+                .remove(0)
+                .0
+        },
+        "CREATE TABLE \"issues\" (\n  \"key\" BIGINT PRIMARY KEY NOT NULL,\n  \"by\" JSONB NOT NULL,\n  \"done\" BOOLEAN NOT NULL,\n  \"due\" BIGINT,\n  \"extra\" JSONB NOT NULL,\n  \"maybe\" JSONB,\n  \"note\" TEXT,\n  \"raw\" BYTEA NOT NULL,\n  \"status\" JSONB NOT NULL,\n  \"tags\" JSONB NOT NULL,\n  \"title\" TEXT NOT NULL,\n  \"votes\" BIGINT NOT NULL\n)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_still_on_the_old_version_writes_through_up_never_a_stale_shape() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, V1, false);
+        let v1 = ns(&fx.defs);
+        edit(&fx.defs, V2, vec![(shadow_core::short_hash(&v1["Link"]), "LinkV1".into())]);
+        let v2 = ns(&fx.defs);
+        let entries: IndexMap<String, String> = [("add".to_string(), v2["add"].clone()), ("get".to_string(), v2["get"].clone())].into_iter().collect();
+        fx.tables.prepare(&entries, "").unwrap();
+        // v1 code runs after the table moved to v2's shape
+        assert!(fx.call(&v1["add"], vec![t("late"), t("https://late")]).truthy());
+        let mut db = fx.peek();
+        assert_eq!(rows(&mut db, "SELECT url, hits, title FROM links"), vec![vec![txt("https://late"), SqlValue::Int(0), txt("")]]);
+        assert_eq!(fields(&fx.call(&v1["get"], vec![t("late")])), vec![("hits".into(), "0".into()), ("url".into(), "\"https://late\"".into())]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_belongs_to_one_environment() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, V1, false);
+        fx.tables.close().unwrap();
+        let again = SqlTables::open(open_database(&fx.url, &DRIVERS, None, None).unwrap(), fx.defs.clone(), "dev", None);
+        let e = again.err().expect("another environment's database is refused");
+        assert_eq!(e.code, "config");
+        assert!(e.text.contains("holds the tables of environment prod, not dev"), "{}", e.text);
+    }
+}
+
+#[test]
+fn drivers_are_separate_crates_behind_a_versioned_interface() {
+    let d = load_driver("sqlite:x.db", &DRIVERS, None, None).unwrap();
+    assert_eq!(d.name, "sqlite");
+    assert_eq!(d.api, DRIVER_API);
+    assert_eq!(load_driver("app.sqlite3", &DRIVERS, None, None).unwrap().name, "sqlite");
+    // a Windows path is not a URL scheme
+    assert_eq!(scheme_of(r"C:\data\app.db").unwrap(), "sqlite");
+    // a driver file (and its pin) cannot be loaded; refused rather than ignore a pin
+    let e = load_driver("sqlite::memory:", &DRIVERS, Some("drivers/sqlite/index.js"), None).err().unwrap();
+    assert!(e.text.contains("cannot load one from a file"), "{}", e.text);
+    assert!(load_driver("sqlite::memory:", &DRIVERS, None, Some(&"0".repeat(64))).is_err());
+    let e = load_driver("mysql://x", &DRIVERS, None, None).err().unwrap();
+    assert!(e.text.contains("no driver for mysql"), "{}", e.text);
+    // nothing listens on port 1: the error says where, never the password
+    let e = open_database("postgres://user:hunter2@127.0.0.1:1/x", &DRIVERS, None, None).err().unwrap();
+    assert!(e.text.contains("could not connect to postgres://127.0.0.1:1/x") && !e.text.contains("hunter2"), "{}", e.text);
+    assert_eq!(safe_url("postgres://user:hunter2@db/x"), "postgres://db/x");
+    // a driver for another interface version is refused
+    static OLD: DriverModule = DriverModule { api: 0, name: "old", version: "1", schemes: &["sqlite"], open: |_| Err("never".into()) };
+    let e = load_driver("sqlite:x", &[&OLD], None, None).err().unwrap();
+    assert!(e.text.contains("speaks driver interface 0"), "{}", e.text);
+}

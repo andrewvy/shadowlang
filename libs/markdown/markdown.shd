@@ -1,0 +1,312 @@
+// shadowlang/markdown: Markdown to safe Html.
+//
+// render(text) turns Markdown into Html for issue bodies, comments, project descriptions and
+// library READMEs. It is safe for text from strangers: nothing written can become raw HTML
+// (a <script> in the text shows as those characters, because Html escapes every text), links
+// go through Html's own URL check (a javascript: link goes nowhere), and images show as links
+// rather than loading anything.
+//
+// What it reads (a CommonMark subset, one pass, no surprises):
+//   # to ###### headings, paragraphs (lines join with a space), blank lines between blocks,
+//   - * + bullet lists and 1. numbered lists (an indented line continues the item),
+//   > quotes (which may hold any of this), ``` fenced code with an optional language,
+//   --- *** ___ rules, `code`, **strong**, *emphasis*, [links](https://..), ![images](..).
+// Not read: raw HTML (shown as text), tables, nested lists, reference links, setext headings,
+// backslash escapes, _underscore_ emphasis (so snake_case names stay as written).
+//
+// Load after shadowlang/css is pinned as `css`. Pure: no effects, no tables.
+
+// ---------- blocks ----------
+
+/// A block of a document.
+pub type Block = Heading(Int, Text) | Paragraph(Text) | Bullets(List<Text>) | Numbered(List<Text>) | Code(Text, Text) | Quote(Text) | Rule
+
+type internal.Open = Nothing | InPara(List<Text>) | InBullets(List<Text>) | InNumbered(List<Text>) | InCode(Text, List<Text>) | InQuote(List<Text>)
+
+type internal.Parse = { out: List<Block>, open: internal.Open }
+
+// A carriage return, which a source literal can't spell yet.
+fn internal.cr(): Text { Option.withDefault(Option.andThen(Bytes.fromList([13]), Bytes.toText), "") }
+
+fn internal.close(p: internal.Parse): internal.Parse {
+  let b = match p.open {
+    Nothing => None,
+    InPara(ls) => Some(Paragraph(Text.join(ls, " "))),
+    InBullets(items) => Some(Bullets(items)),
+    InNumbered(items) => Some(Numbered(items)),
+    InCode(lang, ls) => Some(Code(lang, Text.join(ls, "\n"))),
+    InQuote(ls) => Some(Quote(Text.join(ls, "\n"))),
+  };
+  internal.Parse { out: match b { Some(x) => List.append(p.out, x), None => p.out }, open: Nothing }
+}
+
+fn internal.emit(p: internal.Parse, b: Block): internal.Parse {
+  let c = internal.close(p);
+  internal.Parse { ..c, out: List.append(c.out, b) }
+}
+
+fn internal.opening(p: internal.Parse, o: internal.Open): internal.Parse {
+  let c = internal.close(p);
+  internal.Parse { ..c, open: o }
+}
+
+// "## Title" is Some(2, "Title"); "#hashtag" and "####### x" are not headings.
+fn internal.heading(t: Text): Option<std.Pair<Int, Text>> {
+  let hashes = List.fold(Text.chars(t), std.Pair.of(0, true), fn(acc: std.Pair<Int, Bool>, c: Text) => if acc.second && c == "#" { std.Pair.of(acc.first + 1, true) } else { std.Pair.of(acc.first, false) }).first;
+  if hashes >= 1 && hashes <= 6 && (Text.length(t) == hashes || Text.substring(t, hashes, hashes + 1) == " ") {
+    Some(std.Pair.of(hashes, Text.trim(Text.substring(t, hashes, Text.length(t)))))
+  } else { None }
+}
+
+fn internal.isRule(t: Text): Bool {
+  let cs = List.filter(Text.chars(t), fn(c) => c != " ");
+  List.length(cs) >= 3 && std.List.any(["-", "*", "_"], fn(r) => std.List.all(cs, fn(c) => c == r))
+}
+
+// "- item" is Some("item").
+fn internal.bullet(t: Text): Option<Text> {
+  if Text.startsWith(t, "- ") || Text.startsWith(t, "* ") || Text.startsWith(t, "+ ") { Some(Text.trim(Text.substring(t, 2, Text.length(t)))) } else { None }
+}
+
+// "12. item" is Some("item").
+fn internal.numbered(t: Text): Option<Text> {
+  let parts = Text.split(t, ". ");
+  let n = Option.withDefault(std.List.first(parts), "");
+  if List.length(parts) > 1 && n != "" && Text.length(n) <= 9 && Option.isSome(Text.toInt(n)) && !Text.contains(n, "-") && !Text.contains(n, "+") {
+    Some(Text.trim(Text.join(std.List.drop(parts, 1), ". ")))
+  } else { None }
+}
+
+fn internal.quoted(t: Text): Option<Text> {
+  if t == ">" { Some("") } else if Text.startsWith(t, "> ") { Some(Text.substring(t, 2, Text.length(t))) } else if Text.startsWith(t, ">") { Some(Text.substring(t, 1, Text.length(t))) } else { None }
+}
+
+fn internal.appendLast(items: List<Text>, more: Text): List<Text> {
+  let n = List.length(items);
+  List.append(std.List.take(items, n - 1), Option.withDefault(std.List.last(items), "") ++ " " ++ more)
+}
+
+fn internal.line(p: internal.Parse, raw: Text): internal.Parse {
+  let l = if std.Text.endsWith(raw, internal.cr()) { Text.substring(raw, 0, Text.length(raw) - 1) } else { raw };
+  let t = Text.trim(l);
+  let indented = Text.startsWith(l, " ") || Text.startsWith(l, "\t");
+  match p.open {
+    InCode(lang, ls) => if Text.startsWith(t, "```") { internal.close(p) } else { internal.Parse { ..p, open: InCode(lang, List.append(ls, l)) } },
+    _ => if t == "" { internal.close(p) }
+      else if Text.startsWith(t, "```") { internal.opening(p, InCode(Text.trim(Text.substring(t, 3, Text.length(t))), [])) }
+      else if Option.isSome(internal.quoted(t)) {
+        let q = Option.withDefault(internal.quoted(t), "");
+        match p.open { InQuote(ls) => internal.Parse { ..p, open: InQuote(List.append(ls, q)) }, _ => internal.opening(p, InQuote([q])) }
+      }
+      else if Option.isSome(internal.heading(t)) {
+        let h = Option.withDefault(internal.heading(t), std.Pair.of(1, ""));
+        internal.emit(p, Heading(h.first, h.second))
+      }
+      else if internal.isRule(t) { internal.emit(p, Rule) }
+      else if Option.isSome(internal.bullet(t)) {
+        let b = Option.withDefault(internal.bullet(t), "");
+        match p.open { InBullets(items) => internal.Parse { ..p, open: InBullets(List.append(items, b)) }, _ => internal.opening(p, InBullets([b])) }
+      }
+      else if Option.isSome(internal.numbered(t)) {
+        let b = Option.withDefault(internal.numbered(t), "");
+        match p.open { InNumbered(items) => internal.Parse { ..p, open: InNumbered(List.append(items, b)) }, _ => internal.opening(p, InNumbered([b])) }
+      }
+      else {
+        match p.open {
+          InPara(ls) => internal.Parse { ..p, open: InPara(List.append(ls, t)) },
+          InBullets(items) => if indented { internal.Parse { ..p, open: InBullets(internal.appendLast(items, t)) } } else { internal.opening(p, InPara([t])) },
+          InNumbered(items) => if indented { internal.Parse { ..p, open: InNumbered(internal.appendLast(items, t)) } } else { internal.opening(p, InPara([t])) },
+          InQuote(ls) => internal.Parse { ..p, open: InQuote(List.append(ls, t)) },
+          _ => internal.opening(p, InPara([t])),
+        }
+      },
+  }
+}
+
+/// The blocks of a document.
+pub fn blocks(text: Text): List<Block> {
+  internal.close(List.fold(Text.split(text, "\n"), internal.Parse { out: [], open: Nothing }, internal.line)).out
+}
+
+// ---------- inline: code, links, strong, emphasis ----------
+
+/// A run of inline text.
+pub type Span = Plain(Text) | CodeSpan(Text) | Strong(List<Span>) | Emphasis(List<Span>) | Link(List<Span>, Text) | Image(Text, Text)
+
+// Pieces between a delimiter: odd pieces are inside it. With an unmatched delimiter the last
+// one is kept as text.
+fn internal.between(t: Text, delim: Text, inside: fn(Text) -> List<Span>, outside: fn(Text) -> List<Span>): List<Span> {
+  let parts = Text.split(t, delim);
+  let n = List.length(parts);
+  let paired = if n % 2 == 1 { parts } else { List.append(std.List.take(parts, n - 2), Option.withDefault(List.get(parts, n - 2), "") ++ delim ++ Option.withDefault(std.List.last(parts), "")) };
+  std.List.flatMap(std.List.indexed(paired), fn(p) => if p.first % 2 == 1 && p.second != "" { inside(p.second) } else if p.first % 2 == 1 { outside(delim ++ delim) } else { outside(p.second) })
+}
+
+fn internal.emphasis(t: Text): List<Span> {
+  internal.between(t, "*", fn(x) => [Emphasis([Plain(x)])], fn(x) => if x == "" { [] } else { [Plain(x)] })
+}
+
+fn internal.strong(t: Text): List<Span> {
+  internal.between(t, "**", fn(x) => [Strong(internal.emphasis(x))], internal.emphasis)
+}
+
+// "[label](url) rest" after a "[": the link and what follows, or None.
+fn internal.linkAfter(piece: Text): Option<std.Pair<std.Pair<Text, Text>, Text>> {
+  let halves = Text.split(piece, "](");
+  if List.length(halves) < 2 { None } else {
+    let label = Option.withDefault(std.List.first(halves), "");
+    let rest = Text.join(std.List.drop(halves, 1), "](");
+    let urlParts = Text.split(rest, ")");
+    if List.length(urlParts) < 2 || Text.contains(label, "[") { None } else {
+      let url = Text.trim(Option.withDefault(std.List.first(urlParts), ""));
+      if url == "" || Text.contains(url, " ") { None } else { Some(std.Pair.of(std.Pair.of(label, url), Text.join(std.List.drop(urlParts, 1), ")"))) }
+    }
+  }
+}
+
+fn internal.links(t: Text): List<Span> {
+  let pieces = Text.split(t, "[");
+  let first = Option.withDefault(std.List.first(pieces), "");
+  List.concat(internal.strong(internal.stripBang(first, List.length(pieces) > 1)), std.List.flatMap(std.List.indexed(std.List.drop(pieces, 1)), fn(p) => {
+    let before = Option.withDefault(List.get(pieces, p.first), "");
+    let isImage = std.Text.endsWith(before, "!");
+    let isLast = p.first == List.length(pieces) - 2;
+    match internal.linkAfter(p.second) {
+      Some(l) => List.concat(
+        [if isImage { Image(l.first.first, l.first.second) } else { Link(internal.strong(l.first.first), l.first.second) }],
+        internal.strong(internal.stripBang(l.second, !isLast))),
+      None => internal.strong((if isImage { "![" } else { "[" }) ++ internal.stripBang(p.second, !isLast)),
+    }
+  }))
+}
+
+// A "!" right before the next "[" belongs to that image, not to this text.
+fn internal.stripBang(t: Text, beforeAnother: Bool): Text {
+  if beforeAnother && std.Text.endsWith(t, "!") { Text.substring(t, 0, Text.length(t) - 1) } else { t }
+}
+
+/// The inline spans of a text.
+pub fn spans(t: Text): List<Span> {
+  internal.merge(internal.between(t, "`", fn(x) => [CodeSpan(x)], internal.links))
+}
+
+// Plain pieces next to each other become one.
+fn internal.merge(xs: List<Span>): List<Span> {
+  List.fold(xs, [], fn(acc: List<Span>, x: Span) => match x {
+    Plain(b) => match std.List.last(acc) {
+      Some(Plain(a)) => List.append(std.List.take(acc, List.length(acc) - 1), Plain(a ++ b)),
+      _ => List.append(acc, x),
+    },
+    Strong(ys) => List.append(acc, Strong(internal.merge(ys))),
+    Emphasis(ys) => List.append(acc, Emphasis(internal.merge(ys))),
+    Link(ys, u) => List.append(acc, Link(internal.merge(ys), u)),
+    _ => List.append(acc, x),
+  })
+}
+
+// ---------- rendering ----------
+
+/// How to render: shift headings down (2 makes # an <h2>, for a page that has its own <h1>),
+/// and mark links rel="nofollow ugc" (for text from users).
+pub type Options = { headingStart: Int, nofollow: Bool }
+
+/// Headings from <h2>, links marked nofollow: the right choice for text people write.
+pub fn defaults(): Options { Options { headingStart: 2, nofollow: true } }
+
+pub fn span(o: Options, s: Span): Html {
+  match s {
+    Plain(t) => Html.text(t),
+    CodeSpan(t) => <code>{t}</code>,
+    Strong(xs) => <strong>{List.map(xs, fn(x) => span(o, x))}</strong>,
+    Emphasis(xs) => <em>{List.map(xs, fn(x) => span(o, x))}</em>,
+    Link(xs, url) => <a href={url} rel={if o.nofollow { Some("nofollow ugc") } else { None }}>{List.map(xs, fn(x) => span(o, x))}</a>,
+    Image(alt, url) => <a href={url} rel={if o.nofollow { Some("nofollow ugc") } else { None }}>{if alt == "" { "image" } else { alt }}</a>,
+  }
+}
+
+pub fn inline(o: Options, t: Text): Html { <>{List.map(spans(t), fn(x) => span(o, x))}</> }
+
+pub fn block(o: Options, b: Block): Html {
+  match b {
+    Heading(n, t) => {
+      let level = std.Int.clamp(n + o.headingStart - 1, 1, 6);
+      let body = inline(o, t);
+      if level == 1 { <h1>{body}</h1> } else if level == 2 { <h2>{body}</h2> } else if level == 3 { <h3>{body}</h3> }
+      else if level == 4 { <h4>{body}</h4> } else if level == 5 { <h5>{body}</h5> } else { <h6>{body}</h6> }
+    },
+    Paragraph(t) => <p>{inline(o, t)}</p>,
+    Bullets(items) => <ul>{List.map(items, fn(i) => <li>{inline(o, i)}</li>)}</ul>,
+    Numbered(items) => <ol>{List.map(items, fn(i) => <li>{inline(o, i)}</li>)}</ol>,
+    Code(lang, body) => <pre data-lang={if lang == "" { None } else { Some(lang) }}><code>{body}</code></pre>,
+    Quote(inner) => <blockquote>{List.map(blocks(inner), fn(x) => block(o, x))}</blockquote>,
+    Rule => <hr>,
+  }
+}
+
+/// Markdown as Html, with the defaults (headings from `<h2>`, nofollow links), in a `<div>`
+/// with the prose style.
+///
+/// ```
+/// Text.contains(Html.render(markdown.render("Hi <script>")), "&lt;script&gt;") == true
+/// ```
+pub fn render(
+  /// Markdown from anyone: nothing in it can become raw HTML.
+  text: Text,
+): Html { renderWith(defaults(), text) }
+
+/// Markdown as Html with your own options.
+pub fn renderWith(
+  /// Where headings start and whether links are nofollow; start from [markdown.defaults].
+  o: Options,
+  /// The Markdown.
+  text: Text,
+): Html {
+  <div class={styles.prose()}>{List.map(blocks(text), fn(b) => block(o, b))}</div>
+}
+
+/// Spacing for rendered Markdown: paragraphs, lists, quotes and code blocks apart.
+pub fn styles.prose(): css.Style {
+  css.style("prose", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(12)]), css.lineHeight(css.dec(16, 1)), css.breakAnywhere()])
+    |> css.on("& ul, & ol", [css.margin([css.zero()]), css.paddingLeft(css.px(22))])
+    |> css.inside("li + li", [css.marginTop(css.px(4))])
+    |> css.inside("blockquote", [css.margin([css.zero()]), css.padding([css.px(2), css.px(14)]), css.borderLeft(css.px(3), Solid, css.hex("#e4e4e8")), css.color(css.hex("#5c5c66")),
+      css.display(Flex), css.flexDirection(Column), css.gap([css.px(8)])])
+    |> css.inside("hr", [css.border(css.zero(), Solid, css.transparent()), css.borderTop(css.px(1), Solid, css.hex("#e4e4e8")), css.width(css.pct(100))])
+    |> css.inside("pre", [css.overflowX(OverflowAuto)])
+}
+
+/// The classes render(..) uses, to add to a page's stylesheet.
+pub fn sheet(): List<css.Style> { [styles.prose()] }
+
+// ---------- tests ----------
+
+test blocksAreRead {
+  blocks("# Title\n\nOne\ntwo\n\n- a\n- b\n  more\n\n1. x\n2. y\n\n> quote\n> on\n\n---\n```shadow\nfn f() {}\n\n```\nend") == [
+    Heading(1, "Title"), Paragraph("One two"), Bullets(["a", "b more"]), Numbered(["x", "y"]), Quote("quote\non"), Rule, Code("shadow", "fn f() {}\n"), Paragraph("end"),
+  ] &&
+  blocks("#hashtag\n####### seven") == [Paragraph("#hashtag ####### seven")] && blocks("") == []
+}
+
+test inlineSpansAreRead {
+  spans("a `x*y` **b *c* d** and *d* [e](https://e.test) ![f](/f.png)") == [
+    Plain("a "), CodeSpan("x*y"), Plain(" "), Strong([Plain("b "), Emphasis([Plain("c")]), Plain(" d")]), Plain(" and "), Emphasis([Plain("d")]), Plain(" "),
+    Link([Plain("e")], "https://e.test"), Plain(" "), Image("f", "/f.png"),
+  ] &&
+  spans("2 * 3 and [not a link] and snake_case_name") == [Plain("2 * 3 and [not a link] and snake_case_name")]
+}
+
+test nothingWrittenBecomesHtml {
+  let html = Html.render(render("<script>alert(1)</script>\n\n[x](javascript:alert(1)) **<b>**"));
+  !Text.contains(html, "<script>") && Text.contains(html, "&lt;script&gt;") && !Text.contains(html, "javascript:") &&
+  Text.contains(html, "<strong>&lt;b&gt;</strong>") && Text.contains(html, "rel=\"nofollow ugc\"")
+}
+
+test headingsShiftAndCodeKeepsItsText {
+  let html = Html.render(renderWith(Options { headingStart: 1, nofollow: false }, "# A\n### B\n\n```\n<b> & \"q\"\n```"));
+  Text.contains(html, "<h1>A</h1><h3>B</h3>") && Text.contains(html, "<pre><code>&lt;b&gt; &amp; \"q\"</code></pre>") &&
+  Text.contains(Html.render(render("# A")), "<h2>A</h2>") && css.problems(sheet()) == []
+}
+
+test windowsLineEndingsWork {
+  blocks("a" ++ internal.cr() ++ "\nb" ++ internal.cr() ++ "\n" ++ internal.cr() ++ "\n- c" ++ internal.cr()) == [Paragraph("a b"), Bullets(["c"])]
+}

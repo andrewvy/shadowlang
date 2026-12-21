@@ -1,0 +1,202 @@
+//! Typed tables in SQLite behind the Rust server: migrate on swap, rollback through
+//! `down`, a failed migration that changes nothing, and promote checking paths
+//! against what the database holds.
+
+use indexmap::IndexMap;
+use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_core::short_hash;
+use shadow_db::driver::{DriverModule, SqlDriver, SqlValue, open_database};
+use shadow_db::{SqlTables, read_sql_state};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_runtime::eval::{Runtime, RuntimeOptions};
+use shadow_runtime::handlers::CodebaseDefs;
+use shadow_runtime::value::Value;
+use shadow_server::{ServeOptions, Server, serve};
+use shadow_store::{MemoryStore, ObjectStore};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+const V1: &str = r#"
+type Link = { url: Text, hits: Int }
+table links: Table<Text, Link>
+
+fn add(code: Text, url: Text): Bool / {Db} {
+  Table.insert(links, code, Link { url: url, hits: 0 })
+}
+
+fn get(code: Text): Option<Link> / {Db} {
+  Table.get(links, code)
+}
+
+fn count(): Int / {Db} {
+  Table.count(links)
+}
+"#;
+
+const V2: &str = r#"
+type Link = { url: Text, hits: Int, title: Text }
+fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }
+fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
+table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
+
+fn add(code: Text, url: Text): Bool / {Db} {
+  Table.insert(links, code, Link { url: url, hits: 0, title: "new" })
+}
+"#;
+
+const DRIVERS: [&DriverModule; 1] = [&shadow_db_sqlite::DRIVER];
+
+struct Fx {
+    store: Arc<dyn ObjectStore>,
+    envs: Environments,
+    url: String,
+    dir: tempfile::TempDir,
+}
+
+fn routes() -> IndexMap<String, String> {
+    [("POST /links/:code", "add"), ("GET /links/:code", "get"), ("GET /count", "count")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+async fn edit(envs: &mut Environments, source: &str, renames: Vec<(String, String)>) {
+    let req = EditRequest { source: Some(source.into()), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    envs.cb.edit("main", &req).await.unwrap();
+}
+
+async fn ns(envs: &mut Environments) -> (String, NsMap) {
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    let m = envs.cb.get_ns(&h).await.unwrap();
+    (h, m)
+}
+
+async fn setup() -> Fx {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    edit(&mut envs, V1, vec![]).await;
+    envs.create("prod", Some(routes()), Some(vec!["Db".into()]), None, "human:spring").await.unwrap();
+    let (h, _) = ns(&mut envs).await;
+    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let url = format!("sqlite:{}", dir.path().join("app.db").display());
+    Fx { store, envs, url, dir }
+}
+
+type Logs = Arc<Mutex<Vec<String>>>;
+
+async fn start(fx: &Fx) -> (Server, Logs, String) {
+    let envs =
+        Environments::new(Codebase::new(fx.store.clone()), Keyring::new(fx.dir.path().join("server-keys"), fx.store.clone()).unwrap(), EnvOptions::default());
+    let logs: Logs = Arc::new(Mutex::new(vec![]));
+    let l2 = logs.clone();
+    let db = open_database(&fx.url, &DRIVERS, None, None).unwrap();
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 60_000, db: Some(db), ..Default::default() };
+    let srv = serve(Codebase::new(fx.store.clone()), envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap();
+    let base = format!("http://{}", srv.addr);
+    (srv, logs, base)
+}
+
+fn peek(url: &str) -> Box<dyn SqlDriver> {
+    open_database(url, &DRIVERS, None, None).unwrap().connect().unwrap()
+}
+
+fn columns(url: &str, table: &str) -> Vec<String> {
+    peek(url)
+        .inspect(&format!(r#"SELECT name, type, "notnull" AS nn FROM pragma_table_info('{table}') ORDER BY cid"#))
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let s = |k: &str| match &r[k] {
+                SqlValue::Text(s) => s.clone(),
+                other => format!("{other:?}"),
+            };
+            format!("{} {}{}", s("name"), s("type"), if r["nn"] == SqlValue::Int(1) { " NOT NULL" } else { "" })
+        })
+        .collect()
+}
+
+async fn text(c: &reqwest::Client, r: reqwest::RequestBuilder) -> String {
+    let _ = c;
+    r.send().await.unwrap().text().await.unwrap()
+}
+
+async fn json(r: reqwest::RequestBuilder) -> serde_json::Value {
+    serde_json::from_str(&r.send().await.unwrap().text().await.unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
+    let mut fx = setup().await;
+    let (srv, logs, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    assert_eq!(text(&c, c.post(format!("{base}/links/old")).body("https://old")).await, "true");
+    let (_, v1) = ns(&mut fx.envs).await;
+    edit(&mut fx.envs, V2, vec![(short_hash(&v1["Link"]), "LinkV1".into())]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
+    // the very next request already sees migrated rows in the new columns
+    assert_eq!(json(c.get(format!("{base}/links/old"))).await, serde_json::json!({ "url": "https://old", "hits": 0, "title": "" }));
+    assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "title TEXT NOT NULL", "url TEXT NOT NULL"]);
+    assert_eq!(text(&c, c.post(format!("{base}/links/new")).body("https://new")).await, "true");
+    let migrated = regex::Regex::new(r"table links migrated from .* \(1 row\)").unwrap();
+    assert!(logs.lock().unwrap().iter().any(|l| migrated.is_match(l)), "{:?}", logs.lock().unwrap());
+    // roll back: the table goes back through `down`
+    fx.envs.rollback("prod", "human:spring", None).await.unwrap();
+    c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
+    assert_eq!(json(c.get(format!("{base}/links/new"))).await, serde_json::json!({ "url": "https://new", "hits": 0 }));
+    assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);
+    assert_eq!(text(&c, c.get(format!("{base}/count"))).await, "2");
+    let h: Vec<(String, String, i64)> = srv.tables().unwrap().history(50).unwrap().into_iter().map(|m| (m.table, m.action, m.rows)).collect();
+    assert_eq!(h, [("links".into(), "migrated".into(), 2), ("links".into(), "migrated".into(), 1), ("links".into(), "created".into(), 0)]);
+    assert_eq!(read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap().tables["links"].shape, v1["Link"]);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_fails_changes_nothing_and_the_server_keeps_its_version() {
+    let mut fx = setup().await;
+    let (srv, logs, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    c.post(format!("{base}/links/ok")).body("https://ok").send().await.unwrap();
+    c.post(format!("{base}/links/bad")).body("https://bad").send().await.unwrap();
+    let (v1ns, v1) = ns(&mut fx.envs).await;
+    // up never finishes for one row: it runs out of fuel
+    let broken = V2.replace(
+        r#"fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }"#,
+        "fn spin(n: Int): Int { spin(n + 1) }\nfn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: if o.url == \"https://bad\" { Int.toText(spin(0)) } else { \"\" } } }",
+    );
+    edit(&mut fx.envs, &broken, vec![(short_hash(&v1["Link"]), "LinkV1".into())]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    let refresh = json(c.post(format!("{base}/.well-known/shadow/refresh"))).await;
+    assert_eq!(refresh["migrationFailed"], serde_json::Value::Bool(true), "{refresh}");
+    let r = c.get(format!("{base}/links/ok")).send().await.unwrap();
+    assert_eq!(r.headers()["x-shadow-ns"].to_str().unwrap(), short_hash(&v1ns));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&r.text().await.unwrap()).unwrap(), serde_json::json!({ "url": "https://ok", "hits": 0 }));
+    assert_eq!(columns(&fx.url, "links"), ["key TEXT NOT NULL", "hits INTEGER NOT NULL", "url TEXT NOT NULL"]);
+    let failed = regex::Regex::new(r#"not serving .*migrating its tables failed.*row with key "bad""#).unwrap();
+    assert!(logs.lock().unwrap().iter().any(|l| failed.is_match(l)), "{:?}", logs.lock().unwrap());
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promote_checks_paths_against_what_the_database_holds_without_opening_it() {
+    let mut fx = setup().await;
+    let (_, v1) = ns(&mut fx.envs).await;
+    let mut cb = Codebase::new(fx.store.clone());
+    cb.init().await.unwrap();
+    let defs = CodebaseDefs::new(cb);
+    let tables = Arc::new(SqlTables::open(open_database(&fx.url, &DRIVERS, None, None).unwrap(), defs.clone(), "prod", Some(fx.store.clone())).unwrap());
+    tables.prepare(&[("add".to_string(), v1["add"].clone())].into_iter().collect(), "").unwrap();
+    let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: tables.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: None });
+    rt.call(&v1["add"], vec![Value::text("a"), Value::text("https://a")]).unwrap();
+    // a shape change with no migration is blocked, even though the store holds no rows
+    let changed = V1.replace("hits: Int }", "hits: Int, title: Text }").replace("hits: 0 }", "hits: 0, title: \"\" }");
+    edit(&mut fx.envs, &changed, vec![]).await;
+    let (h2, _) = ns(&mut fx.envs).await;
+    let (evidence, ..) = fx.envs.evaluate("prod", &h2, &PromoteOptions::default()).await.unwrap();
+    let blocked = regex::Regex::new(r"table links: prod holds rows written as .*no migration leads").unwrap();
+    assert!(evidence.blocked.iter().any(|b| blocked.is_match(b)), "{:?}", evidence.blocked);
+}

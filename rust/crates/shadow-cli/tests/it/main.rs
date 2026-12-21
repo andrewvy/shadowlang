@@ -1,0 +1,16 @@
+//! shadow-cli's integration tests in one binary, so a change links one test program instead of
+//! 12. Tests that change process-wide state (the hash version written, environment
+//! variables) stay in binaries of their own next to this folder.
+
+mod algorithms;
+mod changes;
+mod changes_rehash;
+mod edit_files;
+mod effects;
+mod env_rm;
+mod libs_assets;
+mod rehash;
+mod secrets;
+mod serve;
+mod sql;
+mod std_upgrade;

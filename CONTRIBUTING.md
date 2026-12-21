@@ -1,0 +1,109 @@
+# Contributing to Shadowlang
+
+Thanks for your interest in Shadowlang. It is a prototype under rapid development, so breaking
+changes are expected and welcome when they make the language better. Before you start on
+something large, open an issue so we can agree on the approach first.
+
+## Setting up
+
+You need git, a Rust toolchain ([rustup.rs](https://rustup.rs)) and, to use the prebuilt
+binaries, the [GitHub CLI](https://cli.github.com) signed in (`gh auth login`).
+
+```sh
+git clone https://github.com/andrewvy/shadowlang && cd shadowlang
+bin/shadow version            # bin\shadow.cmd on Windows
+```
+
+`bin/shadow` runs the `shadow` binary for your checkout. When `rust/` has no local changes it
+downloads the binary CI built for exactly that `rust/` folder, so nothing compiles. Once you
+change Rust code, it builds from source with the `quick` profile, which rebuilds in seconds.
+
+If you only change `.shd` code or docs, you never need to compile Rust.
+
+## Repository layout
+
+| Path | What it is |
+| --- | --- |
+| `rust/` | The toolchain: the `shadow` command, runtime, language server, MCP server ([rust/README.md](rust/README.md)) |
+| `libs/` | The blessed `shadowlang/*` libraries, written in Shadowlang ([libs/README.md](libs/README.md)) |
+| `docs/` | The getting-started guide and reference docs |
+| `examples/` | The example app, the tutorial files and an end-to-end demo (`examples/demo.sh`) |
+| `editors/vscode/` | The VS Code extension |
+| `bench/` | Programs the benchmarks run |
+| `scripts/` | Fetching CI's prebuilt binaries, and CI helpers |
+
+## Tests
+
+Run the tests of the crates you change, and let CI run the rest:
+
+```sh
+cd rust
+cargo test -p shadow-runtime          # or: cargo nextest run -p shadow-runtime
+```
+
+New integration tests go in the crate's `tests/it/` folder and are listed in its `main.rs`
+(see "Fast edit, build, test" in [rust/README.md](rust/README.md)). Library changes are
+tested with `libs/test.sh`.
+
+CI runs every test on each pull request, and fails it on a compiler warning, a clippy lint or
+unformatted code. Before you push:
+
+```sh
+cd rust
+cargo fmt --all
+cargo clippy -p shadow-runtime --all-targets
+```
+
+## Commits and pull requests
+
+We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). Every commit
+subject and every pull request title looks like:
+
+```
+<type>(<optional scope>): <what changes, in the imperative>
+```
+
+| Type | For |
+| --- | --- |
+| `feat` | A new feature for users of the language, CLI or libraries |
+| `fix` | A bug fix |
+| `docs` | Documentation only |
+| `refactor` | A code change that neither fixes a bug nor adds a feature |
+| `perf` | A performance improvement |
+| `test` | Adding or fixing tests |
+| `build` | The build system or dependencies |
+| `ci` | CI configuration and scripts |
+| `chore` | Anything else that doesn't change what ships |
+| `style` | Formatting only |
+| `revert` | Reverting an earlier commit |
+
+The scope is optional and names the area, such as a crate without its `shadow-` prefix or a
+library: `fix(runtime): ...`, `feat(lsp): ...`, `docs(guide): ...`. Mark a breaking change with
+`!` after the type or scope (`feat(store)!: ...`) and explain it in a `BREAKING CHANGE:` footer.
+
+Examples:
+
+```
+feat(http): answer HEAD for every GET route
+fix(lsp): keep hover docs after a rename
+docs(guide): show origins with UpperCamelCase names
+refactor(codebase)!: store namespaces as change lists
+```
+
+CI checks the pull request title and each commit in it (merge commits excepted). Pull requests
+are squash-merged, so the title becomes the commit on `main`: make it describe the whole change.
+
+A good pull request:
+
+- does one thing, and says why in its description;
+- includes tests for new behaviour and for the bug it fixes;
+- updates the docs (`docs/getting-started.md`, a library's README) when behaviour users see changes.
+
+## Reporting bugs and security issues
+
+Open an issue with the steps to reproduce, what you expected and what happened instead. Please
+report security vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

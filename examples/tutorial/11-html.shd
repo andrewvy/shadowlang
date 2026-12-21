@@ -1,0 +1,66 @@
+// Web pages: markup, escaping, components, forms and live updates.
+// Stands on its own.
+
+type GuestEntry = { id: Int, name: Text, message: Text }
+
+table guestbook: Table<Int, GuestEntry>
+
+// A component is a function that returns Html. `{value}` puts a value in,
+// escaped: Text, Int, Html, or a List or Option of them.
+fn book.entry(e: GuestEntry): Html {
+  <li><strong>{e.name}</strong>: {e.message}</li>
+}
+
+fn book.list(): Html / {Db} {
+  let all = Table.rows(guestbook);
+  if List.isEmpty(all) {
+    <p class="muted">No messages yet.</p>
+  } else {
+    <ul>{List.map(all, book.entry)}</ul>
+  }
+}
+
+// The page. The section reloads itself from /entries whenever the
+// "guestbook" topic gets an event; the form posts JSON with fetch and
+// reloads the page. Without the live script, it is still a plain page.
+fn book.page(): Html / {Db} {
+  Html.page("Guestbook", <main>
+    <h1>Guestbook</h1>
+    <section live-src="/entries" live-events="/events" live-topic="guestbook">{book.list()}</section>
+    <form live action="/entries" method="post">
+      <label>Name <input name="name" required></label>
+      <label>Message <textarea name="message" required></textarea></label>
+      <button>Sign the book</button>
+    </form>
+  </main>)
+}
+
+fn book.field(req: Request, key: Text): Text {
+  Text.trim(Option.withDefault(Option.andThen(Request.json(req), fn(j: Json) => Option.andThen(Json.get(j, key), Json.text)), ""))
+}
+
+fn book.sign(req: Request): Response / {Db, Events} {
+  let name = book.field(req, "name");
+  let message = book.field(req, "message");
+  if name == "" || message == "" {
+    Response.badRequest("a name and a message, please")
+  } else {
+    let id = Table.count(guestbook) + 1;
+    Table.put(guestbook, id, GuestEntry { id: id, name: name, message: message });
+    Events.publish("guestbook", Int.toText(id));
+    Response.created("signed")
+  }
+}
+
+fn book.events(): Response {
+  Response.events(["guestbook"])
+}
+
+test guestEntriesAreEscaped {
+  Html.render(book.entry(GuestEntry { id: 1, name: "<b>Ada</b>", message: "hi & bye" })) == "<li><strong>&lt;b&gt;Ada&lt;/b&gt;</strong>: hi &amp; bye</li>"
+}
+
+test signingTheBookAddsAnEntry {
+  let res = book.sign(Request.new("POST", "/entries", "{\"name\":\"Ada\",\"message\":\"hello\"}"));
+  Response.status(res) == 201 && Text.contains(Html.render(book.list()), "hello")
+}

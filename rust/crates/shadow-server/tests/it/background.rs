@@ -1,0 +1,270 @@
+//! Schedules and jobs, run by the app's own servers: a schedule's run happens once
+//! however many servers serve the environment, a queued job runs outside the request
+//! and on the code current when it runs, enqueueOnce keeps one job per key, failures
+//! are retried, and promote checks schedules like routes.
+
+use indexmap::IndexMap;
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_runtime::background as bg;
+use shadow_server::{ServeOptions, Server, serve};
+use shadow_store::{MemoryStore, ObjectStore};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const V1: &str = r#"
+type Count = { n: Int }
+table counts: Table<Text, Count>
+
+fn bump(name: Text): Option<Count> / {Db} {
+  Table.update(counts, name, fn(c: Option<Count>) => match c {
+    Some(x) => Some(Count { n: x.n + 1 }),
+    None => Some(Count { n: 1 })
+  })
+}
+
+fn tick(at: Int): Unit / {Db} {
+  bump("ticks");
+  Db.put("planned", Int.toText(at))
+}
+
+fn welcome(id: Text): Unit / {Db} {
+  Db.put("welcomed-" ++ id, "v1")
+}
+
+fn boom(id: Text): Unit / {Db} {
+  bump("boom");
+  Db.put("boom", Int.toText(1 / 0))
+}
+
+fn signup(id: Text, body: Text): Response / {Db, Jobs} {
+  Jobs.enqueue(welcome, id);
+  Response.created(id)
+}
+
+fn later(id: Text, body: Text): Response / {Db, Jobs} {
+  Jobs.enqueueAt(1, welcome, id);
+  Response.created(id)
+}
+
+fn once(id: Text, body: Text): Response / {Db, Jobs} {
+  if Jobs.enqueueOnce("welcome:" ++ id, welcome, id) { Response.created("queued") } else { Response.ok("already") }
+}
+
+fn explode(id: Text, body: Text): Response / {Db, Jobs} {
+  Jobs.enqueue(boom, id);
+  Response.created(id)
+}
+"#;
+
+fn routes() -> IndexMap<String, String> {
+    [
+        ("POST /signup/:id", "signup"),
+        ("POST /later/:id", "later"),
+        ("POST /once/:id", "once"),
+        ("POST /explode/:id", "explode"),
+        ("SCHEDULE ticker every minute", "tick"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect()
+}
+
+async fn edit(envs: &mut Environments, source: &str) -> String {
+    let req = EditRequest { source: Some(source.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    envs.cb.edit("main", &req).await.unwrap();
+    envs.cb.ns_hash_of("main").await.unwrap()
+}
+
+struct Fx {
+    store: Arc<dyn ObjectStore>,
+    envs: Environments,
+    servers: Vec<Server>,
+    logs: Arc<Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
+}
+
+/// An environment `prod` with V1 promoted, its schedule already seen ten minutes ago
+/// (so a run is due at once), served by `n` servers.
+async fn setup(n: usize) -> Fx {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let h = edit(&mut envs, V1).await;
+    envs.create("prod", Some(routes()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await.unwrap();
+    envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await.unwrap();
+    let ago = bg::LEASE_MS * 20;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let key = "SCHEDULE ticker every minute";
+    store.put_if_absent(&bg::since_key("prod", "ticker", key), &serde_json::json!({ "since": now - ago, "key": key }).to_string()).await.unwrap();
+    let logs = Arc::new(Mutex::new(vec![]));
+    let mut servers = vec![];
+    for i in 0..n {
+        let server_envs = Environments::new(
+            Codebase::new(store.clone()),
+            Keyring::new(dir.path().join(format!("server-keys-{i}")), store.clone()).unwrap(),
+            EnvOptions::default(),
+        );
+        let l2 = logs.clone();
+        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
+        servers.push(
+            serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
+        );
+    }
+    Fx { store, envs, servers, logs, _dir: dir }
+}
+
+async fn kv(store: &Arc<dyn ObjectStore>, k: &str) -> Option<String> {
+    store.get(&format!("data/prod/kv/{k}")).await.unwrap().map(|o| o.body)
+}
+
+/// Wait up to 10 s for `f` to give Some.
+async fn until<T, F: std::future::Future<Output = Option<T>>>(mut f: impl FnMut() -> F) -> T {
+    for _ in 0..500 {
+        if let Some(x) = f().await {
+            return x;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out")
+}
+
+async fn post(srv: &Server, path: &str) -> (u16, String) {
+    let r = reqwest::Client::new().post(format!("http://{}{path}", srv.addr)).body("").send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_run_happens_once_across_servers() {
+    let fx = setup(3).await;
+    let planned: i64 = until(|| async { kv(&fx.store, "planned").await.and_then(|p| p.parse().ok()) }).await;
+    // The planned time is the latest minute boundary: only the last missed run happens.
+    assert_eq!(planned % 60_000, 0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    assert!(now - planned < 60_000 + 5_000, "the run is the newest one due");
+    let st = until(|| async { bg::get_state(fx.store.as_ref(), &bg::tick_key("prod", "ticker", planned)).await.unwrap().filter(|(s, _)| s.state == "done") })
+        .await
+        .0;
+    assert_eq!(st.attempt, 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Three servers, one run.
+    let o = fx.store.get("data/prod/t/counts/kticks").await.unwrap();
+    let body = match o {
+        Some(o) => o.body,
+        None => {
+            let keys = fx.store.list("data/prod/").await.unwrap();
+            panic!("no counts row; keys: {keys:?}");
+        }
+    };
+    assert!(body.contains("\"n\":1"), "ran once: {body}");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_run_outside_the_request_on_current_code() {
+    let mut fx = setup(2).await;
+    let (status, _) = post(&fx.servers[0], "/signup/ada").await;
+    assert_eq!(status, 201);
+    assert_eq!(until(|| async { kv(&fx.store, "welcomed-ada").await }).await, "v1");
+
+    // enqueueAt with a time already past runs at once.
+    let (status, _) = post(&fx.servers[1], "/later/bob").await;
+    assert_eq!(status, 201);
+    assert_eq!(until(|| async { kv(&fx.store, "welcomed-bob").await }).await, "v1");
+    let v2 = V1.replace("Db.put(\"welcomed-\" ++ id, \"v1\")", "Db.put(\"welcomed-\" ++ id, \"v2\")");
+    let h2 = edit(&mut fx.envs, &v2).await;
+    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, _) = post(&fx.servers[0], "/signup/cy").await;
+    assert_eq!(status, 201);
+    assert_eq!(until(|| async { kv(&fx.store, "welcomed-cy").await }).await, "v2");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_queued_by_an_old_version_runs_under_its_name_now() {
+    let mut fx = setup(1).await;
+    // Queue straight into the store, as v1 would, with v1's hash and a time in the future.
+    let ns = fx.envs.cb.ns_hash_of("main").await.unwrap();
+    let m = fx.envs.cb.get_ns(&ns).await.unwrap();
+    let old = m.get("welcome").unwrap().clone();
+    let v2 = V1.replace("Db.put(\"welcomed-\" ++ id, \"v1\")", "Db.put(\"welcomed-\" ++ id, \"v2\")");
+    let h2 = edit(&mut fx.envs, &v2).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    bg::enqueue(
+        fx.store.as_ref(),
+        "prod",
+        &bg::JobEntry { f: old.clone(), arg: serde_json::json!("dee"), at: now + 400, key: None, enqueued: now, hole: None },
+    )
+    .await
+    .unwrap();
+    fx.envs.promote("prod", &h2, "human:spring", PromoteOptions::default()).await.unwrap();
+    assert_eq!(until(|| async { kv(&fx.store, "welcomed-dee").await }).await, "v2");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enqueue_once_and_failures() {
+    let fx = setup(1).await;
+    assert_eq!(post(&fx.servers[0], "/once/eve").await, (201, "queued".into()));
+    let second = post(&fx.servers[0], "/once/eve").await;
+    // Either still queued (already), or done and released (queued again): never two at once.
+    assert!(second == (200, "already".into()) || second == (201, "queued".into()), "{second:?}");
+    until(|| async { kv(&fx.store, "welcomed-eve").await }).await;
+
+    post(&fx.servers[0], "/explode/x").await;
+    let (pending, _) = until(|| async {
+        let (p, f) = bg::scan(fx.store.as_ref(), "prod").await.unwrap();
+        p.iter().any(|j| j.state.as_ref().is_some_and(|s| s.state == "retry")).then_some((p, f))
+    })
+    .await;
+    let s = pending.iter().find_map(|j| j.state.clone().filter(|s| s.state == "retry")).unwrap();
+    assert_eq!(s.attempt, 1);
+    assert!(s.error.as_deref().unwrap_or("").contains("error "), "{s:?}");
+    assert!(s.retry_at.unwrap() > s.started);
+    assert!(fx.logs.lock().unwrap().iter().any(|l| l.contains("job ") && l.contains("failed (error")));
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_and_schedules_are_checked() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    // A job must be a named function.
+    let bad = "fn go(id: Text): Response / {Jobs} {\n  Jobs.enqueue(fn(x: Text) => (), id);\n  Response.ok(id)\n}\n";
+    let req = EditRequest { source: Some(bad.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let e = envs.cb.edit("main", &req).await;
+    let text = format!("{e:?}");
+    assert!(text.contains("S0406"), "{text}");
+    // A job's effects count as the caller's.
+    let h = edit(&mut envs, V1).await;
+    let mut r = routes();
+    envs.create("prod", Some(r.clone()), Some(vec!["Jobs".into()]), None, "human:spring").await.unwrap();
+    let blocked = envs.promote("prod", &h, "human:spring", PromoteOptions::default()).await;
+    let blocked = format!("{:?}", blocked.err());
+    assert!(blocked.contains("Db"), "{blocked}");
+    // Schedules must read as schedules, and their functions must fit.
+    r.insert("SCHEDULE nightly daily at 03:00".into(), "tick".into());
+    let e = envs.create("staging", Some(r.clone()), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await;
+    assert!(format!("{e:?}").contains("time zone"), "{e:?}");
+    r.shift_remove("SCHEDULE nightly daily at 03:00");
+    r.insert("SCHEDULE nightly daily at 03:00 UTC".into(), "welcome".into());
+    envs.create("staging", Some(r), Some(vec!["Db".into(), "Jobs".into()]), None, "human:spring").await.unwrap();
+    let blocked = envs.promote("staging", &h, "human:spring", PromoteOptions::default()).await;
+    let blocked = format!("{:?}", blocked.err());
+    assert!(blocked.contains("schedule nightly needs a function that takes nothing, or one Int"), "{blocked}");
+}

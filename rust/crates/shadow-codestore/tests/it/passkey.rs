@@ -1,0 +1,361 @@
+//! The Hub's passkey pages and the attacks on its trust root.
+
+use crate::common;
+
+use common::{FakePasskey, tmp};
+use serde_json::{Map, Value, json};
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::{EnvRule, Keyring, Trust};
+use shadow_server::{ServeOptions, serve};
+use shadow_store::http::HttpStore;
+use shadow_store::{MemoryStore, ObjectStore};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const APP: &str = r#"fn api.hello(name: Text): Text { "Hello, " ++ name ++ "!" }"#;
+
+async fn post(base: &str, p: &str, k: &str, body: Value) -> Result<Value, String> {
+    let mut b = body;
+    b["k"] = json!(k);
+    let r = reqwest::Client::new().post(format!("{base}{p}")).header("content-type", "application/json").body(b.to_string()).send().await.unwrap();
+    let ok = r.status().is_success();
+    let j: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    if ok { Ok(j) } else { Err(j["error"]["message"].as_str().unwrap_or("").to_string()) }
+}
+
+async fn start(dir: PathBuf, objects: Option<Arc<dyn ObjectStore>>, no_memory: bool) -> Served {
+    serve_store(ServeStoreOptions { dir, port: 0, objects, no_memory, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap()
+}
+
+fn store(s: &Served, token: &str) -> Arc<HttpStore> {
+    Arc::new(HttpStore::new(&s.url, Some(token.into()), true).unwrap())
+}
+
+/// Set the trust root up through the setup page's endpoints.
+async fn setup(svc: &Served, pk: &mut FakePasskey) {
+    let link = svc.setup_url.clone().expect("a setup link");
+    let k = link.split("#k=").nth(1).unwrap().to_string();
+    let begin = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:spring" })).await.unwrap();
+    let reg = post(&svc.url, "/ui/setup/register", &k, json!({ "principal": "human:spring", "registration": pk.register(&begin), "label": "My passkey" }))
+        .await
+        .unwrap();
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": pk.assert(&reg["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+    // The setup link is now dead, and nobody can write another root.
+    let e = post(&svc.url, "/ui/setup/begin", &k, json!({ "principal": "human:mallory" })).await.unwrap_err();
+    assert!(e.contains("not valid"), "{e}");
+}
+
+fn env_entry(trust: &Trust, env: &str) -> Value {
+    let mut op = Map::new();
+    op.insert("op".into(), json!("env"));
+    op.insert("env".into(), json!(env));
+    op.insert("rule".into(), serde_json::to_value(EnvRule::default()).unwrap());
+    trust.next(op, "human:spring")
+}
+
+/// Drops main's branch rule, for tests about other things whose agent edits main directly.
+fn branch_off(trust: &Trust) -> Value {
+    let mut op = Map::new();
+    op.insert("op".into(), json!("branch"));
+    op.insert("branch".into(), json!("main"));
+    op.insert("rule".into(), Value::Null);
+    trust.next(op, "human:spring")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runtime_node() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let admin = store(&svc, svc.svc.admin_token.as_deref().unwrap());
+    assert!(admin.describe().await.unwrap().guarded);
+    let mut pk = FakePasskey::new(&svc.url);
+    setup(&svc, &mut pk).await;
+
+    // An agent machine: a write token, no human keys.
+    let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
+    let e = agent.put_if_absent("trust/000000", "{}").await.unwrap_err().to_string();
+    assert!(e.to_lowercase().contains("root"), "{e}");
+    let s: Arc<dyn ObjectStore> = agent.clone();
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let _ = envs.cb.init().await;
+    let trust = envs.trust().await.unwrap().unwrap();
+    assert_eq!(trust.human_principals()[0], "human:spring");
+    // Declaring prod strict is a trust change only a human can sign.
+    let entry = env_entry(&trust, "prod");
+    let sig = pk.sign_entry(&entry);
+    agent.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
+    let entry = branch_off(&envs.trust().await.unwrap().unwrap());
+    let sig = pk.sign_entry(&entry);
+    agent.put_if_absent("trust/000002", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
+    envs.cb.init().await.unwrap();
+    envs.cb.edit("main", &EditRequest { source: Some(APP.into()), author: "agent:claude".into(), intent: "load".into(), ..Default::default() }).await.unwrap();
+    let routes = [("GET /hello/:name".to_string(), "api.hello".to_string())].into_iter().collect();
+    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "agent:claude").await.unwrap();
+    let ns = envs.cb.ns_hash_of("main").await.unwrap();
+    let e = envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
+    assert_eq!(e.code, "pending", "{}", e.message());
+    let id = e.detail["request"].as_str().unwrap().to_string();
+    // The agent gets a link for the person. The page shows evidence the service rebuilt.
+    let link = agent.approval_link("prod", &id).await.unwrap();
+    let lk = link.split("#k=").nth(1).unwrap().to_string();
+    let page = reqwest::get(link.split('#').next().unwrap()).await.unwrap().text().await.unwrap();
+    assert!(page.contains("navigator.credentials"));
+    let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await.unwrap();
+    assert_eq!(review["matches"], json!(true));
+    let screen = review["screen"].as_str().unwrap();
+    assert!(screen.contains("first promotion"), "{screen}");
+    assert!(screen.to_lowercase().contains("their own words"), "{screen}");
+    // A wrong link key is refused.
+    let e = post(&svc.url, &format!("/ui/review/prod/{id}"), &"x".repeat(32), json!({})).await.unwrap_err();
+    assert!(e.contains("not valid"), "{e}");
+    let ok = post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&review["request"]) })).await.unwrap();
+    assert!(ok["message"].as_str().unwrap().contains("Approved by human:spring"), "{ok}");
+    let done = envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
+    assert_eq!(done.record.ns.as_deref(), Some(ns.as_str()));
+
+    // A runtime node somewhere else: reads code and writes app data, the trust root pinned.
+    let rt = store(&svc, &add_token(&dir, "runtime:node1", &["runtime".into()], None).unwrap());
+    let s: Arc<dyn ObjectStore> = rt.clone();
+    let rt_envs =
+        Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions { trust_root: Some(trust.root.clone()), ..Default::default() });
+    let srv =
+        serve(Codebase::new(rt.clone()), rt_envs, "prod", ServeOptions { host: "127.0.0.1".into(), port: 0, ..Default::default() }, Arc::new(|_: &str| {}))
+            .await
+            .unwrap();
+    assert_eq!(reqwest::get(format!("http://{}/hello/Ada", srv.addr)).await.unwrap().text().await.unwrap(), "Hello, Ada!");
+    srv.stop().await;
+    // The runtime token cannot move pointers.
+    assert!(rt.put_if_match("refs/env/prod", "{}", Some("x")).await.unwrap_err().to_string().contains("may not"));
+    // Plain HTTP to another machine is refused before any token is sent.
+    assert!(HttpStore::new("http://store.example.com:7070", Some("t".into()), false).is_err());
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enroll_a_second_person_through_the_enroll_page() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let mut spring = FakePasskey::new(&svc.url);
+    setup(&svc, &mut spring).await;
+    let writer = store(&svc, &add_token(&dir, "agent:a", &["write".into()], None).unwrap());
+    let link = writer.enroll_link("human:ada", false).await.unwrap();
+    let k = link.split("#k=").nth(1).unwrap().to_string();
+    // The link is for that name only.
+    let e = post(&svc.url, "/ui/enroll/begin", &k, json!({ "principal": "human:mallory" })).await.unwrap_err();
+    assert!(e.contains("not valid"), "{e}");
+    let mut ada = FakePasskey::new(&svc.url);
+    let begin = post(&svc.url, "/ui/enroll/begin", &k, json!({ "principal": "human:ada" })).await.unwrap();
+    let reg = post(&svc.url, "/ui/enroll/register", &k, json!({ "principal": "human:ada", "registration": ada.register(&begin) })).await.unwrap();
+    // The new key proves possession; an enrolled human then approves adding it.
+    let next = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": ada.assert(&reg["request"]) })).await.unwrap();
+    assert_eq!(next["done"], json!(false), "{next}");
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": spring.assert(&next["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+    let trust = Trust::load(writer.as_ref(), None).await.unwrap().unwrap();
+    let mut humans = trust.human_principals();
+    humans.sort();
+    assert_eq!(humans, vec!["human:ada".to_string(), "human:spring".to_string()]);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_tokens_cant_write_the_root_and_nobody_makes_a_development_root_over_the_network() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let agent_token = add_token(&dir, "agent:bot", &["admin".into()], None).unwrap();
+    let agent = store(&svc, &agent_token);
+    // A passkey an attacker made is as easy to make as this test's.
+    let mut forged = FakePasskey::new(&svc.url);
+    let root = forged.root("human:bot", false);
+    let e = agent.put_if_absent("trust/000000", &root.to_string()).await.unwrap_err().to_string();
+    assert!(e.contains("may not create one") || e.contains("setup link"), "{e}");
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/link", svc.url))
+        .bearer_auth(&agent_token)
+        .body(json!({ "kind": "setup" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    let admin = store(&svc, svc.svc.admin_token.as_deref().unwrap());
+    let dev = FakePasskey::new(&svc.url).root("human:me", true);
+    let e = admin.put_if_absent("trust/000000", &dev.to_string()).await.unwrap_err().to_string();
+    assert!(e.contains("development root"), "{e}");
+    // The operator's admin token with a security key: `shadow trust init --key` still works.
+    let mut spring = FakePasskey::new(&svc.url);
+    assert!(admin.put_if_absent("trust/000000", &spring.root("human:spring", false).to_string()).await.unwrap());
+    assert_eq!(Trust::load(admin.as_ref(), None).await.unwrap().unwrap().seq, 0);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_the_newest_trust_entries_doesnt_drop_a_strict_rule() {
+    let dir = tmp();
+    let bucket = Arc::new(MemoryStore::new());
+    let svc = start(dir.clone(), Some(bucket.clone()), true).await;
+    let token = svc.svc.admin_token.clone().unwrap();
+    let mut spring = FakePasskey::new(&svc.url);
+    setup(&svc, &mut spring).await;
+    let s = store(&svc, &token);
+    let trust = Trust::load(s.as_ref(), None).await.unwrap().unwrap();
+    let root = trust.root.clone();
+    let entry = env_entry(&trust, "prod");
+    s.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [spring.sign_entry(&entry)] }).to_string()).await.unwrap();
+    assert!(Trust::load(s.as_ref(), Some(&root)).await.unwrap().unwrap().rule("prod").is_some());
+    // Someone with the bucket's key removes the entry that made prod strict, and the Hub restarts.
+    assert!(bucket.delete("trust/000001").await.unwrap());
+    svc.close().await;
+    let svc = start(dir, Some(bucket.clone()), true).await;
+    let s = store(&svc, &token);
+    let e = Trust::load(s.as_ref(), Some(&root)).await.err().expect("refused").message();
+    assert!(e.contains("rolled back"), "{e}");
+    // Putting back something else at that place is refused just the same.
+    let other: Value = serde_json::from_str(&bucket.get("trust/000000").await.unwrap().unwrap().body).unwrap();
+    let mut entry = other["entry"].clone();
+    entry["seq"] = json!(1);
+    bucket.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [] }).to_string()).await.unwrap();
+    let e = Trust::load(s.as_ref(), Some(&root)).await.err().expect("refused").message();
+    assert!(e.contains("replaced") || e.contains("rolled back"), "{e}");
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_and_runtime_tokens_cant_mint_enroll_links() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let ask = |tok: String| {
+        let url = format!("{}/v1/link", svc.url);
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .bearer_auth(tok)
+                .body(json!({ "kind": "enroll", "principal": "human:spring" }).to_string())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(ask(add_token(&dir, "runtime:app", &["runtime".into()], None).unwrap()).await, 403);
+    assert_eq!(ask(add_token(&dir, "agent:reader", &["read".into()], None).unwrap()).await, 403);
+    assert_eq!(ask(add_token(&dir, "agent:dev", &["write".into()], None).unwrap()).await, 200);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strict_environment_cant_be_deleted_even_by_an_admin() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let mut pk = FakePasskey::new(&svc.url);
+    setup(&svc, &mut pk).await;
+    let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
+    let s: Arc<dyn ObjectStore> = agent.clone();
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let _ = envs.cb.init().await;
+    let trust = envs.trust().await.unwrap().unwrap();
+    let entry = env_entry(&trust, "prod");
+    let sig = pk.sign_entry(&entry);
+    agent.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
+    envs.create("prod", None, None, None, "agent:claude").await.unwrap();
+    envs.create("dev", None, None, None, "agent:claude").await.unwrap();
+    let admin = store(&svc, svc.svc.admin_token.as_deref().unwrap());
+    let e = match admin.env_call("prod", "delete", &json!({ "force": true })).await {
+        Ok(v) => panic!("expected a refusal, got {v}"),
+        Err(Ok(e)) => e.message,
+        Err(Err(e)) => e.to_string(),
+    };
+    assert!(e.contains("prod is strict") && e.contains("--relaxed"), "{e}");
+    assert!(agent.get("refs/env/prod").await.unwrap().is_some());
+    // A relaxed one next to it goes.
+    let r = admin.env_call("dev", "delete", &json!({})).await.unwrap();
+    assert_eq!(r["record"]["env"], json!("dev"));
+    assert!(agent.get("refs/env/dev").await.unwrap().is_none());
+    svc.close().await;
+}
+
+/// Branch rules (merge requests decision 2): a root set up today gives `main` its rule, so an
+/// agent's changes reach main only through a request a person approved with a passkey.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_passkey() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let agent_token = add_token(&dir, "agent:claude", &["write".into()], None).unwrap();
+    let ada_token = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let mut cb = Codebase::new(store(&svc, &ada_token));
+    cb.init().await.unwrap();
+    let base = "fn f(): Int { 1 }\nfn c(): Int { f() + 1 }\n";
+    cb.edit("main", &EditRequest { source: Some(base.into()), author: "human:ada".into(), intent: "base".into(), ..Default::default() }).await.unwrap();
+    let mut spring = FakePasskey::new(&svc.url);
+    setup(&svc, &mut spring).await;
+    let trust = Trust::load(store(&svc, &ada_token).as_ref(), None).await.unwrap().unwrap();
+    assert!(trust.branch_rule("main").is_some(), "a new root gives main its rule");
+
+    // The agent works on its own branch; main refuses its token, whatever the change says.
+    let mut agent = Codebase::new(store(&svc, &agent_token));
+    agent.fork("main", "ten").await.unwrap();
+    agent
+        .edit("ten", &EditRequest { source: Some("fn f(): Int { 10 }".into()), author: "agent:claude".into(), intent: "Ten".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let e = agent
+        .edit("main", &EditRequest { source: Some("fn f(): Int { 2 }".into()), author: "agent:claude".into(), intent: "sneak".into(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("approved request"), "{}", e.message());
+    // Nor by calling its change a person's: its token writes only an agent's changes.
+    let e = agent
+        .edit("main", &EditRequest { source: Some("fn f(): Int { 2 }".into()), author: "human:ada".into(), intent: "sneak".into(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("can't write a change by human:ada"), "{}", e.message());
+    // A person's token can't bring the agent's change in either, but its own edits land.
+    let e = cb.merge("ten", "main", "human:ada").await.unwrap_err();
+    assert!(e.message().contains("needs an approved request"), "{}", e.message());
+    cb.edit("main", &EditRequest { source: Some("fn g(): Int { 3 }".into()), author: "human:ada".into(), intent: "g".into(), ..Default::default() })
+        .await
+        .unwrap();
+
+    let call = |token: &str, method: &str, p: &str, body: Option<Value>| {
+        let (url, token, method, p) = (svc.url.clone(), token.to_string(), method.to_string(), p.to_string());
+        async move { common::api(&url, &token, &method, &p, body).await }
+    };
+    let (s, r) = call(&agent_token, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    assert_eq!(s, 200, "{r}");
+    let (_, v) = call(&ada_token, "GET", "/v1/requests/1", None).await;
+    assert_eq!((v["approval"]["needed"].as_i64(), v["approval"]["covered"].as_bool(), v["mergeable"].as_bool()), (Some(1), Some(false), Some(false)), "{v}");
+    let (s, m) = call(&ada_token, "POST", "/v1/requests/1/merge", None).await;
+    assert_eq!((s, m["error"]["code"].as_str()), (400, Some("pending")), "{m}");
+    let (_, list) = call(&ada_token, "GET", "/v1/requests?approvals=1", None).await;
+    assert_eq!(list["requests"][0]["approval"]["covered"], json!(false), "{list}");
+    // A raw approval nobody signed is refused.
+    let junk = json!({ "principal": "human:spring", "payload": { "kind": "merge", "request": 1 }, "sig": {} });
+    assert!(store(&svc, &agent_token).put_if_absent("mergeapprovals/1/x-y", &junk.to_string()).await.is_err());
+
+    // Spring opens the approval link and approves with a passkey.
+    let (s, l) = call(&agent_token, "POST", "/v1/link", Some(json!({ "kind": "merge", "n": 1 }))).await;
+    assert_eq!(s, 200, "{l}");
+    let url = l["url"].as_str().unwrap();
+    assert!(url.contains("/approve-merge/1#k="), "{url}");
+    let k = url.split("#k=").nth(1).unwrap();
+    assert!(post(&svc.url, "/ui/review-merge/1", "wrong-key-wrong-key-wrong-key-00", json!({})).await.is_err());
+    let review = post(&svc.url, "/ui/review-merge/1", k, json!({})).await.unwrap();
+    let screen = review["screen"].as_str().unwrap();
+    assert!(screen.contains("agent:claude brings 1 change(s) from ten into main") && screen.contains("~ f"), "{screen}");
+    let done = post(&svc.url, "/ui/approve-merge/1", k, json!({ "assertion": spring.assert(&review["request"]) })).await.unwrap();
+    assert!(done["message"].as_str().unwrap().contains("Approved by human:spring"), "{done}");
+
+    let (_, v) = call(&ada_token, "GET", "/v1/requests/1", None).await;
+    assert_eq!((v["approval"]["covered"].as_bool(), v["mergeable"].as_bool()), (Some(true), Some(true)), "{v}");
+    let (s, m) = call(&ada_token, "POST", "/v1/requests/1/merge", None).await;
+    assert_eq!(s, 200, "{m}");
+    assert_eq!(m["request"]["merged"]["approvedBy"], json!(["human:spring"]));
+    let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let ten = cb.get_ns(&cb.ns_hash_of("ten").await.unwrap()).await.unwrap();
+    assert_eq!(main.get("f"), ten.get("f"));
+    assert!(main.contains_key("g"), "Ada's own edit stays");
+    svc.close().await;
+}

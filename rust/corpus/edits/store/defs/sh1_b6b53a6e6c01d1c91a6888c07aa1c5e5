@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[{"t":"Text"}],"ret":{"t":"Response"},"eff":[]},"body":{"k":"lam","params":[{"n":"room","t":{"t":"Text"}}],"body":{"k":"call","f":{"k":"builtin","name":"Response.events"},"args":[{"k":"list","items":[{"k":"call","f":{"k":"builtin","name":"++"},"args":[{"k":"lit","v":"room."},{"k":"local","i":0}]}]}]}}}}

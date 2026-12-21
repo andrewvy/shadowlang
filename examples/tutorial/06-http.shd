@@ -1,0 +1,56 @@
+// Real HTTP answers: status codes, headers, JSON and the whole request.
+// Builds on notes.* from 05-effects.shd.
+
+type Note = { id: Text, body: Text }
+
+// Some(note) is sent as JSON; None becomes a 404.
+fn notes.find(id: Text): Option<Note> / {Db} {
+  Option.map(Db.get("note:" ++ id), fn(body: Text) => Note { id: id, body: body })
+}
+
+// Pick the status code yourself with Response.
+fn notes.create(id: Text, body: Text): Response / {Db, Log} {
+  if Text.trim(body) == "" {
+    Response.badRequest("a note needs some text")
+  } else {
+    match Db.get("note:" ++ id) {
+      Some(_) => Response.conflict("note " ++ id ++ " already exists"),
+      None => {
+        Db.put("note:" ++ id, body);
+        Log.info("saved note " ++ id);
+        Response.withHeader(Response.created("saved " ++ id), "Location", "/notes/" ++ id)
+      },
+    }
+  }
+}
+
+// Take one Request to see the query string, headers and body.
+fn notes.import(req: Request): Response / {Db} {
+  let json = Request.json(req);
+  let id = Option.andThen(json, fn(j: Json) => Option.andThen(Json.get(j, "id"), Json.text));
+  let body = Option.andThen(json, fn(j: Json) => Option.andThen(Json.get(j, "body"), Json.text));
+  match id {
+    None => Response.badRequest("send {\"id\": \"...\", \"body\": \"...\"}"),
+    Some(i) => {
+      Db.put("note:" ++ i, Option.withDefault(body, ""));
+      Response.json(201, Note { id: i, body: Option.withDefault(body, "") })
+    },
+  }
+}
+
+fn notes.search(req: Request): List<Text> / {Db} {
+  let q = Option.withDefault(Request.query(req, "q"), "");
+  List.filter(Db.keys("note:"), fn(k: Text) => Text.contains(k, q))
+}
+
+test createdNotesAre201ThenConflict {
+  let first = notes.create("7", "call mom");
+  let again = notes.create("7", "call dad");
+  Response.status(first) == 201 && Response.status(again) == 409 && Response.header(first, "location") == Some("/notes/7")
+}
+
+test importReadsJson {
+  let req = Request.new("POST", "/notes/import", "{\"id\": \"9\", \"body\": \"water plants\"}");
+  let res = notes.import(req);
+  Response.status(res) == 201 && notes.find("9") == Some(Note { id: "9", body: "water plants" })
+}

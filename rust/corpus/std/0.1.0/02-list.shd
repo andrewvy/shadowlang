@@ -1,0 +1,114 @@
+// ---------- List ----------
+// Functions that take a callback take its effects too (`e`): passing a
+// callback that logs makes the call log, and the library itself stays pure.
+
+// The first `n` items (all of them if there are fewer).
+fn List.take<a>(xs: List<a>, n: Int): List<a> {
+  List.fold(List.range(0, Int.min(n, List.length(xs))), [], fn(acc: List<a>, i: Int) => Option.withDefault(Option.map(List.get(xs, i), fn(x: a) => List.append(acc, x)), acc))
+}
+
+// Everything after the first `n` items.
+fn List.drop<a>(xs: List<a>, n: Int): List<a> {
+  List.fold(List.range(Int.max(n, 0), List.length(xs)), [], fn(acc: List<a>, i: Int) => Option.withDefault(Option.map(List.get(xs, i), fn(x: a) => List.append(acc, x)), acc))
+}
+
+fn List.first<a>(xs: List<a>): Option<a> { List.get(xs, 0) }
+
+fn List.last<a>(xs: List<a>): Option<a> { List.get(xs, List.length(xs) - 1) }
+
+// The first item `keep` says yes to.
+fn List.find<a, e>(xs: List<a>, keep: fn(a) -> Bool / {e}): Option<a> / {e} {
+  List.fold(xs, None, fn(found: Option<a>, x: a) => if Option.isSome(found) { found } else { if keep(x) { Some(x) } else { None } })
+}
+
+// Where the first item `keep` says yes to is.
+fn List.findIndex<a, e>(xs: List<a>, keep: fn(a) -> Bool / {e}): Option<Int> / {e} {
+  List.fold(List.range(0, List.length(xs)), None, fn(found: Option<Int>, i: Int) =>
+    if Option.isSome(found) { found } else {
+      match List.get(xs, i) {
+        Some(x) => if keep(x) { Some(i) } else { None },
+        None => None,
+      }
+    })
+}
+
+fn List.any<a, e>(xs: List<a>, check: fn(a) -> Bool / {e}): Bool / {e} {
+  List.fold(xs, false, fn(acc: Bool, x: a) => acc || check(x))
+}
+
+fn List.all<a, e>(xs: List<a>, check: fn(a) -> Bool / {e}): Bool / {e} {
+  List.fold(xs, true, fn(acc: Bool, x: a) => acc && check(x))
+}
+
+// How many items `test` says yes to.
+fn List.count<a, e>(xs: List<a>, check: fn(a) -> Bool / {e}): Int / {e} {
+  List.fold(xs, 0, fn(n: Int, x: a) => if check(x) { n + 1 } else { n })
+}
+
+fn List.flatMap<a, b, e>(xs: List<a>, f: fn(a) -> List<b> / {e}): List<b> / {e} {
+  List.fold(xs, [], fn(acc: List<b>, x: a) => List.concat(acc, f(x)))
+}
+
+fn List.flatten<a>(xss: List<List<a>>): List<a> {
+  List.fold(xss, [], List.concat)
+}
+
+// Keep the values of a function that may have none.
+fn List.filterMap<a, b, e>(xs: List<a>, f: fn(a) -> Option<b> / {e}): List<b> / {e} {
+  List.fold(xs, [], fn(acc: List<b>, x: a) =>
+    match f(x) {
+      Some(y) => List.append(acc, y),
+      None => acc,
+    })
+}
+
+// The items `test` says yes to, then the others.
+fn List.partition<a, e>(xs: List<a>, check: fn(a) -> Bool / {e}): Pair<List<a>, List<a>> / {e} {
+  List.fold(xs, Pair { first: [], second: [] }, fn(p: Pair<List<a>, List<a>>, x: a) =>
+    if check(x) { Pair { first: List.append(p.first, x), second: p.second } } else { Pair { first: p.first, second: List.append(p.second, x) } })
+}
+
+// Items side by side, as long as the shorter list.
+fn List.zip<a, b>(xs: List<a>, ys: List<b>): List<Pair<a, b>> {
+  List.fold(List.range(0, Int.min(List.length(xs), List.length(ys))), [], fn(acc: List<Pair<a, b>>, i: Int) =>
+    match List.get(xs, i) {
+      Some(x) => match List.get(ys, i) {
+        Some(y) => List.append(acc, Pair { first: x, second: y }),
+        None => acc,
+      },
+      None => acc,
+    })
+}
+
+// Each item with its position, from 0.
+fn List.indexed<a>(xs: List<a>): List<Pair<Int, a>> { List.zip(List.range(0, List.length(xs)), xs) }
+
+// Lists of `size` items (the last may be shorter). A size below 1 counts as 1.
+fn List.chunk<a>(xs: List<a>, size: Int): List<List<a>> {
+  let n = Int.max(size, 1);
+  List.map(List.range(0, (List.length(xs) + n - 1) / n), fn(i: Int) => List.take(List.drop(xs, i * n), n))
+}
+
+fn List.repeat<a>(x: a, n: Int): List<a> { List.map(List.range(0, n), fn(_i: Int) => x) }
+
+// Sorted by a key, keeping the original order among equal keys.
+fn List.sortBy<a, k: Order>(xs: List<a>, key: fn(a) -> k): List<a> {
+  List.fold(xs, [], fn(sorted: List<a>, x: a) => {
+    let before = List.filter(sorted, fn(y: a) => Order.compare(key(y), key(x)) != Greater);
+    let after = List.filter(sorted, fn(y: a) => Order.compare(key(y), key(x)) == Greater);
+    List.concat(List.append(before, x), after)
+  })
+}
+
+test listsWork {
+  List.take([1, 2, 3], 2) == [1, 2] && List.drop([1, 2, 3], 2) == [3] && List.take([1], 5) == [1]
+    && List.last([1, 2, 3]) == Some(3) && List.find([1, 2, 3, 4], fn(n: Int) => n > 2) == Some(3)
+    && List.findIndex(["a", "b"], fn(t: Text) => t == "b") == Some(1)
+    && List.any([1, 2], fn(n: Int) => n == 2) && !List.all([1, 2], fn(n: Int) => n == 2)
+    && List.flatMap([1, 2], fn(n: Int) => [n, n]) == [1, 1, 2, 2]
+    && List.partition([1, 2, 3, 4], fn(n: Int) => n % 2 == 0).first == [2, 4]
+    && List.zip([1, 2, 3], ["a", "b"]) == [Pair { first: 1, second: "a" }, Pair { first: 2, second: "b" }]
+    && List.chunk([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]
+    && List.sortBy(["ccc", "a", "bb", "d"], Text.length) == ["a", "d", "bb", "ccc"]
+    && List.filterMap(["1", "x", "3"], Text.toInt) == [1, 3] && List.count([1, 2, 3], fn(n: Int) => n > 1) == 2
+}

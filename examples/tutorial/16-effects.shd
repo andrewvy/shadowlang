@@ -1,0 +1,385 @@
+// Effects from basic to advanced: built-in effects, Fail, your own effects
+// with state, effect variables, dependency injection with handlers, fakes
+// that record, handlers that stop early, middleware, generic effects,
+// choosing a handler per environment, carrying on after `resume`, and
+// wrapping a built-in effect.
+
+// ---------- Basic 1: effects are in the signature ----------
+
+// Pure: no `/ {..}`, so it can't touch anything.
+fn greet(name: Text): Text { "Hello, ${name}" }
+
+// Reads and writes the database, and logs. The checker holds you to `{Db, Log}`.
+fn visit(name: Text): Text / {Db, Log} {
+  let key = "visits:" ++ name;
+  let n = Option.withDefault(Option.andThen(Db.get(key), Text.toInt), 0) + 1;
+  Db.put(key, Int.toText(n));
+  Log.info("visit from ${name}");
+  "${greet(name)}, visit ${n}"
+}
+
+// Calling an effectful function makes you effectful too.
+fn visitTwice(name: Text): Text / {Db, Log} {
+  visit(name);
+  visit(name)
+}
+
+// Tests run against in-memory Db and Log, so this never touches real data.
+test visitCounts {
+  visitTwice("ada") == "Hello, ada, visit 2"
+}
+
+// ---------- Basic 2: failing is an effect too ----------
+
+fn parsePort(t: Text): Int / {Fail<Text>} {
+  let Some(n) = Text.toInt(t) else { Fail.fail("not a number: ${t}") };
+  if n < 1 || n > 65535 { Fail.fail("out of range: ${t}") } else { n }
+}
+
+// catch turns "might fail" into a plain Result.
+fn parsePorts(xs: List<Text>): Result<List<Int>, Text> {
+  catch(fn() => List.map(xs, parsePort))
+}
+
+// Or handle Fail yourself: here a bad port falls back to a default.
+fn portOr(t: Text, fallback: Int): Int {
+  handle parsePort(t) with Fail<Text> {
+    fail(_) => fallback,
+  }
+}
+
+test failing {
+  parsePorts(["80", "443"]) == Ok([80, 443])
+    && parsePorts(["80", "http"]) == Err("not a number: http")
+    && portOr("99999", 8080) == 8080
+}
+
+// ---------- Intermediate 3: your own effect, with state ----------
+
+// The code says *what* it needs. A handler says *how*.
+effect Ids {
+  fn fresh(prefix: Text): Text
+}
+
+fn tagAll(xs: List<Text>): List<Text> / {Ids} {
+  List.map(xs, fn(x) => "${Ids.fresh("item")}=${x}")
+}
+
+// The handler keeps a counter. resume(value, newState) answers the caller
+// and updates the state. return(v) shapes the final result, and can see the state.
+type Tagged = { items: List<Text>, next: Int }
+
+fn tagFrom(start: Int, xs: List<Text>): Tagged {
+  handle tagAll(xs) with Ids(n = start) {
+    fresh(p) => resume("${p}-${n}", n + 1),
+    return(v) => Tagged { items: v, next: n },
+  }
+}
+
+test idsCount {
+  tagFrom(7, ["a", "b"]) == Tagged { items: ["item-7=a", "item-8=b"], next: 9 }
+}
+
+// ---------- Intermediate 4: effect variables in helpers ----------
+
+// `e` is whatever else `f` does. retry adds nothing and hides nothing.
+fn retry<a, e>(times: Int, f: fn() -> a / {Fail<Text>, e}): a / {Fail<Text>, e} {
+  match catch(f) {
+    Ok(v) => v,
+    Err(problem) => if times <= 1 { Fail.fail(problem) } else { retry(times - 1, f) },
+  }
+}
+
+// A flaky read: fails until the database says it's ready.
+fn flaky(): Text / {Db, Fail<Text>} {
+  let tries = Option.withDefault(Option.andThen(Db.get("tries"), Text.toInt), 0) + 1;
+  Db.put("tries", Int.toText(tries));
+  if tries < 3 { Fail.fail("not yet (${tries})") } else { "ready after ${tries}" }
+}
+
+// retry's `e` became Db here, so this needs {Db} and nothing more.
+fn eventually(): Result<Text, Text> / {Db} {
+  catch(fn() => retry(5, flaky))
+}
+
+test retries {
+  eventually() == Ok("ready after 3")
+}
+
+// ---------- Intermediate 5: dependency injection ----------
+
+type User = { id: Text, name: Text }
+
+// The app talks to "Users", not to a database.
+effect Users {
+  fn find(id: Text): Option<User>
+  fn save(u: User): Unit
+}
+
+fn rename(id: Text, name: Text): Result<User, Text> / {Users, Log} {
+  let Some(u) = Users.find(id) else { Err("no user ${id}") };
+  let renamed = User { name, ..u };
+  Users.save(renamed);
+  Log.info("renamed ${id}");
+  Ok(renamed)
+}
+
+// Real: Users backed by a typed table. Note the type: the Users effect
+// is gone and Db<users> takes its place.
+table users: Table<Text, User>
+
+fn withTableUsers<a, e>(f: fn() -> a / {Users, e}): a / {Db<users>, e} {
+  handle f() with Users {
+    find(id) => resume(Table.get(users, id)),
+    save(u) => resume(Table.put(users, u.id, u)),
+  }
+}
+
+// Fake: Users kept in a list inside the handler. No effects at all.
+fn withFakeUsers<a, e>(seed: List<User>, f: fn() -> a / {Users, e}): a / {e} {
+  handle f() with Users(rows = seed) {
+    find(id) => resume(std.List.find(rows, fn(r) => r.id == id)),
+    save(u) => resume((), List.append(List.filter(rows, fn(r) => r.id != u.id), u)),
+  }
+}
+
+// The same rename, two ways.
+fn renameInDb(id: Text, name: Text): Result<User, Text> / {Db<users>, Log} {
+  withTableUsers(fn() => rename(id, name))
+}
+
+test renameWithFake {
+  let ada = User { id: "1", name: "Ada" };
+  withFakeUsers([ada], fn() => rename("1", "Ada L.")) == Ok(User { id: "1", name: "Ada L." })
+    && withFakeUsers([], fn() => rename("2", "Bo")) == Err("no user 2")
+}
+
+test renameWithTable {
+  Table.put(users, "1", User { id: "1", name: "Ada" });
+  renameInDb("1", "Ada L.") == Ok(User { id: "1", name: "Ada L." })
+    && Table.get(users, "1") == Some(User { id: "1", name: "Ada L." })
+}
+
+// ---------- Advanced 6: fakes that record, for effects you can't undo ----------
+
+effect Mailer {
+  fn send(to: Text, body: Text): Unit
+}
+
+fn welcome(u: User): Unit / {Mailer} {
+  Mailer.send(u.id, "Welcome, ${u.name}!")
+}
+
+fn signUp(id: Text, name: Text): User / {Users, Mailer} {
+  let u = User { id, name };
+  Users.save(u);
+  welcome(u);
+  u
+}
+
+// Real: Email is irreversible, so only this function carries it, and
+// promoting it to a strict environment needs a person's approval.
+fn withRealMail<a, e>(f: fn() -> a / {Mailer, e}): a / {Email, e} {
+  handle f() with Mailer {
+    send(to, body) => resume(Email.send(to, body)),
+  }
+}
+
+type Sent = { to: Text, body: Text }
+type WithMail<a> = { value: a, sent: List<Sent> }
+
+// Fake: keeps every message instead of sending it, and hands them back.
+fn recordMail<a, e>(f: fn() -> a / {Mailer, e}): WithMail<a> / {e} {
+  handle f() with Mailer(sent = []) {
+    send(to, body) => resume((), List.append(sent, Sent { to, body })),
+    return(v) => WithMail { value: v, sent },
+  }
+}
+
+test signUpSendsOneWelcome {
+  let out = withFakeUsers([], fn() => recordMail(fn() => signUp("7", "Grace")));
+  out.sent == [Sent { to: "7", body: "Welcome, Grace!" }]
+}
+
+// ---------- Advanced 7: handlers that stop early ----------
+
+effect Budget {
+  fn spend(cost: Int): Unit
+}
+
+fn plan(steps: List<Int>): Int / {Budget} {
+  List.fold(steps, 0, fn(total, c) => { Budget.spend(c); total + c })
+}
+
+// A clause that doesn't resume ends the whole `handle` with its own value.
+fn withBudget<a, e>(limit: Int, f: fn() -> a / {Budget, e}): Result<a, Text> / {e} {
+  handle f() with Budget(left = limit) {
+    spend(c) => if c > left { Err("over budget by ${c - left}") } else { resume((), left - c) },
+    return(v) => Ok(v),
+  }
+}
+
+test budgets {
+  withBudget(10, fn() => plan([3, 4])) == Ok(7)
+    && withBudget(10, fn() => plan([3, 4, 5])) == Err("over budget by 2")
+}
+
+// ---------- Advanced 8: middleware, a handler on top of a handler ----------
+
+// Handles Users by asking the *outer* Users handler, and remembers answers.
+// Inside a clause, performing Users goes to the next handler out.
+fn cacheUsers<a, e>(f: fn() -> a / {Users, e}): a / {Users, e} {
+  handle f() with Users(seen: List<User> = []) {
+    find(id) => match std.List.find(seen, fn(u) => u.id == id) {
+      Some(u) => resume(Some(u)),
+      None => {
+        let found = Users.find(id);
+        resume(found, List.concat(seen, Option.withDefault(Option.map(found, fn(u) => [u]), [])))
+      },
+    },
+    save(u) => {
+      Users.save(u);
+      resume((), List.append(List.filter(seen, fn(s) => s.id != u.id), u))
+    },
+  }
+}
+
+// A fake that counts how often it is asked, to prove the cache works.
+type Counted<a> = { value: a, finds: Int }
+
+fn countFinds<a, e>(f: fn() -> a / {Users, e}): Counted<a> / {Users, e} {
+  handle f() with Users(n = 0) {
+    find(id) => resume(Users.find(id), n + 1),
+    save(u) => resume(Users.save(u)),
+    return(v) => Counted { value: v, finds: n },
+  }
+}
+
+fn lookTwice(id: Text): Bool / {Users} {
+  Users.find(id) == Users.find(id)
+}
+
+test cacheAsksOnce {
+  let ada = User { id: "1", name: "Ada" };
+  let plain = withFakeUsers([ada], fn() => countFinds(fn() => lookTwice("1")));
+  let cached = withFakeUsers([ada], fn() => countFinds(fn() => cacheUsers(fn() => lookTwice("1"))));
+  plain.finds == 2 && cached.finds == 1
+}
+
+// ---------- Advanced 9: generic effects ----------
+
+// An effect can take type parameters, so one handler serves any record.
+effect Kv<v> {
+  fn get(key: Text): Option<v>
+  fn put(key: Text, value: v): Unit
+}
+
+fn bump(key: Text): Int / {Kv<Int>} {
+  let n = Option.withDefault(Kv.get(key), 0) + 1;
+  Kv.put(key, n);
+  n
+}
+
+fn inMemory<v, a, e>(f: fn() -> a / {Kv<v>, e}): a / {e} {
+  handle f() with Kv(m = std.Map.empty()) {
+    get(k) => resume(std.Map.get(m, k)),
+    put(k, x) => resume((), std.Map.insert(m, k, x)),
+  }
+}
+
+test kvWorks {
+  inMemory(fn() => { bump("a"); bump("b"); bump("a") }) == 2
+}
+
+// ---------- Advanced 10: choosing the handler per environment ----------
+
+// One place picks what Users means, from the server's settings.
+// `shadow serve staging --config users=demo` serves the demo data;
+// everywhere else, rows in the users table (SQLite or your Postgres).
+fn renameRoute(id: Text, name: Text): Result<User, Text> / {Config, Db<users>, Log} {
+  match Config.get("users") {
+    Some(mode) => if mode == "demo" {
+      withFakeUsers([User { id: "1", name: "Demo" }], fn() => rename(id, name))
+    } else {
+      withTableUsers(fn() => rename(id, name))
+    },
+    None => withTableUsers(fn() => rename(id, name)),
+  }
+}
+
+// ---------- Advanced 11: carrying on after the rest ----------
+
+// `let rest = resume(v);` runs the rest of the handled code first, then the
+// clause carries on with `rest`, what the `handle` would have ended with.
+// Here each span wraps everything that ran after it.
+effect Span {
+  fn enter(name: Text): Unit
+}
+
+fn steps(): Int / {Span} {
+  Span.enter("load");
+  Span.enter("save");
+  42
+}
+
+fn outline(): Text {
+  handle Int.toText(steps()) with Span {
+    enter(name) => {
+      let rest = resume(());
+      "${name}(${rest})"
+    },
+  }
+}
+
+// The clause runs where the `handle` is, so the code after `resume` can use
+// effects from outside: here it logs once the work is done.
+fn logSpans<a, e>(f: fn() -> a / {Span, e}): a / {Log, e} {
+  handle f() with Span {
+    enter(name) => {
+      let rest = resume(());
+      Log.info("finished ${name}");
+      rest
+    },
+  }
+}
+
+test carryOn {
+  outline() == "load(save(42))" && logSpans(steps) == 42
+}
+
+// ---------- Advanced 12: wrapping a built-in effect ----------
+
+// A handler can wrap `Db` too. Its clauses see each operation first, and inside
+// a clause `Db.get` goes on outwards, in the end to the environment. The
+// `handle` still performs `Db`, so it grants nothing and hides nothing.
+// Here writes wait until the work is done, and reads see the waiting writes:
+// if the work fails, nothing was written.
+type Write = { key: Text, value: Text }
+
+fn allOrNothing<a, e>(f: fn() -> a / {Db, e}): a / {Db, e} {
+  handle f() with Db(pending: List<Write> = []) {
+    get(k) => match std.List.find(List.reverse(pending), fn(w) => w.key == k) {
+      Some(w) => resume(Some(w.value)),
+      None => resume(Db.get(k)),
+    },
+    put(k, v) => resume((), List.append(pending, Write { key: k, value: v })),
+    return(v) => {
+      List.map(pending, fn(w) => Db.put(w.key, w.value));
+      v
+    },
+  }
+}
+
+fn transfer(n: Int): Int / {Db, Fail<Text>} {
+  let have = Option.withDefault(Option.andThen(Db.get("from"), Text.toInt), 0);
+  Db.put("from", Int.toText(have - n));
+  Db.put("to", Int.toText(n));
+  if have < n { Fail.fail("only ${have} left") } else { have - n }
+}
+
+test allOrNothingWrites {
+  Db.put("from", "10");
+  let ok = catch(fn() => allOrNothing(fn() => transfer(4)));
+  let tooMuch = catch(fn() => allOrNothing(fn() => transfer(50)));
+  ok == Ok(6) && tooMuch == Err("only 6 left") && Db.get("from") == Some("6") && Db.get("to") == Some("4")
+}

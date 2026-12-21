@@ -1,0 +1,54 @@
+// Frozen: std 0.1.0 exactly as it was released (KNOWN_STD pins its hashes; tests build from here).
+// "r\n" in Text.lines is what "\r\n" meant to the lexer then, written out so it keeps its hash.
+// ---------- Text ----------
+
+fn Text.isBlank(t: Text): Bool { Text.trim(t) == "" }
+
+fn Text.repeat(t: Text, n: Int): Text { Text.join(List.repeat(t, n), "") }
+
+// Every occurrence of `target` replaced with `replacement`.
+fn Text.replace(t: Text, target: Text, replacement: Text): Text {
+  if target == "" { t } else { Text.join(Text.split(t, target), replacement) }
+}
+
+fn Text.chars(t: Text): List<Text> { if t == "" { [] } else { Text.split(t, "") } }
+
+// Pad on the left with `fill` to at least `width` characters.
+fn Text.padStart(t: Text, width: Int, fill: Text): Text {
+  if fill == "" { t } else { Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "") ++ t }
+}
+
+fn Text.padEnd(t: Text, width: Int, fill: Text): Text {
+  if fill == "" { t } else { t ++ Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "") }
+}
+
+// The words, split on spaces, tabs and newlines.
+fn Text.words(t: Text): List<Text> {
+  List.filter(Text.split(Text.replace(Text.replace(t, "\n", " "), "\t", " "), " "), fn(w: Text) => w != "")
+}
+
+fn Text.lines(t: Text): List<Text> { Text.split(Text.replace(t, "r\n", "\n"), "\n") }
+
+fn Text.endsWith(t: Text, suffix: Text): Bool {
+  Text.length(suffix) <= Text.length(t) && Text.join(List.drop(Text.chars(t), Text.length(t) - Text.length(suffix)), "") == suffix
+}
+
+// At most `n` characters, ending in "..." when cut.
+fn Text.truncate(t: Text, n: Int): Text {
+  if Text.length(t) <= n { t } else { Text.join(List.take(Text.chars(t), Int.max(n - 3, 0)), "") ++ "..." }
+}
+
+// Lowercase letters and digits joined by dashes, for URLs: "Hello, World!" is "hello-world".
+fn Text.slug(t: Text): Text {
+  let keep = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let dashed = Text.join(List.map(Text.chars(Text.lower(t)), fn(c: Text) => if Text.contains(keep, c) { c } else { "-" }), "");
+  Text.join(List.filter(Text.split(dashed, "-"), fn(w: Text) => w != ""), "-")
+}
+
+test textWorks {
+  Text.isBlank("  ") && Text.repeat("ab", 3) == "ababab" && Text.replace("a-b-c", "-", "+") == "a+b+c"
+    && Text.padStart("7", 3, "0") == "007" && Text.padEnd("ab", 4, ".") == "ab.." && Text.padStart("long", 2, "0") == "long"
+    && Text.words(" one  two\nthree ") == ["one", "two", "three"] && Text.lines("ar\nb") == ["a", "b"]
+    && Text.truncate("hello world", 8) == "hello..." && Text.slug("Hello, World! 2026") == "hello-world-2026"
+    && Text.endsWith("report.pdf", ".pdf") && !Text.endsWith("a", "abc")
+}

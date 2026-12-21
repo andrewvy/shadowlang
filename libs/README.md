@@ -1,0 +1,103 @@
+# The blessed libraries
+
+Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
+`shadowlang/*` from the Hub as public projects. Each folder is one
+library's source; each is pure (no tables, and no effects except `Derive` in assets).
+
+| Library | Pins | What it gives |
+| --- | --- | --- |
+| [`shadowlang/css`](css/css.shd) | | Styles as values: typed declarations (`css.padding([css.px(6), css.px(12)])`, `css.display(Flex)`), classes with hashed names (`css.style("btn", ..)` is `btn-3fa2c1`), states and media (`css.hover`, `css.child`, `css.narrow`), variants (`css.variant(btn, "primary", ..)`), tokens (`css.define`, `css.token`), and a checked stylesheet: a bad property, value or selector is left out and `css.problems(..)` says why |
+| [`shadowlang/ui`](ui/ui.shd) | css | Shadow Hub's design system: `ui.page`, `ui.topBar`, head bands and tabs (`ui.band`, `ui.crumbs`, `ui.tabs`), notices, empty states, badges, buttons, fields, facts, item lists, tables, avatars, people, versions with word names (`amber-fjord`), who did it (`ui.principal`), terminal figures; a `ui.Theme`, its tokens as `ui.t.*`, and every class as `ui.styles.*` |
+| [`shadowlang/highlight`](highlight/highlight.shd) | css | Shadowlang source split into pieces (keywords, text, comments, type names, labels, numbers) and shown marked: `highlight.source(text)` |
+| [`shadowlang/markdown`](markdown/markdown.shd) | css | Markdown to safe `Html` for text from strangers: `markdown.render(text)`. No raw HTML, links through Html's URL check, images shown as links |
+| [`shadowlang/assets`](assets/assets.shd) | | Images and stylesheets as recipes the runtime makes once and serves for good: `assets.cover(photo, 400, 300)`, `assets.contain(..)`, responsive `assets.picture(..)` and `assets.srcset(..)`, `assets.stylesheet([site, more])`, `assets.preloadFont(..)`, and `assets.warm` to make an upload's sizes when it is saved. The one library that performs an effect (`Derive`), so an app adds it with `shadow lib add shadowlang/assets --allow Derive` |
+
+Two more are about databases:
+
+| Library | What it gives |
+| --- | --- |
+| [`shadowlang/db`](db/db.shd) | Typed queries as values: field paths (`.done`, `.by.name`), conditions, order, paging with cursors, `db.atomic` transactions, and `db.eval`, the reference every database's answers are tested against |
+| [`shadowlang/postgres`](../rust/crates/shadow-libs/libs/postgres/postgres.shd) | The Postgres wire protocol over `Net`: TLS upgrade (done by the runtime), SCRAM-SHA-256 sign-in, statements with bound parameters. `shadow serve --db postgres://...` runs it in a sandbox of its own, with its own fuel and only the database's origin. Apps don't call it |
+
+[`example/app.shd`](example/app.shd) pins all four and builds a library's page from them.
+
+## Using them
+
+```sh
+export SHADOW_REGISTRY=https://<your hub>/r/public
+shadow lib add shadowlang/css
+shadow lib add shadowlang/ui
+```
+
+```shadow
+fn hello.page(name: Text): Html {
+  ui.page("Hello", ui.topBar(ui.bar("Hello")), ui.noHead(), ui.notice(Success, "Hi " ++ name, ""))
+}
+```
+
+A class is a value, so markup takes it as `class={..}`, and an unknown one is an unknown name:
+
+```shadow
+fn app.card(): css.Style {
+  css.style("card", [css.padding([css.px(16)]), css.border(css.px(1), Solid, ui.t.line()), css.radius([css.px(8)])])
+    |> css.hover([css.borderColor(ui.t.muted())])
+}
+
+fn app.page(): Html {
+  ui.pageWith(ui.theme(), [app.card()], "Cards", ui.topBar(ui.bar("App")), ui.noHead(), <div class={app.card()}>Hi</div>)
+}
+```
+
+A library's constructors are written bare (`Success`, `Flex`) or under the library's name
+(`ui.Success`, `css.Flex`); use the second form when your own types have one of the same name.
+
+## Their docs
+
+Each library has a `README.md` (its front page: on the registry, in `shadow lib search` and
+`shadow lib show`, and in `shadow doc <alias>` once pinned) and guides in `docs/`. Examples in
+them, and in the `///` docs in the source, are checked and run like tests, and write the
+library's names the way an app does (`css.px(4)`, `ui.page(..)`), so the library's workspace
+runs `shadow lib name shadowlang/<name>` before saving them.
+
+## Building and testing them
+
+`libs/test.sh` builds each library in a fresh workspace in dependency order, saves its docs, runs its tests,
+publishes it to a throwaway registry, pins it in the next, and runs the example against all
+four. The Hub's own tests run the same loop through a Hub: each library's code is a project
+under the `shadowlang` org, edited and tested through the Hub, published from that project to
+`/r/public`, pinned by the next library from there, and an app pins all four without signing in.
+
+## Publishing a release on a Hub
+
+The libraries live as projects under the `shadowlang` org. Nobody can sign up as or make that
+org (it's a reserved name), so the Hub's operator makes it once for its owner and puts it on a
+plan that isn't held to the free plan's request rate:
+
+```sh
+curl -X POST "$HUB/v1/hub/operator/orgs" -H "authorization: Bearer $OPERATOR" -d '{"slug":"shadowlang","owner":"<handle>"}'
+curl -X POST "$HUB/v1/hub/plan" -H "authorization: Bearer $OPERATOR" -d '{"org":"shadowlang","plan":"unlimited"}'
+```
+
+Then, for each library in order (css first; ui, highlight and markdown pin css), as a member
+of the org, signed in with `shadow hub login`:
+
+```sh
+shadow hub project create shadowlang/ui        # once; links this workspace to the project
+export SHADOW_REGISTRY=$HUB/r/public
+shadow lib add shadowlang/css                  # what it pins, from the public registry
+shadow lib name shadowlang/ui                  # its docs write its names as users do (ui.page)
+shadow edit libs/ui/ui.shd --intent "shadowlang/ui"
+shadow edit libs/ui/docs/building-a-page.md    # each guide, then the README that links them
+shadow edit libs/ui/README.md
+shadow test
+shadow lib publish shadowlang/ui 0.1.0
+```
+
+Projects are private by default; make each library's project public (the project's Settings
+page, or `POST /v1/hub/orgs/shadowlang/projects/<name>/visibility {"visibility": "public"}`) so
+anyone can read its code. Installing goes through the registry either way.
+
+The release is the project's branch, so the code people install is the code they can browse on
+the project's Code tab. While the project bootstraps, an agent's key may sign `shadowlang/*`
+releases; later releases should be signed by a person's key
+(`shadow lib publish --key <security key>`), with `--handoff-key` moving the name to it.

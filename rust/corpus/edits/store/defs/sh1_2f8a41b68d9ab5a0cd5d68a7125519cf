@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"IssueV1","record":[["author",{"t":"Int"}],["body",{"t":"Text"}],["created",{"t":"Int"}],["id",{"t":"Int"}],["status",{"t":"Text"}],["title",{"t":"Text"}]]}}

@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Task","record":[["done",{"t":"Bool"}],["priority",{"t":"named","h":"sh1_9784a96a125078391af2c2221353e06d"}],["title",{"t":"Text"}]]}}

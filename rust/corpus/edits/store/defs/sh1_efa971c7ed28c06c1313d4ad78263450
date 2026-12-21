@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[{"t":"Request"}],"ret":{"t":"Text"},"eff":[]},"body":{"k":"lam","params":[{"n":"req","t":{"t":"Request"}}],"body":{"k":"call","f":{"k":"builtin","name":"Option.withDefault"},"args":[{"k":"call","f":{"k":"builtin","name":"Request.cookie"},"args":[{"k":"local","i":0},{"k":"lit","v":"name"}]},{"k":"lit","v":"guest"}]}}}}

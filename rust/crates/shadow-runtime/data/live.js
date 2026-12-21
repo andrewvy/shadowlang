@@ -1,0 +1,86 @@
+(()=>{"use strict";
+const streams=new Map();
+async function refresh(el){if(!el.isConnected)return;try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text()}catch(e){}}
+function follow(el){if(el.__live)return;el.__live=1;const url=el.getAttribute("live-events"),topics=(el.getAttribute("live-topic")||"message").split(/\s+/).filter(Boolean);
+let s=streams.get(url);if(!s){s={es:new EventSource(url),els:new Set(),topics:new Set(),t:0};streams.set(url,s);const go=()=>{clearTimeout(s.t);s.t=setTimeout(()=>s.els.forEach(refresh),100)};s.go=go;
+// Unnamed events (Response.events) arrive as "message", their topic in the id ("topic@seq").
+s.es.addEventListener("message",e=>{const t=String(e.lastEventId||"").split("@")[0];if(s.topics.has("message")||s.topics.has(t))go()})}
+s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t);if(t!=="message")s.es.addEventListener(t,s.go)}}
+function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow)}
+function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.textContent=msg}
+const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
+const why=(text,r)=>{try{const j=JSON.parse(text);const m=j&&(j.error&&(j.error.message||j.error)||j.error_description||j.message);if(typeof m==="string"&&m)return m}catch(x){}return text.trim()||r.status+" "+r.statusText};
+const hashed=f=>{const o={},h=new URLSearchParams(location.hash.slice(1));for(const n of(f.getAttribute("live-hash")||"").split(/\s+/))if(n&&h.get(n)!==null)o[n]=h.get(n);return o};
+const same=t=>{try{const u=new URL(t,location.href);return u.origin===location.origin?u.href:null}catch(x){return null}};
+const creds=l=>(l||[]).map(c=>typeof c==="string"?{type:"public-key",id:unb64u(c)}:{...c,id:unb64u(c.id)});
+async function passkey(kind,opts){const k=opts.publicKey||opts;const pk={...k,challenge:unb64u(k.challenge)};
+if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentials=creds(k.excludeCredentials);
+const c=await navigator.credentials.create({publicKey:pk});return{registration:{credentialId:b64u(c.rawId),attestationObject:b64u(c.response.attestationObject),clientDataJSON:b64u(c.response.clientDataJSON)}}}
+pk.allowCredentials=creds(k.allowCredentials);const c=await navigator.credentials.get({publicKey:pk});
+return{assertion:{credentialId:b64u(c.rawId),authenticatorData:b64u(c.response.authenticatorData),clientDataJSON:b64u(c.response.clientDataJSON),signature:b64u(c.response.signature)}}}
+document.addEventListener("submit",async e=>{const f=e.target;if(!(f instanceof HTMLFormElement)||!f.hasAttribute("live"))return;e.preventDefault();
+const sub=e.submitter||null,attr=n=>sub&&sub.hasAttribute(n)?sub.getAttribute(n):f.getAttribute(n);
+const action=sub&&sub.hasAttribute("formaction")?sub.formAction:f.action,method=((sub&&sub.getAttribute("formmethod"))||f.getAttribute("method")||"post").toUpperCase();
+const mode=f.getAttribute("live")||"json",fd=new FormData(f,sub||undefined),headers={};let body;
+if(mode==="multipart")body=fd;else if(mode==="text"){const v=[...fd.values()].find(x=>typeof x==="string");body=v===undefined?"":v;headers["content-type"]="text/plain; charset=utf-8"}
+else{const o={};for(const[k,v]of fd)if(typeof v==="string")o[k]=v===""?null:v;body=JSON.stringify({...o,...hashed(f)});headers["content-type"]="application/json"}
+const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>b.disabled=true);
+try{let r=await fetch(action,{method,headers,body,credentials:"same-origin"});let text=await r.text();
+if(!r.ok){say(f,why(text,r));return}
+const pk=f.getAttribute("live-passkey");
+if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}
+const kind=/^(signup|create|register)$/.test(pk)?"create":"get";let answer;
+try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+const o=hashed(f);for(const[k,v]of fd)if(typeof v==="string"&&v!=="")o[k]=v;
+const finish=f.getAttribute("live-finish")||action.replace(/\/begin(?=$|\?)/,"/finish");
+r=await fetch(finish,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...answer}),credentials:"same-origin"});text=await r.text();
+if(!r.ok){say(f,why(text,r));return}
+const next=f.getAttribute("live-next");if(next!==null){const nu=same(next);if(!nu){say(f,"live-next is not on this site");return}let d={};try{d=JSON.parse(text)||{}}catch(x){}
+while(d.request&&d.done!==true){if(typeof d.message==="string")say(f,d.message);let more;
+try{more=await passkey("get",d.request)}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+r=await fetch(nu,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...more}),credentials:"same-origin"});text=await r.text();
+if(!r.ok){say(f,why(text,r));return}try{d=JSON.parse(text)||{}}catch(x){d={}}}
+if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet");return}}}
+const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
+const then=attr("live-then");if(!then){location.reload();return}
+let data={};try{data=JSON.parse(text)||{}}catch(x){}
+const u=same(then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(data[k]==null?"":String(data[k]))));
+if(u)location.assign(u);else location.reload()}
+catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false)}});
+function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
+const at=p=>{let n=root;for(const i of p)n=n&&n.childNodes[i];return n};
+const sync=el=>{const t=el.tagName;if(el===document.activeElement&&(lastN.get(el)||0)>acked)return;if((t==="INPUT"||t==="TEXTAREA")&&el.type!=="checkbox"&&el.type!=="radio"&&el.hasAttribute("value"))el.value=el.getAttribute("value");if(t==="INPUT")el.checked=el.hasAttribute("checked");if(t==="OPTION")el.selected=el.hasAttribute("selected")};
+const build=x=>{if(typeof x==="string")return document.createTextNode(x);const el=document.createElement(x[0]);for(const[k,a]of x[1])el.setAttribute(k,a);for(const c of x[2])el.appendChild(build(c));sync(el);return el};
+const apply=ops=>{for(const o of ops){const n=at(o[1]);if(!n)return false;const k=o[0];
+if(k==="t"){if(n.nodeType!==3)return false;n.data=o[2];const p=n.parentNode;if(p&&p.tagName==="TEXTAREA"&&!(p===document.activeElement&&(lastN.get(p)||0)>acked))p.value=o[2]}
+else if(k==="r"){if(n===root)return false;n.replaceWith(build(o[2]))}
+else if(k==="a"){if(n.nodeType!==1||n===root)return false;if(o[3]===null)n.removeAttribute(o[2]);else n.setAttribute(o[2],o[3]);sync(n)}
+else if(k==="p")for(const c of o[2])n.appendChild(build(c));
+else if(k==="x"){while(n.childNodes.length>o[2])n.lastChild.remove()}
+else if(k==="k"){const old=[...n.childNodes];n.replaceChildren(...o[2].map(s=>typeof s==="number"?old[s]:build(s)))}else return false}return true};
+const note=t=>{let el=root.previousElementSibling;if(!el||!el.hasAttribute("live-note")){if(!t)return;el=document.createElement("p");el.className="live-error";el.setAttribute("live-note","");el.setAttribute("role","alert");root.before(el)}el.textContent=t;el.hidden=!t};
+const send=m=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(m))};
+const connect=()=>{const u=new URL(location.href);u.protocol=u.protocol==="https:"?"wss:":"ws:";u.hash="";ws=new WebSocket(u.href);
+ws.onopen=()=>{delay=500;root.removeAttribute("live-offline");note("")};
+ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(x){return}
+if(typeof m.ack==="number")acked=m.ack;
+if(m.t==="full"){v=m.v;root.replaceChildren(...m.c.map(build));note("")}
+else if(m.t==="patch"){if(m.from!==v||!apply(m.ops)){send({t:"resync"});return}v=m.v;note("")}
+else if(m.t==="reload")location.reload();else if(m.t==="error")note(m.text)};
+ws.onclose=()=>{root.setAttribute("live-offline","");setTimeout(connect,delay);delay=Math.min(delay*2,10000)}};
+const fire=(e,el,name,id)=>{let x;
+if(name==="submit"||(name==="click"&&(el.tagName==="A"||el.tagName==="BUTTON")))e.preventDefault();
+if(name==="input"||name==="change")x=el.type==="checkbox"||el.type==="radio"?(el.checked?"true":"false"):String(el.value);
+else if(name==="keydown"||name==="keyup")x=e.key;
+else if(name==="submit"){x={};for(const[k,a]of new FormData(el,e.submitter||undefined))if(typeof a==="string")x[k]=a}
+const m={t:"ev",v,id:+id,n:++seq};if(x!==undefined)m.x=x;lastN.set(el,seq);const d=+(el.getAttribute("live-debounce")||0);
+if(d>0){clearTimeout(timers.get(el));timers.set(el,setTimeout(()=>send(m),d))}else send(m)};
+const still=new Set(["focus","blur","mouseenter","mouseleave"]);
+for(const name of["click","dblclick","focus","blur","mouseenter","mouseleave","input","change","keydown","keyup","submit"])root.addEventListener(name,e=>{let el=e.target;
+while(el&&el!==root){if(el.nodeType===1){const on=" "+(el.getAttribute("live-on")||"")+" ",i=on.indexOf(" "+name+":");if(i>=0){fire(e,el,name,on.slice(i+name.length+2,on.indexOf(" ",i+1)));return}}if(still.has(name))return;el=el.parentNode}},true);
+connect()}
+const scanApps=()=>document.querySelectorAll("[live-app]").forEach(app);
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",()=>{scan();scanApps()});else{scan();scanApps()}
+new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});
+})();

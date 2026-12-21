@@ -1,0 +1,226 @@
+//! Format 2 stores: objects in packs behind the ObjectStore every consumer uses.
+
+use shadow_store::check::check_store;
+use shadow_store::latency::LatencyStore;
+use shadow_store::pack::content_name;
+use shadow_store::packed::{FORMAT_KEY, INDEX_KEY, MERGE_AT, PackIndex, PackedStore, read_format, upgrade};
+use shadow_store::{DirStore, MemoryStore, ObjectStore};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn objects(tag: &str, n: usize) -> Vec<(String, String)> {
+    (0..n).map(|i| (format!("defs/{tag}{i:04}"), format!(r#"{{"v":1,"def":{{"kind":"fn","n":"{tag}{i}"}}}}"#))).collect()
+}
+
+async fn index(s: &dyn ObjectStore) -> PackIndex {
+    serde_json::from_str(&s.get(INDEX_KEY).await.unwrap().unwrap().body).unwrap()
+}
+
+/// A memory store, the counting layer over it, and a PackedStore over that.
+fn layered() -> (Arc<MemoryStore>, Arc<LatencyStore>, PackedStore) {
+    let mem = Arc::new(MemoryStore::new());
+    let net = Arc::new(LatencyStore::new(mem.clone(), Duration::ZERO));
+    let packed = PackedStore::new(net.clone());
+    (mem, net, packed)
+}
+
+#[tokio::test]
+async fn a_format_1_store_is_left_as_it_is() {
+    let (mem, _, s) = layered();
+    let items = objects("a", 3);
+    assert_eq!(s.put_many(&items).await.unwrap(), vec![true; 3]);
+    assert_eq!(mem.get("defs/a0001").await.unwrap().unwrap().body, items[1].1);
+    assert!(mem.list("packs/").await.unwrap().is_empty());
+    assert_eq!(s.format().await.unwrap(), 1);
+    assert!(check_store(&s, 8, true).await.iter().all(|c| c.ok));
+}
+
+#[tokio::test]
+async fn upgrade_packs_loose_objects_and_reads_come_from_the_pack() {
+    let mem = Arc::new(MemoryStore::new());
+    let items = objects("a", 40);
+    mem.put_many(&items).await.unwrap();
+    mem.put_if_absent("refs/ns/main", "{}").await.unwrap();
+    let r = upgrade(mem.clone()).await.unwrap().expect("upgraded");
+    assert_eq!((r.objects, r.loose_packed, r.packs_before), (40, 40, 0));
+    assert_eq!(read_format(mem.as_ref()).await.unwrap(), 2);
+    assert!(upgrade(mem.clone()).await.unwrap().is_none(), "twice changes nothing");
+    let ix = index(mem.as_ref()).await;
+    assert_eq!(ix.packs.len(), 1);
+    assert_eq!(ix.retired.len(), 1, "the loose copies wait for the grace period");
+
+    // Reading through a fresh process: two requests for the whole codebase (format and index
+    // together, then the pack), whatever is asked.
+    let net = Arc::new(LatencyStore::new(mem.clone(), Duration::ZERO));
+    let s = PackedStore::new(net.clone());
+    for (k, b) in &items {
+        assert_eq!(&s.get(k).await.unwrap().unwrap().body, b);
+    }
+    assert_eq!(net.counts().gets, 3, "meta/format, packs/index, the pack");
+    assert_eq!(s.get("defs/none").await.unwrap(), None);
+    // The pack is named by its bytes, and the dictionary it needs was uploaded once.
+    let id = ix.packs.keys().next().unwrap().clone();
+    assert_eq!(content_name(&mem.get_bytes(&format!("packs/{id}")).await.unwrap().unwrap()), id);
+    assert_eq!(ix.dicts.len(), 1);
+    assert!(mem.get_bytes(&format!("dicts/{}", ix.dicts.iter().next().unwrap())).await.unwrap().is_some());
+    // Everything else reads as before.
+    assert_eq!(s.get("refs/ns/main").await.unwrap().unwrap().body, "{}");
+    let listed = s.list("defs/").await.unwrap();
+    assert_eq!(listed.len(), 40);
+}
+
+#[tokio::test]
+async fn put_many_writes_one_pack_and_the_index() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let net = Arc::new(LatencyStore::new(mem.clone(), Duration::ZERO));
+    let s = PackedStore::new(net.clone());
+    let mut items = objects("b", 30);
+    items.push(("refs/ns/x".into(), "ptr".into()));
+    items.push(items[0].clone());
+    net.reset();
+    let w = s.put_many(&items).await.unwrap();
+    assert_eq!(&w[..30], &[true; 30]);
+    assert!(w[30], "a pointer is written loose");
+    assert!(!w[31], "a key twice in one batch is written once");
+    // The pack, the index (the dictionary went up with the upgrade), the loose pointer.
+    assert_eq!(net.counts().puts, 3);
+    net.reset();
+    s.put_many(&objects("b2", 3)).await.unwrap();
+    assert_eq!(net.counts().puts, 2, "the pack and the index");
+    assert_eq!(mem.get("refs/ns/x").await.unwrap().unwrap().body, "ptr");
+    assert!(mem.get("defs/b0000").await.unwrap().is_none(), "not loose");
+    // Written again: already there.
+    assert_eq!(s.put_many(&items[..2]).await.unwrap(), vec![false, false]);
+    assert!(!s.put_if_absent("defs/b0003", "other").await.unwrap());
+    // Another process reads it all.
+    let other = PackedStore::new(mem.clone());
+    assert_eq!(other.get("defs/b0007").await.unwrap().unwrap().body, items[7].1);
+}
+
+#[tokio::test]
+async fn writers_racing_on_the_index_both_land_and_a_stale_reader_catches_up() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let (a, b, reader) = (PackedStore::new(mem.clone()), PackedStore::new(mem.clone()), PackedStore::new(mem.clone()));
+    // The reader reads the index before either write.
+    assert_eq!(reader.get("defs/c0000").await.unwrap(), None);
+    a.format().await.unwrap();
+    b.format().await.unwrap();
+    let (c, d) = (objects("c", 5), objects("d", 5));
+    let (ra, rb) = tokio::join!(a.put_many(&c), b.put_many(&d));
+    ra.unwrap();
+    rb.unwrap();
+    assert_eq!(index(mem.as_ref()).await.packs.len(), 2, "the second compare-and-swap read the index again");
+    for (k, body) in objects("c", 5).into_iter().chain(objects("d", 5)) {
+        assert_eq!(reader.get(&k).await.unwrap().unwrap().body, body, "{k}");
+    }
+}
+
+#[tokio::test]
+async fn small_packs_are_folded_together() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let s = PackedStore::new(mem.clone());
+    for i in 0..MERGE_AT {
+        s.put_many(&objects(&format!("e{i}"), 3)).await.unwrap();
+    }
+    assert_eq!(index(mem.as_ref()).await.packs.len(), MERGE_AT);
+    s.put_many(&objects("f", 3)).await.unwrap();
+    let ix = index(mem.as_ref()).await;
+    assert_eq!(ix.packs.len(), 1, "the ninth write folded in the eight small packs");
+    assert_eq!(ix.retired.last().unwrap().packs.len(), MERGE_AT);
+    let fresh = PackedStore::new(mem.clone());
+    for i in 0..MERGE_AT {
+        for (k, b) in objects(&format!("e{i}"), 3) {
+            assert_eq!(fresh.get(&k).await.unwrap().unwrap().body, b);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repack_merges_then_deletes_after_the_grace_period() {
+    let mem = Arc::new(MemoryStore::new());
+    mem.put_many(&objects("g", 10)).await.unwrap();
+    upgrade(mem.clone()).await.unwrap();
+    let s = PackedStore::new(mem.clone());
+    s.put_many(&objects("h", 10)).await.unwrap();
+    // Written by an older build after the upgrade: loose.
+    mem.put_if_absent("defs/old", "old").await.unwrap();
+    let r = s.repack(3_600_000).await.unwrap();
+    assert_eq!((r.packs_before, r.objects, r.packs_deleted, r.loose_deleted), (2, 21, 0, 0));
+    assert_eq!(index(mem.as_ref()).await.packs.len(), 1);
+    assert!(mem.get("defs/g0000").await.unwrap().is_some(), "still inside the grace period");
+    // With no grace left, what was retired goes; everything still reads.
+    let r = s.repack(0).await.unwrap();
+    assert!(r.pack.is_none(), "nothing left to pack");
+    assert_eq!(r.loose_deleted, 11);
+    assert_eq!(r.packs_deleted, 2);
+    assert_eq!(r.waiting, 0);
+    assert!(mem.list("defs/").await.unwrap().is_empty());
+    assert_eq!(mem.list("packs/").await.unwrap().len(), 2, "one pack and the index");
+    let fresh = PackedStore::new(mem.clone());
+    for (k, b) in objects("g", 10).into_iter().chain(objects("h", 10)) {
+        assert_eq!(fresh.get(&k).await.unwrap().unwrap().body, b);
+    }
+    assert_eq!(fresh.get("defs/old").await.unwrap().unwrap().body, "old");
+}
+
+#[tokio::test]
+async fn a_pack_that_does_not_match_its_name_is_refused() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    PackedStore::new(mem.clone()).put_many(&objects("i", 3)).await.unwrap();
+    let id = index(mem.as_ref()).await.packs.keys().next().unwrap().clone();
+    let key = format!("packs/{id}");
+    let mut bytes = mem.get_bytes(&key).await.unwrap().unwrap();
+    mem.delete(&key).await.unwrap();
+    let n = bytes.len();
+    bytes[n / 2] ^= 1;
+    mem.put_bytes_if_absent(&key, &bytes).await.unwrap();
+    let err = PackedStore::new(mem.clone()).get("defs/i0000").await.unwrap_err();
+    assert!(err.to_string().contains("does not hash to its name"), "{err}");
+}
+
+#[tokio::test]
+async fn stores_that_hold_only_text_are_not_upgraded() {
+    struct TextOnly(MemoryStore);
+    #[async_trait::async_trait]
+    impl ObjectStore for TextOnly {
+        async fn get(&self, key: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+            self.0.get(key).await
+        }
+        async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
+            self.0.put_if_absent(key, body).await
+        }
+        async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+            self.0.put_if_match(key, body, etag).await
+        }
+        async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
+            self.0.list(prefix).await
+        }
+    }
+    let t = Arc::new(TextOnly(MemoryStore::new()));
+    assert!(upgrade(t.clone()).await.is_err());
+    assert!(t.get(FORMAT_KEY).await.unwrap().is_none(), "nothing was marked");
+}
+
+#[tokio::test]
+async fn a_directory_store_at_format_2_passes_the_store_check() {
+    let dir = std::env::temp_dir().join(format!(
+        "shadow-packed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let d: Arc<dyn ObjectStore> = Arc::new(DirStore::open(&dir).unwrap());
+    upgrade(d.clone()).await.unwrap();
+    let s = PackedStore::new(d.clone());
+    let steps = check_store(&s, 8, true).await;
+    s.put_many(&objects("j", 50)).await.unwrap();
+    let fresh = PackedStore::new(Arc::new(DirStore::open(&dir).unwrap()));
+    assert_eq!(fresh.get("defs/j0049").await.unwrap().unwrap().body, objects("j", 50)[49].1);
+    std::fs::remove_dir_all(&dir).ok();
+    for st in steps {
+        assert!(st.ok, "{}: {:?}", st.step, st.detail);
+    }
+}

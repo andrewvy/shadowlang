@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[],"ret":{"t":"named","h":"sh1_4f34af7daeb5e2538617e9ba805c9752","args":[{"t":"param","i":0},{"t":"param","i":1}]},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"record","type":"sh1_4f34af7daeb5e2538617e9ba805c9752","fields":[["entries",{"k":"list","items":[]}]]}},"tparams":[{"n":"k"},{"n":"v"}]}}

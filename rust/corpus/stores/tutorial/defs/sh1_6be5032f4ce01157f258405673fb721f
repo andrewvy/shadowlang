@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Attachment","record":[["contentType",{"t":"Text"}],["filename",{"t":"Text"}],["issue",{"t":"Int"}],["sha",{"t":"Text"}]]}}

@@ -1,0 +1,104 @@
+// ---------- Validate ----------
+/// Checks that gather every problem instead of stopping at the first.
+///
+/// ```
+/// let checks = [Validate.required("title", " "), Validate.range("age", 200, 0, 150)];
+/// Result.mapErr(Validate.all(checks), Validate.messages) == Err(["title is required", "age must be between 0 and 150"])
+/// ```
+doc Validate
+
+/// One thing wrong with one field. It names the field and what is wrong, never the value, so checking personal data does not copy it into messages.
+pub type Validate.Problem = { field: Text, message: Text }
+
+/// A list with one [Validate.Problem] in it, for writing your own checks.
+///
+/// ```
+/// Validate.messages(Validate.problem("name", "is taken")) == ["name is taken"]
+/// ```
+pub fn Validate.problem(field: Text, message: Text): List<Validate.Problem> { [Validate.Problem { field: field, message: message }] }
+
+/// A problem when the value is blank.
+///
+/// ```
+/// Validate.messages(Validate.required("title", " ")) == ["title is required"]
+/// ```
+pub fn Validate.required(field: Text, value: Text): List<Validate.Problem> {
+  if Text.isBlank(value) { Validate.problem(field, "is required") } else { [] }
+}
+
+/// A problem when the value is longer than `max` characters.
+///
+/// ```
+/// Validate.maxLength("title", "Notes", 80) == []
+/// ```
+pub fn Validate.maxLength(field: Text, value: Text, max: Int): List<Validate.Problem> {
+  if Text.length(value) > max { Validate.problem(field, "must be at most " ++ Int.toText(max) ++ " characters") } else { [] }
+}
+
+/// A problem when the value is shorter than `min` characters.
+///
+/// ```
+/// Validate.messages(Validate.minLength("password", "abc", 8)) == ["password must be at least 8 characters"]
+/// ```
+pub fn Validate.minLength(field: Text, value: Text, min: Int): List<Validate.Problem> {
+  if Text.length(value) < min { Validate.problem(field, "must be at least " ++ Int.toText(min) ++ " characters") } else { [] }
+}
+
+/// A problem unless the value looks like an email address: one `@`, something before it, a dot in the part after it, and no spaces.
+///
+/// ```
+/// Validate.email("email", "ada@example.com") == []
+/// Validate.messages(Validate.email("email", "ada@")) == ["email must be an email address"]
+/// ```
+pub fn Validate.email(field: Text, value: Text): List<Validate.Problem> {
+  let parts = Text.split(value, "@");
+  let ok = List.length(parts) == 2 && !Text.contains(value, " ")
+    && Option.withDefault(Option.map(List.get(parts, 0), fn(p: Text) => p != ""), false)
+    && Option.withDefault(Option.map(List.get(parts, 1), fn(d: Text) => Text.contains(d, ".") && !Text.startsWith(d, ".") && !Text.endsWith(d, ".")), false);
+  if ok { [] } else { Validate.problem(field, "must be an email address") }
+}
+
+/// A problem when `n` is below `lo` or above `hi`.
+///
+/// ```
+/// Validate.messages(Validate.range("age", 200, 0, 150)) == ["age must be between 0 and 150"]
+/// ```
+pub fn Validate.range(field: Text, n: Int, lo: Int, hi: Int): List<Validate.Problem> {
+  if n < lo || n > hi { Validate.problem(field, "must be between " ++ Int.toText(lo) ++ " and " ++ Int.toText(hi)) } else { [] }
+}
+
+/// A problem unless the value is one of `options`.
+///
+/// ```
+/// Validate.messages(Validate.oneOf("size", "xl", ["s", "m"])) == ["size must be one of s, m"]
+/// ```
+pub fn Validate.oneOf(field: Text, value: Text, options: List<Text>): List<Validate.Problem> {
+  if List.contains(options, value) { [] } else { Validate.problem(field, "must be one of " ++ Text.join(options, ", ")) }
+}
+
+/// Every problem from every check, or `Ok` when there are none. Checks never stop at the first problem.
+///
+/// ```
+/// Validate.all([Validate.required("title", "Notes"), Validate.email("email", "ada@example.com")]) == Ok(())
+/// ```
+pub fn Validate.all(checks: List<List<Validate.Problem>>): Result<Unit, List<Validate.Problem>> {
+  let problems = List.flatten(checks);
+  if List.isEmpty(problems) { Ok(()) } else { Err(problems) }
+}
+
+/// One line per problem, field first: "title is required".
+///
+/// ```
+/// Validate.messages([Validate.Problem { field: "title", message: "is required" }]) == ["title is required"]
+/// ```
+pub fn Validate.messages(problems: List<Validate.Problem>): List<Text> {
+  List.map(problems, fn(p: Validate.Problem) => p.field ++ " " ++ p.message)
+}
+
+test validationWorks {
+  let bad = Validate.all([Validate.required("title", " "), Validate.email("email", "ada@"), Validate.range("age", 200, 0, 150)]);
+  let good = Validate.all([Validate.required("title", "Notes"), Validate.email("email", "ada@example.com"), Validate.maxLength("title", "Notes", 80)]);
+  good == Ok(())
+    && Result.mapErr(bad, Validate.messages) == Err(["title is required", "email must be an email address", "age must be between 0 and 150"])
+    && Validate.oneOf("size", "xl", ["s", "m"]) == Validate.problem("size", "must be one of s, m")
+}

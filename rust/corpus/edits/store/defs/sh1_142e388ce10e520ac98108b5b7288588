@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Pair","params":["a","b"],"record":[["first",{"t":"param","i":0}],["second",{"t":"param","i":1}]]}}

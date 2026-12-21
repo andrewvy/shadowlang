@@ -1,0 +1,38 @@
+// Typed tables: rows of one declared type, kept per environment.
+// Builds on 06-http.shd only for the style; it stands on its own.
+
+type Todo = { title: Text, done: Bool }
+
+// The table's name is where its rows live. Keys are Text or Int.
+table todos: Table<Text, Todo>
+
+// insert only creates: it answers false when the id is taken.
+fn todos.add(id: Text, title: Text): Response / {Db} {
+  if Table.insert(todos, id, Todo { title: title, done: false }) {
+    Response.created("added " ++ id)
+  } else {
+    Response.conflict("todo " ++ id ++ " already exists")
+  }
+}
+
+fn todos.get(id: Text): Option<Todo> / {Db} {
+  Table.get(todos, id)
+}
+
+// update reads the row, runs a pure function, and writes only if nobody
+// changed the row in between; otherwise it reads again and retries.
+fn todos.finish(id: Text): Option<Todo> / {Db} {
+  Table.update(todos, id, fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { title: x.title, done: true }))
+}
+
+fn todos.open(): List<Todo> / {Db} {
+  List.filter(Table.rows(todos), fn(t: Todo) => !t.done)
+}
+
+test finishingATodoClosesIt {
+  todos.add("1", "water plants");
+  todos.add("2", "call mom");
+  let again = todos.add("1", "something else");
+  todos.finish("1");
+  Response.status(again) == 409 && todos.open() == [Todo { title: "call mom", done: false }] && Table.count(todos) == 2
+}

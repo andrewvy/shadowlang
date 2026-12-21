@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"AttachmentOut","record":[["filename",{"t":"Text"}],["sha",{"t":"Text"}],["url",{"t":"Text"}]]}}

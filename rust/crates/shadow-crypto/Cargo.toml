@@ -1,0 +1,21 @@
+[package]
+name = "shadow-crypto"
+description = "Shadowlang's cryptography: the algorithm table, hashes, HMAC, constant-time compare and signature verifiers, shared by the runtime's Crypto builtins, passkeys and deploys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2.workspace = true
+hmac.workspace = true
+sha3 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+subtle = "2"
+ed25519-dalek = { version = "2" }
+p256 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
+ml-dsa = "0.1"
+
+[dev-dependencies]
+serde_json.workspace = true
+hex.workspace = true

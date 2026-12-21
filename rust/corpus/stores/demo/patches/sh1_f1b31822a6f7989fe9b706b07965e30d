@@ -1,0 +1,1 @@
+{"v":1,"base":"sh1_7390cde14ace607e1fa734d45a1bdee9","result":"sh1_3f05be3ebf36836251da20c9ef93e7e3","parent":"sh1_627f046fc882bda2892096ea78a1b448","author":"human:local","intent":"rename greet to text.greet","time":"2026-12-19T11:04:23.840Z","ops":[{"op":"rename","from":"greet","to":"text.greet","hash":"sh1_c1ec180f449e449e2886edac1510ea6c"}],"todos":[],"holes":[]}

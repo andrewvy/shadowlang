@@ -1,0 +1,683 @@
+//! The codebase: definitions by hash,
+//! namespaces, branches, and hash-guarded edits with dependency propagation.
+//!
+//! Reads are async (the store may be a bucket); once a namespace and its
+//! dependency closure are loaded, name resolution, checking and hashing run
+//! synchronously over the in-memory definitions. Content-addressed writes are
+//! held back and sent together by `flush`, always before a branch pointer moves.
+
+pub mod changes;
+pub mod docs;
+mod edit;
+mod env;
+pub mod fix;
+pub mod index;
+mod queries;
+pub mod rehash;
+
+pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo};
+pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
+pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
+pub use env::{Env, EnvBase, NsNames, Pend, Pending, table_type};
+pub use index::Kind;
+pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
+
+use indexmap::{IndexMap, IndexSet};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use shadow_core::ast::{Def, ExprKind, LibDef, StoredDef, TermDef};
+use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::hash::utf16_cmp;
+use shadow_core::{hash_of, short_hash};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, walk_expr};
+use shadow_store::ObjectStore;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Names to hashes, in insertion order (stored namespaces are sorted).
+pub type NsMap = IndexMap<String, String>;
+
+pub type CbResult<T> = Result<T, Box<ShadowError>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPtr {
+    pub v: u32,
+    pub ns: String,
+    pub head: Option<String>,
+    pub seq: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredNs {
+    v: u32,
+    names: NsMap,
+}
+
+pub(crate) fn err(code: &str, message: impl Into<String>) -> Box<ShadowError> {
+    Box::new(ShadowError::simple(code, message))
+}
+
+pub(crate) fn err_with(code: &str, message: impl Into<String>, detail: Map<String, Value>, parts: DiagParts) -> Box<ShadowError> {
+    Box::new(ShadowError::new(code, message, None, detail, parts))
+}
+
+pub(crate) fn store_err(e: shadow_store::StoreError) -> Box<ShadowError> {
+    let code = match &e {
+        shadow_store::StoreError::Auth(_) => "auth",
+        shadow_store::StoreError::Guard(_) => "guard",
+        shadow_store::StoreError::Config(_) => "config",
+        shadow_store::StoreError::Store(_) => "store",
+    };
+    err(code, e.to_string())
+}
+
+pub(crate) fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+/// The storage key of a hash: a cycle member `<comp>.<i>` lives in `<comp>`.
+pub(crate) fn key_of(h: &str) -> &str {
+    match h.rfind('.') {
+        Some(i) => &h[..i],
+        None => h,
+    }
+}
+
+/// The content key a stored definition must live under (in the version this process writes).
+pub fn def_key(o: &StoredDef) -> String {
+    def_key_with(shadow_core::hash::write_version(), o)
+}
+
+/// [`def_key`] in a given hash version.
+pub fn def_key_with(v: &shadow_core::hash::HashVersion, o: &StoredDef) -> String {
+    let value = match o {
+        StoredDef::Members { members, .. } => {
+            let ms: Vec<Value> = members.iter().map(|m| shadow_core::strip_names_owned(serde_json::to_value(m).expect("def json"))).collect();
+            json!({ "members": ms })
+        }
+        StoredDef::One { def, .. } => shadow_core::strip_names_owned(serde_json::to_value(def).expect("def json")),
+    };
+    shadow_core::hash::try_hash_with(v, &value).expect("definitions always hash")
+}
+
+/// Does a stored definition hash to its key, in the hash version its key names (a store may
+/// hold older ones)?
+fn hashes_to_key(key: &str, o: &StoredDef) -> bool {
+    matches!(shadow_core::hash::checkable_version(key), Ok(v) if def_key_with(v, o) == key)
+}
+
+/// A stored definition read for loading, parsed and checked.
+enum Checked {
+    Ok(Arc<StoredDef>),
+    Missing,
+    /// Not a definition, or not the one its key names.
+    Bad,
+}
+
+fn check_one(key: &str, body: Option<String>) -> Checked {
+    let Some(body) = body else { return Checked::Missing };
+    if let Some(o) = checked_before(key, &body) {
+        return Checked::Ok(o);
+    }
+    match serde_json::from_str::<StoredDef>(&body) {
+        Ok(o) if hashes_to_key(key, &o) => {
+            let o = Arc::new(o);
+            remember_checked(key, body, &o);
+            Checked::Ok(o)
+        }
+        _ => Checked::Bad,
+    }
+}
+
+/// Definitions this process has already parsed and checked against their keys, with the
+/// exact text they were read from. One command often reads the same definitions through
+/// several codebases (a release copied from a registry, then verified, then pinned); the same
+/// key with the same text needs no second check.
+#[derive(Default)]
+struct CheckedCache {
+    defs: HashMap<String, (String, Arc<StoredDef>)>,
+    /// Text kept, in bytes.
+    size: usize,
+}
+
+static CHECKED: std::sync::OnceLock<std::sync::Mutex<CheckedCache>> = std::sync::OnceLock::new();
+
+/// Past this much definition text the cache starts again, so a long-lived server that reads
+/// many definitions keeps a bounded amount (the parsed copies are about as large again).
+const CHECKED_MAX_BYTES: usize = 32 << 20;
+
+fn checked_before(key: &str, body: &str) -> Option<Arc<StoredDef>> {
+    let m = CHECKED.get()?.lock().ok()?;
+    match m.defs.get(key) {
+        Some((b, o)) if b == body => Some(o.clone()),
+        _ => None,
+    }
+}
+
+fn remember_checked(key: &str, body: String, o: &Arc<StoredDef>) {
+    let m = CHECKED.get_or_init(Default::default);
+    if let Ok(mut m) = m.lock() {
+        if m.size + body.len() > CHECKED_MAX_BYTES {
+            *m = CheckedCache::default();
+        }
+        m.size += body.len();
+        if let Some((old, _)) = m.defs.insert(key.to_string(), (body, o.clone())) {
+            m.size -= old.len();
+        }
+    }
+}
+
+/// Below this many definitions, checking on other threads costs more than it saves.
+const PARALLEL_CHECK_MIN: usize = 32;
+
+/// Stack for a checking thread: as much as the CLI's main thread has (only touched pages are used).
+const CHECK_STACK: usize = 64 * 1024 * 1024;
+
+/// Parse and check definitions, in order, spread over the machine's cores.
+fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    if bodies.len() < PARALLEL_CHECK_MIN || threads < 2 {
+        return bodies
+            .into_iter()
+            .map(|(k, b)| {
+                let c = check_one(&k, b);
+                (k, c)
+            })
+            .collect();
+    }
+    let per = bodies.len().div_ceil(threads);
+    let mut chunks: Vec<Vec<(String, Option<String>)>> = Vec::with_capacity(threads);
+    let mut it = bodies.into_iter();
+    loop {
+        let c: Vec<_> = it.by_ref().take(per).collect();
+        if c.is_empty() {
+            break;
+        }
+        chunks.push(c);
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|c| {
+                // Definitions nest deeply: parsing and hashing one recurses as far as the main thread may.
+                std::thread::Builder::new()
+                    .name("check".into())
+                    .stack_size(CHECK_STACK)
+                    .spawn_scoped(s, move || {
+                        c.into_iter()
+                            .map(|(k, b)| {
+                                let checked = check_one(&k, b);
+                                (k, checked)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .expect("starting a checking thread")
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("checking definitions")).collect()
+    })
+}
+
+pub struct Codebase {
+    pub store: Arc<dyn ObjectStore>,
+    defs: HashMap<String, Arc<Def>>,
+    /// Term definitions again, shared, for the checker's view of callees.
+    terms: HashMap<String, Arc<TermDef>>,
+    /// Stored objects by key, as read or written, for bundles.
+    stored: HashMap<String, Arc<StoredDef>>,
+    ns_cache: HashMap<String, NsMap>,
+    /// Content-addressed writes not sent yet.
+    unsent: Vec<(String, String)>,
+    /// Doc objects and doc maps by key, as read or written.
+    doc_cache: HashMap<String, Value>,
+    /// Library doc maps by release hash (None: the release has no docs).
+    lib_docs: HashMap<String, Option<docs::DocMap>>,
+    /// Kinds and direct dependencies of definitions not necessarily loaded (see `index`).
+    info: HashMap<String, Arc<index::Info>>,
+    /// Where namespace indexes are kept; None: every edit loads its whole namespace.
+    index_dir: Option<PathBuf>,
+    /// Loaded definitions whose types are all loaded too (`load_shallow`).
+    typed: HashSet<String>,
+}
+
+impl Codebase {
+    pub fn new(store: Arc<dyn ObjectStore>) -> Codebase {
+        let mut cb = Codebase {
+            store,
+            defs: HashMap::new(),
+            terms: HashMap::new(),
+            stored: HashMap::new(),
+            ns_cache: HashMap::new(),
+            unsent: Vec::new(),
+            doc_cache: HashMap::new(),
+            lib_docs: HashMap::new(),
+            info: HashMap::new(),
+            index_dir: None,
+            typed: HashSet::new(),
+        };
+        for (name, td) in &shadow_lang::core::tables().typedefs {
+            cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));
+        }
+        cb
+    }
+
+    // ---------- storage ----------
+
+    pub async fn init(&mut self) -> CbResult<()> {
+        let h = self.put_ns(&NsMap::new());
+        self.flush().await?;
+        let ptr = BranchPtr { v: 1, ns: h, head: None, seq: 0 };
+        self.store.put_if_match("refs/ns/main", &serde_json::to_string(&ptr).unwrap(), None).await.map_err(store_err)?;
+        Ok(())
+    }
+
+    /// A loaded definition. Panics if it was not preloaded (an internal error).
+    pub fn def(&self, h: &str) -> Arc<Def> {
+        match self.defs.get(h) {
+            Some(d) => d.clone(),
+            None => panic!("internal: {h} not preloaded"),
+        }
+    }
+
+    pub fn try_def(&self, h: &str) -> Option<Arc<Def>> {
+        self.defs.get(h).cloned()
+    }
+
+    pub(crate) fn term(&self, h: &str) -> Option<Arc<TermDef>> {
+        self.terms.get(h).cloned()
+    }
+
+    /// The stored object behind a storage key, as read or written here.
+    pub fn stored_object(&self, key: &str) -> Option<&StoredDef> {
+        self.stored.get(key).map(|o| &**o)
+    }
+
+    /// Keep a stored object read from somewhere other than `defs/` (a bundle), if it hashes to its key.
+    pub fn accept_stored(&mut self, key: &str, o: StoredDef) -> bool {
+        self.accept(key, o)
+    }
+
+    /// Every loaded definition, shared: a frozen view for evaluation that never touches the store.
+    pub fn defs_snapshot(&self) -> HashMap<String, Arc<Def>> {
+        self.defs.clone()
+    }
+
+    /// How many definitions and namespaces this reader holds in memory.
+    pub fn cached(&self) -> usize {
+        self.defs.len() + self.ns_cache.len()
+    }
+
+    pub fn is_loaded(&self, h: &str) -> bool {
+        self.defs.contains_key(h)
+    }
+
+    fn insert_def(&mut self, h: String, d: Def) {
+        if let Some(t) = d.as_term() {
+            self.terms.insert(h.clone(), Arc::new(t.clone()));
+        }
+        self.defs.insert(h, Arc::new(d));
+    }
+
+    /// Keep a stored definition if it hashes to `key`. Returns false (and keeps nothing) if not.
+    fn accept(&mut self, key: &str, o: StoredDef) -> bool {
+        if !hashes_to_key(key, &o) {
+            return false;
+        }
+        self.keep(key, Arc::new(o));
+        true
+    }
+
+    /// Keep a stored definition already checked against its key.
+    fn keep(&mut self, key: &str, o: Arc<StoredDef>) {
+        match &*o {
+            StoredDef::Members { members, .. } => {
+                for (i, m) in members.iter().enumerate() {
+                    self.insert_def(format!("{key}.{i}"), m.clone());
+                }
+            }
+            StoredDef::One { def, .. } => self.insert_def(key.to_string(), def.clone()),
+        }
+        self.stored.insert(key.to_string(), o);
+    }
+
+    /// Read these storage keys (not loaded yet) from the store, a few at a time, then parse and
+    /// check them against their keys on every core (most of loading a large namespace).
+    async fn fetch(&mut self, keys: Vec<String>) -> CbResult<()> {
+        let store_keys: Vec<String> = keys.iter().map(|k| format!("defs/{k}")).collect();
+        let mut bodies: Vec<(String, Option<String>)> = Vec::with_capacity(keys.len());
+        for (k, r) in keys.into_iter().zip(self.store.get_bodies(&store_keys).await) {
+            bodies.push((k, r.map_err(store_err)?));
+        }
+        for (k, checked) in check_all(bodies) {
+            match checked {
+                Checked::Ok(o) => self.keep(&k, o),
+                Checked::Missing => return Err(err("missing", format!("definition {} is not in the store", short_hash(&k)))),
+                Checked::Bad => {
+                    // A local cached copy that fails its check is dropped and read again from the store.
+                    let key = format!("defs/{k}");
+                    if self.store.evict(&key)
+                        && let Some(body) = self.store.get_body(&key).await.map_err(store_err)?
+                        && let Some(o) = serde_json::from_str::<StoredDef>(&body).ok().filter(|o| hashes_to_key(&k, o))
+                    {
+                        self.keep(&k, Arc::new(o));
+                        continue;
+                    }
+                    return Err(err("integrity", format!("definition {} in the store does not hash to its key; refusing to load it", short_hash(&k))));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold definitions read elsewhere (a stored object's key and JSON), each checked against
+    /// its hash, without writing them to this store.
+    pub fn adopt_defs(&mut self, objects: &[(String, String)]) -> CbResult<()> {
+        for (k, body) in objects {
+            let k = k.strip_prefix("defs/").unwrap_or(k);
+            let parsed: Option<StoredDef> = serde_json::from_str(body).ok();
+            if !parsed.is_some_and(|p| self.accept(k, p)) {
+                return Err(err("integrity", format!("definition {} does not hash to its key; refusing to load it", short_hash(k))));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn get_def(&mut self, h: &str) -> CbResult<Arc<Def>> {
+        if let Some(d) = self.defs.get(h) {
+            return Ok(d.clone());
+        }
+        self.fetch(vec![key_of(h).to_string()]).await?;
+        self.defs.get(h).cloned().ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))
+    }
+
+    /// Load the transitive dependency closure of these hashes into memory.
+    pub async fn preload<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<()> {
+        self.storage_closure(hashes).await.map(|_| ())
+    }
+
+    /// The storage keys of every definition these hashes reach, loading them as it goes.
+    pub async fn storage_closure<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<IndexSet<String>> {
+        let mut seen: IndexSet<String> = IndexSet::new();
+        let mut wave: IndexSet<String> = hashes.into_iter().map(|h| h.as_ref().to_string()).collect();
+        while !wave.is_empty() {
+            wave.retain(|h| !seen.contains(h));
+            for h in &wave {
+                seen.insert(h.clone());
+            }
+            let missing: IndexSet<String> = wave.iter().filter(|h| !self.defs.contains_key(h.as_str())).map(|h| key_of(h).to_string()).collect();
+            self.fetch(missing.into_iter().collect()).await?;
+            let mut next: IndexSet<String> = IndexSet::new();
+            for h in &wave {
+                let d = self.defs.get(h).cloned().ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))?;
+                let (terms, types) = direct_deps(&d);
+                next.extend(terms);
+                next.extend(types);
+                if h.contains('.')
+                    && let Some(t) = d.as_term()
+                {
+                    let comp = key_of(h);
+                    walk_expr(&t.body, &mut |e| {
+                        if let ExprKind::CRef { i, .. } = &e.k {
+                            next.insert(format!("{comp}.{i}"));
+                        }
+                    });
+                }
+            }
+            wave = next;
+        }
+        Ok(seen.iter().filter(|h| !is_builtin_typedef(h)).map(|h| key_of(h).to_string()).collect())
+    }
+
+    /// Queue a create-only write of a content-addressed object.
+    pub(crate) fn put_object(&mut self, key: String, body: String) {
+        self.unsent.push((key, body));
+    }
+
+    /// Write everything held back.
+    pub async fn flush(&mut self) -> CbResult<()> {
+        let batch = std::mem::take(&mut self.unsent);
+        if !batch.is_empty() {
+            self.store.put_many(&batch).await.map_err(store_err)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn put_def(&mut self, key: &str, obj: StoredDef) {
+        self.put_object(format!("defs/{key}"), serde_json::to_string(&obj).expect("def json"));
+        match &obj {
+            StoredDef::Members { members, .. } => {
+                for (i, m) in members.iter().enumerate() {
+                    self.insert_def(format!("{key}.{i}"), m.clone());
+                }
+            }
+            StoredDef::One { def, .. } => {
+                if !self.defs.contains_key(key) {
+                    self.insert_def(key.to_string(), def.clone());
+                }
+            }
+        }
+        self.stored.entry(key.to_string()).or_insert_with(|| Arc::new(obj));
+    }
+
+    /// Store a definition built by the toolchain rather than written in a patch (the chain
+    /// definition promote makes for a route behind guards or layers). Returns its hash; the
+    /// write goes out with the next `flush`.
+    pub fn put_built(&mut self, def: Def) -> String {
+        let obj = StoredDef::One { v: 1, def };
+        let h = def_key(&obj);
+        self.put_def(&h, obj);
+        h
+    }
+
+    /// Store a library pin. Returns its hash.
+    pub fn put_lib(&mut self, d: LibDef) -> String {
+        let def = Def::Lib(d);
+        let h = hash_of(&serde_json::to_value(&def).unwrap());
+        self.put_def(&h, StoredDef::One { v: 1, def });
+        h
+    }
+
+    pub async fn get_ns(&mut self, h: &str) -> CbResult<NsMap> {
+        if let Some(c) = self.ns_cache.get(h) {
+            return Ok(c.clone());
+        }
+        let o = self.store.get(&format!("ns/{h}")).await.map_err(store_err)?;
+        let Some(o) = o else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
+        let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
+        let s: StoredNs = serde_json::from_str(&o.body).map_err(|_| bad())?;
+        if !shadow_core::hash::hashes_to(h, &json!({ "ns": &s.names })) {
+            return Err(bad());
+        }
+        self.ns_cache.insert(h.to_string(), s.names.clone());
+        Ok(s.names)
+    }
+
+    /// Store a namespace (sorted by name). Returns its hash.
+    pub fn put_ns(&mut self, names: &NsMap) -> String {
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        // A namespace takes its definitions' hash version (see `version_for`).
+        let v = shadow_core::hash::version_for(sorted.values().map(String::as_str));
+        let h = shadow_core::hash::try_hash_with(v, &json!({ "ns": &sorted })).expect("names always hash");
+        self.put_object(format!("ns/{h}"), serde_json::to_string(&StoredNs { v: 1, names: sorted.clone() }).unwrap());
+        self.ns_cache.insert(h.clone(), sorted);
+        h
+    }
+
+    pub async fn get_branch(&self, name: &str) -> CbResult<Option<(BranchPtr, String)>> {
+        let o = self.store.get(&format!("refs/ns/{name}")).await.map_err(store_err)?;
+        match o {
+            None => Ok(None),
+            Some(o) => {
+                let ptr: BranchPtr = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("branch '{name}' is unreadable: {e}")))?;
+                Ok(Some((ptr, o.etag)))
+            }
+        }
+    }
+
+    pub async fn branches(&self) -> CbResult<Vec<String>> {
+        Ok(self.store.list("refs/ns/").await.map_err(store_err)?.into_iter().map(|k| k["refs/ns/".len()..].to_string()).collect())
+    }
+
+    /// "main", "sandbox/agent-1", or a namespace hash.
+    pub async fn ns_hash_of(&self, r: &str) -> CbResult<String> {
+        if shadow_core::hash::has_hash_prefix(r) {
+            return Ok(r.to_string());
+        }
+        match self.get_branch(r).await? {
+            Some((p, _)) => Ok(p.ns),
+            None => Err(err("missing", format!("no branch named '{r}'"))),
+        }
+    }
+
+    /// Fork a branch in constant time: a new pointer to the same namespace hash.
+    pub async fn fork(&self, from: &str, to: &str) -> CbResult<BranchPtr> {
+        let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
+        let ptr = BranchPtr { v: 1, ns: src.ns, head: src.head, seq: 0 };
+        let ok = self.store.put_if_match(&format!("refs/ns/{to}"), &serde_json::to_string(&ptr).unwrap(), None).await.map_err(store_err)?;
+        if ok.is_none() {
+            return Err(err("exists", format!("branch '{to}' already exists")));
+        }
+        self.fork_docs(from, to).await?;
+        Ok(ptr)
+    }
+
+    pub async fn load_ns(&mut self, names: &NsMap) -> CbResult<()> {
+        let hs: Vec<String> = names.values().cloned().collect();
+        self.preload(hs).await
+    }
+
+    /// Load what an edit of `ns` needs when the index describes the namespace: every type,
+    /// table, library pin and trait impl, the definitions behind `names`, and every type those
+    /// use. False, with nothing loaded, when the index does not cover the namespace.
+    pub(crate) async fn load_partial(&mut self, ns: &NsMap, names: &[String]) -> CbResult<bool> {
+        if !self.covers(ns) {
+            return Ok(false);
+        }
+        let mut want: Vec<String> = ns.values().filter(|h| self.kind_of(h).is_some_and(Kind::always_loaded)).cloned().collect();
+        want.extend(names.iter().filter_map(|n| ns.get(n)).cloned());
+        self.load_shallow(want).await?;
+        Ok(true)
+    }
+
+    /// Load these definitions and every type they reach, but not the terms they call.
+    pub(crate) async fn load_shallow<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<()> {
+        let mut wave: IndexSet<String> = hashes.into_iter().map(|h| h.as_ref().to_string()).filter(|h| !self.typed.contains(h)).collect();
+        while !wave.is_empty() {
+            let missing: IndexSet<String> = wave.iter().filter(|h| !self.defs.contains_key(h.as_str())).map(|h| key_of(h).to_string()).collect();
+            self.fetch(missing.into_iter().collect()).await?;
+            let mut next: IndexSet<String> = IndexSet::new();
+            for h in &wave {
+                let d = self.defs.get(h).cloned().ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))?;
+                self.typed.insert(h.clone());
+                for t in direct_deps(&d).1 {
+                    if !self.typed.contains(&t) && !wave.contains(&t) {
+                        next.insert(t);
+                    }
+                }
+            }
+            wave = next;
+        }
+        Ok(())
+    }
+
+    /// Load what these definitions call directly (and the types those use), to check them.
+    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef>>(&mut self, defs: I) -> CbResult<()> {
+        let mut want: IndexSet<String> = IndexSet::new();
+        for d in defs {
+            walk_expr(&d.body, &mut |e| {
+                if let ExprKind::Ref { h, .. } = &e.k {
+                    want.insert(h.clone());
+                }
+            });
+            shadow_lang::core::walk_term_types(d, &mut |t| {
+                if let shadow_core::ast::Type::Named { h, .. } = t
+                    && !is_builtin_typedef(h)
+                {
+                    want.insert(h.clone());
+                }
+            });
+        }
+        self.load_shallow(want).await
+    }
+
+    /// A stored definition by full hash or unique prefix (`#3fa2b1c0de` or `sh2_3fa2…`).
+    /// A `#` prefix looks in every hash version the store may hold.
+    pub async fn hash_by_prefix(&mut self, r: &str) -> CbResult<String> {
+        let prefixes: Vec<String> = match r.strip_prefix('#') {
+            Some(p) => {
+                shadow_core::hash::VERSIONS.iter().filter(|v| v.status != shadow_core::hash::Status::Refused).map(|v| format!("{}_{p}", v.name)).collect()
+            }
+            None => vec![r.to_string()],
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for prefix in &prefixes {
+            keys.extend(self.store.list(&format!("defs/{prefix}")).await.map_err(store_err)?.into_iter().map(|k| k["defs/".len()..].to_string()));
+        }
+        // Several versions of one definition (before and after `shadow store rehash`) are one.
+        if keys.len() > 1 {
+            let mut current = Vec::new();
+            for k in &keys {
+                match rehash::moved_to(self.store.as_ref(), k).await? {
+                    Some(n) if keys.contains(&n) => {}
+                    _ => current.push(k.clone()),
+                }
+            }
+            keys = current;
+        }
+        if keys.len() != 1 {
+            return Err(err(
+                "missing",
+                if keys.is_empty() { format!("no stored definition {r}") } else { format!("{r} matches {} definitions; give more of the hash", keys.len()) },
+            ));
+        }
+        self.get_def(&keys[0]).await?;
+        Ok(keys[0].clone())
+    }
+
+    pub async fn get_patch(&self, h: &str) -> CbResult<PatchObj> {
+        let o = self.store.get(&format!("patches/{h}")).await.map_err(store_err)?;
+        let Some(o) = o else { return Err(err("missing", format!("patch {} not found", short_hash(h)))) };
+        let v: serde_json::Value = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(h))))?;
+        if !shadow_core::hash::hashes_to(h, &v) {
+            return Err(err("integrity", format!("patch {} in the store does not hash to its key; refusing to read it", short_hash(h))));
+        }
+        serde_json::from_value(v).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(h))))
+    }
+
+    /// Names for printing: the first name of each hash in the namespace.
+    pub fn names<'a>(&'a self, ns: &NsMap) -> NsNames<'a> {
+        NsNames::new(self, ns, &[])
+    }
+}
+
+/// The alias of the library a name belongs to: the alias itself (`std`) or a name mounted
+/// under it (`std.List.take`). None for the codebase's own names.
+pub fn lib_alias_of(ns: &NsMap, name: &str, cb: &Codebase) -> Option<String> {
+    let parts: Vec<&str> = name.split('.').collect();
+    for i in 1..=parts.len() {
+        let alias = parts[..i].join(".");
+        let Some(h) = ns.get(&alias) else { continue };
+        if let Some(d) = cb.try_def(h)
+            && matches!(*d, Def::Lib(_))
+        {
+            return Some(alias);
+        }
+    }
+    None
+}
+
+/// The libraries a namespace pins: alias -> its lib definition. Definitions must be loaded.
+pub fn libs_of(ns: &NsMap, cb: &Codebase) -> IndexMap<String, LibDef> {
+    let mut out = IndexMap::new();
+    for (n, h) in ns {
+        if n.contains('.') || !cb.is_lib_hash(h) {
+            continue;
+        }
+        if let Def::Lib(l) = &*cb.def(h) {
+            out.insert(n.clone(), l.clone());
+        }
+    }
+    out
+}

@@ -1,0 +1,36 @@
+// Numbers, text, booleans, let, if, and lists.
+
+fn square(n: Int): Int {
+  n * n
+}
+
+fn describe(n: Int): Text {
+  let kind = if n % 2 == 0 { "even" } else { "odd" };
+  Int.toText(n) ++ " is " ++ kind
+}
+
+fn fizz(n: Int): Text {
+  if n % 15 == 0 {
+    "FizzBuzz"
+  } else if n % 3 == 0 {
+    "Fizz"
+  } else if n % 5 == 0 {
+    "Buzz"
+  } else {
+    Int.toText(n)
+  }
+}
+
+fn fizzbuzz(upTo: Int): Text {
+  let numbers = List.range(1, upTo + 1);
+  let words = List.map(numbers, fizz);
+  Text.join(words, " ")
+}
+
+fn sumOfSquares(xs: List<Int>): Int {
+  List.fold(xs, 0, fn(total: Int, x: Int) => total + square(x))
+}
+
+fn factorial(n: Int): Int {
+  if n <= 1 { 1 } else { n * factorial(n - 1) }
+}

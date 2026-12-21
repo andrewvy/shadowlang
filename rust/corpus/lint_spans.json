@@ -1,0 +1,1243 @@
+{
+  "errors": [
+    {
+      "code": "lint",
+      "def": "cmp",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `true`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `==` are the same expression",
+      "notes": [
+        "`eq_op` is an error by default (correctness lints); `shadow lint set eq_op warn` makes it a warning"
+      ],
+      "pos": {
+        "col": 18,
+        "line": 2
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 24,
+          "line": 2
+        },
+        "op": {
+          "end": {
+            "col": 22,
+            "line": 2
+          },
+          "start": {
+            "col": 20,
+            "line": 2
+          }
+        },
+        "start": {
+          "col": 18,
+          "line": 2
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "ops",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `0`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `-` are the same expression",
+      "pos": {
+        "col": 11,
+        "line": 10
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 16,
+          "line": 10
+        },
+        "op": {
+          "end": {
+            "col": 14,
+            "line": 10
+          },
+          "start": {
+            "col": 13,
+            "line": 10
+          }
+        },
+        "start": {
+          "col": 11,
+          "line": 10
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "ops",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `1` (or a division by zero)",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `/` are the same expression",
+      "pos": {
+        "col": 11,
+        "line": 11
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 16,
+          "line": 11
+        },
+        "op": {
+          "end": {
+            "col": 14,
+            "line": 11
+          },
+          "start": {
+            "col": 13,
+            "line": 11
+          }
+        },
+        "start": {
+          "col": 11,
+          "line": 11
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "ops",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `0`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `%` are the same expression",
+      "pos": {
+        "col": 11,
+        "line": 12
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 16,
+          "line": 12
+        },
+        "op": {
+          "end": {
+            "col": 14,
+            "line": 12
+          },
+          "start": {
+            "col": 13,
+            "line": 12
+          }
+        },
+        "start": {
+          "col": 11,
+          "line": 12
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "rel",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `false`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `<` are the same expression",
+      "pos": {
+        "col": 4,
+        "line": 17
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 9,
+          "line": 17
+        },
+        "op": {
+          "end": {
+            "col": 7,
+            "line": 17
+          },
+          "start": {
+            "col": 6,
+            "line": 17
+          }
+        },
+        "start": {
+          "col": 4,
+          "line": 17
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "rel",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `true`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `<=` are the same expression",
+      "pos": {
+        "col": 15,
+        "line": 17
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 21,
+          "line": 17
+        },
+        "op": {
+          "end": {
+            "col": 19,
+            "line": 17
+          },
+          "start": {
+            "col": 17,
+            "line": 17
+          }
+        },
+        "start": {
+          "col": 15,
+          "line": 17
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "rel",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `false`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `>` are the same expression",
+      "pos": {
+        "col": 27,
+        "line": 17
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 32,
+          "line": 17
+        },
+        "op": {
+          "end": {
+            "col": 30,
+            "line": 17
+          },
+          "start": {
+            "col": 29,
+            "line": 17
+          }
+        },
+        "start": {
+          "col": 27,
+          "line": 17
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "rel",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `true`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `>=` are the same expression",
+      "pos": {
+        "col": 38,
+        "line": 17
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 44,
+          "line": 17
+        },
+        "op": {
+          "end": {
+            "col": 42,
+            "line": 17
+          },
+          "start": {
+            "col": 40,
+            "line": 17
+          }
+        },
+        "start": {
+          "col": 38,
+          "line": 17
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "rel",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `false`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `!=` are the same expression",
+      "pos": {
+        "col": 50,
+        "line": 17
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 56,
+          "line": 17
+        },
+        "op": {
+          "end": {
+            "col": 54,
+            "line": 17
+          },
+          "start": {
+            "col": 52,
+            "line": 17
+          }
+        },
+        "start": {
+          "col": 50,
+          "line": 17
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "logic",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "same expression on both sides",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `&&` are the same expression",
+      "pos": {
+        "col": 4,
+        "line": 21
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 10,
+          "line": 21
+        },
+        "op": {
+          "end": {
+            "col": 8,
+            "line": 21
+          },
+          "start": {
+            "col": 6,
+            "line": 21
+          }
+        },
+        "start": {
+          "col": 4,
+          "line": 21
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "logic",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "same expression on both sides",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `||` are the same expression",
+      "pos": {
+        "col": 16,
+        "line": 21
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 22,
+          "line": 21
+        },
+        "op": {
+          "end": {
+            "col": 20,
+            "line": 21
+          },
+          "start": {
+            "col": 18,
+            "line": 21
+          }
+        },
+        "start": {
+          "col": 16,
+          "line": 21
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "wide",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `true`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `==` are the same expression",
+      "pos": {
+        "col": 3,
+        "line": 25
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 13,
+          "line": 25
+        },
+        "op": {
+          "end": {
+            "col": 9,
+            "line": 25
+          },
+          "start": {
+            "col": 7,
+            "line": 25
+          }
+        },
+        "start": {
+          "col": 3,
+          "line": 25
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "spaced",
+      "help": [
+        {
+          "message": "one side probably names the wrong value"
+        }
+      ],
+      "id": "eq_op",
+      "label": "this is always `true`",
+      "level": "deny",
+      "lint": "eq_op",
+      "message": "both sides of `==` are the same expression",
+      "pos": {
+        "col": 3,
+        "line": 29
+      },
+      "severity": "error",
+      "span": {
+        "end": {
+          "col": 15,
+          "line": 29
+        },
+        "op": {
+          "end": {
+            "col": 10,
+            "line": 29
+          },
+          "start": {
+            "col": 8,
+            "line": 29
+          }
+        },
+        "start": {
+          "col": 3,
+          "line": 29
+        }
+      }
+    }
+  ],
+  "warnings": [
+    {
+      "code": "lint",
+      "def": "cmp",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 15,
+                  "line": 2
+                },
+                "op": {
+                  "end": {
+                    "col": 10,
+                    "line": 2
+                  },
+                  "start": {
+                    "col": 8,
+                    "line": 2
+                  }
+                },
+                "start": {
+                  "col": 6,
+                  "line": 2
+                }
+              },
+              "text": "b"
+            }
+          ],
+          "message": "write `b`"
+        }
+      ],
+      "id": "bool_comparison",
+      "label": "this comparison is not needed",
+      "level": "warn",
+      "lint": "bool_comparison",
+      "message": "comparing with `true`",
+      "notes": [
+        "`bool_comparison` is a warning by default (complexity lints); `shadow lint allow bool_comparison --in cmp` silences it here"
+      ],
+      "pos": {
+        "col": 6,
+        "line": 2
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 15,
+          "line": 2
+        },
+        "op": {
+          "end": {
+            "col": 10,
+            "line": 2
+          },
+          "start": {
+            "col": 8,
+            "line": 2
+          }
+        },
+        "start": {
+          "col": 6,
+          "line": 2
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "cmp2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 14,
+                  "line": 6
+                },
+                "op": {
+                  "end": {
+                    "col": 8,
+                    "line": 6
+                  },
+                  "start": {
+                    "col": 6,
+                    "line": 6
+                  }
+                },
+                "start": {
+                  "col": 4,
+                  "line": 6
+                }
+              },
+              "text": "b"
+            }
+          ],
+          "message": "write `b`"
+        }
+      ],
+      "id": "bool_comparison",
+      "label": "this comparison is not needed",
+      "level": "warn",
+      "lint": "bool_comparison",
+      "message": "comparing with `false`",
+      "pos": {
+        "col": 4,
+        "line": 6
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 14,
+          "line": 6
+        },
+        "op": {
+          "end": {
+            "col": 8,
+            "line": 6
+          },
+          "start": {
+            "col": 6,
+            "line": 6
+          }
+        },
+        "start": {
+          "col": 4,
+          "line": 6
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "cmp2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 30,
+                  "line": 6
+                },
+                "op": {
+                  "end": {
+                    "col": 28,
+                    "line": 6
+                  },
+                  "start": {
+                    "col": 26,
+                    "line": 6
+                  }
+                },
+                "start": {
+                  "col": 20,
+                  "line": 6
+                }
+              },
+              "text": "!c"
+            }
+          ],
+          "message": "write `!c`"
+        }
+      ],
+      "id": "bool_comparison",
+      "label": "this comparison is not needed",
+      "level": "warn",
+      "lint": "bool_comparison",
+      "message": "comparing with `false`",
+      "pos": {
+        "col": 20,
+        "line": 6
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 30,
+          "line": 6
+        },
+        "op": {
+          "end": {
+            "col": 28,
+            "line": 6
+          },
+          "start": {
+            "col": 26,
+            "line": 6
+          }
+        },
+        "start": {
+          "col": 20,
+          "line": 6
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "cmp2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 45,
+                  "line": 6
+                },
+                "op": {
+                  "end": {
+                    "col": 43,
+                    "line": 6
+                  },
+                  "start": {
+                    "col": 41,
+                    "line": 6
+                  }
+                },
+                "start": {
+                  "col": 36,
+                  "line": 6
+                }
+              },
+              "text": "!b"
+            }
+          ],
+          "message": "write `!b`"
+        }
+      ],
+      "id": "bool_comparison",
+      "label": "this comparison is not needed",
+      "level": "warn",
+      "lint": "bool_comparison",
+      "message": "comparing with `true`",
+      "pos": {
+        "col": 36,
+        "line": 6
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 45,
+          "line": 6
+        },
+        "op": {
+          "end": {
+            "col": 43,
+            "line": 6
+          },
+          "start": {
+            "col": 41,
+            "line": 6
+          }
+        },
+        "start": {
+          "col": 36,
+          "line": 6
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "cmp2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 60,
+                  "line": 6
+                },
+                "op": {
+                  "end": {
+                    "col": 55,
+                    "line": 6
+                  },
+                  "start": {
+                    "col": 53,
+                    "line": 6
+                  }
+                },
+                "start": {
+                  "col": 51,
+                  "line": 6
+                }
+              },
+              "text": "c"
+            }
+          ],
+          "message": "write `c`"
+        }
+      ],
+      "id": "bool_comparison",
+      "label": "this comparison is not needed",
+      "level": "warn",
+      "lint": "bool_comparison",
+      "message": "comparing with `true`",
+      "pos": {
+        "col": 51,
+        "line": 6
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 60,
+          "line": 6
+        },
+        "op": {
+          "end": {
+            "col": 55,
+            "line": 6
+          },
+          "start": {
+            "col": 53,
+            "line": 6
+          }
+        },
+        "start": {
+          "col": 51,
+          "line": 6
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "wide",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 10,
+                  "line": 24
+                },
+                "start": {
+                  "col": 9,
+                  "line": 24
+                }
+              },
+              "text": "_s"
+            }
+          ],
+          "message": "if it is unused on purpose, name it `_s`"
+        }
+      ],
+      "id": "unused_variable",
+      "label": "never used in the body",
+      "level": "warn",
+      "lint": "unused_variable",
+      "message": "unused parameter `s`",
+      "notes": [
+        "`unused_variable` is a warning by default (suspicious lints); `shadow lint allow unused_variable --in wide` silences it here"
+      ],
+      "pos": {
+        "col": 9,
+        "line": 24
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 10,
+          "line": 24
+        },
+        "start": {
+          "col": 9,
+          "line": 24
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "closure",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 36,
+                  "line": 35
+                },
+                "params": [
+                  {
+                    "end": {
+                      "col": 20,
+                      "line": 35
+                    },
+                    "start": {
+                      "col": 19,
+                      "line": 35
+                    }
+                  }
+                ],
+                "start": {
+                  "col": 16,
+                  "line": 35
+                }
+              },
+              "text": "inc"
+            }
+          ],
+          "message": "pass `inc` directly"
+        }
+      ],
+      "id": "redundant_closure",
+      "label": "can be the function itself",
+      "level": "warn",
+      "lint": "redundant_closure",
+      "message": "this lambda only calls `inc`",
+      "notes": [
+        "`redundant_closure` is a warning by default (style lints); `shadow lint allow redundant_closure --in closure` silences it here"
+      ],
+      "pos": {
+        "col": 16,
+        "line": 35
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 36,
+          "line": 35
+        },
+        "params": [
+          {
+            "end": {
+              "col": 20,
+              "line": 35
+            },
+            "start": {
+              "col": 19,
+              "line": 35
+            }
+          }
+        ],
+        "start": {
+          "col": 16,
+          "line": 35
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "closure2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 51,
+                  "line": 39
+                },
+                "params": [
+                  {
+                    "end": {
+                      "col": 24,
+                      "line": 39
+                    },
+                    "start": {
+                      "col": 23,
+                      "line": 39
+                    }
+                  },
+                  {
+                    "end": {
+                      "col": 32,
+                      "line": 39
+                    },
+                    "start": {
+                      "col": 31,
+                      "line": 39
+                    }
+                  }
+                ],
+                "start": {
+                  "col": 20,
+                  "line": 39
+                }
+              },
+              "text": "add"
+            }
+          ],
+          "message": "pass `add` directly"
+        }
+      ],
+      "id": "redundant_closure",
+      "label": "can be the function itself",
+      "level": "warn",
+      "lint": "redundant_closure",
+      "message": "this lambda only calls `add`",
+      "pos": {
+        "col": 20,
+        "line": 39
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 51,
+          "line": 39
+        },
+        "params": [
+          {
+            "end": {
+              "col": 24,
+              "line": 39
+            },
+            "start": {
+              "col": 23,
+              "line": 39
+            }
+          },
+          {
+            "end": {
+              "col": 32,
+              "line": 39
+            },
+            "start": {
+              "col": 31,
+              "line": 39
+            }
+          }
+        ],
+        "start": {
+          "col": 20,
+          "line": 39
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "same",
+      "help": [
+        {
+          "applicability": "maybe",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 32,
+                  "line": 45
+                },
+                "start": {
+                  "col": 3,
+                  "line": 45
+                }
+              },
+              "text": "x + 1"
+            }
+          ],
+          "message": "if that is intended, use the branch directly; otherwise change one of them"
+        }
+      ],
+      "id": "if_same_then_else",
+      "label": "the condition makes no difference",
+      "level": "warn",
+      "lint": "if_same_then_else",
+      "message": "both branches of this `if` are the same",
+      "notes": [
+        "`if_same_then_else` is a warning by default (suspicious lints); `shadow lint allow if_same_then_else --in same` silences it here"
+      ],
+      "pos": {
+        "col": 3,
+        "line": 45
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 32,
+          "line": 45
+        },
+        "start": {
+          "col": 3,
+          "line": 45
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "nb",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 35,
+                  "line": 49
+                },
+                "start": {
+                  "col": 3,
+                  "line": 49
+                }
+              },
+              "text": "x > 0"
+            }
+          ],
+          "message": "write `x > 0`"
+        }
+      ],
+      "id": "needless_bool",
+      "label": "this is the condition",
+      "level": "warn",
+      "lint": "needless_bool",
+      "message": "this `if` returns the condition itself",
+      "notes": [
+        "`needless_bool` is a warning by default (complexity lints); `shadow lint allow needless_bool --in nb` silences it here"
+      ],
+      "pos": {
+        "col": 3,
+        "line": 49
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 35,
+          "line": 49
+        },
+        "start": {
+          "col": 3,
+          "line": 49
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "nb2",
+      "help": [
+        {
+          "applicability": "machine",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 36,
+                  "line": 53
+                },
+                "start": {
+                  "col": 3,
+                  "line": 53
+                }
+              },
+              "text": "!(x == 0)"
+            }
+          ],
+          "message": "write `!(x == 0)`"
+        }
+      ],
+      "id": "needless_bool",
+      "label": "this is the condition, negated",
+      "level": "warn",
+      "lint": "needless_bool",
+      "message": "this `if` returns the condition itself",
+      "pos": {
+        "col": 3,
+        "line": 53
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 36,
+          "line": 53
+        },
+        "start": {
+          "col": 3,
+          "line": 53
+        }
+      }
+    },
+    {
+      "code": "lint",
+      "def": "stmt",
+      "help": [
+        {
+          "applicability": "maybe",
+          "edits": [
+            {
+              "span": {
+                "end": {
+                  "col": 1,
+                  "line": 58
+                },
+                "start": {
+                  "col": 1,
+                  "line": 57
+                }
+              },
+              "text": ""
+            }
+          ],
+          "message": "use the value, or remove the statement"
+        }
+      ],
+      "id": "unused_value",
+      "label": "computed, then thrown away",
+      "level": "warn",
+      "lint": "unused_value",
+      "message": "this statement has no effect",
+      "notes": [
+        "a statement `e;` discards the value of `e`, and this expression performs no effects",
+        "`unused_value` is a warning by default (suspicious lints); `shadow lint allow unused_value --in stmt` silences it here"
+      ],
+      "pos": {
+        "col": 3,
+        "line": 57
+      },
+      "severity": "warning",
+      "span": {
+        "end": {
+          "col": 8,
+          "line": 57
+        },
+        "start": {
+          "col": 3,
+          "line": 57
+        }
+      }
+    }
+  ]
+}

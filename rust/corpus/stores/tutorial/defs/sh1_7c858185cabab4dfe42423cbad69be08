@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"ShopMsg","variants":[["Typed",[{"t":"Text"}]],["Added",[{"t":"named","h":"sh1_8e5486ee20cfa5b6678bcd96d6ed5b04"}]],["Toggled",[{"t":"Int"}]],["Cleared",[]],["Shared",[{"t":"Text"}]]]}}

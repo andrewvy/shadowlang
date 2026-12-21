@@ -1,0 +1,21 @@
+[package]
+name = "shadow-codebase"
+description = "Shadowlang's codebase: definitions by hash, namespaces, branches and hash-guarded edits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+shadow-lang.workspace = true
+shadow-docs.workspace = true
+shadow-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
+futures.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }
+async-trait.workspace = true

@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Planet","record":[["moons",{"t":"Int"}],["name",{"t":"Text"}]]}}
