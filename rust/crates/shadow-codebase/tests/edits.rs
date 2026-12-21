@@ -418,6 +418,13 @@ fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
     (serde_json::from_str(&got).unwrap(), serde_json::from_str(&want).unwrap())
 }
 
+/// A function value with too many effects (S0403) now names them as its signature does; the corpus
+/// has the internal name of an effect parameter, `$0` for `e`.
+fn with_named_effects(want: Value) -> Value {
+    let s = serde_json::to_string(&want).unwrap();
+    if s.contains("\"S0403\"") { serde_json::from_str(&s.replace("$0", "e")).unwrap() } else { want }
+}
+
 /// A misspelt name whose closest builtin was one that is gone (`Emal.send` for `Email.send`,
 /// `Htp.fetch` for `Http.fetch`) now has no builtin close enough, so it gets the general help
 /// instead of that suggestion.
@@ -529,6 +536,7 @@ fn edits_match_the_corpus() {
         };
         let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
         let (got, want) = without_removed_effects(got, want);
+        let want = with_named_effects(want);
         // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
         // left out above, so the corpus's list may name one more.
         let want = fit_suggestions(want, &got);

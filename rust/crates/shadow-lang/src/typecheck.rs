@@ -18,7 +18,7 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -210,15 +210,25 @@ struct Want {
     via: String,
 }
 
+/// An inclusion to check once the effects of its variable are known.
 #[derive(Clone)]
 struct Deferred {
-    sub: Vec<String>,
+    /// The effect variable whose effects `sup` must cover.
+    sub: String,
     sup: Vec<String>,
     found: Type,
     expected: Type,
     x: Expectation,
     at: Option<Arc<NodeSpan>>,
+    /// For the body of a `handle`, the effect it handles: that one goes no further.
     handled: Option<(String, Vec<Type>)>,
+}
+
+/// What an occurs check looks for.
+#[derive(Clone, Copy)]
+enum Sought<'a> {
+    Type(u32),
+    Effect(&'a str),
 }
 
 struct ClauseCx {
@@ -251,13 +261,18 @@ pub struct Checker<'e> {
     returns: Option<Type>,
     /// The declared return type, consumed by the definition's own lambda.
     top_lambda: Option<Type>,
-    /// Effect variables being solved ("?N"): the least set each must contain so far.
+    /// Effect variables being solved ("?N"): the least set each must contain so far. It holds
+    /// effects as they were performed (`Put<?>` before its type is known), never other variables.
     eff_sol: HashMap<String, IndexSet<String>>,
+    /// The variables whose sets grew, for `solve_effects`.
+    grown: Vec<String>,
     next_eff: u32,
     /// Trait bounds of the definition being checked: dictionary i is for bounds[i].
     bounds: Vec<(usize, String)>,
     wants: HashMap<usize, Want>,
     deferred: Vec<Deferred>,
+    /// The inclusions of a variable in `deferred`, so that each is there once.
+    flows: HashSet<(String, Vec<String>)>,
     clauses: Vec<ClauseCx>,
     current: Option<(Type, Type, Expectation)>,
     /// The type inferred for each expression, for the label check that runs after.
@@ -437,10 +452,12 @@ impl<'e> Checker<'e> {
             returns: None,
             top_lambda: None,
             eff_sol: HashMap::new(),
+            grown: vec![],
             next_eff: 0,
             bounds: vec![],
             wants: HashMap::new(),
             deferred: vec![],
+            flows: HashSet::new(),
             clauses: vec![],
             current: None,
             types: HashMap::new(),
@@ -516,6 +533,32 @@ impl<'e> Checker<'e> {
         v
     }
 
+    /// The effects a set holds so far, each as `open_eff` gives it.
+    fn held(&self, eff: &[String]) -> IndexSet<String> {
+        let mut out = IndexSet::new();
+        for e in eff {
+            match self.eff_sol.get(e) {
+                Some(held) => out.extend(held.iter().map(|x| self.open_eff(x))),
+                None if e.starts_with('?') => {}
+                None => {
+                    out.insert(self.open_eff(e));
+                }
+            }
+        }
+        out
+    }
+
+    /// A local effect atom with its solved types filled in and its effect variables kept: two that
+    /// read the same stay the same whatever the variables hold in the end.
+    fn open_eff(&self, e: &str) -> String {
+        if !is_local_eff(e) {
+            return e.to_string();
+        }
+        let (h, args) = parse_local_eff(e);
+        let open = |eff: &[String]| eff.iter().map(|x| self.open_eff(x)).collect();
+        local_eff(&h, Some(&args.iter().map(|a| self.fill(a, &open)).collect::<Vec<_>>()))
+    }
+
     /// A local effect atom with what its type arguments were solved to so far.
     fn zonk_eff(&self, e: &str) -> String {
         if !is_local_eff(e) {
@@ -543,7 +586,8 @@ impl<'e> Checker<'e> {
             if ph != h || pargs.len() != args.len() {
                 continue;
             }
-            let before = self.subst.clone();
+            // A failed attempt leaves nothing behind.
+            let before = (self.subst.clone(), self.eff_sol.clone(), self.deferred.len(), self.grown.len());
             let mut r = Ok(());
             for (a, b) in args.iter().zip(&pargs) {
                 r = self.unify(a, b, 0);
@@ -553,7 +597,13 @@ impl<'e> Checker<'e> {
             }
             match r {
                 Ok(()) => return Ok(true),
-                Err(CErr::Mismatch | CErr::Effect(_)) => self.subst = before,
+                Err(CErr::Mismatch | CErr::Effect(_)) => {
+                    (self.subst, self.eff_sol) = (before.0, before.1);
+                    for d in self.deferred.drain(before.2..) {
+                        self.flows.remove(&(d.sub, d.sup));
+                    }
+                    self.grown.truncate(before.3);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -606,7 +656,7 @@ impl<'e> Checker<'e> {
                     }
                 };
                 self.deferred.push(Deferred {
-                    sub: vec![x.clone()],
+                    sub: x.clone(),
                     sup: vec![var],
                     found: Type::Unit,
                     expected: Type::Unit,
@@ -634,7 +684,11 @@ impl<'e> Checker<'e> {
         }
         for (i, a) in args.iter().enumerate() {
             let b = handled.1.get(i).cloned().unwrap_or(Type::Var { id: u32::MAX });
-            match self.unify(a, &b, 0) {
+            let context = (named_of(&h, args.clone()), named_of(&h, handled.1.clone()), Expectation::new(None, "the handled body"));
+            let saved = self.current.replace(context);
+            let r = self.unify(a, &b, 0);
+            self.current = saved;
+            match r {
                 Ok(()) => {}
                 Err(CErr::Mismatch | CErr::Effect(_)) => {
                     let msg = format!(
@@ -660,25 +714,29 @@ impl<'e> Checker<'e> {
     /// Require effect set `sub` to be covered by `sup`. A concrete effect missing from `sup` goes into
     /// `sup`'s first variable; without one it is a mismatch. Variables in `sub` are checked again once solved.
     fn include(&mut self, sub: &[String], sup: &[String], ctx: Option<(Type, Type, Expectation)>) -> CR<()> {
-        let mut sup_all: IndexSet<String> = self.expand_effects(sup).into_iter().collect();
-        let sup_vars: Vec<&String> = sup.iter().filter(|e| e.starts_with('?')).collect();
+        let mut sup_all = self.held(sup);
+        let sup_var = sup.iter().find(|e| e.starts_with('?'));
         let mut missing: Vec<String> = Vec::new();
         for e in sub {
             if e.starts_with('?') {
-                if sup.contains(e) {
+                if sup.contains(e) || !self.flows.insert((e.clone(), sup.to_vec())) {
                     continue;
                 }
                 let (found, expected, x) = ctx.clone().unwrap_or((Type::Unit, Type::Unit, Expectation::new(None, "a function value")));
-                self.deferred.push(Deferred { sub: vec![e.clone()], sup: sup.to_vec(), found, expected, x, at: self.at.clone(), handled: None });
+                self.deferred.push(Deferred { sub: e.clone(), sup: sup.to_vec(), found, expected, x, at: self.at.clone(), handled: None });
+                continue;
+            }
+            let open = self.open_eff(e);
+            if sup_all.contains(&open) {
                 continue;
             }
             let all: Vec<String> = sup_all.iter().cloned().collect();
-            if sup_all.contains(&self.zonk_eff(e)) || grant_covers(&all, e) || self.covered_by_head(e, &all)? {
+            if grant_covers(&all, e) || self.covered_by_head(e, &all)? {
                 continue;
             }
-            if let Some(v) = sup_vars.first() {
-                self.eff_sol.entry((*v).clone()).or_default().insert(e.clone());
-                sup_all.insert(e.clone());
+            if let Some(v) = sup_var {
+                self.give_effect(v, e)?;
+                sup_all.insert(open);
                 continue;
             }
             missing.push(e.clone());
@@ -691,45 +749,73 @@ impl<'e> Checker<'e> {
         Ok(())
     }
 
-    /// Re-check deferred inclusions until nothing changes.
-    fn solve_effects(&mut self) -> CR<()> {
-        for _round in 0..50 {
-            let before: usize = self.eff_sol.values().map(|s| s.len()).sum();
-            let mut i = 0;
-            while i < self.deferred.len() {
-                let d = self.deferred[i].clone();
-                i += 1;
-                let saved = self.at.clone();
-                self.at = d.at.clone();
-                let r = (|| -> CR<()> {
-                    let sub = self.expand_effects(&d.sub);
-                    let sub = match &d.handled {
-                        Some(h) => {
-                            let mut keep = Vec::new();
-                            for x in sub {
-                                if !self.handles(&x, h)? {
-                                    keep.push(x);
-                                }
-                            }
-                            keep
-                        }
-                        None => sub,
-                    };
-                    self.include(&sub, &d.sup, None)
-                })();
-                let r = match r {
-                    Err(CErr::Effect(extra)) => Err(self.effect_mismatch(&d.found, &d.expected, &extra, &d.x)),
-                    r => r,
-                };
-                self.at = saved;
-                r?;
-            }
-            let after: usize = self.eff_sol.values().map(|s| s.len()).sum();
-            if after == before {
-                return Ok(());
-            }
+    /// Add an effect to a variable's set. An effect can't be held by a function inside its own
+    /// type arguments: that type would never end.
+    fn give_effect(&mut self, v: &str, e: &str) -> CR<()> {
+        if self.effect_mentions(e, Sought::Effect(v), &mut HashSet::new()) {
+            let shown = self.show_effect(e);
+            return Err(self.infinite_type(&shown));
+        }
+        if self.eff_sol.entry(v.to_string()).or_default().insert(e.to_string()) {
+            self.grown.push(v.to_string());
         }
         Ok(())
+    }
+
+    /// Settle the deferred inclusions: pass on what each effect variable holds until nothing
+    /// moves, however many functions an effect goes through. An inclusion is looked at again only
+    /// for the effects its variable got since. This always ends: effects are passed on and never
+    /// made, so there are finitely many, and each inclusion takes each of them once.
+    fn solve_effects(&mut self) -> CR<()> {
+        // How many of its variable's effects each inclusion has passed on, and who waits for a variable.
+        let mut passed: Vec<usize> = Vec::new();
+        let mut waiting: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut due: BTreeSet<usize> = BTreeSet::new();
+        let mut next = 0;
+        loop {
+            // Comparing the type arguments of two effects can defer more inclusions.
+            for (i, d) in self.deferred.iter().enumerate().skip(passed.len()) {
+                waiting.entry(d.sub.clone()).or_default().push(i);
+                passed.push(0);
+                due.insert(i);
+            }
+            // In the order they were written, from the first to the last and around again.
+            let Some(i) = due.range(next..).next().or_else(|| due.first()).copied() else { return Ok(()) };
+            due.remove(&i);
+            next = i + 1;
+            let d = self.deferred[i].clone();
+            let mut new: Vec<String> = self.eff_sol.get(&d.sub).into_iter().flatten().skip(passed[i]).cloned().collect();
+            passed[i] += new.len();
+            sort_effects(&mut new);
+            let saved = std::mem::replace(&mut self.at, d.at.clone());
+            let r = self.pass_on(&d, new);
+            self.at = saved;
+            r?;
+            for v in std::mem::take(&mut self.grown) {
+                due.extend(waiting.get(&v).into_iter().flatten());
+            }
+        }
+    }
+
+    /// Check effects an inclusion's variable holds against the other side.
+    fn pass_on(&mut self, d: &Deferred, effects: Vec<String>) -> CR<()> {
+        let mut on = Vec::new();
+        for e in effects {
+            let handled = match &d.handled {
+                Some(h) => self.handles(&e, h)?,
+                None => false,
+            };
+            if !handled {
+                on.push(e);
+            }
+        }
+        self.current = Some((d.found.clone(), d.expected.clone(), d.x.clone()));
+        let r = self.include(&on, &d.sup, None);
+        self.current = None;
+        match r {
+            Err(CErr::Effect(extra)) => Err(self.effect_mismatch(&d.found, &d.expected, &extra, &d.x)),
+            r => r,
+        }
     }
 
     fn fail(&self, id: &str, msg: impl Into<String>, parts: DiagParts, extra: &[(&str, Value)]) -> CErr {
@@ -761,15 +847,20 @@ impl<'e> Checker<'e> {
         t
     }
 
-    /// A type with its solved variables filled in.
+    /// A type with its solved variables filled in. Its effects are those known so far: before
+    /// `solve_effects`, use this to show or inspect a type, not to compare it with another.
     pub fn zonk_ro(&self, t: &Type) -> Type {
+        self.fill(t, &|eff| self.expand_effects(eff))
+    }
+
+    /// A type with its solved type variables filled in, and the effects of its functions as `effects` gives them.
+    fn fill(&self, t: &Type, effects: &dyn Fn(&[String]) -> Vec<String>) -> Type {
+        let go = |t: &Type| self.fill(t, effects);
         match self.resolve(t) {
-            Type::List { a } => Type::List { a: Box::new(self.zonk_ro(&a)) },
-            Type::Option { a } => Type::Option { a: Box::new(self.zonk_ro(&a)) },
-            Type::Fn { params, ret, eff } => {
-                Type::Fn { params: params.iter().map(|p| self.zonk_ro(p)).collect(), ret: Box::new(self.zonk_ro(&ret)), eff: self.expand_effects(&eff) }
-            }
-            Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.iter().map(|a| self.zonk_ro(a)).collect()) },
+            Type::List { a } => Type::List { a: Box::new(go(&a)) },
+            Type::Option { a } => Type::Option { a: Box::new(go(&a)) },
+            Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(go).collect(), ret: Box::new(go(&ret)), eff: effects(&eff) },
+            Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.iter().map(go).collect()) },
             t => t,
         }
     }
@@ -810,14 +901,32 @@ impl<'e> Checker<'e> {
         self.show_ro(t)
     }
 
-    fn occurs(&self, id: u32, t: &Type) -> bool {
+    /// Is this type or effect variable inside `t`, also in the effects of a function in it
+    /// (`fn() -> Unit / {Put<a>}`)?
+    fn mentions(&self, t: &Type, x: Sought, seen: &mut HashSet<String>) -> bool {
         match self.resolve(t) {
-            Type::Var { id: j } => j == id,
-            Type::List { a } | Type::Option { a } => self.occurs(id, &a),
-            Type::Fn { params, ret, .. } => params.iter().any(|p| self.occurs(id, p)) || self.occurs(id, &ret),
-            Type::Named { args, .. } => args.iter().flatten().any(|a| self.occurs(id, a)),
+            Type::Var { id } => matches!(x, Sought::Type(i) if i == id),
+            Type::List { a } | Type::Option { a } => self.mentions(&a, x, seen),
+            Type::Fn { params, ret, eff } => {
+                params.iter().any(|p| self.mentions(p, x, seen)) || self.mentions(&ret, x, seen) || eff.iter().any(|e| self.effect_mentions(e, x, seen))
+            }
+            Type::Named { args, .. } => args.iter().flatten().any(|a| self.mentions(a, x, seen)),
             _ => false,
         }
+    }
+
+    /// As `mentions`, for an effect: its type arguments, and what a variable holds. `seen` keeps
+    /// the variables already looked into.
+    fn effect_mentions(&self, e: &str, x: Sought, seen: &mut HashSet<String>) -> bool {
+        if e.starts_with('?') {
+            return matches!(x, Sought::Effect(v) if v == e)
+                || (seen.insert(e.to_string()) && self.eff_sol.get(e).into_iter().flatten().any(|held| self.effect_mentions(held, x, seen)));
+        }
+        is_local_eff(e) && parse_local_eff(e).1.iter().any(|a| self.mentions(a, x, seen))
+    }
+
+    fn infinite_type(&self, shown: &str) -> CErr {
+        self.fail("S0309", "infinite type", DiagParts::default().label(format!("this would have to contain itself: {}", tick(shown))), &[])
     }
 
     /// Unify a found type `x` with an expected type `y`. Effects are checked by inclusion.
@@ -831,14 +940,9 @@ impl<'e> Checker<'e> {
             return Ok(());
         }
         if let Type::Var { id } = a {
-            if self.occurs(id, &b) {
+            if self.mentions(&b, Sought::Type(id), &mut HashSet::new()) {
                 let shown = self.show(&b);
-                return Err(self.fail(
-                    "S0309",
-                    "infinite type",
-                    DiagParts::default().label(format!("this would have to contain itself: {}", tick(&shown))),
-                    &[],
-                ));
+                return Err(self.infinite_type(&shown));
             }
             self.subst.insert(id, b);
             return Ok(());
@@ -938,7 +1042,8 @@ impl<'e> Checker<'e> {
         let f = self.show(found);
         let exp = self.show(expected);
         let span = x.node.clone().or_else(|| self.at.clone());
-        let ex = list(&ticks(extra));
+        let extra: Vec<String> = extra.iter().map(|e| self.show_effect(e)).collect();
+        let ex = list(&ticks(&extra));
         CErr::Diag(Box::new(ShadowError::new(
             "effect",
             format!("a function that performs {ex} is used where {} is expected", tick(&exp)),
@@ -2113,7 +2218,7 @@ impl<'e> Checker<'e> {
         match name {
             "Route.get" | "Route.post" | "Route.put" | "Route.patch" | "Route.delete" | "Route.any" | "Router.fallback" => {
                 let (Some(c), Some(h), Some(x)) = (ctx_of(ret), arg_types.get(1), args.get(1)) else { return Ok(()) };
-                let h = self.zonk(h);
+                let h = self.resolve(h);
                 if let Some(want) = self.handler_ctx(&h) {
                     let shown = self.show(&want);
                     let mut e = Expectation::new(Some(x), format!("the value a guard passes on to this handler (it takes {} first)", tick(&shown)));
@@ -2123,11 +2228,12 @@ impl<'e> Checker<'e> {
             }
             "Route.with" => {
                 let (Some(c), Some(d), Some(g)) = (ctx_of(ret), params.get(1).and_then(ctx_of), arg_types.first()) else { return Ok(()) };
-                let Type::Fn { params: gp, ret: gr, .. } = self.zonk(g) else { return Ok(()) };
+                let Type::Fn { params: gp, ret: gr, .. } = self.resolve(g) else { return Ok(()) };
+                let gp: Vec<Type> = gp.iter().map(|p| self.resolve(p)).collect();
                 if let [outer, Type::Request] = &gp[..] {
                     self.expect(outer, &c, Expectation::new(args.first(), "the value an outer guard passes on to this guard".to_string()))?;
                 }
-                if let Type::Named { h, args: Some(a) } = &*gr
+                if let Type::Named { h, args: Some(a) } = &self.resolve(&gr)
                     && h == "Result"
                     && a.len() == 2
                 {
@@ -2151,7 +2257,8 @@ impl<'e> Checker<'e> {
         if params.iter().skip(1).map(|p| self.zonk(p)).any(|p| !(matches!(p, Type::Request | Type::Var { .. }) || wrapper(&p) || extracted(&p))) {
             return None;
         }
-        let p0 = self.zonk(params.first()?);
+        // Not `zonk`: a function the guard passes on keeps the effects still to be settled.
+        let p0 = self.resolve(params.first()?);
         match &p0 {
             Type::Request if params.len() == 1 => None,
             Type::Request => Some(Type::Unit),
