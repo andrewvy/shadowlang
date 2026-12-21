@@ -2017,13 +2017,15 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     let store = cb.store.clone();
     let defs = ServerDefs::new(cb);
     // A database that holds another environment's tables is refused here, before listening.
-    let tables = match opts.db.take() {
-        None => None,
-        Some(db) => {
-            let (d, st, name) = (defs.clone(), store.clone(), env.to_string());
-            let t = tokio::task::spawn_blocking(move || SqlTables::open(db, Arc::new(d), &name, Some(st))).await.map_err(std::io::Error::other)?;
-            Some(Arc::new(t.map_err(|e| std::io::Error::other(e.message()))?))
-        }
+    // With none given, the tables live in memory for as long as this server runs.
+    let db = match opts.db.take() {
+        Some(db) => db,
+        None => shadow_db::open_database("sqlite::memory:", &[&shadow_db_sqlite::DRIVER], None, None).map_err(|e| std::io::Error::other(e.message()))?,
+    };
+    let tables = {
+        let (d, st, name) = (defs.clone(), store.clone(), env.to_string());
+        let t = tokio::task::spawn_blocking(move || SqlTables::open(db, Arc::new(d), &name, Some(st))).await.map_err(std::io::Error::other)?;
+        Some(Arc::new(t.map_err(|e| std::io::Error::other(e.message()))?))
     };
     let hub = EventHub::new(store.clone(), env, opts.poll_ms, HOLE_MS);
     let uploads = Arc::new(Uploads::default());

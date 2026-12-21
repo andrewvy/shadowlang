@@ -79,7 +79,7 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, gra
     let defs: Arc<dyn shadow_runtime::Defs> = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     let store = ws.store.clone();
-    let sql = match crate::open_db(a)? {
+    let sql = match crate::open_db(a, &ws.root, env, true)? {
         None => None,
         Some((_, db)) => {
             let (d, st, e) = (defs.clone(), store.clone(), env.to_string());

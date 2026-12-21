@@ -109,12 +109,26 @@ async fn setup(n: usize) -> Fx {
             EnvOptions::default(),
         );
         let l2 = logs.clone();
-        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
+        // The servers share one database, as servers of one environment do.
+        let db = shadow_db::open_database(&db_url(&dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
+        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, db: Some(db), ..Default::default() };
         servers.push(
             serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
         );
     }
     Fx { store, envs, servers, logs, _dir: dir }
+}
+
+fn db_url(dir: &tempfile::TempDir) -> String {
+    format!("sqlite:{}", dir.path().join("prod.db").display())
+}
+
+/// Every row of the environment's database, as text.
+async fn rows(fx: &Fx) -> Vec<String> {
+    let db = shadow_db::open_database(&db_url(&fx._dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
+    let store = fx.store.clone();
+    let defs = shadow_runtime::CodebaseDefs::new(Codebase::new(store.clone()));
+    tokio::task::spawn_blocking(move || shadow_db::SqlTables::open(db, defs, "prod", Some(store)).unwrap().texts().unwrap()).await.unwrap()
 }
 
 async fn kv(store: &Arc<dyn ObjectStore>, k: &str) -> Option<String> {
@@ -151,15 +165,10 @@ async fn a_scheduled_run_happens_once_across_servers() {
     assert_eq!(st.attempt, 1);
     tokio::time::sleep(Duration::from_millis(300)).await;
     // Three servers, one run.
-    let o = fx.store.get("data/prod/t/counts/kticks").await.unwrap();
-    let body = match o {
-        Some(o) => o.body,
-        None => {
-            let keys = fx.store.list("data/prod/").await.unwrap();
-            panic!("no counts row; keys: {keys:?}");
-        }
-    };
-    assert!(body.contains("\"n\":1"), "ran once: {body}");
+    let rows = rows(&fx).await;
+    let ticks: Vec<&String> = rows.iter().filter(|r| r.contains("\"ticks\"")).collect();
+    assert_eq!(ticks.len(), 1, "one counts row: {rows:?}");
+    assert!(ticks[0].contains("\"n\":1"), "ran once: {}", ticks[0]);
     for s in fx.servers {
         s.stop().await;
     }

@@ -128,6 +128,8 @@ fn shadow_status(work: &Path, args: &[&str], data_env: Option<&Path>) -> (i32, S
 }
 
 const TODOS_V1: &str = "type Todo = { title: Text, done: Bool }\ntable todos: Table<Text, Todo>\nfn todos.add(id: Text, title: Text): Text / {Db} {\n  if Table.insert(todos, id, Todo { title: title, done: false }) { \"added \" ++ id } else { \"taken\" }\n}\n";
+/// TODOS_V1 that also notes the last id in the data store (tables live in SQLite, not there).
+const TODOS_KV: &str = "type Todo = { title: Text, done: Bool }\ntable todos: Table<Text, Todo>\nfn todos.add(id: Text, title: Text): Text / {Db} {\n  Db.put(\"last\", id);\n  if Table.insert(todos, id, Todo { title: title, done: false }) { \"added \" ++ id } else { \"taken\" }\n}\n";
 const TODOS_V2: &str = "type Todo = { title: Text, done: Bool, due: Text }\ntable todos: Table<Text, Todo>\nfn todos.add(id: Text, title: Text): Text / {Db} {\n  if Table.insert(todos, id, Todo { title: title, done: false, due: \"\" }) { \"added \" ++ id } else { \"taken\" }\n}\n";
 
 /// A server keeps its rows in its own store (--data), and a machine with no volume makes its
@@ -324,7 +326,7 @@ async fn a_server_with_a_data_lease_is_its_stores_only_writer() {
     let tmp = tempfile::tempdir().unwrap();
     let (work, data) = (tmp.path().join("app"), tmp.path().join("app-data"));
     std::fs::create_dir_all(&work).unwrap();
-    std::fs::write(work.join("todos.shd"), TODOS_V1).unwrap();
+    std::fs::write(work.join("todos.shd"), TODOS_KV).unwrap();
     shadow(&work, &["init"]);
     shadow(&work, &["edit", "todos.shd"]);
     shadow(&work, &["env", "create", "prod", "--grant", "Db", "--route", "POST /todos/:id=todos.add"]);

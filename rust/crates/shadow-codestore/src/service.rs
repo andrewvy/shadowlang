@@ -17,7 +17,7 @@ use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
-use shadow_deploy::gc::{GcOptions, MigrateOptions, collect_garbage, migrate_environment};
+use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
 use shadow_deploy::review::format_review;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
@@ -680,12 +680,7 @@ impl ProjectService {
                 }
                 if method == "DELETE" {
                     // Nobody deletes through the store API: upkeep jobs the hub runs itself do.
-                    return Err(err(
-                        "guard",
-                        format!(
-                            "{key}: clients can't delete. Old events, files and table shapes are removed by 'shadow gc' and 'shadow migrate', which run on the hub"
-                        ),
-                    ));
+                    return Err(err("guard", format!("{key}: clients can't delete. Old events and files are removed by 'shadow gc', which runs on the hub")));
                 }
             }
             if p == "/v1/list" && method == "GET" {
@@ -761,7 +756,7 @@ impl ProjectService {
             }
             static ENV_OP: OnceLock<Regex> = OnceLock::new();
             if method == "POST"
-                && let Some(m) = re(&ENV_OP, r"^/v1/envs/([A-Za-z0-9_.-]+)/(create|configure|promote|rollback|finish|rehash|gc|migrate|delete)$").captures(p)
+                && let Some(m) = re(&ENV_OP, r"^/v1/envs/([A-Za-z0-9_.-]+)/(create|configure|promote|rollback|finish|rehash|gc|delete)$").captures(p)
             {
                 let (env, op) = (m[1].to_string(), m[2].to_string());
                 let body = read_body(req).await?;
@@ -941,14 +936,6 @@ impl ProjectService {
             )
             .await?;
             return Ok(json_res(200, &json!(r)));
-        }
-        if op == "migrate" {
-            let only: Vec<String> =
-                b.get("only").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-            let store: Arc<dyn ObjectStore> = self.guarded.clone();
-            let (ns, results) =
-                migrate_environment(&mut envs, store, env, &MigrateOptions { dry_run: truthy(&b["dryRun"]), only, one_way: truthy(&b["oneWay"]) }).await?;
-            return Ok(json_res(200, &json!({ "ns": ns, "results": results })));
         }
         // Deleting signs nothing: the log names who asked.
         if op == "delete" {
