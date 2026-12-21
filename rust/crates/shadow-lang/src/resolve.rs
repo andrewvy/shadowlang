@@ -1656,7 +1656,7 @@ impl<'a> Resolver<'a> {
                     .id("S0330")
                     .span(Span::new(*eff_pos, Pos::new(eff_pos.line, eff_pos.col + jlen(eff))))
                     .label("expected an effect declared with `effect`")
-                    .note("granted effects such as `Db` or `Email` are handled by the environment, never by the program")
+                    .note("granted effects such as `Db` or `Net` are handled by the environment, never by the program")
                     .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a local effect with a similar name exists: `{}`", s[0]))] }),
             ));
         };

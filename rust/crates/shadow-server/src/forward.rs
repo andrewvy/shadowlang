@@ -8,6 +8,10 @@
 //! A body the origin sends whole (up to [MAX_WHOLE]) and as UTF-8 is in the Response's body;
 //! anything else (a stream, bytes) is kept for the server to send, as CodeStore's streams are.
 //! When the origin can't be reached, the answer is 502 with [UNREACHABLE] set.
+//!
+//! `Http.send(origin, req)` ([send]) sends a request the program built, not one it was given: it
+//! performs `Net<origin>` (it changes something elsewhere, so it can't be undone), reads the answer
+//! whole, and is what libraries for email, payments and other APIs are built on.
 
 use crate::codestore::{Body, Streams};
 use bytes::Bytes;
@@ -134,4 +138,47 @@ pub async fn forward(f: Forward, streams: &Streams) -> Result<Value, (Value, Str
     let body: Body = BodyExt::boxed(StreamBody::new(stream));
     let id = streams.keep(body);
     Ok(shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![("passthrough", Value::text(id))]))
+}
+
+/// `Http.send`: the request on `client` (which follows no redirects and times out), with the
+/// secret as `Authorization: Bearer` if there is one, and the answer read whole as a Response
+/// value, so a workflow's journal can keep it. An answer over [MAX_WHOLE] is an error.
+pub async fn send(client: &reqwest::Client, f: Forward, bearer: Option<Vec<u8>>) -> Result<Value, String> {
+    let method = reqwest::Method::from_bytes(f.method.as_bytes()).map_err(|_| format!("{:?} is not a method", f.method))?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (k, v) in &f.headers {
+        let k = reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| format!("{k:?} is not a header name"))?;
+        let v = reqwest::header::HeaderValue::from_str(v).map_err(|_| format!("header {k} has a value that can't be sent"))?;
+        headers.append(k, v);
+    }
+    if let Some(secret) = bearer {
+        let mut auth = reqwest::header::HeaderValue::from_bytes(&[b"Bearer ".as_slice(), &secret].concat())
+            .map_err(|_| "the secret is not a valid header value".to_string())?;
+        auth.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, auth);
+    }
+    let mut b = client.request(method.clone(), &f.url).headers(headers);
+    if !f.body.is_empty() || !(method == reqwest::Method::GET || method == reqwest::Method::HEAD) {
+        b = b.body(f.body);
+    }
+    let up = b.send().await.map_err(|e| e.without_url().to_string())?;
+    let status = up.status().as_u16() as i64;
+    let mut hs: Vec<(String, String)> = vec![];
+    for (k, v) in up.headers() {
+        if !hop(k.as_str()) {
+            hs.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).to_string()));
+        }
+    }
+    if up.content_length().is_some_and(|n| n > MAX_WHOLE) {
+        return Err(format!("the answer ({status}) is larger than {MAX_WHOLE} bytes"));
+    }
+    let mut up = up;
+    let mut body: Vec<u8> = vec![];
+    while let Some(chunk) = up.chunk().await.map_err(|e| e.without_url().to_string())? {
+        body.extend_from_slice(&chunk);
+        if body.len() as u64 > MAX_WHOLE {
+            return Err(format!("the answer ({status}) is larger than {MAX_WHOLE} bytes"));
+        }
+    }
+    Ok(shadow_runtime::http::resp(status, hs_ref(&hs), &String::from_utf8_lossy(&body), vec![]))
 }

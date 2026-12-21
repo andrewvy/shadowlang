@@ -56,7 +56,7 @@
       "beginCaptures": { "0": { "name": "punctuation.section.effects.shadowlang" } },
       "endCaptures": { "0": { "name": "punctuation.section.effects.shadowlang" } },
       "patterns": [
-        { "match": "\\b(Email|Payments)\\b", "name": "invalid.deprecated.irreversible-effect.shadowlang" },
+        { "match": "\\b(Net|Declassify)\\b", "name": "invalid.deprecated.irreversible-effect.shadowlang" },
         { "match": "\\b[A-Z][A-Za-z0-9]*\\b", "name": "storage.modifier.effect.shadowlang" }
       ]
     },

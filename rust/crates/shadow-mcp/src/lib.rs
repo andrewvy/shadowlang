@@ -149,7 +149,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_find",
-            description: "Find definitions. query is a name (\"notes.add\", fuzzy), a type (\": Text -> Option<Note>\", parameters in any order, lowercase letters are type variables, \"/ {Db}\" limits effects), an effect (\"!Payments\": who performs it and through what), or a route (\"GET /links/42\": which handler serves it in each environment and what it reaches).",
+            description: "Find definitions. query is a name (\"notes.add\", fuzzy), a type (\": Text -> Option<Note>\", parameters in any order, lowercase letters are type variables, \"/ {Db}\" limits effects), an effect (\"!Net\": who performs it and through what), or a route (\"GET /links/42\": which handler serves it in each environment and what it reaches).",
             input_schema: json!({ "type": "object", "properties": { "query": str_("the query"), "branch": str_("branch, default main"), "env": str_("environment, for route queries") }, "required": ["query"] }),
         },
         Tool {
@@ -205,7 +205,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_run",
-            description: "Evaluate a definition with test handlers (in-memory Db, fixed clock, simulated Email and Payments). A Request argument is \"GET /path?x=1\" or {method, path, headers, body}.",
+            description: "Evaluate a definition with test handlers (in-memory Db, fixed clock, Http.send answering what it would have sent). A Request argument is \"GET /path?x=1\" or {method, path, headers, body}.",
             input_schema: json!({ "type": "object", "properties": { "name": str_("definition"), "args": { "type": "array" }, "branch": str_("branch") }, "required": ["name"] }),
         },
         Tool {

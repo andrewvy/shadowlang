@@ -368,8 +368,9 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     assert_eq!(db["kind"], "effect");
     assert_eq!(db["reversible"], true);
     assert!(names_of(&db["ops"]).contains(&"Db.put"));
-    let email = ok(&w, &t, "/v1/code/builtin?name=Email").await;
-    assert_eq!(email["reversible"], false);
+    let net = ok(&w, &t, "/v1/code/builtin?name=Net").await;
+    assert_eq!(net["reversible"], false);
+    assert!(names_of(&net["ops"]).contains(&"Http.send"), "{net}");
     let f = ok(&w, &t, "/v1/code/builtin?name=Log.info").await;
     assert_eq!(f["kind"], "fn");
     assert_eq!(f["effects"], serde_json::json!(["Log"]));

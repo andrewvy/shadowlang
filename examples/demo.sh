@@ -46,19 +46,23 @@ $S trust env prod --strict
 # The newest pending request's id (the first "id" in `shadow requests --json`).
 pending() { $S requests prod --json | grep -o '"id": *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/'; }
 
-step "6. An agent adds a welcome email: each step waits for a person"
-cat > /tmp/shadow-email.shd <<'SRC'
-fn api.createUser(id: Text, name: Text): Text / {Db, Log, Email} {
+step "6. An agent adds a welcome message: each step waits for a person"
+# Http.send performs Net<origin>, which can't be undone. The hook here is this same server
+# (it answers 404, which is fine for the demo); a real app would name a provider's API.
+cat > /tmp/shadow-welcome.shd <<SRC
+origin hooks = "http://localhost:$PORT"
+
+fn api.createUser(id: Text, name: Text): Text / {Db, Log, Net<hooks>} {
   Db.put("user:" ++ id, name);
   Log.info("created user " ++ id);
-  Email.send(id ++ "@example.com", "Welcome, " ++ name);
+  Http.send(hooks, Request.new("POST", "/hooks/welcome", "Welcome, " ++ name));
   "created " ++ id
 }
 SRC
-$S edit /tmp/shadow-email.shd --as agent:bot --intent "welcome email"
-$S env set prod --grant Db,Log,Email --as agent:bot
+$S edit /tmp/shadow-welcome.shd --as agent:bot --intent "welcome message"
+$S env set prod --grant "Db,Log,Net<http://localhost:$PORT>" --as agent:bot
 $S approve "$(pending)" --env prod
-$S env set prod --grant Db,Log,Email --as agent:bot
+$S env set prod --grant "Db,Log,Net<http://localhost:$PORT>" --as agent:bot
 $S promote prod --as agent:bot
 $S approve "$(pending)" --env prod
 $S promote prod --as agent:bot

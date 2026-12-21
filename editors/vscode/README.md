@@ -6,7 +6,7 @@ Navigate and edit a content-addressed Shadowlang codebase. Everything comes from
 
 - **Go to definition and find references** across the whole branch, exact by hash. A local variable never matches a definition with the same name.
 - **Each definition is its own document**: `shadow://main/notes/add.shd`. It renders the stored definition with today's names. Save it and the change is a hash-guarded patch.
-- **Hover** shows the signature, the hash, who calls it, and which live routes in which environments reach it. Irreversible effects (`Email`, `Payments`) are flagged.
+- **Hover** shows the signature, the hash, who calls it, and which live routes in which environments reach it. Irreversible effects (`Net`, `Declassify`) are flagged.
 - **Code lens** on every definition: callers, the tests that reach it (directly or through other code, exact by hash), where it is live, and its hash. On a test: whether it passes and which definitions it exercises.
 - **Its own sidebar** (the Shadowlang icon in the activity bar) with four views: *Codebase*, *Branches*, *Environments* and *Requests*. The status bar shows the branch and environment you are on; click either to switch.
 - **Code, tests and routes apart**: the *Codebase* view has a *Code* section, a *Tests* section and a *Routes* section. Route handlers in *Code* get a globe and list their routes. Each route shows the handler it is pinned to, whether that is still the branch's version, and everything it reaches. Caller counts leave tests out, and in search code ranks ahead of tests.
@@ -17,7 +17,7 @@ Navigate and edit a content-addressed Shadowlang codebase. Everything comes from
 - **One search box**, `Shadow: Find code` (Ctrl+Alt+F, Cmd+Alt+F on a Mac), also in Go to Symbol in Workspace (Ctrl+T):
   - `notes.add`, or just `add`: by name
   - `: Text -> Option<Note>`: by type, parameters in any order, `/ {}` for pure functions, lowercase names are type variables
-  - `!Payments`: everything that can charge money, and through what
+  - `!Net`: everything that can change things elsewhere (send requests, open connections), and through what
   - `GET /notes/42`: the handler each environment serves for it, and everything it reaches
   - The button in the search box opens everything found in one workbench.
 - **Start from a request**: the *Requests* view (or `Shadow: Start from a request`) lists recorded requests. Expand one to see exactly the definitions that ran for it, by hash, and open them, or open all of them as a workbench. Versions that have changed since are marked.

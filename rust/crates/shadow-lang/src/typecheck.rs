@@ -2163,7 +2163,8 @@ impl<'e> Checker<'e> {
     }
 
     /// The effect of a call on a known target: Table ops on a named table perform Db<table>,
-    /// and Http.fetch or Http.forward on a declared origin performs Http<origin>.
+    /// Http.fetch or Http.forward on a declared origin performs Http<origin>, and Http.send or
+    /// Net.connect performs Net<origin>.
     fn narrow(&self, f: &Expr, args: &[Expr], eff: &[String]) -> Vec<String> {
         let ExprKind::Builtin { name, .. } = &f.k else { return eff.to_vec() };
         let a0 = args.first();
@@ -2173,10 +2174,10 @@ impl<'e> Checker<'e> {
         {
             return eff.iter().map(|x| if x == "Db" { format!("Db<{t}>") } else { x.clone() }).collect();
         }
-        if (name == "Http.fetch" || name == "Http.fetchAuth" || name == "Http.forward" || name == "Net.connect")
+        if (name == "Http.fetch" || name == "Http.fetchAuth" || name == "Http.forward" || is_net_origin_op(name))
             && let Some(ExprKind::Origin { h }) = a0.map(|a| &a.k)
         {
-            let base = if name == "Net.connect" { "Net" } else { "Http" };
+            let base = if is_net_origin_op(name) { "Net" } else { "Http" };
             return eff.iter().map(|x| if x == base { format!("{base}<{h}>") } else { x.clone() }).collect();
         }
         eff.to_vec()
@@ -3241,4 +3242,10 @@ fn not_plain_data(t: &Type) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// Builtins that take an origin first and perform `Net` on it: a request that changes something
+/// elsewhere (`Http.send`, `Http.sendAuth`) or a raw connection (`Net.connect`).
+fn is_net_origin_op(name: &str) -> bool {
+    matches!(name, "Http.send" | "Http.sendAuth" | "Net.connect")
 }

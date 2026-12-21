@@ -134,8 +134,12 @@ async fn strict_promote_waits_with_the_same_request() {
     assert_eq!(e.code, "pending");
     assert_eq!(e.message(), p["error"].as_str().unwrap());
     let w3 = &w["pending"][1];
-    let r = envs.configure("prod", None, Some(vec!["Db".into(), "Log".into(), "Email".into()]), None, "agent:a", None).await;
-    assert_eq!(r.err().map(|e| e.message()).as_deref(), w3["error"].as_str());
+    // The corpus widened to Email, which is no longer built in (email is a library on Http.send).
+    // Net can't be undone either, so it gets the same answer, under its own request id.
+    let r = envs.configure("prod", None, Some(vec!["Db".into(), "Log".into(), "Net".into()]), None, "agent:a", None).await;
+    let ids = regex::Regex::new("req_[0-9a-f]+").unwrap();
+    let want = ids.replace_all(&w3["error"].as_str().unwrap().replace("+Email", "+Net"), "req_*").to_string();
+    assert_eq!(r.err().map(|e| ids.replace_all(&e.message(), "req_*").to_string()), Some(want));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -161,6 +165,6 @@ async fn relaxed_changes_written_by_rust_read_back() {
     let mut fresh = Environments::new(Codebase::new(envs.cb.store.clone()), Keyring::new(_d.path(), envs.cb.store.clone()).unwrap(), EnvOptions::default());
     let (rec, _) = fresh.get("dev").await.unwrap_or_else(|e| panic!("{}", e.message())).unwrap();
     assert_eq!(rec.seq, dev.seq + 3);
-    let created = envs.create("sandbox1", None, Some(vec!["Payments".into()]), None, "agent:rust").await;
+    let created = envs.create("sandbox1", None, Some(vec!["Net".into()]), None, "agent:rust").await;
     assert!(created.err().is_some_and(|e| e.message().contains("sandboxes never hold irreversible effects")));
 }

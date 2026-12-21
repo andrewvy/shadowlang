@@ -177,11 +177,22 @@ fn signUp(id: Text, name: Text): User / {Users, Mailer} {
   u
 }
 
-// Real: Email is irreversible, so only this function carries it, and
-// promoting it to a strict environment needs a person's approval.
-fn withRealMail<a, e>(f: fn() -> a / {Mailer, e}): a / {Email, e} {
+// Real: a provider's API. Http.sendAuth performs Net<mailApi>, which can't be
+// undone, so only this function carries it, and promoting it to a strict
+// environment needs a person's approval. The key is sealed to the environment
+// (shadow secret set prod mailKey --for https://mail.example) and never read.
+origin mailApi = "https://mail.example"
+
+type Outgoing = { to: Text, text: Text }
+
+fn withRealMail<a, e>(f: fn() -> a / {Mailer, e}): a / {Net<mailApi>, Secrets, e} {
   handle f() with Mailer {
-    send(to, body) => resume(Email.send(to, body)),
+    send(to, body) => {
+      let req = Request.new("POST", "/v1/messages", Json.encode(Outgoing { to, text: body }))
+        |> Request.withHeader("content-type", "application/json");
+      let _ = Http.sendAuth(mailApi, req, Secrets.get("mailKey"));
+      resume(())
+    },
   }
 }
 

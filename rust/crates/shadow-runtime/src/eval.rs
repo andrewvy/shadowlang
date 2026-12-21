@@ -64,9 +64,9 @@ pub trait Defs: Send + Sync {
 /// The environment's effect handler: every granted effect call goes through it.
 pub trait EffectHandler: Send + Sync {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error>;
-    /// An effect that can't be undone (`Email.send`, `Payments.charge`) with an idempotency key:
+    /// An effect that can't be undone (`Http.send`, `Http.sendAuth`) with an idempotency key:
     /// the same key twice means the same call, made again after a crash (durable.rs). A handler
-    /// that can keep keys sends or charges once.
+    /// passes it on (`Idempotency-Key`), so an API that keeps keys acts once.
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
         let _ = key;
         self.perform(op, args)
@@ -1102,6 +1102,50 @@ impl Runtime {
                 self.record("Http.forward", vec![Value::text(format!("{origin}{path}"))], result.field("status").cloned().unwrap_or_default());
                 Ok(result)
             }
+            "Http.send" | "Http.sendAuth" => {
+                // A request that changes something elsewhere, to a path on the origin: the
+                // handler gets the origin's URL and the request, and for sendAuth the secret.
+                let origin = match args.first() {
+                    Some(Value::Origin(o)) => o.url.clone(),
+                    _ => return fail("runtime", format!("{op} needs an origin")),
+                };
+                if !origin.starts_with("http") {
+                    return fail("runtime", format!("{op} needs an http:// or https:// origin; {origin} is for Net.connect"));
+                }
+                let req = args.get(1).cloned().unwrap_or_default();
+                let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
+                let same_origin =
+                    url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
+                if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
+                    return fail("runtime", format!("{op} sends a request whose path is absolute on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
+                }
+                let mut call = vec![Value::text(&origin), req];
+                let mut shown = vec![Value::text(format!("{origin}{path}"))];
+                if op == "Http.sendAuth" {
+                    if let Some(g) = &self.granted
+                        && !grant_covers(g.iter(), "Secrets")
+                    {
+                        return Err(Ctl::Err(rt_error_with(
+                            "denied",
+                            format!("effect Secrets is not granted in this environment (called {op})"),
+                            &[("effect", "Secrets"), ("op", op)],
+                        )));
+                    }
+                    let secret = args.get(2).cloned().unwrap_or_default();
+                    if !matches!(secret, Value::Secret(_)) {
+                        return fail("runtime", "Http.sendAuth sends a Secret<Text> (Secrets.get(\"name\"))");
+                    }
+                    shown.push(Value::text(secret.env_secret_name().map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into())));
+                    call.push(secret);
+                }
+                let result = match key {
+                    Some(k) => self.handler.perform_keyed(op, &call, k)?,
+                    None => self.handler.perform(op, &call)?,
+                };
+                // The event keeps where it went and how it answered, not the request's headers or body.
+                self.record(op, shown, result.field("status").cloned().unwrap_or_default());
+                Ok(result)
+            }
             "Derive.get" => {
                 let Some(Value::Derived(d)) = args.first() else { return fail("runtime", "Derive.get needs a recipe") };
                 let d = d.clone();
@@ -1253,7 +1297,8 @@ impl Runtime {
         Ok(self.handler.perform("Derive.keep", &[key, out])?)
     }
 
-    /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.fetch and Http.forward.
+    /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.fetch and Http.forward,
+    /// Net<origin> for Http.send and Net.connect.
     fn effect_atom(&self, op: &str, args: &[Value]) -> R<String> {
         let effect = effect_of_op(op);
         if (op.starts_with("Table.") || op == "Db.read")
@@ -1264,7 +1309,7 @@ impl Runtime {
                 return Ok(format!("{effect}<{}>", t.name));
             }
         }
-        if (op == "Http.fetch" || op == "Http.fetchAuth" || op == "Http.forward" || op == "Net.connect")
+        if (op == "Http.fetch" || op == "Http.fetchAuth" || op == "Http.forward" || op == "Http.send" || op == "Http.sendAuth" || op == "Net.connect")
             && let Some(Value::Origin(o)) = args.first()
         {
             return Ok(format!("{effect}<{}>", o.url));

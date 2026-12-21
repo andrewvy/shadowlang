@@ -368,6 +368,25 @@ impl EffectHandler for TestHandler {
                 });
                 crate::http::resp(200, vec![("content-type", "application/json".to_string())], &body.to_string(), vec![])
             }
+            // Likewise send: it answers what it would have sent, with the secret as a placeholder
+            // named for it, so a test can check what an API client sends without a server.
+            "Http.send" | "Http.sendAuth" => {
+                let req = args.get(1).cloned().unwrap_or_default();
+                let field = |k: &str| req.field(k).map(to_wire_value).unwrap_or(serde_json::Value::Null);
+                let mut sent = serde_json::json!({
+                    "origin": s(0),
+                    "method": field("method"),
+                    "path": field("path"),
+                    "query": field("query"),
+                    "headers": field("headers"),
+                    "body": field("body"),
+                });
+                if op == "Http.sendAuth" {
+                    let name = args.get(2).and_then(Value::env_secret_name).map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into());
+                    sent["auth"] = serde_json::Value::String(format!("Bearer {name}"));
+                }
+                crate::http::resp(200, vec![("content-type", "application/json".to_string())], &serde_json::json!({ "send": sent }).to_string(), vec![])
+            }
             "Config.get" => config_get(&self.config, args)?,
             "Clock.now" => Value::Int(0),
             // Tests see a clock that stands still, so buckets never refill.
@@ -392,7 +411,7 @@ impl EffectHandler for TestHandler {
                 Value::Bytes(Arc::new(out))
             }
             // Tests queue jobs but never run them: a test checks what the request did.
-            "Log.info" | "Email.send" | "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
+            "Log.info" | "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
             "Jobs.enqueueOnce" => Value::Bool(self.once.lock().unwrap().insert(s(0))),
             // Likewise workflows: started and signalled, never run. Called directly in a test, a
             // workflow's sleeps end at once and its waits time out.
@@ -400,7 +419,6 @@ impl EffectHandler for TestHandler {
             "Workflows.signal" => Value::Bool(true),
             "Durable.sleep" => Value::Unit,
             "Durable.wait" => Value::none(),
-            "Payments.charge" => Value::text("ch_test"),
             // Tests have no code stores: serve answers what it was asked, as JSON, so a test can
             // check what the program passed; create makes nothing, drop deletes nothing.
             "CodeStore.serve" => {

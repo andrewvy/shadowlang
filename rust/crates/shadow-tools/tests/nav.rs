@@ -33,11 +33,13 @@ fn notes.show(id: Text): Text / {Db} {
   }
 }
 
-fn billing.charge(who: Text, cents: Int): Text / {Payments} {
-  Payments.charge(who, cents)
+origin stripe = "https://api.stripe.com"
+
+fn billing.charge(who: Text, cents: Int): Text / {Net} {
+  Response.body(Http.send(stripe, Request.new("POST", "/v1/charges", "customer=" ++ who ++ "&amount=" ++ Int.toText(cents))))
 }
 
-fn shop.checkout(who: Text): Text / {Payments, Log} {
+fn shop.checkout(who: Text): Text / {Net, Log} {
   Log.info("checkout " ++ who);
   billing.charge(who, 500)
 }
@@ -110,8 +112,8 @@ async fn find_by_effect_direct_and_through_whom() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
     let (mut envs, _d) = setup().await;
     let ns = ns(&mut envs).await;
-    let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, "payments").unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
-    assert_eq!(hits, [("billing.charge".to_string(), "calls Payments.charge".to_string()), ("shop.checkout".to_string(), "via billing.charge".to_string())]);
+    let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, "net").unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
+    assert_eq!(hits, [("billing.charge".to_string(), "calls Http.send".to_string()), ("shop.checkout".to_string(), "via billing.charge".to_string())]);
     assert!(Navigator::find_by_effect(&envs.cb, &ns, "Paymnts").unwrap_err().message().contains("unknown effect"));
 }
 

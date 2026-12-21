@@ -41,11 +41,13 @@ fn notes.show(id: Text): Text / {Db} {
   }
 }
 
-fn billing.charge(who: Text, cents: Int): Text / {Payments} {
-  Payments.charge(who, cents)
+origin stripe = "https://api.stripe.com"
+
+fn billing.charge(who: Text, cents: Int): Text / {Net} {
+  Response.body(Http.send(stripe, Request.new("POST", "/v1/charges", "customer=" ++ who ++ "&amount=" ++ Int.toText(cents))))
 }
 
-fn shop.checkout(who: Text): Text / {Payments, Log} {
+fn shop.checkout(who: Text): Text / {Net, Log} {
   Log.info("checkout " ++ who);
   billing.charge(who, 500)
 }

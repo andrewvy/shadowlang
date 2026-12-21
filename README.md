@@ -96,7 +96,7 @@ promote prod: #3ebf55b565 -> #1f5f34fad8
     - GET /charge/:id needs Http<https://stripe-api.example.net>, which prod does not grant
 ```
 
-A new effect is caught the same way. If the agent makes `notes.add` send email, `prod` refuses `+Email`, and promote warns that the effect can't be undone.
+A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `+Net<https://chat.example>`, and promote warns that the effect can't be undone.
 
 On a strict environment, a new grant waits for a person. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
 
@@ -106,7 +106,7 @@ On a strict environment, a new grant waits for a person. The agent can type any 
 - **Typed holes.** Write `?describe` where you haven't decided yet. It typechecks as whatever it needs to be, and promote refuses to ship it.
 - **Data that outlives a deploy.** `table todos: Table<Text, Todo>` keeps typed rows. Changing the row type means declaring a migration, and rollback keeps working.
 - **Web pages without a JavaScript build.** Markup is a typed `Html` value that is always escaped. Live views run The Elm Architecture on the server: `init`, `update`, `view`, and typed messages from `on:click={Add}`.
-- **Find code by what it does,** not by file: `shadow find ': Text -> Option<Note>'` (by type), `'!Payments'` (who can charge cards), `'GET /notes/42'` (what a route reaches).
+- **Find code by what it does,** not by file: `shadow find ': Text -> Option<Note>'` (by type), `'!Net'` (what can change things elsewhere), `'GET /notes/42'` (what a route reaches).
 - **Branches are sets of changes.** `shadow pick` takes one change to another branch and `shadow back-out` removes one. There are never text-merge conflicts.
 - **Libraries are pinned by hash** and re-checked on install. A library may only perform the effects its pin allows.
 - **Docs are values.** A `///` comment is stored by hash beside the definition it describes, its `[name]` links are checked and follow renames, and `shadow doc` and editor hovers read it.
@@ -133,7 +133,7 @@ Then follow the **[getting-started guide](docs/getting-started.md)**. It goes fr
 
 ## Status
 
-Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. Some of what the guide teaches is designed but not built yet, such as the HTTP library's extractors and examples in docs that run as tests. `Email` and `Payments` are simulated: they write to an outbox instead of sending anything.
+Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. Some of what the guide teaches is designed but not built yet, such as the HTTP library's extractors and examples in docs that run as tests. There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
 
 ## Contributing
 
