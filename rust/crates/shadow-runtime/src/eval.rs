@@ -1243,6 +1243,7 @@ impl Runtime {
         self.fuel.set(fuel);
         self.deriving.borrow_mut().pop();
         let out = out?;
+        encodable(&out, "a recipe's output")?;
         if let Err(e) = recipe_json(&out) {
             return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));
         }
@@ -1465,6 +1466,7 @@ impl Runtime {
                 Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
                 _ => return fail("runtime", "a job must be a named function (S0406)"),
             };
+            x.map_or(Ok(()), |x| encodable(x, "a job's argument"))?;
             let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
             let max = crate::background::MAX_JOB_ARG;
             if arg.to_string().len() > max {
@@ -1524,6 +1526,9 @@ impl Runtime {
                     "Table.count" | "Table.queryCount" => Ok(Value::Int(rows.len() as i64)),
                     _ => Ok(Value::list(rows.iter().map(|r| Ok(crate::plan::table_row(key(r)?, value(r)?))).collect::<R<Vec<_>>>()?)),
                 };
+            }
+            for v in args.iter().skip(1) {
+                encodable(v, "a row")?;
             }
             let j = |v: &Value| Value::json(to_json(v));
             let row = |o: &Value| match o {
@@ -2162,10 +2167,65 @@ pub(crate) fn type_tag(t: &Type) -> String {
     serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(String::from)).unwrap_or_default()
 }
 
+/// The most one encoding (a JSON or HTML document, a stored row) may build, in bytes. A value
+/// shared in many places is written out each time, so a small value can encode to a huge one.
+pub const MAX_ENCODED: usize = 64 * 1024 * 1024;
+
+fn text_too_long<T>() -> R<T> {
+    fail("limit", format!("a Text grew past {MAX_TEXT} characters"))
+}
+
+/// The UTF-8 size of `parts` joined with `sep`, checked against [MAX_TEXT] before anything is
+/// built: a join allocates its whole result at once, so checking the result is too late.
+pub(crate) fn joined_size<'a>(parts: impl Iterator<Item = &'a str> + Clone, sep: &str) -> R<usize> {
+    let (mut bytes, mut n) = (0usize, 0usize);
+    for p in parts.clone() {
+        bytes = bytes.saturating_add(p.len());
+        n += 1;
+    }
+    let bytes = bytes.saturating_add(sep.len().saturating_mul(n.saturating_sub(1)));
+    // A Text's UTF-16 units are never more than its UTF-8 bytes, so only a longer result needs
+    // counting; the count stops as soon as it is over.
+    if bytes > MAX_TEXT {
+        let between = utf16_len(sep);
+        let mut units = 0usize;
+        for (i, p) in parts.enumerate() {
+            units = units.saturating_add(if i > 0 { between } else { 0 }).saturating_add(utf16_len(p));
+            if units > MAX_TEXT {
+                return text_too_long();
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// [joined_size] for `n` copies of `t`.
+pub(crate) fn repeated_size(t: &str, n: usize) -> R<usize> {
+    let bytes = t.len().saturating_mul(n);
+    if bytes > MAX_TEXT && utf16_len(t).saturating_mul(n) > MAX_TEXT {
+        return text_too_long();
+    }
+    Ok(bytes)
+}
+
+/// Fail, before writing `v` out, if the result would be larger than [MAX_ENCODED]; `what`
+/// names the result.
+pub(crate) fn encodable(v: &Value, what: &str) -> R<()> {
+    check_encodable(v, what).map_err(Ctl::Err)
+}
+
+/// An error when the value's encoding would pass `MAX_ENCODED`, for code outside the evaluator.
+pub fn check_encodable(v: &Value, what: &str) -> Result<(), Error> {
+    if larger_than(v, MAX_ENCODED) {
+        return Err(rt_error("limit", format!("{what} grew past {} MiB", MAX_ENCODED >> 20)));
+    }
+    Ok(())
+}
+
 /// Size limits on what builtins build.
 pub(crate) fn sized(v: Value) -> R<Value> {
     match &v {
-        Value::Text(s) if s.len() > MAX_TEXT && utf16_len(s) > MAX_TEXT => fail("limit", format!("a Text grew past {MAX_TEXT} characters")),
+        Value::Text(s) if s.len() > MAX_TEXT && utf16_len(s) > MAX_TEXT => text_too_long(),
         Value::List(xs) if xs.len() > MAX_LIST => fail("limit", format!("a List grew past {MAX_LIST} items")),
         _ => Ok(v),
     }

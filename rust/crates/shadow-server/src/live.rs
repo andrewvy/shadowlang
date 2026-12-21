@@ -13,7 +13,7 @@
 
 use crate::wire::LiveSpec;
 use serde_json::{Value as J, json};
-use shadow_runtime::eval::{Error, rt_error};
+use shadow_runtime::eval::{Error, check_encodable, rt_error};
 use shadow_runtime::value::{Value, stringify, utf16_len};
 use std::collections::{HashMap, HashSet};
 
@@ -432,7 +432,9 @@ impl LiveSession {
         if h.tag() != Some("html") {
             return Err(rt_error("runtime", "view did not return Html"));
         }
-        let (nodes, handlers) = layout(h.field("n").unwrap_or(&Value::Unit));
+        let n = h.field("n").unwrap_or(&Value::Unit);
+        check_encodable(n, "a page's HTML")?;
+        let (nodes, handlers) = layout(n);
         let from = self.v;
         self.v += 1;
         let v = self.v;

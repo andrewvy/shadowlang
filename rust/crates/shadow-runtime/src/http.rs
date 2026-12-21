@@ -3,7 +3,7 @@
 //! A Request is `{$:"req", method, path, params, query, headers, body, form?, files?}`
 //! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
 
-use crate::eval::{R, fail};
+use crate::eval::{R, encodable, fail};
 use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
@@ -248,6 +248,11 @@ pub const BODY_BYTES: &str = "bytes";
 /// None and Unit null, a variant without arguments its name, any other variant
 /// {"tag": name, "values": [...]}.
 pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
+    encodable(v, "a value's JSON")?;
+    wire(v, depth)
+}
+
+fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
     use serde_json::Value as J;
     if depth > 64 {
         return fail("runtime", "value is nested too deeply to encode as JSON");
@@ -257,17 +262,17 @@ pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
         Value::Bool(b) => J::Bool(*b),
         Value::Text(s) => J::String(s.to_string()),
         Value::Int(n) => J::from(*n),
-        Value::List(xs) => J::Array(xs.iter().map(|x| to_wire_json(x, depth + 1)).collect::<R<_>>()?),
+        Value::List(xs) => J::Array(xs.iter().map(|x| wire(x, depth + 1)).collect::<R<_>>()?),
         Value::Rec(f) => {
             let mut m = serde_json::Map::new();
             for (k, x) in f.iter() {
-                m.insert(k.clone(), to_wire_json(x, depth + 1)?);
+                m.insert(k.clone(), wire(x, depth + 1)?);
             }
             J::Object(m)
         }
         Value::Ctor(c) => {
             if &*c.c == "Some" {
-                return to_wire_json(&c.a[0], depth + 1);
+                return wire(&c.a[0], depth + 1);
             }
             if &*c.c == "None" {
                 return Ok(J::Null);
@@ -277,7 +282,7 @@ pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
             } else {
                 let mut m = serde_json::Map::new();
                 m.insert("tag".into(), J::String(c.c.to_string()));
-                m.insert("values".into(), J::Array(c.a.iter().map(|x| to_wire_json(x, depth + 1)).collect::<R<_>>()?));
+                m.insert("values".into(), J::Array(c.a.iter().map(|x| wire(x, depth + 1)).collect::<R<_>>()?));
                 J::Object(m)
             }
         }

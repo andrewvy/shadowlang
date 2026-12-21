@@ -543,6 +543,9 @@ impl DerivedVal {
 
     /// A recipe for `work(input)`. Fails if the input holds anything but data.
     pub fn new(work: String, input: Value) -> Result<DerivedVal, String> {
+        if larger_than(&input, crate::eval::MAX_ENCODED) {
+            return Err("a recipe's input is larger than 64 MiB".into());
+        }
         let form = serde_json::json!({ "derive": work, "input": recipe_json(&input)? });
         let key = shadow_core::hash::try_hash_of(&form).map_err(|e| e.to_string())?;
         Ok(DerivedVal { work, input, key })
@@ -996,6 +999,60 @@ pub fn js_key_order(j: serde_json::Value) -> serde_json::Value {
         }
         other => other,
     }
+}
+
+// ---------- size ----------
+
+/// Whether writing `v` out (as JSON, HTML or a stored row) would take more than about `limit`
+/// bytes, counting a value every time it appears. Sharing makes a value cheap to build and huge
+/// to write, so encoders ask this first. It stops as soon as the answer is yes, and keeps its
+/// own list of what is left to look at, so a deeply nested value costs no stack.
+pub fn larger_than(v: &Value, limit: usize) -> bool {
+    enum Part<'a> {
+        V(&'a Value),
+        J(&'a serde_json::Value),
+    }
+    // What one value takes besides its own text: brackets, commas, quotes.
+    const EACH: usize = 8;
+    let mut left = limit;
+    let mut todo = vec![Part::V(v)];
+    while let Some(part) = todo.pop() {
+        // The text of this value or of its names, and how many values are inside it.
+        let (own, inside) = match part {
+            Part::V(Value::Text(s)) => (s.len(), 0),
+            Part::V(Value::Bytes(b)) => (b.len(), 0),
+            Part::V(Value::List(xs)) => (0, xs.len()),
+            Part::V(Value::Rec(f)) => (f.keys().map(String::len).sum(), f.len()),
+            Part::V(Value::Ctor(c)) => (c.c.len(), c.a.len()),
+            Part::V(Value::Obj(f)) => (f.keys().map(|k| k.len()).sum(), f.len()),
+            Part::V(Value::Secret(_)) => (0, 1),
+            Part::V(Value::Derived(d)) => (d.work.len() + d.key.len(), 1),
+            Part::V(Value::Resume(r)) => (0, 1 + usize::from(r.s.is_some())),
+            Part::J(serde_json::Value::String(s)) => (s.len(), 0),
+            Part::J(serde_json::Value::Array(xs)) => (0, xs.len()),
+            Part::J(serde_json::Value::Object(m)) => (m.keys().map(String::len).sum(), m.len()),
+            _ => (0, 0),
+        };
+        // Paid for before they are queued, so the list of what is left stays within the limit.
+        match left.checked_sub(own.saturating_add(inside.saturating_mul(EACH))) {
+            Some(l) => left = l,
+            None => return true,
+        }
+        match part {
+            Part::V(Value::List(xs)) => todo.extend(xs.iter().map(Part::V)),
+            Part::V(Value::Rec(f)) => todo.extend(f.values().map(Part::V)),
+            Part::V(Value::Ctor(c)) => todo.extend(c.a.iter().map(Part::V)),
+            Part::V(Value::Obj(f)) => todo.extend(f.values().map(Part::V)),
+            Part::V(Value::Secret(x)) => todo.push(Part::V(x)),
+            Part::V(Value::Derived(d)) => todo.push(Part::V(&d.input)),
+            Part::V(Value::Resume(r)) => todo.extend(std::iter::once(&r.v).chain(r.s.as_ref()).map(Part::V)),
+            Part::V(Value::Json(j)) => todo.push(Part::J(j)),
+            Part::J(serde_json::Value::Array(xs)) => todo.extend(xs.iter().map(Part::J)),
+            Part::J(serde_json::Value::Object(m)) => todo.extend(m.values().map(Part::J)),
+            _ => {}
+        }
+    }
+    false
 }
 
 // ---------- equality and display ----------

@@ -10,7 +10,7 @@
 //! `shadow-libs/tests/jets.rs` checks that every hash below is the std definition it names, and
 //! that each jet answers as its definition does over a corpus of inputs.
 
-use crate::eval::{MAX_LIST, R, Runtime, fail, sized};
+use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, repeated_size, sized};
 use crate::value::Value;
 use shadow_core::text;
 use std::collections::HashMap;
@@ -249,6 +249,7 @@ fn native(name: &str) -> Jet {
         "std.Text.repeat" => |rt, a| {
             let (t, n) = (text(a, 0), repeat_count(int(a, 1))?);
             rt.charge(n)?;
+            repeated_size(t, n)?;
             sized(Value::text(t.repeat(n)))
         },
         "std.Text.replace" => |rt, a| {
@@ -331,6 +332,7 @@ fn repeat_count(n: i64) -> R<usize> {
 /// `Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "")`.
 fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
     let n = repeat_count(width)?;
+    repeated_size(fill, n)?;
     let repeated = sized(Value::text(fill.repeat(n)))?;
     let cs = text::chars(repeated.as_str().unwrap_or_default());
     if !cs.is_empty() {
@@ -346,5 +348,6 @@ fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
 fn replace(t: &str, target: &str, with: &str) -> R<Value> {
     let parts = text::split(t, target);
     fits(parts.len())?;
+    joined_size(parts.iter().copied(), with)?;
     Ok(Value::text(parts.join(with)))
 }
