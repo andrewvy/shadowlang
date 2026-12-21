@@ -9,7 +9,6 @@ use rand::Rng;
 use shadow_db::SqlTables;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, rt_error};
-use shadow_runtime::tables::Tables;
 use shadow_runtime::value::{Value, text_cmp, to_json};
 use shadow_store::ObjectStore;
 use std::collections::HashMap;
@@ -105,8 +104,7 @@ impl Uploads {
 pub struct LiveHandler {
     pub store: Arc<dyn ObjectStore>,
     pub env: String,
-    pub tables: Tables,
-    /// Where typed tables live when not in the store: a SQL database (shadow-db).
+    /// Where typed tables live: a SQL database (shadow-db).
     pub sql: Option<Arc<SqlTables>>,
     pub events: Arc<EventHub>,
     pub uploads: Arc<Uploads>,
@@ -146,9 +144,8 @@ fn store_err(e: impl std::fmt::Display) -> Error {
 }
 
 impl LiveHandler {
-    pub fn new(store: Arc<dyn ObjectStore>, env: &str, defs: Arc<dyn Defs>, events: Arc<EventHub>, uploads: Arc<Uploads>, log: Log) -> LiveHandler {
+    pub fn new(store: Arc<dyn ObjectStore>, env: &str, _defs: Arc<dyn Defs>, events: Arc<EventHub>, uploads: Arc<Uploads>, log: Log) -> LiveHandler {
         LiveHandler {
-            tables: Tables::new(store.clone(), &format!("data/{env}/"), defs),
             sql: None,
             store,
             env: env.to_string(),
@@ -399,10 +396,10 @@ impl EffectHandler for LiveHandler {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         if op.starts_with("Table.") {
-            if let Some(sql) = &self.sql {
-                return sql.perform(op, args);
-            }
-            return self.tables.perform(op, args);
+            let Some(sql) = &self.sql else {
+                return Err(rt_error("runtime", format!("{op}: this server keeps no tables (it was started with no database)")));
+            };
+            return sql.perform(op, args);
         }
         if shadow_runtime::objects::is_op(op) {
             let Some(store) = self.objects.clone() else {

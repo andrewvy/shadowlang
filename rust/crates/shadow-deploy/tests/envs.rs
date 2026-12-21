@@ -43,12 +43,49 @@ async fn world(w: &Value) -> (Environments, Arc<Guarded>, tempdir::Dir) {
     for (k, v) in w["objects"].as_object().unwrap() {
         mem.put_if_absent(k, v.as_str().unwrap()).await.unwrap();
     }
+    for (k, v) in sql_states(w["objects"].as_object().unwrap()) {
+        mem.put_if_absent(&k, &v).await.unwrap();
+    }
     let store = Arc::new(Guarded(mem));
     let cb = Codebase::new(store.clone());
     let dir = tempdir::Dir::new();
     let keys = Keyring::new(dir.path(), store.clone()).unwrap();
     let opts = EnvOptions { trust_root: w["trustRoot"].as_str().map(str::to_string), ..Default::default() };
     (Environments::new(cb, keys, opts), store, dir)
+}
+
+/// The fixtures were recorded when tables were rows in the store (`data/<env>/t/<table>/<key>`,
+/// `{"k", "h", "v"}`, and migration edges under `data/<env>/tmeta/<table>/edge/`). Tables live in a
+/// SQL database now, whose engine reports what it holds in `data/<env>/sql/state`: the same
+/// facts, written here from those rows (each table holds its live rows' shape).
+fn sql_states(objects: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    use std::collections::BTreeMap;
+    let mut tables: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut edges: BTreeMap<String, BTreeMap<String, Vec<Value>>> = BTreeMap::new();
+    for (k, v) in objects {
+        let parts: Vec<&str> = k.split('/').collect();
+        let body = v.as_str().unwrap_or_default();
+        match parts.as_slice() {
+            ["data", env, "t", table, key] if body != "\u{0}" => {
+                let Ok(row) = serde_json::from_str::<Value>(body) else { continue };
+                let kind = if key.starts_with('i') { "Int" } else { "Text" };
+                tables.entry(env.to_string()).or_default().insert(table.to_string(), json!({ "shape": row["h"], "key": kind }));
+            }
+            ["data", env, "tmeta", table, "edge", name] => {
+                let Some((from, to)) = name.split_once('.') else { continue };
+                let f = serde_json::from_str::<Value>(body).ok().and_then(|j| j["fn"].as_str().map(str::to_string)).unwrap_or_default();
+                edges.entry(env.to_string()).or_default().entry(table.to_string()).or_default().push(json!({ "from": from, "to": to, "fn": f }));
+            }
+            _ => {}
+        }
+    }
+    tables
+        .into_iter()
+        .map(|(env, t)| {
+            let e = edges.remove(&env).unwrap_or_default();
+            (format!("data/{env}/sql/state"), json!({ "engine": "sqlite", "tables": t, "edges": e }).to_string())
+        })
+        .collect()
 }
 
 mod tempdir {

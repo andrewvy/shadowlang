@@ -167,16 +167,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success() && err.contains("holds the tables of environment dev, not prod"), "{err}");
 
-    // gc reads the rows from the database; migrate has nothing to rewrite there.
+    // gc reads the rows from the database.
     let gc = shadow(work, &["gc", "dev", "--db", db]);
     assert!(gc.starts_with("dev\n  events: removed 0 old entries"), "{gc}");
-    let o = Command::new(env!("CARGO_BIN_EXE_shadow"))
-        .args(["migrate", "dev"])
-        .current_dir(work)
-        .env("SHADOW_HOME", work.join(".shadow"))
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(!o.status.success() && err.contains(&format!("dev keeps its tables in {engine}")), "{err}");
 }

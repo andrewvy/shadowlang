@@ -21,17 +21,12 @@
 //! order either the saver or the collector restores them.
 
 use crate::env::Environments;
-use crate::records::Entries;
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_codebase::Codebase;
-use shadow_runtime::handlers::CodebaseDefs;
-use shadow_runtime::tablecheck::{live_shapes, read_sql_state, stored_edges_async, stored_shapes, tables_in};
-use shadow_runtime::tables::{MigrateResult, Tables, find_path, meta_dir, row_tag, table_edges_in};
+use shadow_runtime::tablecheck::read_sql_state;
 use shadow_store::ObjectStore;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 const DAY: f64 = 24.0 * 3_600_000.0;
 
@@ -430,141 +425,4 @@ pub fn format_gc(r: &GcReport) -> String {
         lines.push(format!("  static outputs: {} stored, {} named by live versions, {verb} {}, {} just made", o.total, o.live, o.removed.len(), o.waiting));
     }
     lines.join("\n")
-}
-
-// ---------- shadow migrate ----------
-
-#[derive(Clone, Debug, Default)]
-pub struct MigrateOptions {
-    pub dry_run: bool,
-    pub only: Vec<String>,
-    pub one_way: bool,
-}
-
-/// Remove shape markers no live row has, so a later version may drop the migration
-/// from that shape. A writer still on an old version could write that shape again
-/// at the same moment, so the rows are scanned again afterwards and any marker
-/// that turns out to be needed is put back; promote also checks rows, not just markers.
-pub async fn prune_shapes(store: &dyn ObjectStore, prefix: &str, name: &str, keep: &str) -> Result<Vec<String>> {
-    let live = live_shapes(store, prefix, name).await?;
-    let dir = format!("{}shape/", meta_dir(prefix, name));
-    let mut gone = vec![];
-    for tag in stored_shapes(store, prefix, name).await? {
-        if tag == keep || live.contains(&tag) {
-            continue;
-        }
-        match store.delete(&format!("{dir}{tag}")).await {
-            Ok(_) => gone.push(tag),
-            // A store that cannot delete keeps its markers; promote checks rows anyway.
-            Err(_) => return Ok(vec![]),
-        }
-    }
-    if gone.is_empty() {
-        return Ok(gone);
-    }
-    let again = live_shapes(store, prefix, name).await?;
-    for tag in gone.iter().filter(|t| again.contains(*t)) {
-        store.put_if_absent(&format!("{dir}{tag}"), "{}").await.map_err(store_err)?;
-    }
-    Ok(gone.into_iter().filter(|t| !again.contains(t)).collect())
-}
-
-/// `shadow migrate`: rewrite every row of the tables an environment serves in the shape
-/// the served version uses, then drop the markers of shapes no row has any more.
-pub async fn migrate_tables(
-    cb: &mut Codebase,
-    store: Arc<dyn ObjectStore>,
-    env: &str,
-    served: &Entries,
-    previous: Option<&Entries>,
-    opts: &MigrateOptions,
-) -> Result<Vec<MigrateResult>> {
-    let prefix = format!("data/{env}/");
-    let served_roots: Vec<String> = served.values().cloned().collect();
-    let found = tables_in(cb, &served_roots).await?;
-    let before = match previous {
-        Some(p) => tables_in(cb, &p.values().cloned().collect::<Vec<_>>()).await?,
-        None => Default::default(),
-    };
-    for n in &opts.only {
-        if !found.contains_key(n) {
-            let have: Vec<&String> = found.keys().collect();
-            return Err(err(
-                "missing",
-                format!(
-                    "{env} serves no table named {n}{}",
-                    if have.is_empty() { String::new() } else { format!(" (it serves {})", have.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) }
-                ),
-            ));
-        }
-    }
-    let defs = CodebaseDefs::new(Codebase::new(store.clone()));
-    let tables = Arc::new(Tables::new(store.clone(), &prefix, defs));
-    let mut out = vec![];
-    for (name, list) in &found {
-        if !opts.only.is_empty() && !opts.only.contains(name) {
-            continue;
-        }
-        if list.len() > 1 {
-            return Err(err(
-                "migration",
-                format!("table {name}: {} versions are reachable from what {env} serves; promote a version that uses one", list.len()),
-            ));
-        }
-        let (h, d) = &list[0];
-        let tag = row_tag(&d.row);
-        // Would rewriting strand the version a rollback would restore?
-        let mut one_way = false;
-        if let Some((_, was)) = before.get(name).and_then(|l| l.first())
-            && row_tag(&was.row) != tag
-        {
-            let mut edges = table_edges_in(&cb.store, d).await;
-            edges.extend(table_edges_in(&cb.store, was).await);
-            edges.extend(stored_edges_async(store.as_ref(), &prefix, name).await?);
-            one_way = find_path(&edges, &tag, &row_tag(&was.row)).is_none();
-        }
-        if one_way && !opts.one_way && !opts.dry_run {
-            return Err(err(
-                "migration",
-                format!(
-                    "table {name}: the version {env} served before cannot read rows in the new shape (no `down` migration), so rewriting them blocks rolling back. Add a `down` migration, or run again with --one-way to accept that"
-                ),
-            ));
-        }
-        let (t, d2, h2, dry) = (tables.clone(), (**d).clone(), h.clone(), opts.dry_run);
-        // Evaluation is synchronous, and loads code as it goes: off the async threads.
-        let mut r = tokio::task::spawn_blocking(move || t.migrate_all(&d2, &h2, dry)).await.map_err(|e| err("runtime", e.to_string()))??;
-        if one_way {
-            r.one_way = Some(true);
-        }
-        if !opts.dry_run && r.failed.is_empty() {
-            r.pruned = Some(prune_shapes(store.as_ref(), &prefix, name, &tag).await?);
-        }
-        out.push(r);
-    }
-    Ok(out)
-}
-
-/// Rewrite an environment's rows to the shapes it serves (shadow migrate). Behind a
-/// hub this runs there, next to the bucket, as one call from the CLI.
-pub async fn migrate_environment(
-    envs: &mut Environments,
-    store: Arc<dyn ObjectStore>,
-    env: &str,
-    opts: &MigrateOptions,
-) -> Result<(String, Vec<MigrateResult>)> {
-    let Some((rec, _)) = envs.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
-    let Some(ns) = rec.ns.clone() else { return Err(err("missing", format!("{env} has nothing promoted yet"))) };
-    if let Some(sql) = read_sql_state(store.as_ref(), env).await? {
-        return Err(err(
-            "usage",
-            format!(
-                "{env} keeps its tables in {}, where they already migrated when the server took on the version it serves; there is nothing to rewrite",
-                sql.engine
-            ),
-        ));
-    }
-    let prev = rec.entry_history.as_ref().and_then(|h| h.iter().rev().find_map(|e| e.clone()));
-    let results = migrate_tables(&mut envs.cb, store, env, &rec.entries, prev.as_ref(), opts).await?;
-    Ok((ns, results))
 }

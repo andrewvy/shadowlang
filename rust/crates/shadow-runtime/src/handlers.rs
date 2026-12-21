@@ -1,7 +1,7 @@
 //! Effect handlers the runtime ships with, and definitions loaded from a codebase.
 
 use crate::eval::{Defs, EffectHandler, Error, rt_error};
-use crate::tables::{Tables, block_on};
+use crate::tables::{MemTables, block_on};
 use crate::value::*;
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
@@ -241,7 +241,7 @@ pub struct TestHandler {
     limits: RateLimits,
     db: Mutex<HashMap<String, String>>,
     seed: Mutex<f64>,
-    tables: Option<Tables>,
+    tables: Option<MemTables>,
     once: Mutex<std::collections::HashSet<String>>,
     /// `Objects`: an empty store in memory for each run.
     objects: Arc<MemoryStore>,
@@ -270,7 +270,7 @@ impl TestHandler {
             derived: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
-            tables: defs.map(|d| Tables::new(Arc::new(MemoryStore::new()), "", d)),
+            tables: defs.map(MemTables::new),
         }
     }
 }
