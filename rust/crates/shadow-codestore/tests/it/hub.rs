@@ -13,10 +13,10 @@ use shadow_deploy::records::{EnvRecord, record_hash};
 use shadow_deploy::{KeyEnv, Keyring, env_allows, env_of_key, load_hub_key, verify_hub};
 use shadow_server::{ServeOptions, serve};
 use shadow_store::http::HttpStore;
-use shadow_store::{MemoryStore, ObjectStore};
+use shadow_store::{MemoryStore, ObjectStore, StoreError};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -360,6 +360,64 @@ impl ObjectStore for Counted {
     async fn delete(&self, k: &str) -> shadow_store::Result<bool> {
         self.inner.delete(k).await
     }
+}
+
+/// A bucket whose writes land but whose answers get lost while `lose` is set, like a request that
+/// timed out after the bucket took it.
+struct Lossy {
+    inner: MemoryStore,
+    lose: AtomicBool,
+}
+
+impl Lossy {
+    fn answer<T>(&self, r: shadow_store::Result<T>) -> shadow_store::Result<T> {
+        let r = r?;
+        if self.lose.load(Ordering::SeqCst) { Err(StoreError::Store("request timed out".into())) } else { Ok(r) }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Lossy {
+    async fn get(&self, k: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        self.inner.get(k).await
+    }
+    async fn put_if_absent(&self, k: &str, b: &str) -> shadow_store::Result<bool> {
+        self.answer(self.inner.put_if_absent(k, b).await)
+    }
+    async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.answer(self.inner.put_if_match(k, b, e).await)
+    }
+    async fn put_bytes_if_absent(&self, k: &str, b: &[u8]) -> shadow_store::Result<bool> {
+        self.answer(self.inner.put_bytes_if_absent(k, b).await)
+    }
+    async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(p).await
+    }
+    async fn delete(&self, k: &str) -> shadow_store::Result<bool> {
+        self.answer(self.inner.delete(k).await)
+    }
+}
+
+#[tokio::test]
+async fn the_hubs_memory_forgets_a_write_whose_answer_was_lost() {
+    let bucket = Arc::new(Lossy { inner: MemoryStore::new(), lose: AtomicBool::new(false) });
+    let a = CoherentStore::new(bucket.clone(), CoherentOptions::default());
+    assert!(a.start().await);
+    let t1 = a.put_if_match("tables/t/k", "1", None).await.unwrap().unwrap();
+    assert!(a.put_if_absent("tables/t/gone", "x").await.unwrap());
+    assert_eq!(a.get("tables/t/k").await.unwrap().unwrap().body, "1");
+    bucket.lose.store(true, Ordering::SeqCst);
+    assert!(a.put_if_match("tables/t/k", "2", Some(&t1)).await.is_err());
+    assert!(a.put_if_absent("tables/t/new", "n").await.is_err());
+    assert!(a.delete("tables/t/gone").await.is_err());
+    bucket.lose.store(false, Ordering::SeqCst);
+    // Each write landed, so memory must not answer with what it knew before.
+    assert_eq!(a.get("tables/t/k").await.unwrap().unwrap().body, "2");
+    assert_eq!(a.get("tables/t/new").await.unwrap().unwrap().body, "n");
+    assert_eq!(a.get("tables/t/gone").await.unwrap(), None);
+    // A compare-and-swap against the old tag is refused, as the bucket would.
+    assert_eq!(a.put_if_match("tables/t/k", "3", Some(&t1)).await.unwrap(), None);
+    a.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
