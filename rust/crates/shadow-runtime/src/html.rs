@@ -209,11 +209,16 @@ pub fn attr(name: &str, v: Option<Text>) -> R<Value> {
 
 /// Whether any node in `ns`, with nested lists flattened and empty texts left out, passes `f`.
 fn any_flat(ns: &[Value], f: &mut impl FnMut(&Value) -> bool) -> bool {
-    ns.iter().any(|n| match n {
-        Value::List(xs) => any_flat(xs, f),
-        Value::Text(s) if s.is_empty() => false,
-        other => f(other),
-    })
+    let mut todo: Vec<&Value> = ns.iter().collect();
+    while let Some(n) = todo.pop() {
+        match n {
+            Value::List(xs) => todo.extend(xs.iter()),
+            Value::Text(s) if s.is_empty() => {}
+            other if f(other) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 pub fn element(tag: &str, attrs: &[Value], children: &[Value]) -> R<Value> {
@@ -260,77 +265,85 @@ pub fn element(tag: &str, attrs: &[Value], children: &[Value]) -> R<Value> {
 // ---------- rendering ----------
 
 pub fn render_html(n: &Value) -> String {
+    // What is still to write, last first: a view built by recursion nests its fragments as deep
+    // as it has rows, so this is a list rather than recursion.
+    enum Next<'a> {
+        /// A node, and the element it is in.
+        Node(&'a Value, &'a str),
+        Close(&'a str),
+        EndPage,
+    }
     let mut out = String::new();
-    go(n, "", &mut out);
-    out
-}
-
-fn go(x: &Value, parent: &str, out: &mut String) {
-    match x {
-        Value::Text(s) => {
-            // <style> is raw text to the browser: entities are not decoded there, and only `</style` can end it.
-            if parent == "style" {
-                let mut from = 0;
-                for (i, b) in s.bytes().enumerate() {
-                    if b == b'<' {
-                        out.push_str(&s[from..i]);
-                        out.push_str("\\3C ");
-                        from = i + 1;
+    let mut next = vec![Next::Node(n, "")];
+    while let Some(n) = next.pop() {
+        match n {
+            Next::Close(e) => {
+                out.push_str("</");
+                out.push_str(e);
+                out.push('>');
+            }
+            Next::EndPage => out.push_str("</body></html>"),
+            Next::Node(x, parent) => match x {
+                Value::Text(s) => {
+                    // <style> is raw text to the browser: entities are not decoded there, and only `</style` can end it.
+                    if parent == "style" {
+                        let mut from = 0;
+                        for (i, b) in s.bytes().enumerate() {
+                            if b == b'<' {
+                                out.push_str(&s[from..i]);
+                                out.push_str("\\3C ");
+                                from = i + 1;
+                            }
+                        }
+                        out.push_str(&s[from..]);
+                    } else {
+                        push_escaped(&mut out, s, false);
                     }
                 }
-                out.push_str(&s[from..]);
-            } else {
-                push_escaped(out, s, false);
-            }
-        }
-        Value::List(xs) => {
-            for c in xs.iter() {
-                go(c, parent, out);
-            }
-        }
-        Value::Obj(f) => {
-            if f.contains_key("page") {
-                out.push_str(&page_start(f.get("page").and_then(|t| t.as_str()).unwrap_or_default()));
-                go(f.get("body").unwrap_or(&Value::Unit), "body", out);
-                out.push_str("</body></html>");
-                return;
-            }
-            if f.contains_key("map") {
-                return go(f.get("c").unwrap_or(&Value::Unit), parent, out);
-            }
-            let e = f.get("e").and_then(|t| t.as_str()).unwrap_or_default();
-            out.push('<');
-            out.push_str(e);
-            for kv in f.get("a").and_then(|a| a.as_list()).unwrap_or_default() {
-                let kv = kv.as_list().unwrap_or_default();
-                let k = kv.first().and_then(|x| x.as_str()).unwrap_or_default();
-                let v = kv.get(1).and_then(|x| x.as_str()).unwrap_or_default();
-                if v.is_empty() && BOOLEAN_ATTRS.contains(&k) {
-                    out.push(' ');
-                    out.push_str(k);
-                } else {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    push_escaped(out, v, true);
-                    out.push('"');
+                Value::List(xs) => next.extend(xs.iter().rev().map(|c| Next::Node(c, parent))),
+                Value::Obj(f) => {
+                    if f.contains_key("page") {
+                        out.push_str(&page_start(f.get("page").and_then(|t| t.as_str()).unwrap_or_default()));
+                        next.push(Next::EndPage);
+                        next.push(Next::Node(f.get("body").unwrap_or(&Value::Unit), "body"));
+                        continue;
+                    }
+                    if f.contains_key("map") {
+                        next.push(Next::Node(f.get("c").unwrap_or(&Value::Unit), parent));
+                        continue;
+                    }
+                    let e = f.get("e").and_then(|t| t.as_str()).unwrap_or_default();
+                    out.push('<');
+                    out.push_str(e);
+                    for kv in f.get("a").and_then(|a| a.as_list()).unwrap_or_default() {
+                        let kv = kv.as_list().unwrap_or_default();
+                        let k = kv.first().and_then(|x| x.as_str()).unwrap_or_default();
+                        let v = kv.get(1).and_then(|x| x.as_str()).unwrap_or_default();
+                        if v.is_empty() && BOOLEAN_ATTRS.contains(&k) {
+                            out.push(' ');
+                            out.push_str(k);
+                        } else {
+                            out.push(' ');
+                            out.push_str(k);
+                            out.push_str("=\"");
+                            push_escaped(&mut out, v, true);
+                            out.push('"');
+                        }
+                    }
+                    out.push('>');
+                    if VOID.contains(&e) {
+                        continue;
+                    }
+                    next.push(Next::Close(e));
+                    next.extend(f.get("c").and_then(|c| c.as_list()).unwrap_or_default().iter().rev().map(|c| Next::Node(c, e)));
                 }
-            }
-            out.push('>');
-            if VOID.contains(&e) {
-                return;
-            }
-            for c in f.get("c").and_then(|c| c.as_list()).unwrap_or_default() {
-                go(c, e, out);
-            }
-            out.push_str("</");
-            out.push_str(e);
-            out.push('>');
+                // undefined and other values render as nothing useful; the checker keeps them out
+                Value::Unit => out.push_str("null"),
+                other => out.push_str(&crate::structural::js_string(other)),
+            },
         }
-        // undefined and other values render as nothing useful; the checker keeps them out
-        Value::Unit => out.push_str("null"),
-        other => out.push_str(&crate::structural::js_string(other)),
     }
+    out
 }
 
 fn page_start(title: &str) -> String {

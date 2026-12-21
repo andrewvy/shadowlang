@@ -939,14 +939,19 @@ fn note_linked(st: &Arc<State>, rt: &Runtime) {
 
 /// The first source asset in a recipe's input: what a page shows until the output is made.
 fn first_asset(v: &Value) -> Option<Arc<shadow_runtime::value::AssetVal>> {
-    match v {
-        Value::Asset(a) => Some(a.clone()),
-        Value::Derived(d) => first_asset(&d.input),
-        Value::List(xs) => xs.iter().find_map(first_asset),
-        Value::Ctor(c) => c.a.iter().find_map(first_asset),
-        Value::Rec(r) => r.to_fields().values().find_map(first_asset),
-        _ => None,
+    // Depth first and in order, from a list: an input built by recursion nests deeply.
+    let mut next = vec![v];
+    while let Some(v) = next.pop() {
+        match v {
+            Value::Asset(a) => return Some(a.clone()),
+            Value::Derived(d) => next.push(&d.input),
+            Value::List(xs) => next.extend(xs.iter().rev()),
+            Value::Ctor(c) => next.extend(c.a.iter().rev()),
+            Value::Rec(r) => next.extend(r.values().collect::<Vec<_>>().into_iter().rev()),
+            _ => {}
+        }
     }
+    None
 }
 
 impl State {

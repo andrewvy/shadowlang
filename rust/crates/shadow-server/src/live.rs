@@ -13,9 +13,10 @@
 
 use crate::wire::LiveSpec;
 use serde_json::{Value as J, json};
-use shadow_runtime::eval::{Error, check_encodable, rt_error};
+use shadow_runtime::eval::{Error, check_size, rt_error};
 use shadow_runtime::value::{Value, stringify, utf16_len};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// A node as the browser builds it: text, or [tag, attributes, children].
 #[derive(Clone, PartialEq, Debug)]
@@ -89,81 +90,93 @@ pub struct Bound {
     pub maps: Vec<Value>,
 }
 
+/// The deepest elements may nest in a live view: the browser's copy is built, compared and sent
+/// level by level. Fragments and `Html.map` add no level, so they may nest as deep as they like.
+pub const MAX_ELEMENT_DEPTH: usize = 512;
+
 /// Lay out a view for the browser: fragments flattened, neighbouring text joined (as the
-/// DOM would), and each event given a number, written in the `live-on` attribute.
-pub fn layout(n: &Value) -> (Vec<LNode>, HashMap<usize, Bound>) {
+/// DOM would), and each event given a number, written in the `live-on` attribute. None when
+/// elements nest past [MAX_ELEMENT_DEPTH].
+pub fn layout(n: &Value) -> Option<(Vec<LNode>, HashMap<usize, Bound>)> {
     struct L {
         next: usize,
         handlers: HashMap<usize, Bound>,
     }
-    fn go(l: &mut L, x: &Value, maps: &[Value], into: &mut Vec<LNode>) {
-        match x {
-            Value::Text(s) => {
-                if s.is_empty() {
-                    return;
+    fn go(l: &mut L, x: &Value, maps: Rc<Vec<Value>>, into: &mut Vec<LNode>, depth: usize) -> Option<()> {
+        // Fragments and maps wait on a list: a view built by recursion nests them as deep as it
+        // has rows. Only an element's children recurse.
+        let mut next = vec![(x, maps)];
+        while let Some((x, maps)) = next.pop() {
+            match x {
+                Value::Text(s) => {
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if let Some(LNode::Text(last)) = into.last_mut() {
+                        last.push_str(s);
+                    } else {
+                        into.push(LNode::Text(s.to_string()));
+                    }
                 }
-                if let Some(LNode::Text(last)) = into.last_mut() {
-                    last.push_str(s);
-                } else {
-                    into.push(LNode::Text(s.to_string()));
-                }
-            }
-            Value::List(xs) => {
-                for c in xs.iter() {
-                    go(l, c, maps, into);
-                }
-            }
-            Value::Obj(f) => {
-                if f.contains_key("page") {
-                    return go(l, f.get("body").unwrap_or(&Value::Unit), maps, into);
-                }
-                if let Some(m) = f.get("map") {
-                    let mut inner = vec![m.clone()];
-                    inner.extend(maps.iter().cloned());
-                    return go(l, f.get("c").unwrap_or(&Value::Unit), &inner, into);
-                }
-                let tag = f.get("e").and_then(|e| e.as_str()).unwrap_or_default().to_string();
-                let mut a: Vec<(String, String)> = f
-                    .get("a")
-                    .and_then(|a| a.as_list())
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|kv| {
-                        let kv = kv.as_list().unwrap_or_default();
-                        (
-                            kv.first().and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                            kv.get(1).and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-                        )
-                    })
-                    .collect();
-                if let Some(on) = f.get("on").and_then(|o| o.as_list())
-                    && !on.is_empty()
-                {
-                    let ids: Vec<String> = on
+                Value::List(xs) => next.extend(xs.iter().rev().map(|c| (c, maps.clone()))),
+                Value::Obj(f) => {
+                    if f.contains_key("page") {
+                        next.push((f.get("body").unwrap_or(&Value::Unit), maps));
+                        continue;
+                    }
+                    if let Some(m) = f.get("map") {
+                        let mut inner = vec![m.clone()];
+                        inner.extend(maps.iter().cloned());
+                        next.push((f.get("c").unwrap_or(&Value::Unit), Rc::new(inner)));
+                        continue;
+                    }
+                    if depth >= MAX_ELEMENT_DEPTH {
+                        return None;
+                    }
+                    let tag = f.get("e").and_then(|e| e.as_str()).unwrap_or_default().to_string();
+                    let mut a: Vec<(String, String)> = f
+                        .get("a")
+                        .and_then(|a| a.as_list())
+                        .unwrap_or_default()
                         .iter()
-                        .map(|p| {
-                            let p = p.as_list().unwrap_or_default();
-                            let id = l.next;
-                            l.next += 1;
-                            l.handlers.insert(id, Bound { h: p.get(1).cloned().unwrap_or_default(), maps: maps.to_vec() });
-                            format!("{}:{id}", p.first().and_then(|x| x.as_str()).unwrap_or_default())
+                        .map(|kv| {
+                            let kv = kv.as_list().unwrap_or_default();
+                            (
+                                kv.first().and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                                kv.get(1).and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                            )
                         })
                         .collect();
-                    a.push(("live-on".into(), ids.join(" ")));
+                    if let Some(on) = f.get("on").and_then(|o| o.as_list())
+                        && !on.is_empty()
+                    {
+                        let ids: Vec<String> = on
+                            .iter()
+                            .map(|p| {
+                                let p = p.as_list().unwrap_or_default();
+                                let id = l.next;
+                                l.next += 1;
+                                l.handlers.insert(id, Bound { h: p.get(1).cloned().unwrap_or_default(), maps: maps.to_vec() });
+                                format!("{}:{id}", p.first().and_then(|x| x.as_str()).unwrap_or_default())
+                            })
+                            .collect();
+                        a.push(("live-on".into(), ids.join(" ")));
+                    }
+                    let mut kids = Vec::new();
+                    for c in f.get("c").and_then(|c| c.as_list()).unwrap_or_default() {
+                        go(l, c, maps.clone(), &mut kids, depth + 1)?;
+                    }
+                    into.push(LNode::El(tag, a, kids));
                 }
-                let mut kids = Vec::new();
-                for c in f.get("c").and_then(|c| c.as_list()).unwrap_or_default() {
-                    go(l, c, maps, &mut kids);
-                }
-                into.push(LNode::El(tag, a, kids));
+                _ => {}
             }
-            _ => {}
         }
+        Some(())
     }
     let mut l = L { next: 0, handlers: HashMap::new() };
     let mut nodes = Vec::new();
-    go(&mut l, n, &[], &mut nodes);
-    (nodes, l.handlers)
+    go(&mut l, n, Rc::default(), &mut nodes, 0)?;
+    Some((nodes, l.handlers))
 }
 
 fn unique_keys(ns: &[LNode]) -> bool {
@@ -433,8 +446,10 @@ impl LiveSession {
             return Err(rt_error("runtime", "view did not return Html"));
         }
         let n = h.field("n").unwrap_or(&Value::Unit);
-        check_encodable(n, "a page's HTML")?;
-        let (nodes, handlers) = layout(n);
+        check_size(n, "a page's HTML")?;
+        let Some((nodes, handlers)) = layout(n) else {
+            return Err(rt_error("limit", format!("a live view's elements nest more than {MAX_ELEMENT_DEPTH} deep")));
+        };
         let from = self.v;
         self.v += 1;
         let v = self.v;
@@ -566,5 +581,32 @@ mod tests {
         let mut ops = vec![];
         diff_children(&[LNode::Text("a".into()), LNode::Text("b".into())], &[LNode::Text("a".into())], &[], &mut ops);
         assert_eq!(ops, vec![Op::Keep(vec![], 1)]);
+    }
+
+    #[test]
+    fn deep_views_lay_out_on_a_small_stack() {
+        fn element(kids: Vec<Value>) -> Value {
+            Value::obj([("e", Value::text("div")), ("c", Value::list(kids))].into_iter().collect())
+        }
+        let nested = |n: usize| (0..n).fold(Value::text("end"), |inner, _| element(vec![inner]));
+        // The smallest stack a thread that renders a live view may have.
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                // Fragments nest as deep as a view built by recursion makes them.
+                let fragments = (0..100_000).fold(Value::text("end"), |inner, _| Value::list(vec![Value::text("x"), inner]));
+                let (nodes, _) = layout(&element(vec![fragments])).unwrap();
+                assert_eq!(nodes, vec![el("div", &[], vec![LNode::Text("x".repeat(100_000) + "end")])]);
+                // Elements nest to a limit, which the diff and the JSON sent to the browser handle too.
+                let (nodes, _) = layout(&nested(MAX_ELEMENT_DEPTH)).unwrap();
+                let mut ops = vec![];
+                diff_children(&nodes, &nodes.clone(), &[], &mut ops);
+                assert!(ops.is_empty());
+                assert!(stringify(&nodes_json(&nodes)).len() > MAX_ELEMENT_DEPTH);
+                assert!(layout(&nested(MAX_ELEMENT_DEPTH + 1)).is_none());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

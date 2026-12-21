@@ -1243,7 +1243,7 @@ impl Runtime {
         self.fuel.set(fuel);
         self.deriving.borrow_mut().pop();
         let out = out?;
-        encodable(&out, "a recipe's output")?;
+        writable(&out, "a recipe's output")?;
         if let Err(e) = recipe_json(&out) {
             return fail("runtime", format!("recipe {}: its output must be plain data ({e})", d.key));
         }
@@ -1466,7 +1466,7 @@ impl Runtime {
                 Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
                 _ => return fail("runtime", "a job must be a named function (S0406)"),
             };
-            x.map_or(Ok(()), |x| encodable(x, "a job's argument"))?;
+            x.map_or(Ok(()), |x| writable(x, "a job's argument"))?;
             let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
             let max = crate::background::MAX_JOB_ARG;
             if arg.to_string().len() > max {
@@ -1528,7 +1528,7 @@ impl Runtime {
                 };
             }
             for v in args.iter().skip(1) {
-                encodable(v, "a row")?;
+                writable(v, "a row")?;
             }
             let j = |v: &Value| Value::json(to_json(v));
             let row = |o: &Value| match o {
@@ -2163,6 +2163,18 @@ pub(crate) fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
 }
 
 /// The `t` tag of a type, as messages name it.
+/// One more level of a walk that recurses over a value, guarded as `eval` is: a coroutine's
+/// stack is a large reservation, so stop before it runs out; elsewhere the stack grows.
+pub(crate) fn deeper<T>(f: impl FnOnce() -> R<T>) -> R<T> {
+    if crate::co::in_coroutine() {
+        if crate::co::deep_enough_to_stop() {
+            return fail("runtime", "Maximum call stack size exceeded");
+        }
+        return f();
+    }
+    stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
+}
+
 pub(crate) fn type_tag(t: &Type) -> String {
     serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(String::from)).unwrap_or_default()
 }
@@ -2211,15 +2223,31 @@ pub(crate) fn repeated_size(t: &str, n: usize) -> R<usize> {
 /// Fail, before writing `v` out, if the result would be larger than [MAX_ENCODED]; `what`
 /// names the result.
 pub(crate) fn encodable(v: &Value, what: &str) -> R<()> {
-    check_encodable(v, what).map_err(Ctl::Err)
+    check_size(v, what).map_err(Ctl::Err)
+}
+
+/// [encodable] for data that is kept and read back (a row, a job's argument, a recipe's
+/// output): it also may not nest more than [MAX_NESTING] deep.
+pub(crate) fn writable(v: &Value, what: &str) -> R<()> {
+    check_data(v, what).map_err(Ctl::Err)
 }
 
 /// An error when the value's encoding would pass `MAX_ENCODED`, for code outside the evaluator.
-pub fn check_encodable(v: &Value, what: &str) -> Result<(), Error> {
-    if larger_than(v, MAX_ENCODED) {
-        return Err(rt_error("limit", format!("{what} grew past {} MiB", MAX_ENCODED >> 20)));
+pub fn check_size(v: &Value, what: &str) -> Result<(), Error> {
+    size_error(excess(v, MAX_ENCODED, usize::MAX), what)
+}
+
+/// [check_size], and the value may not nest more than [MAX_NESTING] deep either.
+pub fn check_data(v: &Value, what: &str) -> Result<(), Error> {
+    size_error(excess(v, MAX_ENCODED, MAX_NESTING), what)
+}
+
+fn size_error(found: Option<Excess>, what: &str) -> Result<(), Error> {
+    match found {
+        None => Ok(()),
+        Some(Excess::Size) => Err(rt_error("limit", format!("{what} grew past {} MiB", MAX_ENCODED >> 20))),
+        Some(Excess::Depth) => Err(rt_error("limit", format!("{what} is nested more than {MAX_NESTING} deep"))),
     }
-    Ok(())
 }
 
 /// Size limits on what builtins build.

@@ -252,6 +252,19 @@ pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
     wire(v, depth)
 }
 
+/// The deepest a Json value made here may nest: what parsing allows (128) and as much again.
+const MAX_JSON_NESTING: usize = 256;
+
+/// Whether `j` nests more than `levels` arrays and objects; it looks no deeper than that.
+fn nests_past(j: &serde_json::Value, levels: usize) -> bool {
+    use serde_json::Value as J;
+    match j {
+        J::Array(xs) => levels == 0 || xs.iter().any(|x| nests_past(x, levels - 1)),
+        J::Object(m) => levels == 0 || m.values().any(|x| nests_past(x, levels - 1)),
+        _ => false,
+    }
+}
+
 fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
     use serde_json::Value as J;
     if depth > 64 {
@@ -286,7 +299,14 @@ fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
                 J::Object(m)
             }
         }
-        Value::Json(j) => (**j).clone(),
+        Value::Json(j) => {
+            // A Json value put inside another again and again would nest past what any reader's
+            // stack holds.
+            if nests_past(j, MAX_JSON_NESTING.saturating_sub(depth)) {
+                return fail("runtime", "value is nested too deeply to encode as JSON");
+            }
+            (**j).clone()
+        }
         Value::Secret(_) => return fail("runtime", "a Secret cannot be sent as JSON; declassify it first, with a reason"),
         Value::Bytes(_) => to_json(v).get("b").cloned().unwrap_or(J::Null),
         Value::Obj(f) => match v.tag() {
