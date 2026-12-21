@@ -19,6 +19,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::tenancy::HubOptions;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::{Keyring, verify_hub};
+use shadow_server::{KeptStore, ServeOptions, serve};
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::collections::HashMap;
@@ -28,7 +29,9 @@ use std::time::Duration;
 
 type Body = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
-/// Fly's proxy, as far as the Hub relies on it: requests go to whichever machine `to` names; a response
+/// Fly's proxy, as far as the Hub relies on it: requests go to whichever machine `to` names, or to the
+/// one a request asks for (fly-prefer-instance-id: any machine when that one is gone;
+/// fly-force-instance-id: no other machine, so the request hangs until the proxy gives up). A response
 /// carrying fly-replay: instance=<id> is dropped and the request is sent to that machine instead, once,
 /// with fly-replay-src saying where it came from.
 struct FlyProxy {
@@ -83,7 +86,14 @@ async fn forward(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let body = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-    let first = pick.lock().unwrap().clone();
+    let asked = |h: &str| parts.headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let there = |id: &String| machines.lock().unwrap().contains_key(id);
+    if let Some(id) = asked("fly-force-instance-id").filter(|id| !there(id)) {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        return text(503, format!("no machine {id}"));
+    }
+    let wanted = asked("fly-force-instance-id").or_else(|| asked("fly-prefer-instance-id")).filter(there);
+    let first = wanted.unwrap_or_else(|| pick.lock().unwrap().clone());
     let Some(port) = machines.lock().unwrap().get(&first).copied() else { return text(502, format!("no machine {first}")) };
     let mut up = match send(port, &parts, &body, None).await {
         Ok(r) => r,
@@ -191,8 +201,9 @@ async fn one_machine_serves_each_project_the_others_send_requests_on_and_another
     proxy.to("m_a");
     assert!(store.get("refs/env/prod").await.unwrap().is_some());
     assert!(store.put_if_absent("data/prod/kv/x", "from a").await.unwrap());
-    assert!(proxy.replays().contains(&"m_a->m_b".to_string()), "{:?}", proxy.replays());
+    // The store asks for the machine that answered it last; a request that names none is sent on.
     assert_eq!(get(&format!("{made_url}/v1/info"), Some(&tok)).await.json(), info1);
+    assert!(proxy.replays().contains(&"m_a->m_b".to_string()), "{:?}", proxy.replays());
 
     // B stops (a deploy, or a machine going away): A takes acme/app over, with the same Hub key and all its data.
     b.close().await;
@@ -217,6 +228,7 @@ async fn one_machine_serves_each_project_the_others_send_requests_on_and_another
     b = machine("m_b", bucket.clone(), &proxy, key.clone(), &dir).await.unwrap();
     proxy.to("m_b");
     assert_eq!(envs.get("prod").await.unwrap().unwrap().0.ns, second.ns);
+    assert_eq!(get(&format!("{made_url}/v1/info"), Some(&tok)).await.json(), info1);
     assert!(proxy.replays()[replays_before..].contains(&"m_b->m_a".to_string()), "{:?}", proxy.replays());
     a.close().await;
     b.close().await;
@@ -262,5 +274,67 @@ async fn every_machine_needs_the_same_master_key() {
     let e = machine("m_b", bucket.clone(), &proxy, vec![6u8; 32], &dir).await.err().expect("refused");
     assert!(e.contains("master key"), "{e}");
     a.close().await;
+    proxy.close().await;
+}
+
+/// The Hub's machine is destroyed and another takes over (a deploy that recreates it). A server
+/// that followed the Hub through the first one must follow it through the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_follows_its_environment_after_the_hubs_machine_is_replaced() {
+    let bucket = Arc::new(MemoryStore::new());
+    let proxy = fly_proxy().await;
+    let key = vec![7u8; 32];
+    let dir = Shared::default();
+    let a = machine("m_a", bucket.clone(), &proxy, key.clone(), &dir).await.unwrap();
+    let (_, tok) = a.project("acme/app", "free").await;
+    let url = format!("{}/p/acme/app", proxy.url);
+    proxy.to("m_a");
+
+    // Two promotes, from a client of its own.
+    let s: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&url, Some(tok.clone()), true).unwrap());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    envs.cb.init().await.unwrap();
+    for (i, word) in ["one", "two"].iter().enumerate() {
+        envs.cb.edit("main", &edit(&format!("fn hello(): Response {{ Response.text(200, \"{word}\") }}"), "x")).await.unwrap();
+        if i == 0 {
+            let routes = [("GET /".to_string(), "hello".to_string())].into_iter().collect();
+            envs.create("live", Some(routes), None, None, "agent:a").await.unwrap();
+        }
+        let ns = envs.cb.ns_hash_of("main").await.unwrap();
+        envs.promote("live", &ns, "agent:a", PromoteOptions::default()).await.unwrap();
+    }
+
+    // The server: pull and keep, as `shadow serve live --data` with SHADOW_STORE set to the Hub.
+    let hub = Arc::new(HttpStore::new(&url, Some(tok.clone()), true).unwrap());
+    let kept = Arc::new(KeptStore::new(hub.clone(), Arc::new(MemoryStore::new())).with_wait(Duration::from_millis(500)).with_retry(Duration::from_millis(100)));
+    let ks: Arc<dyn ObjectStore> = kept.clone();
+    let srv_envs = Environments::new(Codebase::new(ks.clone()), Keyring::new(tmp(), ks.clone()).unwrap(), EnvOptions::default());
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, kept: Some(kept.clone()), watch: Some(hub), ..Default::default() };
+    let srv = serve(Codebase::new(ks), srv_envs, "live", opts, Arc::new(|_: &str| {})).await.unwrap();
+    let page = format!("http://{}/", srv.addr);
+    assert_eq!(get(&page, None).await.text, "two");
+
+    // m_a is destroyed; m_b, a machine with a new name, takes the project over.
+    proxy.machines.lock().unwrap().remove("m_a");
+    a.close().await;
+    let b = machine("m_b", bucket.clone(), &proxy, key, &dir).await.unwrap();
+    proxy.to("m_b");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let s: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&url, Some(tok), true).unwrap());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    envs.rollback("live", "agent:a", None).await.unwrap();
+    let mut said = String::new();
+    for _ in 0..100 {
+        said = get(&page, None).await.text;
+        if said == "one" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(said, "one", "the rollback never reached the server");
+    assert_eq!(kept.hub_down_since(), None);
+    srv.stop().await;
+    b.close().await;
     proxy.close().await;
 }
