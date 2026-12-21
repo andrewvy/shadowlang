@@ -7,7 +7,7 @@ all keep to them. This page is about how a store keeps code (definitions, namesp
 patches), which is most of what it holds and all that `shadow ls`, `view`, `test`, `edit` and a
 server's first load read.
 
-| | Format 1 (the default) | Format 2 (`shadow store upgrade`) |
+| | Format 1 | Format 2 (new workspaces, or `shadow store upgrade`) |
 | --- | --- | --- |
 | Definitions, namespaces, patches | one loose JSON object each (`defs/<hash>`, `ns/<hash>`, `patches/<hash>`) | written in packs (`packs/sh2_<sha256 hex>`), listed in `packs/index`; loose objects still read |
 | A namespace | the whole map of names each time | the whole map, or the change from an earlier one |
@@ -122,6 +122,14 @@ may keep it at the end of a chain the client has not seen. If a Hub refuses a pa
 namespace sent as a change, the client sends its namespaces whole. Format 1 stores never get
 a change. On the Hub codebase, the 12 namespaces of its seeding take 146 KB whole and 31 KB as
 changes.
+
+`shadow init` makes a new workspace's own store (`.shadow/store`) format 2 from the start, so
+a workspace is a few pack files rather than one file per definition: that matters where opening
+a file is slow (Windows), and costs nothing measurable elsewhere. Each write packs its own
+objects at zstd level 3 (level 9 made a packed edit slower than writing loose files), and
+`shadow store repack` packs everything at level 9. `SHADOW_STORE_FORMAT=1 shadow init` keeps
+loose objects, for a store that builds before format 2 must read. Buckets and Hubs are not
+changed by `init`.
 
 ## Upgrading a store
 

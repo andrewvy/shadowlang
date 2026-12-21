@@ -105,19 +105,43 @@ pub fn render_change(base: &str, add: &Names, remove: &[String]) -> String {
 /// How to store `names`, given namespaces this process knows (hash, names, links to a whole
 /// one): as a change from the closest one, if that is worth it.
 pub fn encode(names: &Names, known: &[(String, std::sync::Arc<Names>, usize)]) -> Option<(String, usize)> {
-    let best = known
-        .iter()
-        .filter(|(_, _, depth)| *depth < MAX_CHAIN)
-        .map(|(h, base, depth)| {
-            let (add, remove) = diff(base, names);
-            (add.len() + remove.len(), h, add, remove, *depth)
-        })
-        .min_by_key(|c| c.0)?;
-    let (size, h, add, remove, depth) = best;
+    // Sizes first, without building any change: only the closest base's change is rendered.
+    let (size, h, base, depth) =
+        known.iter().filter(|(_, _, depth)| *depth < MAX_CHAIN).map(|(h, base, depth)| (diff_size(base, names), h, base, *depth)).min_by_key(|c| c.0)?;
     if size * 2 > names.len() {
         return None;
     }
+    let (add, remove) = diff(base, names);
     Some((render_change(h, &add, &remove), depth + 1))
+}
+
+/// How many names `diff` would add or remove, by one walk through both (each in UTF-16 order,
+/// as `sorted` leaves them; anything else is counted through `diff`).
+fn diff_size(base: &Names, names: &Names) -> usize {
+    let in_order = |n: &Names| n.windows(2).all(|w| utf16_cmp(&w[0].0, &w[1].0) == std::cmp::Ordering::Less);
+    if !in_order(base) || !in_order(names) {
+        let (add, remove) = diff(base, names);
+        return add.len() + remove.len();
+    }
+    let (mut i, mut j, mut n) = (0, 0, 0);
+    while i < base.len() && j < names.len() {
+        match utf16_cmp(&base[i].0, &names[j].0) {
+            std::cmp::Ordering::Less => {
+                n += 1;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                n += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                n += usize::from(base[i].1 != names[j].1);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    n + (base.len() - i) + (names.len() - j)
 }
 
 #[cfg(test)]
@@ -127,6 +151,16 @@ mod tests {
 
     fn names(pairs: &[(&str, &str)]) -> Names {
         sorted(pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect())
+    }
+
+    #[test]
+    fn diff_size_counts_what_diff_finds() {
+        let a = names(&[("a", "h1"), ("b", "h2"), ("c", "h3"), ("d", "h4"), ("ｆ", "h5"), ("😀", "h6")]);
+        let b = names(&[("a", "h1"), ("b", "h9"), ("c", "h3"), ("ｆ", "h5"), ("😀", "h6"), ("e", "h7")]);
+        for (x, y) in [(&a, &b), (&b, &a), (&a, &a), (&a, &Names::new()), (&Names::new(), &b)] {
+            let (add, remove) = diff(x, y);
+            assert_eq!(diff_size(x, y), add.len() + remove.len());
+        }
     }
 
     #[test]

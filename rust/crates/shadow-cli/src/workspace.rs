@@ -178,6 +178,16 @@ pub struct Init {
 pub async fn init_workspace(root: Option<PathBuf>, dev_env: bool, std_lib: bool) -> R<Init> {
     let root = root.unwrap_or_else(workspace_root);
     std::fs::create_dir_all(&root).map_err(|e| err("io", format!("{}: {e}", root.display())))?;
+    // A new workspace on this disk keeps its code in packs (format 2, docs/storage.md): a few
+    // files instead of one per definition, which matters where opening a file is slow (Windows).
+    // SHADOW_STORE_FORMAT=1 keeps loose objects, readable by builds before format 2.
+    if code_is_local(Some(&root))
+        && env_var("SHADOW_STORE_FORMAT").as_deref() != Some("1")
+        && let Opened::Plain(store) = open_store(&root, None)?
+        && store.get("refs/ns/main").await.map_err(|e| err("store", e.to_string()))?.is_none()
+    {
+        shadow_store::packed::upgrade(store).await.map_err(|e| err("store", e.to_string()))?;
+    }
     let mut ws = open_workspace(Some(root), None)?;
     let mut pinned_std = false;
     if ws.envs.cb.get_branch("main").await?.is_none() {

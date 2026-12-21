@@ -60,8 +60,12 @@ fn several_files_edit_as_one_edit_each() {
     };
     assert_eq!(ns(one.path()), ns(many.path()));
     // One patch per code file, as one by one.
-    let patches = |w: &Path| std::fs::read_dir(w.join(".shadow/store/patches")).unwrap().count();
+    let patches = |w: &Path| -> Vec<String> {
+        let log: Vec<serde_json::Value> = serde_json::from_str(&ok(w, &["log", "--json"])).unwrap();
+        log.iter().map(|l| l["patch"]["intent"].as_str().unwrap_or_default().to_string()).collect()
+    };
     assert_eq!(patches(one.path()), patches(many.path()));
+    assert!(patches(many.path()).len() >= 3);
     assert!(ok(many.path(), &["test"]).contains("quadruples"));
 }
 
