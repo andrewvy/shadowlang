@@ -150,7 +150,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     agent.put_if_absent("trust/000002", &json!({ "entry": entry, "sigs": [sig] }).to_string()).await.unwrap();
     envs.cb.init().await.unwrap();
     let app = format!(
-        "origin api = \"http://127.0.0.1:{up}\"\nfn app.call(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, \"/me\", Secrets.get(\"apiKey\")) }}\n"
+        "origin api = \"http://127.0.0.1:{up}\"\nfn app.call(_req: Request): Text / {{Http<api>, Secrets}} {{ match Http.read(api, Request.get(\"/me\") |> Request.withAuth(Auth.bearer(Secrets.get(\"apiKey\")))) {{ Ok(r) => Response.body(r), Err(_) => \"failed\" }} }}\n"
     );
     envs.cb.edit("main", &EditRequest { source: Some(app), author: "agent:claude".into(), intent: "call the api".into(), ..Default::default() }).await.unwrap();
     let routes = [("GET /call".to_string(), "app.call".to_string())].into_iter().collect();
@@ -262,7 +262,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     // A rollback carries the approvals of the version it restores only if they bound the
     // secrets served now.
     let v2 = format!(
-        "origin api = \"http://127.0.0.1:{up}\"\nfn app.call(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, \"/v2/me\", Secrets.get(\"apiKey\")) }}\n"
+        "origin api = \"http://127.0.0.1:{up}\"\nfn app.call(_req: Request): Text / {{Http<api>, Secrets}} {{ match Http.read(api, Request.get(\"/v2/me\") |> Request.withAuth(Auth.bearer(Secrets.get(\"apiKey\")))) {{ Ok(r) => Response.body(r), Err(_) => \"failed\" }} }}\n"
     );
     envs.cb.edit("main", &EditRequest { source: Some(v2), author: "agent:claude".into(), intent: "v2".into(), ..Default::default() }).await.unwrap();
     let ns2 = envs.cb.ns_hash_of("main").await.unwrap();

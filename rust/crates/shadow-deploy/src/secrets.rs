@@ -229,7 +229,7 @@ pub fn refs_of(rec: &EnvRecord) -> IndexMap<String, SecretRef> {
     rec.config.extra.get("secrets").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
-/// An origin as `Http.fetch` compares them: scheme://host[:port], no path.
+/// An origin as `Http.read` and `Http.send` compare them: scheme://host[:port], no path.
 pub fn normalize_origin(o: &str) -> Result<String> {
     if o == SIGNING {
         return Ok(o.into());

@@ -183,16 +183,34 @@ pub fn prelude_name(name: &str) -> Option<(String, &'static str)> {
     PRELUDE_TYPES.iter().find(|t| **t == head).map(|t| (format!("std.{name}"), *t))
 }
 
+/// Effects whose grant can name `public`: `Http<public>` and `Net<public>` cover every origin, but
+/// a call they cover reaches only addresses on the public internet (see [public_only]).
+pub const PUBLIC_EFFECTS: &[&str] = &["Http", "Net"];
+
+/// The target of a grant that covers every origin on the public internet: `Net<public>`.
+pub const PUBLIC: &str = "public";
+
 /// Does a set of grants allow this effect? A bare grant covers all of its targets, and a prefix
-/// grant ([PREFIX_EFFECTS]) every target that starts with its prefix.
+/// grant ([PREFIX_EFFECTS]) every target that starts with its prefix. `Http<public>` and
+/// `Net<public>` cover every origin, as a bare `Http` or `Net` does.
 pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
     grants.into_iter().any(|g| {
         if g == e || g == eff_base(e) {
             return true;
         }
         let base = eff_base(g);
+        if PUBLIC_EFFECTS.contains(&base) && eff_base(e) == base && eff_index(g) == Some(PUBLIC) {
+            return true;
+        }
         PREFIX_EFFECTS.contains(&base) && eff_base(e) == base && matches!((eff_index(g), eff_index(e)), (Some(p), Some(k)) if k.starts_with(p))
     })
+}
+
+/// May a call performing `e` (`Net<https://api.example.com>`) reach only public addresses? So
+/// when only a bare `Http`/`Net` or a `<public>` grant covers it: a grant that names the origin
+/// itself lets it reach a private address (a database on the internal network).
+pub fn public_only<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
+    PUBLIC_EFFECTS.contains(&eff_base(e)) && !grants.into_iter().any(|g| g == e)
 }
 
 /// Does a set of grants allow code whose type says it performs `e`? As [grant_covers], and a bare

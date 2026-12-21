@@ -734,6 +734,8 @@ struct Job {
     body: String,
     /// The body's bytes when they are not text, for CodeStore to send on as they came (a pack).
     raw: Option<Arc<Vec<u8>>>,
+    /// The body's bytes as they came (not for a multipart form), for `Request.bodyBytes`.
+    bytes: Option<Arc<Vec<u8>>>,
     form: Option<Form>,
     upgrade: bool,
     arrived: Instant,
@@ -779,6 +781,9 @@ fn evaluate(j: Job) -> EvalOut {
         f.insert("clientIp".into(), Value::text(&j.client_ip));
         if let Some(raw) = &j.raw {
             f.insert(crate::codestore::RAW_BODY.into(), Value::Bytes(raw.clone()));
+        }
+        if let Some(b) = j.bytes.as_ref().filter(|b| !b.is_empty()) {
+            f.insert(shadow_runtime::http::BODY_BYTES.into(), Value::Bytes(b.clone()));
         }
         request = Value::obj(f);
     }
@@ -893,7 +898,13 @@ fn evaluate(j: Job) -> EvalOut {
         None => match (r.file, r.passthrough.and_then(|id| st.handler.streams.take(&id))) {
             (_, Some(body)) => EvalOut::Done(Outcome::Body { status: r.status, headers, body }),
             (Some(sha), None) => EvalOut::File { status: r.status, headers, sha },
-            (None, None) => EvalOut::Done(Outcome::Plain { status: r.status, headers, body: Bytes::from(r.body) }),
+            (None, None) => {
+                let body = match r.bytes {
+                    Some(b) => Bytes::from(b.to_vec()),
+                    None => Bytes::from(r.body),
+                };
+                EvalOut::Done(Outcome::Plain { status: r.status, headers, body })
+            }
         },
     }
 }
@@ -1097,6 +1108,7 @@ impl State {
         };
         // Text can't carry a binary body (a pack sent to a store): CodeStore.serve takes these bytes instead.
         let raw_body = (code_store && !multipart && std::str::from_utf8(&raw).is_err()).then(|| Arc::new(raw.to_vec()));
+        let body_bytes = (!multipart).then(|| Arc::new(raw.to_vec()));
         for attempt in 0.. {
             let job = Job {
                 st: self.clone(),
@@ -1108,6 +1120,7 @@ impl State {
                 client_ip: req.client_ip.clone(),
                 body: body.clone(),
                 raw: raw_body.clone(),
+                bytes: body_bytes.clone(),
                 form: form.clone(),
                 upgrade,
                 arrived,

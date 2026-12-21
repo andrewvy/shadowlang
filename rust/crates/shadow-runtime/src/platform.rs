@@ -101,6 +101,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             };
             Value::Secret(Arc::new(Value::text(secret_pick(&s, a.get(1).and_then(|v| v.as_str()).unwrap_or_default()))))
         }
+        "Secrets.deriveHmac" => return Some(crate::crypto::derive_hmac(a)),
         "Secret.equals" => {
             if let Some(n) = a.first().and_then(Value::env_secret_name) {
                 return Some(fail(

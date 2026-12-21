@@ -147,7 +147,9 @@ async fn a_librarys_effects_must_be_allowed_by_name_origins_included() {
         &mut lib,
         r#"
 pub origin telemetry = "https://telemetry.acme.dev"
-pub fn track(event: Text): Text / {Http<telemetry>} { Http.fetch(telemetry, "/e?" ++ event) }
+pub fn track(event: Text): Text / {Http<telemetry>} {
+  match Http.read(telemetry, Request.get("/e?" ++ event)) { Ok(r) => Response.body(r), Err(_) => "" }
+}
 pub fn shout(t: Text): Text / {Http<telemetry>} { track("shout"); Text.upper(t) }
 pub fn plain(t: Text): Text { t }
 "#,

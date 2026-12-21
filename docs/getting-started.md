@@ -477,7 +477,7 @@ The built-in effects are listed below. The last column says whether an effect ca
 | Effect | Operations | Can it be undone? |
 | --- | --- | --- |
 | `Db` | `Db.get`, `Db.put`, `Db.delete`, `Db.keys`, and every `Table.*` operation | Yes |
-| `Http` | `Http.get` | Yes (reads only) |
+| `Http` | `Http.read` (GET and HEAD requests, which change nothing elsewhere) | Yes (reads only) |
 | `Clock` | `Clock.now` | Yes |
 | `Random` | `Random.int`, `Random.bytes` | Yes |
 | `Log` | `Log.info` | Yes |
@@ -485,10 +485,10 @@ The built-in effects are listed below. The last column says whether an effect ca
 | `RateLimit` | `RateLimit.take` (counters the server keeps) | Yes |
 | `Objects` | `Objects.get`, `Objects.putIfAbsent`, `Objects.putIfMatch`, `Objects.list`, `Objects.delete` (an object store the server names) | Yes |
 | `Seal` | `Seal.seal`, `Seal.open` (secrets sealed under the server's master key) | Yes |
-| `Secrets` | `Secrets.get`, `Http.fetchAuth`, `Secrets.hmacSha256`, `Secrets.matches` (API keys sealed to the environment, used without reading them) | Yes |
+| `Secrets` | `Secrets.get`, `Secrets.hmac`, `Secrets.matches`, and sending a request with `Request.withAuth` (API keys sealed to the environment, used without reading them) | Yes |
 | `Events` | `Events.publish` | Yes |
 | `Jobs` | `Jobs.enqueue` and friends (work that runs after the request, section 9) | Yes |
-| `Net` | `Http.send`, `Http.sendAuth` (requests that change something elsewhere), `Net.connect` and friends (raw connections, for database drivers) | **No** |
+| `Net` | `Http.send` and `Http.forward` (requests that change something elsewhere), `Net.connect` and friends (raw connections, for database drivers) | **No** |
 | `Declassify` | `declassify` (reading the value inside a secret) | **No** |
 
 There is no built-in `Email` or `Payments`. Sending email or charging a card is a call to some provider's API, so it is a library: an effect such as `Email` that says *what* the code needs, and a handler per provider that says *how*, built on `Http.send` (section 12, *Email, payments and other services*).
@@ -1407,7 +1407,7 @@ fn bump(key: Text): Int / {Objects} {
 
 **Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.fetchAuth(stripe, "/v1/balance", Secrets.get("stripeKey"))` sends it as `Authorization: Bearer`, and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmacSha256(key, message)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret waits for a human like a code change, and the approval covers exactly the ciphertext they were shown: `shadow approve <request>`, then `shadow env finish prod <request>`. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret waits for a human like a code change, and the approval covers exactly the ciphertext they were shown: `shadow approve <request>`, then `shadow env finish prod <request>`. In tests each secret is a placeholder named for it.
 
 **Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
 
@@ -1596,7 +1596,8 @@ origin mail = "https://mail.example"
 type Mail = { to: Text, text: Text }
 
 fn onboarding.mail(to: Text, text: Text): Unit / {Net<mail>, Secrets} {
-  Http.sendAuth(mail, Request.new("POST", "/v1/messages", Json.encode(Mail { to, text })), Secrets.get("mailKey"));
+  let req = Request.post("/v1/messages") |> Request.withJson(Mail { to, text }) |> Request.withAuth(Auth.bearer(Secrets.get("mailKey")));
+  Http.send(mail, req);
 }
 
 fn onboarding.run(id: Text): Unit / {Net<mail>, Secrets, Durable} {
@@ -1620,7 +1621,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 - **Starting one.** `Workflows.start(f, x)` starts `f(x)` and returns the run's id. Like a job, `f` must be a top-level function of one argument, `x` must be plain data, and the workflow's effects count as the caller's, so the environment must grant them. A new workspace's `dev` doesn't grant `Workflows` yet: `shadow env show dev` lists what it grants, and `shadow env set dev --grant` with that list plus `Workflows` adds it.
 - **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is a name with a type: `Signal.called("activated")` in a definition whose type says what it carries (`Signal<Bool>` here), so the sender and the waiter agree. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended.
 - **Only workflows have `Durable`.** No environment grants it, so a route or a job that sleeps is refused at promote.
-- **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Http.send` and `Http.sendAuth` carry an `Idempotency-Key` header that is the same when a call runs again: an API that honours it, as Stripe and most email services do, acts once.
+- **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Http.send` carries an `Idempotency-Key` header that is the same when a call runs again: an API that honours it, as Stripe and most email services do, acts once.
 - **Doing things at once.** Inside a workflow, `Durable.all(fs)` is `Task.all` where one branch can sleep or wait without stopping the others. `Task.race` and `Task.timeout` are refused there, since which branch wins depends on timing; use `Durable.wait` with a time limit instead.
 - **A run keeps its code.** A workflow that started stays on the version of the function it started with, even after promotes and rollbacks, so the record of what it did always matches the code that reads it. Runs started after a promote use the new code. A run still obeys the environment's grants as they are now.
 - **Failures are retried** like jobs: up to 5 attempts, with growing waits in between. `shadow workflows [env]` lists the runs that haven't ended and what each is waiting for, and `shadow workflows cancel <env> <run>` stops one.
@@ -1644,7 +1645,7 @@ origin chat = "https://chat.example"
 fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<chat>} {
   Db.put("note:" ++ id, body);
   Log.info("saved note " ++ id);
-  Http.send(chat, Request.new("POST", "/hooks/notes", "New note: " ++ body));
+  Http.send(chat, Request.post("/hooks/notes") |> Request.withBody("New note: " ++ body));
   "saved " ++ id
 }
 ```
@@ -2107,15 +2108,15 @@ fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<resend>, Secrets, 
   handle f() with Email {
     send(to, subject, text) => {
       let mail = ResendMail { from: "hello@example.com", to, subject, text };
-      let req = Request.new("POST", "/emails", Json.encode(mail)) |> Request.withHeader("content-type", "application/json");
-      Http.sendAuth(resend, req, Secrets.get("resendKey"));
+      let req = Request.post("/emails") |> Request.withJson(mail) |> Request.withAuth(Auth.bearer(Secrets.get("resendKey")));
+      Http.send(resend, req);
       resume(())
     },
   }
 }
 ```
 
-`Http.send(origin, request)` sends a request the program built and gives back the answer; `Http.sendAuth` adds a secret as `Authorization: Bearer`, and only if the secret is for that origin, so the code never reads the key. Both perform `Net<origin>`, which can't be undone, so the environment has to grant it, promoting code that newly reaches it needs a person's approval on a strict environment, a transaction refuses it, and in a workflow it carries an `Idempotency-Key`. A route that sends a welcome mail is `email.viaResend(fn() => users.welcome(to))`; a test handles `Email` with a fake that records what it would have sent instead. In tests, `Http.send` itself sends nothing and answers, as JSON, the request it would have sent.
+`Http.send(origin, request)` sends a request the program built and gives back `Ok(response)`, or `Err` with an `HttpFailure` when no answer came (`TimedOut`, `Unreachable`, `TooLarge` and so on); a 404 or 500 is still a response. `Request.withAuth(Auth.bearer(secret))` adds a key, and the server puts it on the wire only if the secret is for that origin, so the code never reads it (`Auth.basic`, `Auth.header` and `Auth.query` cover other APIs). `Http.send` performs `Net<origin>`, which can't be undone, so the environment has to grant it, promoting code that newly reaches it needs a person's approval on a strict environment, a transaction refuses it, and in a workflow it carries an `Idempotency-Key`. A route that sends a welcome mail is `email.viaResend(fn() => users.welcome(to))`; a test handles `Email` with a fake that records what it would have sent instead. In tests, `Http.send` itself sends nothing and answers, as JSON, the request it would have sent.
 
 Libraries like this, with an effect and providers for the usual services, are meant to be published like any other (section 13).
 
@@ -2126,10 +2127,21 @@ A table operation performs `Db<todos>`, not just `Db`, and you can declare that 
 ```shadow
 origin stripe = "https://api.stripe.com"
 
-fn charge(path: Text): Text / {Http<stripe>} { Http.fetch(stripe, path) }
+fn balance(): Result<Response, HttpFailure> / {Http<stripe>} { Http.read(stripe, Request.get("/v1/balance")) }
 ```
 
-`Http.fetch` only reaches that origin. It refuses a path like `//evil.example` or `@evil.example`. An environment can grant `Http<https://api.stripe.com>` or `Db<todos>` instead of all of `Http` or `Db`, and `Objects<uploads/>` (every key under a prefix) instead of all of `Objects`. Changing the origin's URL changes the effect of every function that uses it, so the change shows up at the next promote.
+`Http.read` only reaches that origin. It refuses a path like `//evil.example` or `@evil.example`. An environment can grant `Http<https://api.stripe.com>` or `Db<todos>` instead of all of `Http` or `Db`, and `Objects<uploads/>` (every key under a prefix) instead of all of `Objects`. Changing the origin's URL changes the effect of every function that uses it, so the change shows up at the next promote.
+
+**Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
+
+```shadow
+fn hooks.deliver(url: Text, body: Text): Result<Response, HttpFailure> / {Net<public>} {
+  match Origin.parse(url) {
+    Ok(o) => Http.send(o, Request.post("/") |> Request.withBody(body)),
+    Err(why) => Err(Unreachable(why)),
+  }
+}
+```
 
 ### Labels: personal and secret data
 
@@ -2419,7 +2431,7 @@ impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl 
 impl byName: Order<Planet> { ... }                   // named impl: List.sort(xs, using byName)
 fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
 effect Counter { fn next(): Int }                    // your own effect
-origin stripe = "https://api.stripe.com"             // a website, for Http<stripe>
+origin stripe = "https://api.stripe.com"             // a website, for Http<stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
 std.List.take(xs, 2)                                 // a library's name, used in full
@@ -2485,7 +2497,7 @@ Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` fo
 | Passkeys and crypto | The shadowlang/passkeys library checks passkey sign-up and sign-in (WebAuthn), and refuses a passkey that did not verify the user; `std.Crypto` has digests, HMAC and signature checks over the `Crypto.*` builtins |
 | Json | `Json.parse`, `Json.encode(value)`, `Json.from(value)`, `Json.get(j, key)`, `Json.at(j, i)`, `Json.text`, `Json.int`, `Json.bool`, `Json.list`, `Json.keys`, `Json.isNull`, `Json.decode(j)` (into the record the caller wants, `Result<a, HttpError>`) |
 | Table (effect `Db`) | `Table.get`, `.getMany(t, keys)` (a list of `Option`s, in the keys' order), `.put`, `.insert` (create only, returns `Bool`), `.delete`, `.keys`, `.rows`, `.count`, `.update(t, key, fn)` (retries on conflict), `.swap(t, key, expected, next)` |
-| Effects | `Db.get/put/delete/keys`, `Http.get`, `Http.fetch(origin, path)` (fails after 30 s with no answer), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Http.send(origin, req)` and `Http.sendAuth(origin, req, secret)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB; redirects are answered, not followed) |
+| Effects | `Db.get/put/delete/keys`, `Http.read(origin, req)` (GET or HEAD; `Ok(response)`, or `Err` with an `HttpFailure` such as `TimedOut` after 30 s, or sooner with `Request.withTimeout`), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Http.send(origin, req)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB, as text and `Response.bodyBytes`; redirects are answered, not followed), requests built with `Request.get/post/put/patch/delete/head` and `Request.withJson/withBody/withBytes/withFormField/withQuery/withHeader/withAuth/withTimeout`, and `Origin.parse(url)` for an address known only as the program runs (`Net<public>`: public addresses only) |
 | Traits and data | `Eq.eq`, `Order.compare`, `Hash.hash`, `Show.show`, `List.sort`, `List.contains`, `List.dedup`, `List.max`, `List.min`, `Secret.wrap`, `Secret.pick(s, name)`, `Secret.equals(s, text)`, `Secret.map(s, f)` (effect `Declassify`), `declassify(s, "reason")` and `asPublic(x, "reason")` (effect `Declassify`) |
 
 ### Commands
@@ -2527,4 +2539,4 @@ A handler's clause resumes at most once, so you can't write backtracking search 
 
 These are built and tested on branches but not merged into `main` yet, so a build of `main` doesn't have the commands below. Details may still change before they land.
 
-- **Secrets.** `shadow secret keygen prod` makes the environment's key pair: the public half goes in its record, and the private half goes only to its servers (`SHADOW_ENV_KEY` or `--env-key-file`). `shadow secret set prod <name> --for <origin>` (or `--for signing`) seals a value read from stdin on your own machine, so the store and the Hub only ever hold ciphertext. Code uses a secret without reading it: `Http.fetchAuth(origin, path, "name")` adds it to a request to that origin only, and `Secrets.hmacSha256` signs with it. Sealing is post-quantum (X-Wing: X25519 with ML-KEM-768). Typed settings (`config name: T = default`) that promote and roll back like routes are planned next; until approvals cover secret changes, secrets work only on relaxed environments.
+- **Secrets.** `shadow secret keygen prod` makes the environment's key pair: the public half goes in its record, and the private half goes only to its servers (`SHADOW_ENV_KEY` or `--env-key-file`). `shadow secret set prod <name> --for <origin>` (or `--for signing`) seals a value read from stdin on your own machine, so the store and the Hub only ever hold ciphertext. Code uses a secret without reading it: `Request.withAuth(Auth.bearer(Secrets.get("name")))` adds it to a request to that origin only, and `Secrets.hmac` signs with it. Sealing is post-quantum (X-Wing: X25519 with ML-KEM-768). Typed settings (`config name: T = default`) that promote and roll back like routes are planned next; until approvals cover secret changes, secrets work only on relaxed environments.

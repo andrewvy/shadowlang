@@ -538,7 +538,7 @@ impl Parser {
             let body = self.block()?;
             return Ok(Decl::Test { name, body, pos: t.pos });
         }
-        // `origin stripe = "https://api.stripe.com"`: where Http.fetch may connect.
+        // `origin stripe = "https://api.stripe.com"`: where Http.read and Http.send may connect.
         // The name may be dotted, like every other definition's: `origin hub.site = "http://.."`.
         let mut at = 2;
         while self.peek(1).t == T::Ident && self.is_sym_at(".", at) && self.peek(at + 1).t == T::Ident {

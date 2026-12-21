@@ -87,3 +87,62 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
         }
     })())
 }
+
+/// The tag of a key derived from a secret by `Secrets.deriveHmac`: [algorithm, secret, key prefix, data].
+pub const DERIVED_SECRET: &str = "#derivedSecret";
+
+/// HMAC algorithms `Secrets.hmac` and `Secrets.deriveHmac` take: the `Crypto.hmac` ones, and
+/// `sha1`, which older webhook signatures still use (never for new designs).
+pub fn secrets_hmac(alg: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    if alg == "sha1" {
+        use hmac::{Hmac, Mac};
+        let mut m = <Hmac<sha1::Sha1> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+        m.update(data);
+        return Some(m.finalize().into_bytes().to_vec());
+    }
+    shadow_crypto::hmac(alg, key, data)
+}
+
+/// `Secrets.deriveHmac(alg, key, keyPrefix, data)`: a sealed recipe; its bytes are made only
+/// where a handler uses the key ([secret_bytes]).
+pub fn derive_hmac(a: &[Value]) -> crate::eval::R<Value> {
+    let alg = a.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if secrets_hmac(&alg, b"", b"").is_none() {
+        return crate::eval::fail("runtime", format!("Secrets.deriveHmac: {alg:?} is not an HMAC algorithm (sha1, sha256, sha384, sha512)"));
+    }
+    let key = match a.get(1) {
+        Some(k @ Value::Secret(_)) => k.clone(),
+        _ => return crate::eval::fail("runtime", "Secrets.deriveHmac derives from a Secret"),
+    };
+    let bytes = |i: usize| match a.get(i) {
+        Some(b @ Value::Bytes(_)) => b.clone(),
+        _ => Value::Bytes(std::sync::Arc::new(vec![])),
+    };
+    Ok(Value::Secret(std::sync::Arc::new(Value::ctor(DERIVED_SECRET, vec![Value::text(alg), key, bytes(2), bytes(3)]))))
+}
+
+/// A secret's bytes where a handler uses it: an environment secret through `env` (which checks
+/// what it is for), a derived key by running its recipe, a program's own as it holds it.
+pub fn secret_bytes(v: &Value, env: &dyn Fn(&str) -> Result<Vec<u8>, crate::eval::Error>) -> Result<Vec<u8>, crate::eval::Error> {
+    if let Some(n) = v.env_secret_name() {
+        return env(n);
+    }
+    match v {
+        Value::Secret(x) => match &**x {
+            Value::Ctor(c) if &*c.c == DERIVED_SECRET => {
+                let alg = c.a.first().and_then(|v| v.as_str()).unwrap_or_default();
+                let base = secret_bytes(c.a.get(1).unwrap_or(&Value::Unit), env)?;
+                let raw = |i: usize| match c.a.get(i) {
+                    Some(Value::Bytes(b)) => b.to_vec(),
+                    _ => vec![],
+                };
+                let key = [raw(2), base].concat();
+                secrets_hmac(alg, &key, &raw(3)).ok_or_else(|| crate::eval::rt_error("runtime", format!("{alg:?} is not an HMAC algorithm")))
+            }
+            Value::Text(t) => Ok(t.as_str().as_bytes().to_vec()),
+            Value::Bytes(b) => Ok(b.to_vec()),
+            _ => Err(crate::eval::rt_error("runtime", "this secret holds neither text nor bytes")),
+        },
+        _ => Err(crate::eval::rt_error("runtime", "expected a Secret")),
+    }
+}

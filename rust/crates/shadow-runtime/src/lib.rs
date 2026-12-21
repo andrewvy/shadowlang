@@ -16,6 +16,7 @@ pub mod http;
 pub mod images;
 pub mod jets;
 pub mod net;
+pub mod netguard;
 pub mod objects;
 pub mod plan;
 pub mod platform;

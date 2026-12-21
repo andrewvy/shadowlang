@@ -58,13 +58,13 @@ Effects are the permission system. A function can do only what its type says, a 
 ```shadow
 origin Stripe = "https://api.stripe.com"
 
-fn billing.charge(id: Text): Text / {Http<Stripe>, Log} {
+fn billing.charge(id: Text): Result<Response, HttpFailure> / {Http<Stripe>, Log} {
   Log.info("charging ${id}");
-  Http.fetch(Stripe, "/v1/charges/${id}")
+  Http.read(Stripe, Request.get("/v1/charges/${id}"))
 }
 ```
 
-`Http.fetch` can reach only that origin, and it refuses a path like `//evil.example` that would leave it. An environment grants `Http<https://api.stripe.com>`, not all of `Http`. Storage narrows the same way: `Db<todos>` is one table, and `Objects<uploads/>` is one folder of files.
+`Http.read` can reach only that origin, and it refuses a path like `//evil.example` that would leave it. An environment grants `Http<https://api.stripe.com>`, not all of `Http`. An address known only as the program runs (a webhook a user registered) is `Net<public>`: any public address, never the server's own network. Storage narrows the same way: `Db<todos>` is one table, and `Objects<uploads/>` is one folder of files.
 
 **Changing code never leaves a red build.** Give a function a second parameter, and its callers keep calling the old version by its hash until you update them:
 

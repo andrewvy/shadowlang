@@ -333,11 +333,21 @@ impl EffectHandler for TestHandler {
                 keys.sort_by(|a, b| utf16_cmp(a, b));
                 Value::list(keys.into_iter().map(Value::text).collect())
             }
-            "Http.get" => Value::text(""),
             // Tests hold no real secret: each is a placeholder named for its secret, so a test
             // can check the right key goes to the right place without any value.
             "Secrets.get" => Value::env_secret(&s(0)),
-            "Http.getAuth" => Value::text(""),
+            "Secrets.hmac" => {
+                // Tests hold placeholders: an environment secret's bytes are `<secret name>`.
+                let key = crate::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &|n| Ok(format!("<secret {n}>").into_bytes()))?;
+                let data = match args.get(2) {
+                    Some(Value::Bytes(b)) => b.to_vec(),
+                    _ => vec![],
+                };
+                let alg = s(0);
+                let mac = crate::crypto::secrets_hmac(&alg, &key, &data)
+                    .ok_or_else(|| rt_error("runtime", format!("Secrets.hmac: {alg:?} is not an HMAC algorithm (sha1, sha256, sha384, sha512)")))?;
+                Value::Bytes(Arc::new(mac))
+            }
             "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => {
                 let key = match args.first() {
                     Some(k) if k.env_secret_name().is_some() => format!("<secret {}>", k.env_secret_name().unwrap_or_default()),
@@ -368,9 +378,9 @@ impl EffectHandler for TestHandler {
                 });
                 crate::http::resp(200, vec![("content-type", "application/json".to_string())], &body.to_string(), vec![])
             }
-            // Likewise send: it answers what it would have sent, with the secret as a placeholder
-            // named for it, so a test can check what an API client sends without a server.
-            "Http.send" | "Http.sendAuth" => {
+            // Likewise read and send: they answer what they would have sent, with a secret as a
+            // placeholder named for it, so a test can check what an API client sends without a server.
+            "Http.read" | "Http.send" => {
                 let req = args.get(1).cloned().unwrap_or_default();
                 let field = |k: &str| req.field(k).map(to_wire_value).unwrap_or(serde_json::Value::Null);
                 let mut sent = serde_json::json!({
@@ -381,11 +391,25 @@ impl EffectHandler for TestHandler {
                     "headers": field("headers"),
                     "body": field("body"),
                 });
-                if op == "Http.sendAuth" {
-                    let name = args.get(2).and_then(Value::env_secret_name).map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into());
-                    sent["auth"] = serde_json::Value::String(format!("Bearer {name}"));
+                if let Some(Value::Bytes(b)) = req.field(crate::http::BODY_BYTES) {
+                    sent["bytes"] = serde_json::Value::from(b.len());
                 }
-                crate::http::resp(200, vec![("content-type", "application/json".to_string())], &serde_json::json!({ "send": sent }).to_string(), vec![])
+                if let Some(a) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
+                    sent["auth"] = serde_json::Value::String(crate::http::auth_shown(a));
+                }
+                if let Some(Value::Int(ms)) = req.field("timeout") {
+                    sent["timeout"] = serde_json::Value::from(*ms);
+                }
+                let word = if op == "Http.read" { "read" } else { "send" };
+                Value::ctor(
+                    "Ok",
+                    vec![crate::http::resp(
+                        200,
+                        vec![("content-type", "application/json".to_string())],
+                        &serde_json::json!({ word: sent }).to_string(),
+                        vec![],
+                    )],
+                )
             }
             "Config.get" => config_get(&self.config, args)?,
             "Clock.now" => Value::Int(0),
@@ -467,7 +491,13 @@ impl EffectHandler for TestHandler {
 }
 
 fn to_wire_value(v: &Value) -> serde_json::Value {
-    crate::http::to_wire_json(v, 0).unwrap_or(serde_json::Value::Null)
+    match v {
+        // A request's maps (query, headers): an object of texts.
+        Value::Obj(f) if !f.contains_key("$") => {
+            serde_json::Value::Object(f.iter().map(|(k, x)| (k.to_string(), serde_json::Value::String(x.as_str().unwrap_or_default().to_string()))).collect())
+        }
+        _ => crate::http::to_wire_json(v, 0).unwrap_or(serde_json::Value::Null),
+    }
 }
 
 /// HMAC-SHA256 of `msg` under `key`, as lowercase hex.

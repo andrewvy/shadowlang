@@ -123,11 +123,10 @@ pub struct LiveHandler {
     pub master_key: Option<shadow_runtime::seal::MasterKey>,
     /// Static recipes' outputs from the served versions' evidence (made by promote), by key.
     pub statics: std::sync::RwLock<HashMap<String, serde_json::Value>>,
-    http: reqwest::Client,
     /// The environment's opened secrets, swapped in when its record names new ones.
     pub secrets: std::sync::RwLock<Arc<shadow_deploy::secrets::SecretSet>>,
-    /// For requests that carry a secret: never follows a redirect, so a key can't be carried to
-    /// another origin by one.
+    /// For `Http.read` and `Http.send` to an origin the environment names: never follows a
+    /// redirect, so a key can't be carried to another origin by one.
     http_auth: reqwest::Client,
 }
 
@@ -152,7 +151,6 @@ impl LiveHandler {
             objects: None,
             master_key: None,
             statics: Default::default(),
-            http: reqwest::Client::builder().user_agent("shadowlang").timeout(HTTP_TIMEOUT).build().expect("an HTTP client"),
             secrets: Default::default(),
             http_auth: reqwest::Client::builder()
                 .user_agent("shadowlang")
@@ -163,7 +161,7 @@ impl LiveHandler {
         }
     }
 
-    /// The `Secrets` operations, and `Http.fetchAuth`'s request (`Http.sendAuth`'s is in [LiveHandler::send]). An environment secret's value
+    /// The `Secrets` operations (a request's credentials are in [LiveHandler::send]). An environment secret's value
     /// is used here and only for what it allows; a `Secret` the program holds itself (one it
     /// wrapped or opened with `Seal`) goes wherever the program sends it.
     fn secret_op(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
@@ -192,22 +190,18 @@ impl LiveHandler {
                 }
                 Ok(Value::env_secret(&name))
             }
-            "Http.getAuth" => {
-                // [url, origin, key]: the evaluator checked the path stays on the origin.
-                let (url, origin) = (text(0), text(1));
-                let name = args.get(2).and_then(Value::env_secret_name).map(str::to_string);
-                let value = key_for(args.get(2), &origin)?;
-                let client = self.http_auth.clone();
-                co_await(async move {
-                    let mut auth = reqwest::header::HeaderValue::from_bytes(&[b"Bearer ".as_slice(), &value].concat())
-                        .map_err(|_| "the secret is not a valid header value".to_string())?;
-                    auth.set_sensitive(true);
-                    let r = client.get(&url).header(reqwest::header::AUTHORIZATION, auth).send().await.map_err(|e| e.without_url().to_string())?;
-                    r.text().await.map_err(|e| e.without_url().to_string())
-                })
-                .map(Value::text)
-                // The error never carries the request's headers.
-                .map_err(|e| rt_error("runtime", format!("fetch with secret {} failed: {e}", name.as_deref().unwrap_or("(the program's own)"))))
+            "Secrets.hmac" => {
+                let key = shadow_runtime::crypto::secret_bytes(args.get(1).unwrap_or(&Value::Unit), &|n| {
+                    set.use_for(n, SIGNING).map(<[u8]>::to_vec).map_err(|r| rt_error("denied", r.to_string()))
+                })?;
+                let data = match args.get(2) {
+                    Some(Value::Bytes(b)) => b.to_vec(),
+                    _ => vec![],
+                };
+                let alg = text(0);
+                shadow_runtime::crypto::secrets_hmac(&alg, &key, &data)
+                    .map(|m| Value::Bytes(Arc::new(m)))
+                    .ok_or_else(|| rt_error("runtime", format!("Secrets.hmac: {alg:?} is not an HMAC algorithm (sha1, sha256, sha384, sha512)")))
             }
             "Secrets.hmacSha256" => Ok(Value::text(hmac_sha256_hex(&key_for(args.first(), SIGNING)?, text(1).as_bytes()))),
             "Secrets.matches" => {
@@ -271,18 +265,23 @@ impl LiveHandler {
     }
 }
 
-/// How long an `Http.fetch` waits for the whole answer before it fails (a shorter wait: `Task.timeout`).
+/// How long an `Http.read` or `Http.send` waits for the whole answer before it fails with
+/// `TimedOut` (a shorter wait: `Request.withTimeout`).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 impl LiveHandler {
-    /// `Http.send` and `Http.sendAuth`: [origin, request] and for sendAuth the secret, sent as
-    /// `Authorization: Bearer` only if it is for this origin. A workflow's call carries its key
-    /// as `Idempotency-Key` (unless the program set one), the same when it runs again after a crash.
+    /// `Http.read` and `Http.send`: [origin, request, public only]. The request's credentials
+    /// (`Request.withAuth`) go onto the wire only if the secret is for this origin. A workflow's
+    /// call carries its key as `Idempotency-Key` (unless the program set one), the same when it
+    /// runs again after a crash.
     fn send(&self, op: &str, args: &[Value], key: Option<&str>) -> Result<Value, Error> {
-        let mut f = crate::forward::request_of(&args[..args.len().min(2)]);
+        use crate::forward::WireAuth;
+        let mut f = crate::forward::request_of(args);
         let origin = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let req = args.get(1).cloned().unwrap_or_default();
         let mut auth = None;
-        if op == "Http.sendAuth" {
-            let secret = args.get(2);
+        let mut shown = String::new();
+        if let Some(a) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
+            let secret = a.field("secret");
             let name = secret.and_then(Value::env_secret_name).map(str::to_string);
             let value = match secret {
                 Some(_) if name.is_some() => {
@@ -290,21 +289,38 @@ impl LiveHandler {
                     set.use_for(name.as_deref().unwrap_or_default(), &origin).map(<[u8]>::to_vec).map_err(|r| rt_error("denied", r.to_string()))?
                 }
                 Some(Value::Secret(x)) => x.as_str().unwrap_or_default().as_bytes().to_vec(),
-                _ => return Err(rt_error("runtime", "Http.sendAuth takes a Secret<Text>")),
+                _ => return Err(rt_error("runtime", "Request.withAuth takes an Auth made from a Secret<Text>")),
             };
-            f.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
-            auth = Some((value, name));
+            let field = |k: &str| a.field(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let scheme = field("scheme");
+            if scheme == "bearer" || scheme == "basic" {
+                f.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            }
+            auth = Some(match scheme.as_str() {
+                "bearer" => WireAuth::Header("authorization".into(), [b"Bearer ".as_slice(), &value].concat()),
+                "basic" => {
+                    use base64::Engine;
+                    let both = [field("name").as_bytes(), b":", &value].concat();
+                    WireAuth::Header("authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(both)).into_bytes())
+                }
+                "header" => {
+                    let n = field("name");
+                    f.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&n));
+                    WireAuth::Header(n, value)
+                }
+                _ => WireAuth::Query(field("name"), String::from_utf8_lossy(&value).to_string()),
+            });
+            shown = format!(" with secret {}", name.as_deref().unwrap_or("(the program's own)"));
         }
         if let Some(k) = key
             && !f.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case("idempotency-key"))
         {
             f.headers.push(("idempotency-key".into(), k.to_string()));
         }
-        let client = self.http_auth.clone();
-        let shown = auth.as_ref().map(|(_, n)| format!(" with secret {}", n.as_deref().unwrap_or("(the program's own)"))).unwrap_or_default();
-        co_await(async move { crate::forward::send(&client, f, auth.map(|(v, _)| v)).await })
+        let client = if f.public_only { crate::forward::public_client().clone() } else { self.http_auth.clone() };
+        co_await(async move { crate::forward::send(&client, f, auth).await })
             // The error never carries the request's headers or body.
-            .map_err(|e| rt_error("runtime", format!("{op}{shown} failed: {e}")))
+            .map_err(|e| rt_error("runtime", format!("{op}{shown}: {e}")))
     }
 }
 
@@ -313,7 +329,7 @@ impl EffectHandler for LiveHandler {
         self.sql.is_some()
     }
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
-        if matches!(op, "Http.send" | "Http.sendAuth") {
+        if op == "Http.send" {
             return self.send(op, args, Some(key));
         }
         self.perform(op, args)
@@ -382,29 +398,6 @@ impl EffectHandler for LiveHandler {
                 out.sort_by(|a, b| text_cmp(a, b));
                 Ok(Value::list(out.into_iter().map(Value::text).collect()))
             }
-            "Http.get" => {
-                let client = self.http.clone();
-                let url = text(0);
-                co_await(async move {
-                    let r = client.get(&url).send().await?;
-                    r.text().await
-                })
-                .map(Value::text)
-                .map_err(|e| {
-                    if e.is_timeout() {
-                        rt_error(
-                            "runtime",
-                            format!(
-                                "fetch failed: no answer from {} within {} s (use Task.timeout for a shorter wait)",
-                                e.url().map_or(String::new(), |u| u.origin().ascii_serialization()),
-                                HTTP_TIMEOUT.as_secs()
-                            ),
-                        )
-                    } else {
-                        rt_error("runtime", format!("fetch failed: {e}"))
-                    }
-                })
-            }
             "Http.forward" => {
                 // The evaluator checked the grant for this origin; the request goes as it is.
                 let f = crate::forward::request_of(args);
@@ -414,7 +407,7 @@ impl EffectHandler for LiveHandler {
                     answer
                 }))
             }
-            "Secrets.get" | "Http.getAuth" | "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => self.secret_op(op, args),
+            "Secrets.get" | "Secrets.hmac" | "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => self.secret_op(op, args),
             "Clock.now" => Ok(Value::Int(now_ms())),
             "Config.get" => shadow_runtime::handlers::config_get(&self.config, args),
             "RateLimit.take" => self.limits.take(args, now_ms()),
@@ -579,7 +572,7 @@ impl EffectHandler for LiveHandler {
                 let r = co_await(async move { enqueue(store.as_ref(), &env, &entry).await }).map_err(store_err)?;
                 Ok(if op == "Jobs.enqueueOnce" { Value::Bool(r.is_some()) } else { Value::Unit })
             }
-            "Http.send" | "Http.sendAuth" => self.send(op, args, None),
+            "Http.read" | "Http.send" => self.send(op, args, None),
             "Workflows.start" => {
                 use shadow_runtime::background::{FlowStart, MAX_JOB_ARG, start_flow};
                 let h = match args.first() {

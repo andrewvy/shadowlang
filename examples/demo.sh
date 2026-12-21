@@ -55,7 +55,7 @@ origin hooks = "http://localhost:$PORT"
 fn api.createUser(id: Text, name: Text): Text / {Db, Log, Net<hooks>} {
   Db.put("user:" ++ id, name);
   Log.info("created user " ++ id);
-  Http.send(hooks, Request.new("POST", "/hooks/welcome", "Welcome, " ++ name));
+  Http.send(hooks, Request.post("/hooks/welcome") |> Request.withBody("Welcome, " ++ name));
   "created " ++ id
 }
 SRC

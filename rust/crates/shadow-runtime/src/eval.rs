@@ -64,7 +64,7 @@ pub trait Defs: Send + Sync {
 /// The environment's effect handler: every granted effect call goes through it.
 pub trait EffectHandler: Send + Sync {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error>;
-    /// An effect that can't be undone (`Http.send`, `Http.sendAuth`) with an idempotency key:
+    /// An effect that can't be undone (`Http.send`) with an idempotency key:
     /// the same key twice means the same call, made again after a crash (durable.rs). A handler
     /// passes it on (`Idempotency-Key`), so an API that keeps keys acts once.
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
@@ -199,7 +199,7 @@ pub(crate) type Handlers = Option<Rc<HNode>>;
 pub(crate) enum Wait {
     /// Nothing in particular (a yield to other requests, loading code): it may.
     Free,
-    /// An effect that changes nothing (READ_OPS, Http.fetch): it may.
+    /// An effect that changes nothing (READ_OPS, Http.read): it may.
     Read,
     /// Any other effect: it finishes first, so nothing is cut off halfway.
     Write,
@@ -209,7 +209,7 @@ pub(crate) enum Wait {
 
 /// Whether a branch stopped waiting on this effect could be dropped with nothing cut off halfway.
 pub(crate) fn changes_nothing(op: &str) -> bool {
-    READ_OPS.contains(&op) || op == "Http.fetch" || op == "Http.get"
+    READ_OPS.contains(&op) || op == "Http.read"
 }
 
 /// A branch's stop flag; a branch is stopped when its own or any enclosing branch's is set.
@@ -1016,48 +1016,6 @@ impl Runtime {
                 self.queued.borrow_mut().extend(queued);
                 Ok(result)
             }
-            "Http.fetch" | "Http.fetchAuth" => {
-                // The path cannot change the host: it must be a plain absolute path on the origin.
-                let origin = match args.first() {
-                    Some(Value::Origin(o)) => o.url.clone(),
-                    _ => return fail("runtime", format!("{op} needs an origin")),
-                };
-                if !origin.starts_with("http") {
-                    return fail("runtime", format!("Http.fetch needs an http:// or https:// origin; {origin} is for Net.connect"));
-                }
-                let path = args.get(1).and_then(|p| p.as_str()).unwrap_or_default().to_string();
-                let same_origin =
-                    url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
-                if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
-                    return fail("runtime", format!("Http.fetch path must be an absolute path on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
-                }
-                let url = Value::text(format!("{origin}{path}"));
-                if op == "Http.fetchAuth" {
-                    // The key goes as `Authorization: Bearer`. An environment secret is only its
-                    // name here: the server puts the value into the request, and only if the
-                    // secret is for this origin. The event keeps the secret's name, not a value.
-                    if let Some(g) = &self.granted
-                        && !grant_covers(g.iter(), "Secrets")
-                    {
-                        return Err(Ctl::Err(rt_error_with(
-                            "denied",
-                            format!("effect Secrets is not granted in this environment (called {op})"),
-                            &[("effect", "Secrets"), ("op", op)],
-                        )));
-                    }
-                    let key = args.get(2).cloned().unwrap_or_default();
-                    if !matches!(key, Value::Secret(_)) {
-                        return fail("runtime", "Http.fetchAuth sends a Secret<Text> (Secrets.get(\"name\"))");
-                    }
-                    let shown = Value::text(key.env_secret_name().map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into()));
-                    let result = self.handler.perform("Http.getAuth", &[url.clone(), Value::text(&origin), key])?;
-                    self.record("Http.getAuth", vec![url, shown], result.clone());
-                    return Ok(result);
-                }
-                let result = self.handler.perform("Http.get", std::slice::from_ref(&url))?;
-                self.record("Http.get", vec![url], result.clone());
-                Ok(result)
-            }
             "Net.connect" => {
                 match args.first() {
                     Some(Value::Origin(o)) if o.url.starts_with("tcp://") => {}
@@ -1066,7 +1024,9 @@ impl Runtime {
                     }
                     _ => return fail("runtime", "Net.connect needs an origin"),
                 }
-                let result = self.handler.perform(op, &args)?;
+                // Only a grant naming this origin lets it reach a private address (a database on the internal network).
+                let call = vec![args[0].clone(), Value::Bool(self.public_only(op, &args)?)];
+                let result = self.handler.perform(op, &call)?;
                 self.record(op, args, result.clone());
                 Ok(result)
             }
@@ -1084,66 +1044,55 @@ impl Runtime {
             }
             "Http.forward" => {
                 // The request as it is, to the same path on the origin: the handler gets the origin's URL.
-                let origin = match args.first() {
-                    Some(Value::Origin(o)) => o.url.clone(),
-                    _ => return fail("runtime", "Http.forward needs an origin"),
-                };
-                if !origin.starts_with("http") {
-                    return fail("runtime", format!("Http.forward needs an http:// or https:// origin; {origin} is for Net.connect"));
-                }
+                let origin = http_origin(op, args.first())?;
                 let req = args.get(1).cloned().unwrap_or_default();
                 let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
                 if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '\\' || js_space(c)) {
                     return fail("runtime", format!("Http.forward forwards a request whose path is absolute, such as \"/docs\" (got {})", quote(&path)));
                 }
-                let call = vec![Value::text(&origin), req];
+                let call = vec![Value::text(&origin), req, Value::Bool(self.public_only(op, &args)?)];
                 let result = self.handler.perform("Http.forward", &call)?;
                 // The event keeps where it went and how it answered, not the request's headers (cookies, tokens).
                 self.record("Http.forward", vec![Value::text(format!("{origin}{path}"))], result.field("status").cloned().unwrap_or_default());
                 Ok(result)
             }
-            "Http.send" | "Http.sendAuth" => {
-                // A request that changes something elsewhere, to a path on the origin: the
-                // handler gets the origin's URL and the request, and for sendAuth the secret.
-                let origin = match args.first() {
-                    Some(Value::Origin(o)) => o.url.clone(),
-                    _ => return fail("runtime", format!("{op} needs an origin")),
-                };
-                if !origin.starts_with("http") {
-                    return fail("runtime", format!("{op} needs an http:// or https:// origin; {origin} is for Net.connect"));
-                }
+            "Http.read" | "Http.send" => {
+                // A request to a path on the origin: the handler gets the origin's URL, the request
+                // (with its credentials, if any) and whether only public addresses may be reached.
+                let origin = http_origin(op, args.first())?;
                 let req = args.get(1).cloned().unwrap_or_default();
+                let method = req.field("method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+                if op == "Http.read" && method != "GET" && method != "HEAD" {
+                    return fail(
+                        "runtime",
+                        format!("Http.read sends GET or HEAD, which change nothing elsewhere; a {method} request goes through Http.send, which performs Net"),
+                    );
+                }
                 let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
                 let same_origin =
                     url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
                 if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
                     return fail("runtime", format!("{op} sends a request whose path is absolute on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
                 }
-                let mut call = vec![Value::text(&origin), req];
-                let mut shown = vec![Value::text(format!("{origin}{path}"))];
-                if op == "Http.sendAuth" {
-                    if let Some(g) = &self.granted
-                        && !grant_covers(g.iter(), "Secrets")
-                    {
-                        return Err(Ctl::Err(rt_error_with(
-                            "denied",
-                            format!("effect Secrets is not granted in this environment (called {op})"),
-                            &[("effect", "Secrets"), ("op", op)],
-                        )));
-                    }
-                    let secret = args.get(2).cloned().unwrap_or_default();
-                    if !matches!(secret, Value::Secret(_)) {
-                        return fail("runtime", "Http.sendAuth sends a Secret<Text> (Secrets.get(\"name\"))");
-                    }
-                    shown.push(Value::text(secret.env_secret_name().map(|n| format!("<secret {n}>")).unwrap_or_else(|| "<secret>".into())));
-                    call.push(secret);
+                let mut shown = vec![Value::text(format!("{method} {origin}{path}"))];
+                if let Some(auth) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
+                    // Credentials from a secret: the server puts the value onto the wire, and only if
+                    // the secret is for this origin. The event keeps the secret's name, not a value.
+                    self.require_granted("Secrets", op)?;
+                    shown.push(Value::text(crate::http::auth_shown(auth)));
                 }
+                let call = vec![Value::text(&origin), req, Value::Bool(self.public_only(op, &args)?)];
                 let result = match key {
-                    Some(k) => self.handler.perform_keyed(op, &call, k)?,
-                    None => self.handler.perform(op, &call)?,
+                    Some(k) if op == "Http.send" => self.handler.perform_keyed(op, &call, k)?,
+                    _ => self.handler.perform(op, &call)?,
                 };
                 // The event keeps where it went and how it answered, not the request's headers or body.
-                self.record(op, shown, result.field("status").cloned().unwrap_or_default());
+                let answered = match &result {
+                    Value::Ctor(c) if &*c.c == "Ok" => c.a.first().and_then(|r| r.field("status").cloned()).unwrap_or_default(),
+                    Value::Ctor(c) => c.a.first().map(|f| Value::text(crate::http::failure_shown(f))).unwrap_or_default(),
+                    other => other.clone(),
+                };
+                self.record(op, shown, answered);
                 Ok(result)
             }
             "Derive.get" => {
@@ -1297,8 +1246,8 @@ impl Runtime {
         Ok(self.handler.perform("Derive.keep", &[key, out])?)
     }
 
-    /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.fetch and Http.forward,
-    /// Net<origin> for Http.send and Net.connect.
+    /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.read,
+    /// Net<origin> for Http.send, Http.forward and Net.connect.
     fn effect_atom(&self, op: &str, args: &[Value]) -> R<String> {
         let effect = effect_of_op(op);
         if (op.starts_with("Table.") || op == "Db.read")
@@ -1309,7 +1258,7 @@ impl Runtime {
                 return Ok(format!("{effect}<{}>", t.name));
             }
         }
-        if (op == "Http.fetch" || op == "Http.fetchAuth" || op == "Http.forward" || op == "Http.send" || op == "Http.sendAuth" || op == "Net.connect")
+        if (op == "Http.read" || op == "Http.forward" || op == "Http.send" || op == "Net.connect")
             && let Some(Value::Origin(o)) = args.first()
         {
             return Ok(format!("{effect}<{}>", o.url));
@@ -1325,6 +1274,15 @@ impl Runtime {
             return Ok(t);
         }
         Ok(effect)
+    }
+
+    /// Whether a call on an origin may reach only addresses on the public internet: so when the
+    /// environment grants no more than a bare `Http`/`Net` or `<public>` (never in a run with no
+    /// environment, such as a test or `shadow run`).
+    fn public_only(&self, op: &str, args: &[Value]) -> R<bool> {
+        let Some(g) = &self.granted else { return Ok(false) };
+        let atom = self.effect_atom(op, args)?;
+        Ok(shadow_lang::core::public_only(g.iter(), &atom))
     }
 
     /// The grant each change of a Db.write needs: Db<table>.
@@ -2121,4 +2079,13 @@ fn core_changes(list: &Value) -> Result<Vec<Value>, String> {
         out.push(Value::list(vec![t, key, expect, then]));
     }
     Ok(out)
+}
+
+/// The URL of the http(s) origin an Http call names.
+fn http_origin(op: &str, a: Option<&Value>) -> R<String> {
+    match a {
+        Some(Value::Origin(o)) if o.url.starts_with("http") => Ok(o.url.clone()),
+        Some(Value::Origin(o)) => fail("runtime", format!("{op} needs an http:// or https:// origin; {} is for Net.connect", o.url)),
+        _ => fail("runtime", format!("{op} needs an origin")),
+    }
 }

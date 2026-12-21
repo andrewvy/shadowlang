@@ -20,7 +20,12 @@ effect Count {
   fn tick(): Int
 }
 
-fn t.get(ms: Int): Text / {Http<t.Site>} { Http.fetch(t.Site, "/sleep/" ++ Int.toText(ms)) }
+fn t.get(ms: Int): Text / {Http<t.Site>} {
+  match Http.read(t.Site, Request.get("/sleep/" ++ Int.toText(ms))) {
+    Ok(r) => Response.body(r),
+    Err(_) => "failed",
+  }
+}
 fn t.put(k: Text, v: Text): Text / {Db} { Db.put(k, v); v }
 
 fn t.all(): List<Text> / {Http<t.Site>} { Task.all([fn() => t.get(100), fn() => t.get(100), fn() => t.get(100)]) }
@@ -89,7 +94,7 @@ fn t.many(): List<Option<Text>> / {Db<t.notes>} {
 }
 "#;
 
-/// The test handler, with `Http.get` of `/sleep/<ms>` answering after that long and a `Db.put`
+/// The test handler, with `Http.read` of `/sleep/<ms>` answering after that long and a `Db.put`
 /// of the key "slow" taking 150 ms. Counts the reads waiting at once.
 struct Slow {
     inner: TestHandler,
@@ -102,14 +107,15 @@ impl EffectHandler for Slow {
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         let s = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         match op {
-            "Http.get" => {
-                let ms: u64 = s(0).rsplit('/').next().unwrap().parse().unwrap();
+            "Http.read" => {
+                let path = args.get(1).and_then(|r| r.field("path")).and_then(|p| p.as_str()).unwrap_or_default().to_string();
+                let ms: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
                 let now = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
                 self.most.fetch_max(now, Ordering::SeqCst);
                 co::co_await(tokio::time::sleep(Duration::from_millis(ms)));
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
                 self.log.lock().unwrap().push(format!("got {ms}"));
-                Ok(Value::text(format!("slept {ms}")))
+                Ok(Value::ctor("Ok", vec![shadow_runtime::http::resp(200, vec![], &format!("slept {ms}"), vec![])]))
             }
             "Db.put" if s(0) == "slow" => {
                 co::co_await(tokio::time::sleep(Duration::from_millis(150)));

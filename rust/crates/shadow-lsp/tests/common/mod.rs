@@ -44,7 +44,10 @@ fn notes.show(id: Text): Text / {Db} {
 origin stripe = "https://api.stripe.com"
 
 fn billing.charge(who: Text, cents: Int): Text / {Net} {
-  Response.body(Http.send(stripe, Request.new("POST", "/v1/charges", "customer=" ++ who ++ "&amount=" ++ Int.toText(cents))))
+  match Http.send(stripe, Request.post("/v1/charges") |> Request.withBody("customer=" ++ who ++ "&amount=" ++ Int.toText(cents))) {
+    Ok(r) => Response.body(r),
+    Err(_) => "failed",
+  }
 }
 
 fn shop.checkout(who: Text): Text / {Net, Log} {

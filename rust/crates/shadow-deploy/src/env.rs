@@ -175,7 +175,7 @@ fn check_grant(g: &str) -> Result<()> {
     if base == "Db" && ident(ix) {
         return Ok(());
     }
-    if (base == "Http" || base == "Net") && normalize_origin(ix).as_deref() == Some(ix) {
+    if (base == "Http" || base == "Net") && (ix == shadow_lang::core::PUBLIC || normalize_origin(ix).as_deref() == Some(ix)) {
         return Ok(());
     }
     if base == "Objects" && shadow_lang::core::object_prefix_ok(ix) {
@@ -184,7 +184,7 @@ fn check_grant(g: &str) -> Result<()> {
     Err(Box::new(ShadowError::new(
         "config",
         format!(
-            "'{g}' is not a grant: narrow Db to a table (Db<links>), Http or Net to an origin (Net<https://api.example.com>) or Objects to a key prefix ending in / (Objects<uploads/>)"
+            "'{g}' is not a grant: narrow Db to a table (Db<links>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
         ),
         None,
         Map::new(),
