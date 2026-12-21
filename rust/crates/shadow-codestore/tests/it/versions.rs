@@ -49,6 +49,10 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
         envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
         v.push(ns);
     }
+    // Newest code first, wherever the environment goes from here.
+    let order = json!([v[3], v[2], v[1], v[0]]);
+    let shown = async || api(&svc.url, &token, "GET", "/v1/deploy/envs?env=prod", None).await.1["envs"][0]["order"].clone();
+    assert_eq!(shown().await, order);
     let v4_entries = envs.get("prod").await.unwrap().unwrap().0.entries;
     assert_eq!(envs.forward_version("prod", None).await.unwrap_err().message(), "prod was not rolled back, so there is no version to go forward to");
 
@@ -58,6 +62,7 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
     assert_eq!(back.approvals.as_ref().map(Vec::len), Some(1), "v2's approval came back with it");
     let (_, seen) = api(&svc.url, &token, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(seen["envs"][0]["rolledBack"], json!([v[3], v[2]]), "the one left last comes first: {seen}");
+    assert_eq!(seen["envs"][0]["order"], order);
 
     // Versions it can't go back to, and why.
     let e = envs.rollback("prod", Some(&v[3]), "agent:claude", None).await.unwrap_err();
@@ -75,10 +80,12 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
     assert_eq!((forward.ns.as_ref(), &forward.entries), (Some(&v[3]), &v4_entries));
     // v3, which it skipped, can still be gone to; v2 is back in the rollback window.
     assert_eq!((&forward.history, &forward.rolled_back), (&v[..2].to_vec(), &vec![v[2].clone()]));
+    assert_eq!(shown().await, order, "v3 was skipped, and keeps its place");
 
     // One at a time, back and forward undo each other: the version left last is the next forward.
     for want in [&v[1], &v[0]] {
         assert_eq!(envs.rollback("prod", None, "agent:claude", None).await.unwrap().ns.as_ref(), Some(want));
+        assert_eq!(shown().await, order);
     }
     let end = envs.get("prod").await.unwrap().unwrap().0;
     assert_eq!((&end.history, &end.rolled_back), (&vec![], &vec![v[2].clone(), v[3].clone(), v[1].clone()]));
