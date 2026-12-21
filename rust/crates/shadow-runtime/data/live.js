@@ -45,7 +45,8 @@ if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet
 const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
 const then=attr("live-then");if(!then){location.reload();return}
 let data={};try{data=JSON.parse(text)||{}}catch(x){}
-const u=same(then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(data[k]==null?"":String(data[k]))));
+const val=k=>data[k]==null?"":String(data[k]),whole=/^\{(\w+)\}$/.exec(then);
+const u=same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k))));
 if(u)location.assign(u);else location.reload()}
 catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false)}});
 function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
