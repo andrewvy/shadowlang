@@ -47,10 +47,12 @@ pub fn pg.quote(name: Text): Text { "\"" ++ Text.join(Text.split(name, "\""), "\
 
 pub fn pg.names(cols: List<Text>): Text { Text.join(List.map(cols, fn(c) => pg.quote(c)), ", ") }
 
+// Text columns are in code point order, the order pg.col compares in, so an index on one (a
+// table's key has one) also finds a range.
 pub fn pg.typeOf(k: pg.Kind): Text {
   match k {
     KInt => "BIGINT",
-    KText => "TEXT",
+    KText => "TEXT COLLATE \"C\"",
     KBool => "BOOLEAN",
     KBytes => "BYTEA",
     KJson => "JSONB",
@@ -76,11 +78,22 @@ pub fn pg.param(v: pg.V, ps: List<Option<Text>>): pg.Part {
   pg.Part { params: all, text: "$" ++ Int.toText(List.length(all)) }
 }
 
-// A column in comparisons and ORDER BY: text by code point, whatever the database's collation.
+// A column in ranges and ORDER BY: text by code point, whatever the database's collation.
 pub fn pg.col(c: Text, k: pg.Kind): Text {
   match k {
     KText => pg.quote(c) ++ " COLLATE \"C\"",
     _ => pg.quote(c),
+  }
+}
+
+// A column compared by `op`. Equal means the same bytes in every collation a database can
+// default to, so = and <> name none: Postgres uses an index only for its own collation, and
+// tables made before pg.typeOf said "C" are indexed in the database's.
+pub fn pg.side(c: Text, k: pg.Kind, op: pg.Op): Text {
+  match op {
+    OpEq => pg.quote(c),
+    OpNe => pg.quote(c),
+    _ => pg.col(c, k),
   }
 }
 
@@ -114,7 +127,7 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
     EFalse => pg.Part { params: ps, text: "FALSE" },
     ECmp(c, k, op, v) => {
       let p = pg.param(v, ps);
-      pg.Part { params: p.params, text: pg.col(c, k) ++ " " ++ pg.sym(op) ++ " " ++ p.text }
+      pg.Part { params: p.params, text: pg.side(c, k, op) ++ " " ++ pg.sym(op) ++ " " ++ p.text }
     },
     EIsNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NULL" },
     ENotNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NOT NULL" },
