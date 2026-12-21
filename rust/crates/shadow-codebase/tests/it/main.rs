@@ -5,6 +5,7 @@
 mod cache;
 mod changes;
 mod docs;
+mod effects;
 mod history;
 mod language;
 mod packed;
