@@ -25,6 +25,7 @@ pub mod resources;
 pub mod router;
 pub mod schedule;
 pub mod seal;
+pub mod sse;
 mod structural;
 pub mod tablecheck;
 pub mod tables;

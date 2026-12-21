@@ -128,7 +128,18 @@ pub struct LiveHandler {
     /// For `Http.read` and `Http.send` to an origin the environment names: never follows a
     /// redirect, so a key can't be carried to another origin by one.
     http_auth: reqwest::Client,
+    /// The same with no limit on the whole exchange, for answers read as they stream.
+    http_stream: reqwest::Client,
+    /// Answers read as they stream (`Http.readStream`, `Http.sendStream`), by id, with how long
+    /// each wait for a part may take.
+    open: Mutex<HashMap<i64, OpenAnswer>>,
+    next_open: std::sync::atomic::AtomicI64,
 }
+
+type OpenAnswer = Arc<tokio::sync::Mutex<(reqwest::Response, std::time::Duration)>>;
+
+/// Streamed answers the server holds open at once, across requests.
+pub const MAX_OPEN_ANSWERS: usize = 256;
 
 fn store_err(e: impl std::fmt::Display) -> Error {
     rt_error("store", e.to_string())
@@ -158,6 +169,14 @@ impl LiveHandler {
                 .timeout(HTTP_TIMEOUT)
                 .build()
                 .expect("an HTTP client"),
+            http_stream: reqwest::Client::builder()
+                .user_agent("shadowlang")
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("an HTTP client"),
+            open: Default::default(),
+            next_open: std::sync::atomic::AtomicI64::new(1),
         }
     }
 
@@ -274,6 +293,51 @@ impl LiveHandler {
     /// call carries its key as `Idempotency-Key` (unless the program set one), the same when it
     /// runs again after a crash.
     fn send(&self, op: &str, args: &[Value], key: Option<&str>) -> Result<Value, Error> {
+        let (f, auth, shown) = self.outgoing(args, key)?;
+        let client = if f.public_only { crate::forward::public_client().clone() } else { self.http_auth.clone() };
+        co_await(async move { crate::forward::send(&client, f, auth).await })
+            // The error never carries the request's headers or body.
+            .map_err(|e| rt_error("runtime", format!("{op}{shown}: {e}")))
+    }
+
+    /// `Http.open`: send the request of a `Http.readStream` or `Http.sendStream` and hold its
+    /// answer open; `Http.next` reads the next part, `Http.close` lets it go.
+    fn open_answer(&self, args: &[Value]) -> Result<Value, Error> {
+        let op = if args.get(3).and_then(|v| v.as_str()) == Some("read") { "Http.readStream" } else { "Http.sendStream" };
+        if self.open.lock().unwrap().len() >= MAX_OPEN_ANSWERS {
+            return Err(rt_error("runtime", format!("{op}: {MAX_OPEN_ANSWERS} streamed answers are open already")));
+        }
+        let (f, auth, shown) = self.outgoing(args, None)?;
+        let wait = f.timeout.unwrap_or(HTTP_TIMEOUT);
+        let client = if f.public_only { crate::forward::public_client().clone() } else { self.http_stream.clone() };
+        let opened = co_await(async move { crate::forward::open(&client, f, auth).await }).map_err(|e| rt_error("runtime", format!("{op}{shown}: {e}")))?;
+        let (up, head) = match opened {
+            Ok(x) => x,
+            Err(failed) => return Ok(failed),
+        };
+        let id = self.next_open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.open.lock().unwrap().insert(id, Arc::new(tokio::sync::Mutex::new((up, wait))));
+        let mut out = shadow_runtime::value::Fields::new();
+        out.insert("response".into(), head);
+        out.insert("stream".into(), Value::Int(id));
+        Ok(Value::ctor("Ok", vec![Value::obj(out)]))
+    }
+
+    fn next_part(&self, args: &[Value]) -> Result<Value, Error> {
+        let id = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+        let Some(a) = self.open.lock().unwrap().get(&id).cloned() else {
+            return Err(rt_error("runtime", "the streamed answer is closed"));
+        };
+        Ok(co_await(async move {
+            let mut g = a.lock().await;
+            let wait = g.1;
+            crate::forward::next(&mut g.0, wait).await
+        }))
+    }
+
+    /// The request as it goes out, with credentials from the environment's secrets, and how an
+    /// error names the secret.
+    fn outgoing(&self, args: &[Value], key: Option<&str>) -> Result<(crate::forward::Forward, Option<crate::forward::WireAuth>, String), Error> {
         use crate::forward::WireAuth;
         let mut f = crate::forward::request_of(args);
         let origin = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -317,10 +381,7 @@ impl LiveHandler {
         {
             f.headers.push(("idempotency-key".into(), k.to_string()));
         }
-        let client = if f.public_only { crate::forward::public_client().clone() } else { self.http_auth.clone() };
-        co_await(async move { crate::forward::send(&client, f, auth).await })
-            // The error never carries the request's headers or body.
-            .map_err(|e| rt_error("runtime", format!("{op}{shown}: {e}")))
+        Ok((f, auth, shown))
     }
 }
 
@@ -573,6 +634,13 @@ impl EffectHandler for LiveHandler {
                 Ok(if op == "Jobs.enqueueOnce" { Value::Bool(r.is_some()) } else { Value::Unit })
             }
             "Http.read" | "Http.send" => self.send(op, args, None),
+            "Http.open" => self.open_answer(args),
+            "Http.next" => self.next_part(args),
+            "Http.close" => {
+                let id = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+                self.open.lock().unwrap().remove(&id);
+                Ok(Value::Unit)
+            }
             "Workflows.start" => {
                 use shadow_runtime::background::{FlowStart, MAX_JOB_ARG, start_flow};
                 let h = match args.first() {

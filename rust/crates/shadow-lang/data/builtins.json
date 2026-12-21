@@ -1421,6 +1421,97 @@
     "name": "Auth",
     "opaque": []
    }
+  ],
+  [
+   "Step",
+   {
+    "kind": "type",
+    "name": "Step",
+    "params": [
+     "s"
+    ],
+    "variants": [
+     [
+      "Continue",
+      [
+       {
+        "t": "param",
+        "i": 0
+       }
+      ]
+     ],
+     [
+      "Stop",
+      [
+       {
+        "t": "param",
+        "i": 0
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
+   "ServerEvent",
+   {
+    "kind": "type",
+    "name": "ServerEvent",
+    "record": [
+     [
+      "event",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "data",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "id",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "EventDecoder",
+   {
+    "kind": "type",
+    "name": "EventDecoder",
+    "opaque": []
+   }
+  ],
+  [
+   "DecodedEvents",
+   {
+    "kind": "type",
+    "name": "DecodedEvents",
+    "record": [
+     [
+      "decoder",
+      {
+       "t": "named",
+       "h": "EventDecoder"
+      }
+     ],
+     [
+      "events",
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "ServerEvent"
+       }
+      }
+     ]
+    ]
+   }
   ]
  ],
  "builtins": [
@@ -10588,6 +10679,301 @@
      "eff": []
     }
    }
+  ],
+  [
+   "Response.stream",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "Unit"
+       },
+       "eff": [
+        "Stream",
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Stream.write",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Stream"
+     ]
+    }
+   }
+  ],
+  [
+   "Stream.writeBytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Stream"
+     ]
+    }
+   }
+  ],
+  [
+   "Stream.event",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Stream"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.readStream",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Response"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "s"
+        },
+        {
+         "t": "named",
+         "h": "Bytes"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "s"
+       },
+       {
+        "t": "named",
+        "h": "HttpFailure"
+       }
+      ]
+     },
+     "eff": [
+      "Http",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.sendStream",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Response"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "s"
+        },
+        {
+         "t": "named",
+         "h": "Bytes"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Step",
+        "args": [
+         {
+          "t": "gen",
+          "n": "s"
+         }
+        ]
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "s"
+       },
+       {
+        "t": "named",
+        "h": "HttpFailure"
+       }
+      ]
+     },
+     "eff": [
+      "Net",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "EventDecoder.new",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "named",
+      "h": "EventDecoder"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "EventDecoder.feed",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "EventDecoder"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "DecodedEvents"
+     },
+     "eff": []
+    }
+   }
   ]
  ],
  "effects": [
@@ -10722,6 +11108,13 @@
    {
     "reversible": false,
     "doc": "read the value inside a Secret (cannot be taken back once seen)"
+   }
+  ],
+  [
+   "Stream",
+   {
+    "reversible": true,
+    "doc": "write the body of a streamed answer (Stream.write, Stream.event); only Response.stream has it: no environment can grant it"
    }
   ]
  ],

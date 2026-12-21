@@ -893,6 +893,10 @@ fn evaluate(j: Job) -> EvalOut {
             EvalOut::Done(plain(426, "this route answers WebSocket connections\n", hs))
         }
         Some(StreamSpec::Events { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers server-sent events, not WebSockets\n", base)),
+        Some(StreamSpec::Body { .. }) if j.upgrade => EvalOut::Done(plain(400, "this route answers a streamed body, not WebSockets\n", base)),
+        Some(StreamSpec::Body { body, .. }) => {
+            EvalOut::Done(Outcome::Stream { spec: StreamSpec::Body { status: r.status, body }, headers, rec, route: j.m.route.clone() })
+        }
         Some(spec) => EvalOut::Done(Outcome::Stream { spec, headers, rec, route: j.m.route.clone() }),
         None if j.upgrade => EvalOut::Done(plain(400, "this route does not answer WebSocket connections\n", base)),
         None => match (r.file, r.passthrough.and_then(|id| st.handler.streams.take(&id))) {
@@ -1286,6 +1290,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
         }
         Ok(Outcome::Body { status, headers, body }) => Ok(response(status, &cookies(headers), body)),
         Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => Ok(serve_events(&st, topics, named, cookies(headers), last_event)),
+        Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route }) => Ok(serve_body(&st, status, body, cookies(headers), rec, route)),
         Ok(Outcome::Stream { .. }) => Ok(text_response(500, "internal error\n")),
         Err(e) => {
             (st.log)(&format!("{}: {e}", st.env));
@@ -1474,6 +1479,44 @@ fn serve_events(st: &Arc<State>, topics: Vec<String>, named: bool, headers: Vec<
     response(200, &hs, BodyExt::boxed(StreamBody::new(stream)))
 }
 
+/// A body the program writes as it goes (Response.stream). The status and headers go out at
+/// once; the body runs in its own coroutine on an evaluation thread, and each part it writes
+/// waits until the client has room for it. When the client goes away (or the server stops), the
+/// body's next write fails and it stops there.
+fn serve_body(st: &Arc<State>, status: u16, body: Value, headers: Vec<(String, String)>, rec: Arc<EnvRecord>, route: String) -> Response<Body> {
+    let Some(guard) = open_one(st) else { return text_response(503, "too many open streams\n") };
+    let (tx, rx) = mpsc::channel::<Bytes>(16);
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let st3 = st2.clone();
+        let stop = st2.stop.subscribe();
+        let r = st2
+            .pool
+            .run(move || {
+                let sink: shadow_runtime::eval::Sink = Arc::new(move |part: Vec<u8>| {
+                    let (tx, mut stop) = (tx.clone(), stop.clone());
+                    co_await(async move {
+                        tokio::select! {
+                            r = tx.send(Bytes::from(part)) => r.map_err(|_| "the client went away".to_string()),
+                            _ = stopped(&mut stop) => Err("the server is stopping".to_string()),
+                        }
+                    })
+                });
+                runtime(&st3, st3.handler.clone(), &rec).run_stream_body(&body, sink)
+            })
+            .await;
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if e.code == shadow_runtime::eval::CLIENT_GONE => {}
+            Ok(Err(e)) => (st2.log)(&format!("{} {route} streamed body failed (error {}): {}", st2.env, error_id(), e.text)),
+            Err(e) => (st2.log)(&format!("{} {route} streamed body failed: {e}", st2.env)),
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
+    response(status, &headers, BodyExt::boxed(StreamBody::new(stream)))
+}
+
 fn same_origin(origin: &str, host: Option<&str>) -> bool {
     let Ok(u) = url::Url::parse(origin) else { return false };
     let Some(hn) = u.host_str() else { return false };
@@ -1524,7 +1567,7 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
         match spec {
             StreamSpec::Live(spec) => serve_live(st2, ws, spec, rec, route, Req { method, uri, headers, body: None, client_ip }).await,
             StreamSpec::Socket { topics, on_open, on_message, binary } => serve_socket(st2, ws, topics, on_open, on_message, binary, rec, route).await,
-            StreamSpec::Events { .. } => {}
+            StreamSpec::Events { .. } | StreamSpec::Body { .. } => {}
         }
     });
     let mut r = response(101, &hs, full(Bytes::new()));

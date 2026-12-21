@@ -279,7 +279,9 @@ impl WithoutUrl for reqwest::Error {
 /// credentials if it has any, and the answer read whole as a Response value (`Ok`), so a
 /// workflow's journal can keep it; `Err` with an `HttpFailure` when no answer came or it was
 /// larger than [MAX_WHOLE]. The outer error is a bug in the program (a header that can't be sent).
-pub async fn send(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) -> Result<Value, String> {
+/// The request as it goes on the wire, with its credentials; a failure (`Blocked`) when it may
+/// not go to that address.
+fn prepare(client: &reqwest::Client, f: &Forward, auth: Option<WireAuth>) -> Result<Result<reqwest::RequestBuilder, Value>, String> {
     use shadow_runtime::http::failure;
     let method = reqwest::Method::from_bytes(f.method.as_bytes()).map_err(|_| format!("{:?} is not a method", f.method))?;
     let mut headers = reqwest::header::HeaderMap::new();
@@ -306,23 +308,37 @@ pub async fn send(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) 
     if f.public_only
         && let Err(why) = check_public(&url)
     {
-        return Ok(failure("Blocked", Some(Value::text(why))));
+        return Ok(Err(failure("Blocked", Some(Value::text(why)))));
     }
-    let mut b = client.request(method.clone(), &url).headers(headers).timeout(f.timeout.unwrap_or(crate::handler::HTTP_TIMEOUT));
+    let mut b = client.request(method.clone(), &url).headers(headers);
     if f.has_body() || !(method == reqwest::Method::GET || method == reqwest::Method::HEAD) {
         b = b.body(f.body());
     }
-    let up = match b.send().await {
-        Ok(r) => r,
-        Err(e) => return Ok(failure_of(&e)),
-    };
-    let status = up.status().as_u16() as i64;
+    Ok(Ok(b))
+}
+
+/// An answer's status and headers (hop-by-hop headers left out).
+fn head_of(up: &reqwest::Response) -> (i64, Vec<(String, String)>) {
     let mut hs: Vec<(String, String)> = vec![];
     for (k, v) in up.headers() {
         if !hop(k.as_str()) {
             hs.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).to_string()));
         }
     }
+    (up.status().as_u16() as i64, hs)
+}
+
+pub async fn send(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) -> Result<Value, String> {
+    use shadow_runtime::http::failure;
+    let b = match prepare(client, &f, auth)? {
+        Ok(b) => b.timeout(f.timeout.unwrap_or(crate::handler::HTTP_TIMEOUT)),
+        Err(blocked) => return Ok(blocked),
+    };
+    let up = match b.send().await {
+        Ok(r) => r,
+        Err(e) => return Ok(failure_of(&e)),
+    };
+    let (status, hs) = head_of(&up);
     if up.content_length().is_some_and(|n| n > MAX_WHOLE) {
         return Ok(failure("TooLarge", Some(Value::Int(MAX_WHOLE as i64))));
     }
@@ -343,4 +359,34 @@ pub async fn send(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) 
     let text = String::from_utf8_lossy(&body).to_string();
     let bytes = Value::Bytes(std::sync::Arc::new(body));
     Ok(Value::ctor("Ok", vec![shadow_runtime::http::resp(status, hs_ref(&hs), &text, vec![(shadow_runtime::http::BODY_BYTES, bytes)])]))
+}
+
+/// Send a request and wait only for the answer's status and headers (`Http.readStream`,
+/// `Http.sendStream`): the body is read part by part after. The request's timeout bounds the
+/// wait for the head here, and each wait for a part of the body (`next`); none bounds the whole.
+pub async fn open(client: &reqwest::Client, f: Forward, auth: Option<WireAuth>) -> Result<Result<(reqwest::Response, Value), Value>, String> {
+    use shadow_runtime::http::failure;
+    let wait = f.timeout.unwrap_or(crate::handler::HTTP_TIMEOUT);
+    let b = match prepare(client, &f, auth)? {
+        Ok(b) => b,
+        Err(blocked) => return Ok(Err(blocked)),
+    };
+    let up = match tokio::time::timeout(wait, b.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Ok(Err(failure_of(&e))),
+        Err(_) => return Ok(Err(failure("TimedOut", None))),
+    };
+    let (status, hs) = head_of(&up);
+    Ok(Ok((up, shadow_runtime::http::resp(status, hs_ref(&hs), "", vec![]))))
+}
+
+/// The next part of an open answer's body: Bytes, Unit at its end, or a failure (`Err(..)`).
+pub async fn next(up: &mut reqwest::Response, wait: Duration) -> Value {
+    use shadow_runtime::http::failure;
+    match tokio::time::timeout(wait, up.chunk()).await {
+        Ok(Ok(Some(c))) => Value::Bytes(std::sync::Arc::new(c.to_vec())),
+        Ok(Ok(None)) => Value::Unit,
+        Ok(Err(e)) => failure_of(&e),
+        Err(_) => failure("TimedOut", None),
+    }
 }

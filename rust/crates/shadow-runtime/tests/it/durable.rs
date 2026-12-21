@@ -44,6 +44,9 @@ fn w.flaky(): Text / {Db} {
 }
 
 fn w.race(): Text / {Db} { Task.race([fn() => "x"]) }
+fn w.stream(): Result<Int, HttpFailure> / {Net<mail>} {
+  Http.sendStream(mail, Request.post("/v1/send"), fn(r: Response) => Continue(0), fn(n: Int, p: Bytes) => Continue(n + 1))
+}
 fn w.notInAWorkflow(): Unit / {Durable} { Durable.sleep(5) }
 "#;
 
@@ -272,6 +275,9 @@ fn what_a_workflow_cannot_do() {
     let (h, j) = (counting(&f), Arc::new(Mem::default()));
     let Out::Failed(e) = run(&f, &h, &j, "w.race", vec![]) else { panic!("race should be refused") };
     assert!(e.contains("Task.race can't run in a workflow"), "{e}");
+    // A stream can't be read again from the journal.
+    let Out::Failed(e) = run(&f, &h, &j, "w.stream", vec![]) else { panic!("a stream should be refused") };
+    assert!(e.contains("Http.sendStream can't run in a workflow"), "{e}");
 
     // Code that changed under its journal is caught, not replayed wrongly.
     j.entries.lock().unwrap().insert("#1".into(), Entry { op: "Db.get".into(), ok: Some(serde_json::json!(null)), attempt: 1, ..Default::default() });

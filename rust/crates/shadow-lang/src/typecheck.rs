@@ -2174,7 +2174,7 @@ impl<'e> Checker<'e> {
         {
             return eff.iter().map(|x| if x == "Db" { format!("Db<{t}>") } else { x.clone() }).collect();
         }
-        if name == "Http.read" || is_net_origin_op(name) {
+        if name == "Http.read" || name == "Http.readStream" || is_net_origin_op(name) {
             // A declared origin names itself; any other (Origin.parse, a parameter) is known only as
             // the program runs, so the call may reach any public address: `<public>`.
             let target = match a0.map(|a| &a.k) {
@@ -3251,5 +3251,5 @@ fn not_plain_data(t: &Type) -> Option<String> {
 /// Builtins that take an origin first and perform `Net` on it: a request that changes something
 /// elsewhere (`Http.send`, `Http.forward`) or a raw connection (`Net.connect`).
 fn is_net_origin_op(name: &str) -> bool {
-    matches!(name, "Http.send" | "Http.forward" | "Net.connect")
+    matches!(name, "Http.send" | "Http.sendStream" | "Http.forward" | "Net.connect")
 }

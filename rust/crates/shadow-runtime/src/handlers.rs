@@ -250,6 +250,8 @@ pub struct TestHandler {
     /// `Derive`: outputs made in this run, by key, and the bytes of the assets they made.
     derived: Mutex<HashMap<String, Value>>,
     outputs: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// Streamed answers open now (`Http.open`), by id: what is left of each body.
+    streams: Mutex<HashMap<i64, Vec<u8>>>,
 }
 
 /// The master key tests seal with (never a real one).
@@ -267,6 +269,7 @@ impl TestHandler {
             seal: crate::seal::MasterKey::fixed(TEST_MASTER_KEY),
             derived: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
             tables: defs.map(|d| Tables::new(Arc::new(MemoryStore::new()), "", d)),
         }
     }
@@ -381,35 +384,34 @@ impl EffectHandler for TestHandler {
             // Likewise read and send: they answer what they would have sent, with a secret as a
             // placeholder named for it, so a test can check what an API client sends without a server.
             "Http.read" | "Http.send" => {
-                let req = args.get(1).cloned().unwrap_or_default();
-                let field = |k: &str| req.field(k).map(to_wire_value).unwrap_or(serde_json::Value::Null);
-                let mut sent = serde_json::json!({
-                    "origin": s(0),
-                    "method": field("method"),
-                    "path": field("path"),
-                    "query": field("query"),
-                    "headers": field("headers"),
-                    "body": field("body"),
-                });
-                if let Some(Value::Bytes(b)) = req.field(crate::http::BODY_BYTES) {
-                    sent["bytes"] = serde_json::Value::from(b.len());
-                }
-                if let Some(a) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
-                    sent["auth"] = serde_json::Value::String(crate::http::auth_shown(a));
-                }
-                if let Some(Value::Int(ms)) = req.field("timeout") {
-                    sent["timeout"] = serde_json::Value::from(*ms);
-                }
                 let word = if op == "Http.read" { "read" } else { "send" };
                 Value::ctor(
                     "Ok",
-                    vec![crate::http::resp(
-                        200,
-                        vec![("content-type", "application/json".to_string())],
-                        &serde_json::json!({ word: sent }).to_string(),
-                        vec![],
-                    )],
+                    vec![crate::http::resp(200, vec![("content-type", "application/json".to_string())], &sent_json(word, args).to_string(), vec![])],
                 )
+            }
+            // A streamed answer: the same, as one part.
+            "Http.open" => {
+                let word = if s(3) == "read" { "read" } else { "send" };
+                let mut open = self.streams.lock().unwrap();
+                let id = open.keys().max().copied().unwrap_or(0) + 1;
+                open.insert(id, sent_json(word, args).to_string().into_bytes());
+                let mut f = Fields::new();
+                f.insert("response".into(), crate::http::resp(200, vec![("content-type", "application/json".to_string())], "", vec![]));
+                f.insert("stream".into(), Value::Int(id));
+                Value::ctor("Ok", vec![Value::obj(f)])
+            }
+            "Http.next" => {
+                let id = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+                match self.streams.lock().unwrap().get_mut(&id) {
+                    Some(rest) if !rest.is_empty() => Value::Bytes(Arc::new(std::mem::take(rest))),
+                    _ => Value::Unit,
+                }
+            }
+            "Http.close" => {
+                let id = args.first().and_then(|v| v.as_int()).unwrap_or(0);
+                self.streams.lock().unwrap().remove(&id);
+                Value::Unit
             }
             "Config.get" => config_get(&self.config, args)?,
             "Clock.now" => Value::Int(0),
@@ -506,6 +508,31 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("any key length");
     m.update(msg);
     hex::encode(m.finalize().into_bytes())
+}
+
+/// What a test's read or send would have sent, as `{"read": ..}` or `{"send": ..}`, with a
+/// secret as a placeholder named for it, so a test can check what an API client sends without a server.
+fn sent_json(word: &str, args: &[Value]) -> serde_json::Value {
+    let req = args.get(1).cloned().unwrap_or_default();
+    let field = |k: &str| req.field(k).map(to_wire_value).unwrap_or(serde_json::Value::Null);
+    let mut sent = serde_json::json!({
+        "origin": args.first().and_then(|v| v.as_str()).unwrap_or_default(),
+        "method": field("method"),
+        "path": field("path"),
+        "query": field("query"),
+        "headers": field("headers"),
+        "body": field("body"),
+    });
+    if let Some(Value::Bytes(b)) = req.field(crate::http::BODY_BYTES) {
+        sent["bytes"] = serde_json::Value::from(b.len());
+    }
+    if let Some(a) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
+        sent["auth"] = serde_json::Value::String(crate::http::auth_shown(a));
+    }
+    if let Some(Value::Int(ms)) = req.field("timeout") {
+        sent["timeout"] = serde_json::Value::from(*ms);
+    }
+    serde_json::json!({ word: sent })
 }
 
 #[cfg(test)]

@@ -723,12 +723,32 @@ fn handle(rt: &Runtime, r: &Value, req: Value) -> R<Value> {
     rs.args = route.extract.clone();
     let steps: Vec<Value> = route.chain.iter().map(|(k, f)| Value::list(vec![Value::text(k), f.clone()])).collect();
     let mut res = serve(rt, &steps, &route.handler, None, req, &rs)?;
+    if let Some(body) = res.field("stream").filter(|s| s.field("kind").and_then(|k| k.as_str()) == Some("body")).and_then(|s| s.field("body")).cloned() {
+        res = collect_stream(rt, &res, &body)?;
+    }
     if let Some(p) = &route.settings.cors {
         for (k, v) in p.answer_headers(origin.as_deref()) {
             res = add_header(&res, &k, &v);
         }
     }
     Ok(if head { crate::http::with(&res, "body", Value::text("")) } else { res })
+}
+
+/// A streamed answer in a test: its body runs now, and its parts become the answer's body.
+fn collect_stream(rt: &Runtime, res: &Value, body: &Value) -> R<Value> {
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let into = got.clone();
+    let sink: crate::eval::Sink = std::sync::Arc::new(move |part: Vec<u8>| {
+        into.lock().unwrap().extend_from_slice(&part);
+        Ok(())
+    });
+    rt.run_stream_body(body, sink).map_err(Ctl::Err)?;
+    let bytes = std::mem::take(&mut *got.lock().unwrap());
+    let res = crate::http::with(res, "stream", Value::Unit);
+    Ok(match String::from_utf8(bytes) {
+        Ok(t) => crate::http::with(&res, "body", Value::text(t)),
+        Err(e) => crate::http::with(&res, crate::http::BODY_BYTES, Value::Bytes(std::sync::Arc::new(e.into_bytes()))),
+    })
 }
 
 /// One route of a flattened router: its key in the environment's table (`GET /x`, or

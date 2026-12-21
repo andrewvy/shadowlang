@@ -161,8 +161,9 @@ pub fn effect_info(e: &str) -> Option<&'static EffectInfo> {
     t.effect_ix.get(eff_base(e)).map(|&i| &t.effects[i].1)
 }
 /// Effects no environment can grant: `Test` is performed only by test-only builtins
-/// (`Router.handle`), and tests may perform any effect.
-pub const UNGRANTABLE: &[&str] = &["Test"];
+/// (`Router.handle`), and tests may perform any effect; `Stream` only inside the body of
+/// `Response.stream`, which handles it.
+pub const UNGRANTABLE: &[&str] = &["Test", "Stream"];
 
 /// Can an environment grant this effect?
 pub fn grantable(e: &str) -> bool {

@@ -177,3 +177,150 @@ async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     assert_eq!(r.headers()["content-type"], "application/octet-stream");
     assert_eq!(r.bytes().await.unwrap().to_vec(), vec![0u8, 0xff, 7]);
 }
+
+/// An origin that answers in parts, with pauses between them (chunked): `/drip` sends `a`, `b`
+/// and `c`; `/events` two server-sent events; `/forever` a part every 50 ms and never ends.
+async fn drip_origin() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let ctype = if path == "/events" { "text/event-stream" } else { "text/plain" };
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let parts: Vec<String> = match path.as_str() {
+                    "/drip" => vec!["a".into(), "b".into(), "c".into()],
+                    // An event split across parts, as a real stream may split it.
+                    "/events" => vec!["data: one\n\nevent: x\nda".into(), "ta: two\n\n".into()],
+                    _ => (0..10_000).map(|i| format!("{i};")).collect(),
+                };
+                for p in parts {
+                    let chunk = format!("{:x}\r\n{p}\r\n", p.len());
+                    if s.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let _ = s.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    port
+}
+
+fn stream_app(port: u16) -> String {
+    format!(
+        r#"
+origin st.Site = "http://127.0.0.1:{port}"
+
+fn st.shown(r: Result<Text, HttpFailure>): Text {{
+  match r {{ Ok(t) => t, Err(_) => "failed" }}
+}}
+fn st.parts(req: Request): Text / {{Http<st.Site>}} {{
+  st.shown(Http.readStream(st.Site, Request.get("/drip"),
+    fn(res: Response) => Continue(Int.toText(Response.status(res)) ++ ":"),
+    fn(t: Text, part: Bytes) => Continue(t ++ Option.withDefault(Bytes.toText(part), "?"))))
+}}
+fn st.stopEarly(req: Request): Text / {{Http<st.Site>}} {{
+  st.shown(Http.readStream(st.Site, Request.get("/forever"), fn(res: Response) => Continue(""), fn(t: Text, part: Bytes) => Stop(Option.withDefault(Bytes.toText(part), "?"))))
+}}
+fn st.events(req: Request): Text / {{Net<st.Site>}} {{
+  let r = Http.sendStream(st.Site, Request.post("/events") |> Request.withBody("go"),
+    fn(res: Response) => Continue(st.Acc {{ decoder: EventDecoder.new(), seen: "" }}),
+    fn(a: st.Acc, part: Bytes) => {{
+      let d = EventDecoder.feed(a.decoder, part);
+      Continue(st.Acc {{ decoder: d.decoder, seen: a.seen ++ Text.join(List.map(d.events, fn(e: ServerEvent) => e.event ++ "=" ++ e.data), ",") ++ ";" }})
+    }});
+  match r {{ Ok(a) => a.seen, Err(_) => "failed" }}
+}}
+type st.Acc = {{ decoder: EventDecoder, seen: Text }}
+fn st.ticks(req: Request): Response / {{Http<st.Site>}} {{
+  Response.stream(200, "text/plain", fn() => {{
+    Stream.write("first\n");
+    let _ = Http.readStream(st.Site, Request.get("/drip"), fn(res: Response) => Continue(0), fn(n: Int, p: Bytes) => Continue(n + 1));
+    Stream.write("second\n")
+  }})
+}}
+fn st.proxy(req: Request): Response / {{Net<st.Site>}} {{
+  Response.stream(200, "text/event-stream", fn() => {{
+    let _ = Http.sendStream(st.Site, Request.post("/events"), fn(res: Response) => Continue(EventDecoder.new()), fn(d: EventDecoder, part: Bytes) => {{
+      let got = EventDecoder.feed(d, part);
+      let _ = List.map(got.events, fn(e: ServerEvent) => Stream.event(e.event, Text.upper(e.data)));
+      Continue(got.decoder)
+    }});
+    ()
+  }})
+}}
+fn st.forever(req: Request): Response / {{Http<st.Site>}} {{
+  Response.stream(200, "text/plain", fn() => {{
+    let _ = Http.readStream(st.Site, Request.get("/forever"), fn(res: Response) => Continue(0), fn(n: Int, p: Bytes) => {{ Stream.writeBytes(p); Continue(n + 1) }});
+    ()
+  }})
+}}
+"#
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_stream_both_ways() {
+    let port = drip_origin().await;
+    let routes = [
+        ("GET /parts", "st.parts"),
+        ("GET /stop", "st.stopEarly"),
+        ("GET /events", "st.events"),
+        ("GET /ticks", "st.ticks"),
+        ("GET /proxy", "st.proxy"),
+        ("GET /forever", "st.forever"),
+    ];
+    let site = format!("http://127.0.0.1:{port}");
+    let grants = [format!("Http<{site}>"), format!("Net<{site}>")];
+    let grants: Vec<&str> = grants.iter().map(String::as_str).collect();
+    let (srv, _dir) = web::serve_app_granting(&stream_app(port), &routes, &grants, web::local()).await;
+    let base = format!("http://{}", srv.addr);
+    let c = reqwest::Client::new();
+    let get = |p: &str| {
+        let (c, url) = (c.clone(), format!("{base}{p}"));
+        async move { c.get(url).send().await.unwrap().text().await.unwrap() }
+    };
+
+    // Reading: every part, in order; stopping early closes an answer that never ends.
+    assert_eq!(get("/parts").await, "200:abc");
+    let t0 = std::time::Instant::now();
+    assert_eq!(get("/stop").await, "0;");
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    // Server-sent events split across parts come out whole.
+    assert_eq!(get("/events").await, "=one;x=two;");
+
+    // Writing: the first part arrives before the body has finished.
+    let t0 = std::time::Instant::now();
+    let mut r = c.get(format!("{base}/ticks")).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "text/plain");
+    assert_eq!(r.chunk().await.unwrap().unwrap(), "first\n");
+    let first = t0.elapsed();
+    let mut rest = Vec::new();
+    while let Some(c) = r.chunk().await.unwrap() {
+        rest.extend_from_slice(&c);
+    }
+    assert_eq!(rest, b"second\n");
+    assert!(t0.elapsed() > first + Duration::from_millis(100), "the body waited on the origin after its first part");
+
+    // Passing a stream on, event by event.
+    let r = c.get(format!("{base}/proxy")).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "text/event-stream");
+    assert_eq!(r.text().await.unwrap(), "data: ONE\n\nevent: x\ndata: TWO\n\n");
+
+    // A client that goes away stops the body: the server goes on answering.
+    let mut r = c.get(format!("{base}/forever")).send().await.unwrap();
+    assert!(r.chunk().await.unwrap().is_some());
+    drop(r);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(get("/parts").await, "200:abc");
+}
