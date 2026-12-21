@@ -6,6 +6,10 @@
 //! the bucket (hub/lease) one Hub holds by compare-and-swap and renews every few
 //! seconds. Memory is used only while the lease is held, and a Hub without the
 //! lease refuses writes, so a standby can't change data behind the holder's memory.
+//!
+//! Lists are remembered the same way: a prefix's keys stay true until a key under it is
+//! written or deleted here. A bucket's list is its slowest read (hundreds of milliseconds on
+//! Tigris), and every code page lists the store's branches and environments.
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -41,6 +45,11 @@ impl Default for CoherentOptions {
 /// None: known not to exist.
 type Known = Option<StoredObject>;
 
+/// Lists longer than this are not remembered.
+const LIST_MAX_KEYS: usize = 10_000;
+/// Remembered lists, at most this many bytes of keys in all (the least recently used go first).
+const LISTS_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct Mem {
     /// Oldest first; a hit moves an entry to the end.
@@ -50,6 +59,32 @@ struct Mem {
     version: HashMap<String, u64>,
     epoch: u64,
     held: Option<(String, i64)>,
+    /// Lists by prefix, oldest use first, and the bytes of their keys.
+    lists: IndexMap<String, Arc<Vec<String>>>,
+    list_bytes: usize,
+    /// Bumped by every write (before and after it reaches the bucket), so a list that ran
+    /// alongside a write isn't remembered.
+    writes: u64,
+}
+
+impl Mem {
+    /// Forget every list a write of `key` changes.
+    fn wrote(&mut self, key: &str) {
+        self.writes += 1;
+        let mut freed = 0;
+        self.lists.retain(|prefix, keys| {
+            let keep = !key.starts_with(prefix.as_str());
+            if !keep {
+                freed += list_size(prefix, keys);
+            }
+            keep
+        });
+        self.list_bytes -= freed;
+    }
+}
+
+fn list_size(prefix: &str, keys: &[String]) -> usize {
+    prefix.len() + keys.iter().map(|k| k.len() + 16).sum::<usize>()
 }
 
 pub struct CoherentStore {
@@ -182,11 +217,15 @@ impl CoherentStore {
         let mut m = self.mem.lock().unwrap();
         m.map.clear();
         m.bytes = 0;
+        m.lists.clear();
+        m.list_bytes = 0;
         m.epoch += 1;
     }
 
+    /// Before a write of `key`: reads that ran alongside it aren't remembered.
     fn bump(&self, key: &str) {
         let mut m = self.mem.lock().unwrap();
+        m.wrote(key);
         *m.version.entry(key.to_string()).or_default() += 1;
         if m.version.len() > 4 * self.opts.max_entries {
             m.version.clear();
@@ -220,6 +259,40 @@ impl CoherentStore {
         let mut m = self.mem.lock().unwrap();
         if let Some(old) = m.map.shift_remove(key) {
             m.bytes -= old.map(|o| o.body.len()).unwrap_or(0);
+        }
+    }
+
+    /// After a write of `key` reached the bucket (or failed): a list that started after the
+    /// write's `bump` but read the bucket before the write landed is dropped here.
+    fn landed(&self, key: &str) {
+        self.mem.lock().unwrap().wrote(key);
+    }
+
+    fn known_list(&self, prefix: &str) -> Option<Arc<Vec<String>>> {
+        if !self.leader() {
+            return None;
+        }
+        let mut m = self.mem.lock().unwrap();
+        let v = m.lists.shift_remove(prefix)?;
+        m.lists.insert(prefix.to_string(), v.clone());
+        Some(v)
+    }
+
+    fn remember_list(&self, prefix: &str, keys: Arc<Vec<String>>) {
+        // The lease is written around the memory: never remember a list that may hold it.
+        if !self.leader() || LEASE_KEY.starts_with(prefix) || keys.len() > LIST_MAX_KEYS {
+            return;
+        }
+        let size = list_size(prefix, &keys);
+        let mut m = self.mem.lock().unwrap();
+        if let Some(old) = m.lists.shift_remove(prefix) {
+            m.list_bytes -= list_size(prefix, &old);
+        }
+        m.lists.insert(prefix.to_string(), keys);
+        m.list_bytes += size;
+        while m.list_bytes > LISTS_MAX_BYTES {
+            let Some((p, old)) = m.lists.shift_remove_index(0) else { break };
+            m.list_bytes -= list_size(&p, &old);
         }
     }
 
@@ -275,7 +348,9 @@ impl ObjectStore for CoherentStore {
         }
         self.bump(key);
         // A compare-and-swap against "nothing there" is a create-only write that also gives the new tag.
-        let tag = self.inner.put_if_match(key, body, None).await?;
+        let tag = self.inner.put_if_match(key, body, None).await;
+        self.landed(key);
+        let tag = tag?;
         match &tag {
             Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
             None => self.forget(key),
@@ -290,7 +365,9 @@ impl ObjectStore for CoherentStore {
             return Ok(None); // memory is the truth while the lease holds
         }
         self.bump(key);
-        let tag = self.inner.put_if_match(key, body, etag).await?;
+        let tag = self.inner.put_if_match(key, body, etag).await;
+        self.landed(key);
+        let tag = tag?;
         match &tag {
             Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
             None => self.forget(key),
@@ -304,17 +381,36 @@ impl ObjectStore for CoherentStore {
     async fn put_bytes_if_absent(&self, key: &str, body: &[u8]) -> R<bool> {
         self.may_write(key)?;
         self.bump(key);
-        let ok = self.inner.put_bytes_if_absent(key, body).await?;
+        let ok = self.inner.put_bytes_if_absent(key, body).await;
+        self.landed(key);
+        let ok = ok?;
         self.forget(key);
         Ok(ok)
     }
     async fn list(&self, prefix: &str) -> R<Vec<String>> {
-        self.inner.list(prefix).await
+        if let Some(keys) = self.known_list(prefix) {
+            return Ok(keys.as_ref().clone());
+        }
+        let (w, e) = {
+            let m = self.mem.lock().unwrap();
+            (m.writes, m.epoch)
+        };
+        let keys = self.inner.list(prefix).await?;
+        let same = {
+            let m = self.mem.lock().unwrap();
+            m.writes == w && m.epoch == e
+        };
+        if same {
+            self.remember_list(prefix, Arc::new(keys.clone()));
+        }
+        Ok(keys)
     }
     async fn delete(&self, key: &str) -> R<bool> {
         self.may_write(key)?;
         self.bump(key);
-        let ok = self.inner.delete(key).await?;
+        let ok = self.inner.delete(key).await;
+        self.landed(key);
+        let ok = ok?;
         self.remember(key, None);
         Ok(ok)
     }

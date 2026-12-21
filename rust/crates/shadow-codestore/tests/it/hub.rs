@@ -335,6 +335,7 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
 struct Counted {
     inner: MemoryStore,
     gets: AtomicUsize,
+    lists: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -349,7 +350,11 @@ impl ObjectStore for Counted {
     async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
         self.inner.put_if_match(k, b, e).await
     }
+    async fn put_bytes_if_absent(&self, k: &str, b: &[u8]) -> shadow_store::Result<bool> {
+        self.inner.put_bytes_if_absent(k, b).await
+    }
     async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list(p).await
     }
     async fn delete(&self, k: &str) -> shadow_store::Result<bool> {
@@ -364,7 +369,7 @@ async fn the_hubs_memory_and_its_lease() {
         let n = n.clone();
         Arc::new(move || n.load(Ordering::SeqCst))
     };
-    let bucket = Arc::new(Counted { inner: MemoryStore::new(), gets: AtomicUsize::new(0) });
+    let bucket = Arc::new(Counted { inner: MemoryStore::new(), gets: AtomicUsize::new(0), lists: AtomicUsize::new(0) });
     let a = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), ..Default::default() });
     let b = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), ..Default::default() });
     assert!(a.start().await);
@@ -400,6 +405,49 @@ async fn the_hubs_memory_and_its_lease() {
     assert!(!b.claim().await);
     assert!(!b.leader());
     c.stop().await;
+    b.stop().await;
+}
+
+/// Lists are remembered while the lease holds, until a key under the prefix is written or deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hubs_memory_keeps_lists() {
+    let bucket = Arc::new(Counted { inner: MemoryStore::new(), gets: AtomicUsize::new(0), lists: AtomicUsize::new(0) });
+    let a = CoherentStore::new(bucket.clone(), CoherentOptions::default());
+    let b = CoherentStore::new(bucket.clone(), CoherentOptions::default());
+    assert!(a.start().await);
+    assert!(!b.start().await);
+    assert!(a.put_if_absent("refs/env/dev", "1").await.unwrap());
+    let lists = || bucket.lists.load(Ordering::SeqCst);
+    assert_eq!(a.list("refs/env/").await.unwrap(), vec!["refs/env/dev"]);
+    assert_eq!(a.list("refs/env/").await.unwrap(), vec!["refs/env/dev"]);
+    assert_eq!(lists(), 1, "the second list came from memory");
+    // A write elsewhere leaves the list; one under the prefix (or a delete) drops it.
+    assert!(a.put_if_absent("refs/ns/main", "1").await.unwrap());
+    a.list("refs/env/").await.unwrap();
+    assert_eq!(lists(), 1);
+    assert!(a.put_if_absent("refs/env/prod", "1").await.unwrap());
+    assert_eq!(a.list("refs/env/").await.unwrap(), vec!["refs/env/dev", "refs/env/prod"]);
+    assert_eq!(lists(), 2);
+    assert!(a.delete("refs/env/dev").await.unwrap());
+    assert_eq!(a.list("refs/env/").await.unwrap(), vec!["refs/env/prod"]);
+    assert_eq!(a.list("refs/").await.unwrap(), vec!["refs/env/prod", "refs/ns/main"]);
+    assert_eq!(lists(), 4);
+    a.list("refs/").await.unwrap();
+    assert!(a.put_bytes_if_absent("refs/x", b"1").await.unwrap());
+    a.list("refs/").await.unwrap();
+    assert_eq!(lists(), 5, "a bytes write drops the list too");
+    // A list that may hold the lease is never remembered; a standby always asks the bucket.
+    a.list("hub/").await.unwrap();
+    a.list("hub/").await.unwrap();
+    assert_eq!(lists(), 7);
+    b.list("refs/env/").await.unwrap();
+    b.list("refs/env/").await.unwrap();
+    assert_eq!(lists(), 9);
+    // Losing the lease forgets every list.
+    a.stop().await;
+    assert!(b.claim().await);
+    assert!(b.put_if_absent("refs/env/qa", "1").await.unwrap());
+    assert!(a.list("refs/env/").await.unwrap().contains(&"refs/env/qa".to_string()));
     b.stop().await;
 }
 
