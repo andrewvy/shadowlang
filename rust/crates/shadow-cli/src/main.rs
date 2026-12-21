@@ -55,7 +55,7 @@ Codebase
   shadow doc --out <dir> [--title ..]       the docs as a static site: HTML, Markdown copies, llms.txt
   shadow doc --app <env> | --openapi <env>  what an environment serves: routes, schedules, tables; or OpenAPI 3.1
   shadow run <name> [args..]                run with test handlers (fake Db, fixed clock)
-  shadow call <env> <fn> [args..] --grant Db,Random [--data <bucket or folder>] [--db ..] [--config k=v]
+  shadow call <env> <fn> [args..] --grant Db,Random [--data <bucket or folder> [--data-lease]] [--db ..] [--config k=v]
                                             run one function of a promoted environment once, on its real
                                             tables, with only the named effects (each one the env grants);
                                             args: Text as written, others JSON; prints the answer (a Result's
@@ -93,6 +93,8 @@ Environments
     versions in the app's own store and keep serving while the Hub is down; health at /.well-known/shadow/health)
                [--keep <bucket or folder>]  (or SHADOW_KEEP) the same, keeping only the versions there: rows,
                                             events and files stay in the Hub (unreachable while it is down)
+               [--data-lease]               this server alone writes the --data bucket: it holds a lease there
+                                            and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
                [--no-background] [--jobs 4]  run no schedules or jobs here | at most N at once (default 4)
                [--db sqlite:app.db]         keep typed tables in SQLite (or SHADOW_DB); each new
@@ -210,6 +212,7 @@ const SWITCHES: &[&str] = &[
     "rust",
     "no-background",
     "secure-cookies",
+    "data-lease",
     "no-router",
     "replace",
     "no-check",
@@ -2469,10 +2472,19 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
         return Err(err("usage", "use --data (data and the kept copy in the app's own store) or --keep (only the kept copy; data stays in the Hub), not both"));
     }
     let mut kept: Option<Arc<shadow_server::KeptStore>> = None;
+    if a.on("data-lease") && data.is_none() {
+        return Err(err("usage", "--data-lease goes with --data <bucket or folder>"));
+    }
+    let mut lease = None;
     let mut fresh = match (&data, &keep) {
         (None, None) => open_workspace(Some(ws.root.clone()), a.flag("as"))?,
         (d, k) => {
-            let own = open_data_store(d.as_deref().or(k.as_deref()).unwrap_or_default())?;
+            let mut own = open_data_store(d.as_deref().or(k.as_deref()).unwrap_or_default())?;
+            if a.on("data-lease") {
+                let l = workspace::lease_data_store(own).await;
+                own = l.clone();
+                lease = Some(l);
+            }
             let near = workspace::code_is_local(Some(&ws.root));
             open_workspace_with(Some(ws.root.clone()), a.flag("as"), |code| {
                 let k =
@@ -2549,6 +2561,10 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     server.stop().await;
     if let Some((h, _)) = store_host {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), h.close()).await;
+    }
+    // Give the data lease up, so the next server (a deploy's new machine) needn't wait for it to run out.
+    if let Some(l) = lease {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), l.stop()).await;
     }
     Ok(0)
 }
