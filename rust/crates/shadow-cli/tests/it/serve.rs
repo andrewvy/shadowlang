@@ -314,3 +314,54 @@ async fn keep_only_leaves_the_rows_where_they_were() {
     assert!(!kept.iter().any(|f| f.starts_with("data/")), "{kept:?}");
     assert!(files(&work.join(".shadow/store")).iter().any(|f| f.starts_with("data/")));
 }
+
+/// `--data-lease`: the server holds a lease on its data store and answers reads from memory, so
+/// nothing else may write there while it runs (a `shadow call --data-lease` is refused), and it
+/// gives the lease up when it stops, so the next writer needn't wait for it to run out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_with_a_data_lease_is_its_stores_only_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, data) = (tmp.path().join("app"), tmp.path().join("app-data"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("todos.shd"), TODOS_V1).unwrap();
+    shadow(&work, &["init"]);
+    shadow(&work, &["edit", "todos.shd"]);
+    shadow(&work, &["env", "create", "prod", "--grant", "Db", "--route", "POST /todos/:id=todos.add"]);
+    shadow(&work, &["promote", "prod"]);
+    let (code, out) = shadow_status(&work, &["serve", "prod", "--data-lease"], None);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("--data-lease goes with --data"), "{out}");
+    let d = data.to_str().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["serve", "prod", "--port", "0", "--host", "127.0.0.1", "--data", d, "--data-lease"])
+        .current_dir(&work)
+        .env("SHADOW_HOME", work.join(".shadow"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = loop {
+        let l = lines.next().expect("the server says where it listens").unwrap();
+        if let Some(p) = l.strip_prefix("serving prod on http://localhost:") {
+            break p.trim().to_string();
+        }
+    };
+    let c = reqwest::Client::new();
+    let add = |id: &str| c.post(format!("http://127.0.0.1:{port}/todos/{id}")).body("water plants").send();
+    assert_eq!(add("1").await.unwrap().text().await.unwrap(), "added 1");
+    assert!(data.join("hub/lease").exists());
+    // Another writer is refused while the server holds the lease; the server writes on.
+    let (code, out) = shadow_status(&work, &["call", "prod", "todos.add", "2", "x", "--grant", "Db", "--data", d, "--data-lease"], None);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("lease"), "{out}");
+    assert_eq!(add("2").await.unwrap().text().await.unwrap(), "added 2");
+    // Stopped, it gives the lease up: the next writer goes ahead at once.
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    let _ = child.wait();
+    let (code, out) = shadow_status(&work, &["call", "prod", "todos.add", "3", "x", "--grant", "Db", "--data", d, "--data-lease"], None);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("added 3"), "{out}");
+    let (_, out) = shadow_status(&work, &["call", "prod", "todos.add", "2", "x", "--grant", "Db", "--data", d], None);
+    assert!(out.contains("taken"), "the server's write landed in the store: {out}");
+}

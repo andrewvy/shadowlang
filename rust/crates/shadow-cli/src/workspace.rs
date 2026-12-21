@@ -117,6 +117,23 @@ pub fn open_data_store(address: &str) -> R<Arc<dyn ObjectStore>> {
     Ok(Arc::new(DirStore::open(&dir).map_err(|e| err("store", format!("{}: {e}", dir.display())))?))
 }
 
+/// The data store behind a lease (`--data-lease`): while this process holds `hub/lease` in it, it
+/// is the store's only writer, so what it has read or written stays true and is answered from
+/// memory (crate shadow-codestore's CoherentStore, as the Hub keeps each project's store). Without
+/// the lease (another server holds it) reads go to the store and writes are refused until it is free.
+pub async fn lease_data_store(store: Arc<dyn ObjectStore>) -> Arc<shadow_codestore::coherent::CoherentStore> {
+    let log: shadow_codestore::service::Log = Arc::new(|m: &str| eprintln!("data: {m}"));
+    let id = env_var("FLY_MACHINE_ID").filter(|x| !x.is_empty());
+    let c = shadow_codestore::coherent::CoherentStore::new(
+        store,
+        shadow_codestore::coherent::CoherentOptions { id, log: Some(log), max_entries: 20_000, max_bytes: 32 * 1024 * 1024, ..Default::default() },
+    );
+    if !c.start().await {
+        eprintln!("data: another server holds the data store's lease: reads go to the store, writes wait until it is free");
+    }
+    c
+}
+
 /// The workspace's code is in its own folder on this disk (no SHADOW_STORE, no `store` in its
 /// config), not in a Hub or bucket across a network.
 pub fn code_is_local(root: Option<&Path>) -> bool {

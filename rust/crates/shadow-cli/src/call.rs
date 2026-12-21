@@ -12,15 +12,33 @@ use shadow_runtime::Value as V;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+type Lease = Option<Arc<shadow_codestore::coherent::CoherentStore>>;
+
 /// The current workspace, with its environments' data where `shadow serve` keeps it (--data / SHADOW_DATA).
-fn data_workspace(a: &Args) -> R<Workspace> {
+/// With --data-lease, as a server started with it: its writes wait for the data store's lease
+/// (refused while a server holds it, whose memory they would leave behind).
+async fn data_workspace(a: &Args) -> R<(Workspace, Lease)> {
     let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
     match data {
-        None => open_workspace(None, a.flag("as")),
+        None if a.on("data-lease") => Err(err("usage", "--data-lease goes with --data <bucket or folder>")),
+        None => Ok((open_workspace(None, a.flag("as"))?, None)),
         Some(d) => {
-            let data_store = open_data_store(&d)?;
-            open_workspace_with(None, a.flag("as"), |code| Ok(Arc::new(shadow_server::KeptStore::new(code, data_store))))
+            let mut data_store = open_data_store(&d)?;
+            let mut lease = None;
+            if a.on("data-lease") {
+                let l = crate::workspace::lease_data_store(data_store).await;
+                data_store = l.clone();
+                lease = Some(l);
+            }
+            Ok((open_workspace_with(None, a.flag("as"), |code| Ok(Arc::new(shadow_server::KeptStore::new(code, data_store))))?, lease))
         }
+    }
+}
+
+/// Give the lease up once the call is done (after an error it runs out by itself, in seconds).
+async fn release(lease: Lease) {
+    if let Some(l) = lease {
+        l.stop().await;
     }
 }
 
@@ -49,9 +67,11 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
 /// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
 /// (and --db / SHADOW_DB as `shadow serve` takes it), granting only `grants`. Answers the value.
 pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
-    let mut ws = data_workspace(a)?;
+    let (mut ws, lease) = data_workspace(a).await?;
     let f = served(&mut ws, env, name).await?;
-    run(a, &mut ws, env, &f.hash, args, grants).await
+    let v = run(a, &mut ws, env, &f.hash, args, grants).await;
+    release(lease).await;
+    v
 }
 
 async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
@@ -92,7 +112,7 @@ pub async fn call_command(a: &Args) -> R<u8> {
         return Err(err("usage", format!("name the effects this call may use with --grant (each one the environment grants, or --grant none): {usage}")));
     };
     let grants: Vec<String> = if grant == "none" { vec![] } else { grant.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect() };
-    let mut ws = data_workspace(a)?;
+    let (mut ws, lease) = data_workspace(a).await?;
     let (rec, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env} in this workspace")))?;
     if let Some(g) = grants.iter().find(|g| !rec.config.grants.contains(g)) {
         return Err(err(
@@ -107,7 +127,9 @@ pub async fn call_command(a: &Args) -> R<u8> {
     let raw = &a.pos[3..];
     let args = crate::args_of(name, &f.params, raw)?;
     let g: Vec<&str> = grants.iter().map(String::as_str).collect();
-    let v = run(a, &mut ws, env, &f.hash, args, &g).await?;
+    let v = run(a, &mut ws, env, &f.hash, args, &g).await;
+    release(lease).await;
+    let v = v?;
     let v = match &v {
         V::Ctor(c) if &*c.c == "Ok" => c.a.first().cloned().unwrap_or(V::Unit),
         V::Ctor(c) if &*c.c == "Err" => {
