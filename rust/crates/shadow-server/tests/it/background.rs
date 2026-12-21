@@ -139,6 +139,11 @@ async fn post(srv: &Server, path: &str) -> (u16, String) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scheduled_run_happens_once_across_servers() {
+    // A minute that turns during the test makes a second run due.
+    let into_minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 % 60_000;
+    if into_minute > 45_000 {
+        tokio::time::sleep(Duration::from_millis(60_000 - into_minute)).await;
+    }
     let fx = setup(3).await;
     let planned: i64 = until(|| async { kv(&fx.store, "planned").await.and_then(|p| p.parse().ok()) }).await;
     // The planned time is the latest minute boundary: only the last missed run happens.
