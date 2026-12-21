@@ -1,0 +1,42 @@
+// Work outside requests: a job a request hands off, and a schedule.
+// Stands on its own; the style follows 07-tables.shd.
+
+type Member = { email: Text, welcomed: Bool }
+table members: Table<Text, Member>
+
+// A job is a top-level function that takes one argument. It runs after the
+// request has answered, on one of the app's own servers, with the
+// environment's grants. If it fails it is tried again later.
+fn members.welcome(id: Text): Unit / {Db, Log} {
+  match Table.get(members, id) {
+    Some(m) => {
+      Log.info("welcome mail for " ++ m.email);
+      Table.put(members, id, Member { welcomed: true, ..m })
+    },
+    None => ()
+  }
+}
+
+// The request saves the member and queues the welcome: it answers at once.
+// Its effects include the job's (Db, Log), so promote checks them too.
+fn members.join(id: Text, email: Text): Response / {Db, Jobs, Log} {
+  if Table.insert(members, id, Member { email: email, welcomed: false }) {
+    Jobs.enqueue(members.welcome, id);
+    Response.created(id)
+  } else {
+    Response.conflict(id ++ " has already joined")
+  }
+}
+
+// A schedule's function takes nothing, or the planned time of the run.
+fn members.report(at: Int): Unit / {Db, Log} {
+  let waiting = List.filter(Table.rows(members), fn(m: Member) => !m.welcomed);
+  Log.info(Int.toText(List.length(waiting)) ++ " member(s) not welcomed by " ++ Int.toText(at))
+}
+
+// In tests, jobs are queued but never run: test the job on its own.
+test joiningQueuesAWelcome {
+  let r = members.join("ada", "ada@example.com");
+  members.welcome("ada");
+  Response.status(r) == 201 && Option.map(Table.get(members, "ada"), fn(m: Member) => m.welcomed) == Some(true)
+}

@@ -1,0 +1,95 @@
+// The programs measured in docs/compiling.md ("Where the time goes today").
+// Run each with fuel 1e9 through Runtime::call and read fuel_left for the step count.
+
+fn fib(n: Int): Int {
+  if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn sumTo(n: Int, acc: Int): Int {
+  if n == 0 { acc } else { sumTo(n - 1, acc + n) }
+}
+
+// Not a tail call: each step waits for the one below it.
+fn count(n: Int): Int {
+  if n == 0 { 0 } else { 1 + count(n - 1) }
+}
+
+// Tail calls through a closure, a match arm and `&&`.
+fn even(n: Int): Bool {
+  match n { 0 => true, _ => odd(n - 1) }
+}
+
+fn odd(n: Int): Bool {
+  n != 0 && even(n - 1)
+}
+
+fn stepDown(n: Int, step: fn(Int) -> Int): Int {
+  if n == 0 { 0 } else { stepDown(step(n), step) }
+}
+
+fn countDown(n: Int): Int {
+  stepDown(n, fn(k: Int) => k - 1)
+}
+
+type Shape = Circle(Int) | Square(Int) | Rect(Int, Int)
+
+fn area(s: Shape): Int {
+  match s {
+    Circle(r) => 3 * r * r,
+    Square(w) => w * w,
+    Rect(w, h) => w * h,
+  }
+}
+
+fn shapes(n: Int): Int {
+  let xs = List.range(0, n);
+  List.fold(xs, 0, fn(total: Int, i: Int) => {
+    let s = if i % 3 == 0 { Circle(i) } else if i % 3 == 1 { Square(i) } else { Rect(i, 2) };
+    total + area(s)
+  })
+}
+
+type Item = { name: Text, price: Int, qty: Int }
+
+fn records(n: Int): Int {
+  let xs = List.map(List.range(0, n), fn(i: Int) => Item { name: "item", price: i, qty: i % 5 });
+  List.fold(xs, 0, fn(t: Int, it: Item) => t + it.price * it.qty)
+}
+
+fn page(n: Int): Int {
+  let rows = List.map(List.range(0, n), fn(i: Int) => "<li>" ++ Int.toText(i) ++ "</li>");
+  Text.length(Text.join(rows, ""))
+}
+
+// Local effect handlers: the body runs compiled, the clauses on the evaluator.
+effect Tick {
+  fn tick(): Int
+}
+
+fn ticks(n: Int, acc: Int): Int / {Tick} {
+  if n == 0 { acc } else { ticks(n - 1, acc + Tick.tick()) }
+}
+
+fn counted(n: Int): Int {
+  handle ticks(n, 0) with Tick(k = 0) {
+    tick() => resume(k, k + 1),
+  }
+}
+
+effect Stop {
+  fn stop(v: Int): Int
+}
+
+// A clause that doesn't resume ends the handle with its value.
+fn aborted(n: Int): Int {
+  handle Stop.stop(n * 2) + 1 with Stop {
+    stop(v) => v,
+  }
+}
+
+// `?` inside a handle body returns from the whole function.
+fn early(x: Option<Int>): Option<Int> {
+  Some(handle x? + 1 with Stop {
+    stop(v) => v,
+  })
+}

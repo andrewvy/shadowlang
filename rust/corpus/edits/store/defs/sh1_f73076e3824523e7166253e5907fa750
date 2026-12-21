@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"test","sig":{"t":"fn","params":[],"ret":{"t":"Bool"},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"call","f":{"k":"builtin","name":"&&"},"args":[{"k":"call","f":{"k":"ref","h":"sh1_3245af15c90e6fd523570c1c8bc8e306.1"},"args":[{"k":"lit","v":10}]},{"k":"call","f":{"k":"ref","h":"sh1_3245af15c90e6fd523570c1c8bc8e306.0"},"args":[{"k":"lit","v":7}]}]}}}}

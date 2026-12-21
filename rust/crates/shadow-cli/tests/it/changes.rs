@@ -1,0 +1,84 @@
+//! `shadow changes`, `shadow pick`, `shadow back-out`, and `shadow merge` as "add these
+//! changes to that set": a conflict merges as a held value that blocks promotion
+//! until an edit settles it.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(work: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shadow")).args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap()
+}
+
+fn ok(work: &Path, args: &[&str]) -> String {
+    let o = run(work, args);
+    assert!(o.status.success(), "shadow {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+fn fails(work: &Path, args: &[&str]) -> String {
+    let o = run(work, args);
+    assert!(!o.status.success(), "shadow {} should fail: {}", args.join(" "), String::from_utf8_lossy(&o.stdout));
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+fn json(work: &Path, args: &[&str]) -> serde_json::Value {
+    let mut a = args.to_vec();
+    a.push("--json");
+    serde_json::from_str(&ok(work, &a)).unwrap()
+}
+
+fn edit(work: &Path, src: &str, extra: &[&str]) -> String {
+    std::fs::write(work.join("e.shd"), src).unwrap();
+    let mut a = vec!["edit", "e.shd"];
+    a.extend_from_slice(extra);
+    ok(work, &a)
+}
+
+#[test]
+fn changes_merge_pick_and_back_out_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init", "--no-std"]);
+    edit(work, "fn hello(name: Text): Text { greet(name) }\nfn greet(name: Text): Text { \"hi \" ++ name }\nfn other(): Int { 1 }\n", &["--intent", "hello"]);
+    ok(work, &["env", "create", "staging", "--route", "GET /hello/:name=hello"]);
+    ok(work, &["fork", "main", "a"]);
+    ok(work, &["fork", "main", "b"]);
+    edit(work, "fn greet(name: Text): Text { \"hello \" ++ name }\n", &["--on", "a", "--intent", "warmer"]);
+    edit(work, "fn greet(name: Text): Text { \"hey \" ++ name }\n", &["--on", "b", "--intent", "casual"]);
+    edit(work, "fn other(): Int { 2 }\n", &["--on", "b", "--intent", "other two"]);
+
+    let list = ok(work, &["changes", "b"]);
+    assert!(list.contains("other two") && list.contains("casual") && list.contains("hello"), "{list}");
+    assert!(list.contains("~ greet") && list.contains("+ hello"), "{list}");
+
+    ok(work, &["merge", "a"]);
+    // Both sides moved greet: the merge goes through and holds the conflict.
+    let out = ok(work, &["merge", "b"]);
+    assert!(out.contains("held as a conflict") && out.contains("! greet"), "{out}");
+    let m = json(work, &["changes"]);
+    assert_eq!(m["held"][0]["name"], "greet");
+    // Anything that reaches it cannot be promoted.
+    let e = fails(work, &["promote", "staging"]);
+    assert!(e.contains("`greet` is held as a conflict"), "{e}");
+    // Settling it is an edit.
+    edit(work, "fn greet(name: Text): Text { \"hello there \" ++ name }\n", &["--intent", "settle greet"]);
+    assert!(json(work, &["changes"])["held"].as_array().unwrap().is_empty());
+    ok(work, &["promote", "staging"]);
+
+    // Pick one change from a into a fresh branch, then back it out.
+    ok(work, &["fork", "main", "c"]);
+    edit(work, "fn extra(): Int { other() + 1 }\n", &["--on", "c", "--intent", "extra"]);
+    let changes = json(work, &["changes", "c", "--limit", "1"]);
+    let id = changes["changes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(changes["changes"][0]["intent"], "extra");
+    let before = json(work, &["ls"]);
+    let out = ok(work, &["pick", &id, "--into", "main"]);
+    assert!(out.contains("+ extra"), "{out}");
+    let out = ok(work, &["back-out", &id]);
+    assert!(out.contains("- extra"), "{out}");
+    assert_eq!(json(work, &["ls"]), before);
+    let e = fails(work, &["back-out", &id]);
+    assert!(e.contains("is not on 'main'"), "{e}");
+    let e = fails(work, &["pick"]);
+    assert!(e.contains("needs `<change>`"), "{e}");
+}

@@ -1,0 +1,28 @@
+[package]
+name = "shadow-mcp"
+description = "`shadow mcp`: the Model Context Protocol server over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-lang.workspace = true
+shadow-codebase.workspace = true
+shadow-runtime.workspace = true
+shadow-deploy.workspace = true
+shadow-libs.workspace = true
+shadow-tools.workspace = true
+serde.workspace = true
+# preserve_order: tool schemas and replies keep their keys in the order they are written.
+serde_json = { workspace = true, features = ["preserve_order"] }
+indexmap.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "rt"] }
+regex = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+regex = "1"
+serde_json.workspace = true

@@ -1,0 +1,37 @@
+// The standard library, and code from other codebases.
+// `shadow init` pins the standard library as `std`. A library's names are
+// used in full (std.List.take, std.Map.insert), and they are read-only here:
+// to change one, write your own function, or upgrade the library.
+
+// Word counts with std.Map, which is opaque: only its own functions see inside.
+fn topWords(text: Text, n: Int): List<std.Pair<Text, Int>> {
+  let counts = std.List.frequencies(std.Text.words(Text.lower(text)));
+  let byCount = std.List.sortBy(std.Map.toList(counts), fn(p: std.Pair<Text, Int>) => 0 - p.second);
+  std.List.take(byCount, n)
+}
+
+// Validation: each check returns the problems it finds; Validate.all joins them.
+fn checkSignup(name: Text, email: Text, plan: Text): Result<Unit, List<Text>> {
+  let checked = std.Validate.all([
+    std.Validate.required("name", name),
+    std.Validate.maxLength("name", name, 40),
+    std.Validate.email("email", email),
+    std.Validate.oneOf("plan", plan, ["free", "team"]),
+  ]);
+  std.Result.mapErr(checked, std.Validate.messages)
+}
+
+// Results of many steps at once: the first Err wins.
+fn parseAll(xs: List<Text>): Result<List<Int>, Text> {
+  std.Result.collect(List.map(xs, fn(x: Text) => std.Option.okOr(Text.toInt(x), "not a number: " ++ x)))
+}
+
+test librariesWork {
+  let top = topWords("the cat and the hat and the bat", 2);
+  List.map(top, fn(p: std.Pair<Text, Int>) => p.first) == ["the", "and"]
+    && std.Result.isOk(checkSignup("Ada", "ada@example.com", "team"))
+    && checkSignup("", "nope", "gold") == Err(["name is required", "email must be an email address", "plan must be one of free, team"])
+    && parseAll(["1", "2"]) == Ok([1, 2])
+    && parseAll(["1", "x"]) == Err("not a number: x")
+    && std.Text.slug("Hello, World!") == "hello-world"
+}

@@ -1,0 +1,84 @@
+// Live views: The Elm Architecture, run by the server. A shopping list that
+// updates as you type, with no JavaScript of your own. Stands on its own.
+
+type Item = { id: Int, text: Text, done: Bool }
+
+// The model: everything the page shows.
+type Shopping = { items: List<Item>, next: Int, draft: Text, shared: Int }
+
+// What the form sends: its fields, read into a record (every field is Text, Int,
+// Bool or an Option of Text or Int).
+type NewItem = { text: Text }
+
+// Messages: everything that can happen. A constructor with fields is also a
+// function, so `on:input={Typed}` sends Typed(what was typed).
+type ShopMsg = Typed(Text) | Added(NewItem) | Toggled(Int) | Cleared | Shared(Text)
+
+fn shop.init(): Shopping {
+  Shopping { items: [], next: 1, draft: "", shared: 0 }
+}
+
+// update: a message and the model in, the new model out. `T { f: x, ..m }` is m
+// with f changed. update may perform the route's effects; here it publishes.
+fn shop.update(m: Shopping, msg: ShopMsg): Shopping / {Events} {
+  match msg {
+    Typed(t) => Shopping { draft: t, ..m },
+    Added(f) => if Text.trim(f.text) == "" {
+      m
+    } else {
+      Events.publish("shopping", f.text);
+      Shopping { items: List.append(m.items, Item { id: m.next, text: Text.trim(f.text), done: false }), next: m.next + 1, draft: "", ..m }
+    },
+    Toggled(id) => Shopping { items: List.map(m.items, fn(i: Item) => if i.id == id { Item { done: !i.done, ..i } } else { i }), ..m },
+    Cleared => Shopping { items: List.filter(m.items, fn(i: Item) => !i.done), ..m },
+    Shared(_) => Shopping { shared: m.shared + 1, ..m },
+  }
+}
+
+// view: pure. `Html<ShopMsg>` is a page whose events send ShopMsg values.
+// A `key` lets a row keep its element when rows move.
+fn shop.item(i: Item): Html<ShopMsg> {
+  <li key={i.id}>
+    <label><input type="checkbox" checked={i.done} on:click={Toggled(i.id)} /> {i.text}</label>
+  </li>
+}
+
+// A helper written with bare `Html` has no events, so it fits in any view.
+fn shop.heading(n: Int): Html {
+  <h1>Shopping <span class="badge">{n} left</span></h1>
+}
+
+fn shop.view(m: Shopping): Html<ShopMsg> {
+  <main>
+    {shop.heading(List.length(List.filter(m.items, fn(i: Item) => !i.done)))}
+    <form class="row" on:submit={Added}>
+      <input name="text" placeholder="Milk, eggs..." value={m.draft} on:input={Typed} />
+      <button>Add</button>
+    </form>
+    <ul>{List.map(m.items, shop.item)}</ul>
+    <button class="quiet" on:click={Cleared}>Clear done</button>
+    <p class="muted">Items added in other tabs: {m.shared}</p>
+  </main>
+}
+
+// Subscriptions: what else sends messages. Here, every event on the topic.
+fn shop.subs(m: Shopping): List<Sub<ShopMsg>> {
+  [Sub.topic("shopping", Shared)]
+}
+
+// The route: GET /shop = shop.page
+fn shop.page(): Response / {Events} {
+  Live.appWith("Shopping", shop.init, shop.update, shop.view, shop.subs)
+}
+
+// update and view are plain functions, so tests call them directly.
+test shopAddsAndClears {
+  let m = shop.update(shop.update(shop.init(), Added(NewItem { text: " milk " })), Toggled(1));
+  let after = shop.update(m, Cleared);
+  List.length(m.items) == 1 && List.isEmpty(after.items) && m.draft == ""
+}
+
+test shopViewShowsItems {
+  let m = Shopping { items: [Item { id: 1, text: "eggs", done: false }], next: 2, draft: "", shared: 0 };
+  Text.contains(Html.render(shop.view(m)), "eggs")
+}

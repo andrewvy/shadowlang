@@ -1,0 +1,132 @@
+// Generics, traits, your own effects, and labels on data.
+// Stands on its own; nothing here needs an environment.
+
+// ---------- generics ----------
+
+// A type parameter goes in <..>. The checker fills it in at each call.
+type Pair<a, b> = { first: a, second: b }
+
+fn swap<a, b>(p: Pair<a, b>): Pair<b, a> {
+  Pair { first: p.second, second: p.first }
+}
+
+// Result<a, e> is built in, and `?` returns the Err early.
+fn readAge(t: Text): Result<Int, Text> {
+  match Text.toInt(t) {
+    Some(n) => if n < 0 { Err("negative: " ++ t) } else { Ok(n) },
+    None => Err("not a number: " ++ t),
+  }
+}
+
+fn ageGap(a: Text, b: Text): Result<Int, Text> {
+  let x = readAge(a)?;
+  let y = readAge(b)?;
+  Ok(if x > y { x - y } else { y - x })
+}
+
+// ---------- effect variables ----------
+
+// `e` stands for whatever effects the callback has. Passing a callback that
+// logs makes the call log, so effects never hide inside a function value.
+fn twice<a, e>(x: a, f: fn(a) -> a / {e}): a / {e} {
+  f(f(x))
+}
+
+fn quadruple(n: Int): Int { twice(n, fn(x: Int) => x * 2) }
+
+// ---------- traits ----------
+
+trait Describe<a> {
+  fn describe(x: a): Text
+}
+
+type Planet = { name: Text, moons: Int }
+
+// One impl per trait and type: everyone who describes a Planet gets this one.
+impl Describe<Planet> {
+  fn describe(p: Planet): Text { p.name ++ " (" ++ Int.toText(p.moons) ++ " moons)" }
+}
+
+// Order compares by moons. A named impl is used only when asked for, with `using`.
+impl Order<Planet> {
+  fn compare(x: Planet, y: Planet): Ordering { Order.compare(x.moons, y.moons) }
+}
+impl byName: Order<Planet> {
+  fn compare(x: Planet, y: Planet): Ordering { Order.compare(x.name, y.name) }
+}
+
+// A bound: `a` can be anything that has a Describe impl.
+fn describeAll<a: Describe>(xs: List<a>): Text {
+  Text.join(List.map(xs, fn(x: a) => Describe.describe(x)), ", ")
+}
+
+fn planets(): List<Planet> {
+  [Planet { name: "Mars", moons: 2 }, Planet { name: "Earth", moons: 1 }, Planet { name: "Jupiter", moons: 95 }]
+}
+
+fn byMoons(): Text { describeAll(List.sort(planets())) }
+fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
+
+// ---------- your own effects ----------
+
+// Fail<e> is built in: Fail.fail stops, and catch turns it into a Result.
+fn port(t: Text): Int / {Fail<Text>} {
+  match Text.toInt(t) {
+    Some(n) => n,
+    None => Fail.fail("bad port: " ++ t),
+  }
+}
+
+fn ports(xs: List<Text>): Result<List<Int>, Text> {
+  catch(fn() => List.map(xs, port))
+}
+
+// An effect of your own. The code that performs it doesn't say how it's done;
+// the `handle` around it does, here with a counter kept in the handler.
+effect Counter {
+  fn next(): Int
+}
+
+fn numbered(xs: List<Text>): List<Text> / {Counter} {
+  List.map(xs, fn(x: Text) => Int.toText(Counter.next()) ++ ". " ++ x)
+}
+
+fn countFrom(start: Int, xs: List<Text>): List<Text> {
+  handle numbered(xs) with Counter(n = start) {
+    next() => resume(n, n + 1),
+  }
+}
+
+// ---------- labels on data ----------
+
+// Fields can say how sensitive they are. Logs refuse anything but Public data,
+// and printing a Member masks the labelled fields.
+type Member = { id: Text, email: Text @Personal, apiKey: Text @Secret }
+
+// Reading a labelled field gives labelled data, so the result says so.
+fn contact(m: Member): Text @Personal { m.email }
+
+// Questions about data (lengths, comparisons) are Public.
+fn hasWorkEmail(m: Member): Bool { Text.contains(m.email, "@work.example") }
+
+fn joined(m: Member): Unit / {Log} {
+  Log.info("member joined: " ++ m.id)
+}
+
+fn ada(): Member { Member { id: "m1", email: "ada@work.example", apiKey: "k-123" } }
+
+test genericsWork {
+  swap(Pair { first: 1, second: "one" }).first == "one" && ageGap("30", "42") == Ok(12) && ageGap("30", "x") == Err("not a number: x") && quadruple(5) == 20
+}
+
+test traitsWork {
+  byMoons() == "Earth (1 moons), Mars (2 moons), Jupiter (95 moons)" && alphabetical() == "Earth (1 moons), Jupiter (95 moons), Mars (2 moons)"
+}
+
+test effectsWork {
+  ports(["80", "443"]) == Ok([80, 443]) && ports(["80", "x"]) == Err("bad port: x") && countFrom(1, ["a", "b"]) == ["1. a", "2. b"]
+}
+
+test labelsWork {
+  hasWorkEmail(ada()) && Show.show(ada()) == "Member { apiKey: <masked>, email: <masked>, id: \"m1\" }"
+}

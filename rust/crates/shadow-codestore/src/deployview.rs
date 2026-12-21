@@ -1,0 +1,530 @@
+//! Read-only views of a project's environments, promotion requests and trust log, for the
+//! Hub's web pages (`GET /v1/deploy/*`). Everything here is built from objects the store
+//! already keeps (`refs/env/*`, `evidence/*`, `pending/*`, `approvals/*`, `trust/*`, patches);
+//! nothing is written, except that a review of an open promote request rebuilds its evidence
+//! with cached test results, as the store's approval page does with fresh ones.
+//!
+//! | Endpoint | Answer |
+//! | --- | --- |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], history: [{ns, routes, approvedBy}]}]}` |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, approvedBy, approvals}]}`, open ones; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, approvedBy, approvals}` |
+//! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
+//!
+//! A token limited to some environments sees only theirs (the trust log is everyone's, as in
+//! `/v1/list`). Lists are bounded.
+
+use crate::guard::GuardedStore;
+use crate::service::{Body, TokenRecord, json_res};
+use hyper::Response;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use shadow_codebase::Codebase;
+use shadow_core::ast::{Def, Type};
+use shadow_core::error::ShadowError;
+use shadow_deploy::Trust;
+use shadow_deploy::env::{Environments, PromoteOptions};
+use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
+use shadow_store::ObjectStore;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+type Fail = Box<ShadowError>;
+type R<T> = std::result::Result<T, Fail>;
+
+/// At most this many environments, requests, approvals per request, routes per environment and trust entries.
+const MAX_ENVS: usize = 50;
+const MAX_REQUESTS: usize = 100;
+const MAX_APPROVALS: usize = 50;
+const MAX_ROUTES: usize = 500;
+const MAX_LOG: usize = 200;
+/// Patches walked to find a request's intents.
+const MAX_PATCHES: usize = 50;
+
+fn err(code: &str, m: impl Into<String>) -> Fail {
+    Box::new(ShadowError::simple(code, m))
+}
+
+fn store_fail(e: shadow_store::StoreError) -> Fail {
+    err("store", e.to_string())
+}
+
+/// `GET /v1/deploy/*`, after the service checked the token. `envs` is only taken for a review.
+pub(crate) async fn handle(
+    store: &Arc<GuardedStore>,
+    envs: &tokio::sync::Mutex<Environments>,
+    tok: &TokenRecord,
+    p: &str,
+    query: &HashMap<String, String>,
+) -> R<Response<Body>> {
+    if !tok.scopes.iter().any(|s| ["read", "runtime", "write", "admin"].contains(&s.as_str())) {
+        return Ok(json_res(403, &json!({ "error": { "code": "guard", "message": "no read scope" } })));
+    }
+    let only = query.get("env").filter(|e| !e.is_empty()).cloned();
+    if let Some(e) = &only
+        && !env_ok(e)
+    {
+        return Err(err("usage", format!("bad environment name {e}")));
+    }
+    let v = match p {
+        "/v1/deploy/envs" => env_views(store, tok, only.as_deref()).await?,
+        "/v1/deploy/requests" => requests(store, tok, only.as_deref(), query.get("state").map(String::as_str) == Some("closed")).await?,
+        "/v1/deploy/review" => {
+            let id = query.get("id").cloned().unwrap_or_default();
+            let Some(env) = only else { return Err(err("usage", "review needs ?env=<environment>&id=<request>")) };
+            if id.is_empty() || id.len() > 128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
+                return Err(err("usage", "review needs ?env=<environment>&id=<request>"));
+            }
+            review(store, envs, tok, &env, &id).await?
+        }
+        "/v1/deploy/trust" => trust_view(store).await?,
+        _ => return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } }))),
+    };
+    Ok(json_res(200, &v))
+}
+
+fn env_ok(e: &str) -> bool {
+    !e.is_empty() && e.len() <= 64 && e.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+/// May this token see environment `env`?
+fn sees(tok: &TokenRecord, env: &str) -> bool {
+    tok.envs.as_ref().is_none_or(|es| es.iter().any(|e| e == env))
+}
+
+async fn get_json<T: DeserializeOwned>(store: &GuardedStore, key: &str) -> R<Option<T>> {
+    match store.get(key).await.map_err(store_fail)? {
+        None => Ok(None),
+        Some(o) => Ok(serde_json::from_str(&o.body).ok()),
+    }
+}
+
+/// An entry key that is a route people call (not ROUTER, SCHEDULE .. or other bookkeeping).
+fn is_route(k: &str) -> bool {
+    k == "FALLBACK" || ["GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "ANY ", "HEAD ", "OPTIONS "].iter().any(|m| k.starts_with(m))
+}
+
+fn route_count(e: &IndexMapRef) -> usize {
+    e.keys().filter(|k| is_route(k)).count()
+}
+
+type IndexMapRef = indexmap::IndexMap<String, String>;
+
+/// The effects a definition performs, as environments grant them (Environments::effects_of).
+fn effects(cb: &Codebase, h: &str) -> Vec<String> {
+    let mut v: Vec<String> = match cb.try_def(h).as_deref() {
+        Some(Def::Fn(t)) | Some(Def::Test(t)) => match &t.sig {
+            Type::Fn { eff, .. } => eff.iter().map(|e| grant_form(cb, e)).collect(),
+            _ => vec![],
+        },
+        _ => vec![],
+    };
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn grant_form(cb: &Codebase, e: &str) -> String {
+    if let Some((base, h)) = shadow_lang::core::origin_eff(e).filter(|(_, h)| shadow_core::hash::split_hash(h).is_some())
+        && let Some(Def::Type(t)) = cb.try_def(h).as_deref()
+        && let Some(o) = &t.origin
+    {
+        return format!("{base}<{o}>");
+    }
+    e.to_string()
+}
+
+fn approvers(a: Option<&Vec<Approval>>) -> Vec<String> {
+    let mut v: Vec<String> = a.map(|l| l.iter().map(|x| x.principal.clone()).collect()).unwrap_or_default();
+    v.dedup();
+    v
+}
+
+// ---------- environments ----------
+
+async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
+    let names: Vec<String> = store
+        .list("refs/env/")
+        .await
+        .map_err(store_fail)?
+        .into_iter()
+        .map(|k| k["refs/env/".len()..].to_string())
+        .filter(|e| sees(tok, e) && only.is_none_or(|o| o == e))
+        .take(MAX_ENVS)
+        .collect();
+    let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut cb = Codebase::new(s);
+    let mut out = vec![];
+    for env in names {
+        let Some(rec) = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await? else { continue };
+        // Handler names: a --route table names them; a router's come from the evidence.
+        let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+        if let Some(h) = &rec.evidence
+            && let Some(ev) = get_json::<Evidence>(store, &format!("evidence/{h}")).await?
+        {
+            for r in ev.routed.unwrap_or_default() {
+                handlers.insert(r.route, r.handler);
+            }
+        }
+        let routes: Vec<(&String, &String)> = rec.entries.iter().filter(|(k, _)| is_route(k)).take(MAX_ROUTES).collect();
+        let _ = cb.preload(routes.iter().map(|(_, h)| h.as_str())).await;
+        let routes: Vec<Value> = routes
+            .iter()
+            .map(|(r, h)| json!({ "route": r, "handler": handlers.get(*r).cloned().unwrap_or_default(), "hash": h, "effects": effects(&cb, h) }))
+            .collect();
+        let n = rec.history.len();
+        let eh = shadow_deploy::records::align_history(n, rec.entry_history.as_ref());
+        let ah = shadow_deploy::records::align_history(n, rec.approval_history.as_ref());
+        let history: Vec<Value> =
+            (0..n).rev().map(|i| json!({ "ns": rec.history[i], "routes": eh[i].as_ref().map(route_count), "approvedBy": approvers(ah[i].as_ref()) })).collect();
+        let rule = trust.as_ref().and_then(|t| t.rule(&env).cloned());
+        out.push(json!({
+            "env": env,
+            "seq": rec.seq,
+            "ns": rec.ns,
+            "signer": rec.signer,
+            "hubSigned": rec.hub.is_some(),
+            "strict": rule.is_some(),
+            "rule": rule,
+            "grants": rec.config.grants,
+            "evidence": rec.evidence,
+            "approvedBy": approvers(rec.approvals.as_ref()),
+            "routes": routes,
+            "history": history,
+        }));
+    }
+    Ok(json!({ "envs": out }))
+}
+
+// ---------- promotion requests ----------
+
+/// What a request changes in a namespace's names, and in the routes served.
+async fn def_changes(cb: &mut Codebase, from: Option<&str>, to: Option<&str>) -> Value {
+    let a = match from {
+        Some(f) => cb.get_ns(f).await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    let b = match to {
+        Some(t) => cb.get_ns(t).await.unwrap_or_default(),
+        None => return json!({ "added": [], "changed": [], "removed": [] }),
+    };
+    let mut names: Vec<&String> = a.keys().chain(b.keys()).collect::<HashSet<_>>().into_iter().collect();
+    names.sort();
+    let (mut added, mut changed, mut removed) = (vec![], vec![], vec![]);
+    for n in names {
+        match (a.get(n), b.get(n)) {
+            (x, y) if x == y => {}
+            (None, _) => added.push(n.clone()),
+            (_, None) => removed.push(n.clone()),
+            _ => changed.push(n.clone()),
+        }
+    }
+    json!({ "added": added, "changed": changed, "removed": removed })
+}
+
+fn route_changes(before: &IndexMapRef, after: &IndexMapRef) -> Value {
+    let added: Vec<&String> = after.keys().filter(|k| is_route(k) && !before.contains_key(*k)).collect();
+    let removed: Vec<&String> = before.keys().filter(|k| is_route(k) && !after.contains_key(*k)).collect();
+    let changed: Vec<&String> = after.iter().filter(|(k, h)| is_route(k) && before.get(*k).is_some_and(|b| b != *h)).map(|(k, _)| k).collect();
+    json!({ "added": added, "removed": removed, "changed": changed })
+}
+
+/// The intents of the patches between `from` and `to` on the branch now at `to`, newest first.
+async fn intents(cb: &Codebase, from: Option<&str>, to: &str, limit: usize) -> Vec<Value> {
+    let mut out = vec![];
+    for b in cb.branches().await.unwrap_or_default() {
+        let Ok(Some((ptr, _))) = cb.get_branch(&b).await else { continue };
+        if ptr.ns != to {
+            continue;
+        }
+        for p in cb.log(&b, MAX_PATCHES).await.unwrap_or_default() {
+            if from.is_some_and(|f| p.patch.result == f) || out.len() >= limit {
+                break;
+            }
+            out.push(json!({ "author": p.patch.author, "intent": p.patch.intent, "time": p.patch.time }));
+        }
+        break;
+    }
+    out
+}
+
+/// The approvals given for a request: who, whether they still match it, and until when they count.
+async fn approvals(store: &GuardedStore, r: &PendingRequest) -> R<Vec<Value>> {
+    let mut out = vec![];
+    let keys = store.list(&format!("approvals/{}/{}/", r.env, r.id)).await.map_err(store_fail)?;
+    for k in keys.into_iter().take(MAX_APPROVALS) {
+        let Some(a) = get_json::<Approval>(store, &k).await? else { continue };
+        let fresh = a.field("evidence") == Some(r.evidence.as_str()) && a.field("prev") == Some(r.prev.as_str());
+        out.push(json!({ "principal": a.principal, "fresh": fresh, "expires": a.field("expires") }));
+    }
+    Ok(out)
+}
+
+fn approved_by(list: &[Value]) -> Vec<String> {
+    let mut v: Vec<String> = list.iter().filter(|a| a["fresh"] == json!(true)).filter_map(|a| a["principal"].as_str().map(str::to_string)).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The request as the list shows it: no entries or config (the review has those).
+fn summary(r: &PendingRequest) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in [
+        ("id", json!(r.id)),
+        ("env", json!(r.env)),
+        ("kind", json!(r.kind)),
+        ("from", json!(r.from)),
+        ("ns", json!(r.ns)),
+        ("initiator", json!(r.initiator)),
+        ("responsible", json!(r.responsible)),
+        ("created", json!(r.created)),
+        ("needs", serde_json::to_value(&r.needs).unwrap_or(Value::Null)),
+    ] {
+        m.insert(k.into(), v);
+    }
+    m
+}
+
+/// Pending objects read at most, when listing closed requests (they are never deleted).
+const MAX_CLOSED_SCAN: usize = 1000;
+
+async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>, closed: bool) -> R<Value> {
+    let prefix = match only {
+        Some(e) => format!("pending/{e}/"),
+        None => "pending/".into(),
+    };
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut cb = Codebase::new(s);
+    let mut current: HashMap<String, Option<EnvRecord>> = HashMap::new();
+    let mut out = vec![];
+    let mut found: Vec<(PendingRequest, EnvRecord)> = vec![];
+    for k in store.list(&prefix).await.map_err(store_fail)?.into_iter().take(if closed { MAX_CLOSED_SCAN } else { usize::MAX }) {
+        if !closed && found.len() >= MAX_REQUESTS {
+            break;
+        }
+        let Some(env) = k.split('/').nth(1).map(str::to_string) else { continue };
+        if !sees(tok, &env) {
+            continue;
+        }
+        let Some(r) = get_json::<PendingRequest>(store, &k).await? else { continue };
+        if r.env != env {
+            continue;
+        }
+        if !current.contains_key(&env) {
+            current.insert(env.clone(), get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?);
+        }
+        // A request made for an older record can never be used: it is closed.
+        let Some(cur) = current.get(&env).and_then(|c| c.as_ref()) else { continue };
+        if (record_hash(cur) == r.prev) == closed {
+            continue;
+        }
+        found.push((r, cur.clone()));
+    }
+    // Newest first; closed lists keep the newest MAX_REQUESTS.
+    found.sort_by(|a, b| b.0.created.cmp(&a.0.created));
+    found.truncate(MAX_REQUESTS);
+    for (r, cur) in found {
+        let routes = route_changes(&cur.entries, &r.entries);
+        let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
+        let title = match (&r.kind[..], &r.ns) {
+            ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, 1).await.first().and_then(|i| i["intent"].as_str().map(str::to_string)),
+            _ => None,
+        };
+        let given = approvals(store, &r).await?;
+        let mut m = summary(&r);
+        m.insert("title".into(), json!(title));
+        m.insert("defs".into(), defs);
+        m.insert("routes".into(), routes);
+        m.insert("approvedBy".into(), json!(approved_by(&given)));
+        m.insert("approvals".into(), json!(given));
+        if closed {
+            let done = r.ns.as_ref().is_some_and(|ns| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns));
+            m.insert("outcome".into(), json!(if done { "done" } else { "closed" }));
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(json!({ "requests": out }))
+}
+
+async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environments>, tok: &TokenRecord, env: &str, id: &str) -> R<Value> {
+    if !sees(tok, env) {
+        return Err(err("guard", format!("token {} is not for {env}", tok.principal)));
+    }
+    let Some(r) = get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await? else {
+        return Err(err("missing", format!("no request {id} for {env}")));
+    };
+    if r.env != env || request_id_of(&r.env, &r.prev, r.ns.as_deref(), &r.entries, &r.config) != id {
+        return Err(err("auth", format!("request {id} does not match its own contents; refusing to show it")));
+    }
+    let cur = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?;
+    let open = cur.as_ref().is_some_and(|c| record_hash(c) == r.prev);
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut cb = Codebase::new(s);
+    let routes = cur.as_ref().map(|c| route_changes(&c.entries, &r.entries)).unwrap_or(Value::Null);
+    let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
+    let said = match (&r.kind[..], &r.ns) {
+        ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, MAX_PATCHES).await,
+        _ => vec![],
+    };
+    // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
+    // must not rerun every test. The approval page reruns them before anyone signs.
+    let (evidence, evidence_error) = match (&r.kind[..], &r.ns, open) {
+        ("promote", Some(ns), true) => {
+            let opts = PromoteOptions { fresh: false, one_way: true, responsible: None, drop_pending: vec!["*".into()] };
+            match envs.lock().await.evaluate(env, ns, &opts).await {
+                Ok((e, ..)) => (Some(e), None),
+                Err(e) => (None, Some(e.message())),
+            }
+        }
+        _ => (None, None),
+    };
+    let matches = evidence.as_ref().map(|e| evidence_core_hash(e) == r.evidence);
+    let given = approvals(store, &r).await?;
+    let mut req = serde_json::to_value(&r).map_err(|e| err("internal", e.to_string()))?;
+    if let Value::Object(m) = &mut req {
+        m.remove("initiatorKey");
+    }
+    Ok(json!({
+        "request": req,
+        "open": open,
+        "matches": matches,
+        "evidence": evidence,
+        "evidenceError": evidence_error,
+        "intents": said,
+        "defs": defs,
+        "routes": routes,
+        "approvedBy": approved_by(&given),
+        "approvals": given,
+    }))
+}
+
+// ---------- the trust log ----------
+
+async fn trust_view(store: &Arc<GuardedStore>) -> R<Value> {
+    // Loading the log checks every entry's signatures against the one before.
+    let t = match Trust::load(&**store, store.pinned_root().as_deref()).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(json!({ "trust": null })),
+        Err(e) => return Ok(json!({ "trust": null, "error": e.message() })),
+    };
+    // Who each key belongs to, revoked ones too, and where each key came in.
+    let mut owner: HashMap<String, String> = HashMap::new();
+    for (id, k) in &t.keys {
+        owner.insert(id.clone(), k.principal.clone());
+    }
+    for (id, (k, _)) in &t.revoked {
+        owner.insert(id.clone(), k.principal.clone());
+    }
+    let mut added: HashMap<String, (i64, Value)> = HashMap::new();
+    let mut log = vec![];
+    for (i, se) in t.log.iter().enumerate() {
+        let e = &se.entry;
+        let seq = e.get("seq").and_then(Value::as_i64).unwrap_or(i as i64);
+        let op = e.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        let time = e.get("time").cloned().unwrap_or(Value::Null);
+        let mut new_keys: Vec<Value> = vec![];
+        if op == "root" {
+            new_keys = e.get("keys").and_then(Value::as_array).cloned().unwrap_or_default();
+        } else if op == "enroll" {
+            new_keys = e.get("key").cloned().into_iter().collect();
+        }
+        for k in &new_keys {
+            if let Some(id) = k.get("keyId").and_then(Value::as_str) {
+                added.entry(id.to_string()).or_insert((seq, time.clone()));
+                if let Some(p) = k.get("principal").and_then(Value::as_str) {
+                    owner.entry(id.to_string()).or_insert_with(|| p.to_string());
+                }
+            }
+        }
+        let mut signed: Vec<String> =
+            se.sigs.iter().filter_map(|s| s.get("keyId").and_then(Value::as_str)).map(|id| owner.get(id).cloned().unwrap_or_else(|| id.to_string())).collect();
+        signed.dedup();
+        let key = new_keys.first().cloned().unwrap_or(Value::Null);
+        log.push(json!({
+            "seq": seq,
+            "op": op,
+            "time": time,
+            "env": e.get("env"),
+            // An environment's rule; a branch's has another shape (branchRule).
+            "rule": if op == "env" { e.get("rule") } else { None },
+            "branch": e.get("branch"),
+            "branchRule": if op == "branch" { e.get("rule") } else { None },
+            "principal": key.get("principal").or_else(|| e.get("principal")),
+            "keyId": key.get("keyId").or_else(|| e.get("keyId")),
+            "keys": new_keys.len(),
+            "reason": e.get("reason"),
+            "policy": e.get("policy"),
+            "signedBy": signed,
+        }));
+    }
+    let log: Vec<Value> = log.into_iter().rev().take(MAX_LOG).collect();
+    let key_view = |id: &str, k: &shadow_deploy::TrustKey| {
+        let (seq, time) = added.get(id).cloned().unwrap_or((0, Value::Null));
+        json!({
+            "keyId": id,
+            "principal": k.principal,
+            "kind": k.kind,
+            "passkey": k.webauthn.is_some(),
+            "presence": k.presence,
+            "label": k.label,
+            "scopes": k.scopes,
+            "expires": k.expires,
+            "addedSeq": seq,
+            "addedAt": time,
+        })
+    };
+    let keys: Vec<Value> = t.keys.iter().map(|(id, k)| key_view(id, k)).collect();
+    let revoked: Vec<Value> = t.revoked.iter().map(|(id, (k, why))| json!({ "keyId": id, "principal": k.principal, "reason": why })).collect();
+    let rules: Vec<Value> = t.envs.iter().map(|(e, r)| json!({ "env": e, "rule": r })).collect();
+    let branches: Vec<Value> = t.branches.iter().map(|(b, r)| json!({ "branch": b, "rule": r })).collect();
+    let pending = pending_trust(store, &t).await?;
+    Ok(json!({
+        "trust": {
+            "root": t.root,
+            "seq": t.seq,
+            "policy": t.policy,
+            "hubKey": t.hub_key,
+            "envs": rules,
+            "branches": branches,
+            "keys": keys,
+            "revoked": revoked,
+            "log": log,
+            "pending": pending,
+        }
+    }))
+}
+
+/// Trust changes waiting for people's signatures (`pendingtrust/<id>`) that would land next:
+/// what each changes, in words, who proposed it and who approved it so far. Older ones (made
+/// for an earlier head of the log) can never land, so they aren't shown.
+async fn pending_trust(store: &Arc<GuardedStore>, t: &Trust) -> R<Vec<Value>> {
+    let mut out = vec![];
+    let keys = store.list("pendingtrust/").await.map_err(store_fail)?;
+    for k in keys.iter().take(MAX_REQUESTS) {
+        let Some(se) = get_json::<shadow_deploy::SignedEntry>(store, k).await.ok().flatten() else { continue };
+        let e = &se.entry;
+        let prev = e.get("prev").and_then(Value::as_str).unwrap_or_default();
+        let follows = e.get("seq").and_then(Value::as_i64) == Some(t.seq + 1) && t.log.last().is_some_and(|l| shadow_core::hash::hashes_to(prev, &l.entry));
+        if !follows {
+            continue;
+        }
+        let lines = t.describe_change(e);
+        let (signed_by, _) = t.humans_who_signed(e, shadow_deploy::NS_TRUST, &se.sigs, None);
+        out.push(json!({
+            "id": &k["pendingtrust/".len()..],
+            "seq": e.get("seq"),
+            "op": e.get("op"),
+            "by": e.get("by"),
+            "time": e.get("time"),
+            "summary": lines.first(),
+            "lines": lines.get(1..).unwrap_or_default(),
+            "signedBy": signed_by,
+            "needs": t.policy.threshold,
+            "entry": e,
+            "entryText": serde_json::to_string_pretty(e).unwrap_or_default(),
+        }));
+    }
+    Ok(out)
+}

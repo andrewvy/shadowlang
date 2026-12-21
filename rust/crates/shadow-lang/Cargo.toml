@@ -1,0 +1,14 @@
+[package]
+name = "shadow-lang"
+description = "Shadowlang's front end: lexer, parser, resolver and typechecker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+indexmap.workspace = true

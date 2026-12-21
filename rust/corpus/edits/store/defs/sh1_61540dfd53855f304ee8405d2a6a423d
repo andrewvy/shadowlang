@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[],"ret":{"t":"named","h":"sh1_114f97791ed594f05233a5659c8eef73"},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"record","type":"sh1_114f97791ed594f05233a5659c8eef73","fields":[["apiKey",{"k":"lit","v":"k-123"}],["email",{"k":"lit","v":"ada@work.example"}],["id",{"k":"lit","v":"m1"}]]}}}}

@@ -1,0 +1,3251 @@
+//! Typechecker with effect tracking.
+//!
+//! Top-level definitions carry explicit signatures, so checking is local: each
+//! definition is checked against the signatures of what it calls. Inside bodies,
+//! types are inferred by unification. Effects are collected bottom-up and must be
+//! covered by the declared effect set.
+//!
+//! Expression nodes are identified by address while a definition is checked: the
+//! checker only borrows the tree, so addresses are stable until it returns.
+
+use crate::core::{
+    builtin, builtin_typedef, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children, parse_local_eff,
+    subst_params, tables, wrappable_ops,
+};
+use crate::labels::{LabelContext, check_labels};
+use crate::resolve::{sort_effects, suggest};
+use indexmap::IndexSet;
+use serde_json::{Map, Value, json};
+use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, Type, TypeDef};
+use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+pub type TResult<T> = Result<T, Box<ShadowError>>;
+
+/// What the checker needs to know about the namespace.
+pub trait TypeEnv {
+    /// Signature of a ref / bref / cref expression.
+    fn term_sig(&self, e: &Expr) -> TResult<Type>;
+    fn type_def(&self, h: &str) -> Option<TypeDef>;
+    /// Display name for a type hash, for error messages.
+    fn type_name(&self, h: &str) -> String;
+    /// Display name for a ref / bref, for error messages.
+    fn term_name(&self, _e: &Expr) -> Option<String> {
+        None
+    }
+    /// The definition behind a ref / bref / cref, for its trait bounds and impl info.
+    fn term_def(&self, _e: &Expr) -> Option<Arc<TermDef>> {
+        None
+    }
+    /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
+    fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
+        None
+    }
+    /// The storage name of the table a ref / bref names, if it names one.
+    fn table_name(&self, _e: &Expr) -> Option<String> {
+        None
+    }
+}
+
+/// The key impls are indexed by: a named type's hash, or the builtin type's name.
+pub fn head_key(t: &Type) -> Option<String> {
+    Some(match t {
+        Type::Named { h, .. } => h.clone(),
+        Type::Var { .. } | Type::Param { .. } | Type::Gen { .. } | Type::Fn { .. } | Type::SelfRef { .. } => return None,
+        Type::Int => "Int".into(),
+        Type::Text => "Text".into(),
+        Type::Bool => "Bool".into(),
+        Type::Unit => "Unit".into(),
+        Type::Request => "Request".into(),
+        Type::Response => "Response".into(),
+        Type::Json => "Json".into(),
+        Type::List { .. } => "List".into(),
+        Type::Option { .. } => "Option".into(),
+        Type::Never => "Never".into(),
+    })
+}
+
+pub struct CheckResult {
+    pub effects: Vec<String>,
+    /// The effects the body actually performs.
+    pub performed: Vec<String>,
+    pub holes: Vec<(String, String)>,
+    /// The definition with the checker's choices filled in: dictionaries for trait bounds and methods.
+    pub def: TermDef,
+}
+
+/// Calls whose trait impl comes from the type the caller wants back, not from an argument.
+const DECODERS: &[&str] = &["Request.decode", "Json.decode", "Request.decodeQuery", "Decode.decode"];
+
+pub fn tick(s: &str) -> String {
+    format!("`{s}`")
+}
+
+/// "a", "a and b", "a, b and c".
+pub fn list(xs: &[String]) -> String {
+    if xs.len() <= 1 {
+        return xs.join("");
+    }
+    format!("{} and {}", xs[..xs.len() - 1].join(", "), xs[xs.len() - 1])
+}
+
+fn ticks(xs: &[String]) -> Vec<String> {
+    xs.iter().map(|x| tick(x)).collect()
+}
+
+fn flip(p: i8) -> i8 {
+    -p
+}
+
+fn at(p: Pos) -> Span {
+    Span { start: p, end: Some(p) }
+}
+
+fn span_of_node(s: &NodeSpan) -> Span {
+    Span { start: s.start, end: s.end }
+}
+
+/// The expression whose value a function returns: the end of its let chain.
+pub fn result_expr(mut e: &Expr) -> &Expr {
+    while let ExprKind::Let { body, .. } = &e.k {
+        e = body;
+    }
+    e
+}
+
+fn key(e: &Expr) -> usize {
+    e as *const Expr as usize
+}
+
+fn type_tag(t: &Type) -> &'static str {
+    match t {
+        Type::Int => "Int",
+        Type::Text => "Text",
+        Type::Bool => "Bool",
+        Type::Unit => "Unit",
+        Type::Request => "Request",
+        Type::Response => "Response",
+        Type::Json => "Json",
+        Type::List { .. } => "List",
+        Type::Option { .. } => "Option",
+        Type::Named { .. } => "named",
+        Type::SelfRef { .. } => "self",
+        Type::Fn { .. } => "fn",
+        Type::Param { .. } => "param",
+        Type::Var { .. } => "var",
+        Type::Never => "Never",
+        Type::Gen { .. } => "gen",
+    }
+}
+
+fn named_of(h: &str, args: Vec<Type>) -> Type {
+    if args.is_empty() { Type::Named { h: h.into(), args: None } } else { Type::Named { h: h.into(), args: Some(args) } }
+}
+
+/// Why checking stopped: a type mismatch (turned into a diagnostic by `expect`, which
+/// knows the context), effects that do not fit, or a finished diagnostic.
+enum CErr {
+    Mismatch,
+    Effect(Vec<String>),
+    Diag(Box<ShadowError>),
+}
+
+impl From<Box<ShadowError>> for CErr {
+    fn from(e: Box<ShadowError>) -> CErr {
+        CErr::Diag(e)
+    }
+}
+
+type CR<T> = Result<T, CErr>;
+
+fn diag(e: CErr) -> Box<ShadowError> {
+    match e {
+        CErr::Diag(d) => d,
+        CErr::Mismatch => Box::new(ShadowError::simple("internal", "internal: unhandled type mismatch")),
+        CErr::Effect(_) => Box::new(ShadowError::simple("internal", "internal: unhandled effect mismatch")),
+    }
+}
+
+/// Explains why a type was expected, given how the found type is shown.
+type Because = Rc<dyn Fn(&str) -> Option<Label>>;
+
+/// Where a found type is used, for the diagnostic when it does not fit.
+#[derive(Clone)]
+struct Expectation {
+    /// The span of the expression whose type was found.
+    node: Option<Arc<NodeSpan>>,
+    /// Where it is used, for the note: "argument 1 of `greet`".
+    what: String,
+    /// A secondary label explaining why `expected` was expected.
+    because: Option<Because>,
+    /// The builtin operator this is an argument of, for operator-specific help.
+    op: Option<String>,
+    op_args: Option<Vec<Type>>,
+}
+
+impl Expectation {
+    fn new(node: Option<&Expr>, what: impl Into<String>) -> Expectation {
+        Expectation { node: node.and_then(|n| n.span.clone()), what: what.into(), because: None, op: None, op_args: None }
+    }
+    fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
+        self.because = Some(Rc::new(f));
+        self
+    }
+}
+
+#[derive(Clone)]
+struct WantItem {
+    trait_: String,
+    ty: Type,
+    given: Option<Expr>,
+}
+
+/// A place that needs trait dictionaries: a reference to a bounded function, or a method.
+#[derive(Clone)]
+struct Want {
+    items: Vec<WantItem>,
+    at: Option<Arc<NodeSpan>>,
+    via: String,
+}
+
+#[derive(Clone)]
+struct Deferred {
+    sub: Vec<String>,
+    sup: Vec<String>,
+    found: Type,
+    expected: Type,
+    x: Expectation,
+    at: Option<Arc<NodeSpan>>,
+    handled: Option<(String, Vec<Type>)>,
+}
+
+struct ClauseCx {
+    op: String,
+    ret: Option<Type>,
+    state: Option<Type>,
+    /// The `handle`'s result: what `resume` gives back to the clause once the rest of the body has run.
+    result: Type,
+}
+
+type Effs = IndexSet<String>;
+
+pub struct Checker<'e> {
+    next_var: u32,
+    subst: HashMap<u32, Type>,
+    pub holes: Vec<(String, Type)>,
+    /// Where each effect (or effect variable) was performed, in order.
+    effect_at: Vec<(String, Span, String)>,
+    html_holes: Vec<(Option<Arc<NodeSpan>>, Type, Type)>,
+    /// The function type a lambda passed as an argument is expected to have, for parameters written without types.
+    lam_hint: Option<Type>,
+    /// The types given to lambda parameters written without one, by lambda.
+    lam_params: HashMap<usize, Vec<Type>>,
+    /// Span of the node being inferred.
+    at: Option<Arc<NodeSpan>>,
+    def_name: String,
+    env: &'e dyn TypeEnv,
+    tnames: Vec<String>,
+    /// The type a `?` returns early with: the declared return type, or the innermost lambda's.
+    returns: Option<Type>,
+    /// The declared return type, consumed by the definition's own lambda.
+    top_lambda: Option<Type>,
+    /// Effect variables being solved ("?N"): the least set each must contain so far.
+    eff_sol: HashMap<String, IndexSet<String>>,
+    next_eff: u32,
+    /// Trait bounds of the definition being checked: dictionary i is for bounds[i].
+    bounds: Vec<(usize, String)>,
+    wants: HashMap<usize, Want>,
+    deferred: Vec<Deferred>,
+    clauses: Vec<ClauseCx>,
+    current: Option<(Type, Type, Expectation)>,
+    /// The type inferred for each expression, for the label check that runs after.
+    types: HashMap<usize, Type>,
+    /// Field paths whose record type is not known yet: checked as soon as it is.
+    paths: Vec<PathC>,
+    /// The type a field path passed as an argument is expected to have (a getter, when a function).
+    path_hint: Option<Type>,
+    /// Field paths used as getter functions, with their record type: elaborated into lambdas.
+    getters: HashMap<usize, Type>,
+}
+
+/// `.a.b` of type `Field<r, t>`: `r` must be a record with a field `a` whose type has a field `b` of type `t`.
+#[derive(Clone)]
+struct PathC {
+    r: Type,
+    names: Vec<String>,
+    t: Type,
+    at: Option<Arc<NodeSpan>>,
+}
+
+/// Check a definition against its signature. `is_test` for tests, which may use any granted effect.
+pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> TResult<CheckResult> {
+    let mut c = Checker::new(name, env, d.tparams.iter().flatten().map(|p| p.n.clone()).collect());
+    c.bounds = flat_bounds(d.tparams.as_deref());
+    let ds = d.spans.clone();
+    let Type::Fn { eff: sig_eff, ret: sig_ret, .. } = &d.sig else {
+        return Err(Box::new(ShadowError::simple("internal", "internal: a signature is not a function type")));
+    };
+    for e in sig_eff {
+        if is_eff_param(e) || is_local_eff(e) {
+            continue;
+        }
+        if effect_info(e).is_none() {
+            let known: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
+            let s = suggest(e, &known);
+            let fixed: Vec<String> = sig_eff.iter().map(|x| if x == e && !s.is_empty() { s[0].clone() } else { x.clone() }).collect();
+            let eff_span = ds.as_ref().and_then(|d| d.eff);
+            return Err(Box::new(ShadowError::new(
+                "type",
+                format!("unknown effect {}", tick(e)),
+                None,
+                obj(&[("def", json!(name))]),
+                DiagParts { span: eff_span, ..Default::default() }
+                    .id("S0402")
+                    .label("not an effect")
+                    .notes(vec![format!("effects are {}", list(&ticks(&known)))])
+                    .help(if s.is_empty() {
+                        vec![]
+                    } else {
+                        vec![Help::fix(
+                            format!("an effect with a similar name exists: {}", tick(&s[0])),
+                            eff_span.map(|sp| vec![Edit { span: sp, text: format!("/ {{{}}}", fixed.join(", ")) }]).unwrap_or_default(),
+                            Applicability::Maybe,
+                        )]
+                    }),
+            )));
+        }
+    }
+    c.top_lambda = Some((**sig_ret).clone());
+    let mut top_effs = Effs::new();
+    let lam_type = c.infer(&d.body, &[], &mut top_effs).map_err(diag)?;
+    let Type::Fn { ret: lam_ret, eff: lam_eff, .. } = &lam_type else {
+        return Err(Box::new(ShadowError::simple("internal", "internal: a body is not a lambda")));
+    };
+    let ExprKind::Lam { body: lam_body, .. } = &d.body.k else { return Err(Box::new(ShadowError::simple("internal", "internal: a body is not a lambda"))) };
+    let result = result_expr(lam_body);
+    let mut x = Expectation::new(Some(result), "the return value");
+    if let Some(ds) = ds.clone() {
+        x = x.because(move |exp| Some(Label { span: ds.ret, message: format!("expected {} because of this return type", tick(exp)) }));
+    }
+    c.expect(lam_ret, sig_ret, x).map_err(diag)?;
+    c.check_paths(true).map_err(diag)?;
+    c.check_html_holes().map_err(diag)?;
+    c.solve_effects().map_err(diag)?;
+    let performed = c.expand_effects(lam_eff);
+    // Tests run under the fake test handler set, so they may use any granted effect.
+    // A local effect must be handled, in a test too.
+    let checked: Vec<String> = if is_test { performed.iter().filter(|e| is_local_eff(e)).cloned().collect() } else { performed.clone() };
+    let extra = c.uncovered(&checked, sig_eff).map_err(diag)?;
+    if !extra.is_empty() {
+        let mut all: Vec<String> = sig_eff.clone();
+        for e in &extra {
+            if !all.contains(e) {
+                all.push(e.clone());
+            }
+        }
+        sort_effects(&mut all);
+        let shown = |xs: &[String], c: &mut Checker| xs.iter().map(|e| c.show_effect(e)).collect::<Vec<_>>();
+        let origins_map = c.effect_origins();
+        let origins: Vec<(Span, String)> = extra.iter().filter_map(|e| origins_map.iter().find(|(k, _)| k == e).map(|(_, v)| v.clone())).collect();
+        let shown_all = shown(&all, &mut c);
+        let shown_extra = shown(&extra, &mut c);
+        let sig = format!("/ {{{}}}", shown_all.join(", "));
+        let edits: Vec<Edit> = match &ds {
+            Some(ds) => vec![match ds.eff {
+                Some(e) => Edit { span: e, text: sig.clone() },
+                None => Edit { span: at(ds.ret.end.unwrap_or(ds.ret.start)), text: format!(" {sig}") },
+            }],
+            None => vec![],
+        };
+        let mut labels: Vec<Label> = origins
+            .iter()
+            .skip(1)
+            .enumerate()
+            .map(|(i, o)| Label { span: o.0, message: format!("{} performs {}", tick(&o.1), tick(shown_extra.get(i + 1).map_or("", |s| s))) })
+            .collect();
+        if let Some(ds) = &ds {
+            labels.push(Label {
+                span: ds.eff.unwrap_or(ds.ret),
+                message: if ds.eff.is_some() { "declared effects".into() } else { "the signature declares no effects".into() },
+            });
+        }
+        let mut parts = DiagParts { span: origins.first().map(|o| o.0), ..Default::default() }
+            .id("S0401")
+            .labels(labels)
+            .notes(vec![
+                "effects are permissions: environments grant them and promotion checks them, so every effect a function performs is in its signature".into(),
+            ])
+            .help(vec![Help::fix(
+                format!("declare {} in the signature: {}", if extra.len() > 1 { "them" } else { "it" }, tick(&sig)),
+                edits,
+                Applicability::Maybe,
+            )]);
+        if let Some(o) = origins.first() {
+            parts = parts.label(format!("{} performs {}", tick(&o.1), tick(&shown_extra[0])));
+        }
+        return Err(Box::new(ShadowError::new(
+            "effect",
+            format!("undeclared effect{} {} in {}", if extra.len() > 1 { "s" } else { "" }, list(&ticks(&shown_extra)), tick(name)),
+            None,
+            obj(&[("def", json!(name)), ("missing", json!(shown_extra)), ("fix", json!(format!("declare the effects: {sig}")))]),
+            parts,
+        )));
+    }
+    let labels = {
+        let types = &c.types;
+        let subst_view = &c;
+        let cx = LabelContext {
+            def_name: name.to_string(),
+            env,
+            type_of: &|e: &Expr| types.get(&key(e)).map(|t| subst_view.zonk_ro(t)),
+            show: &|t: &Type| subst_view.show_ro(t),
+        };
+        check_labels(d, is_test, &cx)?
+    };
+    let body = c.elaborate(&d.body).map_err(diag)?;
+    let mut def = d.clone();
+    def.body = body;
+    def.labels = labels;
+    let mut declared: Vec<String> = sig_eff.iter().cloned().collect::<IndexSet<_>>().into_iter().collect();
+    declared.sort();
+    let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
+    perf.sort();
+    let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
+    Ok(CheckResult { effects: declared, performed: perf, holes, def })
+}
+
+fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+impl<'e> Checker<'e> {
+    fn new(def_name: &str, env: &'e dyn TypeEnv, tnames: Vec<String>) -> Checker<'e> {
+        Checker {
+            next_var: 0,
+            subst: HashMap::new(),
+            holes: vec![],
+            effect_at: vec![],
+            html_holes: vec![],
+            lam_hint: None,
+            lam_params: HashMap::new(),
+            at: None,
+            def_name: def_name.to_string(),
+            env,
+            tnames,
+            returns: None,
+            top_lambda: None,
+            eff_sol: HashMap::new(),
+            next_eff: 0,
+            bounds: vec![],
+            wants: HashMap::new(),
+            deferred: vec![],
+            clauses: vec![],
+            current: None,
+            types: HashMap::new(),
+            paths: vec![],
+            path_hint: None,
+            getters: HashMap::new(),
+        }
+    }
+
+    /// A `{x}` hole in markup renders x through Render, which forgets message types. When x is
+    /// itself Html (or a list or option of it), its messages must fit the markup around it.
+    fn check_html_holes(&mut self) -> CR<()> {
+        fn msg_of(c: &Checker, t0: &Type) -> Option<Type> {
+            match c.resolve(t0) {
+                Type::List { a } | Type::Option { a } => msg_of(c, &a),
+                Type::Named { h, args } if h == "Html" => args.and_then(|a| a.into_iter().next()),
+                _ => None,
+            }
+        }
+        let holes = std::mem::take(&mut self.html_holes);
+        for (node, arg, ret) in holes {
+            if let Some(msg) = msg_of(self, &arg) {
+                let x = Expectation { node, what: "the `{...}` in markup".into(), because: None, op: None, op_args: None };
+                self.expect(&Type::Named { h: "Html".into(), args: Some(vec![msg]) }, &ret, x)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where each effect was first performed. Effect variables count for what they were solved to.
+    fn effect_origins(&mut self) -> Vec<(String, (Span, String))> {
+        let mut m: Vec<(String, (Span, String))> = Vec::new();
+        let at = self.effect_at.clone();
+        for (eff, span, via) in at {
+            for e in self.expand_effects(std::slice::from_ref(&eff)) {
+                if !m.iter().any(|(k, _)| *k == e) {
+                    m.push((e, (span, via.clone())));
+                }
+            }
+        }
+        m
+    }
+
+    fn fresh_eff(&mut self) -> String {
+        let v = format!("?{}", self.next_eff);
+        self.next_eff += 1;
+        v
+    }
+
+    /// An effect set with solved variables replaced by what they contain. Unsolved variables stand for nothing.
+    fn expand_effects(&self, eff: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.expand_seen(eff, &mut seen)
+    }
+
+    fn expand_seen(&self, eff: &[String], seen: &mut HashSet<String>) -> Vec<String> {
+        let mut out: IndexSet<String> = IndexSet::new();
+        for e in eff {
+            if e.starts_with('?') {
+                if !seen.insert(e.clone()) {
+                    continue;
+                }
+                let inner: Vec<String> = self.eff_sol.get(e).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+                for x in self.expand_seen(&inner, seen) {
+                    out.insert(x);
+                }
+            } else {
+                out.insert(self.zonk_eff(e));
+            }
+        }
+        let mut v: Vec<String> = out.into_iter().collect();
+        sort_effects(&mut v);
+        v
+    }
+
+    /// A local effect atom with what its type arguments were solved to so far.
+    fn zonk_eff(&self, e: &str) -> String {
+        if !is_local_eff(e) {
+            return e.to_string();
+        }
+        let (h, args) = parse_local_eff(e);
+        if args.is_empty() {
+            return e.to_string();
+        }
+        let z: Vec<Type> = args.iter().map(|a| self.zonk_ro(a)).collect();
+        local_eff(&h, Some(&z))
+    }
+
+    /// A local effect atom in `sub` is covered by an atom of the same effect in `sup` once their type arguments unify.
+    fn covered_by_head(&mut self, e: &str, sup: &[String]) -> CR<bool> {
+        if !is_local_eff(e) {
+            return Ok(false);
+        }
+        let (h, args) = parse_local_eff(e);
+        for o in sup {
+            if !is_local_eff(o) {
+                continue;
+            }
+            let (ph, pargs) = parse_local_eff(o);
+            if ph != h || pargs.len() != args.len() {
+                continue;
+            }
+            let before = self.subst.clone();
+            let mut r = Ok(());
+            for (a, b) in args.iter().zip(&pargs) {
+                r = self.unify(a, b, 0);
+                if r.is_err() {
+                    break;
+                }
+            }
+            match r {
+                Ok(()) => return Ok(true),
+                Err(CErr::Mismatch | CErr::Effect(_)) => self.subst = before,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    /// The effects of `performed` that `declared` does not cover.
+    fn uncovered(&mut self, performed: &[String], declared: &[String]) -> CR<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for e in performed {
+            if declared.contains(e) || grant_covers(declared, e) || self.covered_by_head(e, declared)? {
+                continue;
+            }
+            out.push(e.clone());
+        }
+        let z: IndexSet<String> = out.iter().map(|e| self.zonk_eff(e)).collect();
+        Ok(z.into_iter().collect())
+    }
+
+    pub fn show_effect(&self, e: &str) -> String {
+        if is_eff_param(e) {
+            let i = eff_param_index(e);
+            return self.tnames.get(i).cloned().unwrap_or_else(|| format!("e{i}"));
+        }
+        if let Some((base, h)) = crate::core::origin_eff(e)
+            && shadow_core::hash::is_hash_like(h)
+        {
+            return format!("{base}<{}>", self.env.type_name(h));
+        }
+        if is_local_eff(e) {
+            let (h, args) = parse_local_eff(e);
+            let a = if args.is_empty() { String::new() } else { format!("<{}>", args.iter().map(|a| self.show_ro(a)).collect::<Vec<_>>().join(", ")) };
+            return format!("{}{a}", self.env.type_name(&h));
+        }
+        e.to_string()
+    }
+
+    /// The effects of a `handle` body that escape it: everything but the handled effect.
+    fn escape(&mut self, inner: &Effs, handled: (String, Vec<Type>), effs: &mut Effs) -> CR<()> {
+        let mut v: Option<String> = None;
+        for x in inner {
+            if x.starts_with('?') {
+                let var = match &v {
+                    Some(v) => v.clone(),
+                    None => {
+                        let nv = self.fresh_eff();
+                        effs.insert(nv.clone());
+                        v = Some(nv.clone());
+                        nv
+                    }
+                };
+                self.deferred.push(Deferred {
+                    sub: vec![x.clone()],
+                    sup: vec![var],
+                    found: Type::Unit,
+                    expected: Type::Unit,
+                    x: Expectation::new(None, "the handled body"),
+                    at: self.at.clone(),
+                    handled: Some(handled.clone()),
+                });
+                continue;
+            }
+            if !self.handles(x, &handled)? {
+                effs.insert(x.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// True if `e` is the handled effect; its type arguments must then agree with the handler's.
+    fn handles(&mut self, e: &str, handled: &(String, Vec<Type>)) -> CR<bool> {
+        if !is_local_eff(e) {
+            return Ok(false);
+        }
+        let (h, args) = parse_local_eff(e);
+        if h != handled.0 {
+            return Ok(false);
+        }
+        for (i, a) in args.iter().enumerate() {
+            let b = handled.1.get(i).cloned().unwrap_or(Type::Var { id: u32::MAX });
+            match self.unify(a, &b, 0) {
+                Ok(()) => {}
+                Err(CErr::Mismatch | CErr::Effect(_)) => {
+                    let msg = format!(
+                        "the body performs {}, but the handler handles {}",
+                        tick(&self.show_effect(e)),
+                        tick(&self.show_effect(&local_eff(&handled.0, Some(&handled.1))))
+                    );
+                    return Err(self.fail(
+                        "S0302",
+                        msg,
+                        DiagParts::default()
+                            .label("the effect's type arguments differ")
+                            .note("one handler handles every use of its effect in the body, so they must agree"),
+                        &[],
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Require effect set `sub` to be covered by `sup`. A concrete effect missing from `sup` goes into
+    /// `sup`'s first variable; without one it is a mismatch. Variables in `sub` are checked again once solved.
+    fn include(&mut self, sub: &[String], sup: &[String], ctx: Option<(Type, Type, Expectation)>) -> CR<()> {
+        let mut sup_all: IndexSet<String> = self.expand_effects(sup).into_iter().collect();
+        let sup_vars: Vec<&String> = sup.iter().filter(|e| e.starts_with('?')).collect();
+        let mut missing: Vec<String> = Vec::new();
+        for e in sub {
+            if e.starts_with('?') {
+                if sup.contains(e) {
+                    continue;
+                }
+                let (found, expected, x) = ctx.clone().unwrap_or((Type::Unit, Type::Unit, Expectation::new(None, "a function value")));
+                self.deferred.push(Deferred { sub: vec![e.clone()], sup: sup.to_vec(), found, expected, x, at: self.at.clone(), handled: None });
+                continue;
+            }
+            let all: Vec<String> = sup_all.iter().cloned().collect();
+            if sup_all.contains(&self.zonk_eff(e)) || grant_covers(&all, e) || self.covered_by_head(e, &all)? {
+                continue;
+            }
+            if let Some(v) = sup_vars.first() {
+                self.eff_sol.entry((*v).clone()).or_default().insert(e.clone());
+                sup_all.insert(e.clone());
+                continue;
+            }
+            missing.push(e.clone());
+        }
+        if !missing.is_empty() {
+            let mut m: Vec<String> = missing.into_iter().collect::<IndexSet<_>>().into_iter().collect();
+            sort_effects(&mut m);
+            return Err(CErr::Effect(m));
+        }
+        Ok(())
+    }
+
+    /// Re-check deferred inclusions until nothing changes.
+    fn solve_effects(&mut self) -> CR<()> {
+        for _round in 0..50 {
+            let before: usize = self.eff_sol.values().map(|s| s.len()).sum();
+            let mut i = 0;
+            while i < self.deferred.len() {
+                let d = self.deferred[i].clone();
+                i += 1;
+                let saved = self.at.clone();
+                self.at = d.at.clone();
+                let r = (|| -> CR<()> {
+                    let sub = self.expand_effects(&d.sub);
+                    let sub = match &d.handled {
+                        Some(h) => {
+                            let mut keep = Vec::new();
+                            for x in sub {
+                                if !self.handles(&x, h)? {
+                                    keep.push(x);
+                                }
+                            }
+                            keep
+                        }
+                        None => sub,
+                    };
+                    self.include(&sub, &d.sup, None)
+                })();
+                let r = match r {
+                    Err(CErr::Effect(extra)) => Err(self.effect_mismatch(&d.found, &d.expected, &extra, &d.x)),
+                    r => r,
+                };
+                self.at = saved;
+                r?;
+            }
+            let after: usize = self.eff_sol.values().map(|s| s.len()).sum();
+            if after == before {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn fail(&self, id: &str, msg: impl Into<String>, parts: DiagParts, extra: &[(&str, Value)]) -> CErr {
+        let mut detail = obj(&[("def", json!(self.def_name))]);
+        for (k, v) in extra {
+            detail.insert(k.to_string(), v.clone());
+        }
+        let mut parts = parts.id(id);
+        if parts.span.is_none() {
+            parts.span = self.at.as_deref().map(span_of_node);
+        }
+        CErr::Diag(Box::new(ShadowError::new("type", msg, None, detail, parts)))
+    }
+
+    fn fresh(&mut self) -> Type {
+        let t = Type::Var { id: self.next_var };
+        self.next_var += 1;
+        t
+    }
+
+    fn resolve(&self, t: &Type) -> Type {
+        let mut t = t.clone();
+        while let Type::Var { id } = t {
+            match self.subst.get(&id) {
+                Some(n) => t = n.clone(),
+                None => break,
+            }
+        }
+        t
+    }
+
+    /// A type with its solved variables filled in.
+    pub fn zonk_ro(&self, t: &Type) -> Type {
+        match self.resolve(t) {
+            Type::List { a } => Type::List { a: Box::new(self.zonk_ro(&a)) },
+            Type::Option { a } => Type::Option { a: Box::new(self.zonk_ro(&a)) },
+            Type::Fn { params, ret, eff } => {
+                Type::Fn { params: params.iter().map(|p| self.zonk_ro(p)).collect(), ret: Box::new(self.zonk_ro(&ret)), eff: self.expand_effects(&eff) }
+            }
+            Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.iter().map(|a| self.zonk_ro(a)).collect()) },
+            t => t,
+        }
+    }
+
+    fn zonk(&self, t: &Type) -> Type {
+        self.zonk_ro(t)
+    }
+
+    pub fn show_ro(&self, t: &Type) -> String {
+        match self.zonk_ro(t) {
+            Type::List { a } => format!("List<{}>", self.show_ro(&a)),
+            Type::Option { a } => format!("Option<{}>", self.show_ro(&a)),
+            // `Router<Unit>` is written bare, as a signature says it, and so is a router that
+            // fits under any guard.
+            Type::Named { h, args: Some(a) } if (h == "Router" || h == "Route") && matches!(a[..], [Type::Unit | Type::Var { .. }]) => h,
+            Type::Named { h, args } => format!(
+                "{}{}",
+                self.env.type_name(&h),
+                match args {
+                    Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(|x| self.show_ro(x)).collect::<Vec<_>>().join(", ")),
+                    _ => String::new(),
+                }
+            ),
+            Type::Fn { params, ret, eff } => format!(
+                "fn({}) -> {}{}",
+                params.iter().map(|p| self.show_ro(p)).collect::<Vec<_>>().join(", "),
+                self.show_ro(&ret),
+                if eff.is_empty() { String::new() } else { format!(" / {{{}}}", eff.iter().map(|e| self.show_effect(e)).collect::<Vec<_>>().join(", ")) }
+            ),
+            Type::Param { i } => self.tnames.get(i as usize).cloned().unwrap_or_else(|| format!("t{i}")),
+            Type::Var { .. } => "_".into(),
+            Type::Gen { n } => n,
+            t => type_tag(&t).to_string(),
+        }
+    }
+
+    fn show(&self, t: &Type) -> String {
+        self.show_ro(t)
+    }
+
+    fn occurs(&self, id: u32, t: &Type) -> bool {
+        match self.resolve(t) {
+            Type::Var { id: j } => j == id,
+            Type::List { a } | Type::Option { a } => self.occurs(id, &a),
+            Type::Fn { params, ret, .. } => params.iter().any(|p| self.occurs(id, p)) || self.occurs(id, &ret),
+            Type::Named { args, .. } => args.iter().flatten().any(|a| self.occurs(id, a)),
+            _ => false,
+        }
+    }
+
+    /// Unify a found type `x` with an expected type `y`. Effects are checked by inclusion.
+    /// `pol` is the variance: 1 where `x` flows into `y`, -1 under a function parameter, 0 both ways.
+    fn unify(&mut self, x: &Type, y: &Type, pol: i8) -> CR<()> {
+        let a = self.resolve(x);
+        let b = self.resolve(y);
+        if let (Type::Var { id: i }, Type::Var { id: j }) = (&a, &b)
+            && i == j
+        {
+            return Ok(());
+        }
+        if let Type::Var { id } = a {
+            if self.occurs(id, &b) {
+                let shown = self.show(&b);
+                return Err(self.fail(
+                    "S0309",
+                    "infinite type",
+                    DiagParts::default().label(format!("this would have to contain itself: {}", tick(&shown))),
+                    &[],
+                ));
+            }
+            self.subst.insert(id, b);
+            return Ok(());
+        }
+        if matches!(b, Type::Var { .. }) {
+            return self.unify(&b, &a, flip(pol));
+        }
+        // Never has no values, so it flows anywhere.
+        if (matches!(a, Type::Never) && pol == 1) || (matches!(b, Type::Never) && pol == -1) {
+            return Ok(());
+        }
+        if type_tag(&a) != type_tag(&b) {
+            return Err(CErr::Mismatch);
+        }
+        match (&a, &b) {
+            (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => return self.unify(x, y, pol),
+            (Type::Named { h: ha, args: aa }, Type::Named { h: hb, args: ba }) => {
+                if ha != hb {
+                    return Err(CErr::Mismatch);
+                }
+                // Type arguments are invariant; Html and Attribute only produce their messages, so theirs are covariant.
+                let aa = aa.clone().unwrap_or_default();
+                let ba = ba.clone().unwrap_or_default();
+                if aa.len() != ba.len() {
+                    return Err(CErr::Mismatch);
+                }
+                let co = ha == "Html" || ha == "Attribute";
+                for (x, y) in aa.iter().zip(&ba) {
+                    self.unify(x, y, if co { pol } else { 0 })?;
+                }
+            }
+            (Type::Param { i }, Type::Param { i: j }) if i != j => return Err(CErr::Mismatch),
+            (Type::Fn { params: pa, ret: ra, eff: ea }, Type::Fn { params: pb, ret: rb, eff: eb }) => {
+                if pa.len() != pb.len() {
+                    return Err(CErr::Mismatch);
+                }
+                for (p, q) in pa.iter().zip(pb) {
+                    self.unify(p, q, flip(pol))?;
+                }
+                self.unify(ra, rb, pol)?;
+                self.effects_flow(ea, eb, pol)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Check effect inclusion for a function type in position `pol`.
+    fn effects_flow(&mut self, found: &[String], expected: &[String], pol: i8) -> CR<()> {
+        if pol != -1 {
+            self.include(found, expected, self.current.clone())?;
+        }
+        if pol != 1 {
+            self.include(expected, found, self.current.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Unify a found type with an expected one, or report a mismatch at the node that produced it.
+    fn expect(&mut self, found: &Type, expected: &Type, x: Expectation) -> CR<()> {
+        let saved = self.current.take();
+        self.current = Some((found.clone(), expected.clone(), x.clone()));
+        let r = self.unify(found, expected, 1);
+        let out = match r {
+            Ok(()) => Ok(()),
+            Err(CErr::Diag(d)) => Err(CErr::Diag(d)),
+            Err(CErr::Effect(extra)) => Err(self.effect_mismatch(found, expected, &extra, &x)),
+            Err(CErr::Mismatch) => {
+                let f = self.show(found);
+                let exp = self.show(expected);
+                let span = x.node.clone().or_else(|| self.at.clone());
+                let because = x.because.as_ref().and_then(|b| b(&exp));
+                let (help, mut notes) = self.mismatch_help(&self.zonk(found), &self.zonk(expected), span.as_deref(), &x);
+                if span.is_none() {
+                    notes.push(format!("in {} of {}", x.what, tick(&self.def_name)));
+                }
+                Err(CErr::Diag(Box::new(ShadowError::new(
+                    "type",
+                    "mismatched types",
+                    None,
+                    obj(&[("def", json!(self.def_name)), ("expected", json!(exp)), ("found", json!(f))]),
+                    DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                        .id("S0302")
+                        .label(format!("expected {}, found {}", tick(&exp), tick(&f)))
+                        .labels(because.into_iter().collect())
+                        .notes(notes)
+                        .help(help),
+                ))))
+            }
+        };
+        self.current = saved;
+        out
+    }
+
+    /// A function value that performs more effects than its destination allows (S0403).
+    fn effect_mismatch(&self, found: &Type, expected: &Type, extra: &[String], x: &Expectation) -> CErr {
+        let f = self.show(found);
+        let exp = self.show(expected);
+        let span = x.node.clone().or_else(|| self.at.clone());
+        let ex = list(&ticks(extra));
+        CErr::Diag(Box::new(ShadowError::new(
+            "effect",
+            format!("a function that performs {ex} is used where {} is expected", tick(&exp)),
+            None,
+            obj(&[("def", json!(self.def_name)), ("expected", json!(exp)), ("found", json!(f)), ("missing", json!(extra))]),
+            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                .id("S0403")
+                .label(format!("this performs {ex}"))
+                .notes(vec![
+                    format!("in {}: expected {}, found {}", x.what, tick(&exp), tick(&f)),
+                    "a function's effects are part of its type, so passing it on cannot hide them from the signature that runs it".into(),
+                ])
+                .help(vec![Help::msg(format!(
+                    "allow {} in the expected function type, as in {}, and declare {} where the function is called",
+                    if extra.len() > 1 { "these effects" } else { "this effect" },
+                    tick(&format!("fn(..) -> .. / {{{}}}", extra.join(", "))),
+                    if extra.len() > 1 { "them" } else { "it" }
+                ))]),
+        )))
+    }
+
+    /// Conversions and habits worth suggesting for a found/expected pair.
+    fn mismatch_help(&self, found: &Type, expected: &Type, span: Option<&NodeSpan>, x: &Expectation) -> (Vec<Help>, Vec<String>) {
+        let mut help = vec![];
+        let mut notes = vec![];
+        let wrap = |pre: &str, post: &str| -> Option<Vec<Edit>> {
+            span.and_then(|s| s.end.map(|end| vec![Edit { span: at(s.start), text: pre.into() }, Edit { span: at(end), text: post.into() }]))
+        };
+        let fix = |m: &str, edits: Option<Vec<Edit>>, a: Applicability| Help { message: m.into(), edits, applicability: Some(a) };
+        let f = self.show(found);
+        let e = self.show(expected);
+        let op = x.op.as_deref();
+        // Router<c>: a handler or routers under the wrong guard, or none.
+        if x.what.starts_with("the value a guard passes on")
+            || x.what.starts_with("the routes under this guard")
+            || x.what.starts_with("the value an outer guard")
+        {
+            notes.push(format!("in {}", x.what));
+        }
+        let ctx = |t: &Type| match t {
+            Type::Named { h, args: Some(a) } if (h == "Router" || h == "Route") && a.len() == 1 && !matches!(a[0], Type::Var { .. }) => {
+                Some((h.clone(), a[0].clone()))
+            }
+            _ => None,
+        };
+        if let (Some((fh, fc)), Some((eh, ec))) = (ctx(found), ctx(expected))
+            && fh == eh
+        {
+            let (fs, es) = (self.show(&fc), self.show(&ec));
+            if matches!(ec, Type::Unit) {
+                notes.push(format!(
+                    "{} holds routes whose handlers take a {} first, which a guard passes on, and no guard is in front of them here",
+                    tick(&f),
+                    tick(&fs)
+                ));
+                help.push(Help::msg(format!(
+                    "put them under a guard that passes on {}: `Route.with(guard, routes)` with `fn guard(req: Request): Result<{fs}, HttpError>`",
+                    tick(&fs)
+                )));
+            } else if matches!(fc, Type::Unit) {
+                notes.push(format!("a guard here passes on {}, so the routes under it are a {}", tick(&es), tick(&e)));
+            } else {
+                notes.push(format!("these routes take a {} first, but the guard in front of them passes on {}", tick(&fs), tick(&es)));
+            }
+            return (help, notes);
+        }
+        if matches!(op, Some("+" | "-" | "*" | "/" | "%")) {
+            let op = op.unwrap();
+            notes.push(format!("{} works on {} values", tick(op), tick("Int")));
+            if op == "+" && f == "Text" {
+                let all_text = x.op_args.iter().flatten().all(|t| ["Text", "_"].contains(&self.show(t).as_str()));
+                let parent = self.at.as_ref().and_then(|a| a.op);
+                if all_text {
+                    help.push(fix("join text with `++`", parent.map(|p| vec![Edit { span: p, text: "++".into() }]), Applicability::Machine));
+                } else {
+                    help.push(Help::msg("to build text, convert the number and join with `++`, as in `Int.toText(n) ++ \" items\"`"));
+                }
+                return (help, notes);
+            }
+        }
+        if op == Some("++") {
+            notes.push("`++` joins two `Text` values".into());
+        }
+        if matches!(op, Some("==" | "!=")) {
+            notes.push(format!("{} compares two values of the same type", tick(op.unwrap())));
+        }
+        if matches!(op, Some("&&" | "||" | "!")) {
+            notes.push(format!("{} works on {} values", tick(op.unwrap()), tick("Bool")));
+        }
+        if x.what == "the condition" && f == "Int" {
+            notes.push("conditions must be `Bool`; compare explicitly, as in `n != 0`".into());
+        }
+        if e == "Text" && f == "Int" {
+            help.push(fix("convert the number to text", wrap("Int.toText(", ")"), Applicability::Maybe));
+        } else if e == "Int" && f == "Text" {
+            help.push(fix(
+                "parse the text, with a fallback for text that is not a number",
+                wrap("Option.withDefault(Text.toInt(", "), 0)"),
+                Applicability::Maybe,
+            ));
+        } else if matches!(expected, Type::Option { a } if self.show(a) == f) {
+            help.push(fix("wrap the value in `Some`", wrap("Some(", ")"), Applicability::Maybe));
+        } else if matches!(found, Type::Option { a } if self.show(a) == e) {
+            help.push(fix("give a value for `None`", wrap("Option.withDefault(", ", ?default)"), Applicability::Placeholder));
+            notes.push("or handle both cases: `match value { Some(v) => v, None => ... }`".into());
+        } else if matches!(expected, Type::List { a } if self.show(a) == f) {
+            help.push(fix("make a one-item list", wrap("[", "]"), Applicability::Maybe));
+        } else if matches!(found, Type::Fn { params, ret, .. } if params.is_empty() && self.show(ret) == e) {
+            help.push(fix("call the function", span.and_then(|s| s.end.map(|end| vec![Edit { span: at(end), text: "()".into() }])), Applicability::Maybe));
+        } else if f == "Unit" && span.is_some_and(|s| s.semi) {
+            help.push(fix(
+                "remove this `;` to return the value of the expression before it",
+                Some(vec![Edit { span: span_of_node(span.unwrap()), text: String::new() }]),
+                Applicability::Maybe,
+            ));
+        }
+        (help, notes)
+    }
+
+    /// Fresh type and effect variables for a callee's type and effect parameters.
+    fn instantiate(&mut self, t: &Type, m: &mut HashMap<String, Type>, em: &mut HashMap<String, String>) -> Type {
+        match t {
+            Type::Gen { n } => self.param_var(m, &format!("g:{n}")),
+            Type::Param { i } => self.param_var(m, &format!("p:{i}")),
+            Type::List { a } => Type::List { a: Box::new(self.instantiate(a, m, em)) },
+            Type::Option { a } => Type::Option { a: Box::new(self.instantiate(a, m, em)) },
+            Type::Named { h, args: Some(args) } if !args.is_empty() => {
+                Type::Named { h: h.clone(), args: Some(args.iter().map(|a| self.instantiate(a, m, em)).collect()) }
+            }
+            Type::Fn { params, ret, eff } => {
+                let mut ne = Vec::new();
+                for e in eff {
+                    if is_local_eff(e) {
+                        let (h, args) = parse_local_eff(e);
+                        if args.is_empty() {
+                            ne.push(e.clone());
+                        } else {
+                            let a: Vec<Type> = args.iter().map(|a| self.instantiate(a, m, em)).collect();
+                            ne.push(local_eff(&h, Some(&a)));
+                        }
+                        continue;
+                    }
+                    if !is_eff_param(e) {
+                        ne.push(e.clone());
+                        continue;
+                    }
+                    if !em.contains_key(e) {
+                        let v = self.fresh_eff();
+                        em.insert(e.clone(), v);
+                    }
+                    ne.push(em[e].clone());
+                }
+                Type::Fn { params: params.iter().map(|p| self.instantiate(p, m, em)).collect(), ret: Box::new(self.instantiate(ret, m, em)), eff: ne }
+            }
+            t => t.clone(),
+        }
+    }
+
+    fn inst(&mut self, t: &Type, m: &mut HashMap<String, Type>) -> Type {
+        self.instantiate(t, m, &mut HashMap::new())
+    }
+
+    /// Fresh type arguments for a generic user type, and its declaration.
+    fn inst_type(&mut self, h: &str) -> CR<(TypeDef, Vec<Type>)> {
+        let td = self.type_def(h)?;
+        let args = td.params.iter().flatten().map(|_| self.fresh()).collect();
+        Ok((td, args))
+    }
+
+    /// A field type of type `h` with arguments `args`.
+    fn field_type(&self, t: &Type, h: &str, args: &[Type]) -> Type {
+        subst_params(&unself(t, h), args)
+    }
+
+    fn type_def(&self, h: &str) -> CR<TypeDef> {
+        if let Some(t) = builtin_typedef(h) {
+            return Ok(t.clone());
+        }
+        self.env.type_def(h).ok_or_else(|| CErr::Diag(Box::new(ShadowError::simple("missing", format!("internal: type {h} is not loaded")))))
+    }
+
+    /// Only the definitions an opaque type names may see its representation (S0326).
+    fn see_inside(&self, h: &str, td: &TypeDef, what: &str, span: Option<Arc<NodeSpan>>) -> CR<()> {
+        let Some(opaque) = &td.opaque else { return Ok(()) };
+        if opaque.contains(&self.def_name) {
+            return Ok(());
+        }
+        let name = self.env.type_name(h);
+        let who = if opaque.is_empty() { "nothing may".to_string() } else { format!("only {} may", list(&ticks(opaque))) };
+        let help = if h == "Secret" {
+            vec![]
+        } else if opaque.iter().any(|f| f.contains(':')) {
+            vec![Help::msg(format!(
+                "{} belongs to the library {}: use the functions it exports to build or read it",
+                tick(&name),
+                tick(opaque[0].split(':').next().unwrap_or(""))
+            ))]
+        } else {
+            let mut all = opaque.clone();
+            all.push(self.def_name.clone());
+            vec![Help::msg(format!(
+                "to let {} see inside, add it to the type: {}",
+                tick(&self.def_name),
+                tick(&format!("opaque type {name} = ... for {}", all.join(", ")))
+            ))]
+        };
+        let span = span.or_else(|| self.at.clone());
+        Err(self.fail(
+            "S0326",
+            format!("{} is opaque: {who} {what} it", tick(&name)),
+            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                .label(format!("{} cannot {what} a {}", tick(&self.def_name), tick(&name)))
+                .notes(if h == "Secret" {
+                    vec!["a secret's value is read only with `declassify(s, \"reason\")`, which performs the `Declassify` effect".into()]
+                } else {
+                    vec![format!("pass {} values whole, or call one of the definitions the type names", tick(&name))]
+                })
+                .help(help),
+            &[],
+        ))
+    }
+
+    /// Check the field paths whose record type is known by now. `last`: at the end of the
+    /// definition, when a path whose record type is still unknown is an error.
+    fn check_paths(&mut self, last: bool) -> CR<()> {
+        let pending = std::mem::take(&mut self.paths);
+        for (i, p) in pending.iter().enumerate() {
+            let r = self.resolve(&p.r);
+            if matches!(r, Type::Var { .. }) {
+                if !last {
+                    self.paths.push(p.clone());
+                    continue;
+                }
+                self.paths.extend(pending[i + 1..].iter().cloned());
+                let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
+                let span = p.at.clone().or_else(|| self.at.clone());
+                return Err(self.fail(
+                    "S0308",
+                    format!("cannot tell which record {} is a path into", tick(&path)),
+                    DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }.label("the checker cannot tell the record type here").help(vec![Help::msg(format!(
+                        "pass the path where its record type is known, as in `Field.get({path}, todo)`, or annotate a binding: `let f: Field<Todo, Bool> = {path};`"
+                    ))]),
+                    &[],
+                ));
+            }
+            let saved = self.at.clone();
+            self.at = p.at.clone();
+            let found = self.walk_path(&r, &p.names);
+            let r = match found {
+                Ok(ft) => {
+                    let path: String = p.names.iter().map(|n| format!(".{n}")).collect();
+                    self.expect(&ft, &p.t, Expectation::new(None, format!("the field path {}", tick(&path))))
+                }
+                Err(e) => Err(e),
+            };
+            self.at = saved;
+            if let Err(e) = r {
+                self.paths.extend(pending[i + 1..].iter().cloned());
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The type at the end of a field path from a record type, or the error for the first step that has no such field.
+    fn walk_path(&mut self, r: &Type, names: &[String]) -> CR<Type> {
+        let mut cur = r.clone();
+        for (i, name) in names.iter().enumerate() {
+            let rt = self.resolve(&cur);
+            let so_far: String = names[..i].iter().map(|n| format!(".{n}")).collect();
+            let Type::Named { h, args } = &rt else {
+                let shown = self.show(&rt);
+                let note = if i == 0 {
+                    format!("a field path starts from a record type, and this one starts from {}", tick(&shown))
+                } else {
+                    format!("{} is a {}", tick(&so_far), tick(&shown))
+                };
+                return Err(self.fail(
+                    "S0303",
+                    format!("{} has no fields", tick(&shown)),
+                    DiagParts::default().label(format!("cannot take {} from a {}", tick(&format!(".{name}")), tick(&shown))).notes(vec![note]),
+                    &[],
+                ));
+            };
+            let td = self.type_def(h)?;
+            self.see_inside(h, &td, "read the fields of", None)?;
+            let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == name).map(|(_, t)| t.clone()) else {
+                let fields: Vec<String> = td.record.iter().flatten().map(|(n, _)| n.clone()).collect();
+                let s = suggest(name, &fields);
+                return Err(self.fail(
+                    "S0303",
+                    format!("{} has no field {}", tick(&td.name), tick(name)),
+                    DiagParts::default()
+                        .label(format!("unknown field {}", tick(&format!(".{name}"))))
+                        .notes(if fields.is_empty() {
+                            vec![format!("{} is a variant type; a field path names record fields only", tick(&td.name))]
+                        } else {
+                            vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&fields)))]
+                        })
+                        .help(if s.is_empty() {
+                            vec![]
+                        } else {
+                            vec![Help::msg(format!("a field with a similar name exists: {}", tick(&format!(".{}", s[0]))))]
+                        }),
+                    &[],
+                ));
+            };
+            cur = self.field_type(&ft, h, args.as_deref().unwrap_or_default());
+        }
+        Ok(cur)
+    }
+
+    fn infer(&mut self, e: &Expr, locals: &[Type], effs: &mut Effs) -> CR<Type> {
+        let saved = self.at.clone();
+        if let Some(s) = &e.span {
+            self.at = Some(s.clone());
+        }
+        let r = self.infer_inner(e, locals, effs);
+        self.at = saved;
+        let t = r?;
+        self.types.insert(key(e), t.clone());
+        Ok(t)
+    }
+
+    fn callee_name(&self, f: &Expr) -> String {
+        match &f.k {
+            ExprKind::Builtin { name, .. } => name.clone(),
+            ExprKind::Local { .. } => "this local function".into(),
+            _ => self.env.term_name(f).unwrap_or_else(|| "this function".into()),
+        }
+    }
+
+    fn infer_inner(&mut self, e: &Expr, locals: &[Type], effs: &mut Effs) -> CR<Type> {
+        match &e.k {
+            ExprKind::FieldPath { names } => {
+                let (r, t) = (self.fresh(), self.fresh());
+                self.paths.push(PathC { r: r.clone(), names: names.clone(), t: t.clone(), at: self.at.clone() });
+                // Passed where a one-argument function is expected, a path is its getter: `List.map(todos, .title)`.
+                let getter = matches!(self.path_hint.take().map(|h| self.resolve(&h)), Some(Type::Fn { params, .. }) if params.len() == 1);
+                if getter {
+                    self.getters.insert(key(e), r.clone());
+                    return Ok(Type::Fn { params: vec![r], ret: Box::new(t), eff: vec![] });
+                }
+                Ok(Type::Named { h: "Field".into(), args: Some(vec![r, t]) })
+            }
+            ExprKind::Lit { v, .. } => Ok(match v {
+                Value::Null => Type::Unit,
+                Value::Number(_) => Type::Int,
+                Value::String(_) => Type::Text,
+                _ => Type::Bool,
+            }),
+            ExprKind::Local { i } => Ok(locals.get(locals.len().wrapping_sub(1 + *i as usize)).cloned().unwrap_or(Type::Var { id: u32::MAX })),
+            ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
+                let mut m = HashMap::new();
+                let sig = self.env.term_sig(e)?;
+                let t = self.inst(&sig, &mut m);
+                let td = self.env.term_def(e);
+                let bs = flat_bounds(td.as_ref().and_then(|d| d.tparams.as_deref()));
+                if !bs.is_empty() {
+                    let items = bs.iter().map(|(i, tr)| WantItem { trait_: tr.clone(), ty: self.param_var(&mut m, &format!("p:{i}")), given: None }).collect();
+                    let via = self.callee_name(e);
+                    self.want(e, items, via);
+                }
+                Ok(t)
+            }
+            ExprKind::Builtin { name, .. } => {
+                let Some(b) = builtin(name) else {
+                    return Err(self.fail("S0201", format!("unknown builtin {}", tick(name)), DiagParts::default(), &[]));
+                };
+                let mut m = HashMap::new();
+                let t = self.inst(&b.sig, &mut m);
+                if let Some(bounds) = b.bounds.as_ref().filter(|b| !b.is_empty()) {
+                    let items =
+                        bounds.iter().map(|(g, tr)| WantItem { trait_: tr.clone(), ty: self.param_var(&mut m, &format!("g:{g}")), given: None }).collect();
+                    self.want(e, items, name.clone());
+                }
+                Ok(t)
+            }
+            ExprKind::Method { trait_, m: mname, .. } => {
+                let td = self.trait_def(trait_)?;
+                let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == mname).map(|(_, t)| t.clone()) else {
+                    return Err(self.fail("S0201", format!("trait {} has no method {}", tick(&td.name), tick(mname)), DiagParts::default(), &[]));
+                };
+                let mut m = HashMap::new();
+                let t = self.inst(&ft, &mut m);
+                let ty = self.param_var(&mut m, "p:0");
+                self.want(e, vec![WantItem { trait_: trait_.clone(), ty, given: None }], format!("{}.{mname}", td.name));
+                Ok(t)
+            }
+            ExprKind::Dict { .. } | ExprKind::Derive { .. } => {
+                Err(CErr::Diag(Box::new(ShadowError::simple("internal", "internal: a dictionary outside a dictionary position"))))
+            }
+            ExprKind::Call { f, args, using, .. } => self.infer_call(e, f, args, using.as_deref(), locals, effs),
+            ExprKind::Lam { params, body } => {
+                let mut inner = Effs::new();
+                let hint = match self.lam_hint.take().map(|h| self.resolve(&h)) {
+                    Some(Type::Fn { params: hp, .. }) if hp.len() == params.len() => Some(hp),
+                    _ => None,
+                };
+                let ps: Vec<Type> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| match (&p.inferred, &hint) {
+                        (false, _) => p.t.clone(),
+                        (true, Some(hp)) => hp[i].clone(),
+                        (true, None) => self.fresh(),
+                    })
+                    .collect();
+                if params.iter().any(|p| p.inferred) {
+                    self.lam_params.insert(key(e), ps.clone());
+                }
+                let saved_ret = self.returns.take();
+                // The definition's own lambda returns the declared type; inner lambdas return their own.
+                let top = self.top_lambda.is_some();
+                let r = match self.top_lambda.take() {
+                    Some(t) => t,
+                    None => self.fresh(),
+                };
+                self.returns = Some(r.clone());
+                let res = (|| -> CR<Type> {
+                    let mut l = locals.to_vec();
+                    l.extend(ps.iter().cloned());
+                    let ret = self.infer(body, &l, &mut inner)?;
+                    if !top {
+                        self.expect(&ret, &r, Expectation::new(Some(result_expr(body)), "the lambda's result"))?;
+                    }
+                    let mut eff: Vec<String> = inner.iter().cloned().collect();
+                    sort_effects(&mut eff);
+                    Ok(Type::Fn { params: ps.clone(), ret: Box::new(ret), eff })
+                })();
+                self.returns = saved_ret;
+                res
+            }
+            ExprKind::Try { e: inner } => {
+                let t0 = self.infer(inner, locals, effs)?;
+                let t = self.resolve(&t0);
+                let ret = match self.returns.clone() {
+                    Some(r) => r,
+                    None => self.fresh(),
+                };
+                match &t {
+                    Type::Option { a } => {
+                        let v = self.fresh();
+                        self.expect(&Type::Option { a: Box::new(v) }, &ret, Expectation::new(Some(e), "the early return of `?`").because(|_| None))?;
+                        Ok((**a).clone())
+                    }
+                    Type::Named { h, args } if h == "Result" => {
+                        let (ok, err) = match args {
+                            Some(a) if a.len() >= 2 => (a[0].clone(), a[1].clone()),
+                            _ => (self.fresh(), self.fresh()),
+                        };
+                        let want = Type::Named { h: "Result".into(), args: Some(vec![self.fresh(), err.clone()]) };
+                        let rr = self.resolve(&ret);
+                        if !matches!(&rr, Type::Named { h, .. } if h == "Result") && !matches!(rr, Type::Var { .. }) {
+                            let shown = self.show(&ret);
+                            let shown_err = self.show(&err);
+                            let span = e.span.clone().or_else(|| self.at.clone());
+                            return Err(self.fail(
+                                "S0312",
+                                "`?` needs the function to return a `Result`",
+                                DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                    .label(format!("this returns early with `Err(..)`, but the function returns {}", tick(&shown)))
+                                    .help(vec![Help::msg(format!(
+                                        "make the return type {}, or handle the error with `match`",
+                                        tick(&format!("Result<{shown}, {shown_err}>"))
+                                    ))]),
+                                &[],
+                            ));
+                        }
+                        // `?` from another error type into a handler's HttpError: say how to convert.
+                        let ret_err = match self.resolve(&ret) {
+                            Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => Some(self.zonk(&a[1])),
+                            _ => None,
+                        };
+                        let this_err = self.zonk(&err);
+                        if matches!(&ret_err, Some(Type::Named { h, .. }) if h == "HttpError")
+                            && !matches!(this_err, Type::Var { .. })
+                            && !matches!(&this_err, Type::Named { h, .. } if h == "HttpError")
+                        {
+                            let shown_err = self.show(&this_err);
+                            let span = e.span.clone().or_else(|| self.at.clone());
+                            return Err(self.fail(
+                                "S0302",
+                                "mismatched types",
+                                DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                    .label(format!("this fails with {}, but the function's errors are {}", tick(&shown_err), tick("HttpError")))
+                                    .help(vec![Help::msg(format!(
+                                        "turn the error into an HttpError first, as in {}, or {} for another status",
+                                        tick("std.Result.mapErr(r, HttpError.badRequest)?"),
+                                        tick("std.Result.mapErr(r, fn(m: Text) => HttpError.new(422, m))?")
+                                    ))]),
+                                &[],
+                            ));
+                        }
+                        self.expect(&want, &ret, Expectation::new(Some(e), "the early return of `?`"))?;
+                        Ok(ok)
+                    }
+                    Type::Var { .. } => Err(self.fail(
+                        "S0308",
+                        "cannot use `?` on a value of unknown type",
+                        DiagParts::default().label("annotate it as a `Result<..>` or an `Option<..>`"),
+                        &[],
+                    )),
+                    _ => {
+                        let shown = self.show(&t);
+                        let span = e.span.clone().or_else(|| self.at.clone());
+                        Err(self.fail(
+                            "S0312",
+                            format!("`?` works on `Result` and `Option` values, not {}", tick(&shown)),
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }.label(format!("this is {}", tick(&shown))),
+                            &[],
+                        ))
+                    }
+                }
+            }
+            ExprKind::Let { n, t, value, body, .. } => {
+                let vt = self.infer(value, locals, effs)?;
+                if let Some(t) = t {
+                    self.expect(&vt, t, Expectation::new(Some(value), format!("the value of {}", tick(n))))?;
+                }
+                let mut l = locals.to_vec();
+                l.push(vt);
+                self.infer(body, &l, effs)
+            }
+            ExprKind::If { c, t, e: el } => {
+                let ct = self.infer(c, locals, effs)?;
+                self.expect(&ct, &Type::Bool, Expectation::new(Some(c), "the condition"))?;
+                let tt = self.infer(t, locals, effs)?;
+                let then_span = result_expr(t).span.clone().or_else(|| t.span.clone());
+                let et = self.infer(el, locals, effs)?;
+                let x = Expectation::new(Some(result_expr(el)), "the else branch").because(move |exp| {
+                    then_span.as_ref().map(|s| Label { span: span_of_node(s), message: format!("the then branch has type {}", tick(exp)) })
+                });
+                self.expect(&et, &tt, x)?;
+                Ok(tt)
+            }
+            ExprKind::Match { scrut, cases, .. } => {
+                let st = self.infer(scrut, locals, effs)?;
+                let mut rt: Option<Type> = None;
+                let mut first: Option<Arc<NodeSpan>> = None;
+                for c in cases {
+                    let mut binds = Vec::new();
+                    self.bind_pat(&c.pat, &st, &mut binds)?;
+                    let mut l = locals.to_vec();
+                    l.extend(binds);
+                    let bt = self.infer(&c.body, &l, effs)?;
+                    match &rt {
+                        Some(r) => {
+                            let fs = first.clone();
+                            let r = r.clone();
+                            let x = Expectation::new(Some(&c.body), "a match arm").because(move |exp| {
+                                fs.as_ref().map(|s| Label { span: span_of_node(s), message: format!("the first arm has type {}", tick(exp)) })
+                            });
+                            self.expect(&bt, &r, x)?;
+                        }
+                        None => {
+                            rt = Some(bt);
+                            first = c.body.span.clone();
+                        }
+                    }
+                }
+                self.check_exhaustive(e, scrut, cases, &st)?;
+                Ok(match rt {
+                    Some(t) => t,
+                    None => self.fresh(),
+                })
+            }
+            ExprKind::Record { type_, fields, .. } => {
+                let (td, targs) = self.inst_type(type_)?;
+                self.see_inside(type_, &td, "build", None)?;
+                let Some(want) = td.record.clone() else {
+                    return Err(self.fail(
+                        "S0303",
+                        format!("{} is not a record type", tick(&td.name)),
+                        DiagParts::default().label("a record literal needs a record type"),
+                        &[],
+                    ));
+                };
+                let names: Vec<String> = want.iter().map(|(n, _)| n.clone()).collect();
+                for (f, x) in fields {
+                    let Some(ft) = want.iter().find(|(n, _)| n == f).map(|(_, t)| t.clone()) else {
+                        let s = suggest(f, &names);
+                        let span = x.span.clone().or_else(|| self.at.clone());
+                        return Err(self.fail(
+                            "S0303",
+                            format!("{} has no field {}", tick(&td.name), tick(f)),
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label(format!("the value given for {}", tick(f)))
+                                .notes(vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&names)))])
+                                .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a field with a similar name exists: {}", tick(&s[0])))] }),
+                            &[],
+                        ));
+                    };
+                    let xt = self.infer(x, locals, effs)?;
+                    let want_t = self.field_type(&ft, type_, &targs);
+                    self.expect(&xt, &want_t, Expectation::new(Some(x), format!("field {}", tick(&format!("{}.{f}", td.name)))))?;
+                }
+                let missing: Vec<String> = names.iter().filter(|f| !fields.iter().any(|(n, _)| n == *f)).cloned().collect();
+                if !missing.is_empty() {
+                    let last = fields.last().and_then(|(_, x)| x.span.clone());
+                    let holes = missing.iter().map(|f| format!("{f}: ?{f}")).collect::<Vec<_>>().join(", ");
+                    let edit = match (&last, &self.at) {
+                        (Some(l), _) if l.end.is_some() => Some(Edit { span: at(l.end.unwrap()), text: format!(", {holes}") }),
+                        (_, Some(a)) if a.end.is_some() => {
+                            let end = a.end.unwrap();
+                            Some(Edit { span: at(Pos::new(end.line, end.col - 1)), text: format!(" {holes} ") })
+                        }
+                        _ => None,
+                    };
+                    let first_field = fields.first().map_or("f".to_string(), |(n, _)| n.clone());
+                    return Err(self.fail(
+                        "S0304",
+                        format!("missing field{} {} in {} literal", if missing.len() > 1 { "s" } else { "" }, list(&ticks(&missing)), tick(&td.name)),
+                        DiagParts::default().label(format!("{} field{} missing", missing.len(), if missing.len() > 1 { "s" } else { "" })).help(vec![
+                            Help {
+                                message: "fill them with typed holes to keep going; the patch checks and the holes show as to-dos".into(),
+                                edits: edit.map(|e| vec![e]),
+                                applicability: Some(Applicability::Placeholder),
+                            },
+                            Help::msg(format!(
+                                "to change a few fields of a {} you already have, copy the rest with `..`: `{} {{ {first_field}: ..., ..other }}`",
+                                td.name, td.name
+                            )),
+                        ]),
+                        &[],
+                    ));
+                }
+                Ok(named_of(type_, targs))
+            }
+            ExprKind::Field { e: inner, name } => {
+                let r0 = self.infer(inner, locals, effs)?;
+                if matches!(self.resolve(&r0), Type::Var { .. }) {
+                    self.check_paths(false)?;
+                }
+                let rt = self.resolve(&r0);
+                let name_span: Option<Arc<NodeSpan>> = self.at.as_ref().map(|a| match a.name {
+                    Some(n) => Arc::new(NodeSpan { start: n.start, end: n.end, ..Default::default() }),
+                    None => a.clone(),
+                });
+                let Type::Named { h, args } = &rt else {
+                    if matches!(rt, Type::Var { .. }) {
+                        let help = match self.decoded_by(&rt) {
+                            Some(via) => format!(
+                                "{} decodes into the type the caller wants back: annotate the binding, as in `let body: NewNote = {}(req)?;`, or the `Result` it returns",
+                                tick(&via),
+                                if via == "Decode.decode" { "Request.decode" } else { via.as_str() }
+                            ),
+                            None => "annotate the binding or lambda parameter with its record type, as in `fn(n: Note) => n.body`".into(),
+                        };
+                        return Err(self.fail(
+                            "S0308",
+                            format!("cannot read field {} from a value of unknown type", tick(name)),
+                            DiagParts { span: name_span.as_deref().map(span_of_node), ..Default::default() }
+                                .label("the checker cannot tell the type here")
+                                .help(vec![Help::msg(help)]),
+                            &[],
+                        ));
+                    }
+                    let shown = self.show(&rt);
+                    return Err(self.fail(
+                        "S0303",
+                        format!("{} has no fields", tick(&shown)),
+                        DiagParts { span: name_span.as_deref().map(span_of_node), ..Default::default() }.label(format!(
+                            "cannot read {} from a {}",
+                            tick(name),
+                            tick(&shown)
+                        )),
+                        &[],
+                    ));
+                };
+                let td = self.type_def(h)?;
+                self.see_inside(h, &td, "read the fields of", name_span.clone())?;
+                let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == name).map(|(_, t)| t.clone()) else {
+                    let fields: Vec<String> = td.record.iter().flatten().map(|(n, _)| n.clone()).collect();
+                    let s = suggest(name, &fields);
+                    let ns = name_span.as_deref().map(span_of_node);
+                    return Err(self.fail(
+                        "S0303",
+                        format!("{} has no field {}", tick(&td.name), tick(name)),
+                        DiagParts { span: ns, ..Default::default() }
+                            .label("unknown field")
+                            .notes(if fields.is_empty() {
+                                vec![format!("{} is a variant type; use `match` to read it", tick(&td.name))]
+                            } else {
+                                vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&fields)))]
+                            })
+                            .help(if s.is_empty() {
+                                vec![]
+                            } else {
+                                vec![Help {
+                                    message: format!("a field with a similar name exists: {}", tick(&s[0])),
+                                    edits: ns.filter(|n| n.end.is_some()).map(|n| vec![Edit { span: n, text: s[0].clone() }]),
+                                    applicability: Some(Applicability::Maybe),
+                                }]
+                            }),
+                        &[],
+                    ));
+                };
+                Ok(self.field_type(&ft, h, args.as_deref().unwrap_or_default()))
+            }
+            ExprKind::Ctor { type_, ctor, args, as_fn } => {
+                if *as_fn {
+                    // The constructor as a function: its fields in, the value out.
+                    if type_ == "Option" {
+                        let x = self.fresh();
+                        return Ok(Type::Fn { params: vec![x.clone()], ret: Box::new(Type::Option { a: Box::new(x) }), eff: vec![] });
+                    }
+                    let (td, targs) = self.inst_type(type_)?;
+                    self.see_inside(type_, &td, "build", None)?;
+                    let Some((_, vs)) = td.variants.iter().flatten().find(|(n, _)| n == ctor) else {
+                        return Err(self.fail("S0305", format!("{} has no constructor {}", tick(&td.name), tick(ctor)), DiagParts::default(), &[]));
+                    };
+                    return Ok(Type::Fn {
+                        params: vs.iter().map(|t| self.field_type(t, type_, &targs)).collect(),
+                        ret: Box::new(named_of(type_, targs.clone())),
+                        eff: vec![],
+                    });
+                }
+                if type_ == "Option" {
+                    if ctor == "Some" {
+                        if args.len() != 1 {
+                            return Err(self.fail("S0305", "`Some` takes 1 argument", DiagParts::default().label(format!("given {}", args.len())), &[]));
+                        }
+                        let a = self.infer(&args[0], locals, effs)?;
+                        return Ok(Type::Option { a: Box::new(a) });
+                    }
+                    if !args.is_empty() {
+                        return Err(self.fail("S0305", "`None` takes no arguments", DiagParts::default().label("remove the arguments"), &[]));
+                    }
+                    let v = self.fresh();
+                    return Ok(Type::Option { a: Box::new(v) });
+                }
+                let (td, targs) = self.inst_type(type_)?;
+                self.see_inside(type_, &td, "build", None)?;
+                let Some((_, vs)) = td.variants.iter().flatten().find(|(n, _)| n == ctor).cloned() else {
+                    let names: Vec<String> = td.variants.iter().flatten().map(|(n, _)| tick(n)).collect();
+                    return Err(self.fail(
+                        "S0305",
+                        format!("{} has no constructor {}", tick(&td.name), tick(ctor)),
+                        DiagParts::default().notes(vec![format!("constructors: {}", list(&names))]),
+                        &[],
+                    ));
+                };
+                if vs.len() != args.len() {
+                    let shown: Vec<String> = vs.iter().map(|t| self.show(&self.field_type(t, type_, &targs))).collect();
+                    return Err(self.fail(
+                        "S0305",
+                        format!(
+                            "{} takes {} argument{} but {} {} given",
+                            tick(ctor),
+                            vs.len(),
+                            if vs.len() == 1 { "" } else { "s" },
+                            args.len(),
+                            if args.len() == 1 { "was" } else { "were" }
+                        ),
+                        DiagParts::default().label(format!("expected {}", vs.len())).notes(vec![format!(
+                            "{} is a constructor of {}",
+                            tick(&format!("{ctor}({})", shown.join(", "))),
+                            tick(&td.name)
+                        )]),
+                        &[],
+                    ));
+                }
+                for (i, x) in args.iter().enumerate() {
+                    let xt = self.infer(x, locals, effs)?;
+                    let want = self.field_type(&vs[i], type_, &targs);
+                    self.expect(&xt, &want, Expectation::new(Some(x), format!("field {} of {}", i + 1, tick(ctor))))?;
+                }
+                Ok(named_of(type_, targs))
+            }
+            ExprKind::List { items } => {
+                let mut el = self.fresh();
+                let first_span = items.first().and_then(|x| x.span.clone());
+                for (i, x) in items.iter().enumerate() {
+                    let xt = self.infer(x, locals, effs)?;
+                    // A list of functions may perform what any of them performs (`Task.all([..])`):
+                    // its items' type allows an effect variable, so the first item's effects don't
+                    // limit the rest.
+                    if i == 0
+                        && let Type::Fn { params, ret, .. } = self.resolve(&xt)
+                    {
+                        el = Type::Fn { params, ret, eff: vec![self.fresh_eff()] };
+                    }
+                    let fs = first_span.clone();
+                    let xx = Expectation::new(Some(x), format!("list item {}", i + 1)).because(move |exp| {
+                        if i > 0 {
+                            fs.as_ref()
+                                .map(|s| Label { span: span_of_node(s), message: format!("the first item makes this a {}", tick(&format!("List<{exp}>"))) })
+                        } else {
+                            None
+                        }
+                    });
+                    self.expect(&xt, &el, xx)?;
+                }
+                Ok(Type::List { a: Box::new(el) })
+            }
+            ExprKind::Hole { name } => {
+                let t = self.fresh();
+                self.holes.push((name.clone(), t.clone()));
+                Ok(t)
+            }
+            ExprKind::Origin { h } => {
+                if self.type_def(h)?.origin.is_none() {
+                    return Err(self.fail("S0405", format!("{} is not an origin", tick(&self.env.type_name(h))), DiagParts::default(), &[]));
+                }
+                Ok(Type::Named { h: "Origin".into(), args: None })
+            }
+            ExprKind::Asset { h } => {
+                let Some(a) = self.type_def(h)?.asset.clone() else {
+                    return Err(self.fail("S0405", format!("{} is not an asset", tick(&self.env.type_name(h))), DiagParts::default(), &[]));
+                };
+                Ok(Type::Named { h: "Asset".into(), args: Some(vec![Type::Named { h: a.kind, args: None }]) })
+            }
+            ExprKind::Op { eff, op } => {
+                // `Fail.fail` as a function value: its parameters, its result, and the effect itself with fresh type arguments.
+                let td = self.type_def(eff)?;
+                let sig = td.record.iter().flatten().find(|(n, _)| n == op).map(|(_, t)| t.clone());
+                let Some(Type::Fn { params, ret, .. }) = sig.filter(|_| td.effect) else {
+                    return Err(self.fail("S0201", format!("{} has no operation {}", tick(&td.name), tick(op)), DiagParts::default(), &[]));
+                };
+                let args: Vec<Type> = td.params.iter().flatten().map(|_| self.fresh()).collect();
+                let r = if matches!(*ret, Type::Never) { self.fresh() } else { subst_params(&ret, &args) };
+                Ok(Type::Fn { params: params.iter().map(|p| subst_params(p, &args)).collect(), ret: Box::new(r), eff: vec![local_eff(eff, Some(&args))] })
+            }
+            ExprKind::Handle { eff, args, state, body, ops, ret } => {
+                // A handler around a granted effect (`with Db`) wraps it: its clauses forward to the
+                // handler outside, and the `handle` still performs every effect of its body.
+                let wrap = effect_info(eff).is_some();
+                let (name, opsig, args): (String, Vec<(String, Type)>, Vec<Type>) = if wrap {
+                    (eff.clone(), wrappable_ops(eff), vec![])
+                } else {
+                    let td = self.type_def(eff)?;
+                    if !td.effect {
+                        return Err(self.fail(
+                            "S0330",
+                            format!("{} is not a local effect", tick(&td.name)),
+                            DiagParts::default().label("`handle` handles an effect declared with `effect`"),
+                            &[],
+                        ));
+                    }
+                    let args: Vec<Type> = match args {
+                        Some(a) => a.clone(),
+                        None => td.params.iter().flatten().map(|_| self.fresh()).collect(),
+                    };
+                    (td.name.clone(), td.record.clone().unwrap_or_default(), args)
+                };
+                let st = match state {
+                    Some(s) => {
+                        let it = self.infer(&s.init, locals, effs)?;
+                        match &s.t {
+                            Some(t) => {
+                                self.expect(&it, t, Expectation::new(Some(&s.init), "the handler's starting state"))?;
+                                Some(t.clone())
+                            }
+                            None => Some(it),
+                        }
+                    }
+                    None => None,
+                };
+                let pre: Vec<Type> = st.iter().cloned().collect();
+                let mut inner = Effs::new();
+                let bt = self.infer(body, locals, &mut inner)?;
+                if wrap {
+                    effs.extend(inner);
+                } else {
+                    self.escape(&inner, (eff.clone(), args.clone()), effs)?;
+                }
+                let result = match ret {
+                    Some(r) => {
+                        let mut l = locals.to_vec();
+                        l.extend(pre.iter().cloned());
+                        l.push(bt.clone());
+                        self.infer(&r.body, &l, effs)?
+                    }
+                    None => bt.clone(),
+                };
+                for c in ops {
+                    let Some((_, Type::Fn { params: sp, ret: sr, .. })) = opsig.iter().find(|(n, _)| *n == c.op) else {
+                        return Err(self.fail("S0331", format!("{} has no operation {}", tick(&name), tick(&c.op)), DiagParts::default(), &[]));
+                    };
+                    let never = matches!(**sr, Type::Never);
+                    self.resume_tail(&c.body, true, &c.op, never)?;
+                    self.clauses.push(ClauseCx {
+                        op: c.op.clone(),
+                        ret: if never { None } else { Some(subst_params(sr, &args)) },
+                        state: st.clone(),
+                        result: result.clone(),
+                    });
+                    let r = (|| -> CR<()> {
+                        let mut l = locals.to_vec();
+                        l.extend(pre.iter().cloned());
+                        l.extend(sp.iter().map(|p| subst_params(p, &args)));
+                        let ct = self.infer(&c.body, &l, effs)?;
+                        self.expect(
+                            &ct,
+                            &result,
+                            Expectation::new(
+                                Some(result_expr(&c.body)),
+                                format!("the {} clause, which ends the `handle` when it does not resume", tick(&c.op)),
+                            ),
+                        )
+                    })();
+                    self.clauses.pop();
+                    r?;
+                }
+                Ok(result)
+            }
+            ExprKind::Resume { v, s } => {
+                let Some(c) = self.clauses.last() else {
+                    return Err(self.fail("S0332", "`resume` is only allowed in a handler's operation clause", DiagParts::default(), &[]));
+                };
+                let (op, ret, state, result) = (c.op.clone(), c.ret.clone(), c.state.clone(), c.result.clone());
+                let Some(ret) = ret else {
+                    return Err(self.fail(
+                        "S0332",
+                        format!("{} never returns, so its clause cannot resume", tick(&op)),
+                        DiagParts::default().label("end the `handle` with a value instead"),
+                        &[],
+                    ));
+                };
+                let vt = self.infer(v, locals, effs)?;
+                self.expect(&vt, &ret, Expectation::new(Some(v), format!("the value given back to {}'s caller", tick(&op))))?;
+                if let Some(s) = s {
+                    let Some(state) = state else {
+                        return Err(self.fail(
+                            "S0332",
+                            "this handler has no state to update",
+                            DiagParts::default().label("give it one with `with Eff(s = init)`, or drop the second argument"),
+                            &[],
+                        ));
+                    };
+                    let stt = self.infer(s, locals, effs)?;
+                    self.expect(&stt, &state, Expectation::new(Some(s), "the handler's new state"))?;
+                }
+                // `resume` runs the rest of the handled body and gives back what the `handle` would
+                // have ended with: as a clause's last step that is the clause's value too.
+                Ok(result)
+            }
+        }
+    }
+
+    fn infer_call(&mut self, e: &Expr, f: &Expr, args: &[Expr], using: Option<&[Expr]>, locals: &[Type], effs: &mut Effs) -> CR<Type> {
+        let ft0 = self.infer(f, locals, effs)?;
+        let ft = self.resolve(&ft0);
+        if using.is_some_and(|u| !u.is_empty()) {
+            self.apply_using(f, using.unwrap())?;
+        }
+        let callee = self.callee_name(f);
+        // A lambda whose parameters have no written types is checked after the other arguments,
+        // so it can take its parameter types from the function's signature: `List.map(xs, fn(x) => x.name)`.
+        let untyped =
+            |x: &Expr| matches!(&x.k, ExprKind::Lam { params, .. } if params.iter().any(|p| p.inferred)) || matches!(&x.k, ExprKind::FieldPath { .. });
+        let sig = match &ft {
+            Type::Fn { params, .. } if params.len() == args.len() && args.iter().any(untyped) => Some(params.clone()),
+            _ => None,
+        };
+        let mut arg_types = Vec::new();
+        if let Some(sig) = &sig {
+            let mut got: Vec<Option<Type>> = vec![None; args.len()];
+            for (i, x) in args.iter().enumerate() {
+                if !untyped(x) {
+                    let t = self.infer(x, locals, effs)?;
+                    self.expect(&t, &sig[i], Expectation::new(Some(x), format!("argument {} of {}", i + 1, tick(&callee))))?;
+                    got[i] = Some(t);
+                }
+            }
+            for (i, x) in args.iter().enumerate() {
+                if got[i].is_none() {
+                    if matches!(&x.k, ExprKind::FieldPath { .. }) {
+                        self.path_hint = Some(sig[i].clone());
+                    } else {
+                        self.lam_hint = Some(sig[i].clone());
+                    }
+                    let t = self.infer(x, locals, effs);
+                    self.lam_hint = None;
+                    self.path_hint = None;
+                    got[i] = Some(t?);
+                }
+            }
+            arg_types = got.into_iter().map(|t| t.unwrap()).collect();
+        } else {
+            for x in args {
+                arg_types.push(self.infer(x, locals, effs)?);
+            }
+        }
+        let op = match &f.k {
+            ExprKind::Builtin { name, .. } if !name.bytes().any(|b| b.is_ascii_alphabetic()) => Some(name.clone()),
+            _ => None,
+        };
+        let Type::Fn { params, ret, eff } = &ft else {
+            if matches!(ft, Type::Var { .. }) {
+                return Err(self.fail(
+                    "S0308",
+                    "cannot call a value of unknown type",
+                    DiagParts::default()
+                        .label("the checker cannot tell what this is yet")
+                        .help(vec![Help::msg("annotate the parameter or binding with a function type, as in `f: fn(Int) -> Int`")]),
+                    &[],
+                ));
+            }
+            let shown = self.show(&ft);
+            return Err(self.fail(
+                "S0307",
+                format!("{} is not a function", tick(&callee)),
+                DiagParts::default().label(format!("this has type {}, which cannot be called", tick(&shown))),
+                &[],
+            ));
+        };
+        if params.len() != arg_types.len() {
+            let n = params.len();
+            let extra: Vec<Span> = args.iter().skip(n).filter_map(|a| a.span.as_deref().map(span_of_node)).collect();
+            let mut help = vec![];
+            if arg_types.len() < n
+                && args.len() < n
+                && let Some(end) = self.at.as_ref().and_then(|a| a.end)
+            {
+                let close = Pos::new(end.line, end.col - 1);
+                let holes: Vec<String> = (0..n - arg_types.len()).map(|i| format!("?arg{}", arg_types.len() + i + 1)).collect();
+                help.push(Help::fix(
+                    format!("fill the missing argument{} with typed holes to keep going", if n - arg_types.len() > 1 { "s" } else { "" }),
+                    vec![Edit { span: at(close), text: format!("{}{}", if arg_types.is_empty() { "" } else { ", " }, holes.join(", ")) }],
+                    Applicability::Placeholder,
+                ));
+            }
+            if !extra.is_empty() {
+                help.push(Help::msg(format!("remove the extra argument{}", if extra.len() > 1 { "s" } else { "" })));
+            }
+            let shown = self.show(&ft);
+            return Err(self.fail(
+                "S0301",
+                format!(
+                    "{} takes {n} argument{} but {} {} given",
+                    tick(&callee),
+                    if n == 1 { "" } else { "s" },
+                    arg_types.len(),
+                    if arg_types.len() == 1 { "was" } else { "were" }
+                ),
+                DiagParts::default()
+                    .label(format!("expected {n} argument{}", if n == 1 { "" } else { "s" }))
+                    .labels(extra.into_iter().map(|s| Label { span: s, message: "unexpected argument".into() }).collect())
+                    .notes(vec![format!("{} has type {}", tick(&callee), tick(&shown))])
+                    .help(help),
+                &[],
+            ));
+        }
+        for (i, at_) in arg_types.iter().enumerate() {
+            let what = match &op {
+                Some(op) => format!("the {} side of {}", if i == 0 { "left" } else { "right" }, tick(op)),
+                None => format!("argument {} of {}", i + 1, tick(&callee)),
+            };
+            let mut x = Expectation::new(Some(&args[i]), what);
+            x.op = op.clone();
+            x.op_args = Some(arg_types.clone());
+            self.expect(at_, &params[i], x)?;
+        }
+        if let ExprKind::Builtin { name: fname, .. } = &f.k {
+            self.router_context(fname, &arg_types, params, ret, args)?;
+        }
+        if let ExprKind::Builtin { name: fname, .. } = &f.k {
+            // A queued job is kept by its function's name: only a top-level definition will do.
+            let job_at = match fname.as_str() {
+                "Jobs.enqueue" | "Workflows.start" => Some(0),
+                "Jobs.enqueueAt" | "Jobs.enqueueOnce" => Some(1),
+                _ => None,
+            };
+            let (noun, example) = if fname == "Workflows.start" {
+                ("workflow", "`Workflows.start(orders.fulfil, id)`")
+            } else {
+                ("job", "`Jobs.enqueue(users.sendWelcome, id)`")
+            };
+            if let Some(i) = job_at
+                && let Some(job) = args.get(i)
+                && !matches!(&job.k, ExprKind::Ref { d: None, .. } | ExprKind::CRef { d: None, .. } | ExprKind::BRef { d: None, .. })
+            {
+                let span = job.span.clone().or_else(|| self.at.clone());
+                return Err(self.fail(
+                    "S0406",
+                    format!("{} needs a named function", tick(fname)),
+                    DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                        .label("not a top-level function")
+                        .note(format!("a {noun} runs later, outside this request, so it is kept by its function's name"))
+                        .help(vec![Help::msg(format!(
+                            "move the work into a top-level function that takes one argument, and pass it by name, as in {example}"
+                        ))]),
+                    &[],
+                ));
+            }
+            if fname == "Derived.of" {
+                // A recipe is kept by its work's name and its input as data: the key is their hash.
+                let work = args.first();
+                if let Some(w) = work
+                    && !matches!(&w.k, ExprKind::Ref { d: None, .. } | ExprKind::CRef { d: None, .. } | ExprKind::BRef { d: None, .. })
+                {
+                    let span = w.span.clone().or_else(|| self.at.clone());
+                    return Err(self.fail(
+                        "S0407",
+                        "`Derived.of` needs a named function",
+                        DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                            .label("not a top-level function")
+                            .note("a recipe is kept by its work's name and its input, so the same recipe is made once wherever it is used")
+                            .help(vec![Help::msg("move the work into a top-level function that takes one argument, and pass it by name, as in `Derived.of(image.coverWork, job)`")]),
+                        &[],
+                    ));
+                }
+                let input = self.zonk(&arg_types[1]);
+                let output = match self.zonk(ret) {
+                    Type::Named { args: Some(a), .. } => a.first().cloned().unwrap_or(Type::Unit),
+                    _ => Type::Unit,
+                };
+                for (what, t, at) in [("input", &input, args.get(1)), ("output", &output, work)] {
+                    if let Some(bad) = not_plain_data(t) {
+                        let span = at.and_then(|a| a.span.clone()).or_else(|| self.at.clone());
+                        return Err(self.fail(
+                            "S0407",
+                            format!("a recipe's {what} must be plain data"),
+                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                                .label(format!("this holds {bad}"))
+                                .note("a recipe's input is hashed into its key and its output is kept by that key, so both must be data: no functions, tables, requests or secrets")
+                                .help(vec![Help::msg("pass the data the work needs, such as an asset, numbers and text, in a record")]),
+                            &[],
+                        ));
+                    }
+                }
+            }
+            if fname == "declassify" || fname == "asPublic" {
+                let why = args.get(1);
+                let ok = why.is_some_and(|w| matches!(&w.k, ExprKind::Lit { v: Value::String(s), .. } if js_trim_len(s) >= 3));
+                if !ok {
+                    let span = why.and_then(|w| w.span.clone()).or_else(|| self.at.clone());
+                    return Err(self.fail(
+                        "S0327",
+                        format!("{} needs its reason written in the code", tick(fname)),
+                        DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                            .label("write the reason as a text literal")
+                            .note("the reason shows in review and in the effect evidence, so it must be fixed text, not computed")
+                            .help(vec![Help::msg(if fname == "asPublic" {
+                                "as in `asPublic(user.email, \"the user asked for a copy by email\")`"
+                            } else {
+                                "as in `declassify(token, \"sign the webhook payload\")`"
+                            })]),
+                        &[],
+                    ));
+                }
+            }
+        }
+        for x in self.narrow(f, args, eff) {
+            effs.insert(x.clone());
+            if let Some(a) = &self.at {
+                self.effect_at.push((x, span_of_node(a), callee.clone()));
+            }
+        }
+        self.check_paths(false)?;
+        if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Html.of") {
+            self.html_holes.push((args.first().and_then(|a| a.span.clone()), arg_types.first().cloned().unwrap_or(Type::Unit), (**ret).clone()));
+        }
+        let _ = e;
+        Ok((**ret).clone())
+    }
+
+    /// `Router<c>`: the type of the value a guard passes on to the routes under it. A route's `c`
+    /// is the type its handler takes first, when that is a guard's value (not a `Request`, an
+    /// extractor or a type with `impl Extract`); a handler that takes no guard's value fits under
+    /// any guard. `Route.with(guard, r)` needs `r` to be a `Router<d>` for the `d` the guard's
+    /// `Ok` carries, and makes a route for the `c` the guard itself takes first (any, for a guard
+    /// that takes only a `Request`). So a handler under the wrong guard is a type error here,
+    /// not a promote error.
+    fn router_context(&mut self, name: &str, arg_types: &[Type], params: &[Type], ret: &Type, args: &[Expr]) -> CR<()> {
+        let ctx_of = |t: &Type| match t {
+            Type::Named { h, args: Some(a) } if (h == "Router" || h == "Route") && a.len() == 1 => Some(a[0].clone()),
+            _ => None,
+        };
+        match name {
+            "Route.get" | "Route.post" | "Route.put" | "Route.patch" | "Route.delete" | "Route.any" | "Router.fallback" => {
+                let (Some(c), Some(h), Some(x)) = (ctx_of(ret), arg_types.get(1), args.get(1)) else { return Ok(()) };
+                let h = self.zonk(h);
+                if let Some(want) = self.handler_ctx(&h) {
+                    let shown = self.show(&want);
+                    let mut e = Expectation::new(Some(x), format!("the value a guard passes on to this handler (it takes {} first)", tick(&shown)));
+                    e.op = None;
+                    self.expect(&want, &c, e)?;
+                }
+            }
+            "Route.with" => {
+                let (Some(c), Some(d), Some(g)) = (ctx_of(ret), params.get(1).and_then(ctx_of), arg_types.first()) else { return Ok(()) };
+                let Type::Fn { params: gp, ret: gr, .. } = self.zonk(g) else { return Ok(()) };
+                if let [outer, Type::Request] = &gp[..] {
+                    self.expect(outer, &c, Expectation::new(args.first(), "the value an outer guard passes on to this guard".to_string()))?;
+                }
+                if let Type::Named { h, args: Some(a) } = &*gr
+                    && h == "Result"
+                    && a.len() == 2
+                {
+                    let shown = self.show(&a[0]);
+                    self.expect(&a[0], &d, Expectation::new(args.get(1), format!("the routes under this guard, which passes on {}", tick(&shown))))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The guard's value a handler takes first, if it takes one: None when it fits under any
+    /// guard (it takes only a Request, nothing, or a type with `impl Extract`), Unit when it
+    /// starts with a Request or an extractor and so must have no guard in front of it.
+    fn handler_ctx(&self, t: &Type) -> Option<Type> {
+        let Type::Fn { params, .. } = t else { return None };
+        let wrapper = |p: &Type| matches!(p, Type::Named { h, args: Some(a) } if a.len() == 1 && matches!(h.as_str(), "Body" | "Query" | "Path" | "FormBody"));
+        let extracted = |p: &Type| head_key(p).is_some_and(|k| self.env.impl_for("Extract", &k).is_some());
+        // Not a handler at all: the Handler bound says why, so say nothing of guards here.
+        if params.iter().skip(1).map(|p| self.zonk(p)).any(|p| !(matches!(p, Type::Request | Type::Var { .. }) || wrapper(&p) || extracted(&p))) {
+            return None;
+        }
+        let p0 = self.zonk(params.first()?);
+        match &p0 {
+            Type::Request if params.len() == 1 => None,
+            Type::Request => Some(Type::Unit),
+            Type::Var { .. } => None,
+            _ if wrapper(&p0) => Some(Type::Unit),
+            _ if extracted(&p0) => None,
+            _ => Some(p0),
+        }
+    }
+
+    /// The effect of a call on a known target: Table ops on a named table perform Db<table>,
+    /// Http.fetch or Http.forward on a declared origin performs Http<origin>, and Http.send or
+    /// Net.connect performs Net<origin>.
+    fn narrow(&self, f: &Expr, args: &[Expr], eff: &[String]) -> Vec<String> {
+        let ExprKind::Builtin { name, .. } = &f.k else { return eff.to_vec() };
+        let a0 = args.first();
+        if name.starts_with("Table.")
+            && let Some(a0) = a0.filter(|a| matches!(a.k, ExprKind::Ref { .. } | ExprKind::BRef { .. }))
+            && let Some(t) = self.env.table_name(a0)
+        {
+            return eff.iter().map(|x| if x == "Db" { format!("Db<{t}>") } else { x.clone() }).collect();
+        }
+        if (name == "Http.fetch" || name == "Http.fetchAuth" || name == "Http.forward" || is_net_origin_op(name))
+            && let Some(ExprKind::Origin { h }) = a0.map(|a| &a.k)
+        {
+            let base = if is_net_origin_op(name) { "Net" } else { "Http" };
+            return eff.iter().map(|x| if x == base { format!("{base}<{h}>") } else { x.clone() }).collect();
+        }
+        eff.to_vec()
+    }
+
+    /// Where `resume` may go in an operation clause: as its last step, or as the value of a
+    /// `let` on the clause's own path (`let rest = resume(v); ...`), after which the clause may
+    /// not resume again. A clause resumes at most once on any path.
+    fn resume_tail(&mut self, e: &Expr, tail: bool, op: &str, never: bool) -> CR<()> {
+        match &e.k {
+            ExprKind::Let { value, body, .. } if tail && matches!(value.k, ExprKind::Resume { .. }) => {
+                self.resume_tail(value, true, op, never)?;
+                if let Some(again) = find_resume(body) {
+                    let saved = self.at.clone();
+                    if let Some(sp) = &again.span {
+                        self.at = Some(sp.clone());
+                    }
+                    let err = self.fail(
+                        "S0332",
+                        "a clause can resume only once",
+                        DiagParts::default().label("a second `resume` after the first").note(
+                            "`resume` runs the rest of the handled code, which can happen only once; resuming more than once (for backtracking or search) is not supported yet",
+                        ),
+                        &[],
+                    );
+                    self.at = saved;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            ExprKind::Resume { v, s } => {
+                if !tail || never {
+                    let saved = self.at.clone();
+                    if let Some(sp) = &e.span {
+                        self.at = Some(sp.clone());
+                    }
+                    let err = if never {
+                        self.fail(
+                            "S0332",
+                            format!("{} never returns, so its clause cannot resume", tick(op)),
+                            DiagParts::default().label("end the `handle` with a value instead"),
+                            &[],
+                        )
+                    } else {
+                        self.fail(
+                            "S0332",
+                            "`resume` must be a clause's last step, or the value of a `let` on its path",
+                            DiagParts::default().label("not in tail position").note(
+                                "write `let rest = resume(v);` to carry on after the rest of the handled code has run, with `rest` the value it ended with",
+                            ),
+                            &[],
+                        )
+                    };
+                    self.at = saved;
+                    return Err(err);
+                }
+                self.resume_tail(v, false, op, never)?;
+                if let Some(s) = s {
+                    self.resume_tail(s, false, op, never)?;
+                }
+                Ok(())
+            }
+            ExprKind::If { c, t, e: el } => {
+                self.resume_tail(c, false, op, never)?;
+                self.resume_tail(t, tail, op, never)?;
+                self.resume_tail(el, tail, op, never)
+            }
+            ExprKind::Match { scrut, cases, .. } => {
+                self.resume_tail(scrut, false, op, never)?;
+                for c in cases {
+                    self.resume_tail(&c.body, tail, op, never)?;
+                }
+                Ok(())
+            }
+            ExprKind::Let { value, body, .. } => {
+                self.resume_tail(value, false, op, never)?;
+                self.resume_tail(body, tail, op, never)
+            }
+            ExprKind::Handle { state, body, ret, .. } => {
+                if let Some(s) = state {
+                    self.resume_tail(&s.init, false, op, never)?;
+                }
+                self.resume_tail(body, false, op, never)?;
+                if let Some(r) = ret {
+                    self.resume_tail(&r.body, false, op, never)?;
+                }
+                Ok(())
+            }
+            _ => {
+                for c in crate::core::children(e) {
+                    self.resume_tail(c, false, op, never)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn trait_def(&self, key: &str) -> CR<TypeDef> {
+        self.type_def(key)
+    }
+
+    fn trait_name(&self, key: &str) -> String {
+        if builtin_typedef(key).is_some() { key.to_string() } else { self.env.type_name(key) }
+    }
+
+    /// The variable a callee's type parameter was instantiated to (fresh if it does not appear in the signature).
+    fn param_var(&mut self, m: &mut HashMap<String, Type>, k: &str) -> Type {
+        if let Some(t) = m.get(k) {
+            return t.clone();
+        }
+        let t = self.fresh();
+        m.insert(k.to_string(), t.clone());
+        t
+    }
+
+    /// The decoder (`Request.decode`, ...) whose result type is this still-unknown type, if any
+    /// (see `DECODERS`).
+    fn decoded_by(&self, t: &Type) -> Option<String> {
+        let t = self.zonk_ro(t);
+        self.wants.values().find(|w| DECODERS.contains(&w.via.as_str()) && w.items.iter().any(|it| self.zonk_ro(&it.ty) == t)).map(|w| w.via.clone())
+    }
+
+    fn want(&mut self, node: &Expr, items: Vec<WantItem>, via: String) {
+        self.wants.insert(key(node), Want { items, at: self.at.clone(), via });
+    }
+
+    /// `f(x, using byPlan)`: a named impl fills the first matching bound of f.
+    fn apply_using(&mut self, f: &Expr, using: &[Expr]) -> CR<()> {
+        let callee = self.callee_name(f);
+        for u in using {
+            let saved = self.at.clone();
+            if let Some(s) = &u.span {
+                self.at = Some(s.clone());
+            }
+            let r = self.apply_one_using(f, u, &callee);
+            self.at = saved;
+            r?;
+        }
+        Ok(())
+    }
+
+    fn apply_one_using(&mut self, f: &Expr, u: &Expr, callee: &str) -> CR<()> {
+        let d = self.env.term_def(u);
+        let name = self.env.term_name(u).unwrap_or_else(|| "this".into());
+        let Some(d) = d.filter(|d| d.impl_.is_some()) else {
+            return Err(self.fail("S0325", format!("{} is not an impl", tick(&name)), DiagParts::default().label("`using` takes the name of an impl"), &[]));
+        };
+        if !flat_bounds(d.tparams.as_deref()).is_empty() {
+            return Err(self.fail(
+                "S0325",
+                format!("{} has trait bounds of its own, which `using` cannot fill yet", tick(&name)),
+                DiagParts::default().label("an impl with bounds"),
+                &[],
+            ));
+        }
+        let Some(w) = self.wants.get(&key(f)).cloned() else {
+            return Err(self.fail(
+                "S0325",
+                format!("{} has no trait bounds, so there is nothing for {} to fill", tick(callee), tick(&name)),
+                DiagParts::default().label("not needed here"),
+                &[],
+            ));
+        };
+        let ret = match &d.sig {
+            Type::Fn { ret, .. } => (**ret).clone(),
+            t => t.clone(),
+        };
+        let ut = self.inst(&ret, &mut HashMap::new());
+        let itrait = d.impl_.as_ref().unwrap().trait_.clone();
+        let Some(idx) = w.items.iter().position(|it| it.trait_ == itrait && it.given.is_none()) else {
+            let tn = self.trait_name(&itrait);
+            let bounds: Vec<String> = w.items.iter().map(|it| tick(&self.trait_name(&it.trait_))).collect();
+            return Err(self.fail(
+                "S0325",
+                format!("{} has no {} bound for {} to fill", tick(callee), tick(&tn), tick(&name)),
+                DiagParts::default().label(format!("an impl of {}", tick(&tn))).notes(vec![format!("{} is bounded by {}", tick(callee), list(&bounds))]),
+                &[],
+            ));
+        };
+        let arg0 = match &ut {
+            Type::Named { args: Some(a), .. } if !a.is_empty() => a[0].clone(),
+            _ => Type::Unit,
+        };
+        let item_ty = w.items[idx].ty.clone();
+        self.expect(&arg0, &item_ty, Expectation::new(Some(u), "the impl given with `using`"))?;
+        if let Some(w) = self.wants.get_mut(&key(f)) {
+            w.items[idx].given = Some(u.clone());
+        }
+        Ok(())
+    }
+
+    /// Fill in the dictionaries the checker chose, once every type is known.
+    fn elaborate(&mut self, e: &Expr) -> CR<Expr> {
+        let w = self.wants.get(&key(e)).cloned();
+        let r: Expr = if let Some(w) = &w {
+            let saved = self.at.clone();
+            self.at = w.at.clone();
+            let ds: CR<Vec<Expr>> = w
+                .items
+                .iter()
+                .map(|it| match &it.given {
+                    Some(g) => Ok(Expr::new(g.k.clone())),
+                    None => self.dict_for(&it.trait_, &it.ty, w),
+                })
+                .collect();
+            self.at = saved;
+            let ds = ds?;
+            let k = match &e.k {
+                ExprKind::Method { trait_, m, .. } => ExprKind::Method { trait_: trait_.clone(), m: m.clone(), d: ds.into_iter().next().map(Box::new) },
+                ExprKind::Ref { h, .. } => ExprKind::Ref { h: h.clone(), d: Some(ds) },
+                ExprKind::CRef { i, .. } => ExprKind::CRef { i: *i, d: Some(ds) },
+                ExprKind::BRef { name, .. } => ExprKind::BRef { name: name.clone(), d: Some(ds) },
+                ExprKind::Builtin { name, .. } => ExprKind::Builtin { name: name.clone(), d: Some(ds) },
+                k => k.clone(),
+            };
+            Expr { k, span: e.span.clone() }
+        } else {
+            match &e.k {
+                ExprKind::Ref { h, d: Some(_) } => Expr { k: ExprKind::Ref { h: h.clone(), d: None }, span: e.span.clone() },
+                ExprKind::BRef { name, d: Some(_) } => Expr { k: ExprKind::BRef { name: name.clone(), d: None }, span: e.span.clone() },
+                ExprKind::CRef { i, d: Some(_) } => Expr { k: ExprKind::CRef { i: *i, d: None }, span: e.span.clone() },
+                ExprKind::Builtin { name, d: Some(_) } => Expr { k: ExprKind::Builtin { name: name.clone(), d: None }, span: e.span.clone() },
+                ExprKind::Method { trait_, m, d: Some(_) } => {
+                    Expr { k: ExprKind::Method { trait_: trait_.clone(), m: m.clone(), d: None }, span: e.span.clone() }
+                }
+                _ => {
+                    // Dictionaries are not walked again: they are already final.
+                    if matches!(e.k, ExprKind::Derive { .. } | ExprKind::Dict { .. }) {
+                        return Ok(e.clone());
+                    }
+                    return self.elaborate_children(e);
+                }
+            }
+        };
+        Ok(r)
+    }
+
+    /// A lambda parameter written without a type, with the type the checker found for it.
+    fn written_param(&mut self, p: &Param, t: &Type, lam: &Expr) -> CR<Param> {
+        if !p.inferred {
+            return Ok(p.clone());
+        }
+        let t = self.zonk(t);
+        if has_var(&t) {
+            let saved = self.at.clone();
+            if lam.span.is_some() {
+                self.at = lam.span.clone();
+            }
+            let err = self.fail(
+                "S0308",
+                format!("cannot tell the type of parameter {}", tick(&p.n)),
+                DiagParts::default().label("the checker cannot tell the type here").help(vec![Help::msg(format!(
+                    "write its type, as in `fn({}: Int) => ...`, or pass the lambda straight to the function that uses it",
+                    p.n
+                ))]),
+                &[],
+            );
+            self.at = saved;
+            return Err(err);
+        }
+        Ok(Param { n: p.n.clone(), t, inferred: true })
+    }
+
+    /// Rebuild `e` with each direct child elaborated (the children are the original nodes, so wants still match).
+    fn elaborate_children(&mut self, e: &Expr) -> CR<Expr> {
+        let el = |x: &Expr, c: &mut Checker| c.elaborate(x);
+        let k = match &e.k {
+            // A path used as a getter runs as `fn(x) => Field.get(.path, x)`, and prints back as the path.
+            ExprKind::FieldPath { .. } if self.getters.contains_key(&key(e)) => {
+                let r = self.zonk(&self.getters[&key(e)]);
+                let get = Expr::new(ExprKind::Call {
+                    f: Box::new(Expr::new(ExprKind::Builtin { name: "Field.get".into(), d: None })),
+                    args: vec![Expr { k: e.k.clone(), span: e.span.clone() }, Expr::new(ExprKind::Local { i: 0 })],
+                    using: None,
+                    pipe: false,
+                });
+                ExprKind::Lam { params: vec![Param { n: "x".into(), t: r, inferred: true }], body: Box::new(get) }
+            }
+            ExprKind::Call { f, args, using, pipe } => ExprKind::Call {
+                f: Box::new(el(f, self)?),
+                args: args.iter().map(|a| el(a, self)).collect::<CR<_>>()?,
+                using: match using {
+                    Some(u) => Some(u.iter().map(|a| el(a, self)).collect::<CR<_>>()?),
+                    None => None,
+                },
+                pipe: *pipe,
+            },
+            ExprKind::Lam { params, body } => {
+                let params = match self.lam_params.get(&key(e)).cloned() {
+                    Some(ts) => params.iter().zip(ts).map(|(p, t)| self.written_param(p, &t, e)).collect::<CR<Vec<_>>>()?,
+                    None => params.clone(),
+                };
+                ExprKind::Lam { params, body: Box::new(el(body, self)?) }
+            }
+            ExprKind::Let { n, t, value, body, fields } => {
+                let value = Box::new(el(value, self)?);
+                ExprKind::Let { n: n.clone(), t: t.clone(), value, body: Box::new(el(body, self)?), fields: *fields }
+            }
+            ExprKind::If { c, t, e: x } => {
+                let c = Box::new(el(c, self)?);
+                let t = Box::new(el(t, self)?);
+                ExprKind::If { c, t, e: Box::new(el(x, self)?) }
+            }
+            ExprKind::Match { scrut, cases, let_else } => {
+                let scrut = Box::new(el(scrut, self)?);
+                let cases = cases.iter().map(|c| Ok(Case { pat: c.pat.clone(), body: el(&c.body, self)?, span: None })).collect::<CR<_>>()?;
+                ExprKind::Match { scrut, cases, let_else: *let_else }
+            }
+            ExprKind::Record { type_, fields, short } => ExprKind::Record {
+                type_: type_.clone(),
+                fields: fields.iter().map(|(n, x)| Ok((n.clone(), el(x, self)?))).collect::<CR<_>>()?,
+                short: short.clone(),
+            },
+            ExprKind::Field { e: x, name } => ExprKind::Field { e: Box::new(el(x, self)?), name: name.clone() },
+            ExprKind::Ctor { type_, ctor, args, as_fn } => {
+                ExprKind::Ctor { type_: type_.clone(), ctor: ctor.clone(), args: args.iter().map(|a| el(a, self)).collect::<CR<_>>()?, as_fn: *as_fn }
+            }
+            ExprKind::List { items } => ExprKind::List { items: items.iter().map(|a| el(a, self)).collect::<CR<_>>()? },
+            ExprKind::Try { e: x } => ExprKind::Try { e: Box::new(el(x, self)?) },
+            ExprKind::Handle { eff, args, state, body, ops, ret } => {
+                let state = match state {
+                    Some(s) => Some(HandleState { n: s.n.clone(), init: Box::new(el(&s.init, self)?), t: s.t.clone() }),
+                    None => None,
+                };
+                let body = Box::new(el(body, self)?);
+                let ops = ops.iter().map(|c| Ok(HandleClause { op: c.op.clone(), names: c.names.clone(), body: el(&c.body, self)? })).collect::<CR<_>>()?;
+                let ret = match ret {
+                    Some(r) => Some(Box::new(HandleClause { op: r.op.clone(), names: r.names.clone(), body: el(&r.body, self)? })),
+                    None => None,
+                };
+                ExprKind::Handle { eff: eff.clone(), args: args.clone(), state, body, ops, ret }
+            }
+            ExprKind::Resume { v, s } => {
+                let v = Box::new(el(v, self)?);
+                ExprKind::Resume {
+                    v,
+                    s: match s {
+                        Some(s) => Some(Box::new(el(s, self)?)),
+                        None => None,
+                    },
+                }
+            }
+            // References with dictionaries never reach here (handled in elaborate); leaves stay.
+            k => k.clone(),
+        };
+        Ok(Expr { k, span: e.span.clone() })
+    }
+
+    /// The dictionary of a trait at a type: a bound of this definition, an impl, or the type's structure.
+    fn dict_for(&mut self, trait_: &str, t0: &Type, w: &Want) -> CR<Expr> {
+        let t = self.zonk(t0);
+        let tn = self.trait_name(trait_);
+        if matches!(t, Type::Var { .. }) {
+            // A decoder is chosen by the type the caller wants back, so say where that type goes.
+            let decoder = DECODERS.contains(&w.via.as_str());
+            let (label, help) = if decoder {
+                (
+                    format!("{} decodes into the type the caller wants back, and nothing here says which", tick(&w.via)),
+                    format!(
+                        "annotate the binding with the record to decode into, as in `let body: NewNote = {}(req)?;`",
+                        if w.via == "Decode.decode" { "Request.decode" } else { w.via.as_str() }
+                    ),
+                )
+            } else {
+                ("the type here is not known yet".to_string(), "annotate the value with a concrete type, as in `let xs: List<Int> = [];`".to_string())
+            };
+            return Err(self.fail(
+                "S0324",
+                format!("cannot tell which {} impl {} uses", tick(&tn), tick(&w.via)),
+                DiagParts::default().label(label).help(vec![Help::msg(help)]),
+                &[],
+            ));
+        }
+        if let Type::Param { i } = t {
+            if let Some(k) = self.bounds.iter().position(|(bi, bt)| *bi == i as usize && bt == trait_) {
+                return Ok(Expr::new(ExprKind::Dict { i: k as u32 }));
+            }
+            let pn = self.tnames.get(i as usize).cloned().unwrap_or_else(|| format!("t{i}"));
+            return Err(self.fail(
+                "S0321",
+                format!("type parameter {} has no {} bound", tick(&pn), tick(&tn)),
+                DiagParts::default()
+                    .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{pn}>"))))
+                    .help(vec![Help::msg(format!("add the bound to the type parameter: {}", tick(&format!("<{pn}: {tn}>"))))]),
+                &[],
+            ));
+        }
+        if let Some(i) = self.impl_of(trait_, &t, w)? {
+            return Ok(i);
+        }
+        if tables().derivable_traits.contains(trait_) {
+            return self.derive_dict(trait_, &t, w);
+        }
+        if tables().leaf_traits.contains_key(trait_) {
+            return self.leaf_dict(trait_, &t, w);
+        }
+        if trait_ == "Form" {
+            return self.form_dict(&t, w);
+        }
+        if trait_ == "Handler" {
+            return self.handler_dict(&t, w);
+        }
+        let shown = self.show(&t);
+        Err(self.fail(
+            "S0321",
+            format!("no impl of {} for {}", tick(&tn), tick(&shown)),
+            DiagParts::default()
+                .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown}>"))))
+                .help(vec![Help::msg(format!("write one: {}", tick(&format!("impl {tn}<{shown}> {{ ... }}"))))]),
+            &[],
+        ))
+    }
+
+    /// The canonical impl for a type, applied to the dictionaries its own bounds need.
+    fn impl_of(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Option<Expr>> {
+        let Some(k) = head_key(t) else { return Ok(None) };
+        let Some((r, def)) = self.env.impl_for(trait_, &k) else { return Ok(None) };
+        let head = match &def.sig {
+            Type::Fn { ret, .. } => match &**ret {
+                Type::Named { args: Some(a), .. } if !a.is_empty() => a[0].clone(),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut sub: HashMap<u32, Type> = HashMap::new();
+        if !self.match_head(&head, t, &mut sub) {
+            return Ok(None);
+        }
+        let mut ds = Vec::new();
+        for (i, tr) in flat_bounds(def.tparams.as_deref()) {
+            let ty = sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
+            ds.push(self.dict_for(&tr, &ty, w)?);
+        }
+        let k = match r.k {
+            ExprKind::Ref { h, .. } => ExprKind::Ref { h, d: (!ds.is_empty()).then_some(ds) },
+            ExprKind::BRef { name, .. } => ExprKind::BRef { name, d: (!ds.is_empty()).then_some(ds) },
+            k => k,
+        };
+        Ok(Some(Expr::new(k)))
+    }
+
+    /// Match an impl head (with type parameters) against a concrete type.
+    fn match_head(&self, pat: &Type, t: &Type, sub: &mut HashMap<u32, Type>) -> bool {
+        let t = self.zonk(t);
+        if let Type::Param { i } = pat {
+            if let Some(prev) = sub.get(i) {
+                return self.zonk(prev) == t;
+            }
+            sub.insert(*i, t);
+            return true;
+        }
+        if type_tag(pat) != type_tag(&t) {
+            return false;
+        }
+        match (pat, &t) {
+            (Type::List { a: p }, Type::List { a: x }) | (Type::Option { a: p }, Type::Option { a: x }) => self.match_head(p, x, sub),
+            (Type::Named { h: ph, args: pa }, Type::Named { h: th, args: ta }) => {
+                if ph != th {
+                    return false;
+                }
+                let pa = pa.as_deref().unwrap_or_default();
+                let ta = ta.as_deref().unwrap_or_default();
+                pa.len() == ta.len() && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
+            }
+            _ => true,
+        }
+    }
+
+    /// A builtin trait from a type's structure.
+    fn derive_dict(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Expr> {
+        let mut d: Vec<Expr> = Vec::new();
+        let ty = self.desc_derive(trait_, t, t, w, &mut d)?;
+        Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty, d }))
+    }
+
+    fn desc_derive(&mut self, trait_: &str, x0: &Type, whole: &Type, w: &Want, d: &mut Vec<Expr>) -> CR<Type> {
+        let x = self.zonk(x0);
+        let slot = |e: Expr, d: &mut Vec<Expr>| {
+            d.push(e);
+            Type::Param { i: (d.len() - 1) as u32 }
+        };
+        match &x {
+            Type::Var { .. } | Type::Param { .. } => {
+                let e = self.dict_for(trait_, &x, w)?;
+                Ok(slot(e, d))
+            }
+            Type::Int | Type::Text | Type::Bool | Type::Unit | Type::Json => Ok(x),
+            Type::List { a } => Ok(Type::List { a: Box::new(self.desc_derive(trait_, a, whole, w, d)?) }),
+            Type::Option { a } => Ok(Type::Option { a: Box::new(self.desc_derive(trait_, a, whole, w, d)?) }),
+            Type::Named { h, args } => {
+                if let Some(i) = self.impl_of(trait_, &x, w)? {
+                    return Ok(slot(i, d));
+                }
+                self.check_derivable(trait_, h, &mut HashSet::new(), w)?;
+                match args {
+                    Some(a) if !a.is_empty() => {
+                        let mut out = Vec::new();
+                        for t in a {
+                            out.push(self.desc_derive(trait_, t, whole, w, d)?);
+                        }
+                        Ok(Type::Named { h: h.clone(), args: Some(out) })
+                    }
+                    _ => Ok(x.clone()),
+                }
+            }
+            _ => {
+                let tn = self.trait_name(trait_);
+                let shown = self.show(&x);
+                let shown_whole = self.show(whole);
+                Err(self.fail(
+                    "S0321",
+                    format!("{} has no {}", tick(&shown), tick(&tn)),
+                    DiagParts::default()
+                        .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown_whole}>"))))
+                        .note(format!("{} comes from a type's structure only for data: functions, requests and responses do not have it", tick(&tn))),
+                    &[],
+                ))
+            }
+        }
+    }
+
+    /// Render and AttributeValue: from the structure of a few leaf types and lists or options of them.
+    fn leaf_dict(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Expr> {
+        let mut d: Vec<Expr> = Vec::new();
+        let ty = self.desc_leaf(trait_, t, w, &mut d)?;
+        Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty, d }))
+    }
+
+    fn refuse_leaf(&self, trait_: &str, x: &Type, w: &Want) -> CErr {
+        let tn = self.trait_name(trait_);
+        let shown = self.show(x);
+        let is_data = matches!(x, Type::Named { h, .. } if builtin_typedef(h).is_none());
+        let notes = if trait_ == "Render" {
+            vec!["a `{value}` in markup may be Text, Int, Html, or a List or Option of them".to_string()]
+        } else if trait_ == "ToText" {
+            vec!["a `${value}` in text may be Text, Int, Bool, or a type with `impl ToText`".to_string()]
+        } else {
+            vec!["an attribute's `{value}` may be Text, Int, Bool, or an Option of them (None leaves the attribute out)".to_string()]
+        };
+        let help = if trait_ == "ToText" && matches!(x, Type::Option { .. }) {
+            vec![Help::msg("say what None shows, as in `${Option.withDefault(name, \"nobody\")}`")]
+        } else if trait_ == "ToText" && is_data {
+            vec![Help::msg(format!(
+                "show one of its fields, as in `${{x.title}}`, or write `impl ToText<{shown}> {{ fn toText(x: {shown}): Text {{ ... }} }}`"
+            ))]
+        } else if is_data {
+            vec![Help::msg(if trait_ == "Render" {
+                format!("show one of its fields, as in `{{x.title}}`, or write `impl Render<{shown}> {{ fn render(x: {shown}): Html {{ ... }} }}`")
+            } else {
+                format!("pass one of its fields, or write `impl AttributeValue<{shown}> {{ ... }}`")
+            })]
+        } else if matches!(x, Type::Bool) && trait_ == "Render" {
+            vec![Help::msg("turn it into text first, as in `{if done { \"yes\" } else { \"no\" }}`")]
+        } else {
+            vec![]
+        };
+        self.fail(
+            "S0321",
+            format!("{} has no {}", tick(&shown), tick(&tn)),
+            DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown}>")))).notes(notes).help(help),
+            &[],
+        )
+    }
+
+    fn desc_leaf(&mut self, trait_: &str, x0: &Type, w: &Want, d: &mut Vec<Expr>) -> CR<Type> {
+        let spec = tables().leaf_traits[trait_].clone();
+        let x = self.zonk(x0);
+        match &x {
+            Type::Var { .. } | Type::Param { .. } => {
+                let e = self.dict_for(trait_, &x, w)?;
+                d.push(e);
+                Ok(Type::Param { i: (d.len() - 1) as u32 })
+            }
+            Type::Int | Type::Text | Type::Bool => {
+                if spec.leaves.iter().any(|l| l == type_tag(&x)) {
+                    Ok(x)
+                } else {
+                    Err(self.refuse_leaf(trait_, &x, w))
+                }
+            }
+            Type::List { a } => {
+                if spec.lists {
+                    Ok(Type::List { a: Box::new(self.desc_leaf(trait_, a, w, d)?) })
+                } else {
+                    Err(self.refuse_leaf(trait_, &x, w))
+                }
+            }
+            Type::Option { a } if spec.options => Ok(Type::Option { a: Box::new(self.desc_leaf(trait_, a, w, d)?) }),
+            Type::Named { h, .. } => {
+                if let Some(i) = self.impl_of(trait_, &x, w)? {
+                    d.push(i);
+                    return Ok(Type::Param { i: (d.len() - 1) as u32 });
+                }
+                if spec.leaves.contains(h) {
+                    return Ok(x);
+                }
+                Err(self.refuse_leaf(trait_, &x, w))
+            }
+            _ => Err(self.refuse_leaf(trait_, &x, w)),
+        }
+    }
+
+    /// Form from a record's structure.
+    fn form_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
+        let shown = self.show(t);
+        // Request.decodeQuery reads a query string the way on:submit reads a form.
+        let query = w.via == "Request.decodeQuery" || w.via.starts_with("Query<") || w.via.starts_with("Path<");
+        let reads = if w.via.starts_with("Path<") {
+            "`Path<T>` reads the route's `:name` parameters into a record"
+        } else if query {
+            "`Request.decodeQuery` and `Query<T>` read the query string's parameters into a record"
+        } else {
+            "`on:submit` and `FormBody<T>` read the form's fields into a record"
+        };
+        let refuse = |c: &Checker, notes: Vec<String>| {
+            c.fail(
+                "S0321",
+                format!("{} has no {}", tick(&shown), tick("Form")),
+                DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("Form<{shown}>")))).notes(notes).help(vec![Help::msg(if query {
+                    "use a record whose fields are Text, Int, Bool, Option<Text> or Option<Int>, one per query parameter, as in `type Search = { q: Text, page: Option<Int> }`"
+                } else {
+                    "use a record whose fields are Text, Int, Bool, Option<Text> or Option<Int>, one per form field, as in `type NoteForm = { title: Text, priority: Int }`"
+                })]),
+                &[],
+            )
+        };
+        let Type::Named { h, .. } = t else { return Err(refuse(self, vec![reads.into()])) };
+        let td = self.type_def(h)?;
+        let Some(rec) = td.record.clone().filter(|_| !td.trait_ && !td.effect) else {
+            return Err(refuse(self, vec![reads.into()]));
+        };
+        self.see_inside(h, &td, "build", None)?;
+        let ok = |x: &Type| matches!(x, Type::Text | Type::Int | Type::Bool) || matches!(x, Type::Option { a } if matches!(**a, Type::Text | Type::Int));
+        let bad: Vec<String> = rec.iter().filter(|(_, ft)| !ok(ft)).map(|(n, ft)| format!("{n}: {}", self.show(ft))).collect();
+        if !bad.is_empty() {
+            let what = if query { "a query parameter" } else { "a form field" };
+            return Err(refuse(self, vec![format!("{what} is text, so these fields cannot come from one: {}", list(&ticks(&bad)))]));
+        }
+        Ok(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: t.clone(), d: vec![] }))
+    }
+
+    /// Handler: the shape of a function a router can call (`Route.get`, `Route.with`,
+    /// `Router.fallback`). A guard takes one `Request`, or a guard's value and then a `Request`.
+    /// A handler takes a guard's value first (when a guard is in front of it), then any number
+    /// of parameters an extractor fills: `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`,
+    /// `Request`, or a type with an `impl Extract`. Promote checks the rest per flattened route
+    /// (that it is a named function, what it returns, that the guard's value is what it takes).
+    ///
+    /// The dictionary carries what serving needs and the route's own code cannot say: the impls
+    /// of Respond (three places, see `handler_answers`) and, after them, one dictionary per
+    /// parameter (Decode or Form for a wrapper's type, the Extract impl, or an empty one). A
+    /// handler that takes a Request (or a guard's value and a Request) and answers without an
+    /// impl keeps the empty dictionary it always had.
+    fn handler_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
+        let empty = || Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d: vec![] });
+        let params: Vec<Type> = match t {
+            Type::Fn { params, .. } => params.iter().map(|p| self.zonk(p)).collect(),
+            _ => return Err(self.not_a_handler(t, w, None)),
+        };
+        if w.via == "Route.with" {
+            if matches!(params.last(), Some(Type::Request)) && (1..=2).contains(&params.len()) {
+                return Ok(empty());
+            }
+            return Err(self.not_a_handler(t, w, None));
+        }
+        let mut plain_first = false;
+        let mut per_param = vec![];
+        for (i, p) in params.iter().enumerate() {
+            let wrapped = match p {
+                Type::Named { h, args: Some(a) } if a.len() == 1 && matches!(h.as_str(), "Body" | "Query" | "Path" | "FormBody") => {
+                    Some((h.clone(), a[0].clone()))
+                }
+                _ => None,
+            };
+            let d = match (p, wrapped) {
+                (Type::Request, _) => empty(),
+                (_, Some((h, a))) => {
+                    let want = Want { via: format!("{h}<{}>", self.show(&a)), ..w.clone() };
+                    if h == "Body" { self.dict_for("Decode", &a, &want)? } else { self.form_dict(&a, &want)? }
+                }
+                _ => match self.impl_of("Extract", p, w)? {
+                    Some(d) => d,
+                    // The first parameter may be what a guard passes on; promote checks that one is there.
+                    None if i == 0 => {
+                        plain_first = true;
+                        empty()
+                    }
+                    None => return Err(self.not_a_handler(t, w, Some((i, p.clone())))),
+                },
+            };
+            per_param.push(d);
+        }
+        // (Request), or (a guard's value, Request): the shapes handlers had before extractors.
+        let classic = matches!(&params[..], [Type::Request]) || (matches!(&params[..], [_, Type::Request]) && plain_first);
+        let mut d = self.handler_answers(t, w)?;
+        if classic {
+            return Ok(Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d }));
+        }
+        if d.is_empty() {
+            d = vec![empty(), empty(), empty()];
+        }
+        d.extend(per_param);
+        Ok(Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d }))
+    }
+
+    fn not_a_handler(&self, t: &Type, w: &Want, param: Option<(usize, Type)>) -> CErr {
+        let shown = self.show(t);
+        let what = if w.via == "Route.with" { "a guard" } else { "a handler" };
+        let note = match param {
+            Some((i, p)) => format!(
+                "parameter {} is {}, which no extractor fills: a handler's parameters after a guard's value are `Body<T>` (the JSON body), `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or a type with `impl Extract<T> {{ fn extract(req: Request): Result<T, HttpError> {{ ... }} }}`",
+                i + 1,
+                tick(&self.show(&p))
+            ),
+            None if w.via == "Route.with" => "a guard takes one `Request`, or the value a guard (`Route.with`) passed on and then a `Request`".to_string(),
+            None => "a handler is a function: a guard's value (if a guard is in front of it), then `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`, `Request` or a type with `impl Extract`".to_string(),
+        };
+        self.fail(
+            "S0321",
+            format!("{} is not {what} a router can call", tick(&shown)),
+            DiagParts::default()
+                .label(format!("{} needs {}", tick(&w.via), tick(&format!("Handler<{shown}>"))))
+                .notes(vec![note])
+                .help(vec![Help::msg(if w.via == "Route.with" {
+                    "name a function such as `fn app.caller(req: Request): Result<Account, HttpError> { ... }`"
+                } else {
+                    "name a function such as `fn app.list(req: Request): Response { ... }`, `fn app.create(body: Body<NewNote>): Result<Note, HttpError> { ... }`, or `fn app.mine(a: Account): List<Note> { ... }` under a guard"
+                })]),
+            &[],
+        )
+    }
+
+    /// The impls of `Respond` a handler's value answers through, for the Handler dictionary:
+    /// none (so a handler without one keeps the empty dictionary it always had), or three
+    /// places, for the whole value, a `Result`'s `Ok` and its `Err`, each the impl or an empty
+    /// Handler dictionary where there is none. Promote finds the same impls for the route.
+    fn handler_answers(&mut self, t: &Type, w: &Want) -> CR<Vec<Expr>> {
+        let Type::Fn { ret, .. } = t else { return Ok(vec![]) };
+        let ret = self.zonk(ret);
+        let own = |t: &Type| matches!(t, Type::Named { h, .. } if !crate::core::is_builtin_typedef(h));
+        let mut found: [Option<Expr>; 3] = [None, None, None];
+        if own(&ret) {
+            found[0] = self.impl_of("Respond", &ret, w)?;
+        }
+        if found[0].is_none()
+            && let Type::Named { h, args: Some(a) } = &ret
+            && h == "Result"
+            && a.len() == 2
+        {
+            for (i, x) in a.iter().enumerate() {
+                let x = self.zonk(x);
+                if own(&x) {
+                    found[i + 1] = self.impl_of("Respond", &x, w)?;
+                }
+            }
+        }
+        if found.iter().all(Option::is_none) {
+            return Ok(vec![]);
+        }
+        Ok(found.into_iter().map(|f| f.unwrap_or_else(|| Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d: vec![] }))).collect())
+    }
+
+    /// A user type can have a builtin trait from its structure: no functions inside, and no inner type with its own impl.
+    fn check_derivable(&mut self, trait_: &str, h: &str, seen: &mut HashSet<String>, w: &Want) -> CR<()> {
+        if !seen.insert(h.to_string()) {
+            return Ok(());
+        }
+        let tn = self.trait_name(trait_);
+        let td = self.type_def(h)?;
+        let outer = self.env.type_name(h);
+        if td.opaque.is_some() {
+            if tables().opaque_traits.get(h).is_some_and(|ts| ts.iter().any(|t| t == trait_)) {
+                return Ok(());
+            }
+            return Err(self.fail(
+                "S0321",
+                format!("{} is opaque, so it has no structural {}", tick(&outer), tick(&tn)),
+                DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>")))).notes(if h == "Secret" {
+                    vec!["secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into()]
+                } else {
+                    vec![if trait_ == "Decode" {
+                        format!(
+                            "decoding its structure would build {} without the functions the type names: decode plain data (Text, Int, a record of them) and build it with those functions, or write {} and name the impl in the type's `for` list",
+                            tick(&outer),
+                            tick(&format!("impl {tn}<{outer}> {{ ... }}"))
+                        )
+                    } else {
+                        format!("an opaque type decides what it shows: write {} and name the impl in the type's `for` list if it needs to see inside", tick(&format!("impl {tn}<{outer}> {{ ... }}")))
+                    }]
+                }),
+                &[],
+            ));
+        }
+        let mut fields: Vec<Type> = td.record.iter().flatten().map(|(_, t)| t.clone()).collect();
+        for (_, ts) in td.variants.iter().flatten() {
+            fields.extend(ts.iter().cloned());
+        }
+        for ft in &fields {
+            self.derivable_field(trait_, ft, &tn, &outer, seen, w)?;
+        }
+        Ok(())
+    }
+
+    fn derivable_field(&mut self, trait_: &str, ft: &Type, tn: &str, outer: &str, seen: &mut HashSet<String>, w: &Want) -> CR<()> {
+        match ft {
+            Type::List { a } | Type::Option { a } => self.derivable_field(trait_, a, tn, outer, seen, w),
+            Type::Named { h, args } => {
+                if let Some(k) = head_key(ft)
+                    && self.env.impl_for(trait_, &k).is_some()
+                {
+                    let inner = self.env.type_name(h);
+                    return Err(self.fail(
+                        "S0323",
+                        format!("{} contains {}, which has its own {}", tick(outer), tick(&inner), tick(tn)),
+                        DiagParts::default()
+                            .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>"))))
+                            .notes(vec![format!("a structural {} for {} would not use {}'s impl, so it is not made", tick(tn), tick(outer), tick(&inner))])
+                            .help(vec![Help::msg(if trait_ == "Decode" {
+                                format!(
+                                    "decode that field as plain data (Text, Int, a record of them) and build {} from it after decoding, or write {}",
+                                    tick(&inner),
+                                    tick(&format!("impl {tn}<{outer}> {{ ... }}"))
+                                )
+                            } else {
+                                format!("write {}", tick(&format!("impl {tn}<{outer}> {{ ... }}")))
+                            })]),
+                        &[],
+                    ));
+                }
+                self.check_derivable(trait_, h, seen, w)?;
+                for a in args.iter().flatten() {
+                    self.derivable_field(trait_, a, tn, outer, seen, w)?;
+                }
+                Ok(())
+            }
+            Type::SelfRef { args } => {
+                for a in args.iter().flatten() {
+                    self.derivable_field(trait_, a, tn, outer, seen, w)?;
+                }
+                Ok(())
+            }
+            Type::Fn { .. } | Type::Request | Type::Response => {
+                let what = if matches!(ft, Type::Fn { .. }) { "a function".to_string() } else { format!("a {}", type_tag(ft)) };
+                Err(self.fail(
+                    "S0321",
+                    format!("{} has no {}: it contains {what}", tick(outer), tick(tn)),
+                    DiagParts::default()
+                        .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>"))))
+                        .help(vec![Help::msg(format!("write {}", tick(&format!("impl {tn}<{outer}> {{ ... }}"))))]),
+                    &[],
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn bind_pat(&mut self, p: &Pat, t: &Type, binds: &mut Vec<Type>) -> CR<()> {
+        let saved = self.at.clone();
+        if let Pat::Ctor { span: Some(s), .. } = p {
+            self.at = Some(Arc::new(NodeSpan { start: s.start, end: s.end, ..Default::default() }));
+        }
+        let r = self.bind_pat_inner(p, t, binds);
+        self.at = saved;
+        r
+    }
+
+    fn bind_pat_inner(&mut self, p: &Pat, t: &Type, binds: &mut Vec<Type>) -> CR<()> {
+        match p {
+            Pat::Wild => Ok(()),
+            Pat::Bind { .. } => {
+                binds.push(t.clone());
+                Ok(())
+            }
+            Pat::Lit { v } => {
+                let lt = match v {
+                    Value::Number(_) => Type::Int,
+                    Value::String(_) => Type::Text,
+                    _ => Type::Bool,
+                };
+                self.expect(&lt, t, Expectation::new(None, "a pattern"))
+            }
+            Pat::Ctor { ctor, args, .. } => {
+                if ctor == "Some" || ctor == "None" {
+                    let inner = self.fresh();
+                    self.expect(&Type::Option { a: Box::new(inner.clone()) }, t, Expectation::new(None, format!("pattern {}", tick(ctor))))?;
+                    if ctor == "Some" {
+                        if args.len() != 1 {
+                            return Err(self.fail("S0305", "pattern `Some` takes 1 argument", DiagParts::default().label("write `Some(v)`"), &[]));
+                        }
+                        self.bind_pat(&args[0], &inner, binds)?;
+                    }
+                    return Ok(());
+                }
+                let r = self.resolve(t);
+                let Type::Named { h, args: targs } = &r else {
+                    let shown = self.show(&r);
+                    return Err(self.fail(
+                        "S0305",
+                        format!("pattern {} does not fit a value of type {}", tick(ctor), tick(&shown)),
+                        DiagParts::default().label(format!("{} is a constructor of another type", tick(ctor))),
+                        &[],
+                    ));
+                };
+                let td = self.type_def(h)?;
+                self.see_inside(h, &td, "match on", None)?;
+                let Some((_, vs)) = td.variants.iter().flatten().find(|(n, _)| n == ctor).cloned() else {
+                    let ctors: Vec<String> = td.variants.iter().flatten().map(|(n, _)| n.clone()).collect();
+                    let s = suggest(ctor, &ctors);
+                    return Err(self.fail(
+                        "S0305",
+                        format!("{} has no constructor {}", tick(&td.name), tick(ctor)),
+                        DiagParts::default()
+                            .label(format!("not a constructor of {}", tick(&td.name)))
+                            .notes(if ctors.is_empty() {
+                                vec![format!("{} is a record; bind it to a name and read its fields", tick(&td.name))]
+                            } else {
+                                vec![format!("{} has constructors {}", tick(&td.name), list(&ticks(&ctors)))]
+                            })
+                            .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a constructor with a similar name exists: {}", tick(&s[0])))] }),
+                        &[],
+                    ));
+                };
+                if vs.len() != args.len() {
+                    let want = format!("{ctor}({})", vec!["_"; vs.len()].join(", "));
+                    return Err(self.fail(
+                        "S0305",
+                        format!("pattern {} takes {} field{} but has {}", tick(ctor), vs.len(), if vs.len() == 1 { "" } else { "s" }, args.len()),
+                        DiagParts::default().label(if vs.is_empty() { format!("write {}", tick(ctor)) } else { format!("write {}", tick(&want)) }),
+                        &[],
+                    ));
+                }
+                let targs = targs.clone().unwrap_or_default();
+                for (i, ap) in args.iter().enumerate() {
+                    let ft = self.field_type(&vs[i], h, &targs);
+                    self.bind_pat(ap, &ft, binds)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_exhaustive(&mut self, m: &Expr, scrut: &Expr, cases: &[Case], t: &Type) -> CR<()> {
+        if cases.iter().any(|c| matches!(c.pat, Pat::Wild | Pat::Bind { .. })) {
+            return Ok(());
+        }
+        let r = self.resolve(t);
+        let all: Option<Vec<(String, usize)>> = match &r {
+            Type::Option { .. } => Some(vec![("Some".into(), 1), ("None".into(), 0)]),
+            Type::Bool => Some(vec![("true".into(), 0), ("false".into(), 0)]),
+            Type::Named { h, .. } => Some(self.type_def(h)?.variants.unwrap_or_default().into_iter().map(|(n, a)| (n, a.len())).collect()),
+            _ => None,
+        };
+        // A constructor counts as covered if some arm matches it with only irrefutable sub-patterns.
+        let mut covered: HashSet<String> = HashSet::new();
+        for c in cases {
+            match &c.pat {
+                Pat::Ctor { ctor, args, .. } if args.iter().all(|a| matches!(a, Pat::Wild | Pat::Bind { .. })) => {
+                    covered.insert(ctor.clone());
+                }
+                Pat::Lit { v: Value::Bool(b) } => {
+                    covered.insert(b.to_string());
+                }
+                _ => {}
+            }
+        }
+        let missing: Vec<(String, usize)> = match &all {
+            Some(all) => all.iter().filter(|(n, _)| !covered.contains(n)).cloned().collect(),
+            None => vec![("_".into(), 0)],
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let arms: Vec<String> =
+            missing.iter().map(|(n, a)| format!("{n}{} => ?todo", if *a > 0 { format!("({})", vec!["_"; *a].join(", ")) } else { String::new() })).collect();
+        let last_body = cases.last().and_then(|c| c.body.span.clone());
+        let scrut_span = scrut.span.clone().or_else(|| self.at.clone());
+        let names: Vec<String> = missing.iter().map(|(n, _)| tick(n)).collect();
+        let shown = self.show(&r);
+        let _ = m;
+        Err(self.fail(
+            "S0306",
+            if all.is_some() {
+                format!("match is not exhaustive; missing: {}", missing.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "))
+            } else {
+                "match is not exhaustive".into()
+            },
+            DiagParts { span: scrut_span.as_deref().map(span_of_node), ..Default::default() }
+                .label(if all.is_some() { format!("{} not covered", list(&names)) } else { "values other than the listed ones are not covered".into() })
+                .notes(if all.is_some() { vec![] } else { vec![format!("a match on {} needs a `_` arm", tick(&shown))] })
+                .help(vec![Help {
+                    message: format!(
+                        "add {} for {}; the typed hole keeps the patch checking until you fill it",
+                        if missing.len() > 1 { "arms" } else { "an arm" },
+                        list(&names)
+                    ),
+                    edits: last_body.and_then(|l| l.end).map(|end| vec![Edit { span: at(end), text: format!(", {}", arms.join(", ")) }]),
+                    applicability: Some(Applicability::Placeholder),
+                }]),
+            &[("missing", json!(missing.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()))],
+        ))
+    }
+}
+
+/// Replace `self` inside a type declaration's fields with the type itself.
+fn unself(t: &Type, h: &str) -> Type {
+    match t {
+        Type::SelfRef { args } => match args {
+            Some(a) if !a.is_empty() => Type::Named { h: h.into(), args: Some(a.iter().map(|x| unself(x, h)).collect()) },
+            _ => Type::Named { h: h.into(), args: None },
+        },
+        Type::List { a } => Type::List { a: Box::new(unself(a, h)) },
+        Type::Option { a } => Type::Option { a: Box::new(unself(a, h)) },
+        Type::Fn { params, ret, eff } => Type::Fn { params: params.iter().map(|p| unself(p, h)).collect(), ret: Box::new(unself(ret, h)), eff: eff.clone() },
+        Type::Named { h: n, args: Some(a) } if !a.is_empty() => Type::Named { h: n.clone(), args: Some(a.iter().map(|x| unself(x, h)).collect()) },
+        t => t.clone(),
+    }
+}
+
+/// `s.trim().length` as JavaScript counts it.
+fn js_trim_len(s: &str) -> usize {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').encode_utf16().count()
+}
+
+#[allow(dead_code)]
+fn _unused() {
+    let _ = map_children;
+}
+
+/// Whether a type still holds an unsolved variable.
+fn has_var(t: &Type) -> bool {
+    match t {
+        Type::Var { .. } => true,
+        Type::List { a } | Type::Option { a } => has_var(a),
+        Type::Fn { params, ret, .. } => params.iter().any(has_var) || has_var(ret),
+        Type::Named { args: Some(a), .. } | Type::SelfRef { args: Some(a) } => a.iter().any(has_var),
+        _ => false,
+    }
+}
+
+/// The first `resume` in `e` that belongs to the clause being checked (not one inside a nested `handle`'s clauses).
+fn find_resume(e: &Expr) -> Option<&Expr> {
+    match &e.k {
+        ExprKind::Resume { .. } => Some(e),
+        ExprKind::Handle { state, body, ret, .. } => {
+            state.as_ref().and_then(|s| find_resume(&s.init)).or_else(|| find_resume(body)).or_else(|| ret.as_deref().and_then(|r| find_resume(&r.body)))
+        }
+        _ => crate::core::children(e).into_iter().find_map(find_resume),
+    }
+}
+
+/// What in a type is not plain data, for a recipe's input and output: a function, a table, a
+/// request or response, or a secret. Plain records and variants are checked when the recipe runs.
+fn not_plain_data(t: &Type) -> Option<String> {
+    match t {
+        Type::Fn { .. } => Some("a function".into()),
+        Type::Request | Type::Response => Some("a request or response".into()),
+        Type::List { a } | Type::Option { a } => not_plain_data(a),
+        Type::Named { h, args } => match h.as_str() {
+            "Secret" => Some("a secret".into()),
+            "Table" | "Field" | "TableRow" => Some("a table".into()),
+            _ => args.iter().flatten().find_map(not_plain_data),
+        },
+        _ => None,
+    }
+}
+
+/// Builtins that take an origin first and perform `Net` on it: a request that changes something
+/// elsewhere (`Http.send`, `Http.sendAuth`) or a raw connection (`Net.connect`).
+fn is_net_origin_op(name: &str) -> bool {
+    matches!(name, "Http.send" | "Http.sendAuth" | "Net.connect")
+}

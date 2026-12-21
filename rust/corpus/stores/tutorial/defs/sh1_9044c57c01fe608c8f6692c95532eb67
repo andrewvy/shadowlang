@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Issue","record":[["assignee",{"t":"Option","a":{"t":"Int"}}],["author",{"t":"Int"}],["body",{"t":"Text"}],["created",{"t":"Int"}],["id",{"t":"Int"}],["priority",{"t":"Text"}],["status",{"t":"Text"}],["title",{"t":"Text"}]]}}

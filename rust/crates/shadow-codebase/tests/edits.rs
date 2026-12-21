@@ -1,0 +1,571 @@
+//! Replays the edit corpus (`rust/corpus/edits.json`, a frozen fixture:
+//! see rust/corpus/README.md): every step must produce the same namespace hash, and every
+//! case the same changed names, to-dos and holes, or the same error.
+//!
+//! Then `shadow fix` on the cases that have something to fix.
+//!
+//! Builtin effects newer than the corpus (`Config`, `RateLimit`, `CodeStore`, `Objects`, `Seal`, `Test`) are left out of the list of
+//! effects in messages before comparing (`without_rust_effects`), and newer builtins and traits out of suggestions and
+//! trait lists (`without_rust_builtins`).
+//!
+//! EDITS_ONLY=<n> runs one case; EDITS_DIFF=<file> writes every mismatch there.
+
+use serde_json::{Map, Value, json};
+use shadow_codebase::fix::{FixOptions, line_diff};
+use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_lang::print::print_def;
+use shadow_store::DirStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let p = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &p);
+        } else {
+            std::fs::copy(e.path(), p).unwrap();
+        }
+    }
+}
+
+/// Spans keep only start and end, as the corpus writer keeps them.
+fn clean_spans(v: &Value, key: &str) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.iter().map(|x| clean_spans(x, "")).collect()),
+        Value::Object(o) => {
+            if key == "span" && o.contains_key("start") {
+                let mut m = Map::new();
+                m.insert("start".into(), o["start"].clone());
+                if let Some(e) = o.get("end").filter(|e| !e.is_null()) {
+                    m.insert("end".into(), e.clone());
+                }
+                return Value::Object(m);
+            }
+            Value::Object(o.iter().map(|(k, x)| (k.clone(), clean_spans(x, k))).collect())
+        }
+        x => x.clone(),
+    }
+}
+
+/// Messages list the builtin effects; the corpus predates `Config`, `RateLimit`, `CodeStore`, `Objects`, `Seal`, `Secrets` or `Test`.
+fn without_rust_effects(v: Value) -> Value {
+    let s = serde_json::to_string(&v).unwrap();
+    if !s.contains("`Config`, ") {
+        return v;
+    }
+    serde_json::from_str(&s.replace("`Config`, `RateLimit`, `CodeStore`, `Objects`, `Seal`, `Secrets`, `Test`, ", "")).unwrap()
+}
+
+/// Builtins and traits added in Rust (the HTTP library's phases 1 to 3: `Respond` is phase 3's) show in name suggestions
+/// and in the list of traits; the corpus predates both.
+fn without_rust_builtins(v: Value) -> Value {
+    const NEW: &[&str] = &[
+        "HttpError.new",
+        "HttpError.badRequest",
+        "HttpError.unauthorized",
+        "HttpError.forbidden",
+        "HttpError.notFound",
+        "HttpError.conflict",
+        "Response.fromError",
+        "Request.bearer",
+        "Request.need",
+        "Request.decode",
+        "Request.decodeQuery",
+        "Json.decode",
+        "Route.get",
+        "Route.post",
+        "Route.put",
+        "Route.patch",
+        "Route.delete",
+        "Route.any",
+        "Route.with",
+        "Router.routes",
+        "Router.nest",
+        "Router.merge",
+        "Router.all",
+        "Router.handle",
+        "Body",
+        "Query",
+        "Path",
+        "FormBody",
+        "Extract",
+        "Router.layer",
+        "Router.fallback",
+        "Layer.sameOrigin",
+        "Layer.requireHeader",
+        "Layer.rateLimit",
+        "Layer.rateLimitBy",
+        "Layer.timeout",
+        "Layer.requestId",
+        "Layer.securityHeaders",
+        "Layer.etag",
+        "Router.limit",
+        "Router.cors",
+        "Limits",
+        "Cors",
+        "SecurityHeaders",
+        "Request.id",
+        "RateRule",
+        "Text.substring",
+        "Text.of",
+        "Objects.get",
+        "Objects.putIfAbsent",
+        "Objects.putIfMatch",
+        "Objects.list",
+        "Objects.delete",
+        "Seal.seal",
+        "Seal.open",
+        "Secret.map",
+        "Secret.equals",
+        "Secret.pick",
+        "Secrets.get",
+        "Secrets.hmacSha256",
+        "Secrets.matches",
+        "Http.fetchAuth",
+        "Signing.newKey",
+        "Signing.publicKey",
+        "Signing.sign",
+        "Signing.verify",
+        "Signing.sshsig",
+        "Sshsig.verify",
+        "Json.canonical",
+        "Json.without",
+        "Hash.of",
+        "Hash.matches",
+        "Trust.verify",
+        "Trust.checkSig",
+        "Records.verify",
+        "Records.keyPath",
+        "Records.hash",
+        "StoredObject",
+        "ObjectPage",
+        "Field",
+        "TableRow",
+        "Field.get",
+        "Field.set",
+        "Field.update",
+        "Field.then",
+        "Field.path",
+        "Table.query",
+        "Table.queryCount",
+        "Asset",
+        "Image",
+        "Css",
+        "Js",
+        "Font",
+        "File",
+        "Asset.url",
+        "Asset.size",
+        "Asset.mediaType",
+        "Asset.sha256",
+        "Asset.width",
+        "Asset.height",
+        "Derived",
+        "Derived.of",
+        "Derived.key",
+        "Derived.url",
+        "Derive.get",
+        "Asset.text",
+        "Asset.fromFile",
+        "Css.of",
+        "Js.of",
+        "Pixels",
+        "Image.decode",
+        "Image.encode",
+        "Image.resize",
+        "Image.crop",
+        "Image.width",
+        "Image.height",
+        "Socket",
+        "Net.connect",
+        "Net.send",
+        "Net.recv",
+        "Net.startTls",
+        "Net.close",
+        "Table.ref",
+        "TableRef",
+        "DbRow",
+        "DbExpect",
+        "DbThen",
+        "DbChange",
+        "Db.read",
+        "Db.write",
+        "Bytes.readInt",
+        "Bytes.readUint",
+        "Bytes.ofInt",
+        "Bytes.ofUint",
+        "Bytes.join",
+        "Bytes.find",
+    ];
+    fn walk(v: Value) -> Value {
+        match v {
+            Value::Object(o) => Value::Object(
+                o.into_iter()
+                    .map(|(k, x)| match (k.as_str(), x) {
+                        ("suggestions", Value::Array(a)) => {
+                            (k, Value::Array(a.into_iter().filter(|s| !s.as_str().is_some_and(|s| NEW.contains(&s))).collect()))
+                        }
+                        (_, x) => (k, walk(x)),
+                    })
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.into_iter().map(walk).collect()),
+            Value::String(s) => Value::String(
+                s.replace("`Form`, `Decode`, `Handler`, `Respond`, `Extract`", "`Form`").replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, "),
+            ),
+            x => x,
+        }
+    }
+    walk(v)
+}
+
+/// A name that now has a close newer builtin (`url` and `Asset.url`, `key` and `Derived.key`) gets that builtin as
+/// its help, where the corpus has the generic help. Everything else must match.
+fn newer_help(got: &Value, want: &Value) -> bool {
+    let newer = got["error"]["help"].as_array().is_some_and(|h| {
+        !h.is_empty()
+            && h.iter().all(|e| {
+                e["edits"]
+                    .as_array()
+                    .is_some_and(|es| es.iter().all(|x| x["text"].as_str().is_some_and(|t| t.starts_with("Asset.") || t.starts_with("Derived."))))
+            })
+    });
+    let (mut g, mut w) = (got.clone(), want.clone());
+    if newer {
+        g["error"]["help"] = Value::Null;
+        w["error"]["help"] = Value::Null;
+    }
+    // Suggestions are capped at three: a newer builtin that took a place (and was then left out
+    // of what is compared) pushed the last one off.
+    let (gs, ws) = (g["error"]["suggestions"].as_array().cloned(), w["error"]["suggestions"].as_array().cloned());
+    let pushed = matches!((&gs, &ws), (Some(gs), Some(ws)) if ws.len() == gs.len() + 1 && ws.starts_with(gs));
+    if pushed {
+        g["error"]["suggestions"] = w["error"]["suggestions"].clone();
+    }
+    (newer || pushed) && g == w
+}
+
+/// `\r` in text is a carriage return now; the corpus read it as `r`. A definition
+/// whose text holds one prints and hashes differently on purpose, so it is left out of both sides.
+fn without_cr_escapes(mut got: Value, mut want: Value) -> (Value, Value) {
+    let cr: Vec<String> = got["printed"]
+        .as_object()
+        .map(|m| m.iter().filter(|(_, p)| p.as_str().is_some_and(|p| p.contains("\\r"))).map(|(n, _)| n.clone()).collect())
+        .unwrap_or_default();
+    for v in [&mut got, &mut want] {
+        for k in ["printed", "changed"] {
+            if let Some(m) = v[k].as_object_mut() {
+                m.retain(|n, _| !cr.contains(n));
+            }
+        }
+    }
+    (got, want)
+}
+
+/// `want` with each `suggestions` list cut to `got`'s where `got`'s is a shorter start of it.
+fn fit_suggestions(want: Value, got: &Value) -> Value {
+    match (want, got) {
+        (Value::Object(w), Value::Object(g)) => Value::Object(
+            w.into_iter()
+                .map(|(k, x)| {
+                    let x = match (k.as_str(), x, g.get(&k)) {
+                        ("suggestions", Value::Array(a), Some(Value::Array(b))) if b.len() < a.len() && a[..b.len()] == b[..] => Value::Array(b.clone()),
+                        (_, x, Some(gx)) => fit_suggestions(x, gx),
+                        (_, x, None) => x,
+                    };
+                    (k, x)
+                })
+                .collect(),
+        ),
+        (Value::Array(w), Value::Array(g)) => Value::Array(
+            w.into_iter()
+                .enumerate()
+                .map(|(i, x)| match g.get(i) {
+                    Some(gx) => fit_suggestions(x, gx),
+                    None => x,
+                })
+                .collect(),
+        ),
+        (w, _) => w,
+    }
+}
+
+/// Fix cases where a newer builtin is now the closest name, so the fixed source differs.
+const NEWER_FIXES: &[(usize, &str)] = &[(57, "Text.of"), (71, "Field.set")];
+
+/// Bare `Pair` now means std's Pair where std is pinned and the branch has no Pair of its own,
+/// which came after the corpus was written. Cases where it said `Pair` was
+/// unknown (std's own sources loaded without their `type Pair`) now get past that: they must no
+/// longer report it, and are not compared further.
+fn pair_was_unknown(want: &Value) -> bool {
+    let w = want.to_string();
+    w.contains("type `Pair`") || w.contains("`Pair` takes 0 type arguments") || w.contains("similar name exists: `std.Pair`")
+}
+
+fn pair_is_known(got: &Value) -> bool {
+    !pair_was_unknown(got)
+}
+
+/// A handler may now wrap a granted effect that can be undone (`handle .. with Db { .. }`), which
+/// also came after the corpus. Cases where the corpus refused that must no longer refuse it.
+fn db_was_refused(want: &Value) -> bool {
+    want.to_string().contains("`Db` is not a local effect")
+}
+
+/// Builtins removed since the corpus was recorded: `Bytes.sha256` (`std.Crypto.sha256` took its
+/// place). A case or fix that calls one can't be replayed, so it is skipped, and the test counts
+/// them: exactly `REMOVED_CASES` are, so nothing else slips past this way.
+const REMOVED: &[&str] = &["Bytes.sha256("];
+const REMOVED_CASES: usize = 4 + 32 + 2;
+
+/// Effects removed since the corpus was recorded: `Email` and `Payments` (with `Email.send` and
+/// `Payments.charge`) are libraries now, built on `Http.send`. A case or fix that names one is
+/// skipped and counted with the removed builtins.
+const REMOVED_EFFECTS: &[&str] = &["Email", "Payments"];
+
+fn is_removed(source: &str) -> bool {
+    let word = |w: &str| {
+        source.match_indices(w).any(|(i, _)| {
+            let before = source[..i].chars().next_back();
+            let after = source[i + w.len()..].chars().next();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    };
+    REMOVED.iter().any(|r| source.contains(r)) || REMOVED_EFFECTS.iter().any(|e| word(e))
+}
+
+/// The corpus's messages as they read with `Email` and `Payments` gone: the note on granted
+/// effects names `Net` instead, and the list of effects leaves them out (and `Derive`, newer
+/// than the corpus, which now comes last before `Declassify`).
+fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
+    let got = serde_json::to_string(&got).unwrap().replace("`Events`, `Derive` and `Declassify`", "`Events` and `Declassify`");
+    let want = serde_json::to_string(&want)
+        .unwrap()
+        .replace("`Events`, `Email`, `Payments` and `Declassify`", "`Events` and `Declassify`")
+        .replace("granted effects such as `Db` or `Email`", "granted effects such as `Db` or `Net`");
+    (serde_json::from_str(&got).unwrap(), serde_json::from_str(&want).unwrap())
+}
+
+/// A misspelt name whose closest builtin was `Email.send` (`Emal.send`) now has no builtin close
+/// enough, so it gets the general help instead of that suggestion.
+fn email_was_closest(got: &Value, want: &Value) -> bool {
+    let (g, w) = (serde_json::to_string(got).unwrap(), serde_json::to_string(want).unwrap());
+    w.contains("a builtin with a similar name exists: `Email.send`") && g.contains("define it in the same patch, or find it by type")
+}
+
+fn open(dir: &Path) -> Codebase {
+    Codebase::new(Arc::new(DirStore::open(dir).unwrap()))
+}
+
+#[test]
+fn edits_match_the_corpus() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let text = std::fs::read_to_string(corpus().join("edits.json")).expect("rust/corpus/edits.json (a frozen fixture, see rust/corpus/README.md)");
+    let corpus_json: Value = serde_json::from_str(&text).unwrap();
+    let dir = std::env::temp_dir().join(format!("shadow-edits-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&corpus().join("edits/store"), &dir);
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let root = corpus().join("../..");
+    let only: Option<usize> = std::env::var("EDITS_ONLY").ok().and_then(|s| s.parse().ok());
+
+    let mut cb = open(&dir);
+    let mut failures: Vec<Value> = vec![];
+    if only.is_none() {
+        for step in corpus_json["steps"].as_array().unwrap() {
+            let source = std::fs::read_to_string(root.join(step["file"].as_str().unwrap())).unwrap();
+            let got = rt.block_on(async {
+                let base = cb.get_ns(step["base"].as_str().unwrap()).await?;
+                let r = cb
+                    .compute_edit(&base, &EditRequest { source: Some(source), author: "corpus".into(), intent: "corpus".into(), ..Default::default() })
+                    .await?;
+                Ok::<String, Box<shadow_core::error::ShadowError>>(cb.put_ns(&r.ns))
+            });
+            match got {
+                Ok(h) if h == step["result"].as_str().unwrap() => {}
+                other => failures.push(json!({ "step": step["file"], "want": step["result"], "got": format!("{other:?}") })),
+            }
+        }
+    }
+
+    let cases = corpus_json["cases"].as_array().unwrap();
+    let (mut ok, mut bad, mut panics, mut removed) = (0, 0, 0, 0);
+    for (i, c) in cases.iter().enumerate() {
+        if only.is_some_and(|o| o != i) {
+            continue;
+        }
+        let base_h = c["base"].as_str().unwrap().to_string();
+        let source = c["source"].as_str().unwrap().to_string();
+        if is_removed(&source) {
+            removed += 1;
+            continue;
+        }
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let base: NsMap = cb.get_ns(&base_h).await.unwrap();
+                let r = cb
+                    .compute_edit(&base, &EditRequest { source: Some(source.clone()), author: "corpus".into(), intent: "corpus".into(), ..Default::default() })
+                    .await;
+                match r {
+                    Ok(r) => {
+                        let mut changed = Map::new();
+                        for n in base.keys().chain(r.ns.keys()) {
+                            if base.get(n) != r.ns.get(n) {
+                                changed.insert(n.clone(), r.ns.get(n).map_or(Value::Null, |h| json!(h)));
+                            }
+                        }
+                        let names = cb.names(&r.ns);
+                        let mut printed = Map::new();
+                        for (n, h) in &changed {
+                            if let Some(h) = h.as_str() {
+                                printed.insert(n.clone(), json!(print_def(n, &cb.def(h), h, &names)));
+                            }
+                        }
+                        json!({ "changed": changed, "todos": r.todos, "holes": r.holes, "warnings": clean_spans(&json!(r.warnings), ""), "printed": printed })
+                    }
+                    Err(e) => json!({ "error": clean_spans(&e.to_json(), "") }),
+                }
+            })
+        }));
+        let got = match run {
+            Ok(v) => v,
+            Err(p) => {
+                panics += 1;
+                cb = open(&dir);
+                let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                json!({ "panic": msg })
+            }
+        };
+        let got = without_import_help(without_rust_builtins(without_rust_effects(got)));
+        // The corpus predates the Jobs effect: leave it out of the effect lists in today's
+        // messages.
+        let got: Value = serde_json::from_str(
+            &serde_json::to_string(&got)
+                .unwrap()
+                .replace("`Workflows`, `Durable`, ", "")
+                .replace("`Jobs`, ", "")
+                .replace("`Derive`, ", "")
+                .replace("`Http`, `Net`, ", "`Http`, "),
+        )
+        .unwrap();
+        let want = if c.get("error").is_some() {
+            json!({ "error": c["error"] })
+        } else {
+            json!({ "changed": c["changed"], "todos": c["todos"], "holes": c["holes"], "warnings": c["warnings"], "printed": c["printed"] })
+        };
+        let (got, want) = if source.contains("\\r") { without_cr_escapes(got, want) } else { (got, want) };
+        let (got, want) = without_removed_effects(got, want);
+        // A newer builtin can be among the three closest names (`Request.id` for `xid`); it is
+        // left out above, so the corpus's list may name one more.
+        let want = fit_suggestions(want, &got);
+        // `Field.set` is now closer to `se` than `std` was, so the suggestion names it.
+        // `Net.send` is now one of the three names closest to `spnd`, so `std` drops off the list,
+        // and `Http.send` takes the place of `Email.send`, which is gone.
+        let net_send = || {
+            source.contains("spnd(")
+                && got["error"]["suggestions"] == json!(["spend", "Http.send"])
+                && want["error"]["suggestions"] == json!(["spend", "Email.send", "std"])
+        };
+        // `Table.ref` is now one of the three names closest to `Table.del`, so the third suggestion drops off.
+        let table_ref =
+            || serde_json::to_string(&got).unwrap().contains("unknown name `Table.del`") && got["error"]["suggestions"] == json!(["Table.get", "Table.put"]);
+        let newer = || {
+            table_ref()
+                || (source.contains("else {se }") && serde_json::to_string(&got).unwrap().contains("a builtin with a similar name exists: `Field.set`"))
+                || net_send()
+        };
+        if got == want
+            || newer()
+            || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got))
+            || (db_was_refused(&want) && !db_was_refused(&got))
+            || newer_help(&got, &want)
+            || std_name_now_unknown(&got, &want, &source)
+            || email_was_closest(&got, &want)
+        {
+            ok += 1;
+        } else {
+            bad += 1;
+            failures.push(json!({ "case": i, "source": source, "want": want, "got": got }));
+        }
+    }
+    // `shadow fix`: the same fixes applied, the same source and diff, the same diagnostics left.
+    for (i, f) in corpus_json["fixes"].as_array().unwrap().iter().enumerate() {
+        if only.is_some() {
+            break;
+        }
+        let source = f["source"].as_str().unwrap();
+        if is_removed(source) {
+            removed += 1;
+            continue;
+        }
+        let opts = FixOptions { maybe: f["maybe"].as_bool().unwrap(), ..Default::default() };
+        let got = rt.block_on(async {
+            let base = cb.get_ns(f["base"].as_str().unwrap()).await.unwrap();
+            cb.fix_source(&base, source, &opts).await.unwrap()
+        });
+        let mut got_json = serde_json::to_value(&got).unwrap();
+        got_json["remaining"] = clean_spans(&got_json["remaining"], "");
+        // `Text.of` (behind `${...}` in text) is a closer match for `text.n` than anything the
+        // corpus knew, so `shadow fix --maybe` now also rewrites that call.
+        if NEWER_FIXES.iter().any(|(n, name)| *n == i && got.source.contains(name)) {
+            ok += 1;
+            continue;
+        }
+        let got_v = json!({ "result": got_json, "diff": line_diff(source, &got.source, "input.shd") });
+        let want = json!({ "result": f["result"], "diff": f["diff"] });
+        if got_v == want || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v)) {
+            ok += 1;
+        } else {
+            bad += 1;
+            failures.push(json!({ "fix": i, "source": source, "want": want, "got": got_v }));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if let Ok(f) = std::env::var("EDITS_DIFF") {
+        std::fs::write(f, serde_json::to_string_pretty(&failures).unwrap()).unwrap();
+    }
+    eprintln!("edit corpus: {ok} cases match, {bad} differ ({panics} panics), {} failures in all", failures.len());
+    for f in failures.iter().take(3) {
+        eprintln!("{}", serde_json::to_string(f).unwrap().chars().take(1500).collect::<String>());
+    }
+    assert!(failures.is_empty(), "{} edit corpus mismatches", failures.len());
+    if only.is_none() {
+        assert_eq!(removed, REMOVED_CASES, "cases and fixes skipped for calling a removed builtin");
+    }
+}
+
+/// A misspelt library name (`std.Validate.reqired`) was "#94f5305453 is a library, not a value"
+/// in the corpus; now it is S0201 for the name as written, with the closest names. A
+/// patch with two bad names now stops at the library one first.
+fn std_name_now_unknown(got: &Value, want: &Value, source: &str) -> bool {
+    let name = got["error"]["name"].as_str().unwrap_or_default();
+    want.get("error").is_some() && got["error"]["id"] == "S0201" && name.starts_with("std.") && source.contains(name)
+}
+
+/// Imports came after the corpus: an unknown name a library mounts gets one more help line,
+/// "`std.List.take` exists: write it in full, or import it with `use std.List` ...".
+fn without_import_help(mut v: Value) -> Value {
+    fn walk(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                if let Some(Value::Array(h)) = o.get_mut("help") {
+                    h.retain(|x| !x["message"].as_str().is_some_and(|m| m.contains("write it in full, or import it with `use ")));
+                }
+                for (_, x) in o.iter_mut() {
+                    walk(x);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut v);
+    v
+}

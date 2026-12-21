@@ -1,0 +1,115 @@
+// ---------- Text ----------
+
+/// Whether a text is empty or only spaces, tabs and newlines.
+///
+/// ```
+/// Text.isBlank("  ")
+/// !Text.isBlank(" a ")
+/// ```
+pub fn Text.isBlank(t: Text): Bool { Text.trim(t) == "" }
+
+/// `t` written `n` times.
+///
+/// ```
+/// Text.repeat("ab", 3) == "ababab"
+/// ```
+pub fn Text.repeat(t: Text, n: Int): Text { Text.join(List.repeat(t, n), "") }
+
+/// Every occurrence of `target` replaced with `replacement`. An empty target changes nothing.
+///
+/// ```
+/// Text.replace("a-b-c", "-", "+") == "a+b+c"
+/// ```
+pub fn Text.replace(t: Text, target: Text, replacement: Text): Text {
+  if target == "" { t } else { Text.join(Text.split(t, target), replacement) }
+}
+
+/// The same as the builtin Text.chars, under the name Unicode gives them (grapheme clusters).
+pub fn Text.graphemes(t: Text): List<Text> { Text.chars(t) }
+
+/// The characters in reverse order. Emoji, flags and accents stay whole: "a👍🏽" is "👍🏽a".
+pub fn Text.reverse(t: Text): Text { Text.join(List.reverse(Text.chars(t)), "") }
+
+/// The text as UTF-8, the exact bytes it is stored as.
+pub fn Text.bytes(t: Text): Bytes { Bytes.fromText(t) }
+
+/// Pad on the left with `fill` to at least `width` characters. Longer texts are kept whole.
+///
+/// ```
+/// Text.padStart("7", 3, "0") == "007"
+/// Text.padStart("long", 2, "0") == "long"
+/// ```
+pub fn Text.padStart(t: Text, width: Int, fill: Text): Text {
+  if fill == "" { t } else { Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "") ++ t }
+}
+
+/// Pad on the right with `fill` to at least `width` characters. Longer texts are kept whole.
+///
+/// ```
+/// Text.padEnd("ab", 4, ".") == "ab.."
+/// ```
+pub fn Text.padEnd(t: Text, width: Int, fill: Text): Text {
+  if fill == "" { t } else { t ++ Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "") }
+}
+
+/// The words, split on spaces, tabs and newlines, without empty ones.
+///
+/// ```
+/// Text.words(" one  two\nthree ") == ["one", "two", "three"]
+/// ```
+pub fn Text.words(t: Text): List<Text> {
+  List.filter(Text.split(Text.replace(Text.replace(t, "\n", " "), "\t", " "), " "), fn(w: Text) => w != "")
+}
+
+/// The lines, split on `\n` or `\r\n`.
+///
+/// ```
+/// Text.lines("a\r\nb") == ["a", "b"]
+/// ```
+pub fn Text.lines(t: Text): List<Text> { Text.split(Text.replace(t, "\r\n", "\n"), "\n") }
+
+/// Whether `t` ends with `suffix`.
+///
+/// ```
+/// Text.endsWith("report.pdf", ".pdf")
+/// !Text.endsWith("a", "abc")
+/// ```
+pub fn Text.endsWith(t: Text, suffix: Text): Bool {
+  Text.length(suffix) <= Text.length(t) && Text.join(List.drop(Text.chars(t), Text.length(t) - Text.length(suffix)), "") == suffix
+}
+
+/// At most `n` characters, ending in "..." when cut.
+///
+/// ```
+/// Text.truncate("hello world", 8) == "hello..."
+/// ```
+pub fn Text.truncate(t: Text, n: Int): Text {
+  if Text.length(t) <= n { t } else { Text.join(List.take(Text.chars(t), Int.max(n - 3, 0)), "") ++ "..." }
+}
+
+/// Lowercase letters and digits joined by dashes, for URLs.
+///
+/// ```
+/// Text.slug("Hello, World! 2026") == "hello-world-2026"
+/// ```
+pub fn Text.slug(t: Text): Text {
+  let keep = "abcdefghijklmnopqrstuvwxyz0123456789";
+  let dashed = Text.join(List.map(Text.chars(Text.lower(t)), fn(c: Text) => if Text.contains(keep, c) { c } else { "-" }), "");
+  Text.join(List.filter(Text.split(dashed, "-"), fn(w: Text) => w != ""), "-")
+}
+
+test textWorks {
+  Text.isBlank("  ") && Text.repeat("ab", 3) == "ababab" && Text.replace("a-b-c", "-", "+") == "a+b+c"
+    && Text.padStart("7", 3, "0") == "007" && Text.padEnd("ab", 4, ".") == "ab.." && Text.padStart("long", 2, "0") == "long"
+    && Text.words(" one  two\nthree ") == ["one", "two", "three"] && Text.lines("a\r\nb") == ["a", "b"]
+    && Text.truncate("hello world", 8) == "hello..." && Text.slug("Hello, World! 2026") == "hello-world-2026"
+    && Text.endsWith("report.pdf", ".pdf") && !Text.endsWith("a", "abc")
+}
+
+test textKeepsCharactersWhole {
+  Text.length("👍🏽") == 1 && Text.length("🇳🇴🇸🇪") == 2 && Text.length("e\u{301}") == 1
+    && Text.reverse("a👍🏽b") == "b👍🏽a" && Text.substring("🇳🇴🇸🇪", 1, 2) == "🇸🇪"
+    && !Text.contains("👍🏽", "👍") && Text.graphemes("é!") == ["é", "!"]
+    && "e\u{301}" == "é" && Text.codePoints("é") == [233] && Bytes.size(Text.bytes("é")) == 2
+    && Text.lines("a\r\nb\nc") == ["a", "b", "c"] && Text.lines("car\n") == ["car", ""]
+}

@@ -1,0 +1,11 @@
+# cargo-nextest (https://nexte.st), which CI runs the tests with: every test in its own process,
+# all test binaries at once, so a slow suite no longer holds up the rest.
+#   cargo nextest run --workspace                      # locally, if you have it
+#   cargo nextest run --workspace --profile ci         # as CI does
+
+[profile.ci]
+# Report every failure, not only the first.
+fail-fast = false
+# Flag a test as slow after a minute; the summary at the end lists them.
+slow-timeout = { period = "60s" }
+final-status-level = "slow"

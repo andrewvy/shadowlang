@@ -1,0 +1,304 @@
+// shadowlang/passkeys: passkeys (WebAuthn Level 3) in pure Shadowlang, over std.Crypto,
+// std.Cbor and std.Bytes. Pinned as `passkeys`.
+//
+// The runtime only does the math (Crypto.verify, Crypto.hash); this library does the protocol:
+// the options a browser is asked with, then the checks of what it answers (client data,
+// relying party, flags, the COSE key, the signature, the sign count). It is pure: same input,
+// same answer, nothing to allow when adding it.
+//
+// The browser side is the live script's `live-passkey` forms: their /begin step answers with
+// creationOptions or requestOptions, and their finish step posts `registration` or `assertion`,
+// which is what verifyRegistration and verifyAssertion take.
+
+// ---------- policy ----------
+
+// Whether the authenticator must check a PIN or biometric (user verification, UV).
+// Required refuses an answer without it; Preferred and Discouraged accept one and report it.
+pub type Verification = Required | Preferred | Discouraged
+
+pub type Policy = {
+  rpId: Text,                   // the relying party: the site's host name
+  rpName: Text,                 // shown by some authenticators when a passkey is made
+  origins: List<Text>,          // where the pages that ask may be served from, such as "https://example.com"
+  userVerification: Verification,
+  algorithms: List<Int>,        // COSE numbers, in the order browsers are offered them
+  attestation: Text,            // "none", "indirect" or "direct": passed to the browser, never judged here
+}
+
+// COSE algorithms for new passkeys, post-quantum first: ML-DSA-65, ML-DSA-44, then ES256 (every
+// authenticator), EdDSA and RS256. A browser takes the first its authenticator can make.
+pub fn defaultAlgorithms(): List<Int> { [0 - 49, 0 - 48, 0 - 7, 0 - 8, 0 - 257] }
+
+// A policy for a site: user verification preferred, no attestation, the default algorithms.
+pub fn policy(rpId: Text, origins: List<Text>): Policy {
+  Policy { rpId: rpId, rpName: rpId, origins: origins, userVerification: Preferred, algorithms: defaultAlgorithms(), attestation: "none" }
+}
+
+// ---------- what is kept and answered ----------
+
+// What to keep about a passkey. The COSE key is kept exactly as the authenticator sent it, so a
+// new algorithm needs no new storage format.
+pub type Credential = {
+  id: Text,                     // base64url
+  alg: Int,                     // COSE
+  publicKey: Bytes,             // COSE_Key
+  signCount: Int,
+  backupEligible: Bool,         // a synced passkey
+  aaguid: Bytes,
+}
+
+// What a registration answers: the credential to keep, and what a caller needs to judge
+// attestation itself. This library never judges attestation.
+pub type Registration = {
+  credential: Credential,
+  userVerified: Bool,
+  format: Text,                 // attestation fmt, such as "none" or "packed"
+  statement: std.Cbor.Value,    // attStmt as sent
+  authData: Bytes,              // the signed bytes, for checking attStmt
+  clientDataHash: Bytes,
+}
+
+pub type User = { id: Bytes, name: Text, displayName: Text }
+
+pub type SignIn = { signCount: Int, userVerified: Bool, backedUp: Bool }
+
+pub type Problem = WrongType(Text) | WrongChallenge | WrongOrigin(Text) | CrossOrigin
+  | WrongRelyingParty | NoUserPresence | NoUserVerification | UnsupportedAlgorithm(Int)
+  | WrongCredential | BadSignature | CountWentBack(Int, Int) | Malformed(Text)
+
+pub fn describe(why: Problem): Text {
+  match why {
+    WrongType(t) => "the browser answered a " ++ t ++ " request, not this one",
+    WrongChallenge => "the challenge does not match",
+    WrongOrigin(o) => "origin " ++ o ++ " is not allowed",
+    CrossOrigin => "cross-origin requests are not accepted",
+    WrongRelyingParty => "the passkey is for a different relying party",
+    NoUserPresence => "the authenticator did not report user presence",
+    NoUserVerification => "the passkey did not verify the user (no PIN or biometric check)",
+    UnsupportedAlgorithm(a) => "unsupported passkey algorithm " ++ Int.toText(a),
+    WrongCredential => "signed by a different credential",
+    BadSignature => "bad signature",
+    CountWentBack(before, now) => "the passkey's sign count went from " ++ Int.toText(before) ++ " to " ++ Int.toText(now) ++ ": it may have been copied",
+    Malformed(why) => "not a passkey answer: " ++ why,
+  }
+}
+
+// ---------- options for the browser ----------
+
+type internal.Rp = { id: Text, name: Text }
+type internal.UserEntity = { id: Text, name: Text, displayName: Text }
+type internal.Param = { type: Text, alg: Int }
+type internal.Selection = { userVerification: Text, residentKey: Text }
+type internal.CreateKey = {
+  rp: internal.Rp, user: internal.UserEntity, challenge: Text, pubKeyCredParams: List<internal.Param>,
+  authenticatorSelection: internal.Selection, attestation: Text, excludeCredentials: List<Text>, timeout: Int,
+}
+type internal.Create = { publicKey: internal.CreateKey }
+type internal.GetKey = { rpId: Text, challenge: Text, allowCredentials: List<Text>, userVerification: Text, timeout: Int }
+type internal.Get = { publicKey: internal.GetKey }
+
+fn internal.uv(v: Verification): Text {
+  match v {
+    Required => "required",
+    Preferred => "preferred",
+    Discouraged => "discouraged",
+  }
+}
+
+// The options a live-passkey form's /begin answers with to make a passkey. `exclude` are the
+// person's passkeys already, so the authenticator doesn't make a second one beside them.
+pub fn creationOptions(p: Policy, user: User, challenge: Bytes, exclude: List<Credential>): Json {
+  Json.from(internal.Create { publicKey: internal.CreateKey {
+    rp: internal.Rp { id: p.rpId, name: p.rpName },
+    user: internal.UserEntity { id: std.Bytes.base64url(user.id), name: user.name, displayName: user.displayName },
+    challenge: std.Bytes.base64url(challenge),
+    pubKeyCredParams: List.map(p.algorithms, fn(a: Int) => internal.Param { type: "public-key", alg: a }),
+    authenticatorSelection: internal.Selection { userVerification: internal.uv(p.userVerification), residentKey: "preferred" },
+    attestation: p.attestation,
+    excludeCredentials: List.map(exclude, fn(c: Credential) => c.id),
+    timeout: 120000,
+  } })
+}
+
+// The options to sign in. `allow` empty lets the person pick any passkey for this site.
+pub fn requestOptions(p: Policy, challenge: Bytes, allow: List<Credential>): Json {
+  Json.from(internal.Get { publicKey: internal.GetKey {
+    rpId: p.rpId, challenge: std.Bytes.base64url(challenge), allowCredentials: List.map(allow, fn(c: Credential) => c.id),
+    userVerification: internal.uv(p.userVerification), timeout: 120000,
+  } })
+}
+
+// ---------- reading what the browser answered ----------
+
+// The challenge (base64url) that an answer's client data says it signed, to find the stored
+// challenge with before verifying. None for anything that isn't an answer.
+pub fn clientChallenge(response: Json): Option<Text> {
+  Option.andThen(internal.clientData(response), fn(cd: Json) => Option.andThen(Json.get(cd, "challenge"), Json.text))
+}
+
+fn internal.clientData(response: Json): Option<Json> {
+  Option.andThen(Option.andThen(internal.field(response, "clientDataJSON"), Bytes.toText), Json.parse)
+}
+
+// A base64url field of the answer, decoded.
+fn internal.field(response: Json, name: Text): Option<Bytes> {
+  Option.andThen(Option.andThen(Json.get(response, name), Json.text), std.Bytes.fromBase64url)
+}
+
+fn internal.need(response: Json, name: Text): Result<Bytes, Problem> {
+  std.Option.okOr(internal.field(response, name), Malformed(name ++ " is missing or not base64url"))
+}
+
+// The largest answer read: well past an ML-DSA-87 key with attestation certificates.
+fn internal.maxAnswer(): Int { 65536 }
+
+// The client data (WebAuthn L3 7.1 steps 5-13, 7.2 steps 8-15): its type, challenge, origin, and
+// no cross-origin use. Answers the raw JSON bytes, whose hash the authenticator signed.
+fn internal.checkClientData(p: Policy, raw: Bytes, kind: Text, challenge: Bytes): Result<Unit, Problem> {
+  let Some(cd) = Option.andThen(Bytes.toText(raw), Json.parse) else { Err(Malformed("clientDataJSON is not JSON")) };
+  let text = fn(k: Text) => Option.andThen(Json.get(cd, k), Json.text);
+  let ty = Option.withDefault(text("type"), "");
+  let origin = Option.withDefault(text("origin"), "");
+  let crossOrigin = Option.withDefault(Option.map(Json.get(cd, "crossOrigin"), fn(v: Json) => !Json.isNull(v) && Json.bool(v) != Some(false)), false);
+  if ty != kind {
+    Err(WrongType(ty))
+  } else if text("challenge") != Some(std.Bytes.base64url(challenge)) || Bytes.size(challenge) == 0 {
+    Err(WrongChallenge)
+  } else if !List.contains(p.origins, origin) {
+    Err(WrongOrigin(origin))
+  } else if crossOrigin || Option.isSome(Json.get(cd, "topOrigin")) {
+    Err(CrossOrigin)
+  } else {
+    Ok(())
+  }
+}
+
+// Authenticator data (WebAuthn L3 6.1): the relying party's hash, flags, the sign count, and for
+// a registration the new credential.
+type internal.Auth = { flags: Int, signCount: Int, attested: Option<internal.Attested> }
+type internal.Attested = { aaguid: Bytes, id: Bytes, coseKey: Bytes, key: std.Cbor.Value }
+
+fn internal.flag(flags: Int, bit: Int): Bool { flags / bit % 2 == 1 }
+
+fn internal.parseAuth(p: Policy, b: Bytes): Result<internal.Auth, Problem> {
+  if Bytes.size(b) < 37 {
+    Err(Malformed("authenticator data too short"))
+  } else if !Crypto.equal(Bytes.slice(b, 0, 32), std.Crypto.Digest.bytes(std.Crypto.sha256(Bytes.fromText(p.rpId)))) {
+    Err(WrongRelyingParty)
+  } else {
+    let flags = std.Bytes.byteAt(b, 32);
+    let count = Option.withDefault(Bytes.readUint(b, 33, 4), 0);
+    if !internal.flag(flags, 1) {
+      Err(NoUserPresence)
+    } else if p.userVerification == Required && !internal.flag(flags, 4) {
+      Err(NoUserVerification)
+    } else if internal.flag(flags, 16) && !internal.flag(flags, 8) {
+      Err(Malformed("backed up but not backup eligible"))
+    } else if !internal.flag(flags, 64) {
+      if Bytes.size(b) > 37 && !internal.flag(flags, 128) { Err(Malformed("bytes after the authenticator data")) } else {
+        Ok(internal.Auth { flags: flags, signCount: count, attested: None })
+      }
+    } else {
+      let Some(idLen) = Bytes.readUint(b, 53, 2) else { Err(Malformed("authenticator data too short")) };
+      let start = 55 + idLen;
+      if idLen > 1023 || start > Bytes.size(b) {
+        Err(Malformed("bad credential id"))
+      } else {
+        let rest = Bytes.slice(b, start, Bytes.size(b));
+        let Ok(k) = std.Cbor.decodePrefix(rest) else { Err(Malformed("the credential's COSE key is not CBOR")) };
+        // Extensions (ED) may follow the key; nothing else may.
+        if k.second != Bytes.size(rest) && !internal.flag(flags, 128) {
+          Err(Malformed("bytes after the credential's key"))
+        } else {
+          Ok(internal.Auth { flags: flags, signCount: count, attested: Some(internal.Attested {
+            aaguid: Bytes.slice(b, 37, 53), id: Bytes.slice(b, 55, start), coseKey: Bytes.slice(rest, 0, k.second), key: k.first,
+          }) })
+        }
+      }
+    }
+  }
+}
+
+fn internal.key(coseKey: Bytes): Result<std.Crypto.PublicKey, Problem> {
+  let Ok(k) = std.Cbor.decode(coseKey) else { Err(Malformed("the stored key is not a COSE key")) };
+  std.Result.mapErr(std.Crypto.fromCoseKey(k), Malformed)
+}
+
+// ---------- registration (WebAuthn L3 7.1) ----------
+
+// Check what navigator.credentials.create() answered ({credentialId, attestationObject,
+// clientDataJSON}, each base64url) for this policy and challenge.
+pub fn verifyRegistration(p: Policy, response: Json, challenge: Bytes): Result<Registration, Problem> {
+  let id = Option.withDefault(Option.andThen(Json.get(response, "credentialId"), Json.text), "");
+  let raw = internal.need(response, "clientDataJSON")?;
+  let att = internal.need(response, "attestationObject")?;
+  if Bytes.size(raw) + Bytes.size(att) > internal.maxAnswer() {
+    Err(Malformed("the answer is too large"))
+  } else {
+    internal.checkClientData(p, raw, "webauthn.create", challenge)?;
+    let Ok(obj) = std.Cbor.decode(att) else { Err(Malformed("the attestation object is not CBOR")) };
+    let Some(authData) = Option.andThen(std.Cbor.get(obj, CText("authData")), std.Cbor.bytes) else { Err(Malformed("the attestation has no authData")) };
+    let auth = internal.parseAuth(p, authData)?;
+    let Some(made) = auth.attested else { Err(Malformed("the registration has no credential")) };
+    let alg = Option.withDefault(std.Cbor.intAt(made.key, 3), 0);
+    if std.Bytes.base64url(made.id) != id {
+      Err(WrongCredential)
+    } else if !List.contains(p.algorithms, alg) {
+      Err(UnsupportedAlgorithm(alg))
+    } else {
+      let _key = std.Result.mapErr(std.Crypto.fromCoseKey(made.key), Malformed)?;
+      Ok(Registration {
+        credential: Credential { id: id, alg: alg, publicKey: made.coseKey, signCount: auth.signCount, backupEligible: internal.flag(auth.flags, 8), aaguid: made.aaguid },
+        userVerified: internal.flag(auth.flags, 4),
+        format: Option.withDefault(Option.andThen(std.Cbor.get(obj, CText("fmt")), std.Cbor.text), ""),
+        statement: Option.withDefault(std.Cbor.get(obj, CText("attStmt")), CNull),
+        authData: authData,
+        clientDataHash: std.Crypto.Digest.bytes(std.Crypto.sha256(raw)),
+      })
+    }
+  }
+}
+
+// ---------- sign-in (WebAuthn L3 7.2) ----------
+
+// Check what navigator.credentials.get() answered ({credentialId, authenticatorData,
+// clientDataJSON, signature}, each base64url) against a kept credential. Answers the new sign
+// count to keep.
+pub fn verifyAssertion(p: Policy, response: Json, c: Credential, challenge: Bytes): Result<SignIn, Problem> {
+  let id = Option.withDefault(Option.andThen(Json.get(response, "credentialId"), Json.text), "");
+  let raw = internal.need(response, "clientDataJSON")?;
+  let authData = internal.need(response, "authenticatorData")?;
+  let signature = internal.need(response, "signature")?;
+  if id != c.id {
+    Err(WrongCredential)
+  } else if Bytes.size(raw) + Bytes.size(authData) + Bytes.size(signature) > internal.maxAnswer() {
+    Err(Malformed("the answer is too large"))
+  } else {
+    internal.checkClientData(p, raw, "webauthn.get", challenge)?;
+    let auth = internal.parseAuth(p, authData)?;
+    let key = internal.key(c.publicKey)?;
+    let signed = Bytes.concat(authData, std.Crypto.Digest.bytes(std.Crypto.sha256(raw)));
+    if !std.Crypto.PublicKey.verify(key, signed, signature) {
+      Err(BadSignature)
+    } else if (c.signCount != 0 || auth.signCount != 0) && auth.signCount <= c.signCount {
+      // A count that does not move forward means a copy of the key may exist (WebAuthn 6.1.1).
+      // Authenticators that keep no counter, synced passkeys among them, always send 0.
+      Err(CountWentBack(c.signCount, auth.signCount))
+    } else {
+      Ok(SignIn { signCount: auth.signCount, userVerified: internal.flag(auth.flags, 4), backedUp: internal.flag(auth.flags, 16) })
+    }
+  }
+}
+
+test describesEveryProblem {
+  Text.contains(describe(NoUserVerification), "PIN") && Text.contains(describe(CountWentBack(5, 3)), "5 to 3")
+}
+
+test optionsCarryThePolicy {
+  let p = Policy { ..policy("example.com", ["https://example.com"]), userVerification: Required };
+  let o = creationOptions(p, User { id: Bytes.fromText("u1"), name: "ada", displayName: "Ada" }, Bytes.fromText("challenge"), []);
+  let pk = Option.withDefault(Json.get(o, "publicKey"), Json.from(()));
+  Option.andThen(Json.get(pk, "challenge"), Json.text) == Some("Y2hhbGxlbmdl")
+    && Option.andThen(Option.andThen(Json.get(pk, "authenticatorSelection"), fn(s: Json) => Json.get(s, "userVerification")), Json.text) == Some("required")
+    && Option.map(Option.andThen(Json.get(pk, "pubKeyCredParams"), Json.list), List.length) == Some(5)
+}

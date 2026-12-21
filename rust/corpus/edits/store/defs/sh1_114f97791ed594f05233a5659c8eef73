@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Member","record":[["apiKey",{"t":"Text"}],["email",{"t":"Text"}],["id",{"t":"Text"}]],"labels":{"email":"Personal","apiKey":"Secret"}}}

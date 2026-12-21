@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Note","record":[["body",{"t":"Text"}],["id",{"t":"Text"}]]}}

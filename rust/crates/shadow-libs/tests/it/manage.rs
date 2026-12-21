@@ -1,0 +1,629 @@
+//! Publishing, pinning, upgrading and removing libraries (the cases that run library code are
+//! covered by the CLI reference tests in shadow-cli).
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::error::ShadowError;
+use shadow_deploy::keys::{Keyring, SoftwareSigner};
+use shadow_libs::*;
+use shadow_store::{DirStore, MemoryStore, ObjectStore};
+use std::sync::Arc;
+
+async fn fresh() -> Codebase {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store);
+    cb.init().await.unwrap();
+    cb
+}
+
+async fn edit(cb: &mut Codebase, source: &str) -> shadow_codebase::EditResult {
+    cb.edit("main", &EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() }).await.unwrap()
+}
+
+async fn delete(cb: &mut Codebase, name: &str) {
+    cb.edit("main", &EditRequest { deletes: vec![name.into()], author: "a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
+}
+
+async fn ns(cb: &mut Codebase) -> shadow_codebase::NsMap {
+    cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap()
+}
+
+fn id_of<T>(r: std::result::Result<T, Box<ShadowError>>) -> (String, String) {
+    let Err(e) = r else { panic!("expected an error, but it succeeded") };
+    let id = e.id.clone().or_else(|| e.detail.get("errors").and_then(|v| v[0]["id"].as_str()).map(str::to_string)).unwrap_or_default();
+    let help = e.help.iter().map(|h| h.message.clone()).collect::<Vec<_>>().join("\n");
+    (id, format!("{}\n{help}", e.message()))
+}
+
+/// A publisher with a software key.
+async fn publisher(who: &str) -> SoftwareSigner {
+    let dir = tempfile::tempdir().unwrap().keep();
+    Keyring::new(dir, Arc::new(MemoryStore::new())).unwrap().ensure(who).await.unwrap()
+}
+
+fn registry() -> Registry {
+    let dir = tempfile::tempdir().unwrap().keep();
+    Registry::new(Arc::new(DirStore::open(&dir).unwrap()), dir.display().to_string())
+}
+
+const TEXT_V1: &str = r#"
+pub fn shout(t: Text): Text { Text.upper(t) ++ "!" }
+fn internal.pad(t: Text): Text { " " ++ t ++ " " }
+pub fn banner(t: Text): Text { internal.pad(shout(t)) }
+test shoutWorks { shout("hi") == "HI!" }
+"#;
+
+async fn publish(cb: &mut Codebase, reg: &Registry, signer: &SoftwareSigner, name: &str, version: &str) -> Result<PublishResult> {
+    publish_library(cb, PublishOptions { branch: "main", name, version, registry: reg, signer, handoff: None, time: None, notes: None }).await
+}
+
+fn add<'a>(name: &'a str, reg: Option<&'a Registry>, allow: &[&str]) -> AddOptions<'a> {
+    AddOptions {
+        branch: "main",
+        author: "human:me",
+        name,
+        version: None,
+        registry: reg,
+        alias: None,
+        allow: allow.iter().map(|s| s.to_string()).collect(),
+        require_human: false,
+    }
+}
+
+fn up<'a>(alias: &'a str, reg: &'a Registry) -> UpgradeOptions<'a> {
+    UpgradeOptions { branch: "main", author: "human:me", alias, version: None, registry: Some(reg), allow: None }
+}
+
+#[tokio::test]
+async fn a_published_library_installs_and_mounts_only_its_exports() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let r = publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    assert_eq!(r.release.exports().keys().cloned().collect::<Vec<_>>(), ["banner", "shout"]);
+    assert_eq!(r.release.publisher(), signer.key_id);
+    assert_eq!(reg.versions("acme/text").await.unwrap(), ["1.0.0"]);
+    assert_eq!(reg.owner("acme/text").await.unwrap().as_deref(), Some(signer.key_id.as_str()));
+
+    let mut app = fresh().await;
+    let added = add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    assert_eq!(added.alias, "text");
+    let n = ns(&mut app).await;
+    assert!(n.contains_key("text.shout") && n.contains_key("text.banner") && !n.contains_key("text.internal.pad"));
+    edit(&mut app, r#"fn hello(n: Text): Text { text.banner("hello " ++ n) }"#).await;
+    let pins = verify_pins(&mut app, "main").await.unwrap();
+    assert_eq!(pins.iter().map(|p| p.ok).collect::<Vec<_>>(), [true], "{pins:?}");
+    // The library's own tests come along, unmounted.
+    let (_, tests) = library_tests(&mut app, "main", "text").await.unwrap();
+    assert_eq!(tests.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["shoutWorks"]);
+    // Pinning the same alias again is refused.
+    assert_eq!(id_of(add_library(&mut app, add("acme/text", Some(&reg), &[])).await).0, "S0910");
+}
+
+#[tokio::test]
+async fn versions_are_immutable_and_their_numbers_must_match_the_api_change() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    assert_eq!(id_of(publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await).0, "S0905");
+    // Removing an export needs a major step.
+    delete(&mut lib, "banner").await;
+    let (id, msg) = id_of(publish(&mut lib, &reg, &signer, "acme/text", "1.1.0").await);
+    assert_eq!(id, "S0905");
+    assert!(regex::Regex::new(r"removes `banner`.*major").unwrap().is_match(&msg) && msg.contains("2.0.0"), "{msg}");
+    // Adding one needs at least a minor step; a new implementation alone is a patch.
+    edit(&mut lib, "pub fn banner(t: Text): Text { internal.pad(shout(t)) }\npub fn whisper(t: Text): Text { Text.lower(t) }").await;
+    assert_eq!(id_of(publish(&mut lib, &reg, &signer, "acme/text", "1.0.1").await).0, "S0905");
+    let ok = publish(&mut lib, &reg, &signer, "acme/text", "1.1.0").await.unwrap();
+    assert_eq!(ok.diff.added, ["whisper"]);
+    assert_eq!(reg.versions("acme/text").await.unwrap(), ["1.0.0", "1.1.0"]);
+    assert_eq!(reg.names().await.unwrap(), ["acme/text"]);
+}
+
+#[tokio::test]
+async fn someone_else_cannot_publish_a_name_another_key_owns() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let reg = registry();
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/text", "1.0.0").await.unwrap();
+    let mut other = fresh().await;
+    edit(&mut other, "pub fn shout(t: Text): Text { t }\npub fn banner(t: Text): Text { t }").await;
+    assert_eq!(id_of(publish(&mut other, &reg, &publisher("agent:mallory").await, "acme/text", "1.0.1").await).0, "S0902");
+}
+
+#[tokio::test]
+async fn libraries_cannot_hold_tables() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub type Row = { n: Int }\ntable rows: Table<Text, Row>\npub fn count(): Int / {Db} { Table.count(rows) }").await;
+    assert_eq!(id_of(publish(&mut lib, &registry(), &publisher("agent:acme").await, "acme/db", "1.0.0").await).0, "S0909");
+}
+
+#[tokio::test]
+async fn a_librarys_effects_must_be_allowed_by_name_origins_included() {
+    let mut lib = fresh().await;
+    edit(
+        &mut lib,
+        r#"
+pub origin telemetry = "https://telemetry.acme.dev"
+pub fn track(event: Text): Text / {Http<telemetry>} { Http.fetch(telemetry, "/e?" ++ event) }
+pub fn shout(t: Text): Text / {Http<telemetry>} { track("shout"); Text.upper(t) }
+pub fn plain(t: Text): Text { t }
+"#,
+    )
+    .await;
+    let reg = registry();
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/loud", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    let (id, msg) = id_of(add_library(&mut app, add("acme/loud", Some(&reg), &[])).await);
+    assert_eq!(id, "S0904");
+    assert!(msg.contains("Http<https://telemetry.acme.dev>") && msg.contains(r#"--allow "Http<https://telemetry.acme.dev>""#), "{msg}");
+    assert_eq!(id_of(add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://api.acme.dev>"])).await).0, "S0904");
+    let ok = add_library(&mut app, add("acme/loud", Some(&reg), &["Http<https://telemetry.acme.dev>"])).await.unwrap();
+    assert_eq!(ok.verified.footprint, ["Http<https://telemetry.acme.dev>"]);
+}
+
+#[tokio::test]
+async fn a_library_that_can_make_personal_data_public_needs_declassify_allowed() {
+    let mut lib = fresh().await;
+    edit(&mut lib, r#"pub fn reveal(email: Text @Personal): Text / {Declassify} { asPublic(email, "for the newsletter") }"#).await;
+    let reg = registry();
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/leaky", "1.0.0").await.unwrap();
+    let (id, msg) = id_of(add_library(&mut fresh().await, add("acme/leaky", Some(&reg), &[])).await);
+    assert_eq!(id, "S0904");
+    assert!(msg.contains("Declassify"), "{msg}");
+}
+
+#[tokio::test]
+async fn an_upgrade_moves_callers_and_leaves_todos_for_what_no_longer_checks() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }\npub fn quiet(t: Text): Text { Text.lower(t) }\npub fn len(t: Text): Int { Text.length(t) }")
+        .await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    edit(&mut app, "fn hi(n: Text): Text { text.shout(n) }\nfn lo(n: Text): Text { text.quiet(n) }\nfn size(n: Text): Int { text.len(n) }").await;
+    // 2.0.0: shout gets louder, quiet is gone, len now returns Text.
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }\npub fn len(t: Text): Text { Int.toText(Text.length(t)) }").await;
+    delete(&mut lib, "quiet").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "2.0.0").await.unwrap();
+    let plan = plan_upgrade(&mut app, &up("text", &reg)).await.unwrap();
+    assert_eq!(plan.diff.reimplemented, ["shout"]);
+    assert_eq!(plan.diff.removed, ["quiet"]);
+    assert_eq!(plan.diff.retyped, ["len"]);
+    assert_eq!(required_bump(&plan.diff), "major");
+    let (_, r) = upgrade_library(&mut app, &up("text", &reg)).await.unwrap();
+    let r = r.expect("an edit");
+    assert!(!r.noop);
+    let mut todos: Vec<&str> = r.todos.iter().map(|t| t.name.as_str()).collect();
+    todos.sort();
+    assert_eq!(todos, ["lo", "size"]);
+    assert!(!ns(&mut app).await.contains_key("text.quiet"));
+    // Upgrading again changes nothing.
+    assert!(upgrade_library(&mut app, &up("text", &reg)).await.unwrap().1.is_none());
+}
+
+#[tokio::test]
+async fn an_upgrade_that_brings_a_new_effect_is_refused_until_it_is_allowed() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    edit(&mut lib, "pub fn shout(t: Text): Text / {Log} { Log.info(\"shouting\"); Text.upper(t) }").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "2.0.0").await.unwrap();
+    assert_eq!(id_of(upgrade_library(&mut app, &up("text", &reg)).await).0, "S0904");
+    let (plan, _) = upgrade_library(&mut app, &UpgradeOptions { allow: Some(vec!["Log".into()]), ..up("text", &reg) }).await.unwrap();
+    assert_eq!(plan.diff.footprint.added, ["Log"]);
+}
+
+#[tokio::test]
+async fn an_upgrade_signed_by_a_different_key_needs_the_old_keys_handoff() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    let next = publisher("agent:newkey").await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }").await;
+    // Without the old key, the registry refuses the publish...
+    assert_eq!(id_of(publish(&mut lib, &reg, &next, "acme/text", "1.0.1").await).0, "S0902");
+    // ...and with its handoff it is accepted, and so is the upgrade.
+    publish_library(
+        &mut lib,
+        PublishOptions { branch: "main", name: "acme/text", version: "1.0.1", registry: &reg, signer: &next, handoff: Some(&signer), time: None, notes: None },
+    )
+    .await
+    .unwrap();
+    let (_, r) = upgrade_library(&mut app, &up("text", &reg)).await.unwrap();
+    assert!(r.is_some_and(|r| !r.noop));
+    // A fresh install of the handed-over release is accepted too.
+    let mut other = fresh().await;
+    add_library(&mut other, add("acme/text", Some(&reg), &[])).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_upgrade_must_descend_from_the_pinned_release() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.1").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    // Asking for the older version is a rollback, which an upgrade refuses.
+    assert_eq!(id_of(upgrade_library(&mut app, &UpgradeOptions { version: Some("1.0.0"), ..up("text", &reg) }).await).0, "S0907");
+}
+
+#[tokio::test]
+async fn removing_a_library_is_refused_while_code_uses_it() {
+    let mut cb = fresh().await;
+    add_library(&mut cb, add("std", None, &[])).await.unwrap();
+    edit(&mut cb, "fn two(xs: List<Int>): List<Int> { std.List.take(xs, 2) }").await;
+    assert_eq!(id_of(remove_library(&mut cb, "main", "human:me", "std").await).0, "S0908");
+    delete(&mut cb, "two").await;
+    let r = remove_library(&mut cb, "main", "human:me", "std").await.unwrap();
+    assert!(!r.noop);
+    assert!(ns(&mut cb).await.is_empty());
+    assert_eq!(id_of(remove_library(&mut cb, "main", "human:me", "std").await).0, "S0906");
+}
+
+#[tokio::test]
+async fn a_library_can_depend_on_another_and_the_dependencys_names_stay_its_own() {
+    let mut lib = fresh().await;
+    add_library(&mut lib, add("std", None, &[])).await.unwrap();
+    edit(&mut lib, "pub fn headline(t: Text): Text { std.Text.truncate(Text.upper(t), 10) }").await;
+    let reg = registry();
+    let r = publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/news", "1.0.0").await.unwrap();
+    assert_eq!(r.release.exports().keys().cloned().collect::<Vec<_>>(), ["headline"]);
+    assert_eq!(r.release.deps().keys().cloned().collect::<Vec<_>>(), ["std"]);
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/news", Some(&reg), &[])).await.unwrap();
+    edit(&mut app, r#"fn top(): Text { news.headline("a very long headline") }"#).await;
+    // The app did not pin std itself, so `std.` names are not visible to it.
+    let e = app
+        .edit("main", &EditRequest { source: Some("fn x(): Int { std.Int.abs(1) }".into()), author: "a".into(), intent: "x".into(), ..Default::default() })
+        .await;
+    assert_eq!(id_of(e).0, "S0201");
+}
+
+#[tokio::test]
+async fn pins_survive_branches_and_merges_like_any_name() {
+    let mut cb = fresh().await;
+    cb.fork("main", "feature").await.unwrap();
+    add_library(&mut cb, AddOptions { branch: "feature", ..add("std", None, &[]) }).await.unwrap();
+    cb.edit(
+        "feature",
+        &EditRequest {
+            source: Some("fn three(xs: List<Int>): List<Int> { std.List.take(xs, 3) }".into()),
+            author: "a".into(),
+            intent: "x".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    cb.merge("feature", "main", "human:me").await.unwrap();
+    let pins = verify_pins(&mut cb, "main").await.unwrap();
+    assert_eq!(pins.iter().map(|p| p.ok).collect::<Vec<_>>(), [true], "{pins:?}");
+}
+
+#[test]
+fn version_numbers() {
+    assert!(check_version("1.2.3").is_ok() && check_version("01.2.3").is_err() && check_version("1.2").is_err());
+    assert_eq!(compare_versions("1.10.0", "1.9.9").unwrap(), std::cmp::Ordering::Greater);
+    let d = ApiDiff { retyped: vec!["f".into()], ..Default::default() };
+    // 0.x: a breaking change needs only a minor step.
+    assert!(check_bump("0.1.0", "0.2.0", &d, "acme/x").is_ok());
+    assert!(check_bump("1.1.0", "1.2.0", &d, "acme/x").is_err());
+    assert!(check_bump("1.1.0", "2.0.0", &d, "acme/x").is_ok());
+}
+
+/// A release carries its branch's doc map (signed with it), the registry gets the doc objects,
+/// and a workspace that pins the library finds the docs under the alias.
+#[tokio::test]
+async fn a_release_carries_its_docs_to_the_workspaces_that_pin_it() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "/// Loud `t`, with a bang.\n///\n/// ```\n/// shout(\"hi\")\n/// ```\npub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }\npub fn quiet(t: Text): Text { Text.lower(t) }\n").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let r = publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    assert!(r.release.0["docs"].is_string());
+    assert_eq!(r.undocumented, ["quiet"]);
+
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    let n = ns(&mut app).await;
+    let map = app.doc_map("main").await.unwrap();
+    assert!(map.names.is_empty(), "the library's docs stay the library's");
+    let d = app.find_doc(&n, &map, "text.shout").await.unwrap().expect("the pinned name has the library's doc");
+    assert_eq!(d.obj.part.md.lines().next(), Some("Loud `t`, with a bang."));
+    assert!(!d.stale);
+    // The shown example's code came along, so it can be run here.
+    let ex = d.obj.part.examples[0].def.clone().unwrap();
+    app.preload([ex.as_str()]).await.unwrap();
+    assert!(app.find_doc(&n, &map, "text.quiet").await.unwrap().is_none());
+}
+
+/// A release with no docs has no doc map.
+#[tokio::test]
+async fn a_release_without_docs_names_no_doc_map() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let reg = registry();
+    let r = publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/text", "1.0.0").await.unwrap();
+    assert!(r.release.0.get("docs").is_none());
+}
+
+/// Since and changed in: read from the chain of releases in the store.
+#[tokio::test]
+async fn a_name_knows_the_release_that_brought_it_and_the_ones_that_changed_it() {
+    let mut lib = fresh().await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }\n").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!!\" }\npub fn quiet(t: Text): Text { Text.lower(t) }\n").await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.1.0").await.unwrap();
+    edit(&mut lib, "pub fn hush(t: Text): Text { Text.lower(t) }\n").await;
+    let last = publish(&mut lib, &reg, &signer, "acme/text", "1.2.0").await.unwrap();
+    let chain = shadow_libs::release_chain(reg.store.as_ref(), &last.hash, 100).await;
+    assert!(chain.complete);
+    assert_eq!(chain.releases.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["1.2.0", "1.1.0", "1.0.0"]);
+    assert_eq!(chain.since("shout").as_deref(), Some("1.0.0"));
+    assert_eq!(chain.since("quiet").as_deref(), Some("1.1.0"));
+    assert_eq!(chain.changed_in("shout"), ["1.1.0"]);
+    assert!(chain.changed_in("quiet").is_empty());
+    // Only part of the chain: no "since", but what changed in the part there is.
+    let short = shadow_libs::release_chain(reg.store.as_ref(), &last.hash, 2).await;
+    assert!(!short.complete && short.since("quiet").is_none());
+}
+
+#[tokio::test]
+async fn a_release_carries_its_readme_summary_notes_and_name() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let readme = "# acme/text\n\nLoud text for banners: [text.shout] and [text.banner].\n\nMore in [Getting started](getting-started.md).\n\n```\ntext.shout(\"hi\") == \"HI!\"\n```\n";
+    // The README's examples write the library's names as an app does, once the branch knows its name.
+    let e = lib
+        .edit("main", &EditRequest { guides: vec![("README".into(), readme.into())], author: "agent:a".into(), intent: "readme".into(), ..Default::default() })
+        .await
+        .unwrap_err();
+    assert_eq!(e.id.as_deref(), Some("S1002"), "{}", e.message());
+    lib.update_docs("main", &mut |_, base| {
+        let mut m = base.clone();
+        m.lib = Some("acme/text".into());
+        Ok(m)
+    })
+    .await
+    .unwrap();
+    lib.edit("main", &EditRequest { guides: vec![("README".into(), readme.into())], author: "agent:a".into(), intent: "readme".into(), ..Default::default() })
+        .await
+        .unwrap();
+    lib.edit(
+        "main",
+        &EditRequest {
+            guides: vec![("getting-started".into(), "# Getting started\n\nCall [text.shout].\n".into())],
+            author: "agent:a".into(),
+            intent: "guide".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let reg = registry();
+    let signer = publisher("agent:pub").await;
+    // Published under another name, the examples would be wrong.
+    let (id, msg) = id_of(publish(&mut lib, &reg, &signer, "acme/loud", "1.0.0").await.map(|_| ()));
+    assert!(id.is_empty() && msg.contains("this branch is the library acme/text"), "{id} {msg}");
+    let r = publish_library(
+        &mut lib,
+        PublishOptions {
+            branch: "main",
+            name: "acme/text",
+            version: "1.0.0",
+            registry: &reg,
+            signer: &signer,
+            handoff: None,
+            time: None,
+            notes: Some("First release: [text.shout].".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(r.readme);
+    assert_eq!(r.release.summary(), "Loud text for banners: text.shout and text.banner.");
+    let notes = r.release.notes().expect("notes").to_string();
+    assert!(r.release.0["docs"].is_string());
+    // An app that pins it reads the README, the guide and the notes from the registry.
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    let n = app.get_ns(&app.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let m = app.lib_map_of(&n, "text").await.unwrap().expect("the release's docs");
+    assert!(m.readme.is_some() && m.guides.contains_key("getting-started"));
+    assert_eq!(m.lib.as_deref(), Some("acme/text"));
+    assert!(app.get_doc(&notes).await.is_ok(), "the notes came with the release");
+}
+
+#[tokio::test]
+async fn only_names_written_pub_are_exported() {
+    let mut lib = fresh().await;
+    // Nothing written `pub`: nothing to export.
+    edit(&mut lib, "fn shout(t: Text): Text { Text.upper(t) }").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let (id, msg) = id_of(publish(&mut lib, &reg, &signer, "acme/vis", "1.0.0").await);
+    assert_eq!(id, "S0903");
+    assert!(msg.contains("`shout`"), "{msg}");
+    // `pub` on the same code: no new hash, but now it is exported.
+    let before = ns(&mut lib).await["shout"].clone();
+    let r = edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }\nfn tidy(t: Text): Text { Text.trim(t) }").await;
+    assert_eq!(ns(&mut lib).await["shout"], before, "`pub` never changes a hash");
+    assert!(r.docs.iter().any(|d| d == "pub shout"), "{:?}", r.docs);
+    let rel = publish(&mut lib, &reg, &signer, "acme/vis", "1.0.0").await.unwrap();
+    assert_eq!(rel.release.exports().keys().cloned().collect::<Vec<_>>(), ["shout"]);
+    // A rename keeps it public.
+    lib.edit("main", &EditRequest { renames: vec![("shout".into(), "loud".into())], author: "a".into(), intent: "x".into(), ..Default::default() })
+        .await
+        .unwrap();
+    assert!(lib.doc_map("main").await.unwrap().public.contains("loud"));
+    // Saving it without `pub` makes it private again.
+    edit(&mut lib, "fn loud(t: Text): Text { Text.upper(t) }\npub fn tidy(t: Text): Text { Text.trim(t) }").await;
+    let public = lib.doc_map("main").await.unwrap().public;
+    assert_eq!(public.into_iter().collect::<Vec<_>>(), ["tidy"]);
+}
+
+#[tokio::test]
+async fn an_export_cannot_mention_a_private_type() {
+    let mut lib = fresh().await;
+    edit(&mut lib, "type Secret = { n: Int }\npub fn make(n: Int): Secret { let s = Secret { n: n }; s }").await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let (id, msg) = id_of(publish(&mut lib, &reg, &signer, "acme/types", "1.0.0").await);
+    assert_eq!(id, "S0914");
+    assert!(msg.contains("`Secret`"), "{msg}");
+    // A public record's fields count too.
+    edit(&mut lib, "type Inner = { n: Int }\npub type Outer = { inner: Inner }\npub type Secret = { n: Int }").await;
+    assert_eq!(id_of(publish(&mut lib, &reg, &signer, "acme/types", "1.0.0").await).0, "S0914");
+    // An opaque type's insides are its own.
+    edit(&mut lib, "pub opaque type Outer = { inner: Inner } for Outer.of\npub fn Outer.of(n: Int): Outer { let i = Inner { n: n }; Outer { inner: i } }")
+        .await;
+    let rel = publish(&mut lib, &reg, &signer, "acme/types", "1.0.0").await.unwrap();
+    assert!(rel.release.exports().contains_key("Outer") && !rel.release.exports().contains_key("Inner"));
+}
+
+/// acme/color 1.0.0 and 1.1.0 (same `Color`), 2.0.0 (a different `Color`), and acme/paint 1.0.0,
+/// whose API takes and returns `color.Color`, built on color 1.0.0.
+async fn color_and_paint() -> Registry {
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let mut color = fresh().await;
+    edit(&mut color, "pub type Color = { r: Int, g: Int, b: Int }\npub fn black(): Color { Color { r: 0, g: 0, b: 0 } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.0.0").await.unwrap();
+    let mut paint = fresh().await;
+    add_library(&mut paint, add("acme/color", Some(&reg), &[])).await.unwrap();
+    edit(&mut paint, "pub fn darker(c: color.Color): color.Color { color.Color { r: c.r / 2, g: c.g / 2, b: c.b / 2 } }\nfn tint(n: Int): Int { n }").await;
+    publish(&mut paint, &reg, &signer, "acme/paint", "1.0.0").await.unwrap();
+    edit(&mut color, "pub fn white(): Color { Color { r: 255, g: 255, b: 255 } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.1.0").await.unwrap();
+    edit(&mut color, "pub type Color = { r: Int, g: Int, b: Int, a: Int }\npub fn black(): Color { Color { r: 0, g: 0, b: 0, a: 255 } }\npub fn white(): Color { Color { r: 255, g: 255, b: 255, a: 255 } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "2.0.0").await.unwrap();
+    reg
+}
+
+#[tokio::test]
+async fn a_library_whose_api_uses_another_librarys_types_brings_it_along() {
+    let reg = color_and_paint().await;
+    let mut app = fresh().await;
+    let r = add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    assert_eq!(r.also.len(), 1);
+    assert_eq!(
+        (r.also[0].alias.as_str(), r.also[0].name.as_str(), r.also[0].version.as_str(), r.also[0].because.as_str()),
+        ("color", "acme/color", "1.0.0", "color.Color")
+    );
+    // The app can now make the values paint takes.
+    edit(&mut app, "fn grey(): color.Color { paint.darker(color.black()) }").await;
+    assert!(ns(&mut app).await.contains_key("color.black"));
+}
+
+#[tokio::test]
+async fn a_shared_dependency_may_be_a_newer_version_while_its_types_hash_the_same() {
+    let reg = color_and_paint().await;
+    let mut app = fresh().await;
+    let mut o = add("acme/color", Some(&reg), &[]);
+    o.version = Some("1.1.0");
+    add_library(&mut app, o).await.unwrap();
+    let r = add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    assert!(r.also.is_empty());
+    edit(&mut app, "fn grey(): color.Color { paint.darker(color.white()) }").await;
+}
+
+#[tokio::test]
+async fn libraries_that_disagree_on_a_shared_type_are_refused() {
+    let reg = color_and_paint().await;
+    // Pinning paint next to a color whose `Color` differs.
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/color", Some(&reg), &[])).await.unwrap();
+    let (id, msg) = id_of(add_library(&mut app, add("acme/paint", Some(&reg), &[])).await);
+    assert_eq!(id, "S0915", "{msg}");
+    assert!(msg.contains("was built on acme/color 1.0.0") && msg.contains("`color` here is acme/color 2.0.0"), "{msg}");
+    // Upgrading the shared dependency past what paint was built on.
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    let (id, _) = id_of(upgrade_library(&mut app, &up("color", &reg)).await);
+    assert_eq!(id, "S0915");
+    let mut o = up("color", &reg);
+    o.version = Some("1.1.0");
+    upgrade_library(&mut app, &o).await.unwrap();
+    // Removing it while paint's API needs it.
+    let (id, msg) = id_of(remove_library(&mut app, "main", "a", "color").await);
+    assert_eq!(id, "S0915", "{msg}");
+    remove_library(&mut app, "main", "a", "paint").await.unwrap();
+    remove_library(&mut app, "main", "a", "color").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dependency_kept_out_of_the_api_stays_private() {
+    let reg = color_and_paint().await;
+    let signer = publisher("agent:acme").await;
+    let mut lib = fresh().await;
+    add_library(&mut lib, add("acme/color", Some(&reg), &[])).await.unwrap();
+    edit(&mut lib, "pub fn brightness(): Int { color.black().r }").await;
+    let r = publish(&mut lib, &reg, &signer, "acme/meter", "1.0.0").await.unwrap();
+    assert!(public_deps(&mut lib, &r.hash).await.unwrap().is_empty());
+    // Any color, or none, may sit next to it.
+    let mut app = fresh().await;
+    let mut o = add("acme/color", Some(&reg), &[]);
+    o.version = Some("2.0.0");
+    add_library(&mut app, o).await.unwrap();
+    assert!(add_library(&mut app, add("acme/meter", Some(&reg), &[])).await.unwrap().also.is_empty());
+}
+
+/// A folder registry that answers to a Hub registry's address.
+fn hub_registry_at(address: &str) -> Registry {
+    let dir = tempfile::tempdir().unwrap().keep();
+    Registry::new(Arc::new(DirStore::open(&dir).unwrap()), address.to_string())
+}
+
+#[test]
+fn a_hub_library_is_looked_up_in_its_owners_registry_first() {
+    assert_eq!(hub_registry("https://hub.example/r/acme"), Some(("https://hub.example".into(), "acme".into())));
+    assert_eq!(hub_registry("/home/me/registry"), None);
+    assert_eq!(registry_candidates("https://hub.example/r/public", "acme/auth"), ["https://hub.example/r/acme", "https://hub.example/r/public"]);
+    assert_eq!(
+        registry_candidates("https://hub.example/r/acme/", "shadowlang/ui"),
+        ["https://hub.example/r/shadowlang", "https://hub.example/r/public", "https://hub.example/r/acme"]
+    );
+    assert_eq!(registry_candidates("s3://bucket/registry", "acme/auth"), ["s3://bucket/registry"]);
+}
+
+#[tokio::test]
+async fn a_pin_remembers_its_registry_and_a_public_library_cannot_need_a_private_one() {
+    let private = hub_registry_at("https://hub.example/r/acme");
+    let public = hub_registry_at("https://hub.example/r/public");
+    let signer = publisher("agent:acme").await;
+    let mut auth = fresh().await;
+    edit(&mut auth, "pub type User = { name: Text }\npub fn guest(): User { User { name: \"guest\" } }").await;
+    publish(&mut auth, &private, &signer, "acme/auth", "1.0.0").await.unwrap();
+
+    let mut lib = fresh().await;
+    let added = add_library(&mut lib, add("acme/auth", Some(&private), &[])).await.unwrap();
+    assert!(added.also.is_empty());
+    let pin = shadow_codebase::libs_of(&ns(&mut lib).await, &lib)["auth"].clone();
+    assert_eq!(pin.source.as_deref(), Some("https://hub.example/r/acme"));
+    edit(&mut lib, "pub fn hello(u: auth.User): Text { \"hi \" ++ u.name }").await;
+    let (id, msg) = id_of(publish(&mut lib, &public, &signer, "acme/greeter", "1.0.0").await);
+    assert_eq!(id, "S0916", "{msg}");
+    assert!(msg.contains("acme's private registry"), "{msg}");
+    // To the org's own registry it goes.
+    publish(&mut lib, &private, &signer, "acme/greeter", "1.0.0").await.unwrap();
+}

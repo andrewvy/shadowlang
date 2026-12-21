@@ -1,0 +1,457 @@
+//! Language changes newer than the corpus, through a whole edit: they check, and what `view` prints
+//! reads back to the same hash.
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_store::MemoryStore;
+use std::sync::Arc;
+
+async fn codebase() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    cb
+}
+
+async fn edit(cb: &mut Codebase, src: &str) -> Result<bool, String> {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    cb.edit("main", &req).await.map(|r| r.noop).map_err(|e| e.to_string())
+}
+
+async fn view(cb: &mut Codebase, name: &str) -> String {
+    let h = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&h).await.unwrap();
+    cb.view(&ns, name).await.unwrap()
+}
+
+/// Every name prints to source that hashes to what is stored.
+async fn round_trips(cb: &mut Codebase, names: &[&str]) {
+    for n in names {
+        let src = view(cb, n).await;
+        assert_eq!(edit(cb, &src).await, Ok(true), "{n} printed as\n{src}");
+    }
+}
+
+#[tokio::test]
+async fn a_keyword_can_name_a_record_field() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Cred = { type: Text, alg: Int, fn: Bool }
+
+fn cred(): Cred { Cred { type: "public-key", alg: 0 - 7, fn: true } }
+
+fn kind(c: Cred): Text { c.type }
+
+fn retyped(c: Cred): Cred { Cred { type: "other", ..c } }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert!(view(&mut cb, "Cred").await.contains("type: Text"));
+    round_trips(&mut cb, &["Cred", "cred", "kind", "retyped"]).await;
+    // Still not a name for anything else.
+    assert!(edit(&mut cb, "fn type(): Int { 1 }").await.is_err());
+    assert!(edit(&mut cb, "fn f(): Int { let type = 1; type }").await.is_err());
+}
+
+#[tokio::test]
+async fn a_bare_html_parameter_of_a_function_that_answers_no_markup_has_no_events() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Msg = Clicked | Typed(Text)
+
+// The result is not markup: body has no events, so it can go to Response.html.
+fn shell(title: Text, body: Html): Response {
+  Response.html(200, Html.page(title, <main>{body}</main>))
+}
+
+// The result is markup: still generic, so a wrapper passes its part's events through.
+fn card(body: Html): Html { <div class="card">{body}</div> }
+
+fn view(n: Int): Html<Msg> { card(<button on:click={Clicked}>{n}</button>) }
+
+fn page(): Response { shell("Home", card(<p>hi</p>)) }
+
+fn size(h: Html): Int { Text.length(Html.render(h)) }
+
+test shellServesAPage { Response.status(page()) == 200 && size(<b>x</b>) == 8 }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert!(view(&mut cb, "card").await.contains("<msg>"), "card stays generic");
+    round_trips(&mut cb, &["shell", "card", "view", "page", "size"]).await;
+    // Markup with events can't reach a function whose bare Html parameter has none.
+    let err = edit(&mut cb, "fn bad(): Response { shell(\"x\", <button on:click={Clicked}>go</button>) }").await.unwrap_err();
+    assert!(err.contains("Never") || err.contains("Msg"), "{err}");
+}
+
+#[tokio::test]
+async fn a_let_annotation_prints_and_reads_back() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Pair = { a: Int, b: Text }
+
+fn empties(): Int {
+  let xs: List<Int> = [];
+  let p: Option<Pair> = None;
+  let _: List<Text> = [];
+  List.length(xs) + Option.withDefault(Option.map(p, fn(q: Pair) => q.a), 0)
+}
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    let printed = view(&mut cb, "empties").await;
+    assert!(
+        printed.contains("let xs: List<Int> = [];") && printed.contains("let p: Option<Pair> = None;") && printed.contains("let _: List<Text> = [];"),
+        "{printed}"
+    );
+    round_trips(&mut cb, &["empties"]).await;
+}
+
+/// The error of an edit that fails to check, as JSON (message, label, notes, help).
+async fn edit_err(cb: &mut Codebase, src: &str) -> String {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    match cb.edit("main", &req).await {
+        Ok(_) => panic!("expected {src} to fail to check"),
+        Err(e) => e.to_json().to_string(),
+    }
+}
+
+#[tokio::test]
+async fn http_error_is_a_record_and_question_mark_says_how_to_reach_it() {
+    let mut cb = codebase().await;
+    // Built and read like any record; Result handlers use it with `?`.
+    let src = r#"
+fn teapot(): HttpError { HttpError { status: 418, code: "teapot", message: "short" } }
+
+fn statusOf(e: HttpError): Int { e.status }
+
+fn age(t: Text): Result<Int, Text> { match Text.toInt(t) { Some(n) => Ok(n), None => Err("not a number") } }
+
+// std.Result.mapErr, which this bare codebase has no std for.
+fn mapErr<a, x, y>(r: Result<a, x>, f: fn(x) -> y): Result<a, y> { match r { Ok(v) => Ok(v), Err(e) => Err(f(e)) } }
+
+fn api.age(req: Request): Result<Int, HttpError> {
+  let t = Request.need(req, "t")?;
+  let n = mapErr(age(t), HttpError.badRequest)?;
+  if n < 0 { Err(HttpError.new(422, "age: must not be negative")) } else { Ok(n) }
+}
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["teapot", "statusOf", "api.age"]).await;
+    // `?` from another error type into a handler's HttpError: map it.
+    let e = edit_err(&mut cb, "fn a(t: Text): Result<Int, HttpError> { let n = age(t)?; Ok(n) }").await;
+    assert!(
+        e.contains("S0302")
+            && e.contains("this fails with `Text`, but the function's errors are `HttpError`")
+            && e.contains("std.Result.mapErr(r, HttpError.badRequest)?"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn decode_reads_records_from_the_type_the_caller_wants() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Owner = { name: Text, admin: Bool }
+type Kind = Bug | Feature | Other(Text)
+type NewNote = { title: Text, priority: Option<Int>, tags: List<Text>, owner: Option<Owner>, kind: Kind, extra: Json, raw: Bytes }
+
+// The annotation chooses the record, through `?`.
+fn notes.create(req: Request): Result<NewNote, HttpError> {
+  let body: NewNote = Request.decode(req)?;
+  Ok(body)
+}
+
+// So does the Result a function returns, or an argument's type.
+fn notes.parse(j: Json): Result<NewNote, HttpError> { Json.decode(j) }
+
+fn notes.title(n: NewNote): Text { n.title }
+
+fn notes.titleOf(j: Json): Result<Text, HttpError> { Ok(notes.title(Json.decode(j)?)) }
+
+type Search = { q: Text, page: Option<Int> }
+
+fn notes.search(req: Request): Result<Search, HttpError> { let s: Search = Request.decodeQuery(req)?; Ok(s) }
+
+// A generic decoder passes its bound on.
+fn notes.decodeAll<a: Decode>(js: List<Json>): Result<List<a>, HttpError> {
+  List.fold(js, Ok([]), fn(acc: Result<List<a>, HttpError>, j: Json) => match acc {
+    Ok(xs) => match Json.decode(j) { Ok(x) => Ok(List.append(xs, x)), Err(e) => Err(e) },
+    Err(e) => Err(e),
+  })
+}
+
+fn notes.owners(js: List<Json>): Result<List<Owner>, HttpError> { notes.decodeAll(js) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["notes.create", "notes.parse", "notes.titleOf", "notes.search", "notes.decodeAll", "notes.owners"]).await;
+}
+
+#[tokio::test]
+async fn a_user_impl_of_decode_replaces_the_structural_one() {
+    let mut cb = codebase().await;
+    let src = r#"
+opaque type Email = { address: Text } for email.make, Decode.Email
+
+fn email.make(t: Text): Result<Email, Text> { if Text.contains(t, "@") { Ok(Email { address: t }) } else { Err("not an email address") } }
+
+impl Decode<Email> {
+  fn decode(j: Json): Result<Email, Text> {
+    match Json.text(j) { Some(t) => email.make(t), None => Err("expected an email address") }
+  }
+}
+
+fn email.read(j: Json): Result<Email, HttpError> { Json.decode(j) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["email.read"]).await;
+    // Inside a derived record it would be skipped, so the record is refused, saying what to do.
+    let e =
+        edit_err(&mut cb, "type Signup = { email: Email }\nfn s(req: Request): Result<Text, HttpError> { let b: Signup = Request.decode(req)?; Ok(\"x\") }")
+            .await;
+    assert!(e.contains("S0323") && e.contains("which has its own `Decode`") && e.contains("decode that field as plain data"), "{e}");
+}
+
+#[tokio::test]
+async fn bad_decodes_say_what_to_write() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type Note = { title: Text }\nopaque type Token = { t: Text } for tok\nfn tok(): Token { Token { t: \"\" } }").await, Ok(false));
+    // Nothing says which record: the annotation is the fix.
+    let e = edit_err(&mut cb, "fn a(req: Request): Result<Text, HttpError> { let x = Request.decode(req)?; Ok(\"x\") }").await;
+    assert!(
+        e.contains("S0324") && e.contains("cannot tell which `Decode` impl `Request.decode` uses") && e.contains("let body: NewNote = Request.decode(req)?;"),
+        "{e}"
+    );
+    let e = edit_err(&mut cb, "fn a(req: Request): Result<Text, HttpError> { let x = Request.decode(req)?; Ok(x.title) }").await;
+    assert!(e.contains("S0308") && e.contains("decodes into the type the caller wants back"), "{e}");
+    let e = edit_err(&mut cb, "fn a(j: Json): Text { match Json.decode(j) { Ok(n) => n.title, Err(e) => e.message } }").await;
+    assert!(e.contains("S0308") && e.contains("`Json.decode` decodes into the type the caller wants back"), "{e}");
+    // Not data.
+    let e = edit_err(&mut cb, "type F = { f: fn(Int) -> Int }\nfn a(j: Json): Result<F, HttpError> { Json.decode(j) }").await;
+    assert!(e.contains("S0321") && e.contains("`F` has no `Decode`: it contains a function"), "{e}");
+    let e = edit_err(&mut cb, "fn a(j: Json): Result<Request, HttpError> { Json.decode(j) }").await;
+    assert!(e.contains("S0321") && e.contains("has no `Decode`"), "{e}");
+    // An opaque type is built only by the functions it names.
+    let e = edit_err(&mut cb, "type Wrapped = { token: Token }\nfn a(j: Json): Result<Wrapped, HttpError> { Json.decode(j) }").await;
+    assert!(e.contains("`Token` is opaque, so it has no structural `Decode`") && e.contains("without the functions the type names"), "{e}");
+    // A query parameter is text.
+    let e = edit_err(&mut cb, "type S = { q: Text, tags: List<Text> }\nfn a(req: Request): Result<S, HttpError> { Request.decodeQuery(req) }").await;
+    assert!(e.contains("`S` has no `Form`") && e.contains("a query parameter is text") && e.contains("`tags: List<Text>`"), "{e}");
+}
+
+#[tokio::test]
+async fn routers_are_values_whose_handlers_guards_and_layers_have_a_routers_shape() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Account = { name: Text }
+
+fn app.caller(req: Request): Result<Account, HttpError> { Ok(Account { name: "ann" }) }
+fn app.logged<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Log, e} { Log.info(Request.path(req)); next(req) }
+fn app.home(req: Request): Text { "home" }
+fn app.me(a: Account, req: Request): Account / {Db} { a }
+
+fn app.router(): Router {
+  Router.fallback(
+    Router.layer(Router.routes([
+      Route.get("/", app.home),
+      Route.any("/files/*path", app.home),
+      Router.nest("/api", Router.routes([Route.with(app.caller, Router.routes([Route.get("/me", app.me)]))])),
+    ]), app.logged),
+    app.home,
+  )
+}
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    // A router function is pure: naming handlers that perform effects performs none.
+    assert!(view(&mut cb, "app.router").await.contains("fn app.router(): Router {"));
+    round_trips(&mut cb, &["app.router", "app.logged"]).await;
+
+    // A handler takes a guard's value, then parameters an extractor fills.
+    let e = edit_err(&mut cb, "fn bad(id: Text, n: Int): Text { id }\nfn r(): Router { Router.routes([Route.get(\"/x/:id\", bad)]) }").await;
+    assert!(
+        e.contains("`fn(Text, Int) -> Text` is not a handler a router can call")
+            && e.contains("`Route.get` needs `Handler<fn(Text, Int) -> Text>`")
+            && e.contains("parameter 2 is `Int`, which no extractor fills"),
+        "{e}"
+    );
+    let e = edit_err(&mut cb, "fn g(t: Text): Result<Text, HttpError> { Ok(t) }\nfn r(): Router { Router.routes([Route.with(g, Router.routes([]))]) }").await;
+    assert!(e.contains("is not a guard a router can call"), "{e}");
+    // A layer takes the request and what comes next.
+    let e = edit_err(&mut cb, "fn l(req: Request): Response { Response.ok(\"x\") }\nfn r(): Router { Router.layer(Router.routes([]), l) }").await;
+    assert!(e.contains("expected `fn(Request, fn(Request) -> Response) -> Response`, found `fn(Request) -> Response`"), "{e}");
+    // A Route is not a Router: a list of routes becomes one with Router.routes.
+    let e = edit_err(&mut cb, "fn h(req: Request): Text { \"x\" }\nfn r(): Router { Route.get(\"/\", h) }").await;
+    assert!(e.contains("expected `Router`, found `Route`"), "{e}");
+    // Router<c>: routes whose handlers take a guard's value are a Router<c> until a guard
+    // passes one on; with none, or the wrong one, the checker says so.
+    let e = edit_err(&mut cb, "fn r(): Router { Router.routes([Route.get(\"/me\", app.me)]) }").await;
+    assert!(e.contains("expected `Router`, found `Router<Account>`") && e.contains("put them under a guard that passes on `Account`"), "{e}");
+    let e = edit_err(
+        &mut cb,
+        "fn g(req: Request): Result<Int, HttpError> { Ok(1) }\nfn r(): Router { Router.routes([Route.with(g, Router.routes([Route.get(\"/me\", app.me)]))]) }",
+    )
+    .await;
+    assert!(e.contains("expected `Account`, found `Int`") || e.contains("expected `Int`, found `Account`"), "{e}");
+    assert_eq!(edit(&mut cb, "fn app.signedIn(): Router<Account> { Router.routes([Route.get(\"/me\", app.me)]) }").await, Ok(false));
+    assert!(view(&mut cb, "app.signedIn").await.contains("fn app.signedIn(): Router<Account> {"));
+    round_trips(&mut cb, &["app.signedIn"]).await;
+}
+
+#[tokio::test]
+async fn text_interpolation_checks_and_prints_back_as_written() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Money = { cents: Int }
+
+impl ToText<Money> {
+  fn toText(m: Money): Text { "$" ++ Int.toText(m.cents / 100) }
+}
+
+fn greet(name: Text, n: Int): Text { "Hi ${name}, ${n} left: ${n > 1}" }
+
+fn price(m: Money): Text { "costs ${m}, not \${m}" }
+
+fn nested(xs: List<Int>): Text { "${"n=${List.length(xs)}"}!" }
+
+fn plain(): Text { "a ${"$"}{b} and \${c}" }
+
+fn byHand(n: Int): Text { "n: " ++ Text.of(n) }
+
+fn mixed(x: Text, n: Int): Text { x ++ "${n}" }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert!(view(&mut cb, "greet").await.contains(r#""Hi ${name}, ${n} left: ${n > 1}""#), "{}", view(&mut cb, "greet").await);
+    assert!(view(&mut cb, "price").await.contains(r#""costs ${m}, not \${m}""#), "{}", view(&mut cb, "price").await);
+    // A hand-written chain of the same shape is the same code, so it prints as text too.
+    assert!(view(&mut cb, "byHand").await.contains(r#""n: ${n}""#), "{}", view(&mut cb, "byHand").await);
+    round_trips(&mut cb, &["greet", "price", "nested", "plain", "byHand", "mixed"]).await;
+    // Code without `${` keeps the hash it always had: `++` and literals are unchanged.
+    let before = view(&mut cb, "mixed").await;
+    assert!(before.contains(r#"x ++ "${n}""#), "{before}");
+}
+
+#[tokio::test]
+async fn text_interpolation_says_what_it_cannot_show() {
+    let mut cb = codebase().await;
+    let none = edit_err(&mut cb, r#"fn f(who: Option<Text>): Text { "hi ${who}" }"#).await;
+    assert!(none.contains("ToText") && none.contains("None shows"), "{none}");
+    let rec = edit_err(&mut cb, "type P = { name: Text }\nfn f(p: P): Text { \"hi ${p}\" }").await;
+    assert!(rec.contains("impl ToText<P>"), "{rec}");
+    let open = edit_err(&mut cb, "fn f(n: Int): Text { \"hi ${n\" }").await;
+    assert!(open.contains("never closed") || open.contains("expected"), "{open}");
+}
+
+#[tokio::test]
+async fn a_pipe_runs_as_the_call_and_prints_back_as_a_pipe() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn double(n: Int): Int { n * 2 }
+
+fn add(a: Int, b: Int): Int { a + b }
+
+fn chain(xs: List<Int>): Text { xs |> List.map(double) |> List.filter(fn(n: Int) => n > 2) |> List.length |> Int.toText }
+
+fn loose(a: Int, b: Int): Int { a + b |> add(1) |> double }
+
+fn tries(t: Text): Option<Int> { let n = t |> Text.toInt?; Some(n |> add(1)) }
+
+fn inText(n: Int): Text { "got ${n |> double}" }
+
+fn lam(n: Int): Int { n |> (fn(x: Int) => x + 1) }
+
+fn operand(n: Int): Int { (n |> double) + 1 }
+
+fn nested(xs: List<Int>): Int { List.length(List.map(xs, double)) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (name, want) in [
+        ("chain", "xs |> List.map(double) |> List.filter(fn(n: Int) => n > 2) |> List.length |> Int.toText"),
+        ("loose", "a + b |> add(1) |> double"),
+        ("tries", "let n = t |> Text.toInt?;"),
+        ("inText", "\"got ${n |> double}\""),
+        ("lam", "n |> (fn(x: Int) => x + 1)"),
+        ("operand", "(n |> double) + 1"),
+        // Nested calls stay nested calls: nothing is turned into a pipe.
+        ("nested", "List.length(List.map(xs, double))"),
+    ] {
+        let v = view(&mut cb, name).await;
+        assert!(v.contains(want), "{name} printed as\n{v}");
+    }
+    round_trips(&mut cb, &["chain", "loose", "tries", "inText", "lam", "operand", "nested"]).await;
+    // The pipe is kept as written, so the same call written both ways is two versions.
+    assert_eq!(edit(&mut cb, "fn nested(xs: List<Int>): Int { xs |> List.map(double) |> List.length }").await, Ok(false));
+}
+
+#[tokio::test]
+async fn more_sugar_checks_and_prints_back_as_written() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Person = { name: Text, age: Int, city: Text }
+
+fn names(ps: List<Person>): List<Text> { List.map(ps, fn(p) => p.name) }
+
+fn total(xs: List<Int>): Int { List.fold(xs, 0, fn(acc, x) => acc + x) }
+
+fn piped(ps: List<Person>): Int { ps |> List.map(fn(p) => p.age) |> List.length }
+
+fn ageOf(ps: List<Person>, n: Text): Int {
+  let Some(p) = List.get(List.filter(ps, fn(q) => q.name == n), 0) else { 0 };
+  let { name, age: years } = p;
+  years + Text.length(name)
+}
+
+fn check(n: Int): Result<Int, Text> { if n > 10 { Err("big") } else { Ok(n) } }
+
+fn parsed(t: Text): Text {
+  let Some(n) = Text.toInt(t) else { "not a number" };
+  let Ok(v) = check(n) else { "too big" };
+  "ok ${v}"
+}
+
+fn body(): Text {
+  """
+    {"name": "Ada"}
+    line two \n ${x}
+  """
+}
+
+fn one(): Text { """say "hi" """ }
+
+fn make(name: Text, age: Int): Person { Person { name, age, city: "Oslo" } }
+
+fn moved(p: Person, city: Text): Person { Person { city, ..p } }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (name, want) in [
+        ("names", "List.map(ps, fn(p) => p.name)"),
+        ("total", "fn(acc, x) => acc + x"),
+        ("piped", "ps |> List.map(fn(p) => p.age) |> List.length"),
+        ("ageOf", "let Some(p) = List.get(List.filter(ps, fn(q) => q.name == n), 0) else {"),
+        ("ageOf", "let { name, age: years } = p;"),
+        ("parsed", "let Ok(v) = check(n) else {"),
+        ("body", "  \"\"\"\n    {\"name\": \"Ada\"}\n    line two \\n ${x}\n  \"\"\""),
+        ("one", "\"\"\"say \"hi\" \"\"\""),
+        ("make", "Person { age, city: \"Oslo\", name }"),
+        ("moved", "Person { city, ..p }"),
+    ] {
+        let v = view(&mut cb, name).await;
+        assert!(v.contains(want), "{name} printed as\n{v}");
+    }
+    round_trips(&mut cb, &["names", "total", "piped", "ageOf", "parsed", "body", "one", "make", "moved"]).await;
+}
+
+#[tokio::test]
+async fn a_lambda_without_types_needs_somewhere_to_learn_them() {
+    let mut cb = codebase().await;
+    let err = edit_err(&mut cb, "fn bad(): Int { let f = fn(x) => x; 1 }").await;
+    assert!(err.contains("cannot tell the type of parameter `x`"), "{err}");
+    // Used in the body, the parameter's type is found there.
+    assert_eq!(edit(&mut cb, "fn fine(): Int { let f = fn(x) => x + 1; f(2) }").await, Ok(false));
+}
+
+#[tokio::test]
+async fn reading_inside_a_secret_with_your_own_function_is_declassifying() {
+    let mut cb = codebase().await;
+    // Secret.map hands the value to the program's function: a prefix compared with
+    // Secret.equals would read the secret a character at a time. So it performs Declassify.
+    let e = edit_err(&mut cb, "fn guess(s: Secret<Text>): Bool { Secret.equals(Secret.map(s, fn(t: Text) => Text.substring(t, 0, 1)), \"a\") }").await;
+    assert!(e.contains("Declassify"), "{e}");
+    assert_eq!(edit(&mut cb, "fn openly(s: Secret<Text>): Secret<Text> / {Declassify} { Secret.map(s, fn(t: Text) => Text.trim(t)) }").await, Ok(false));
+    // Picking a field of sealed JSON runs no program code, so it needs nothing.
+    assert_eq!(edit(&mut cb, "fn pick(s: Secret<Text>): Bool { Secret.equals(Secret.pick(s, \"token\"), \"t\") }").await, Ok(false));
+}

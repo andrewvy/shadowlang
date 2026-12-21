@@ -1,0 +1,207 @@
+// shadowlang/assets: images and stylesheets made from an app's assets, by recipe.
+//
+// Every function an app calls here is pure: it builds a recipe (Derived.of), a value that names
+// an output by the hash of its work and its input. Markup takes a recipe wherever it takes a URL,
+// so `<img src={assets.cover(photo, 96, 96)}>` links a 96x96 AVIF that is made once, ahead of
+// time or on first ask, and then served for good. No request ever waits on one.
+//
+// The work functions (`internal.*Work`) run only where waiting is allowed: in a recipe, a job or
+// a schedule. Pixels are handled by the runtime's Image.* primitives; sizes, crops, srcset and
+// <picture> are plain Shadowlang.
+
+// ---------- what an image recipe makes ----------
+
+/// The formats images are written in. Every browser Shadowlang targets shows AVIF.
+pub type Format = Avif | Jpeg | Png
+
+/// How the source fills the box: Cover crops to fill it exactly, Contain fits inside it.
+pub type Fit = Cover | Contain
+
+/// One image recipe's input: plain data, hashed into its key.
+pub type ImageJob = { src: Asset<Image>, w: Int, h: Int, fit: Fit, format: Format, quality: Int }
+
+/// A crop box in source pixels.
+pub type Box = { x: Int, y: Int, w: Int, h: Int }
+
+/// A size in pixels.
+pub type Size = { w: Int, h: Int }
+
+fn internal.formatName(f: Format): Text {
+  match f { Avif => "avif", Jpeg => "jpeg", Png => "png" }
+}
+
+fn internal.mediaType(f: Format): Text {
+  match f { Avif => "image/avif", Jpeg => "image/jpeg", Png => "image/png" }
+}
+
+/// Quality each format gets unless asked otherwise: AVIF looks good far lower than JPEG.
+fn internal.defaultQuality(f: Format): Int {
+  match f { Avif => 60, Jpeg => 80, Png => 100 }
+}
+
+/// The centred box of an iw x ih image with the shape of w x h (what `object-fit: cover` shows).
+pub fn coverBox(iw: Int, ih: Int, w: Int, h: Int): Box {
+  if iw * h > w * ih {
+    let cw = std.Int.max(1, ih * w / h);
+    Box { x: (iw - cw) / 2, y: 0, w: cw, h: ih }
+  } else {
+    let ch = std.Int.max(1, iw * h / w);
+    Box { x: 0, y: (ih - ch) / 2, w: iw, h: ch }
+  }
+}
+
+/// The largest size with the shape of iw x ih that fits inside w x h (what `object-fit: contain`
+/// shows), never larger than the source.
+pub fn containSize(iw: Int, ih: Int, w: Int, h: Int): Size {
+  let bw = std.Int.min(w, iw);
+  let bh = std.Int.min(h, ih);
+  if iw * bh > bw * ih {
+    Size { w: bw, h: std.Int.max(1, ih * bw / iw) }
+  } else {
+    Size { w: std.Int.max(1, iw * bh / ih), h: bh }
+  }
+}
+
+/// The height an image of iw x ih has at width w.
+pub fn heightAt(iw: Int, ih: Int, w: Int): Int { std.Int.max(1, ih * w / std.Int.max(1, iw)) }
+
+fn internal.imageWork(j: ImageJob): Asset<Image> / {Derive} {
+  let px = Image.decode(j.src);
+  let iw = Image.width(px);
+  let ih = Image.height(px);
+  let out = match j.fit {
+    Cover => {
+      let b = coverBox(iw, ih, j.w, j.h);
+      Image.resize(Image.crop(px, b.x, b.y, b.w, b.h), j.w, j.h)
+    },
+    Contain => {
+      let s = containSize(iw, ih, j.w, j.h);
+      Image.resize(px, s.w, s.h)
+    },
+  };
+  Image.encode(out, internal.formatName(j.format), j.quality)
+}
+
+/// A recipe for any image job.
+pub fn image(j: ImageJob): Derived<Asset<Image>> { Derived.of(internal.imageWork, j) }
+
+/// `src` cropped to fill exactly w x h, as AVIF. Markup takes the recipe as a URL:
+/// `<img src={assets.cover(photo, 96, 96)}>`.
+pub fn cover(
+  /// The source image: an upload, or an asset kept with the code.
+  src: Asset<Image>,
+  /// The width in pixels.
+  w: Int,
+  /// The height in pixels. The source is cropped around its centre to this shape (`assets.coverBox`).
+  h: Int,
+): Derived<Asset<Image>> {
+  image(ImageJob { src, w, h, fit: Cover, format: Avif, quality: 60 })
+}
+
+/// The same, in a chosen format.
+pub fn coverAs(src: Asset<Image>, w: Int, h: Int, format: Format): Derived<Asset<Image>> {
+  image(ImageJob { src, w, h, fit: Cover, format, quality: internal.defaultQuality(format) })
+}
+
+/// `src` scaled to fit inside w x h, keeping its shape, as AVIF.
+pub fn contain(src: Asset<Image>, w: Int, h: Int): Derived<Asset<Image>> {
+  image(ImageJob { src, w, h, fit: Contain, format: Avif, quality: 60 })
+}
+
+/// `src` at width w (never wider than it is), keeping its shape.
+pub fn resize(src: Asset<Image>, w: Int, format: Format): Derived<Asset<Image>> {
+  let iw = Option.withDefault(Asset.width(src), w);
+  let ih = Option.withDefault(Asset.height(src), w);
+  let w2 = std.Int.min(w, iw);
+  image(ImageJob { src, w: w2, h: heightAt(iw, ih, w2), fit: Contain, format, quality: internal.defaultQuality(format) })
+}
+
+// ---------- uploads ----------
+
+/// A job that makes recipes before any page asks for them. Queue it where a file is saved, so
+/// its thumbnails exist by the time a page shows them:
+///
+/// ```text
+/// match Asset.fromFile(file) {
+///   Some(a) => Jobs.enqueue(assets.warm, [assets.cover(a, 96, 96), assets.cover(a, 192, 192)]),
+///   None => (),
+/// }
+/// ```
+pub fn warm(recipes: List<Derived<Asset<Image>>>): Unit / {Derive} {
+  List.fold(recipes, (), fn(u, r) => { Derive.get(r); u })
+}
+
+// ---------- responsive images ----------
+
+/// The widths of `widths` an image as wide as `iw` can be shown at, without upscaling. A source
+/// narrower than all of them gives its own width.
+pub fn usableWidths(iw: Int, widths: List<Int>): List<Int> {
+  let ok = List.filter(widths, fn(w) => w <= iw);
+  if ok == [] { [iw] } else { ok }
+}
+
+/// A srcset: "url 640w, url 1280w", one resized copy per width.
+pub fn srcset(src: Asset<Image>, widths: List<Int>, format: Format): Text {
+  let iw = Option.withDefault(Asset.width(src), 0);
+  let parts = List.map(usableWidths(iw, widths), fn(w) => Derived.url(resize(src, w, format)) ++ " " ++ Int.toText(w) ++ "w");
+  Text.join(parts, ", ")
+}
+
+/// What a <picture> shows: the widths to offer, the formats in order of preference (the last is
+/// the <img> fallback), the alt text, and the sizes attribute ("100vw" when empty).
+pub type PictureOptions = { widths: List<Int>, formats: List<Format>, alt: Text, sizes: Text }
+
+/// A <picture> with one <source> per format, an <img> fallback in the last format, and its
+/// width and height filled in so the page doesn't shift while it loads.
+pub fn picture(src: Asset<Image>, o: PictureOptions): Html {
+  let iw = Option.withDefault(Asset.width(src), 0);
+  let ih = Option.withDefault(Asset.height(src), 0);
+  let widths = usableWidths(iw, o.widths);
+  let biggest = Option.withDefault(List.max(widths), 0);
+  let sizes = if o.sizes == "" { "100vw" } else { o.sizes };
+  let last = Option.withDefault(std.List.last(o.formats), Jpeg);
+  let sources = List.map(List.filter(o.formats, fn(f) => f != last), fn(f) => <source type={internal.mediaType(f)} srcset={srcset(src, widths, f)} sizes={sizes} />);
+  <picture>
+    {sources}
+    <img src={resize(src, biggest, last)} srcset={srcset(src, widths, last)} sizes={sizes} width={biggest} height={heightAt(iw, ih, biggest)} alt={o.alt} loading="lazy" decoding="async" />
+  </picture>
+}
+
+// ---------- stylesheets and fonts ----------
+
+fn internal.bundleWork(parts: List<Asset<Css>>): Asset<Css> / {Derive} {
+  Css.of(Text.join(List.map(parts, Asset.text), "\n"))
+}
+
+/// One stylesheet made of several, in order.
+pub fn bundle(parts: List<Asset<Css>>): Derived<Asset<Css>> { Derived.of(internal.bundleWork, parts) }
+
+/// <link rel="stylesheet"> for a bundle.
+pub fn stylesheet(sheet: Derived<Asset<Css>>): Html { <link rel="stylesheet" href={sheet} /> }
+
+/// <link rel="preload"> for a font the first paint needs.
+pub fn preloadFont(font: Asset<Font>): Html {
+  <link rel="preload" href={font} as="font" type={Asset.mediaType(font)} crossorigin="anonymous" />
+}
+
+// ---------- tests ----------
+
+test coverBoxCentresTheCrop {
+  coverBox(400, 200, 100, 100) == Box { x: 100, y: 0, w: 200, h: 200 }
+    && coverBox(200, 400, 100, 50) == Box { x: 0, y: 150, w: 200, h: 100 }
+    && coverBox(300, 300, 100, 100) == Box { x: 0, y: 0, w: 300, h: 300 }
+}
+
+test containKeepsTheShapeAndNeverUpscales {
+  containSize(400, 200, 100, 100) == Size { w: 100, h: 50 }
+    && containSize(200, 400, 100, 100) == Size { w: 50, h: 100 }
+    && containSize(40, 20, 100, 100) == Size { w: 40, h: 20 }
+}
+
+test widthsNeverUpscale {
+  usableWidths(1000, [640, 1280, 1920]) == [640] && usableWidths(300, [640, 1280]) == [300]
+}
+
+test recipesAreKeyedByWhatTheyMake {
+  internal.formatName(Avif) == "avif" && internal.mediaType(Jpeg) == "image/jpeg" && heightAt(400, 300, 200) == 150
+}

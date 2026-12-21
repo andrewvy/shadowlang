@@ -1,0 +1,173 @@
+// shadowlang/highlight: Shadowlang source, split into pieces and shown with colours.
+//
+// tokens(source) gives each line's pieces (keywords, text literals, comments, type names,
+// labels, numbers, plain); source(text) gives a <pre> with them marked, and sheet() the
+// classes it uses (add them to the page's stylesheet). It never runs or parses the code, so it
+// works on anything, even code that doesn't compile, and a text literal left open on one line
+// carries on into the next.
+//
+// Taken from Shadow Hub's code pages (hub.code.scan). Load after shadowlang/css is pinned as
+// `css`. Pure: no effects, no tables.
+
+/// What a piece of source is.
+pub type Kind = Plain | Keyword | Literal | Comment | TypeName | Label | Number
+
+/// One piece of a line.
+pub type Token = { kind: Kind, text: Text }
+
+/// The words that are keywords.
+pub fn keywords(): List<Text> {
+  ["fn", "let", "match", "if", "else", "test", "type", "table", "trait", "impl", "effect", "handle", "with", "resume",
+   "opaque", "origin", "for", "using", "doc", "true", "false"]
+}
+
+// Where the scan of a line stands: the pieces done, plain text and the word being read, and
+// the mode: InCode, InText (a text literal), InComment (to the end of the line).
+type internal.Mode = InCode | InText | InComment
+
+type internal.Scan = { done: List<Token>, plain: Text, word: Text, buf: Text, mode: internal.Mode, esc: Bool }
+
+fn internal.isWordChar(c: Text): Bool {
+  c != "" && Text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.@", c)
+}
+
+fn internal.push(done: List<Token>, kind: Kind, text: Text): List<Token> {
+  if text == "" { done } else { List.append(done, Token { kind, text }) }
+}
+
+fn internal.kindOf(word: Text): Kind {
+  let first = Text.substring(word, 0, 1);
+  let last = Option.withDefault(std.List.last(Text.split(word, ".")), word);
+  let lastFirst = Text.substring(last, 0, 1);
+  if List.contains(keywords(), word) { Keyword }
+  else if first == "@" { Label }
+  else if Text.contains("0123456789", first) { Number }
+  else if lastFirst != "" && Text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", lastFirst) && !Text.contains(last, "@") { TypeName }
+  else { Plain }
+}
+
+// The word read so far becomes its own piece unless it's plain, which joins the plain text.
+fn internal.endWord(s: internal.Scan): internal.Scan {
+  if s.word == "" { s } else {
+    let k = internal.kindOf(s.word);
+    match k {
+      Plain => internal.Scan { ..s, plain: s.plain ++ s.word, word: "" },
+      _ => internal.Scan { ..s, done: internal.push(internal.push(s.done, Plain, s.plain), k, s.word), plain: "", word: "" },
+    }
+  }
+}
+
+fn internal.step(s: internal.Scan, c: Text): internal.Scan {
+  match s.mode {
+    InText => if s.esc { internal.Scan { ..s, buf: s.buf ++ c, esc: false } }
+      else if c == "\\" { internal.Scan { ..s, buf: s.buf ++ c, esc: true } }
+      else if c == "\"" { internal.Scan { ..s, done: internal.push(s.done, Literal, s.buf ++ c), buf: "", mode: InCode } }
+      else { internal.Scan { ..s, buf: s.buf ++ c } },
+    InComment => internal.Scan { ..s, buf: s.buf ++ c },
+    InCode => if c == "\"" {
+        let w = internal.endWord(s);
+        internal.Scan { ..w, done: internal.push(w.done, Plain, w.plain), plain: "", buf: c, mode: InText }
+      } else if c == "/" && s.word == "" && std.Text.endsWith(s.plain, "/") {
+        internal.Scan { ..s, done: internal.push(s.done, Plain, Text.substring(s.plain, 0, Text.length(s.plain) - 1)), plain: "", buf: "//", mode: InComment }
+      } else if internal.isWordChar(c) { internal.Scan { ..s, word: s.word ++ c } }
+      else {
+        let w = internal.endWord(s);
+        internal.Scan { ..w, plain: w.plain ++ c }
+      },
+  }
+}
+
+/// One line's pieces, and whether a text literal is still open at its end.
+pub type Line = { tokens: List<Token>, inText: Bool }
+
+/// Scan one line; inText says a text literal from the line before is still open.
+pub fn line(text: Text, inText: Bool): Line {
+  let start = internal.Scan { done: [], plain: "", word: "", buf: "", mode: if inText { InText } else { InCode }, esc: false };
+  let s = internal.endWord(List.fold(Text.chars(text), start, internal.step));
+  let bufKind = match s.mode { InText => Literal, InComment => Comment, InCode => Plain };
+  let done = internal.push(internal.push(s.done, Plain, s.plain), bufKind, s.buf);
+  Line { tokens: done, inText: match s.mode { InText => true, _ => false } }
+}
+
+/// Every line's pieces.
+pub fn tokens(source: Text): List<List<Token>> {
+  let lines = Text.split(source, "\n");
+  let r = List.fold(lines, std.Pair.of([], false), fn(acc: std.Pair<List<List<Token>>, Bool>, l: Text) => {
+    let x = line(l, acc.second);
+    std.Pair.of(List.append(acc.first, x.tokens), x.inText)
+  });
+  r.first
+}
+
+// ---------- showing it ----------
+
+pub fn styles.keyword(): css.Style { css.style("hl-k", [css.color(css.hex("#8a3b00")), css.fontWeight(600)]) }
+pub fn styles.literal(): css.Style { css.style("hl-s", [css.color(css.hex("#116329"))]) }
+pub fn styles.comment(): css.Style { css.style("hl-c", [css.color(css.hex("#6a6a73")), css.italic()]) }
+pub fn styles.typeName(): css.Style { css.style("hl-t", [css.color(css.hex("#1f5fae"))]) }
+pub fn styles.label(): css.Style { css.style("hl-l", [css.color(css.hex("#9f1c13")), css.fontWeight(600)]) }
+pub fn styles.number(): css.Style { css.style("hl-n", [css.color(css.hex("#6a3fb5"))]) }
+pub fn styles.block(): css.Style {
+  css.style("hl", [css.fontFamily(["JetBrains Mono", "ui-monospace", "Menlo", "Consolas", "monospace"]), css.fontSize(css.px(13)), css.lineHeight(css.dec(165, 2)),
+    css.overflowX(OverflowAuto), css.raw("tab-size", "2")])
+}
+
+/// The classes source(..) uses, to add to a page's stylesheet.
+pub fn sheet(): List<css.Style> {
+  [styles.block(), styles.keyword(), styles.literal(), styles.comment(), styles.typeName(), styles.label(), styles.number()]
+}
+
+/// The style for a kind of piece, None for plain text.
+pub fn styleOf(k: Kind): Option<css.Style> {
+  match k {
+    Plain => None, Keyword => Some(styles.keyword()), Literal => Some(styles.literal()), Comment => Some(styles.comment()),
+    TypeName => Some(styles.typeName()), Label => Some(styles.label()), Number => Some(styles.number()),
+  }
+}
+
+/// One piece as markup.
+pub fn token(x: Token): Html {
+  match styleOf(x.kind) { Some(s) => <span class={s}>{x.text}</span>, None => Html.text(x.text) }
+}
+
+/// Source in a `<pre><code>`, marked. Add [highlight.sheet] to the page's stylesheet.
+pub fn source(
+  /// Shadowlang source. It is never parsed or run, so code that doesn't compile shows too.
+  text: Text,
+): Html {
+  <pre class={styles.block()}><code>{List.map(std.List.indexed(tokens(text)), fn(l) => <>{if l.first > 0 { "\n" } else { "" }}{List.map(l.second, token)}</>)}</code></pre>
+}
+
+/// Just the marked pieces, for a <pre> of your own.
+pub fn inline(text: Text): Html {
+  <>{List.map(std.List.indexed(tokens(text)), fn(l) => <>{if l.first > 0 { "\n" } else { "" }}{List.map(l.second, token)}</>)}</>
+}
+
+// ---------- tests ----------
+
+fn internal.kinds(ts: List<Token>): List<Kind> { List.map(ts, fn(x) => x.kind) }
+
+test keywordsTextAndCommentsAreMarked {
+  let ts = Option.withDefault(List.get(tokens("let t = \"fn\" ++ x; // done"), 0), []);
+  ts == [Token { kind: Keyword, text: "let" }, Token { kind: Plain, text: " t = " }, Token { kind: Literal, text: "\"fn\"" },
+         Token { kind: Plain, text: " ++ x; " }, Token { kind: Comment, text: "// done" }]
+}
+
+test typesLabelsAndNumbers {
+  let ts = Option.withDefault(List.get(tokens("type M = { e: Text @Personal, n: std.Pair<Int, Int> } // 2"), 0), []);
+  List.contains(ts, Token { kind: TypeName, text: "M" }) && List.contains(ts, Token { kind: Label, text: "@Personal" }) &&
+  List.contains(ts, Token { kind: TypeName, text: "std.Pair" }) && List.contains(ts, Token { kind: TypeName, text: "Int" }) &&
+  Option.withDefault(List.get(tokens("let n = 42;"), 0), []) == [Token { kind: Keyword, text: "let" }, Token { kind: Plain, text: " n = " }, Token { kind: Number, text: "42" }, Token { kind: Plain, text: ";" }]
+}
+
+test anOpenTextCarriesOnToTheNextLine {
+  let ls = tokens("let t = \"one\ntwo\" ++ x");
+  Option.withDefault(List.get(ls, 1), []) == [Token { kind: Literal, text: "two\"" }, Token { kind: Plain, text: " ++ x" }] &&
+  internal.kinds(Option.withDefault(List.get(tokens("\"a \\\" b\" c"), 0), [])) == [Literal, Plain]
+}
+
+test theMarkupIsEscapedAndUsesTheStyles {
+  let html = Html.render(source("fn f(): Html { <b>{\"x\"}</b> }"));
+  Text.contains(html, "&lt;b&gt;") && Text.contains(html, "<span class=\"" ++ css.nameOf(styles.keyword()) ++ "\">fn</span>") &&
+  css.problems(sheet()) == []
+}

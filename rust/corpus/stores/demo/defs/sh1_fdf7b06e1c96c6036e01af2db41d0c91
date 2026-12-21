@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[{"t":"List","a":{"t":"param","i":0}}],"ret":{"t":"Option","a":{"t":"param","i":0}},"eff":[]},"body":{"k":"lam","params":[{"n":"xs","t":{"t":"List","a":{"t":"param","i":0}}}],"body":{"k":"call","f":{"k":"builtin","name":"List.get"},"args":[{"k":"local","i":0},{"k":"lit","v":0}]}},"tparams":[{"n":"a"}]}}

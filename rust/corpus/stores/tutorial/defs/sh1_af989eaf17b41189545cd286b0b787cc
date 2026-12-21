@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Comment","record":[["author",{"t":"Int"}],["body",{"t":"Text"}],["created",{"t":"Int"}],["id",{"t":"Int"}],["issue",{"t":"Int"}]]}}

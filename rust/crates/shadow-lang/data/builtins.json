@@ -1,0 +1,10189 @@
+{
+ "typedefs": [
+  [
+   "Result",
+   {
+    "kind": "type",
+    "name": "Result",
+    "params": [
+     "a",
+     "e"
+    ],
+    "variants": [
+     [
+      "Ok",
+      [
+       {
+        "t": "param",
+        "i": 0
+       }
+      ]
+     ],
+     [
+      "Err",
+      [
+       {
+        "t": "param",
+        "i": 1
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
+   "Ordering",
+   {
+    "kind": "type",
+    "name": "Ordering",
+    "variants": [
+     [
+      "Less",
+      []
+     ],
+     [
+      "Equal",
+      []
+     ],
+     [
+      "Greater",
+      []
+     ]
+    ]
+   }
+  ],
+  [
+   "Eq",
+   {
+    "kind": "type",
+    "name": "Eq",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "eq",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        },
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Bool"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Order",
+   {
+    "kind": "type",
+    "name": "Order",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "compare",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        },
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Ordering"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Show",
+   {
+    "kind": "type",
+    "name": "Show",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "show",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Text"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Hash",
+   {
+    "kind": "type",
+    "name": "Hash",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "hash",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Int"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Secret",
+   {
+    "kind": "type",
+    "name": "Secret",
+    "params": [
+     "a"
+    ],
+    "record": [
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ]
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Table",
+   {
+    "kind": "type",
+    "name": "Table",
+    "params": [
+     "k",
+     "r"
+    ]
+   }
+  ],
+  [
+   "Field",
+   {
+    "kind": "type",
+    "name": "Field",
+    "params": [
+     "r",
+     "a"
+    ]
+   }
+  ],
+  [
+   "TableRow",
+   {
+    "kind": "type",
+    "name": "TableRow",
+    "params": [
+     "k",
+     "r"
+    ],
+    "record": [
+     [
+      "key",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ],
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 1
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "TableRef",
+   {
+    "kind": "type",
+    "name": "TableRef",
+    "opaque": []
+   }
+  ],
+  [
+   "DbRow",
+   {
+    "kind": "type",
+    "name": "DbRow",
+    "record": [
+     [
+      "key",
+      {
+       "t": "Json"
+      }
+     ],
+     [
+      "value",
+      {
+       "t": "Json"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "DbExpect",
+   {
+    "kind": "type",
+    "name": "DbExpect",
+    "variants": [
+     [
+      "ExpectAny",
+      []
+     ],
+     [
+      "ExpectAbsent",
+      []
+     ],
+     [
+      "ExpectRow",
+      [
+       {
+        "t": "Json"
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
+   "DbThen",
+   {
+    "kind": "type",
+    "name": "DbThen",
+    "variants": [
+     [
+      "ThenPut",
+      [
+       {
+        "t": "Json"
+       }
+      ]
+     ],
+     [
+      "ThenDelete",
+      []
+     ],
+     [
+      "ThenKeep",
+      []
+     ]
+    ]
+   }
+  ],
+  [
+   "DbChange",
+   {
+    "kind": "type",
+    "name": "DbChange",
+    "record": [
+     [
+      "expect",
+      {
+       "t": "named",
+       "h": "DbExpect"
+      }
+     ],
+     [
+      "key",
+      {
+       "t": "Json"
+      }
+     ],
+     [
+      "table",
+      {
+       "t": "named",
+       "h": "TableRef"
+      }
+     ],
+     [
+      "then",
+      {
+       "t": "named",
+       "h": "DbThen"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Origin",
+   {
+    "kind": "type",
+    "name": "Origin",
+    "opaque": []
+   }
+  ],
+  [
+   "Socket",
+   {
+    "kind": "type",
+    "name": "Socket",
+    "opaque": []
+   }
+  ],
+  [
+   "Bytes",
+   {
+    "kind": "type",
+    "name": "Bytes",
+    "opaque": []
+   }
+  ],
+  [
+   "Html",
+   {
+    "kind": "type",
+    "name": "Html",
+    "params": [
+     "msg"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Attribute",
+   {
+    "kind": "type",
+    "name": "Attribute",
+    "params": [
+     "msg"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Render",
+   {
+    "kind": "type",
+    "name": "Render",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "render",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "Never"
+         }
+        ]
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "AttributeValue",
+   {
+    "kind": "type",
+    "name": "AttributeValue",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "attributeValue",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Option",
+        "a": {
+         "t": "Text"
+        }
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "ToText",
+   {
+    "kind": "type",
+    "name": "ToText",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "toText",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Text"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Form",
+   {
+    "kind": "type",
+    "name": "Form",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "fromForm",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Json"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Result",
+        "args": [
+         {
+          "t": "param",
+          "i": 0
+         },
+         {
+          "t": "Text"
+         }
+        ]
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Decode",
+   {
+    "kind": "type",
+    "name": "Decode",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "decode",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Json"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Result",
+        "args": [
+         {
+          "t": "param",
+          "i": 0
+         },
+         {
+          "t": "Text"
+         }
+        ]
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "HttpError",
+   {
+    "kind": "type",
+    "name": "HttpError",
+    "record": [
+     [
+      "code",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "message",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "status",
+      {
+       "t": "Int"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "RateRule",
+   {
+    "kind": "type",
+    "name": "RateRule",
+    "record": [
+     [
+      "burst",
+      {
+       "t": "Int"
+      }
+     ],
+     [
+      "key",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "perMinute",
+      {
+       "t": "Int"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Sub",
+   {
+    "kind": "type",
+    "name": "Sub",
+    "params": [
+     "msg"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Signal",
+   {
+    "kind": "type",
+    "name": "Signal",
+    "params": [
+     "a"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "SocketMessage",
+   {
+    "kind": "type",
+    "name": "SocketMessage",
+    "variants": [
+     [
+      "TextMessage",
+      [
+       {
+        "t": "Text"
+       }
+      ]
+     ],
+     [
+      "BinaryMessage",
+      [
+       {
+        "t": "named",
+        "h": "Bytes"
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
+   "Fail",
+   {
+    "kind": "type",
+    "name": "Fail",
+    "params": [
+     "e"
+    ],
+    "effect": true,
+    "record": [
+     [
+      "fail",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Never"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Upload",
+   {
+    "kind": "type",
+    "name": "Upload",
+    "record": [
+     [
+      "field",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "filename",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "contentType",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "size",
+      {
+       "t": "Int"
+      }
+     ],
+     [
+      "sha256",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "CookieOptions",
+   {
+    "kind": "type",
+    "name": "CookieOptions",
+    "record": [
+     [
+      "httpOnly",
+      {
+       "t": "Bool"
+      }
+     ],
+     [
+      "maxAge",
+      {
+       "t": "Option",
+       "a": {
+        "t": "Int"
+       }
+      }
+     ],
+     [
+      "path",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "sameSite",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "CodeStoreBucket",
+   {
+    "kind": "type",
+    "name": "CodeStoreBucket",
+    "record": [
+     [
+      "address",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "keyHint",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "sealed",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "CodeStoreRef",
+   {
+    "kind": "type",
+    "name": "CodeStoreRef",
+    "record": [
+     [
+      "bucket",
+      {
+       "t": "Option",
+       "a": {
+        "t": "named",
+        "h": "CodeStoreBucket"
+       }
+      }
+     ],
+     [
+      "kind",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "location",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "maxStreams",
+      {
+       "t": "Int"
+      }
+     ],
+     [
+      "name",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "names",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "owner",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "state",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "url",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "CodeStoreCaller",
+   {
+    "kind": "type",
+    "name": "CodeStoreCaller",
+    "record": [
+     [
+      "by",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "envs",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "principal",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "scopes",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "token",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "CodeStoreUsage",
+   {
+    "kind": "type",
+    "name": "CodeStoreUsage",
+    "record": [
+     [
+      "ownBucket",
+      {
+       "t": "Bool"
+      }
+     ],
+     [
+      "storedBytes",
+      {
+       "t": "Int"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "StoredObject",
+   {
+    "kind": "type",
+    "name": "StoredObject",
+    "record": [
+     [
+      "body",
+      {
+       "t": "Text"
+      }
+     ],
+     [
+      "etag",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "ObjectPage",
+   {
+    "kind": "type",
+    "name": "ObjectPage",
+    "record": [
+     [
+      "keys",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "next",
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Router",
+   {
+    "kind": "type",
+    "name": "Router",
+    "params": [
+     "c"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Route",
+   {
+    "kind": "type",
+    "name": "Route",
+    "params": [
+     "c"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Handler",
+   {
+    "kind": "type",
+    "name": "Handler",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": []
+   }
+  ],
+  [
+   "Respond",
+   {
+    "kind": "type",
+    "name": "Respond",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "respond",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Response"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Body",
+   {
+    "kind": "type",
+    "name": "Body",
+    "params": [
+     "a"
+    ],
+    "record": [
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Query",
+   {
+    "kind": "type",
+    "name": "Query",
+    "params": [
+     "a"
+    ],
+    "record": [
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Path",
+   {
+    "kind": "type",
+    "name": "Path",
+    "params": [
+     "a"
+    ],
+    "record": [
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "FormBody",
+   {
+    "kind": "type",
+    "name": "FormBody",
+    "params": [
+     "a"
+    ],
+    "record": [
+     [
+      "value",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Extract",
+   {
+    "kind": "type",
+    "name": "Extract",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "extract",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Result",
+        "args": [
+         {
+          "t": "param",
+          "i": 0
+         },
+         {
+          "t": "named",
+          "h": "HttpError"
+         }
+        ]
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Limits",
+   {
+    "kind": "type",
+    "name": "Limits",
+    "record": [
+     [
+      "body",
+      {
+       "t": "Int"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Cors",
+   {
+    "kind": "type",
+    "name": "Cors",
+    "record": [
+     [
+      "credentials",
+      {
+       "t": "Bool"
+      }
+     ],
+     [
+      "headers",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "maxAge",
+      {
+       "t": "Int"
+      }
+     ],
+     [
+      "methods",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "origins",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "SecurityHeaders",
+   {
+    "kind": "type",
+    "name": "SecurityHeaders",
+    "record": [
+     [
+      "frameAncestors",
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     [
+      "hsts",
+      {
+       "t": "Int"
+      }
+     ],
+     [
+      "referrerPolicy",
+      {
+       "t": "Text"
+      }
+     ]
+    ]
+   }
+  ],
+  [
+   "Asset",
+   {
+    "kind": "type",
+    "name": "Asset",
+    "params": [
+     "k"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Image",
+   {
+    "kind": "type",
+    "name": "Image",
+    "opaque": []
+   }
+  ],
+  [
+   "Css",
+   {
+    "kind": "type",
+    "name": "Css",
+    "opaque": []
+   }
+  ],
+  [
+   "Js",
+   {
+    "kind": "type",
+    "name": "Js",
+    "opaque": []
+   }
+  ],
+  [
+   "Font",
+   {
+    "kind": "type",
+    "name": "Font",
+    "opaque": []
+   }
+  ],
+  [
+   "File",
+   {
+    "kind": "type",
+    "name": "File",
+    "opaque": []
+   }
+  ],
+  [
+   "Derived",
+   {
+    "kind": "type",
+    "name": "Derived",
+    "params": [
+     "a"
+    ],
+    "opaque": []
+   }
+  ],
+  [
+   "Pixels",
+   {
+    "kind": "type",
+    "name": "Pixels",
+    "params": [],
+    "opaque": []
+   }
+  ],
+  [
+   "Both",
+   {
+    "kind": "type",
+    "name": "Both",
+    "params": [
+     "a",
+     "b"
+    ],
+    "record": [
+     [
+      "first",
+      {
+       "t": "param",
+       "i": 0
+      }
+     ],
+     [
+      "second",
+      {
+       "t": "param",
+       "i": 1
+      }
+     ]
+    ]
+   }
+  ]
+ ],
+ "builtins": [
+  [
+   "+",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "-",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "*",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "/",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "%",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "<",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "<=",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   ">",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   ">=",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "==",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "!=",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "&&",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Bool"
+      },
+      {
+       "t": "Bool"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "||",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Bool"
+      },
+      {
+       "t": "Bool"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "++",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "!",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Bool"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "neg",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Int.toText",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.length",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.toInt",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.upper",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.lower",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.trim",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.contains",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.startsWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.split",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.chars",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.substring",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.join",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.codePoints",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.fromCodePoints",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Int"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Text.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "ToText"
+     ]
+    ]
+   }
+  ],
+  [
+   "List.length",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.isEmpty",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.append",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.concat",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.range",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.reverse",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.sum",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Int"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "List.map",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "b"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "List.filter",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "Bool"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "List.fold",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "gen",
+       "n": "b"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "b"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "b"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "List.sort",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
+   }
+  ],
+  [
+   "List.contains",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "List.dedup",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "List.max",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
+   }
+  ],
+  [
+   "List.min",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
+   }
+  ],
+  [
+   "Secret.wrap",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "declassify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": [
+      "Declassify"
+     ]
+    }
+   }
+  ],
+  [
+   "asPublic",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": [
+      "Declassify"
+     ]
+    }
+   }
+  ],
+  [
+   "catch",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "#Fail[{\"n\":\"e\",\"t\":\"gen\"}]",
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "gen",
+        "n": "e"
+       }
+      ]
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.both",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Both",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "gen",
+        "n": "b"
+       }
+      ]
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.all",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "fn",
+        "params": [],
+        "ret": {
+         "t": "gen",
+         "n": "a"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.map",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "x"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "x"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.mapUpTo",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "x"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "x"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.race",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "fn",
+        "params": [],
+        "ret": {
+         "t": "gen",
+         "n": "a"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Task.timeout",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "Clock",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Option.withDefault",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Option.isSome",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Option.map",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "b"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Option.andThen",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "Option",
+        "a": {
+         "t": "gen",
+         "n": "b"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "b"
+      }
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Response.ok",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.created",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.noContent",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.redirect",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.badRequest",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.unauthorized",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.forbidden",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.notFound",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.conflict",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.text",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.json",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.error",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.new",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.badRequest",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.unauthorized",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.forbidden",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.notFound",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "HttpError.conflict",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "HttpError"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.fromError",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "HttpError"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.withHeader",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.withoutCookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.status",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.body",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.header",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.html",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "named",
+       "h": "Html",
+       "args": [
+        {
+         "t": "Never"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.el",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Attribute",
+        "args": [
+         {
+          "t": "gen",
+          "n": "m"
+         }
+        ]
+       }
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "gen",
+          "n": "m"
+         }
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.text",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.fragment",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "gen",
+          "n": "m"
+         }
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Render"
+     ]
+    ]
+   }
+  ],
+  [
+   "Html.attr",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Attribute",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "AttributeValue"
+     ]
+    ]
+   }
+  ],
+  [
+   "Html.page",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Html",
+       "args": [
+        {
+         "t": "gen",
+         "n": "m"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.render",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Html",
+       "args": [
+        {
+         "t": "gen",
+         "n": "m"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.on",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "m"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Attribute",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.onText",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Text"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "m"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Attribute",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.map",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": []
+      },
+      {
+       "t": "named",
+       "h": "Html",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "b"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.static",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Html",
+       "args": [
+        {
+         "t": "Never"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Html",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Html.onSubmit",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "m"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Attribute",
+      "args": [
+       {
+        "t": "gen",
+        "n": "m"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "r",
+      "Form"
+     ]
+    ]
+   }
+  ],
+  [
+   "Live.app",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        },
+        {
+         "t": "gen",
+         "n": "msg"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "gen",
+          "n": "msg"
+         }
+        ]
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Live.appWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        },
+        {
+         "t": "gen",
+         "n": "msg"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "model"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "Html",
+        "args": [
+         {
+          "t": "gen",
+          "n": "msg"
+         }
+        ]
+       },
+       "eff": []
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "model"
+        }
+       ],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "named",
+         "h": "Sub",
+         "args": [
+          {
+           "t": "gen",
+           "n": "msg"
+          }
+         ]
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Sub.topic",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Text"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "msg"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Sub",
+      "args": [
+       {
+        "t": "gen",
+        "n": "msg"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Sub.every",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "gen",
+       "n": "msg"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Sub",
+      "args": [
+       {
+        "t": "gen",
+        "n": "msg"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Sub.task",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "msg"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Sub",
+      "args": [
+       {
+        "t": "gen",
+        "n": "msg"
+       }
+      ]
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Request.new",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withHeader",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withoutHeader",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withoutCookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withParam",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.method",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.path",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.param",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.query",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.header",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.body",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.json",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Json"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.cookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.form",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.files",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "named",
+       "h": "Upload"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.clientIp",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.id",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withCookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withFile",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withClientIp",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.bearer",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.need",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.decode",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Decode"
+     ]
+    ]
+   }
+  ],
+  [
+   "Request.decodeQuery",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Form"
+     ]
+    ]
+   }
+  ],
+  [
+   "Response.withCookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.withCookieFor",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.expireCookie",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.withCookieOpts",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "CookieOptions"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Cookie.defaults",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "named",
+      "h": "CookieOptions"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.file",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.events",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.namedEvents",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.socket",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Text"
+        }
+       ],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "Text"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Response.binarySocket",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "named",
+         "h": "SocketMessage"
+        }
+       ],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "named",
+         "h": "SocketMessage"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Response.socketWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "Text"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Text"
+        }
+       ],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "Text"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Response.binarySocketWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "fn",
+       "params": [],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "named",
+         "h": "SocketMessage"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "named",
+         "h": "SocketMessage"
+        }
+       ],
+       "ret": {
+        "t": "List",
+        "a": {
+         "t": "named",
+         "h": "SocketMessage"
+        }
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Bytes.fromText",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.toText",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.size",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.slice",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.concat",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.fromList",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Int"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.toList",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.base64",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.fromBase64",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.hex",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.readInt",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.readUint",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.ofInt",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.ofUint",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.join",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Bytes"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Bytes.find",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Files.save",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Upload"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Events.publish",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Events"
+     ]
+    }
+   }
+  ],
+  [
+   "Jobs.enqueue",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Jobs",
+      "$0"
+     ]
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "Jobs.enqueueAt",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Jobs",
+      "$0"
+     ]
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "Jobs.enqueueOnce",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "$0"
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Jobs",
+      "$0"
+     ]
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "Workflows.start",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": [
+        "Durable",
+        "$0"
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Workflows",
+      "$0"
+     ]
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "Workflows.signal",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Signal",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Workflows"
+     ]
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
+   }
+  ],
+  [
+   "Signal.called",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Signal",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Durable.sleep",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Durable"
+     ]
+    }
+   }
+  ],
+  [
+   "Durable.wait",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Signal",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "Durable"
+     ]
+    }
+   }
+  ],
+  [
+   "Durable.all",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "fn",
+        "params": [],
+        "ret": {
+         "t": "gen",
+         "n": "a"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "a"
+      }
+     },
+     "eff": [
+      "Durable",
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Json.parse",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Json"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.encode",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.from",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Json"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Json"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.at",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Json"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.text",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.int",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.bool",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Bool"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.list",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "List",
+       "a": {
+        "t": "Json"
+       }
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.keys",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.isNull",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.decode",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Decode"
+     ]
+    ]
+   }
+  ],
+  [
+   "Db.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Db.put",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Db.delete",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Db.keys",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Db.read",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "TableRef"
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "named",
+       "h": "DbRow"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Db.write",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "DbChange"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Http"
+     ]
+    }
+   }
+  ],
+  [
+   "Net.connect",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "named",
+        "h": "Socket"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Net.send",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Socket"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Unit"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Net.recv",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Socket"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "named",
+        "h": "Bytes"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Net.startTls",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Socket"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Unit"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Net.close",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Socket"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.fetch",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Http"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.forward",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "Http"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "r"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.getMany",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "k"
+       }
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "r"
+       }
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.put",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      },
+      {
+       "t": "gen",
+       "n": "r"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.insert",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      },
+      {
+       "t": "gen",
+       "n": "r"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.delete",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.keys",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "k"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.rows",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "gen",
+       "n": "r"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.count",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.swap",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "r"
+       }
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "gen",
+        "n": "r"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.update",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "k"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Option",
+         "a": {
+          "t": "gen",
+          "n": "r"
+         }
+        }
+       ],
+       "ret": {
+        "t": "Option",
+        "a": {
+         "t": "gen",
+         "n": "r"
+        }
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "gen",
+       "n": "r"
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Field.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "r"
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Field.set",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "r"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "r"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Field.update",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "r"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "r"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Field.then",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "b"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "b"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Field",
+      "args": [
+       {
+        "t": "gen",
+        "n": "r"
+       },
+       {
+        "t": "gen",
+        "n": "a"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Field.path",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Table.query",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "named",
+       "h": "TableRow",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      }
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.queryCount",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": [
+      "Db"
+     ]
+    }
+   }
+  ],
+  [
+   "Table.ref",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Table",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        },
+        {
+         "t": "gen",
+         "n": "r"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "TableRef"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Clock.now",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": [
+      "Clock"
+     ]
+    }
+   }
+  ],
+  [
+   "Random.int",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": [
+      "Random"
+     ]
+    }
+   }
+  ],
+  [
+   "Random.bytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": [
+      "Random"
+     ]
+    }
+   }
+  ],
+  [
+   "Config.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": [
+      "Config"
+     ]
+    }
+   }
+  ],
+  [
+   "RateLimit.take",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": [
+      "RateLimit"
+     ]
+    }
+   }
+  ],
+  [
+   "CodeStore.serve",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "named",
+       "h": "CodeStoreRef"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "named",
+        "h": "CodeStoreCaller"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "CodeStore"
+     ]
+    }
+   }
+  ],
+  [
+   "CodeStore.bucket",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "CodeStoreRef"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "named",
+        "h": "CodeStoreBucket"
+       },
+       {
+        "t": "Response"
+       }
+      ]
+     },
+     "eff": [
+      "CodeStore"
+     ]
+    }
+   }
+  ],
+  [
+   "CodeStore.create",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "CodeStoreRef"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "CodeStore"
+     ]
+    }
+   }
+  ],
+  [
+   "CodeStore.usage",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "CodeStoreRef"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "CodeStoreUsage"
+     },
+     "eff": [
+      "CodeStore"
+     ]
+    }
+   }
+  ],
+  [
+   "CodeStore.drop",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "CodeStoreRef"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Int"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "CodeStore"
+     ]
+    }
+   }
+  ],
+  [
+   "Objects.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "StoredObject"
+      }
+     },
+     "eff": [
+      "Objects"
+     ]
+    }
+   }
+  ],
+  [
+   "Objects.putIfAbsent",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Objects"
+     ]
+    }
+   }
+  ],
+  [
+   "Objects.putIfMatch",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": [
+      "Objects"
+     ]
+    }
+   }
+  ],
+  [
+   "Objects.list",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "ObjectPage"
+     },
+     "eff": [
+      "Objects"
+     ]
+    }
+   }
+  ],
+  [
+   "Objects.delete",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Objects"
+     ]
+    }
+   }
+  ],
+  [
+   "Seal.seal",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Seal"
+     ]
+    }
+   }
+  ],
+  [
+   "Seal.open",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "named",
+        "h": "Secret",
+        "args": [
+         {
+          "t": "Text"
+         }
+        ]
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Seal"
+     ]
+    }
+   }
+  ],
+  [
+   "Secrets.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.fetchAuth",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Http",
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Secrets.hmacSha256",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Secrets.matches",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": [
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Secret.map",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "b"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "gen",
+        "n": "b"
+       }
+      ]
+     },
+     "eff": [
+      "Declassify"
+     ]
+    }
+   }
+  ],
+  [
+   "Secret.equals",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Secret.pick",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Signing.newKey",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": [
+      "Random"
+     ]
+    }
+   }
+  ],
+  [
+   "Signing.publicKey",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Signing.sign",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Signing.verify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Signing.sshsig",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Sshsig.verify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Text"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.canonical",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Json.without",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Json"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Hash.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Hash.matches",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Trust.verify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Json"
+       }
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Json"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Trust.checkSig",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Json"
+       }
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "Json"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Json"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Json"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Records.verify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "Json"
+       }
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "Option",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Unit"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Records.keyPath",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Records.hash",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Json"
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Log.info",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Unit"
+     },
+     "eff": [
+      "Log"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.send",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "Net"
+     ]
+    }
+   }
+  ],
+  [
+   "Http.sendAuth",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "Net",
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Route.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Route.post",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Route.put",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Route.patch",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Route.delete",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Route.any",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Router.routes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Route",
+        "args": [
+         {
+          "t": "gen",
+          "n": "c"
+         }
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Router.nest",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Router.merge",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Route.with",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "gen",
+       "n": "g"
+      },
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "d"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Route",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "g",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Router.layer",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        },
+        {
+         "t": "fn",
+         "params": [
+          {
+           "t": "Request"
+          }
+         ],
+         "ret": {
+          "t": "Response"
+         },
+         "eff": [
+          "$0"
+         ]
+        }
+       ],
+       "ret": {
+        "t": "Response"
+       },
+       "eff": [
+        "$1"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Router.fallback",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "h"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "h",
+      "Handler"
+     ]
+    ]
+   }
+  ],
+  [
+   "Router.all",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "named",
+        "h": "Router",
+        "args": [
+         {
+          "t": "gen",
+          "n": "c"
+         }
+        ]
+       }
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Router.handle",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "Unit"
+        }
+       ]
+      },
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "Test"
+     ]
+    }
+   }
+  ],
+  [
+   "Router.limit",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Limits"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Router.cors",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Router",
+       "args": [
+        {
+         "t": "gen",
+         "n": "c"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Cors"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Router",
+      "args": [
+       {
+        "t": "gen",
+        "n": "c"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.sameOrigin",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.requireHeader",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.rateLimit",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        }
+       ],
+       "ret": {
+        "t": "Text"
+       },
+       "eff": []
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "RateLimit",
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.rateLimitBy",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "RateRule"
+       },
+       "eff": [
+        "$1"
+       ]
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Int"
+        }
+       ],
+       "ret": {
+        "t": "named",
+        "h": "HttpError"
+       },
+       "eff": []
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "RateLimit",
+       "$1",
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.timeout",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Layer.requestId",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        }
+       ],
+       "ret": {
+        "t": "Response"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Layer.etag",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "Request"
+        }
+       ],
+       "ret": {
+        "t": "Response"
+       },
+       "eff": [
+        "$0"
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": [
+      "$0"
+     ]
+    }
+   }
+  ],
+  [
+   "Layer.securityHeaders",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "SecurityHeaders"
+      }
+     ],
+     "ret": {
+      "t": "fn",
+      "params": [
+       {
+        "t": "Request"
+       },
+       {
+        "t": "fn",
+        "params": [
+         {
+          "t": "Request"
+         }
+        ],
+        "ret": {
+         "t": "Response"
+        },
+        "eff": [
+         "$0"
+        ]
+       }
+      ],
+      "ret": {
+       "t": "Response"
+      },
+      "eff": [
+       "$0"
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.url",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.size",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.mediaType",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.sha256",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.width",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.height",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "Int"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Derived.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "gen",
+         "n": "i"
+        }
+       ],
+       "ret": {
+        "t": "gen",
+        "n": "a"
+       },
+       "eff": [
+        "Derive"
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "i"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Derived",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Derived.key",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Derived",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Derive.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Derived",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "gen",
+      "n": "a"
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Image.decode@1",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "named",
+         "h": "Image"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Pixels"
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Image.width",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Pixels"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Image.height",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Pixels"
+      }
+     ],
+     "ret": {
+      "t": "Int"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Image.crop",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Pixels"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Pixels"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Image.resize@1",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Pixels"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Pixels"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Image.encode@1",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Pixels"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Asset",
+      "args": [
+       {
+        "t": "named",
+        "h": "Image"
+       }
+      ]
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Derived.url",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Derived",
+       "args": [
+        {
+         "t": "named",
+         "h": "Asset",
+         "args": [
+          {
+           "t": "gen",
+           "n": "k"
+          }
+         ]
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Asset.text",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "gen",
+         "n": "k"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Text"
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Css.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Asset",
+      "args": [
+       {
+        "t": "named",
+        "h": "Css"
+       }
+      ]
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Js.of",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Asset",
+      "args": [
+       {
+        "t": "named",
+        "h": "Js"
+       }
+      ]
+     },
+     "eff": [
+      "Derive"
+     ]
+    }
+   }
+  ],
+  [
+   "Asset.fromFile",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Upload"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Asset",
+       "args": [
+        {
+         "t": "named",
+         "h": "Image"
+        }
+       ]
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.hash",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.hmac",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.verify",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.checkKey",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Unit"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.schemes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.equal",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Crypto.pbkdf2",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Bytes"
+      }
+     },
+     "eff": []
+    }
+   }
+  ]
+ ],
+ "effects": [
+  [
+   "Db",
+   {
+    "reversible": true,
+    "doc": "key-value storage scoped to the environment"
+   }
+  ],
+  [
+   "Http",
+   {
+    "reversible": true,
+    "doc": "outbound HTTP reads (Http.send, which changes things elsewhere, performs Net)"
+   }
+  ],
+  [
+   "Net",
+   {
+    "reversible": false,
+    "doc": "send data to other machines: requests that change things elsewhere (Http.send to http(s) origins) and raw TCP connections to tcp:// origins, for database drivers (what is sent cannot be taken back)"
+   }
+  ],
+  [
+   "Clock",
+   {
+    "reversible": true,
+    "doc": "current time"
+   }
+  ],
+  [
+   "Random",
+   {
+    "reversible": true,
+    "doc": "random numbers"
+   }
+  ],
+  [
+   "Log",
+   {
+    "reversible": true,
+    "doc": "structured logs"
+   }
+  ],
+  [
+   "Config",
+   {
+    "reversible": true,
+    "doc": "operator settings"
+   }
+  ],
+  [
+   "RateLimit",
+   {
+    "reversible": true,
+    "doc": "rate limits kept by the server (token buckets)"
+   }
+  ],
+  [
+   "CodeStore",
+   {
+    "reversible": true,
+    "doc": "serve Shadowlang code stores: their write checks, environments, trust, watch and passkey pages (shadow serve --code-store)"
+   }
+  ],
+  [
+   "Objects",
+   {
+    "reversible": true,
+    "doc": "objects in the server's object store (shadow serve --objects), with compare-and-swap; Objects<prefix/> narrows a grant to keys under a prefix"
+   }
+  ],
+  [
+   "Seal",
+   {
+    "reversible": true,
+    "doc": "seal and open secrets under the server's master key"
+   }
+  ],
+  [
+   "Secrets",
+   {
+    "reversible": true,
+    "doc": "use secrets sealed to the environment (shadow secret set) without reading them: Secrets.get, Http.fetchAuth, Secrets.hmacSha256"
+   }
+  ],
+  [
+   "Test",
+   {
+    "reversible": true,
+    "doc": "run a whole router in a test (Router.handle); only tests have it: no environment can grant it"
+   }
+  ],
+  [
+   "Events",
+   {
+    "reversible": true,
+    "doc": "publish messages to connected clients (server-sent events and WebSockets)"
+   }
+  ],
+  [
+   "Jobs",
+   {
+    "reversible": true,
+    "doc": "queue work that runs after the request, outside it (its own effects count as the caller's)"
+   }
+  ],
+  [
+   "Workflows",
+   {
+    "reversible": true,
+    "doc": "start durable workflows and send them signals (a workflow's own effects count as the caller's)"
+   }
+  ],
+  [
+   "Durable",
+   {
+    "reversible": true,
+    "doc": "sleep and wait for signals in a workflow; only workflows have it, and no environment grants it"
+   }
+  ],
+  [
+   "Derive",
+   {
+    "reversible": true,
+    "doc": "wait for a recipe's output (Derived.of), made once and kept by its key"
+   }
+  ],
+  [
+   "Declassify",
+   {
+    "reversible": false,
+    "doc": "read the value inside a Secret (cannot be taken back once seen)"
+   }
+  ]
+ ],
+ "opaqueTraits": [
+  [
+   "Secret",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Bytes",
+   [
+    "Eq",
+    "Decode"
+   ]
+  ],
+  [
+   "Html",
+   [
+    "Eq",
+    "Render"
+   ]
+  ],
+  [
+   "Attribute",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "TableRef",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Asset",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Derived",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Image",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Css",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Js",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Font",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "File",
+   [
+    "Eq"
+   ]
+  ]
+ ],
+ "leafTraits": [
+  [
+   "Render",
+   {
+    "leaves": [
+     "Text",
+     "Int",
+     "Html"
+    ],
+    "lists": true
+   }
+  ],
+  [
+   "AttributeValue",
+   {
+    "leaves": [
+     "Text",
+     "Int",
+     "Bool",
+     "Asset",
+     "Derived"
+    ],
+    "lists": false
+   }
+  ],
+  [
+   "ToText",
+   {
+    "leaves": [
+     "Text",
+     "Int",
+     "Bool"
+    ],
+    "lists": false,
+    "options": false
+   }
+  ]
+ ],
+ "derivableTraits": [
+  "Eq",
+  "Order",
+  "Show",
+  "Hash",
+  "Decode"
+ ],
+ "builtinTypes": [
+  "Int",
+  "Text",
+  "Bool",
+  "Unit",
+  "List",
+  "Option",
+  "Request",
+  "Response",
+  "Json"
+ ]
+}

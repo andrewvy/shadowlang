@@ -1,0 +1,14 @@
+[package]
+name = "shadow-db-postgres"
+description = "Postgres driver for Shadowlang typed tables: the wire protocol in Shadowlang (shadowlang/postgres), run in a sandbox of its own (driver interface 1)"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shadow-db.workspace = true
+shadow-runtime.workspace = true
+shadow-codebase.workspace = true
+shadow-store.workspace = true
+rand = "0.8"

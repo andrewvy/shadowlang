@@ -1,0 +1,946 @@
+
+type Attachment = {
+  contentType: Text,
+  filename: Text,
+  issue: Int,
+  sha: Text
+}
+
+type AttachmentOut = {
+  filename: Text,
+  sha: Text,
+  url: Text
+}
+
+type Comment = {
+  author: Int,
+  body: Text,
+  created: Int,
+  id: Int,
+  issue: Int
+}
+
+type CommentOut = {
+  author: Int,
+  body: Text,
+  created: Int,
+  id: Int
+}
+
+type Issue = {
+  assignee: Option<Int>,
+  author: Int,
+  body: Text,
+  created: Int,
+  id: Int,
+  priority: Text,
+  status: Text,
+  title: Text
+}
+
+type IssueDetail = {
+  assignee: Option<Int>,
+  attachments: List<AttachmentOut>,
+  author: Int,
+  body: Text,
+  comments: List<CommentOut>,
+  created: Int,
+  id: Int,
+  priority: Text,
+  status: Text,
+  title: Text
+}
+
+type IssueEvent = {
+  issue: Int,
+  kind: Text
+}
+
+type IssueV1 = {
+  author: Int,
+  body: Text,
+  created: Int,
+  id: Int,
+  status: Text,
+  title: Text
+}
+
+type Me = {
+  email: Text @Personal,
+  id: Int,
+  name: Text
+}
+
+type PublicUser = {
+  id: Int,
+  name: Text
+}
+
+type Session = {
+  user: Int
+}
+
+type StoredFile = {
+  contentType: Text
+}
+
+type User = {
+  email: Text @Personal,
+  id: Int,
+  name: Text,
+  passwordHash: Text @Secret,
+  salt: Text @Secret
+}
+
+test assignAcceptsNumericId {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssue(ada, "one");
+  t.int(t.assign(ada, 1, "{\"assignee\":1}"), "assignee") == 1
+}
+
+test assignIssue {
+  let ada = t.session("ada@example.com", "Ada");
+  t.session("bob@example.com", "Bob");
+  t.newIssue(ada, "one");
+  let res = t.assign(ada, 1, "{\"assignee\":\"2\"}");
+  Response.status(res) == 200 && t.int(res, "assignee") == 2 && t.int(res, "id") == 1 && t.text(res, "priority") == "normal"
+}
+
+test assignSignedOutIs401 {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssue(ada, "one");
+  Response.status(issues.assign(t.onIssue(t.post("/issues/1/assign", "{\"assignee\":\"1\"}"), 1))) == 401
+}
+
+test assignUnknownIssueIs404 {
+  let ada = t.session("ada@example.com", "Ada");
+  Response.status(t.assign(ada, 9, "{\"assignee\":\"1\"}")) == 404
+}
+
+test assignUnknownUserIs404 {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssue(ada, "one");
+  let unknown = t.assign(ada, 1, "{\"assignee\":\"42\"}");
+  let notAnId = t.assign(ada, 1, "{\"assignee\":\"bob\"}");
+  Response.status(unknown) == 404 && Response.status(notAnId) == 404 && Option.andThen(Table.get(issueRows, 1), fn(i: Issue) => i.assignee) == None
+}
+
+test assignWithoutAssigneeFieldIs400 {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssue(ada, "one");
+  Response.status(t.assign(ada, 1, "{}")) == 400 && Response.status(t.assign(ada, 1, "nope")) == 400
+}
+
+test assignedEventPayload {
+  Text.contains(issues.eventJson("assigned", 2), "\"kind\":\"assigned\"") && Text.contains(issues.eventJson("assigned", 2), "\"issue\":2")
+}
+
+test attachFile {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  let res = t.attach(sid, 1);
+  let sha = t.text(res, "sha");
+  Response.status(res) == 201 && sha == auth.sha256("hello") && t.text(res, "filename") == "notes.txt" && t.text(res, "url") == "/files/" ++ sha
+}
+
+test attachSignedOutIs401 {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  let req = Request.withFile(Request.new("POST", "/issues/1/attachments", ""), "file", "a.txt", "text/plain", "x");
+  Response.status(issues.attach(t.onIssue(req, 1))) == 401
+}
+
+test attachToUnknownIssueIs404 {
+  let sid = t.session("ada@example.com", "Ada");
+  Response.status(t.attach(sid, 3)) == 404
+}
+
+test attachWithoutFileIs400 {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  let none = issues.attach(t.onIssue(t.as(Request.new("POST", "/issues/1/attachments", ""), sid), 1));
+  let wrongField = issues.attach(t.onIssue(t.as(Request.withFile(Request.new("POST", "/issues/1/attachments", ""), "other", "a.txt", "text/plain", "x"), sid), 1));
+  Response.status(none) == 400 && Response.status(wrongField) == 400
+}
+
+table attachmentRows: Table<Text, Attachment>
+
+fn attachments.out(a: Attachment): AttachmentOut {
+  AttachmentOut { filename: a.filename, sha: a.sha, url: "/files/" ++ a.sha }
+}
+
+fn auth.hashPassword(salt: Text @Secret, password: Text @Secret): Text @Secret {
+  List.fold(List.range(0, 200), auth.sha256(salt ++ ":" ++ password), fn(acc: Text, _i: Int) => auth.sha256(salt ++ acc))
+}
+
+fn auth.sha256(t: Text): Text {
+  let req = Request.withFile(Request.new("POST", "/", ""), "f", "f", "application/octet-stream", t);
+  match List.get(Request.files(req), 0) {
+    Some(f) => f.sha256,
+    None => "",
+  }
+}
+
+fn auth.token(): Text / {Random} {
+  let parts = List.map(List.range(0, 4), fn(_i: Int) => Int.toText(Random.int(1000000000)));
+  auth.sha256(Text.join(parts, ":"))
+}
+
+fn auth.user(req: Request): Option<User> / {Db} {
+  match Request.cookie(req, "sid") {
+    None => None,
+    Some(sid) => match Table.get(sessions, sid) {
+      None => None,
+      Some(s) => Table.get(userRows, s.user),
+    },
+  }
+}
+
+test closeByAuthor {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  let res = t.close(sid, 1);
+  Response.status(res) == 200 && t.text(res, "status") == "closed" && t.int(res, "id") == 1
+}
+
+test closeByOtherUserIs403 {
+  let ada = t.session("ada@example.com", "Ada");
+  let bob = t.session("bob@example.com", "Bob");
+  t.newIssue(ada, "one");
+  let res = t.close(bob, 1);
+  Response.status(res) == 403 && Option.map(Table.get(issueRows, 1), fn(i: Issue) => i.status) == Some("open")
+}
+
+test closeKeepsPriorityAndAssignee {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssueWith(ada, "{\"title\":\"a\",\"priority\":\"low\"}");
+  t.assign(ada, 1, "{\"assignee\":\"1\"}");
+  let res = t.close(ada, 1);
+  t.text(res, "status") == "closed" && t.text(res, "priority") == "low" && t.int(res, "assignee") == 1
+}
+
+test closeSignedOutIs401 {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  Response.status(issues.close(t.onIssue(Request.new("POST", "/issues/1/close", ""), 1))) == 401
+}
+
+test closeUnknownIs404 {
+  let sid = t.session("ada@example.com", "Ada");
+  Response.status(t.close(sid, 9)) == 404
+}
+
+impl commentById: Order<Comment> {
+  fn compare(x: Comment, y: Comment): Ordering {
+    Order.compare(x.id, y.id)
+  }
+}
+
+test commentOnIssue {
+  let ada = t.session("ada@example.com", "Ada");
+  let bob = t.session("bob@example.com", "Bob");
+  t.newIssue(ada, "one");
+  let res = t.comment(bob, 1, "me too");
+  Response.status(res) == 201 && t.int(res, "id") == 1 && t.int(res, "author") == 2 && t.text(res, "body") == "me too" && t.int(res, "created") == 0
+}
+
+test commentOnUnknownIssueIs404 {
+  let sid = t.session("ada@example.com", "Ada");
+  Response.status(t.comment(sid, 5, "hi")) == 404
+}
+
+table commentRows: Table<Int, Comment>
+
+test commentSignedOutIs401 {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  Response.status(issues.comment(t.onIssue(Request.new("POST", "/issues/1/comments", "hi"), 1))) == 401
+}
+
+fn comments.out(c: Comment): CommentOut {
+  CommentOut { author: c.author, body: c.body, created: c.created, id: c.id }
+}
+
+table counters: Table<Text, Int>
+
+test createIssue {
+  let sid = t.session("ada@example.com", "Ada");
+  let res = t.newIssue(sid, "Crash on start");
+  Response.status(res) == 201 && t.int(res, "id") == 1 && t.text(res, "title") == "Crash on start" && t.text(res, "body") == "details" && t.text(res, "status") == "open" && t.int(res, "author") == 1 && t.int(res, "created") == 0
+}
+
+test createIssueBadPriorityIs400 {
+  let sid = t.session("ada@example.com", "Ada");
+  let urgent = t.newIssueWith(sid, "{\"title\":\"a\",\"priority\":\"urgent\"}");
+  let upper = t.newIssueWith(sid, "{\"title\":\"a\",\"priority\":\"HIGH\"}");
+  let number = t.newIssueWith(sid, "{\"title\":\"a\",\"priority\":3}");
+  Response.status(urgent) == 400 && Response.status(upper) == 400 && Response.status(number) == 400 && Table.count(issueRows) == 0
+}
+
+test createIssueDefaultsToNormalUnassigned {
+  let sid = t.session("ada@example.com", "Ada");
+  let res = t.newIssue(sid, "one");
+  Response.status(res) == 201 && t.text(res, "priority") == "normal" && t.isNull(res, "assignee")
+}
+
+test createIssueEmptyTitleIs400 {
+  let sid = t.session("ada@example.com", "Ada");
+  let empty = t.newIssue(sid, "");
+  let blank = t.newIssue(sid, "   ");
+  let missing = issues.create(t.as(t.post("/issues", "{\"body\":\"y\"}"), sid));
+  Response.status(empty) == 400 && Response.status(blank) == 400 && Response.status(missing) == 400
+}
+
+test createIssueSignedOutIs401 {
+  let res = issues.create(t.post("/issues", "{\"title\":\"x\",\"body\":\"y\"}"));
+  Response.status(res) == 401 && Table.count(issueRows) == 0
+}
+
+test createIssueWithPriority {
+  let sid = t.session("ada@example.com", "Ada");
+  let high = t.newIssueWith(sid, "{\"title\":\"a\",\"body\":\"\",\"priority\":\"high\"}");
+  let low = t.newIssueWith(sid, "{\"title\":\"b\",\"body\":\"\",\"priority\":\"low\"}");
+  let nul = t.newIssueWith(sid, "{\"title\":\"c\",\"body\":\"\",\"priority\":null}");
+  Response.status(high) == 201 && t.text(high, "priority") == "high" && t.text(low, "priority") == "low" && t.text(nul, "priority") == "normal"
+}
+
+table emailIndex: Table<Text, Int>
+
+test emptyCommentIs400 {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  Response.status(t.comment(sid, 1, "")) == 400 && Response.status(t.comment(sid, 1, "  ")) == 400
+}
+
+test eventPayloadShape {
+  issues.eventJson("created", 3) == "{\"issue\":3,\"kind\":\"created\"}" || issues.eventJson("created", 3) == "{\"kind\":\"created\",\"issue\":3}"
+}
+
+test eventsRouteStreams {
+  Response.status(issues.events()) == 200
+}
+
+test fileIsServedWithItsType {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  let sha = t.text(t.attach(sid, 1), "sha");
+  let res = files.get(sha);
+  Response.status(res) == 200 && Option.map(Response.header(res, "content-type"), fn(c: Text) => Text.startsWith(c, "text/plain")) == Some(true)
+}
+
+table fileRows: Table<Text, StoredFile>
+
+fn files.get(sha: Text): Response / {Db} {
+  match Table.get(fileRows, sha) {
+    None => Response.notFound("no such file"),
+    Some(f) => Response.file(sha, f.contentType),
+  }
+}
+
+test getIssueHasCommentsOldestFirstAndAttachments {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  t.comment(sid, 1, "first");
+  t.comment(sid, 1, "second");
+  t.attach(sid, 1);
+  match issues.get("1") {
+    Some(d) => d.title == "one" && List.map(d.comments, fn(c: CommentOut) => c.body) == ["first", "second"] && List.map(d.attachments, fn(a: AttachmentOut) => a.filename) == ["notes.txt"],
+    None => false,
+  }
+}
+
+test getIssueIncludesPriorityAndAssignee {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssueWith(sid, "{\"title\":\"a\",\"priority\":\"high\"}");
+  t.assign(sid, 1, "{\"assignee\":\"1\"}");
+  match issues.get("1") {
+    Some(d) => d.priority == "high" && d.assignee == Some(1),
+    None => false,
+  }
+}
+
+test getUnknownIssueIs404 {
+  issues.get("7") == None && issues.get("abc") == None
+}
+
+fn ids.next(name: Text): Int / {Db} {
+  match Table.update(counters, name, fn(n: Option<Int>) => Some(Option.withDefault(n, 0) + 1)) {
+    Some(n) => n,
+    None => 0,
+  }
+}
+
+impl issueById: Order<Issue> {
+  fn compare(x: Issue, y: Issue): Ordering {
+    Order.compare(x.id, y.id)
+  }
+}
+
+fn issueFromV1(old: IssueV1): Issue {
+  Issue { assignee: None, author: old.author, body: old.body, created: old.created, id: old.id, priority: "normal", status: old.status, title: old.title }
+}
+
+table issueRows: Table<Int, Issue> {
+  from IssueV1 up issueFromV1 down issueToV1
+}
+
+fn issueToV1(i: Issue): IssueV1 {
+  IssueV1 { author: i.author, body: i.body, created: i.created, id: i.id, status: i.status, title: i.title }
+}
+
+fn issues.assign(req: Request): Response / {Db, Events, Log} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => match issues.find(req) {
+      None => Response.notFound("no such issue"),
+      Some(i) => match Option.andThen(Request.json(req), issues.assigneeField) {
+        None => Response.badRequest("send JSON with \"assignee\": a user id or null"),
+        Some(wanted) => {
+          let target = match wanted {
+            None => Some(None),
+            Some(t) => match Text.toInt(t) {
+              None => None,
+              Some(n) => Option.map(Table.get(userRows, n), fn(x: User) => Some(x.id)),
+            },
+          };
+          match target {
+            None => Response.notFound("no such user"),
+            Some(assignee) => match Table.update(issueRows, i.id, fn(o: Option<Issue>) => Option.map(o, fn(x: Issue) => issues.withAssignee(x, assignee))) {
+              None => Response.notFound("no such issue"),
+              Some(updated) => {
+                let who = match assignee {
+                  Some(n) => "user " ++ Int.toText(n),
+                  None => "nobody",
+                };
+                Log.info("issue " ++ Int.toText(i.id) ++ " assigned to " ++ who ++ " by user " ++ Int.toText(u.id));
+                issues.publish("assigned", i.id);
+                Response.json(200, updated)
+              },
+            },
+          }
+        },
+      },
+    },
+  }
+}
+
+fn issues.assigneeField(j: Json): Option<Option<Text>> {
+  match Json.get(j, "assignee") {
+    None => None,
+    Some(a) => if Json.isNull(a) {
+      Some(None)
+    } else {
+      match Json.text(a) {
+        Some(t) => Some(Some(Text.trim(t))),
+        None => Option.map(Json.int(a), fn(n: Int) => Some(Int.toText(n))),
+      }
+    },
+  }
+}
+
+fn issues.attach(req: Request): Response / {Db, Log} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => match issues.find(req) {
+      None => Response.notFound("no such issue"),
+      Some(i) => match List.get(List.filter(Request.files(req), fn(f: Upload) => f.field == "file"), 0) {
+        None => Response.badRequest("attach one file in the field `file`"),
+        Some(f) => {
+          let sha = Files.save(f);
+          Table.put(fileRows, sha, StoredFile { contentType: f.contentType });
+          let a = Attachment { contentType: f.contentType, filename: f.filename, issue: i.id, sha: sha };
+          Table.put(attachmentRows, Int.toText(i.id) ++ ":" ++ sha, a);
+          Log.info("file " ++ sha ++ " attached to issue " ++ Int.toText(i.id) ++ " by user " ++ Int.toText(u.id));
+          Response.json(201, attachments.out(a))
+        },
+      },
+    },
+  }
+}
+
+fn issues.close(req: Request): Response / {Db, Events, Log} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => match issues.find(req) {
+      None => Response.notFound("no such issue"),
+      Some(i) => if i.author != u.id {
+        Response.forbidden("only the author can close this issue")
+      } else {
+        let closed = Table.update(issueRows, i.id, fn(o: Option<Issue>) => Option.map(o, fn(x: Issue) => issues.withStatus(x, "closed")));
+        match closed {
+          None => Response.notFound("no such issue"),
+          Some(c) => {
+            Log.info("issue " ++ Int.toText(c.id) ++ " closed by user " ++ Int.toText(u.id));
+            issues.publish("closed", c.id);
+            Response.json(200, c)
+          },
+        }
+      },
+    },
+  }
+}
+
+fn issues.comment(req: Request): Response / {Clock, Db, Events, Log} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => match issues.find(req) {
+      None => Response.notFound("no such issue"),
+      Some(i) => {
+        let body = Request.body(req);
+        if Text.trim(body) == "" {
+          Response.badRequest("the comment is empty")
+        } else {
+          let id = ids.next("comments");
+          let c = Comment { author: u.id, body: body, created: Clock.now(), id: id, issue: i.id };
+          Table.put(commentRows, id, c);
+          Log.info("comment " ++ Int.toText(id) ++ " added to issue " ++ Int.toText(i.id) ++ " by user " ++ Int.toText(u.id));
+          issues.publish("commented", i.id);
+          Response.json(201, comments.out(c))
+        }
+      },
+    },
+  }
+}
+
+fn issues.create(req: Request): Response / {Clock, Db, Events, Log} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => match Request.json(req) {
+      None => Response.badRequest("send JSON with title and body"),
+      Some(j) => {
+        let title = Text.trim(Option.withDefault(json.field(j, "title"), ""));
+        let priority = match Json.get(j, "priority") {
+          None => Some("normal"),
+          Some(p) => if Json.isNull(p) {
+            Some("normal")
+          } else {
+            Option.andThen(Json.text(p), fn(t: Text) => if issues.isPriority(t) {
+              Some(t)
+            } else {
+              None
+            })
+          },
+        };
+        if title == "" {
+          Response.badRequest("the title is empty")
+        } else {
+          match priority {
+            None => Response.badRequest("priority must be low, normal or high"),
+            Some(p) => {
+              let id = ids.next("issues");
+              let issue = Issue { assignee: None, author: u.id, body: Option.withDefault(json.field(j, "body"), ""), created: Clock.now(), id: id, priority: p, status: "open", title: title };
+              Table.put(issueRows, id, issue);
+              Log.info("issue " ++ Int.toText(id) ++ " created by user " ++ Int.toText(u.id));
+              issues.publish("created", id);
+              Response.json(201, issue)
+            },
+          }
+        }
+      },
+    },
+  }
+}
+
+fn issues.eventJson(kind: Text, issue: Int): Text {
+  Json.encode(IssueEvent { issue: issue, kind: kind })
+}
+
+fn issues.events(): Response {
+  Response.events(["issues"])
+}
+
+fn issues.find(req: Request): Option<Issue> / {Db} {
+  match Option.andThen(Request.param(req, "id"), Text.toInt) {
+    None => None,
+    Some(id) => Table.get(issueRows, id),
+  }
+}
+
+fn issues.get(id: Text): Option<IssueDetail> / {Db} {
+  match Text.toInt(id) {
+    None => None,
+    Some(n) => match Table.get(issueRows, n) {
+      None => None,
+      Some(i) => {
+        let cs = List.sort(List.filter(Table.rows(commentRows), fn(c: Comment) => c.issue == n), using commentById);
+        let atts = List.filter(Table.rows(attachmentRows), fn(a: Attachment) => a.issue == n);
+        Some(IssueDetail { assignee: i.assignee, attachments: List.map(atts, attachments.out), author: i.author, body: i.body, comments: List.map(cs, comments.out), created: i.created, id: i.id, priority: i.priority, status: i.status, title: i.title })
+      },
+    },
+  }
+}
+
+fn issues.isPriority(p: Text): Bool {
+  p == "low" || p == "normal" || p == "high"
+}
+
+fn issues.list(req: Request): Response / {Db} {
+  let newestFirst = List.reverse(List.sort(Table.rows(issueRows), using issueById));
+  let status = Request.query(req, "status");
+  let priority = Request.query(req, "priority");
+  let badStatus = match status {
+    Some(s) => !(s == "open" || s == "closed"),
+    None => false,
+  };
+  let badPriority = match priority {
+    Some(p) => !issues.isPriority(p),
+    None => false,
+  };
+  if badStatus {
+    Response.badRequest("status must be open or closed")
+  } else if badPriority {
+    Response.badRequest("priority must be low, normal or high")
+  } else {
+    let matching = List.filter(newestFirst, fn(i: Issue) => Option.withDefault(Option.map(status, fn(s: Text) => i.status == s), true) && Option.withDefault(Option.map(priority, fn(p: Text) => i.priority == p), true));
+    Response.json(200, matching)
+  }
+}
+
+fn issues.publish(kind: Text, issue: Int): Unit / {Events} {
+  Events.publish("issues", issues.eventJson(kind, issue))
+}
+
+fn issues.withAssignee(x: Issue, assignee: Option<Int>): Issue {
+  Issue { assignee: assignee, author: x.author, body: x.body, created: x.created, id: x.id, priority: x.priority, status: x.status, title: x.title }
+}
+
+fn issues.withStatus(x: Issue, status: Text): Issue {
+  Issue { assignee: x.assignee, author: x.author, body: x.body, created: x.created, id: x.id, priority: x.priority, status: status, title: x.title }
+}
+
+fn json.field(j: Json, key: Text): Option<Text> {
+  Option.andThen(Json.get(j, key), Json.text)
+}
+
+test listFiltersByPriority {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssueWith(sid, "{\"title\":\"a\",\"priority\":\"high\"}");
+  t.newIssueWith(sid, "{\"title\":\"b\"}");
+  t.newIssueWith(sid, "{\"title\":\"c\",\"priority\":\"high\"}");
+  t.newIssueWith(sid, "{\"title\":\"d\",\"priority\":\"low\"}");
+  t.close(sid, 3);
+  let high = issues.list(Request.new("GET", "/issues?priority=high", ""));
+  let normal = issues.list(Request.new("GET", "/issues?priority=normal", ""));
+  let openHigh = issues.list(Request.new("GET", "/issues?status=open&priority=high", ""));
+  let closedLow = issues.list(Request.new("GET", "/issues?status=closed&priority=low", ""));
+  let bad = issues.list(Request.new("GET", "/issues?priority=urgent", ""));
+  t.issueIds(high) == [3, 1] && t.issueIds(normal) == [2] && t.issueIds(openHigh) == [1] && t.issueIds(closedLow) == [] && Response.status(bad) == 400
+}
+
+test listFiltersByStatus {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  t.newIssue(sid, "two");
+  t.close(sid, 1);
+  let open = issues.list(Request.new("GET", "/issues?status=open", ""));
+  let closed = issues.list(Request.new("GET", "/issues?status=closed", ""));
+  let bad = issues.list(Request.new("GET", "/issues?status=maybe", ""));
+  t.issueIds(open) == [2] && t.issueIds(closed) == [1] && Response.status(bad) == 400
+}
+
+test listIsNewestFirst {
+  let sid = t.session("ada@example.com", "Ada");
+  t.newIssue(sid, "one");
+  t.newIssue(sid, "two");
+  t.newIssue(sid, "three");
+  t.issueIds(issues.list(Request.new("GET", "/issues", ""))) == [3, 2, 1]
+}
+
+test loginIgnoresEmailCase {
+  t.signup("Ada@Example.com", "Ada", "password123");
+  Response.status(t.login("ada@EXAMPLE.com", "password123")) == 200
+}
+
+test loginSetsSessionCookie {
+  t.signup("ada@example.com", "Ada", "password123");
+  let res = t.login("ada@example.com", "password123");
+  Response.status(res) == 200 && t.int(res, "id") == 1 && t.text(res, "name") == "Ada" && t.sid(res) != "" && !Text.contains(Response.body(res), "ada@example.com")
+}
+
+test loginUnknownEmailIs401 {
+  Response.status(t.login("nobody@example.com", "password123")) == 401
+}
+
+test loginWrongPasswordIs401 {
+  t.signup("ada@example.com", "Ada", "password123");
+  let res = t.login("ada@example.com", "password124");
+  Response.status(res) == 401 && t.sid(res) == ""
+}
+
+test logoutEndsSession {
+  let sid = t.session("ada@example.com", "Ada");
+  let out = users.logout(t.as(Request.new("POST", "/logout", ""), sid));
+  let me = users.me(t.as(Request.new("GET", "/me", ""), sid));
+  let cleared = Option.withDefault(Response.header(out, "set-cookie"), "");
+  Response.status(out) == 204 && Text.contains(cleared, "Max-Age=0") && Response.status(me) == 401
+}
+
+test logoutWithoutSessionIs204 {
+  Response.status(users.logout(Request.new("POST", "/logout", ""))) == 204
+}
+
+test meReturnsOwnEmail {
+  let sid = t.session("ada@example.com", "Ada");
+  let res = users.me(t.as(Request.new("GET", "/me", ""), sid));
+  Response.status(res) == 200 && t.int(res, "id") == 1 && t.text(res, "name") == "Ada" && t.text(res, "email") == "ada@example.com"
+}
+
+test meWithoutSessionIs401 {
+  let noCookie = users.me(Request.new("GET", "/me", ""));
+  let bogus = users.me(t.as(Request.new("GET", "/me", ""), "not-a-session"));
+  Response.status(noCookie) == 401 && Response.status(bogus) == 401
+}
+
+test newIssuesStayReadableByTheOldVersion {
+  let i = Issue { assignee: Some(2), author: 1, body: "b", created: 5, id: 4, priority: "high", status: "open", title: "t" };
+  issueToV1(i) == IssueV1 { author: 1, body: "b", created: 5, id: 4, status: "open", title: "t" } && issueToV1(issueFromV1(issueToV1(i))) == issueToV1(i)
+}
+
+test oldIssuesReadAsNormalAndUnassigned {
+  let old = IssueV1 { author: 2, body: "b", created: 10, id: 4, status: "closed", title: "old" };
+  let now = issueFromV1(old);
+  now.priority == "normal" && now.assignee == None && now.title == "old" && now.status == "closed" && now.author == 2 && now.created == 10
+}
+
+test passwordIsNotStoredInPlainText {
+  t.signup("ada@example.com", "Ada", "password123");
+  let rows = Table.rows(userRows);
+  let hashed = List.filter(rows, fn(u: User) => !Text.contains(u.passwordHash, "password123") && Text.length(u.passwordHash) == 64);
+  List.length(rows) == 1 && List.length(hashed) == 1
+}
+
+test profileIsPublic {
+  t.signup("ada@example.com", "Ada", "password123");
+  users.profile("1") == Some(PublicUser { id: 1, name: "Ada" })
+}
+
+test profileUnknownIs404 {
+  users.profile("42") == None && users.profile("abc") == None
+}
+
+test samePasswordDifferentSaltsDifferentHashes {
+  t.signup("ada@example.com", "Ada", "password123");
+  t.signup("bob@example.com", "Bob", "password123");
+  match List.get(Table.rows(userRows), 0) {
+    Some(a) => match List.get(Table.rows(userRows), 1) {
+      Some(b) => a.passwordHash != b.passwordHash,
+      None => false,
+    },
+    None => false,
+  }
+}
+
+table sessions: Table<Text, Session>
+
+test signupCreatesUser {
+  let res = t.signup("ada@example.com", "Ada", "password123");
+  Response.status(res) == 201 && t.int(res, "id") == 1 && t.text(res, "name") == "Ada"
+}
+
+test signupDoesNotEchoEmailOrPassword {
+  let res = t.signup("ada@example.com", "Ada", "password123");
+  !Text.contains(Response.body(res), "ada@example.com") && !Text.contains(Response.body(res), "password123")
+}
+
+test signupDuplicateEmailIs409CaseInsensitive {
+  let first = t.signup("ada@example.com", "Ada", "password123");
+  let again = t.signup("ADA@Example.com", "Ada Two", "password456");
+  Response.status(first) == 201 && Response.status(again) == 409
+}
+
+test signupEmailWithoutAtIs400 {
+  Response.status(t.signup("ada.example.com", "Ada", "password123")) == 400
+}
+
+test signupMissingFieldIs400 {
+  let noName = users.signup(t.post("/signup", "{\"email\":\"ada@example.com\",\"password\":\"password123\"}"));
+  let noEmail = users.signup(t.post("/signup", "{\"name\":\"Ada\",\"password\":\"password123\"}"));
+  let noPassword = users.signup(t.post("/signup", "{\"email\":\"ada@example.com\",\"name\":\"Ada\"}"));
+  let notJson = users.signup(t.post("/signup", "hello"));
+  Response.status(noName) == 400 && Response.status(noEmail) == 400 && Response.status(noPassword) == 400 && Response.status(notJson) == 400
+}
+
+test signupShortPasswordIs400 {
+  Response.status(t.signup("ada@example.com", "Ada", "1234567")) == 400 && Response.status(t.signup("bob@example.com", "Bob", "12345678")) == 201
+}
+
+fn t.as(req: Request, sid: Text): Request {
+  Request.withCookie(req, "sid", sid)
+}
+
+fn t.assign(sid: Text, id: Int, json: Text): Response / {Db, Events, Log} {
+  issues.assign(t.onIssue(t.as(t.post("/issues/x/assign", json), sid), id))
+}
+
+fn t.attach(sid: Text, id: Int): Response / {Db, Log} {
+  let req = Request.withFile(Request.new("POST", "/issues/x/attachments", ""), "file", "notes.txt", "text/plain", "hello");
+  issues.attach(t.onIssue(t.as(req, sid), id))
+}
+
+fn t.close(sid: Text, id: Int): Response / {Db, Events, Log} {
+  issues.close(t.onIssue(t.as(Request.new("POST", "/issues/x/close", ""), sid), id))
+}
+
+fn t.comment(sid: Text, id: Int, body: Text): Response / {Clock, Db, Events, Log} {
+  issues.comment(t.onIssue(t.as(Request.new("POST", "/issues/x/comments", body), sid), id))
+}
+
+fn t.int(res: Response, key: Text): Int {
+  Option.withDefault(Option.andThen(Json.get(t.json(res), key), Json.int), -1)
+}
+
+fn t.isNull(res: Response, key: Text): Bool {
+  Option.map(Json.get(t.json(res), key), Json.isNull) == Some(true)
+}
+
+fn t.issueIds(res: Response): List<Int> {
+  let items = Option.withDefault(Json.list(t.json(res)), []);
+  List.map(items, fn(j: Json) => Option.withDefault(Option.andThen(Json.get(j, "id"), Json.int), -1))
+}
+
+fn t.json(res: Response): Json {
+  Option.withDefault(Json.parse(Response.body(res)), Json.from(0))
+}
+
+fn t.login(email: Text, password: Text): Response / {Db, Log, Random} {
+  users.login(t.post("/login", "{\"email\":\"" ++ email ++ "\",\"password\":\"" ++ password ++ "\"}"))
+}
+
+fn t.newIssue(sid: Text, title: Text): Response / {Clock, Db, Events, Log} {
+  issues.create(t.as(t.post("/issues", "{\"title\":\"" ++ title ++ "\",\"body\":\"details\"}"), sid))
+}
+
+fn t.newIssueWith(sid: Text, json: Text): Response / {Clock, Db, Events, Log} {
+  issues.create(t.as(t.post("/issues", json), sid))
+}
+
+fn t.onIssue(req: Request, id: Int): Request {
+  Request.withParam(req, "id", Int.toText(id))
+}
+
+fn t.post(path: Text, body: Text): Request {
+  Request.withHeader(Request.new("POST", path, body), "content-type", "application/json")
+}
+
+fn t.session(email: Text, name: Text): Text / {Db, Log, Random} {
+  t.signup(email, name, "password123");
+  t.sid(t.login(email, "password123"))
+}
+
+fn t.sid(res: Response): Text {
+  let cookie = Option.withDefault(Response.header(res, "set-cookie"), "");
+  let first = Option.withDefault(List.get(Text.split(cookie, ";"), 0), "");
+  if Text.startsWith(first, "sid=") {
+    Option.withDefault(List.get(Text.split(first, "="), 1), "")
+  } else {
+    ""
+  }
+}
+
+fn t.signup(email: Text, name: Text, password: Text): Response / {Db, Log, Random} {
+  users.signup(t.post("/signup", t.signupBody(email, name, password)))
+}
+
+fn t.signupBody(email: Text, name: Text, password: Text): Text {
+  "{\"email\":\"" ++ email ++ "\",\"name\":\"" ++ name ++ "\",\"password\":\"" ++ password ++ "\"}"
+}
+
+fn t.text(res: Response, key: Text): Text {
+  Option.withDefault(json.field(t.json(res), key), "")
+}
+
+test unassignIssue {
+  let ada = t.session("ada@example.com", "Ada");
+  t.newIssue(ada, "one");
+  t.assign(ada, 1, "{\"assignee\":\"1\"}");
+  let res = t.assign(ada, 1, "{\"assignee\":null}");
+  Response.status(res) == 200 && t.isNull(res, "assignee") && Option.andThen(Table.get(issueRows, 1), fn(i: Issue) => i.assignee) == None
+}
+
+test unknownFileIs404 {
+  Response.status(files.get("0000")) == 404
+}
+
+table userRows: Table<Int, User>
+
+fn users.login(req: Request): Response / {Db, Log, Random} {
+  let body = Request.json(req);
+  let email = Option.withDefault(Option.andThen(body, fn(j: Json) => json.field(j, "email")), "");
+  let password = Option.withDefault(Option.andThen(body, fn(j: Json) => json.field(j, "password")), "");
+  let found = match Table.get(emailIndex, Text.lower(Text.trim(email))) {
+    None => None,
+    Some(id) => Table.get(userRows, id),
+  };
+  match found {
+    Some(u) => if auth.hashPassword(u.salt, password) == u.passwordHash {
+      let sid = auth.token();
+      Table.put(sessions, sid, Session { user: u.id });
+      Log.info("login: user " ++ Int.toText(u.id) ++ " signed in");
+      Response.withCookie(Response.json(200, PublicUser { id: u.id, name: u.name }), "sid", sid)
+    } else {
+      Log.info("login failed: wrong password for user " ++ Int.toText(u.id));
+      Response.unauthorized("wrong email or password")
+    },
+    None => {
+      Log.info("login failed: unknown email");
+      Response.unauthorized("wrong email or password")
+    },
+  }
+}
+
+fn users.logout(req: Request): Response / {Db, Log} {
+  match Request.cookie(req, "sid") {
+    Some(sid) => {
+      match Table.get(sessions, sid) {
+        Some(s) => Log.info("logout: user " ++ Int.toText(s.user)),
+        None => (),
+      };
+      Table.delete(sessions, sid)
+    },
+    None => (),
+  };
+  Response.expireCookie(Response.noContent(), "sid")
+}
+
+fn users.me(req: Request): Response @Personal / {Db} {
+  match auth.user(req) {
+    None => Response.unauthorized("sign in first"),
+    Some(u) => Response.json(200, Me { email: u.email, id: u.id, name: u.name }),
+  }
+}
+
+fn users.profile(id: Text): Option<PublicUser> / {Db} {
+  match Text.toInt(id) {
+    None => None,
+    Some(n) => Option.map(Table.get(userRows, n), fn(u: User) => PublicUser { id: u.id, name: u.name }),
+  }
+}
+
+fn users.signup(req: Request): Response / {Db, Log, Random} {
+  match Request.json(req) {
+    None => Response.badRequest("send JSON with email, name and password"),
+    Some(j) => {
+      let email = Text.trim(Option.withDefault(json.field(j, "email"), ""));
+      let name = Text.trim(Option.withDefault(json.field(j, "name"), ""));
+      let password = Option.withDefault(json.field(j, "password"), "");
+      if email == "" || name == "" || password == "" {
+        Response.badRequest("email, name and password are required")
+      } else if !Text.contains(email, "@") {
+        Response.badRequest("that is not an email address")
+      } else if Text.length(password) < 8 {
+        Response.badRequest("the password needs at least 8 characters")
+      } else {
+        let id = ids.next("users");
+        if Table.insert(emailIndex, Text.lower(email), id) {
+          let salt = auth.token();
+          Table.put(userRows, id, User { email: email, id: id, name: name, passwordHash: auth.hashPassword(salt, password), salt: salt });
+          Log.info("signup: created user " ++ Int.toText(id));
+          Response.json(201, PublicUser { id: id, name: name })
+        } else {
+          Log.info("signup refused: email already registered");
+          Response.conflict("that email is already registered")
+        }
+      }
+    },
+  }
+}

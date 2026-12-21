@@ -1,0 +1,127 @@
+[
+  {
+    "code": 0,
+    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  shadow edit app.shd                                   add definitions to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   map a route (live at the next promote)\n  shadow promote                                        promote main to dev\n  shadow serve                                          serve dev on http://localhost:8080\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #c39d8d1a08  #e2b336b7aa -> #7390cde14a\n  + greet  #c1ec180f44\n  + api.hello  #ec9a14b5c6\n  + api.createUser  #6518abd86c\n  + api.getUser  #fd1e596daf\n  + api.countUsers  #a96753ff99\n  + greetsByName  #35ed8f7ef1\n  + createThenGet  #c96b60cb4d\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "created prod: grants {Db, Log}, 2 route(s)\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  routes: +GET /hello/:name, +POST /users/:id\npromoted: prod now serves #7390cde14a (pointer swap in 52 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  1 entry; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments: none\npinned in <work>\\.shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_b234d15421e9c41f083a32f65a4c79a3\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "trust entry 1 (env) is in the log\n",
+    "stderr": "prod already serves #7390cde14a. Signing this also approves that version as it is; every change after it needs approval.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "trust root sh1_b234d15421e9c41f083a32f65a4c79a3  (DEVELOPMENT: software human keys, no presence check)\n  2 entries; threshold 1 human(s); touch required\n  keys:\n    human:morgan         human ssh-ed25519 (software)  SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w\n  hub: none named (clients pin the key their store reports)\n  strict environments:\n    prod: approve always, 1 human(s), rollback by anyone\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 1  ns #7390cde14a  signed by SHA256:HgkDkznJM5M0avOSJF5Yv7TOqmWAstaeH9O/zzxdCAM (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "patch #f1104f1939  #7390cde14a -> #595d072d4a\n  ~ api.createUser  #6518abd86c -> #512c1d3f80\n  ↻ createThenGet  #c96b60cb4d -> #a33d2b2934  (dependency changed)\n",
+    "stderr": ""
+  },
+  {
+    "code": 3,
+    "stdout": "prod needs 1 human approval(s) for this change (grants widen: +Email). Request req_31f3331921319efa is waiting.\n\nA person approves it on their own device, with their security key or passkey:\n  shadow approve req_31f3331921319efa --env prod\n  or open http://localhost:55686/approve/prod/req_31f3331921319efa#k=33Qh2xxdfVslH5HTQWhMyokyQNKtbEz6\nThen run the same command again to finish.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1\n    grants widen: +Email\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: the same shadow env set command\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1, approved by human:morgan\n    grants widen: +Email\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "updated prod: grants {Db, Log, Email}\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  needs approval by 1 person(s): effects widen: POST /users/:id +{Email}\n",
+    "stderr": ""
+  },
+  {
+    "code": 3,
+    "stdout": "prod needs 1 human approval(s) for this change (effects widen: POST /users/:id +{Email}). Request req_fc91b90de09dbb92 is waiting.\n\nA person approves it on their own device, with their security key or passkey:\n  shadow approve req_fc91b90de09dbb92 --env prod\n  or open http://localhost:55686/approve/prod/req_fc91b90de09dbb92#k=M7zWzmIUNOwHpnVxBaj9mmEtwAZWxgLR\nThen run the same command again to finish.\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "PROMOTE prod: #7390cde14a -> #595d072d4a   request req_fc91b90de09dbb92\nneeds 1 human approval(s)\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Email}  (now {Db, Email, Log})\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Email}\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:12.069Z. Finish with: shadow promote prod\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  needs approval by 1 person(s): effects widen: POST /users/:id +{Email}\n  approved by human:morgan (SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w)\npromoted: prod now serves #595d072d4a (pointer swap in 33 ms incl. evidence)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 3  ns #595d072d4a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #512c1d3f80\n  rollback window: #7390cde14a\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "rolled back prod to #7390cde14a in 32.0 ms\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "prod  seq 4  ns #7390cde14a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  strict: approve always, 1 human(s), rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "(nothing waiting)\n",
+    "stderr": ""
+  },
+  {
+    "code": 1,
+    "stdout": "",
+    "stderr": "error[S0504]: no pending request nope for prod\n\nFor more information about this error, try `shadow explain S0504`.\n"
+  },
+  {
+    "code": 0,
+    "stdout": "#f1104f1939  2026-12-19T16:28:09.835Z  agent:bot  welcome email  (2 ops)\n#c39d8d1a08  2026-12-19T16:28:07.764Z  human:local  edit app.shd  (7 ops)\n#e7eaed4149  2026-12-19T16:28:07.486Z  human:local  add library std: shadowlang/std 0.1.0  (76 ops)\n",
+    "stderr": ""
+  },
+  {
+    "code": 0,
+    "stdout": "✓ createThenGet  (cached)\n✓ greetsByName  (cached)\n",
+    "stderr": ""
+  }
+]

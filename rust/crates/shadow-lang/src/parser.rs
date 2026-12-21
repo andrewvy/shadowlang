@@ -1,0 +1,1995 @@
+//! The parser. Every error it
+//! reports, with its spans, labels and fixes, is pinned by the corpus;
+//! `tests/it/parse.rs` checks that over real and mutated programs.
+
+use crate::lexer::{DocLine, MARKUP_VOID, PResult, T, Tok, check_delimiters, lex_with_docs, perr};
+use crate::surface::*;
+use serde_json::{Map, json};
+use shadow_core::error::{Applicability, DiagParts, Edit, Help, JsNum, Label, Pos, ShadowError, Span};
+
+const KEYWORDS: [&str; 9] = ["fn", "type", "test", "let", "if", "else", "match", "true", "false"];
+
+fn bin_prec(op: &str) -> Option<u32> {
+    Some(match op {
+        // `x |> f(a)` binds loosest: `a + b |> f` is `f(a + b)`.
+        "|>" => 1,
+        "||" => 2,
+        "&&" => 3,
+        "==" | "!=" => 4,
+        "<" | "<=" | ">" | ">=" => 5,
+        "++" | "+" | "-" => 6,
+        "*" | "/" | "%" => 7,
+        _ => return None,
+    })
+}
+
+/// Forms that models often write from other languages, with the Shadowlang form (S0102).
+fn foreign_hint(w: &str) -> Option<&'static str> {
+    const FN: &str = "use `fn name(x: Int): Int { ... }`";
+    const NONE: &str = "use `None` with an `Option<T>` type";
+    const RAISE: &str = "return an error value instead; there are no exceptions";
+    const LOOP: &str = "there are no loops; use `List.map`, `List.filter`, `List.fold` or recursion";
+    const TRAIT: &str = "declare shared behavior with `trait Name<a> { fn method(x: a): Text }` and `impl Name<MyType> { ... }`";
+    const IMPORT: &str = "imports are written `use ui.{page, notice}` (or `use std.List`), at the top of the file";
+    const ASYNC: &str = "effects go in the signature instead, as in `fn get(url: Text): Text / {Http}`";
+    Some(match w {
+        "function" | "def" | "func" => FN,
+        "const" => "use `let x = ...;` inside a block",
+        "var" => "use `let x = ...;` (bindings are immutable)",
+        "return" => "the last expression of a block is its value; drop `return`",
+        "null" | "nil" | "undefined" => NONE,
+        "throw" | "raise" => RAISE,
+        "try" => "there are no exceptions; return a `Result<T, E>` and use `?` to pass errors up, or `match` on it",
+        "while" | "for" | "loop" => LOOP,
+        "class" => "declare data with `type Name = { field: Type }` and behavior with `fn`",
+        "struct" => "declare a record with `type Name = { field: Type }`",
+        "interface" | "protocol" => TRAIT,
+        "enum" => "declare a variant type with `type Name = A | B(Int)`",
+        "import" | "use" | "from" => IMPORT,
+        "switch" => "use `match value { Pattern => result, _ => other }`",
+        "async" | "await" => ASYNC,
+        _ => return None,
+    })
+}
+
+/// Words from other languages that have an exact Shadowlang replacement.
+fn foreign_word(w: &str) -> Option<&'static str> {
+    Some(match w {
+        "and" => "&&",
+        "or" => "||",
+        "elif" | "elsif" => "else if",
+        _ => return None,
+    })
+}
+
+/// Events markup can listen to, and what the value in `on:x={...}` is.
+pub const MARKUP_EVENTS: [(&str, &str); 11] = [
+    ("click", "msg"),
+    ("dblclick", "msg"),
+    ("focus", "msg"),
+    ("blur", "msg"),
+    ("mouseenter", "msg"),
+    ("mouseleave", "msg"),
+    ("input", "text"),
+    ("change", "text"),
+    ("keydown", "text"),
+    ("keyup", "text"),
+    ("submit", "form"),
+];
+
+/// Elements markup cannot build, with why (kept in step with the runtime's html module).
+fn markup_blocked(tag: &str) -> Option<&'static str> {
+    const PLUGIN: &str = "plugins can run code";
+    const FRAME: &str = "use <iframe> instead";
+    const ANIM: &str = "SVG animation can rewrite links into scripts";
+    const HANDLER: &str = "SVG handlers run script";
+    Some(match tag {
+        "script" => {
+            "pages cannot carry their own scripts: the page's Content-Security-Policy runs only the live script; use the live attributes (`<form live>`, `live-src`) for behaviour"
+        }
+        "base" => "<base> changes where every link on the page goes",
+        "object" | "embed" | "applet" => PLUGIN,
+        "frame" | "frameset" => FRAME,
+        "animate" | "set" => ANIM,
+        "handler" | "listener" => HANDLER,
+        "foreignobject" => "it can hold HTML outside the checks",
+        _ => return None,
+    })
+}
+
+fn markup_blocked_attr(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    if n.starts_with("on") {
+        return Some("event handler attributes run script, which the page's Content-Security-Policy blocks; use `<form live>` or `live-src` instead");
+    }
+    Some(match n.as_str() {
+        "srcdoc" => "srcdoc holds a whole HTML document outside the checks",
+        "live-on" | "live-app" => "set by Live.app: events are written `on:click={msg}`",
+        "http-equiv" => "http-equiv can redirect the page or change its security headers",
+        _ => return None,
+    })
+}
+
+fn describe(t: &Tok) -> String {
+    match t.t {
+        T::Eof => "the end of the input".into(),
+        T::Text => format!("`\"{}\"`", t.v),
+        T::RawText => "raw text".into(),
+        T::TextStart => format!("`\"{}${{`", t.v),
+        T::TextMid | T::TextEnd => "`}` and the rest of the text".into(),
+        T::Int => format!("`{}`", JsNum(t.num)),
+        _ => format!("`{}`", t.v),
+    }
+}
+
+fn starts_upper(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
+
+/// First letter lowercased, as `name[0].toLowerCase() + name.slice(1)` does.
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+pub struct Parser {
+    toks: Vec<Tok>,
+    i: usize,
+    doc_lines: Vec<DocLine>,
+    /// Places a `///` block may document: the index of the first token, and what it is.
+    anchors: Vec<(usize, DocTarget)>,
+    /// Members (fields, variants, operations) of the declaration being parsed: token index and name.
+    members: Vec<(usize, String)>,
+    /// Where each parameter of the last parameter list starts, for `///` above a parameter.
+    param_starts: Vec<(usize, String)>,
+    /// The file's `use` lines, one entry per name they bring in.
+    imports: Vec<Import>,
+    /// The declarations marked `pub`.
+    public: Vec<String>,
+}
+
+impl Parser {
+    pub fn new(src: &str) -> PResult<Parser> {
+        let (toks, doc_lines) = lex_with_docs(src)?;
+        check_delimiters(&toks)?;
+        Ok(Parser { toks, i: 0, doc_lines, anchors: Vec::new(), members: Vec::new(), param_starts: Vec::new(), imports: Vec::new(), public: Vec::new() })
+    }
+
+    fn peek(&self, o: usize) -> &Tok {
+        &self.toks[(self.i + o).min(self.toks.len() - 1)]
+    }
+    fn p(&self) -> &Tok {
+        self.peek(0)
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.toks[self.i.min(self.toks.len() - 1)].clone();
+        self.i += 1;
+        t
+    }
+    /// Where the last consumed token ends: the place to insert a missing `;` or `:`.
+    fn last_end(&self) -> Pos {
+        self.toks[self.i.saturating_sub(1).min(self.toks.len() - 1)].end
+    }
+    fn is_sym(&self, v: &str) -> bool {
+        self.p().is_sym(v)
+    }
+    fn is_sym_at(&self, v: &str, o: usize) -> bool {
+        self.peek(o).is_sym(v)
+    }
+    fn is_kw(&self, v: &str) -> bool {
+        self.p().is_ident(v)
+    }
+    fn fail_with<X>(&self, t: &Tok, message: impl Into<String>, parts: DiagParts, detail: Map<String, serde_json::Value>) -> PResult<X> {
+        let mut full = DiagParts { id: Some("S0100".into()), span: Some(t.span()), ..Default::default() };
+        if parts.id.is_some() {
+            full.id = parts.id;
+        }
+        if parts.span.is_some() {
+            full.span = parts.span;
+        }
+        full.label = parts.label;
+        full.labels = parts.labels;
+        full.notes = parts.notes;
+        full.help = parts.help;
+        Err(Box::new(ShadowError::new("parse", message, Some(t.pos), detail, full)))
+    }
+    fn fail<X>(&self, t: &Tok, message: impl Into<String>, parts: DiagParts) -> PResult<X> {
+        self.fail_with(t, message, parts, Map::new())
+    }
+
+    /// `what` names the construct being parsed, for the label: "after the parameters".
+    fn expect_sym(&mut self, v: &str, what: Option<&str>) -> PResult<()> {
+        let t = self.p().clone();
+        if t.t == T::Sym && t.v == v {
+            self.next();
+            return Ok(());
+        }
+        // Arrows from other languages, where the fix is exact.
+        if (v == "=>" && t.v == "->") || (v == ":" && t.v == "->") || (v == "->" && t.v == "=>") {
+            let why = if v == ":" {
+                "a return type follows `:`"
+            } else if v == "=>" {
+                "match arms and lambdas use `=>`"
+            } else {
+                "function types use `->`"
+            };
+            // `fn f(n: Int) -> Int` becomes `fn f(n: Int): Int`, without the space before the arrow.
+            let span = if v == ":" && self.last_end().line == t.pos.line { Span::new(self.last_end(), t.end) } else { t.span() };
+            return self.fail(
+                &t,
+                format!("expected `{v}`, found `{}`", t.v),
+                DiagParts::default().id("S0102").label(format!("use `{v}` here")).note(why).help(vec![Help::fix(
+                    format!("replace `{}` with `{v}`", t.v),
+                    vec![Edit { span, text: v.into() }],
+                    Applicability::Machine,
+                )]),
+            );
+        }
+        let separator = matches!(v, ";" | "," | ":" | "=");
+        let what = what.map(|w| format!(" {w}")).unwrap_or_default();
+        let help = if separator {
+            vec![Help::fix(format!("add `{v}`"), vec![Edit { span: Span::at(self.last_end()), text: v.into() }], Applicability::Maybe)]
+        } else {
+            vec![]
+        };
+        self.fail(
+            &t,
+            format!("expected `{v}`{what}, found {}", describe(&t)),
+            DiagParts::default().label(if t.t == T::Eof { format!("expected `{v}`") } else { "unexpected here".into() }).help(help),
+        )
+    }
+    fn expect_kw(&mut self, v: &str) -> PResult<()> {
+        let t = self.next();
+        if t.t != T::Ident || t.v != v {
+            return self.fail(&t, format!("expected `{v}`, found {}", describe(&t)), DiagParts::default());
+        }
+        Ok(())
+    }
+    fn ident(&mut self, what: &str) -> PResult<String> {
+        let t = self.p().clone();
+        if t.t != T::Ident || KEYWORDS.contains(&t.v.as_str()) {
+            let label = if t.t == T::Ident { format!("`{}` is a keyword", t.v) } else { format!("expected {what}") };
+            return self.fail(&t, format!("expected {what}, found {}", describe(&t)), DiagParts::default().label(label));
+        }
+        self.next();
+        Ok(t.v)
+    }
+    /// A record field's name. Keywords are allowed (`{ type: Text }`, `k.type`): where a field
+    /// name goes, nothing else can, so the parse stays unambiguous (WebAuthn and many JSON
+    /// formats have a field named `type`).
+    fn field_name(&mut self) -> PResult<String> {
+        let t = self.p().clone();
+        if t.t != T::Ident {
+            return self.fail(&t, format!("expected a field name, found {}", describe(&t)), DiagParts::default().label("expected a field name"));
+        }
+        self.next();
+        Ok(t.v)
+    }
+    /// a.b.c
+    fn dotted_name(&mut self, what: &str) -> PResult<String> {
+        let mut n = self.ident(what)?;
+        while self.is_sym(".") && self.peek(1).t == T::Ident {
+            self.next();
+            n.push('.');
+            n.push_str(&self.ident(what)?);
+        }
+        Ok(n)
+    }
+
+    fn foreign<X>(&self, t: &Tok) -> PResult<X> {
+        let hint = foreign_hint(&t.v).unwrap_or("");
+        // `return x` has an exact fix: drop the keyword.
+        let next = self.toks.get(self.i + 1);
+        let edits = match next {
+            Some(n) if t.v == "return" && n.t != T::Eof => Some(vec![Edit { span: Span::new(t.pos, n.pos), text: String::new() }]),
+            _ => None,
+        };
+        let applicability = edits.as_ref().map(|_| Applicability::Machine);
+        let mut detail = Map::new();
+        detail.insert("hint".into(), json!(hint));
+        self.fail_with(
+            t,
+            format!("`{}` is not Shadowlang", t.v),
+            DiagParts::default().id("S0102").label("not a keyword here").help(vec![Help { message: hint.into(), edits, applicability }]),
+            detail,
+        )
+    }
+
+    pub fn expect_end(&self) -> PResult<()> {
+        let t = self.p();
+        if t.t != T::Eof {
+            return self.fail(t, format!("unexpected {}", describe(t)), DiagParts::default().label("expected the end of the input"));
+        }
+        Ok(())
+    }
+
+    pub fn program(&mut self) -> PResult<Vec<Decl>> {
+        let mut decls = Vec::new();
+        while self.p().t != T::Eof {
+            let at = self.i;
+            // `doc List`: a page for a namespace, made only of the `///` lines above it.
+            if self.is_kw("doc") && self.peek(1).t == T::Ident {
+                self.next();
+                let name = self.dotted_name("a namespace name")?;
+                self.anchors.push((at, DocTarget::Page { name }));
+                if self.is_sym(";") {
+                    self.next();
+                }
+                continue;
+            }
+            if self.is_kw("use") && self.peek(1).t == T::Ident && !KEYWORDS.contains(&self.peek(1).v.as_str()) {
+                if !decls.is_empty() {
+                    let t = self.p().clone();
+                    return self.fail(
+                        &t,
+                        "imports go at the top of the file",
+                        DiagParts::default().id("S0911").label("after a definition").help(vec![Help::msg("move this `use` line above the first definition")]),
+                    );
+                }
+                self.use_decl()?;
+                continue;
+            }
+            self.members.clear();
+            // `pub fn ...`: a library exports it. Kept beside the code, never in its hash.
+            let public = self.is_kw("pub") && self.peek(1).t == T::Ident;
+            let pub_tok = self.p().clone();
+            if public {
+                self.next();
+                if self.is_kw("test") {
+                    return self.fail(
+                        &pub_tok,
+                        "a test cannot be `pub`",
+                        DiagParts::default().id("S0105").label("tests are never exported").help(vec![Help::msg("remove `pub`")]),
+                    );
+                }
+            }
+            let d = self.decl()?;
+            let name = d.name().to_string();
+            if public {
+                if matches!(d, Decl::Impl { named: false, .. }) {
+                    return self.fail(
+                        &pub_tok,
+                        "an impl without a name cannot be `pub`",
+                        DiagParts::default()
+                            .id("S0105")
+                            .label("always exported with its library")
+                            .help(vec![Help::msg("remove `pub`: every codebase that pins the library gets the impl")]),
+                    );
+                }
+                self.public.push(name.clone());
+            }
+            self.anchors.push((at, DocTarget::Def { name: name.clone() }));
+            for (i, m) in std::mem::take(&mut self.members) {
+                self.anchors.push((i, DocTarget::Member { name: name.clone(), member: m }));
+            }
+            decls.push(d);
+        }
+        Ok(decls)
+    }
+
+    /// `use ui.{page, notice as note}`, `use std.List`, `use ui.button as uiButton`.
+    fn use_decl(&mut self) -> PResult<()> {
+        let kw = self.next();
+        let base = self.dotted_name("a name to import")?;
+        if self.is_sym(".") && self.is_sym_at("{", 1) {
+            self.next();
+            self.next();
+            let mut any = false;
+            while !self.is_sym("}") {
+                let pos = self.p().pos;
+                let n = self.dotted_name("a name to import")?;
+                let short = self.import_as(&n)?;
+                self.imports.push(Import { short, full: format!("{base}.{n}"), pos });
+                any = true;
+                if !self.is_sym(",") {
+                    break;
+                }
+                self.next();
+            }
+            self.expect_sym("}", Some("to close the list of imported names"))?;
+            if !any {
+                return self.fail(
+                    &kw,
+                    "this `use` line imports nothing",
+                    DiagParts::default().id("S0911").label("empty list").help(vec![Help::msg("list the names to import, as in `use ui.{page, notice}`")]),
+                );
+            }
+        } else {
+            let explicit = self.is_kw("as");
+            let short = self.import_as(&base)?;
+            if !base.contains('.') && !explicit {
+                return self.fail(
+                    &kw,
+                    format!("`use {base}` imports nothing: its names are already written `{base}.name`"),
+                    DiagParts::default()
+                        .id("S0911")
+                        .label("nothing to import")
+                        .help(vec![Help::msg(format!("import names from it, as in `use {base}.{{name}}`, or a part of it, as in `use {base}.Part`"))]),
+                );
+            }
+            self.imports.push(Import { short, full: base, pos: kw.pos });
+        }
+        if self.is_sym(";") {
+            self.next();
+        }
+        Ok(())
+    }
+
+    /// The short name an import is written as: `as x` when present, else the name's last segment.
+    fn import_as(&mut self, full: &str) -> PResult<String> {
+        if self.is_kw("as") {
+            self.next();
+            return self.ident("the name to import it as");
+        }
+        Ok(full.rsplit('.').next().unwrap_or(full).to_string())
+    }
+
+    /// The declarations marked `pub`. Call after [`Parser::program`].
+    pub fn public(&self) -> Vec<String> {
+        self.public.clone()
+    }
+
+    /// The names the file's `use` lines bring in. Call after [`Parser::program`].
+    pub fn imports(&self) -> Vec<Import> {
+        self.imports.clone()
+    }
+
+    /// The `///` blocks, each attached to the declaration, member or page right below it.
+    /// Call after [`Parser::program`].
+    pub fn docs(&self) -> PResult<Vec<SourceDoc>> {
+        let mut out: Vec<SourceDoc> = Vec::new();
+        let mut k = 0;
+        while k < self.doc_lines.len() {
+            // A block is consecutive `///` lines with no token between them.
+            let first = &self.doc_lines[k];
+            let mut lines = vec![first.text.clone()];
+            let mut last = first.pos;
+            let mut j = k + 1;
+            while j < self.doc_lines.len() && self.doc_lines[j].pos.line == last.line + 1 && !self.token_between(last, self.doc_lines[j].pos) {
+                last = self.doc_lines[j].pos;
+                lines.push(self.doc_lines[j].text.clone());
+                j += 1;
+            }
+            let mut next = self.first_after(last).min(self.toks.len() - 1);
+            // A variant's doc sits above its `|`.
+            if self.toks[next].is_sym("|") {
+                next += 1;
+            }
+            let target = self.anchors.iter().find(|(i, _)| *i == next).map(|(_, t)| t.clone());
+            let Some(target) = target else {
+                let end = Pos::new(last.line, last.col + 3);
+                return Err(perr(
+                    "this doc comment documents nothing",
+                    first.pos,
+                    DiagParts::default()
+                        .id("S1001")
+                        .span(Span::new(first.pos, end))
+                        .label("`///` must sit right above a declaration, a field, a variant, a function's parameter or `doc Name`")
+                        .help(vec![Help::msg("use `//` for a note that is not documentation")]),
+                ));
+            };
+            let text = lines.join("\n");
+            match out.last_mut() {
+                Some(prev) if prev.target == target => {
+                    prev.text.push_str("\n\n");
+                    prev.text.push_str(&text);
+                }
+                _ => out.push(SourceDoc { target, text, pos: first.pos }),
+            }
+            k = j;
+        }
+        Ok(out)
+    }
+
+    /// The index of the first token that starts after `a` (tokens are in source order).
+    fn first_after(&self, a: Pos) -> usize {
+        self.toks.partition_point(|t| (t.pos.line, t.pos.col) <= (a.line, a.col))
+    }
+
+    fn token_between(&self, a: Pos, b: Pos) -> bool {
+        self.toks.get(self.first_after(a)).is_some_and(|t| (t.pos.line, t.pos.col) < (b.line, b.col))
+    }
+
+    fn decl(&mut self) -> PResult<Decl> {
+        let t = self.p().clone();
+        if t.t == T::Ident && foreign_hint(&t.v).is_some() {
+            return self.foreign(&t);
+        }
+        if self.is_kw("fn") {
+            self.next();
+            let name = self.dotted_name("a function name")?;
+            let tparams = self.tparams_opt()?;
+            self.expect_sym("(", Some("after the function name"))?;
+            let params = self.params()?;
+            // A function's parameters are its members for docs: `///` above `name: Type`.
+            let starts = std::mem::take(&mut self.param_starts);
+            self.members.extend(starts);
+            if self.is_sym("{") {
+                let after = self.p().clone();
+                return self.fail(
+                    &after,
+                    "missing return type",
+                    DiagParts::default()
+                        .id("S0105")
+                        .label("expected `:` and a return type before the body")
+                        .note("top-level functions declare their full signature, as in `fn name(x: Int): Text { ... }`")
+                        .help(vec![Help::fix(
+                            "add the return type; `Unit` if it returns nothing useful",
+                            vec![Edit { span: Span::at(self.last_end()), text: ": Unit".into() }],
+                            Applicability::Maybe,
+                        )]),
+                );
+            }
+            self.expect_sym(":", Some("before the return type"))?;
+            let ret = self.ty()?;
+            let eff_start = self.p().pos;
+            let has_effects = self.is_sym("/");
+            let effects = self.effects_opt()?;
+            let eff_span = has_effects.then(|| Span::new(eff_start, self.last_end()));
+            let body = self.block()?;
+            return Ok(Decl::Fn { name, params, ret, effects, body, pos: t.pos, eff_span, tparams: (!tparams.is_empty()).then_some(tparams) });
+        }
+        if self.is_kw("test") {
+            self.next();
+            let name = self.dotted_name("a test name")?;
+            let body = self.block()?;
+            return Ok(Decl::Test { name, body, pos: t.pos });
+        }
+        // `origin stripe = "https://api.stripe.com"`: where Http.fetch may connect.
+        // The name may be dotted, like every other definition's: `origin hub.site = "http://.."`.
+        let mut at = 2;
+        while self.peek(1).t == T::Ident && self.is_sym_at(".", at) && self.peek(at + 1).t == T::Ident {
+            at += 2;
+        }
+        if self.is_kw("origin") && self.peek(1).t == T::Ident && self.is_sym_at("=", at) {
+            self.next();
+            let name = self.dotted_name("an origin name")?;
+            self.expect_sym("=", Some("after the origin name"))?;
+            let u = self.p().clone();
+            if u.t != T::Text {
+                return self.fail(
+                    &u,
+                    "an origin is a URL in quotes",
+                    DiagParts::default().id("S0105").label("write `origin api = \"https://api.example.com\"`"),
+                );
+            }
+            self.next();
+            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: Some(u.v), asset: None, pos: t.pos });
+        }
+        // `asset logo = "ui/logo.png"`: a file kept in the code store by its hash.
+        if self.is_kw("asset") && self.peek(1).t == T::Ident && self.is_sym_at("=", at) {
+            self.next();
+            let name = self.dotted_name("an asset name")?;
+            self.expect_sym("=", Some("after the asset name"))?;
+            let u = self.p().clone();
+            if u.t != T::Text {
+                return self.fail(&u, "an asset is a file path in quotes", DiagParts::default().id("S0105").label("write `asset logo = \"ui/logo.png\"`"));
+            }
+            self.next();
+            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: Some(u.v), pos: t.pos });
+        }
+        let opaque = self.is_kw("opaque") && self.peek(1).is_ident("type");
+        if opaque {
+            self.next();
+        }
+        if self.is_kw("type") {
+            self.next();
+            let name = self.dotted_name("a type name")?;
+            let tps = self.tparams_opt()?;
+            for tp in &tps {
+                if !tp.bounds.is_empty() {
+                    let at = self.p().clone();
+                    return self.fail(
+                        &at,
+                        "type parameters of a type declaration take no bounds",
+                        DiagParts::default().id("S0105").label(format!("remove `: {}`", tp.bounds.join(" + "))),
+                    );
+                }
+            }
+            let params = (!tps.is_empty()).then(|| tps.iter().map(|tp| tp.name.clone()).collect());
+            self.expect_sym("=", Some("after the type name"))?;
+            if self.is_sym("{") {
+                self.next();
+                let mut fields = Vec::new();
+                while !self.is_sym("}") {
+                    let at = self.i;
+                    let f = self.field_name()?;
+                    self.members.push((at, f.clone()));
+                    self.expect_sym(":", Some(&format!("after the field name `{f}`")))?;
+                    fields.push((f, self.ty()?));
+                    if !self.is_sym("}") {
+                        self.expect_sym(",", Some("between fields"))?;
+                    }
+                }
+                self.expect_sym("}", None)?;
+                let opaque = self.friends(opaque)?;
+                return Ok(Decl::Type { name, params, record: Some(fields), variants: None, opaque, origin: None, asset: None, pos: t.pos });
+            }
+            let mut variants = Vec::new();
+            if self.is_sym("|") {
+                self.next();
+            }
+            loop {
+                let at = self.i;
+                let c = self.ident("a constructor name")?;
+                self.members.push((at, c.clone()));
+                let mut args = Vec::new();
+                if self.is_sym("(") {
+                    self.next();
+                    while !self.is_sym(")") {
+                        args.push(self.ty()?);
+                        if !self.is_sym(")") {
+                            self.expect_sym(",", Some("between constructor fields"))?;
+                        }
+                    }
+                    self.expect_sym(")", None)?;
+                }
+                variants.push((c, args));
+                if self.is_sym("|") {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            let opaque = self.friends(opaque)?;
+            return Ok(Decl::Type { name, params, record: None, variants: Some(variants), opaque, origin: None, asset: None, pos: t.pos });
+        }
+        if self.is_kw("effect") && self.peek(1).t == T::Ident {
+            self.next();
+            let name = self.dotted_name("an effect name")?;
+            let tps = self.tparams_opt()?;
+            if tps.iter().any(|p| !p.bounds.is_empty()) {
+                let at = self.p().clone();
+                return self.fail(&at, "an effect's type parameters take no bounds", DiagParts::default().id("S0105").label("remove the bound"));
+            }
+            self.expect_sym("{", Some("after the effect name"))?;
+            let mut methods = Vec::new();
+            while !self.is_sym("}") {
+                let mpos = self.p().pos;
+                let at = self.i;
+                self.expect_kw("fn")?;
+                let mname = self.ident("an operation name")?;
+                self.members.push((at, mname.clone()));
+                self.expect_sym("(", Some("after the operation name"))?;
+                let params = self.params()?;
+                self.expect_sym(":", Some("before the return type"))?;
+                let ret = self.ty()?;
+                if self.is_sym("/") {
+                    let at = self.p().clone();
+                    return self.fail(
+                        &at,
+                        "an operation's effect is the effect it belongs to",
+                        DiagParts::default()
+                            .id("S0105")
+                            .label("no `/ {..}` here")
+                            .note("the handler decides what an operation does, including which effects that needs"),
+                    );
+                }
+                methods.push(TraitMethodDecl { name: mname, params, ret, effects: vec![], pos: mpos, body: None });
+                if self.is_sym(";") || self.is_sym(",") {
+                    self.next();
+                }
+            }
+            self.expect_sym("}", None)?;
+            return Ok(Decl::Trait { name, param: String::new(), methods, pos: t.pos, effect: true, params: Some(tps.into_iter().map(|p| p.name).collect()) });
+        }
+        if self.is_kw("trait") && self.peek(1).t == T::Ident {
+            self.next();
+            let name = self.dotted_name("a trait name")?;
+            let tps = self.tparams_opt()?;
+            if tps.len() != 1 || !tps[0].bounds.is_empty() {
+                let at = self.p().clone();
+                return self.fail(
+                    &at,
+                    "a trait takes exactly one type parameter, the type that implements it",
+                    DiagParts::default()
+                        .id("S0105")
+                        .label("expected `<a>`")
+                        .help(vec![Help::msg(format!("write `trait {name}<a> {{ fn method(x: a): Text }}`"))]),
+                );
+            }
+            self.expect_sym("{", Some("after the trait name"))?;
+            let mut methods = Vec::new();
+            while !self.is_sym("}") {
+                let mpos = self.p().pos;
+                let at = self.i;
+                self.expect_kw("fn")?;
+                let mname = self.ident("a method name")?;
+                self.members.push((at, mname.clone()));
+                self.expect_sym("(", Some("after the method name"))?;
+                let params = self.params()?;
+                self.expect_sym(":", Some("before the return type"))?;
+                let ret = self.ty()?;
+                let effects = self.effects_opt()?;
+                methods.push(TraitMethodDecl { name: mname, params, ret, effects, pos: mpos, body: None });
+                if self.is_sym(";") || self.is_sym(",") {
+                    self.next();
+                }
+            }
+            self.expect_sym("}", None)?;
+            return Ok(Decl::Trait { name, param: tps[0].name.clone(), methods, pos: t.pos, effect: false, params: None });
+        }
+        if self.is_kw("impl") && (self.peek(1).t == T::Ident || self.peek(1).is_sym("<")) {
+            self.next();
+            let tparams = self.tparams_opt()?;
+            let mut given: Option<String> = None;
+            let mut tr = self.dotted_name("a trait name")?;
+            if self.is_sym(":") {
+                self.next();
+                given = Some(tr);
+                tr = self.dotted_name("a trait name")?;
+            }
+            self.expect_sym("<", Some("after the trait name"))?;
+            let head = self.ty()?;
+            self.expect_sym(">", Some("after the type"))?;
+            self.expect_sym("{", Some("before the methods"))?;
+            let mut methods = Vec::new();
+            while !self.is_sym("}") {
+                let mpos = self.p().pos;
+                self.expect_kw("fn")?;
+                let mname = self.ident("a method name")?;
+                self.expect_sym("(", Some("after the method name"))?;
+                let params = self.params()?;
+                self.expect_sym(":", Some("before the return type"))?;
+                let ret = self.ty()?;
+                let effects = self.effects_opt()?;
+                let body = self.block()?;
+                methods.push(TraitMethodDecl { name: mname, params, ret, effects, pos: mpos, body: Some(body) });
+            }
+            self.expect_sym("}", None)?;
+            let head_name = match &head {
+                SType::Name { name, .. } => name.clone(),
+                SType::Fn { .. } => "fn".into(),
+            };
+            let named = given.is_some();
+            return Ok(Decl::Impl {
+                name: given.unwrap_or_else(|| format!("{tr}.{head_name}")),
+                named,
+                trait_: tr,
+                head,
+                tparams: (!tparams.is_empty()).then_some(tparams),
+                methods,
+                pos: t.pos,
+            });
+        }
+        // `table` is a keyword only at the start of a definition.
+        if self.is_kw("table") && self.peek(1).t == T::Ident {
+            self.next();
+            let name = self.dotted_name("a table name")?;
+            self.expect_sym(":", Some("after the table name, as in `table links: Table<Text, Link>`"))?;
+            let ty = self.ty()?;
+            let mut from = Vec::new();
+            if self.is_sym("{") {
+                self.next();
+                while !self.is_sym("}") {
+                    let at = self.p().clone();
+                    if !self.is_kw("from") {
+                        return self.fail(
+                            &at,
+                            format!("expected `from` in a table's migration block, found {}", describe(&at)),
+                            DiagParts::default().label("write `from OldRow up oldToNew down newToOld`"),
+                        );
+                    }
+                    self.next();
+                    let fty = self.ty()?;
+                    if !self.is_kw("up") {
+                        let p = self.p().clone();
+                        return self.fail(&p, "expected `up` and the migration function", DiagParts::default().label("write `up oldToNew`"));
+                    }
+                    self.next();
+                    let up = self.dotted_name("the up migration function")?;
+                    let mut down = None;
+                    if self.is_kw("down") {
+                        self.next();
+                        down = Some(self.dotted_name("the down migration function")?);
+                    }
+                    from.push(TableFrom { ty: fty, up, down, pos: at.pos });
+                    if self.is_sym(",") || self.is_sym(";") {
+                        self.next();
+                    }
+                }
+                self.expect_sym("}", None)?;
+            }
+            return Ok(Decl::Table { name, ty, from, pos: t.pos });
+        }
+        if self.is_kw("let") {
+            return self.fail(
+                &t,
+                "`let` is only allowed inside a block",
+                DiagParts::default()
+                    .id("S0106")
+                    .label("top-level definitions are `fn`, `type` or `test`")
+                    .help(vec![Help::msg("make it a function with no parameters: `fn name(): Int { 42 }`")]),
+            );
+        }
+        self.fail(
+            &t,
+            format!("expected `fn`, `type`, `table`, `test`, `trait` or `impl`, found {}", describe(&t)),
+            DiagParts::default().id("S0106").label("expected a definition"),
+        )
+    }
+
+    /// `opaque type T = ... for a, b`: who may see inside.
+    fn friends(&mut self, opaque: bool) -> PResult<Option<Vec<String>>> {
+        if !opaque {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        if self.is_kw("for") {
+            self.next();
+            loop {
+                out.push(self.dotted_name("a definition name")?);
+                if self.is_sym(",") {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `<a, b: Show + Eq, e>` after a function or type name.
+    fn tparams_opt(&mut self) -> PResult<Vec<STParam>> {
+        if !self.is_sym("<") {
+            return Ok(vec![]);
+        }
+        self.next();
+        let mut out = Vec::new();
+        while !self.is_sym(">") {
+            let pos = self.p().pos;
+            let name = self.ident("a type parameter name")?;
+            if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+                let t = self.toks[self.i - 1].clone();
+                let fixed = lower_first(&name);
+                return self.fail(
+                    &t,
+                    format!("type parameter `{name}` must start with a lowercase letter"),
+                    DiagParts::default()
+                        .id("S0105")
+                        .label("capitalized names are types")
+                        .note("type parameters are lowercase, as in `fn first<a>(xs: List<a>): Option<a>`")
+                        .help(vec![Help::fix(
+                            format!("write `{fixed}`"),
+                            vec![Edit { span: Span::new(pos, self.last_end()), text: fixed.clone() }],
+                            Applicability::Maybe,
+                        )]),
+                );
+            }
+            let mut bounds = Vec::new();
+            if self.is_sym(":") {
+                self.next();
+                loop {
+                    bounds.push(self.dotted_name("a trait name")?);
+                    if self.is_sym("+") {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push(STParam { name, bounds, pos });
+            if !self.is_sym(">") {
+                self.expect_sym(",", Some("between type parameters"))?;
+            }
+        }
+        self.expect_sym(">", None)?;
+        Ok(out)
+    }
+
+    fn params(&mut self) -> PResult<Vec<SParam>> {
+        self.param_list(false)
+    }
+
+    /// A lambda's parameters may leave out their types: `fn(x, y) => x + y`.
+    fn param_list(&mut self, lambda: bool) -> PResult<Vec<SParam>> {
+        let mut ps = Vec::new();
+        self.param_starts.clear();
+        while !self.is_sym(")") {
+            let ppos = self.p().pos;
+            if !lambda {
+                self.param_starts.push((self.i, self.p().v.clone()));
+            }
+            let name = self.ident("a parameter name")?;
+            if lambda && (self.is_sym(",") || self.is_sym(")")) {
+                let ty = SType::Name { name: "_".into(), args: vec![], pos: ppos, end: None, label: None };
+                ps.push(SParam { name, inferred: true, ty, pos: Some(ppos) });
+                if !self.is_sym(")") {
+                    self.expect_sym(",", Some("between parameters"))?;
+                }
+                continue;
+            }
+            if self.is_sym(",") || self.is_sym(")") || self.p().t == T::Ident {
+                let at = self.p().clone();
+                let start = self.toks[self.i - 1].pos;
+                return self.fail(
+                    &at,
+                    format!("parameter `{name}` needs a type"),
+                    DiagParts::default()
+                        .id("S0105")
+                        .span(Span::new(start, self.last_end()))
+                        .label("missing `: Type`")
+                        .help(vec![Help::msg(format!("write it as `{name}: Type`, for example `{name}: Int`"))]),
+                );
+            }
+            self.expect_sym(":", Some(&format!("after the parameter name `{name}`")))?;
+            let ty = self.ty()?;
+            ps.push(SParam { name, inferred: false, ty, pos: Some(ppos) });
+            if !self.is_sym(")") {
+                self.expect_sym(",", Some("between parameters"))?;
+            }
+        }
+        self.expect_sym(")", None)?;
+        Ok(ps)
+    }
+
+    fn effects_opt(&mut self) -> PResult<Vec<String>> {
+        if !self.is_sym("/") {
+            return Ok(vec![]);
+        }
+        self.next();
+        if self.p().t == T::Ident && !self.is_sym("{") {
+            let t = self.p().clone();
+            return self.fail(
+                &t,
+                "effects are written in braces",
+                DiagParts::default().id("S0105").label("expected `{`").help(vec![Help::fix(
+                    format!("write `/ {{{}}}`", t.v),
+                    vec![Edit { span: t.span(), text: format!("{{{}}}", t.v) }],
+                    Applicability::Machine,
+                )]),
+            );
+        }
+        self.expect_sym("{", Some("after `/`"))?;
+        let mut es = Vec::new();
+        while !self.is_sym("}") {
+            let mut name = self.dotted_name("an effect name")?;
+            if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
+                // `Http<"https://api.stripe.com">`: an origin written out.
+                self.next();
+                let v = self.next().v;
+                name.push_str(&format!("<{}>", serde_json::to_string(&v).unwrap()));
+                self.next();
+            } else if self.is_sym("<") {
+                self.next();
+                let mut args = Vec::new();
+                while !self.is_sym(">") {
+                    args.push(self.ty()?);
+                    if !self.is_sym(">") {
+                        self.expect_sym(",", Some("between type arguments"))?;
+                    }
+                }
+                self.expect_sym(">", None)?;
+                let a: Vec<String> = args.iter().map(s_type_text).collect();
+                name.push_str(&format!("<{}>", a.join(", ")));
+            }
+            es.push(name);
+            if !self.is_sym("}") {
+                self.expect_sym(",", Some("between effects"))?;
+            }
+        }
+        self.expect_sym("}", None)?;
+        Ok(es)
+    }
+
+    pub fn ty(&mut self) -> PResult<SType> {
+        let pos = self.p().pos;
+        if self.is_kw("fn") {
+            self.next();
+            self.expect_sym("(", None)?;
+            let mut params = Vec::new();
+            while !self.is_sym(")") {
+                params.push(self.ty()?);
+                if !self.is_sym(")") {
+                    self.expect_sym(",", None)?;
+                }
+            }
+            self.expect_sym(")", None)?;
+            self.expect_sym("->", Some("in a function type"))?;
+            let ret = self.ty()?;
+            let effects = self.effects_opt()?;
+            return Ok(SType::Fn { params, ret: Box::new(ret), effects, pos, end: Some(self.last_end()) });
+        }
+        let name = self.dotted_name("a type")?;
+        let mut args = Vec::new();
+        if self.is_sym("<") {
+            self.next();
+            while !self.is_sym(">") {
+                args.push(self.ty()?);
+                if !self.is_sym(">") {
+                    self.expect_sym(",", None)?;
+                }
+            }
+            self.expect_sym(">", None)?;
+        }
+        // `Text @Personal`: a sensitivity label.
+        if self.is_sym("@") {
+            self.next();
+            let lt = self.p().clone();
+            let label = self.ident("a label")?;
+            if !["Public", "Personal", "Secret"].contains(&label.as_str()) {
+                let l = label.to_lowercase();
+                let personal = (l.starts_with('p') && (l[1..].starts_with("ii") || l[1..].starts_with("ersonal")))
+                    || l.contains("pd")
+                    || l.contains("private")
+                    || l.contains("user");
+                let secret = ["secret", "key", "token", "pass", "cred"].iter().any(|w| l.contains(w));
+                let close = if personal {
+                    "Personal"
+                } else if secret {
+                    "Secret"
+                } else {
+                    "Personal"
+                };
+                return self.fail(
+                    &lt,
+                    format!("unknown label `@{label}`"),
+                    DiagParts::default().id("S0105").label("labels are `@Public`, `@Personal` and `@Secret`").help(vec![Help::fix(
+                        format!("did you mean `@{close}`?"),
+                        vec![Edit { span: lt.span(), text: close.into() }],
+                        Applicability::Maybe,
+                    )]),
+                );
+            }
+            return Ok(SType::Name { name, args, pos, end: Some(self.last_end()), label: Some(label) });
+        }
+        Ok(SType::Name { name, args, pos, end: Some(self.last_end()), label: None })
+    }
+
+    /// `let { a, b: c } = value;` after `let`.
+    fn let_fields(&mut self, lpos: Pos) -> PResult<SStmt> {
+        self.next();
+        let mut fields = Vec::new();
+        while !self.is_sym("}") {
+            let fpos = self.p().pos;
+            let field = self.ident("a field name")?;
+            let name = if self.is_sym(":") {
+                self.next();
+                self.ident("a binding name")?
+            } else {
+                field.clone()
+            };
+            fields.push((field, name, fpos));
+            if !self.is_sym("}") {
+                self.expect_sym(",", Some("between fields"))?;
+            }
+        }
+        self.next();
+        self.expect_sym("=", Some("after the fields to take"))?;
+        let value = self.expr(1)?;
+        self.expect_sym(";", Some("after the `let` binding"))?;
+        Ok(SStmt::LetFields { fields, value, pos: lpos, end: Some(self.last_end()) })
+    }
+
+    /// `let Some(x) = value else { .. };` after `let`.
+    fn let_else(&mut self, lpos: Pos) -> PResult<SStmt> {
+        let pat = self.pattern()?;
+        self.expect_sym("=", Some("after the pattern"))?;
+        let value = self.expr(1)?;
+        if !self.is_kw("else") {
+            let at = self.p().clone();
+            return self.fail(
+                &at,
+                format!("expected `else` after a `let` with a pattern, found {}", describe(&at)),
+                DiagParts::default()
+                    .id("S0100")
+                    .label("a value may not match the pattern")
+                    .help(vec![Help::msg("say what the block gives when it does not match, as in `let Some(u) = find(id) else { Response.notFound() };`")]),
+            );
+        }
+        self.next();
+        let els = self.block()?;
+        self.expect_sym(";", Some("after the `else` block"))?;
+        Ok(SStmt::LetElse { pat, value, els, pos: lpos, end: Some(self.last_end()) })
+    }
+
+    pub fn block(&mut self) -> PResult<SExpr> {
+        let pos = self.p().pos;
+        self.expect_sym("{", Some("to start a block"))?;
+        let mut stmts = Vec::new();
+        let mut result: Option<Box<SExpr>> = None;
+        while !self.is_sym("}") {
+            let t = self.p().clone();
+            if t.t == T::Ident && foreign_hint(&t.v).is_some() {
+                return self.foreign(&t);
+            }
+            if self.is_kw("let") {
+                let lpos = self.next().pos;
+                if self.is_kw("mut") {
+                    let m = self.p().clone();
+                    let after = self.peek(1).pos;
+                    return self.fail(
+                        &m,
+                        "bindings are immutable",
+                        DiagParts::default()
+                            .id("S0102")
+                            .label("no `mut` in Shadowlang")
+                            .note("to change a value, bind a new name: `let total2 = total + 1;`")
+                            .help(vec![Help::fix("remove `mut`", vec![Edit { span: Span::new(m.pos, after), text: String::new() }], Applicability::Machine)]),
+                    );
+                }
+                if self.is_sym("{") {
+                    stmts.push(self.let_fields(lpos)?);
+                    continue;
+                }
+                if self.p().t == T::Ident && self.p().v.starts_with(|c: char| c.is_ascii_uppercase()) && self.is_sym_at("(", 1) {
+                    stmts.push(self.let_else(lpos)?);
+                    continue;
+                }
+                let name_pos = self.p().pos;
+                let name = if self.is_sym("_") {
+                    self.next();
+                    "_".to_string()
+                } else {
+                    self.ident("a binding name")?
+                };
+                let mut ty = None;
+                if self.is_sym(":") {
+                    self.next();
+                    ty = Some(self.ty()?);
+                }
+                self.expect_sym("=", Some(&format!("after `let {name}`")))?;
+                let value = self.expr(1)?;
+                self.expect_sym(";", Some("after the `let` binding"))?;
+                stmts.push(SStmt::Let { name, ty, value, pos: lpos, name_pos: Some(name_pos), end: Some(self.last_end()) });
+                continue;
+            }
+            let e = self.expr(1)?;
+            if self.is_sym(";") {
+                let semi = self.next().pos;
+                stmts.push(SStmt::Expr { e, semi: Some(semi) });
+                continue;
+            }
+            if self.is_sym("=") {
+                let eq = self.p().clone();
+                let single = match &e.kind {
+                    SExprKind::Path { parts } if parts.len() == 1 => Some(parts[0].clone()),
+                    _ => None,
+                };
+                let parts = DiagParts::default()
+                    .id("S0102")
+                    .label(match &single {
+                        Some(n) => format!("`{n}` cannot be changed"),
+                        None => "not an operator here".into(),
+                    })
+                    .note("compare values with `==`")
+                    .help(match &single {
+                        Some(_) => {
+                            vec![Help::fix("bind a new value instead", vec![Edit { span: Span::at(e.first()), text: "let ".into() }], Applicability::Maybe)]
+                        }
+                        None => vec![],
+                    });
+                return self.fail(&eq, "there is no assignment; bindings are immutable", parts);
+            }
+            if !self.is_sym("}") {
+                let nt = self.p().clone();
+                let end = e.end.unwrap_or(self.last_end());
+                return self.fail(
+                    &nt,
+                    format!("expected `;` or `}}` after this expression, found {}", describe(&nt)),
+                    DiagParts::default()
+                        .labels(vec![Label { span: Span::new(e.first(), end), message: "this expression ends the block unless it is followed by `;`".into() }])
+                        .label("unexpected here")
+                        .help(vec![Help::fix("add `;` to keep going", vec![Edit { span: Span::at(self.last_end()), text: ";".into() }], Applicability::Maybe)]),
+                );
+            }
+            result = Some(Box::new(e));
+            break;
+        }
+        self.expect_sym("}", None)?;
+        Ok(SExpr::new(SExprKind::Block { stmts, result }, pos).with_end(self.last_end()))
+    }
+
+    pub fn expr(&mut self, min_prec: u32) -> PResult<SExpr> {
+        let mut l = self.unary()?;
+        loop {
+            let t = self.p().clone();
+            if t.t == T::Ident && (t.v == "and" || t.v == "or") {
+                let use_ = foreign_word(&t.v).unwrap();
+                return self.fail(
+                    &t,
+                    format!("`{}` is not an operator", t.v),
+                    DiagParts::default().id("S0102").label(format!("use `{use_}`")).help(vec![Help::fix(
+                        format!("replace `{}` with `{use_}`", t.v),
+                        vec![Edit { span: t.span(), text: use_.into() }],
+                        Applicability::Machine,
+                    )]),
+                );
+            }
+            if t.t != T::Sym {
+                break;
+            }
+            let Some(p) = bin_prec(&t.v) else { break };
+            if p < min_prec {
+                break;
+            }
+            self.next();
+            let r = self.expr(p + 1)?;
+            let start = l.first();
+            if t.v == "|>" {
+                l = Self::pipe(l, r, t.pos, start, self.last_end());
+                continue;
+            }
+            l = SExpr::new(SExprKind::Binop { op: t.v.clone(), l: Box::new(l), r: Box::new(r) }, t.pos).with_start(start).with_end(self.last_end());
+        }
+        Ok(l)
+    }
+
+    fn unary(&mut self) -> PResult<SExpr> {
+        let t = self.p().clone();
+        if t.t == T::Sym && (t.v == "!" || t.v == "-") {
+            self.next();
+            let e = self.unary()?;
+            return Ok(SExpr::new(SExprKind::Unop { op: t.v.clone(), e: Box::new(e) }, t.pos).with_end(self.last_end()));
+        }
+        if t.is_ident("not") {
+            let after = self.peek(1).pos;
+            return self.fail(
+                &t,
+                "`not` is not an operator",
+                DiagParts::default().id("S0102").label("use `!`").help(vec![Help::fix(
+                    "replace `not` with `!`",
+                    vec![Edit { span: Span::new(t.pos, after), text: "!".into() }],
+                    Applicability::Machine,
+                )]),
+            );
+        }
+        let p = self.primary()?;
+        self.postfix(p)
+    }
+
+    fn postfix(&mut self, mut e: SExpr) -> PResult<SExpr> {
+        loop {
+            if self.is_sym("(") {
+                let pos = self.next().pos;
+                let mut args = Vec::new();
+                let mut using = Vec::new();
+                while !self.is_sym(")") {
+                    // `f(xs, using byPlan)`: a named impl for one of f's trait bounds.
+                    if self.is_kw("using") && self.peek(1).t == T::Ident {
+                        self.next();
+                        let upos = self.p().pos;
+                        let parts: Vec<String> = self.dotted_name("an impl name")?.split('.').map(str::to_string).collect();
+                        using.push(SExpr::new(SExprKind::Path { parts }, upos).with_end(self.last_end()));
+                    } else {
+                        if !using.is_empty() {
+                            let at = self.p().clone();
+                            return self.fail(
+                                &at,
+                                "`using` comes after the arguments",
+                                DiagParts::default().id("S0105").label("move this argument before `using`"),
+                            );
+                        }
+                        args.push(self.expr(1)?);
+                    }
+                    if !self.is_sym(")") {
+                        self.expect_sym(",", Some("between arguments"))?;
+                    }
+                }
+                self.expect_sym(")", None)?;
+                let start = e.first();
+                let using = (!using.is_empty()).then_some(using);
+                e = SExpr::new(SExprKind::Call { f: Box::new(e), args, using, pipe: false }, pos).with_start(start).with_end(self.last_end());
+            } else if self.is_sym("?") && self.peek(1).t != T::Ident {
+                // `e?`: unwrap Ok/Some or return early. A `?` followed by a name is a hole.
+                let q = self.next();
+                let start = e.first();
+                e = SExpr::new(SExprKind::Try { e: Box::new(e) }, q.pos).with_start(start).with_end(self.last_end());
+            } else if self.is_sym(".") && self.peek(1).t == T::Ident {
+                let pos = self.next().pos;
+                let name = self.field_name()?;
+                if let SExprKind::Path { parts } = &e.kind {
+                    let mut parts = parts.clone();
+                    parts.push(name);
+                    e = SExpr::new(SExprKind::Path { parts }, e.pos).with_end(self.last_end());
+                } else {
+                    let start = e.first();
+                    e = SExpr::new(SExprKind::Field { e: Box::new(e), name }, pos).with_start(start).with_end(self.last_end());
+                }
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    /// `x |> f(a, b)` is the call `f(x, a, b)`, and `x |> f` is `f(x)`: the value on the left
+    /// goes in as the first argument. The call is marked, so it prints back as a pipe.
+    fn pipe(l: SExpr, r: SExpr, pos: Pos, start: Pos, end: Pos) -> SExpr {
+        let kind = match r.kind {
+            // `x |> f(a)?` is `f(x, a)?`.
+            SExprKind::Try { e } => {
+                let (rp, rend) = (e.pos, e.end.unwrap_or(end));
+                SExprKind::Try { e: Box::new(Self::pipe(l, *e, rp, start, rend)) }
+            }
+            SExprKind::Call { f, mut args, using, .. } => {
+                args.insert(0, l);
+                SExprKind::Call { f, args, using, pipe: true }
+            }
+            other => SExprKind::Call { f: Box::new(SExpr { kind: other, ..r }), args: vec![l], using: None, pipe: true },
+        };
+        SExpr::new(kind, pos).with_start(start).with_end(end)
+    }
+
+    /// `"Hi ${name}, ${n} left"` is `"Hi " ++ Text.of(name) ++ ", " ++ Text.of(n) ++ " left"`:
+    /// the `++` chain written by hand, with each part through Text.of (the ToText trait). Empty
+    /// text between parts is left out, so the printer can write the same chain back as the text.
+    fn interpolation(&mut self) -> PResult<SExpr> {
+        let first = self.next();
+        let mut parts: Vec<SExpr> = Vec::new();
+        if !first.v.is_empty() {
+            parts.push(SExpr::new(SExprKind::Text { v: first.v.clone(), raw: false }, first.pos).with_end(first.end));
+        }
+        loop {
+            let e = self.expr(1)?;
+            let (at, end) = (e.first(), self.last_end());
+            let of = SExpr::new(SExprKind::Path { parts: vec!["Text".into(), "of".into()] }, at).with_end(at);
+            parts.push(SExpr::new(SExprKind::Call { f: Box::new(of), args: vec![e], using: None, pipe: false }, at).with_start(at).with_end(end));
+            let t = self.p().clone();
+            match t.t {
+                T::TextMid | T::TextEnd => {
+                    self.next();
+                    if !t.v.is_empty() {
+                        parts.push(SExpr::new(SExprKind::Text { v: t.v.clone(), raw: false }, t.pos).with_end(t.end));
+                    }
+                    if t.t == T::TextEnd {
+                        break;
+                    }
+                }
+                _ => {
+                    return self.fail(
+                        &t,
+                        format!("expected `}}` to end the `${{...}}` in text, found {}", describe(&t)),
+                        DiagParts::default().id("S0100").label("the `${` part ends here").help(vec![Help::msg("put one expression between `${` and `}`")]),
+                    );
+                }
+            }
+        }
+        let mut it = parts.into_iter();
+        let mut l = it.next().expect("an interpolation has at least one part");
+        for r in it {
+            let (start, end, pos) = (l.first(), r.end.unwrap_or(r.pos), r.first());
+            l = SExpr::new(SExprKind::Binop { op: "++".into(), l: Box::new(l), r: Box::new(r) }, pos).with_start(start).with_end(end);
+        }
+        Ok(l.with_start(first.pos).with_end(self.last_end()))
+    }
+
+    /// Markup becomes calls to the Html builtins:
+    ///   <a href={u} hidden>Hi {name}</a>
+    ///   = Html.el("a", [Html.attr("href", u), Html.attr("hidden", true)], [Html.text("Hi "), Html.of(name)])
+    /// A fragment `<>...</>` is Html.fragment([...]).
+    fn markup(&mut self) -> PResult<SExpr> {
+        let open = self.next();
+        let pos = open.pos;
+        let tag = open.v.clone();
+        let path = |f: &str, p: Pos| SExpr::new(SExprKind::Path { parts: vec!["Html".into(), f.into()] }, p);
+        let text = |v: &str, p: Pos| SExpr::new(SExprKind::Text { v: v.into(), raw: false }, p);
+        let span = Span::new(pos, open.end);
+        if !tag.is_empty() && starts_upper(&tag) {
+            return self.fail(
+                &open,
+                format!("`<{tag}>` is not an HTML element"),
+                DiagParts::default()
+                    .id("S0110")
+                    .span(span)
+                    .label("elements are lower case")
+                    .note("components are ordinary functions that return Html: call one inside braces")
+                    .help(vec![Help::msg(format!("write `{{{}(...)}}`", lower_first(&tag)))]),
+            );
+        }
+        if !tag.is_empty() && !is_element_name(&tag) {
+            return self.fail(
+                &open,
+                format!("`<{tag}>` is not an element name"),
+                DiagParts::default().id("S0110").span(span).label("letters, digits and dashes only"),
+            );
+        }
+        if let Some(why) = markup_blocked(&tag.to_lowercase()) {
+            return self.fail(
+                &open,
+                format!("`<{tag}>` cannot be built"),
+                DiagParts::default().id("S0111").span(span).label("not allowed in markup").note(why),
+            );
+        }
+        let mut attrs = Vec::new();
+        if !tag.is_empty() {
+            while self.p().t == T::MAttr {
+                let a = self.next();
+                let an = a.v.clone();
+                if let Some(ev) = an.strip_prefix("on:") {
+                    let ev = ev.to_string();
+                    attrs.push(self.markup_event(&a, &ev)?);
+                    continue;
+                }
+                if let Some(why) = markup_blocked_attr(&an) {
+                    return self.fail(
+                        &a,
+                        format!("the attribute `{an}` cannot be used"),
+                        DiagParts::default().id("S0111").label("not allowed in markup").note(why),
+                    );
+                }
+                let nt = self.p().clone();
+                let v = if nt.t == T::Text {
+                    self.next();
+                    text(&nt.v, nt.pos)
+                } else if self.is_sym("{") {
+                    self.next();
+                    if self.is_sym("}") {
+                        let at = self.p().clone();
+                        return self.fail(&at, "an empty `{}`", DiagParts::default().id("S0110").label("expected a value"));
+                    }
+                    let v = self.expr(1)?;
+                    self.expect_sym("}", Some("after the attribute's value"))?;
+                    v
+                } else {
+                    SExpr::new(SExprKind::Bool { v: true }, a.pos)
+                };
+                attrs.push(self.html_call("attr", vec![text(&an, a.pos), v], a.pos));
+            }
+            let end = self.next();
+            if end.t != T::MEnd {
+                return self.fail(&end, format!("expected `>` to end `<{tag}`"), DiagParts::default().id("S0110"));
+            }
+            if end.v == "/>" || MARKUP_VOID.contains(&tag.as_str()) {
+                let args = vec![text(&tag, pos), SExpr::new(SExprKind::List { items: attrs }, pos), SExpr::new(SExprKind::List { items: vec![] }, pos)];
+                return Ok(self.html_call("el", args, pos));
+            }
+        }
+        let mut kids = Vec::new();
+        loop {
+            let c = self.p().clone();
+            if c.t == T::MText {
+                self.next();
+                kids.push(self.html_call("text", vec![text(&c.v, c.pos)], c.pos));
+            } else if c.t == T::MOpen {
+                kids.push(self.markup()?);
+            } else if self.is_sym("{") {
+                self.next();
+                if self.is_sym("}") {
+                    let at = self.p().clone();
+                    return self.fail(&at, "an empty `{}`", DiagParts::default().id("S0110").label("expected a value"));
+                }
+                let e = self.expr(1)?;
+                self.expect_sym("}", Some("after the value"))?;
+                kids.push(self.html_call("of", vec![e], c.pos));
+            } else if c.t == T::MClose {
+                self.next();
+                if c.v != tag {
+                    let want = if tag.is_empty() { "</>".to_string() } else { format!("</{tag}>") };
+                    let opened = if tag.is_empty() { "<>".to_string() } else { format!("<{tag}>") };
+                    return self.fail(
+                        &c,
+                        format!("`</{}>` does not close `{opened}`", c.v),
+                        DiagParts::default()
+                            .id("S0110")
+                            .label(format!("expected `{want}`"))
+                            .labels(vec![Label { span, message: "this is the element still open".into() }])
+                            .help(vec![Help::fix(format!("write `{want}`"), vec![Edit { span: c.span(), text: want.clone() }], Applicability::Maybe)]),
+                    );
+                }
+                break;
+            } else {
+                return self.fail(&c, format!("unexpected {} in markup", describe(&c)), DiagParts::default().id("S0110"));
+            }
+        }
+        let _ = path;
+        let list = SExpr::new(SExprKind::List { items: kids }, pos);
+        if tag.is_empty() {
+            Ok(self.html_call("fragment", vec![list], pos))
+        } else {
+            let args = vec![text(&tag, pos), SExpr::new(SExprKind::List { items: attrs }, pos), list];
+            Ok(self.html_call("el", args, pos))
+        }
+    }
+
+    fn html_call(&self, f: &str, args: Vec<SExpr>, p: Pos) -> SExpr {
+        let fe = SExpr::new(SExprKind::Path { parts: vec!["Html".into(), f.into()] }, p);
+        SExpr::new(SExprKind::Call { f: Box::new(fe), args, using: None, pipe: false }, p).with_end(self.last_end())
+    }
+
+    fn primary(&mut self) -> PResult<SExpr> {
+        let mut e = self.primary_inner()?;
+        if e.end.is_none() {
+            e.end = Some(self.last_end());
+        }
+        Ok(e)
+    }
+
+    fn primary_inner(&mut self) -> PResult<SExpr> {
+        let t = self.p().clone();
+        let pos = t.pos;
+        if t.t == T::MOpen {
+            return self.markup();
+        }
+        if t.t == T::Int {
+            self.next();
+            return Ok(SExpr::new(SExprKind::Int { v: JsNum(t.num) }, pos));
+        }
+        if t.t == T::Text || t.t == T::RawText {
+            self.next();
+            return Ok(SExpr::new(SExprKind::Text { v: t.v, raw: t.t == T::RawText }, pos));
+        }
+        if t.t == T::TextStart {
+            return self.interpolation();
+        }
+        if self.is_sym(".") && self.peek(1).t == T::Ident && !self.starts_spread(0) {
+            // `.done`, `.by.name`: a field path.
+            let mut names = Vec::new();
+            while self.is_sym(".") && self.peek(1).t == T::Ident {
+                self.next();
+                names.push(self.field_name()?);
+            }
+            return Ok(SExpr::new(SExprKind::FieldPath { names }, pos));
+        }
+        if self.is_sym("?") {
+            self.next();
+            let name = if self.p().t == T::Ident { self.ident("a hole name")? } else { "hole".into() };
+            return Ok(SExpr::new(SExprKind::Hole { name }, pos));
+        }
+        if self.is_sym("(") {
+            self.next();
+            if self.is_sym(")") {
+                self.next();
+                return Ok(SExpr::new(SExprKind::Unit, pos));
+            }
+            let e = self.expr(1)?;
+            self.expect_sym(")", None)?;
+            return Ok(e);
+        }
+        if self.is_sym("[") {
+            self.next();
+            let mut items = Vec::new();
+            while !self.is_sym("]") {
+                items.push(self.expr(1)?);
+                if !self.is_sym("]") {
+                    self.expect_sym(",", Some("between list items"))?;
+                }
+            }
+            self.expect_sym("]", None)?;
+            return Ok(SExpr::new(SExprKind::List { items }, pos));
+        }
+        if self.is_sym("{") {
+            return self.block();
+        }
+        if t.t == T::Ident {
+            if t.v == "true" || t.v == "false" {
+                self.next();
+                return Ok(SExpr::new(SExprKind::Bool { v: t.v == "true" }, pos));
+            }
+            if t.v == "if" {
+                self.next();
+                let c = self.expr(1)?;
+                let th = self.block()?;
+                let el = self.p().clone();
+                if el.t == T::Ident && foreign_word(&el.v).is_some() {
+                    return self.fail(
+                        &el,
+                        format!("`{}` is not a keyword", el.v),
+                        DiagParts::default().id("S0102").label("use `else if`").help(vec![Help::fix(
+                            format!("replace `{}` with `else if`", el.v),
+                            vec![Edit { span: el.span(), text: "else if".into() }],
+                            Applicability::Machine,
+                        )]),
+                    );
+                }
+                if !el.is_ident("else") {
+                    let end = th.end.unwrap_or(self.last_end());
+                    return self.fail(
+                        &el,
+                        "`if` needs an `else` branch",
+                        DiagParts::default()
+                            .id("S0107")
+                            .span(Span::new(pos, end))
+                            .label("this `if` has no `else`")
+                            .note("`if` is an expression, so both branches must produce a value")
+                            .help(vec![Help::fix(
+                                "add an `else` branch; `()` if there is nothing to do",
+                                vec![Edit { span: Span::at(self.last_end()), text: " else { () }".into() }],
+                                Applicability::Maybe,
+                            )]),
+                    );
+                }
+                self.next();
+                let els = if self.is_kw("if") { self.primary()? } else { self.block()? };
+                return Ok(SExpr::new(SExprKind::If { c: Box::new(c), t: Box::new(th), e: Box::new(els) }, pos));
+            }
+            if t.v == "match" {
+                self.next();
+                let scrut = self.expr(1)?;
+                self.expect_sym("{", Some("after the value to match"))?;
+                let mut cases = Vec::new();
+                let mut trailing = false;
+                while !self.is_sym("}") {
+                    let start = self.p().pos;
+                    let pat = self.pattern()?;
+                    self.expect_sym("=>", Some("after the pattern"))?;
+                    let body = self.expr(1)?;
+                    trailing = false;
+                    if !self.is_sym("}") {
+                        self.expect_sym(",", Some("between match arms"))?;
+                        trailing = true;
+                    }
+                    cases.push(SCase { pat, body, start: Some(start), end: Some(self.last_end()) });
+                }
+                self.expect_sym("}", None)?;
+                return Ok(SExpr::new(SExprKind::Match { scrut: Box::new(scrut), cases, trailing_comma: Some(trailing) }, pos));
+            }
+            if t.v == "handle" && self.starts_handle() {
+                return self.handle_expr();
+            }
+            if t.v == "fn" {
+                self.next();
+                self.expect_sym("(", Some("after `fn`"))?;
+                let params = self.param_list(true)?;
+                self.expect_sym("=>", Some("after the lambda's parameters"))?;
+                let body = self.expr(1)?;
+                return Ok(SExpr::new(SExprKind::Lam { params, body: Box::new(body) }, pos));
+            }
+            if foreign_hint(&t.v).is_some() {
+                return self.foreign(&t);
+            }
+            // Record literal: TypeName { field: expr, ... }, or a qualified one: std.Pair { ... }
+            let mut n = 1;
+            while self.is_sym_at(".", n) && self.peek(n + 1).t == T::Ident {
+                n += 2;
+            }
+            let last = self.peek(n - 1);
+            if last.t == T::Ident
+                && starts_upper(&last.v)
+                && self.is_sym_at("{", n)
+                && (self.is_sym_at("}", n + 1)
+                    || (self.peek(n + 1).t == T::Ident && (self.is_sym_at(":", n + 2) || self.is_sym_at(",", n + 2)))
+                    || self.starts_spread(n + 1))
+            {
+                let mut type_name = t.v.clone();
+                self.next();
+                while self.is_sym(".") {
+                    self.next();
+                    type_name.push('.');
+                    type_name.push_str(&self.next().v);
+                }
+                self.next();
+                let mut fields = Vec::new();
+                let mut short = Vec::new();
+                let mut base: Option<Box<SExpr>> = None;
+                while !self.is_sym("}") {
+                    if self.starts_spread(0) {
+                        let at = self.next();
+                        self.next();
+                        if base.is_some() {
+                            return self.fail(&at, "a record literal copies from one value only", DiagParts::default().label("second `..`"));
+                        }
+                        base = Some(Box::new(self.expr(1)?));
+                    } else {
+                        let fpos = self.p().pos;
+                        let f = self.field_name()?;
+                        if self.is_sym(",") || self.is_sym("}") {
+                            // `T { name }` takes the local `name`.
+                            let end = self.last_end();
+                            short.push(f.clone());
+                            fields.push((f.clone(), SExpr::new(SExprKind::Path { parts: vec![f] }, fpos).with_end(end)));
+                        } else {
+                            self.expect_sym(":", Some(&format!("after the field name `{f}`")))?;
+                            fields.push((f, self.expr(1)?));
+                        }
+                    }
+                    if !self.is_sym("}") {
+                        self.expect_sym(",", Some("between fields"))?;
+                    }
+                }
+                self.expect_sym("}", None)?;
+                return Ok(SExpr::new(SExprKind::Record { type_name, fields, base, short }, pos));
+            }
+            self.next();
+            return Ok(SExpr::new(SExprKind::Path { parts: vec![t.v] }, pos));
+        }
+        self.fail(&t, format!("expected an expression, found {}", describe(&t)), DiagParts::default().label("expected a value here"))
+    }
+
+    /// `on:click={Add}`: an event of a live view.
+    fn markup_event(&mut self, a: &Tok, ev: &str) -> PResult<SExpr> {
+        let Some(&(_, kind)) = MARKUP_EVENTS.iter().find(|(k, _)| *k == ev) else {
+            let lower = ev.to_lowercase();
+            let stripped = lower.strip_prefix("on").unwrap_or(&lower);
+            let prefix: String = stripped.chars().take(3).collect();
+            let s: Vec<&str> = MARKUP_EVENTS.iter().map(|(k, _)| *k).filter(|k| lower.starts_with(k) || k.starts_with(prefix.as_str())).collect();
+            let events: Vec<String> = MARKUP_EVENTS.iter().map(|(e, _)| format!("`on:{e}`")).collect();
+            let help = match s.first() {
+                Some(first) => vec![Help::fix(
+                    format!("did you mean `on:{first}`?"),
+                    vec![Edit { span: Span::new(a.pos, Pos::new(a.pos.line, a.pos.col + 3 + ev.encode_utf16().count() as u32)), text: format!("on:{first}") }],
+                    Applicability::Maybe,
+                )],
+                None => vec![],
+            };
+            return self.fail(
+                a,
+                format!("`on:{ev}` is not an event markup can listen to"),
+                DiagParts::default().id("S0110").label("unknown event").note(format!("events: {}", events.join(", "))).help(help),
+            );
+        };
+        if !self.is_sym("{") {
+            let at = self.p().clone();
+            let h = match kind {
+                "msg" => format!("give the message to send, as in `on:{ev}={{Add}}`"),
+                "text" => format!("give a function from the text to a message, as in `on:{ev}={{Typed}}` for `Typed(Text)`"),
+                _ => "give a function from the form's fields to a message, as in `on:submit={Saved}` for `Saved(NoteForm)`".into(),
+            };
+            return self.fail(
+                &at,
+                format!("`on:{ev}` needs a value in braces"),
+                DiagParts::default().id("S0110").label("expected `{`").help(vec![Help::msg(h)]),
+            );
+        }
+        self.next();
+        if self.is_sym("}") {
+            let at = self.p().clone();
+            return self.fail(&at, "an empty `{}`", DiagParts::default().id("S0110").label("expected a message"));
+        }
+        let v = self.expr(1)?;
+        self.expect_sym("}", Some("after the event's value"))?;
+        let f = match kind {
+            "msg" => "on",
+            "text" => "onText",
+            _ => "onSubmit",
+        };
+        let args = if kind == "form" { vec![v] } else { vec![SExpr::new(SExprKind::Text { v: ev.into(), raw: false }, a.pos), v] };
+        let fe = SExpr::new(SExprKind::Path { parts: vec!["Html".into(), f.into()] }, a.pos);
+        Ok(SExpr::new(SExprKind::Call { f: Box::new(fe), args, using: None, pipe: false }, a.pos).with_end(self.last_end()))
+    }
+
+    /// `..` (two adjacent dots) at token offset n: the start of `..base` in a record literal.
+    fn starts_spread(&self, n: usize) -> bool {
+        let (a, b) = (self.peek(n), self.peek(n + 1));
+        a.is_sym(".") && b.is_sym(".") && b.pos.line == a.pos.line && b.pos.col == a.pos.col + 1
+    }
+
+    /// `handle` is a keyword only where it starts a handler.
+    fn starts_handle(&self) -> bool {
+        let mut depth = 0;
+        let mut i = 1;
+        loop {
+            let t = self.peek(i);
+            if t.t == T::Eof {
+                return false;
+            }
+            if depth == 0 && t.is_ident("with") {
+                return true;
+            }
+            if t.t == T::Sym && matches!(t.v.as_str(), "(" | "[" | "{") {
+                depth += 1;
+            } else if t.t == T::Sym && matches!(t.v.as_str(), ")" | "]" | "}") {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            } else if depth == 0 && t.t == T::Sym && (t.v == ";" || t.v == ",") {
+                return false;
+            }
+            i += 1;
+        }
+    }
+
+    /// `handle body with Eff<..>(state = init) { op(x) => ..., return(v) => ... }`
+    fn handle_expr(&mut self) -> PResult<SExpr> {
+        let pos = self.next().pos;
+        let body = self.expr(1)?;
+        if !self.is_kw("with") {
+            let at = self.p().clone();
+            return self.fail(
+                &at,
+                format!("expected `with` and the effect to handle, found {}", describe(&at)),
+                DiagParts::default()
+                    .id("S0105")
+                    .label("expected `with`")
+                    .help(vec![Help::msg("name the effect after the body, as in `handle parse(t) with Fail { fail(err) => Err(err), return(v) => Ok(v) }`")]),
+            );
+        }
+        self.next();
+        let eff_pos = self.p().pos;
+        let eff = self.dotted_name("an effect name")?;
+        let mut eff_args = Vec::new();
+        if self.is_sym("<") {
+            self.next();
+            while !self.is_sym(">") {
+                eff_args.push(self.ty()?);
+                if !self.is_sym(">") {
+                    self.expect_sym(",", Some("between type arguments"))?;
+                }
+            }
+            self.expect_sym(">", None)?;
+        }
+        let mut state = None;
+        if self.is_sym("(") {
+            self.next();
+            let name = self.ident("the handler's state name")?;
+            let ty = if self.is_sym(":") {
+                self.next();
+                Some(self.ty()?)
+            } else {
+                None
+            };
+            self.expect_sym("=", Some("after the state name"))?;
+            let init = self.expr(1)?;
+            state = Some(SHandleState { name, init: Box::new(init), ty });
+            self.expect_sym(")", Some("after the initial state"))?;
+        }
+        self.expect_sym("{", Some("before the handler's clauses"))?;
+        let mut clauses = Vec::new();
+        while !self.is_sym("}") {
+            let ct = self.p().clone();
+            if ct.t != T::Ident {
+                return self.fail(
+                    &ct,
+                    format!("expected an operation name, found {}", describe(&ct)),
+                    DiagParts::default().id("S0105").label("expected `op(x) => ...`"),
+                );
+            }
+            self.next();
+            self.expect_sym("(", Some(&format!("after `{}`", ct.v)))?;
+            let mut names = Vec::new();
+            while !self.is_sym(")") {
+                if self.is_sym("_") {
+                    self.next();
+                    names.push("_".to_string());
+                } else {
+                    names.push(self.ident("a parameter name")?);
+                }
+                if !self.is_sym(")") {
+                    self.expect_sym(",", Some("between parameters"))?;
+                }
+            }
+            self.expect_sym(")", None)?;
+            self.expect_sym("=>", Some("after the clause's parameters"))?;
+            let body = self.expr(1)?;
+            clauses.push(SClause { op: ct.v.clone(), names, body, pos: ct.pos });
+            if !self.is_sym("}") {
+                self.expect_sym(",", Some("between clauses"))?;
+            }
+        }
+        self.expect_sym("}", None)?;
+        Ok(SExpr::new(SExprKind::Handle { body: Box::new(body), eff, eff_args, eff_pos, state, clauses }, pos))
+    }
+
+    fn pattern(&mut self) -> PResult<SPat> {
+        let t = self.p().clone();
+        if self.is_sym("_") {
+            self.next();
+            return Ok(SPat::Wild);
+        }
+        if t.t == T::Int {
+            self.next();
+            return Ok(SPat::Lit { v: LitV::Num(JsNum(t.num)) });
+        }
+        if self.is_sym("-") && self.peek(1).t == T::Int {
+            self.next();
+            let n = self.next().num;
+            return Ok(SPat::Lit { v: LitV::Num(JsNum(-n)) });
+        }
+        if t.t == T::Text {
+            self.next();
+            return Ok(SPat::Lit { v: LitV::Text(t.v) });
+        }
+        if t.is_ident("true") || t.is_ident("false") {
+            self.next();
+            return Ok(SPat::Lit { v: LitV::Bool(t.v == "true") });
+        }
+        if t.t == T::Ident && starts_upper(&t.v) {
+            let name = self.dotted_name("a constructor name")?;
+            let mut args = Vec::new();
+            if self.is_sym("(") {
+                self.next();
+                while !self.is_sym(")") {
+                    args.push(self.pattern()?);
+                    if !self.is_sym(")") {
+                        self.expect_sym(",", Some("between patterns"))?;
+                    }
+                }
+                self.expect_sym(")", None)?;
+            }
+            return Ok(SPat::Ctor { name, args, pos: t.pos });
+        }
+        Ok(SPat::Bind { name: self.ident("a pattern")? })
+    }
+}
+
+/// `/^[a-z][a-zA-Z0-9]*(-[a-zA-Z0-9]+)*$/`
+fn is_element_name(tag: &str) -> bool {
+    let b = tag.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut prev_dash = false;
+    for &c in &b[1..] {
+        if c == b'-' {
+            if prev_dash {
+                return false;
+            }
+            prev_dash = true;
+        } else if c.is_ascii_alphanumeric() {
+            prev_dash = false;
+        } else {
+            return false;
+        }
+    }
+    !prev_dash
+}
+
+pub fn parse_program(src: &str) -> PResult<Vec<Decl>> {
+    if let Some(f) = remembered(src) {
+        return Ok(f.decls);
+    }
+    let mut p = Parser::new(src)?;
+    let decls = p.program()?;
+    remember(src, &p, &decls);
+    Ok(decls)
+}
+
+/// The declarations and their `///` docs.
+pub fn parse_program_docs(src: &str) -> PResult<(Vec<Decl>, Vec<SourceDoc>)> {
+    let f = parse_file(src)?;
+    Ok((f.decls, f.docs))
+}
+
+/// A whole source file: its declarations, its `///` docs and the names its `use` lines import.
+pub fn parse_file(src: &str) -> PResult<ParsedFile> {
+    if let Some(f) = remembered(src) {
+        return Ok(f);
+    }
+    let mut p = Parser::new(src)?;
+    let decls = p.program()?;
+    let docs = p.docs()?;
+    let f = ParsedFile { decls, docs, imports: p.imports(), public: p.public() };
+    LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f.clone())));
+    Ok(f)
+}
+
+/// The declarations and the names the file's `use` lines import.
+pub fn parse_program_imports(src: &str) -> PResult<(Vec<Decl>, Vec<Import>)> {
+    if let Some(f) = remembered(src) {
+        return Ok((f.decls, f.imports));
+    }
+    let mut p = Parser::new(src)?;
+    let decls = p.program()?;
+    remember(src, &p, &decls);
+    Ok((decls, p.imports()))
+}
+
+thread_local! {
+    /// The last source file this thread parsed whole, and what it parsed to. One `shadow edit`
+    /// asks for the same file several times over (its names, imports, docs, visibility); parsing
+    /// depends on nothing but the text, so later asks get a copy instead of lexing it again.
+    static LAST_PARSED: std::cell::RefCell<Option<(String, ParsedFile)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Smaller sources are parsed again rather than kept.
+const REMEMBER_FROM: usize = 256;
+
+fn remembered(src: &str) -> Option<ParsedFile> {
+    if src.len() < REMEMBER_FROM {
+        return None;
+    }
+    LAST_PARSED.with(|l| l.borrow().as_ref().filter(|(s, _)| s == src).map(|(_, f)| f.clone()))
+}
+
+/// Keep a file just parsed whole, if its docs parse too (otherwise a later `parse_file` must
+/// report their error, so nothing is kept).
+fn remember(src: &str, p: &Parser, decls: &[Decl]) {
+    if src.len() < REMEMBER_FROM {
+        return;
+    }
+    if let Ok(docs) = p.docs() {
+        let f = ParsedFile { decls: decls.to_vec(), docs, imports: p.imports(), public: p.public() };
+        LAST_PARSED.with(|l| *l.borrow_mut() = Some((src.to_string(), f)));
+    }
+}
+
+/// Parse a single type, such as `Option<Note>` or `fn(Text) -> Int / {Db}`.
+pub fn parse_type(src: &str) -> PResult<SType> {
+    let mut p = Parser::new(src)?;
+    let t = p.ty()?;
+    p.expect_end()?;
+    Ok(t)
+}

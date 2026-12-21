@@ -1,0 +1,624 @@
+//! The effect handler of a served environment: the one place every granted effect call of a request goes
+//! through. It is synchronous, like the evaluator; waiting on the store or the
+//! network suspends only the request's coroutine (shadow_runtime::co).
+
+use crate::events::EventHub;
+use base64::Engine;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rand::Rng;
+use shadow_db::SqlTables;
+use shadow_runtime::co::co_await;
+use shadow_runtime::eval::{Defs, EffectHandler, Error, rt_error};
+use shadow_runtime::tables::Tables;
+use shadow_runtime::value::{Value, text_cmp, to_json};
+use shadow_store::ObjectStore;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// What encodeURIComponent leaves alone, less `*` (Windows file names cannot hold it).
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'!').remove(b'~').remove(b'\'').remove(b'(').remove(b')');
+
+pub fn encode_component(s: &str) -> String {
+    utf8_percent_encode(s, COMPONENT).to_string()
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Six base-36 characters, as `Math.random().toString(36).slice(2, 8)`.
+pub fn rand36() -> String {
+    const D: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut r = rand::thread_rng();
+    (0..6).map(|_| D[r.gen_range(0..36)] as char).collect()
+}
+
+pub fn blob_key(env: &str, sha: &str) -> String {
+    format!("data/{env}/blobs/{sha}")
+}
+/// Where the bytes a recipe made are kept (an asset body, by the bytes' sha-256).
+pub fn output_key(env: &str, sha: &str) -> String {
+    format!("data/{env}/outputs/{sha}")
+}
+
+/// Where a recipe linked in a page is noted, so its URL can be made on first ask.
+pub fn recipe_key(env: &str, hex: &str) -> String {
+    format!("data/{env}/recipes/{hex}")
+}
+
+/// Where a recipe's output is kept: by its key, so it is made once for the environment.
+pub fn derived_key(env: &str, key: &str) -> String {
+    format!("data/{env}/derived/{}", key.trim_start_matches("sh2_"))
+}
+pub fn file_meta_key(env: &str, sha: &str) -> String {
+    format!("data/{env}/filemeta/{sha}")
+}
+
+/// Record that `sha` was saved now. Always moves the record, so a collector that read the old one notices.
+pub async fn touch_file(store: &dyn ObjectStore, env: &str, sha: &str, now: i64) -> Result<(), String> {
+    let key = file_meta_key(env, sha);
+    for _ in 0..50 {
+        let cur = store.get(&key).await.map_err(|e| e.to_string())?;
+        let prev = cur
+            .as_ref()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c.body).ok())
+            .and_then(|v| v.get("saved").and_then(|s| s.as_f64()))
+            .map(|f| f as i64)
+            .unwrap_or(0);
+        // A strictly later time, so the body (and its tag) always changes.
+        let body = serde_json::json!({ "saved": now.max(prev + 1) }).to_string();
+        if store.put_if_match(&key, &body, cur.as_ref().map(|c| c.etag.as_str())).await.map_err(|e| e.to_string())?.is_some() {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Bytes of files uploaded with requests in flight, by sha256, until Files.save keeps them.
+#[derive(Default)]
+pub struct Uploads(Mutex<HashMap<String, Held>>);
+
+/// An upload's bytes and how many requests in flight hold it.
+type Held = (Arc<Vec<u8>>, usize);
+
+impl Uploads {
+    pub fn hold(&self, sha: &str, bytes: Vec<u8>) {
+        let mut m = self.0.lock().unwrap();
+        m.entry(sha.to_string()).or_insert_with(|| (Arc::new(bytes), 0)).1 += 1;
+    }
+    pub fn release(&self, sha: &str) {
+        let mut m = self.0.lock().unwrap();
+        if let Some(e) = m.get_mut(sha) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                m.remove(sha);
+            }
+        }
+    }
+    pub fn get(&self, sha: &str) -> Option<Arc<Vec<u8>>> {
+        self.0.lock().unwrap().get(sha).map(|e| e.0.clone())
+    }
+}
+
+pub struct LiveHandler {
+    pub store: Arc<dyn ObjectStore>,
+    pub env: String,
+    pub tables: Tables,
+    /// Where typed tables live when not in the store: a SQL database (shadow-db).
+    pub sql: Option<Arc<SqlTables>>,
+    pub events: Arc<EventHub>,
+    pub uploads: Arc<Uploads>,
+    pub log: Log,
+    /// Operator settings for `Config.get`, fixed when the server starts.
+    pub config: shadow_runtime::handlers::Config,
+    /// `RateLimit.take`'s buckets, for this server's environment.
+    limits: shadow_runtime::handlers::RateLimits,
+    /// What serves `CodeStore` (`shadow serve --code-store`), and the streams it handed out.
+    pub code_store: Option<Arc<dyn crate::codestore::CodeStoreHost>>,
+    pub streams: Arc<crate::codestore::Streams>,
+    /// What `Objects` reads and writes (`shadow serve --objects`), and `Seal`'s master key.
+    pub objects: Option<Arc<dyn ObjectStore>>,
+    pub master_key: Option<shadow_runtime::seal::MasterKey>,
+    /// Static recipes' outputs from the served versions' evidence (made by promote), by key.
+    pub statics: std::sync::RwLock<HashMap<String, serde_json::Value>>,
+    http: reqwest::Client,
+    /// The environment's opened secrets, swapped in when its record names new ones.
+    pub secrets: std::sync::RwLock<Arc<shadow_deploy::secrets::SecretSet>>,
+    /// For requests that carry a secret: never follows a redirect, so a key can't be carried to
+    /// another origin by one.
+    http_auth: reqwest::Client,
+}
+
+fn store_err(e: impl std::fmt::Display) -> Error {
+    rt_error("store", e.to_string())
+}
+
+impl LiveHandler {
+    pub fn new(store: Arc<dyn ObjectStore>, env: &str, defs: Arc<dyn Defs>, events: Arc<EventHub>, uploads: Arc<Uploads>, log: Log) -> LiveHandler {
+        LiveHandler {
+            tables: Tables::new(store.clone(), &format!("data/{env}/"), defs),
+            sql: None,
+            store,
+            env: env.to_string(),
+            events,
+            uploads,
+            log,
+            config: Default::default(),
+            limits: Default::default(),
+            code_store: None,
+            streams: Default::default(),
+            objects: None,
+            master_key: None,
+            statics: Default::default(),
+            http: reqwest::Client::builder().user_agent("shadowlang").timeout(HTTP_TIMEOUT).build().expect("an HTTP client"),
+            secrets: Default::default(),
+            http_auth: reqwest::Client::builder()
+                .user_agent("shadowlang")
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(HTTP_TIMEOUT)
+                .build()
+                .expect("an HTTP client"),
+        }
+    }
+
+    /// The `Secrets` operations, and `Http.fetchAuth`'s request (`Http.sendAuth`'s is in [LiveHandler::send]). An environment secret's value
+    /// is used here and only for what it allows; a `Secret` the program holds itself (one it
+    /// wrapped or opened with `Seal`) goes wherever the program sends it.
+    fn secret_op(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        use shadow_deploy::secrets::{SIGNING, hmac_sha256_hex};
+        let set = self.secrets.read().unwrap().clone();
+        let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        // The bytes of a key, for this purpose (an origin, or signing).
+        let key_for = |v: Option<&Value>, purpose: &str| -> Result<Vec<u8>, Error> {
+            match v {
+                Some(s) if s.env_secret_name().is_some() => {
+                    set.use_for(s.env_secret_name().unwrap_or_default(), purpose).map(<[u8]>::to_vec).map_err(|r| rt_error("denied", r.to_string()))
+                }
+                Some(Value::Secret(x)) => Ok(x.as_str().unwrap_or_default().as_bytes().to_vec()),
+                _ => Err(rt_error("runtime", format!("{op} takes a Secret<Text>"))),
+            }
+        };
+        match op {
+            "Secrets.get" => {
+                let name = text(0);
+                shadow_deploy::secrets::check_name(&name).map_err(|e| rt_error("runtime", e.text.clone()))?;
+                if !set.names().contains(&name) {
+                    return Err(rt_error(
+                        "runtime",
+                        format!("secret {name} is not set in {} (shadow secret set {} {name} --for <origin>)", self.env, self.env),
+                    ));
+                }
+                Ok(Value::env_secret(&name))
+            }
+            "Http.getAuth" => {
+                // [url, origin, key]: the evaluator checked the path stays on the origin.
+                let (url, origin) = (text(0), text(1));
+                let name = args.get(2).and_then(Value::env_secret_name).map(str::to_string);
+                let value = key_for(args.get(2), &origin)?;
+                let client = self.http_auth.clone();
+                co_await(async move {
+                    let mut auth = reqwest::header::HeaderValue::from_bytes(&[b"Bearer ".as_slice(), &value].concat())
+                        .map_err(|_| "the secret is not a valid header value".to_string())?;
+                    auth.set_sensitive(true);
+                    let r = client.get(&url).header(reqwest::header::AUTHORIZATION, auth).send().await.map_err(|e| e.without_url().to_string())?;
+                    r.text().await.map_err(|e| e.without_url().to_string())
+                })
+                .map(Value::text)
+                // The error never carries the request's headers.
+                .map_err(|e| rt_error("runtime", format!("fetch with secret {} failed: {e}", name.as_deref().unwrap_or("(the program's own)"))))
+            }
+            "Secrets.hmacSha256" => Ok(Value::text(hmac_sha256_hex(&key_for(args.first(), SIGNING)?, text(1).as_bytes()))),
+            "Secrets.matches" => {
+                let k = key_for(args.first(), SIGNING)?;
+                Ok(Value::Bool(shadow_runtime::platform::same_bytes(&k, text(1).as_bytes())))
+            }
+            "Secrets.reveal" => {
+                // declassify, which the environment granted on purpose (Declassify is irreversible).
+                let name = text(0);
+                let (v, _) = set.value(&name).ok_or_else(|| rt_error("runtime", format!("secret {name} is not set in {}", self.env)))?;
+                Ok(Value::text(String::from_utf8_lossy(v)))
+            }
+            _ => Err(rt_error("runtime", format!("no secret operation {op}"))),
+        }
+    }
+
+    /// Answer `Config.get` from these settings.
+    pub fn with_config(mut self, config: shadow_runtime::handlers::Config) -> LiveHandler {
+        self.config = config;
+        self
+    }
+
+    /// Serve `CodeStore` with this.
+    pub fn with_code_store(mut self, host: Option<Arc<dyn crate::codestore::CodeStoreHost>>) -> LiveHandler {
+        self.code_store = host;
+        self
+    }
+
+    /// Serve `Objects` from this store, and `Seal` with this master key.
+    pub fn with_objects(mut self, objects: Option<Arc<dyn ObjectStore>>, master_key: Option<shadow_runtime::seal::MasterKey>) -> LiveHandler {
+        self.objects = objects;
+        self.master_key = master_key;
+        self
+    }
+
+    fn code_store(&self) -> Result<Arc<dyn crate::codestore::CodeStoreHost>, Error> {
+        self.code_store.clone().ok_or_else(|| rt_error("runtime", "CodeStore is not served here: start the server with shadow serve --code-store <dir>"))
+    }
+
+    /// Keep typed tables in this SQL database instead of the store.
+    pub fn with_sql(mut self, sql: Option<Arc<SqlTables>>) -> LiveHandler {
+        self.sql = sql;
+        self
+    }
+
+    fn key(&self, k: &str) -> String {
+        format!("data/{}/kv/{}", self.env, encode_component(k).replace('*', "%2A"))
+    }
+
+    fn put(&self, key: String, body: String) -> Result<(), Error> {
+        let store = self.store.clone();
+        co_await(async move {
+            loop {
+                let cur = store.get(&key).await?;
+                if store.put_if_match(&key, &body, cur.as_ref().map(|c| c.etag.as_str())).await?.is_some() {
+                    return Ok(());
+                }
+            }
+        })
+        .map_err(|e: shadow_store::StoreError| store_err(e))
+    }
+}
+
+/// How long an `Http.fetch` waits for the whole answer before it fails (a shorter wait: `Task.timeout`).
+pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+impl LiveHandler {
+    /// `Http.send` and `Http.sendAuth`: [origin, request] and for sendAuth the secret, sent as
+    /// `Authorization: Bearer` only if it is for this origin. A workflow's call carries its key
+    /// as `Idempotency-Key` (unless the program set one), the same when it runs again after a crash.
+    fn send(&self, op: &str, args: &[Value], key: Option<&str>) -> Result<Value, Error> {
+        let mut f = crate::forward::request_of(&args[..args.len().min(2)]);
+        let origin = args.first().and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let mut auth = None;
+        if op == "Http.sendAuth" {
+            let secret = args.get(2);
+            let name = secret.and_then(Value::env_secret_name).map(str::to_string);
+            let value = match secret {
+                Some(_) if name.is_some() => {
+                    let set = self.secrets.read().unwrap().clone();
+                    set.use_for(name.as_deref().unwrap_or_default(), &origin).map(<[u8]>::to_vec).map_err(|r| rt_error("denied", r.to_string()))?
+                }
+                Some(Value::Secret(x)) => x.as_str().unwrap_or_default().as_bytes().to_vec(),
+                _ => return Err(rt_error("runtime", "Http.sendAuth takes a Secret<Text>")),
+            };
+            f.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            auth = Some((value, name));
+        }
+        if let Some(k) = key
+            && !f.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case("idempotency-key"))
+        {
+            f.headers.push(("idempotency-key".into(), k.to_string()));
+        }
+        let client = self.http_auth.clone();
+        let shown = auth.as_ref().map(|(_, n)| format!(" with secret {}", n.as_deref().unwrap_or("(the program's own)"))).unwrap_or_default();
+        co_await(async move { crate::forward::send(&client, f, auth.map(|(v, _)| v)).await })
+            // The error never carries the request's headers or body.
+            .map_err(|e| rt_error("runtime", format!("{op}{shown} failed: {e}")))
+    }
+}
+
+impl EffectHandler for LiveHandler {
+    fn jobs_with_tables(&self) -> bool {
+        self.sql.is_some()
+    }
+    fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
+        if matches!(op, "Http.send" | "Http.sendAuth") {
+            return self.send(op, args, Some(key));
+        }
+        self.perform(op, args)
+    }
+
+    fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if op.starts_with("Table.") {
+            if let Some(sql) = &self.sql {
+                return sql.perform(op, args);
+            }
+            return self.tables.perform(op, args);
+        }
+        if shadow_runtime::objects::is_op(op) {
+            let Some(store) = self.objects.clone() else {
+                return Err(rt_error(
+                    "runtime",
+                    "Objects is not served here: start the server with shadow serve --objects <bucket or folder> (or SHADOW_OBJECTS)",
+                ));
+            };
+            let (op, args) = (op.to_string(), args.to_vec());
+            return co_await(async move { shadow_runtime::objects::perform(store.as_ref(), &op, &args).await });
+        }
+        if op.starts_with("Seal.") {
+            let key = self.master_key.clone().unwrap_or_else(|| shadow_runtime::seal::MasterKey::new(std::env::vars(), None));
+            return shadow_runtime::seal::perform(&key, op, args, shadow_runtime::seal::random_iv);
+        }
+        match op {
+            "Signing.newKey" => {
+                use rand::RngCore;
+                let mut seed = [0u8; 32];
+                rand::rngs::OsRng.try_fill_bytes(&mut seed).map_err(|e| rt_error("runtime", format!("the system's random generator failed: {e}")))?;
+                shadow_runtime::platform::new_key(seed)
+            }
+            "Db.get" => {
+                let store = self.store.clone();
+                let key = self.key(&text(0));
+                let o = co_await(async move { store.get(&key).await }).map_err(store_err)?;
+                Ok(match o {
+                    Some(o) if o.body != "\u{0}" => Value::some(Value::text(o.body)),
+                    _ => Value::none(),
+                })
+            }
+            "Db.put" => self.put(self.key(&text(0)), text(1)).map(|_| Value::Unit),
+            "Db.delete" => self.put(self.key(&text(0)), "\u{0}".into()).map(|_| Value::Unit),
+            "Db.keys" => {
+                let store = self.store.clone();
+                let prefix = format!("data/{}/kv/", self.env);
+                let want = text(0);
+                let mut out: Vec<String> = co_await(async move {
+                    let mut out = Vec::new();
+                    for k in store.list(&prefix).await? {
+                        let name = percent_decode_str(&k[prefix.len()..]).decode_utf8_lossy().to_string();
+                        if !name.starts_with(&want) {
+                            continue;
+                        }
+                        if let Some(o) = store.get(&k).await?
+                            && o.body != "\u{0}"
+                        {
+                            out.push(name);
+                        }
+                    }
+                    Ok::<_, shadow_store::StoreError>(out)
+                })
+                .map_err(store_err)?;
+                out.sort_by(|a, b| text_cmp(a, b));
+                Ok(Value::list(out.into_iter().map(Value::text).collect()))
+            }
+            "Http.get" => {
+                let client = self.http.clone();
+                let url = text(0);
+                co_await(async move {
+                    let r = client.get(&url).send().await?;
+                    r.text().await
+                })
+                .map(Value::text)
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        rt_error(
+                            "runtime",
+                            format!(
+                                "fetch failed: no answer from {} within {} s (use Task.timeout for a shorter wait)",
+                                e.url().map_or(String::new(), |u| u.origin().ascii_serialization()),
+                                HTTP_TIMEOUT.as_secs()
+                            ),
+                        )
+                    } else {
+                        rt_error("runtime", format!("fetch failed: {e}"))
+                    }
+                })
+            }
+            "Http.forward" => {
+                // The evaluator checked the grant for this origin; the request goes as it is.
+                let f = crate::forward::request_of(args);
+                let streams = self.streams.clone();
+                Ok(co_await(async move { crate::forward::forward(f, &streams).await }).unwrap_or_else(|(answer, why)| {
+                    (self.log)(&format!("[{}] {why}", self.env));
+                    answer
+                }))
+            }
+            "Secrets.get" | "Http.getAuth" | "Secrets.hmacSha256" | "Secrets.matches" | "Secrets.reveal" => self.secret_op(op, args),
+            "Clock.now" => Ok(Value::Int(now_ms())),
+            "Config.get" => shadow_runtime::handlers::config_get(&self.config, args),
+            "RateLimit.take" => self.limits.take(args, now_ms()),
+            "CodeStore.serve" => {
+                let host = self.code_store()?;
+                let r = crate::codestore::request_of(args)?;
+                let streams = self.streams.clone();
+                Ok(co_await(async move { crate::codestore::response_of(host.serve(r).await, &streams).await }))
+            }
+            "CodeStore.create" => {
+                let host = self.code_store()?;
+                let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.create needs a store with a location"))?;
+                Ok(crate::codestore::created(co_await(async move { host.create(store).await })))
+            }
+            "CodeStore.bucket" => {
+                let host = self.code_store()?;
+                let r = crate::codestore::bucket_request_of(args)?;
+                let streams = self.streams.clone();
+                Ok(co_await(async move {
+                    match host.bucket(r).await {
+                        Ok(b) => Value::ctor("Ok", vec![crate::codestore::bucket_value(&b)]),
+                        Err(res) => Value::ctor("Err", vec![crate::codestore::response_of(res, &streams).await]),
+                    }
+                }))
+            }
+            "CodeStore.usage" => {
+                let host = self.code_store()?;
+                let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.usage needs a store with a location"))?;
+                let u = co_await(async move { host.usage(store).await }).map_err(|e| rt_error("runtime", format!("CodeStore.usage: {e}")))?;
+                Ok(crate::codestore::usage_value(u))
+            }
+            "CodeStore.drop" => {
+                let host = self.code_store()?;
+                let store = crate::codestore::store_of(args.first()).ok_or_else(|| rt_error("runtime", "CodeStore.drop needs a store with a location"))?;
+                Ok(crate::codestore::dropped(co_await(async move { host.drop_store(store).await })))
+            }
+            "Random.int" => {
+                let n = args.first().and_then(|v| v.as_int()).unwrap_or(1).max(1);
+                Ok(Value::Int(rand::thread_rng().gen_range(0..n)))
+            }
+            "Random.bytes" => {
+                // From the operating system's secure generator, for keys, tokens and challenges.
+                use rand::RngCore;
+                let mut out = vec![0u8; shadow_runtime::handlers::random_bytes_count(args)?];
+                rand::rngs::OsRng.try_fill_bytes(&mut out).map_err(|e| rt_error("runtime", format!("the system's random generator failed: {e}")))?;
+                Ok(Value::Bytes(Arc::new(out)))
+            }
+            "Log.info" => {
+                (self.log)(&format!("[{}] {}", self.env, text(0)));
+                Ok(Value::Unit)
+            }
+            "Events.publish" => {
+                let hub = self.events.clone();
+                let (topic, data) = (text(0), text(1));
+                co_await(async move { hub.publish(&topic, &data).await }).map_err(|e| rt_error("runtime", e))?;
+                Ok(Value::Unit)
+            }
+            "Files.save" => {
+                let sha = args.first().and_then(|v| v.field("sha256")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let Some(bytes) = self.uploads.get(&sha) else {
+                    return Err(rt_error("runtime", "that upload is not part of this request any more; save files while handling the request that sent them"));
+                };
+                let store = self.store.clone();
+                let env = self.env.clone();
+                let sha2 = sha.clone();
+                co_await(async move {
+                    // Note when it was saved before the bytes, so `shadow gc` never removes a file
+                    // that a request is about to point a row at.
+                    touch_file(store.as_ref(), &env, &sha2, now_ms()).await?;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes.as_slice());
+                    store.put_if_absent(&blob_key(&env, &sha2), &b64).await.map_err(|e| e.to_string())?;
+                    Ok::<_, String>(())
+                })
+                .map_err(|e| rt_error("store", e))?;
+                Ok(Value::text(sha))
+            }
+            // Bytes a recipe made (Image.encode): kept by their hash, create-only.
+            "Derive.write" => {
+                let Some(Value::Bytes(b)) = args.first() else { return Err(rt_error("runtime", "Derive.write needs bytes")) };
+                let media = text(1);
+                let key = output_key(&self.env, &shadow_core::asset::sha256_hex(b));
+                let body = shadow_core::asset::asset_body(&media, b);
+                let store = self.store.clone();
+                co_await(async move { store.put_if_absent(&key, &body).await }).map_err(store_err)?;
+                Ok(Value::Unit)
+            }
+            // An asset's bytes for Image.decode: one a recipe made, or a source asset in the code store.
+            "Derive.read" => {
+                let sha = text(0);
+                let keys = [output_key(&self.env, &sha), shadow_runtime::handlers::cache_output_key(&sha), shadow_core::asset::asset_key(&sha)];
+                let blob = blob_key(&self.env, &sha);
+                let store = self.store.clone();
+                let found = co_await(async move {
+                    for k in keys {
+                        if let Some(o) = store.get(&k).await? {
+                            return Ok(Some((k, o.body)));
+                        }
+                    }
+                    // A saved upload (Asset.fromFile): its bytes as base64.
+                    Ok(store.get(&blob).await?.map(|o| (blob, o.body)))
+                })
+                .map_err(|e: shadow_store::StoreError| store_err(e))?;
+                Ok(Value::opt(match found {
+                    Some((k, body)) if k.contains("/blobs/") => {
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(body.trim()).map_err(store_err)?;
+                        if shadow_core::asset::sha256_hex(&bytes) != sha {
+                            return Err(store_err(format!("{k}: bytes do not hash to the key")));
+                        }
+                        Some(Value::Bytes(Arc::new(bytes)))
+                    }
+                    Some((k, body)) => Some(Value::Bytes(Arc::new(shadow_core::asset::read_asset_body(&k, &body).map_err(store_err)?.1))),
+                    None => None,
+                }))
+            }
+            // Recipes' outputs, kept by key in the environment's data (create-only: the first wins).
+            "Derive.lookup" | "Derive.keep" => {
+                if op == "Derive.lookup"
+                    && let Some(j) = self.statics.read().unwrap().get(text(0).trim_start_matches("sh2_"))
+                {
+                    return Ok(Value::opt(shadow_runtime::value::from_json(j).ok()));
+                }
+                let key = derived_key(&self.env, &text(0));
+                let store = self.store.clone();
+                let body = (op == "Derive.keep").then(|| shadow_runtime::value::to_json(args.get(1).unwrap_or(&Value::Unit)).to_string());
+                let kept = co_await(async move {
+                    if let Some(body) = &body
+                        && store.put_if_absent(&key, body).await?
+                    {
+                        return Ok(Some(body.clone()));
+                    }
+                    Ok(store.get(&key).await?.map(|o| o.body))
+                })
+                .map_err(|e: shadow_store::StoreError| store_err(e))?;
+                let v = match kept {
+                    Some(b) => Some(serde_json::from_str(&b).map_err(store_err).and_then(|j| shadow_runtime::value::from_json(&j).map_err(store_err))?),
+                    None => None,
+                };
+                Ok(if op == "Derive.keep" { v.unwrap_or_else(|| args.get(1).cloned().unwrap_or_default()) } else { Value::opt(v) })
+            }
+            "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" => {
+                use shadow_runtime::background::{JobEntry, MAX_JOB_ARG, enqueue};
+                let (at, key, f, arg) = match op {
+                    "Jobs.enqueue" => (None, None, args.first(), args.get(1)),
+                    "Jobs.enqueueAt" => (args.first().and_then(|v| v.as_int()), None, args.get(1), args.get(2)),
+                    _ => (None, Some(text(0)), args.get(1), args.get(2)),
+                };
+                let h = match f {
+                    Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
+                    _ => return Err(rt_error("runtime", "a job must be a named function (S0406)")),
+                };
+                let arg = arg.map(to_json).unwrap_or(serde_json::Value::Null);
+                if arg.to_string().len() > MAX_JOB_ARG {
+                    return Err(rt_error(
+                        "runtime",
+                        format!("a job's argument is larger than {MAX_JOB_ARG} bytes as JSON; keep the data in a table and pass its key"),
+                    ));
+                }
+                let now = now_ms();
+                let entry = JobEntry { f: h, arg, at: at.unwrap_or(now), key, enqueued: now, hole: None };
+                let store = self.store.clone();
+                let env = self.env.clone();
+                let r = co_await(async move { enqueue(store.as_ref(), &env, &entry).await }).map_err(store_err)?;
+                Ok(if op == "Jobs.enqueueOnce" { Value::Bool(r.is_some()) } else { Value::Unit })
+            }
+            "Http.send" | "Http.sendAuth" => self.send(op, args, None),
+            "Workflows.start" => {
+                use shadow_runtime::background::{FlowStart, MAX_JOB_ARG, start_flow};
+                let h = match args.first() {
+                    Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
+                    _ => return Err(rt_error("runtime", "a workflow must be a named function (S0406)")),
+                };
+                let arg = args.get(1).map(to_json).unwrap_or(serde_json::Value::Null);
+                if arg.to_string().len() > MAX_JOB_ARG {
+                    return Err(rt_error(
+                        "runtime",
+                        format!("a workflow's argument is larger than {MAX_JOB_ARG} bytes as JSON; keep the data in a table and pass its key"),
+                    ));
+                }
+                let now = now_ms();
+                let id = format!("wf_{now}_{}", rand36());
+                let start = FlowStart { f: h, arg, started: now };
+                let (store, env, id2) = (self.store.clone(), self.env.clone(), id.clone());
+                co_await(async move { start_flow(store.as_ref(), &env, &id2, &start).await }).map_err(store_err)?;
+                Ok(Value::text(id))
+            }
+            "Workflows.signal" => {
+                use shadow_runtime::background::{run_id_ok, send_flow_signal};
+                let id = text(0);
+                let name = match args.get(1) {
+                    Some(Value::Ctor(c)) if &*c.c == "Signal" => c.a.first().and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    _ => return Err(rt_error("runtime", "Workflows.signal takes a signal (made by Signal.called)")),
+                };
+                if !run_id_ok(&id) {
+                    return Ok(Value::Bool(false));
+                }
+                let v = args.get(2).map(to_json).unwrap_or(serde_json::Value::Null);
+                if v.to_string().len() > shadow_runtime::background::MAX_JOB_ARG {
+                    return Err(rt_error("runtime", "a signal's value is larger than 256 KiB as JSON; keep the data in a table and send its key"));
+                }
+                let (store, env) = (self.store.clone(), self.env.clone());
+                let sent = co_await(async move { send_flow_signal(store.as_ref(), &env, &id, &name, &v, now_ms()).await }).map_err(store_err)?;
+                Ok(Value::Bool(sent))
+            }
+            _ => Err(rt_error("runtime", format!("no live handler for {op}"))),
+        }
+    }
+}

@@ -1,0 +1,78 @@
+//! `shadow env rm <env>`: deletes an environment's pointer, so `env ls` no longer
+//! lists it. Strict environments are refused, and so is one that serves code unless --force.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn run(work: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_shadow")).args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap()
+}
+
+fn ok(work: &Path, args: &[&str]) -> String {
+    let o = run(work, args);
+    assert!(o.status.success(), "shadow {}: {}{}", args.join(" "), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).into()
+}
+
+fn fails(work: &Path, args: &[&str]) -> String {
+    let o = run(work, args);
+    assert!(!o.status.success(), "shadow {} should fail: {}", args.join(" "), String::from_utf8_lossy(&o.stdout));
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+fn envs(work: &Path) -> Vec<String> {
+    serde_json::from_str(&ok(work, &["env", "ls", "--json"])).unwrap()
+}
+
+#[test]
+fn env_rm_deletes_relaxed_environments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    std::fs::write(work.join("app.shd"), "fn hello(name: Text): Text { \"hi \" ++ name }\n").unwrap();
+    ok(work, &["init"]);
+    ok(work, &["edit", "app.shd", "--intent", "hello"]);
+    ok(work, &["env", "create", "scratch"]);
+    ok(work, &["env", "create", "staging", "--route", "GET /hello/:name=hello"]);
+    ok(work, &["promote", "staging"]);
+    assert!(envs(work).contains(&"scratch".to_string()));
+
+    // An empty environment goes at once.
+    let out = ok(work, &["env", "rm", "scratch"]);
+    assert!(out.contains("deleted scratch"), "{out}");
+    assert!(!envs(work).contains(&"scratch".to_string()));
+    let e = fails(work, &["env", "show", "scratch"]);
+    assert!(e.contains("no environment scratch"), "{e}");
+
+    // One that serves code needs --force.
+    let e = fails(work, &["env", "rm", "staging"]);
+    assert!(e.contains("staging serves") && e.contains("--force"), "{e}");
+    assert!(envs(work).contains(&"staging".to_string()));
+    let out = ok(work, &["env", "delete", "staging", "--force", "--json"]);
+    let rec: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rec["env"], "staging");
+    assert!(!envs(work).contains(&"staging".to_string()));
+
+    // The name can be used again, from the start.
+    ok(work, &["env", "create", "staging"]);
+    let show = ok(work, &["env", "show", "staging"]);
+    assert!(show.contains("seq 0"), "{show}");
+
+    // Nothing there, or no name.
+    let e = fails(work, &["env", "rm", "nope"]);
+    assert!(e.contains("no environment nope"), "{e}");
+    let e = fails(work, &["env", "rm"]);
+    assert!(e.contains("usage"), "{e}");
+}
+
+#[test]
+fn env_rm_refuses_strict_environments() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    ok(work, &["init"]);
+    ok(work, &["env", "create", "prod"]);
+    ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
+    ok(work, &["trust", "env", "prod", "--strict", "--min", "1"]);
+    let e = fails(work, &["env", "rm", "prod", "--force"]);
+    assert!(e.contains("prod is strict") && e.contains("--relaxed"), "{e}");
+    assert!(envs(work).contains(&"prod".to_string()));
+}

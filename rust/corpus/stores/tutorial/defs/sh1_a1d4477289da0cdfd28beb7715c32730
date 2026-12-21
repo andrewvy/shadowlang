@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[],"ret":{"t":"Text"},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"lit","v":"Hello, world!"}}}}

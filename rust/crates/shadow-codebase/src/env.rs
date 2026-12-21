@@ -1,0 +1,461 @@
+//! What name resolution and the checker see of a namespace.
+
+use crate::{Codebase, NsMap, err, err_with, obj};
+use indexmap::{IndexMap, IndexSet};
+use serde_json::json;
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, TypeDef};
+use shadow_core::error::{DiagParts, Help};
+use shadow_core::short_hash;
+use shadow_lang::core::is_builtin_typedef;
+use shadow_lang::print::Names;
+use shadow_lang::resolve::NameCtx;
+use shadow_lang::typecheck::{TResult, TypeEnv, head_key};
+use std::cell::OnceCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A definition of the patch being computed, not hashed yet.
+#[derive(Debug, Clone)]
+pub struct Pend {
+    pub d: Arc<TermDef>,
+    pub test: bool,
+}
+
+pub type Pending = IndexMap<String, Pend>;
+
+/// The type of a table value: `Table<Key, Row>`.
+pub fn table_type(key: &Type, row: &Type) -> Type {
+    Type::Named { h: "Table".into(), args: Some(vec![key.clone(), row.clone()]) }
+}
+
+/// Names for printing: the first name of each hash in a namespace.
+pub struct NsNames<'a> {
+    cb: &'a Codebase,
+    rev: Arc<HashMap<String, String>>,
+}
+
+impl<'a> NsNames<'a> {
+    pub fn new(cb: &'a Codebase, ns: &NsMap, extra: &[(String, String)]) -> NsNames<'a> {
+        let mut rev = HashMap::new();
+        for (n, h) in ns {
+            rev.entry(h.clone()).or_insert_with(|| n.clone());
+        }
+        for (h, n) in extra {
+            rev.insert(h.clone(), n.clone());
+        }
+        NsNames { cb, rev: Arc::new(rev) }
+    }
+}
+
+impl Names for NsNames<'_> {
+    fn term(&self, h: &str) -> Option<String> {
+        self.rev.get(h).cloned()
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        if let Some(n) = self.rev.get(h) {
+            return Some(n.clone());
+        }
+        if is_builtin_typedef(h) {
+            return Some(h.to_string());
+        }
+        match self.cb.try_def(h).as_deref() {
+            Some(Def::Type(t)) => Some(t.name.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn is_type(cb: &Codebase, h: &str) -> bool {
+    cb.is_type_hash(h)
+}
+
+/// Name resolution's view: the namespace plus the patch's own terms and types.
+pub struct Ctx<'a> {
+    pub cb: &'a Codebase,
+    pub ns: &'a NsMap,
+    pub batch_terms: &'a IndexSet<String>,
+    pub batch_types: &'a IndexMap<String, String>,
+    /// The `use` lines of the file being edited.
+    pub imports: &'a [shadow_lang::surface::Import],
+    /// The short names of the imports a lookup went through (for the `unused_import` lint).
+    pub used: Option<&'a std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl Ctx<'_> {
+    /// The full names a name stands for through the file's imports: `page` for `ui.page`
+    /// under `use ui.{page}`, `List.take` for `std.List.take` under `use std.List`.
+    pub fn expansions(&self, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for i in self.imports {
+            let full = if name == i.short {
+                i.full.clone()
+            } else if let Some(rest) = name.strip_prefix(i.short.as_str()).and_then(|r| r.strip_prefix('.')) {
+                format!("{}.{rest}", i.full)
+            } else {
+                continue;
+            };
+            if !out.contains(&full) {
+                out.push(full);
+            }
+        }
+        out
+    }
+
+    /// Note the imports a name went through.
+    fn note(&self, name: &str) {
+        let Some(used) = self.used else { return };
+        let Ok(mut used) = used.lock() else { return };
+        for i in self.imports {
+            if name == i.short || name.strip_prefix(i.short.as_str()).is_some_and(|r| r.starts_with('.')) {
+                used.insert(i.short.clone());
+            }
+        }
+    }
+
+    /// Does a full name exist on its own (a definition on the branch or in the patch, or a prelude name)?
+    fn exists_direct(&self, name: &str) -> bool {
+        self.term_direct(name).is_some() || self.type_direct(name).is_some()
+    }
+
+    /// Is this name mounted from a pinned library (`std.Dec.Rounding` under the pin `std`)?
+    fn is_lib_name(&self, name: &str) -> bool {
+        name.split_once('.').is_some_and(|(alias, _)| self.ns.get(alias).is_some_and(|h| self.cb.is_lib_hash(h)))
+    }
+
+    /// Does the branch or the patch define a type with this name itself?
+    fn own_type(&self, name: &str) -> bool {
+        self.batch_types.contains_key(name) || self.ns.get(name).is_some_and(|h| is_type(self.cb, h))
+    }
+}
+
+impl NameCtx for Ctx<'_> {
+    fn term(&self, name: &str) -> Option<Expr> {
+        self.term_direct(name).or_else(|| {
+            let e = self.expansions(name).iter().find_map(|f| self.term_direct(f));
+            if e.is_some() {
+                self.note(name);
+            }
+            e
+        })
+    }
+    fn type_(&self, name: &str) -> Option<String> {
+        self.type_direct(name).or_else(|| {
+            let t = self.expansions(name).iter().find_map(|f| self.type_direct(f));
+            if t.is_some() {
+                self.note(name);
+            }
+            t
+        })
+    }
+    fn is_library(&self, name: &str) -> bool {
+        !name.contains('.') && self.ns.get(name).is_some_and(|h| self.cb.is_lib_hash(h))
+    }
+    fn ambiguous(&self, name: &str) -> Option<Vec<String>> {
+        if self.imports.is_empty() {
+            return None;
+        }
+        let through: Vec<String> = self.expansions(name).into_iter().filter(|f| self.exists_direct(f)).collect();
+        if through.is_empty() {
+            return None;
+        }
+        let mut cands: Vec<String> = vec![];
+        if self.exists_direct(name) {
+            cands.push(name.to_string());
+        } else if shadow_lang::core::builtin(name).is_some() || shadow_lang::core::builtin_typedef(name).is_some() {
+            cands.push(format!("builtin.{name}"));
+        }
+        cands.extend(through);
+        (cands.len() > 1).then_some(cands)
+    }
+    fn ctors(&self, name: &str) -> Vec<(String, String)> {
+        let mut out = self.ctors_direct(name);
+        for f in self.expansions(name) {
+            let through = self.ctors_direct(&f);
+            if !through.is_empty() {
+                self.note(name);
+            }
+            for c in through {
+                if !out.iter().any(|(ty, _)| *ty == c.0) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+    fn all_names(&self) -> Vec<String> {
+        self.ns.keys().chain(self.batch_terms.iter()).chain(self.batch_types.keys()).cloned().chain(self.imports.iter().map(|i| i.short.clone())).collect()
+    }
+    fn type_arity(&self, h: &str) -> Option<usize> {
+        if !self.cb.is_type_hash(h) {
+            return Some(0);
+        }
+        match &*self.cb.def(h) {
+            Def::Type(t) => Some(t.params.as_ref().map_or(0, |p| p.len())),
+            _ => Some(0),
+        }
+    }
+    fn type_def(&self, h: &str) -> Option<TypeDef> {
+        match self.cb.try_def(h).as_deref() {
+            Some(Def::Type(t)) => Some(t.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl Ctx<'_> {
+    fn term_direct(&self, name: &str) -> Option<Expr> {
+        if self.batch_terms.contains(name) {
+            return Some(Expr::new(ExprKind::BRef { name: name.to_string(), d: None }));
+        }
+        let Some(h) = self.ns.get(name) else {
+            // `Pair.of` for `std.Pair.of`, unless the branch has a `Pair` of its own.
+            let (full, ty) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name != *ty)?;
+            if self.own_type(ty) {
+                return None;
+            }
+            let h = self.ns.get(&full)?;
+            return (!is_type(self.cb, h)).then(|| Expr::new(ExprKind::Ref { h: h.clone(), d: None }));
+        };
+        if is_type(self.cb, h) {
+            return None;
+        }
+        Some(Expr::new(ExprKind::Ref { h: h.clone(), d: None }))
+    }
+    fn type_direct(&self, name: &str) -> Option<String> {
+        if let Some(h) = self.batch_types.get(name) {
+            return Some(h.clone());
+        }
+        match self.ns.get(name) {
+            Some(h) => is_type(self.cb, h).then(|| h.clone()),
+            // `Pair` for `std.Pair`: a few library types every file sees unqualified.
+            None => {
+                let (full, _) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name == *ty)?;
+                let h = self.ns.get(&full)?;
+                is_type(self.cb, h).then(|| h.clone())
+            }
+        }
+    }
+    fn ctors_direct(&self, name: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = vec![];
+        let mut from_lib: Vec<bool> = vec![];
+        let entries = self.ns.iter().filter(|(_, h)| is_type(self.cb, h)).chain(self.batch_types.iter());
+        for (tn, h) in entries {
+            let d = self.cb.def(h);
+            let Def::Type(t) = &*d else { continue };
+            // A constructor answers to its own name, to `Type.Ctor`, and to the type's namespace
+            // and its name: `ui.Command` for `ui.Line`'s `Command`, so a library's constructors
+            // read like its other names.
+            let space = tn.rsplit_once('.').map(|(ns, _)| ns);
+            for (c, _) in t.variants.iter().flatten() {
+                let in_space = space.is_some_and(|ns| {
+                    name.len() == ns.len() + 1 + c.len() && name.starts_with(ns) && name[ns.len()..].starts_with('.') && name.ends_with(c.as_str())
+                });
+                if (name == c || name == format!("{tn}.{c}") || in_space) && !out.iter().any(|(ty, _)| ty == h) {
+                    out.push((h.clone(), c.clone()));
+                    from_lib.push(self.is_lib_name(tn));
+                }
+            }
+        }
+        // A bare constructor that this codebase's own types and a library's both have means the
+        // codebase's own: a library (std included) adding a variant never breaks code that
+        // already uses that name. The library's is still there qualified (`std.Dec.Rounding.Down`).
+        if out.len() > 1 && from_lib.contains(&false) && from_lib.contains(&true) {
+            out = out.into_iter().zip(from_lib).filter(|(_, lib)| !lib).map(|(c, _)| c).collect();
+        }
+        out
+    }
+}
+
+/// A canonical impl: how to refer to it, its definition, and its name.
+pub type ImplEntry = (Expr, Arc<TermDef>, String);
+
+/// The canonical impls visible to a patch, by `trait|head`. Definitions in the patch replace the
+/// namespace's. With `strict`, two impls of one trait for one type are an error (S0322).
+pub fn impl_index(cb: &Codebase, ns: &NsMap, pending: &Pending, strict: bool) -> TResult<HashMap<String, ImplEntry>> {
+    impl_index_of(cb, ns.iter(), pending, strict)
+}
+
+/// [`impl_index`] over the namespace entries that may be impls (`ns_impls`, in namespace order).
+fn impl_index_of<'n>(
+    cb: &Codebase,
+    ns_impls: impl Iterator<Item = (&'n String, &'n String)>,
+    pending: &Pending,
+    strict: bool,
+) -> TResult<HashMap<String, ImplEntry>> {
+    let mut index: HashMap<String, ImplEntry> = HashMap::new();
+    let mut add = |name: &str, r: Expr, d: Arc<TermDef>| -> TResult<()> {
+        let Some(im) = &d.impl_ else { return Ok(()) };
+        if im.named {
+            return Ok(());
+        }
+        let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
+        let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
+        let Some(head) = args.first().and_then(head_key) else { return Ok(()) };
+        let key = format!("{}|{}", im.trait_, head);
+        if strict && let Some(prev) = index.get(&key) {
+            let short = name.split('.').next().unwrap_or(name).to_lowercase();
+            return Err(err_with(
+                "check",
+                format!("two impls of the same trait for one type: `{}` and `{name}`", prev.2),
+                obj(&[("def", json!(name))]),
+                DiagParts::default()
+                    .id("S0322")
+                    .label("a second canonical impl")
+                    .help(vec![Help::msg(format!("delete one, or name one and pass it with `using`: `impl {short}Alt: ...`"))]),
+            ));
+        }
+        index.insert(key, (r, d, name.to_string()));
+        Ok(())
+    };
+    for (n, h) in ns_impls {
+        if pending.contains_key(n) {
+            continue;
+        }
+        if let Some(t) = cb.term(h) {
+            add(n, Expr::new(ExprKind::Ref { h: h.clone(), d: None }), t)?;
+        }
+    }
+    for (n, p) in pending {
+        add(n, Expr::new(ExprKind::BRef { name: n.clone(), d: None }), p.d.clone())?;
+    }
+    Ok(index)
+}
+
+/// The checker's view of a namespace. Sealed opaque types of pinned libraries have their
+/// friend lists renamed `library:friend`, which no definition here can be.
+pub struct Env<'a> {
+    pub cb: &'a Codebase,
+    pub ns: &'a NsMap,
+    pub pending: &'a Pending,
+    pub tables: &'a IndexMap<String, Type>,
+    names: NsNames<'a>,
+    sealed: Arc<HashMap<String, String>>,
+    /// The namespace's trait impls (name, hash), in namespace order.
+    impls: Arc<Vec<(String, String)>>,
+    index: OnceCell<HashMap<String, ImplEntry>>,
+}
+
+/// What an [`Env`] works out from the whole namespace (names by hash, sealed types), worked
+/// out once for the many definitions an edit checks against the same namespace.
+pub struct EnvBase {
+    rev: Arc<HashMap<String, String>>,
+    sealed: Arc<HashMap<String, String>>,
+    impls: Arc<Vec<(String, String)>>,
+}
+
+impl EnvBase {
+    pub fn new(cb: &Codebase, ns: &NsMap) -> EnvBase {
+        let mut sealed = HashMap::new();
+        for (n, h) in ns {
+            if n.contains('.') || !cb.is_lib_hash(h) {
+                continue;
+            }
+            if let Def::Lib(lib) = &*cb.def(h) {
+                for (h, owner) in lib.sealed.iter().flatten() {
+                    sealed.insert(h.clone(), owner.clone());
+                }
+            }
+        }
+        let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
+        EnvBase { rev: NsNames::new(cb, ns, &[]).rev, sealed: Arc::new(sealed), impls: Arc::new(impls) }
+    }
+}
+
+impl<'a> Env<'a> {
+    pub fn new(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a IndexMap<String, Type>) -> Env<'a> {
+        Env::with_base(cb, ns, pending, tables, &EnvBase::new(cb, ns))
+    }
+
+    /// [`Env::new`] from parts already worked out for this namespace.
+    pub fn with_base(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a IndexMap<String, Type>, base: &EnvBase) -> Env<'a> {
+        Env {
+            cb,
+            ns,
+            pending,
+            tables,
+            names: NsNames { cb, rev: base.rev.clone() },
+            sealed: base.sealed.clone(),
+            impls: base.impls.clone(),
+            index: OnceCell::new(),
+        }
+    }
+
+    /// Also seal these opaque types (hash -> owning library), as a dependency's are.
+    pub fn with_sealed(mut self, extra: impl IntoIterator<Item = (String, String)>) -> Env<'a> {
+        Arc::make_mut(&mut self.sealed).extend(extra);
+        self
+    }
+}
+
+impl TypeEnv for Env<'_> {
+    fn term_sig(&self, e: &Expr) -> TResult<Type> {
+        match &e.k {
+            ExprKind::BRef { name, .. } => {
+                if let Some(t) = self.tables.get(name) {
+                    return Ok(t.clone());
+                }
+                match self.pending.get(name) {
+                    Some(p) => Ok(p.d.sig.clone()),
+                    None => Err(err("internal", format!("internal: {name} is not pending"))),
+                }
+            }
+            ExprKind::Ref { h, .. } => match &*self.cb.def(h) {
+                Def::Type(_) => Err(err("type", format!("{} is a type, not a value", short_hash(h)))),
+                Def::Table(t) => Ok(table_type(&t.key, &t.row)),
+                Def::Lib(l) => Err(err(
+                    "type",
+                    format!(
+                        "{} is a library, not a value: use one of its names, such as `{}.something`",
+                        short_hash(h),
+                        l.name.rsplit('/').next().unwrap_or(&l.name)
+                    ),
+                )),
+                Def::Fn(t) | Def::Test(t) => Ok(t.sig.clone()),
+            },
+            _ => Err(err("internal", "internal: unexpected cref during check")),
+        }
+    }
+    fn type_def(&self, h: &str) -> Option<TypeDef> {
+        let d = self.cb.try_def(h)?;
+        let Def::Type(t) = &*d else { return None };
+        match (self.sealed.get(h), &t.opaque) {
+            (Some(owner), Some(op)) => {
+                let mut t = t.clone();
+                t.opaque = Some(op.iter().map(|f| format!("{owner}:{f}")).collect());
+                Some(t)
+            }
+            _ => Some(t.clone()),
+        }
+    }
+    fn type_name(&self, h: &str) -> String {
+        self.names.type_(h).unwrap_or_else(|| short_hash(h))
+    }
+    fn term_name(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::BRef { name, .. } => Some(name.clone()),
+            ExprKind::Ref { h, .. } => self.names.term(h),
+            _ => None,
+        }
+    }
+    fn term_def(&self, e: &Expr) -> Option<Arc<TermDef>> {
+        match &e.k {
+            ExprKind::BRef { name, .. } => self.pending.get(name).map(|p| p.d.clone()),
+            ExprKind::Ref { h, .. } => self.cb.term(h),
+            _ => None,
+        }
+    }
+    fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
+        let index = self.index.get_or_init(|| impl_index_of(self.cb, self.impls.iter().map(|(n, h)| (n, h)), self.pending, false).unwrap_or_default());
+        index.get(&format!("{trait_}|{head}")).map(|(r, d, _)| (r.clone(), d.clone()))
+    }
+    fn table_name(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::BRef { name, .. } => self.tables.contains_key(name).then(|| name.clone()),
+            ExprKind::Ref { h, .. } => match &*self.cb.def(h) {
+                Def::Table(t) => Some(t.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}

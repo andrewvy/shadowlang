@@ -1,0 +1,99 @@
+{
+ "credentials": {
+  "accessKeyId": "AKIDEXAMPLE",
+  "secretAccessKey": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+ },
+ "cases": [
+  {
+   "method": "GET",
+   "url": "https://s3.us-east-1.amazonaws.com/bucket/defs/sh1_abc",
+   "headers": {},
+   "payloadHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "region": "us-east-1",
+   "date": "2026-12-19T08:09:10.123Z",
+   "signed": {
+    "x-amz-date": "20261219T080910Z",
+    "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261219/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=5e16ed80aa33b1bad21f47bbcc461e58287d878612ed1c9a2e57a78f6d84e890"
+   }
+  },
+  {
+   "method": "PUT",
+   "url": "https://bucket.t3.storage.dev/refs/env/human%3Ayou",
+   "headers": {
+    "If-Match": "\"abc\"",
+    "content-type": "application/octet-stream"
+   },
+   "payloadHash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+   "region": "auto",
+   "date": "2026-12-19T08:09:10.123Z",
+   "signed": {
+    "if-match": "\"abc\"",
+    "content-type": "application/octet-stream",
+    "x-amz-date": "20261219T080910Z",
+    "x-amz-content-sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+    "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261219/auto/s3/aws4_request, SignedHeaders=content-type;host;if-match;x-amz-content-sha256;x-amz-date, Signature=eab06457fccf6257c60fcc785fd476b70f4f616ca06a7e28f3eb1c220a7d3142"
+   }
+  },
+  {
+   "method": "GET",
+   "url": "http://127.0.0.1:9000/b/?list-type=2&prefix=a%20b%2Fc&continuation-token=x%2By%3D",
+   "headers": {},
+   "payloadHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "region": "eu-west-1",
+   "date": "2026-12-19T08:09:10.123Z",
+   "signed": {
+    "x-amz-date": "20261219T080910Z",
+    "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261219/eu-west-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=feef94d6daf72b3d7f3188a69826f13fa7a09c93c0c88d936af0f11338988299"
+   }
+  },
+  {
+   "method": "PUT",
+   "url": "https://storage.googleapis.com/b/p/k",
+   "headers": {
+    "x-goog-if-generation-match": "0",
+    "content-type": "application/octet-stream"
+   },
+   "payloadHash": "abc",
+   "region": "auto",
+   "session": "FwoGZXIvYXdzEXAMPLE",
+   "date": "2026-12-19T08:09:10.123Z",
+   "signed": {
+    "x-goog-if-generation-match": "0",
+    "content-type": "application/octet-stream",
+    "x-amz-date": "20261219T080910Z",
+    "x-amz-content-sha256": "abc",
+    "x-amz-security-token": "FwoGZXIvYXdzEXAMPLE",
+    "authorization": "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261219/auto/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token;x-goog-if-generation-match, Signature=5bb092b1b839e354063b035c9ce267af40af3cca2205d904c290eb44697493a2"
+   }
+  }
+ ],
+ "uriEncode": [
+  [
+   "a b",
+   "a%20b",
+   "a%20b"
+  ],
+  [
+   "ü/ñ",
+   "%C3%BC%2F%C3%B1",
+   "%C3%BC/%C3%B1"
+  ],
+  [
+   "!'()*~._-",
+   "%21%27%28%29%2A~._-",
+   "%21%27%28%29%2A~._-"
+  ],
+  [
+   "key=value&x",
+   "key%3Dvalue%26x",
+   "key%3Dvalue%26x"
+  ],
+  [
+   "😀",
+   "%F0%9F%98%80",
+   "%F0%9F%98%80"
+  ]
+ ]
+}

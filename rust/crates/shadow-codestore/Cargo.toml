@@ -1,0 +1,43 @@
+[package]
+name = "shadow-codestore"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-codebase.workspace = true
+shadow-deploy.workspace = true
+shadow-libs.workspace = true
+shadow-lang.workspace = true
+shadow-tools.workspace = true
+shadow-server.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+hex.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "sync", "time", "rt"] }
+futures.workspace = true
+url.workspace = true
+indexmap.workspace = true
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
+http-body-util = "0.1"
+bytes = "1"
+rand = "0.8"
+percent-encoding = "2"
+regex = "1"
+aes-gcm = "0.10"
+reqwest = { workspace = true, features = ["stream"] }
+
+[dev-dependencies]
+# The generic runtime pieces, checked against what this crate writes (tests/generic_compat.rs).
+shadow-runtime.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+ed25519-dalek = "2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+base64.workspace = true
+hmac.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

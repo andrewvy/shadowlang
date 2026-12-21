@@ -1,0 +1,401 @@
+//! `shadow_lib`: the `shadow lib` subcommands as the MCP tool runs them (with
+//! `json: false` and a print sink). The same text as shadow-cli's libcli.rs, which
+//! prints to stdout and so cannot be used while stdout carries JSON-RPC.
+
+use crate::format::format_edit;
+use crate::{R, Workspace};
+use serde_json::Value;
+use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
+use shadow_core::ast::Def;
+use shadow_core::error::{Help, ShadowError};
+use shadow_core::hash::short_hash;
+use shadow_deploy::keys::expand_home;
+use shadow_lang::print::print_sig;
+use shadow_libs::{
+    AddOptions, ApiDiff, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release, library_tests, plan_upgrade, remove_library,
+    required_bump, std_release, upgrade_library, verify_pins, verify_release,
+};
+use shadow_store::http::HttpStore;
+use shadow_store::{DirStore, ObjectStore};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const LIB_HELP: &str = r#"Libraries (shadow lib)
+  shadow lib ls                             libraries pinned on the branch
+  shadow lib add <owner/name|std> [--version 1.2.0] [--as alias] [--allow "Log,Http<https://..>"]
+                 [--require-human]          install a release: every definition is re-checked here;
+                                            a library may perform only the effects you --allow
+  shadow lib show <alias|owner/name>        exports, publisher, effects, versions
+  shadow lib diff <alias> [--version v]     what an upgrade would change, without changing anything
+  shadow lib upgrade <alias> [--version v] [--allow ..]
+                                            one patch: callers move to the new code, to-dos for what breaks
+  shadow lib remove <alias>                 refused while code uses it
+  shadow lib test <alias>                   run the library's own tests
+  shadow lib verify                         re-check every pinned release from its hash up
+  shadow lib publish <owner/name> <version> [--key ~/.ssh/id_ed25519_sk] [--handoff-key <old key>]
+                                            sign this branch as a release; the version number must
+                                            match the API change (removed or retyped = major)
+  shadow lib search [text]                  names in the registry
+  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json"#;
+
+/// What the tool passes: `pos` is ["lib", action, name?]; the only flags are version and as.
+pub struct LibArgs<'a> {
+    pub action: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub alias: Option<&'a str>,
+    pub allow: Option<Vec<String>>,
+    pub branch: &'a str,
+}
+
+fn err(code: &str, message: impl Into<String>) -> Box<ShadowError> {
+    Box::new(ShadowError::simple(code, message))
+}
+
+fn usage(msg: &str) -> Box<ShadowError> {
+    let mut e = ShadowError::simple("usage", msg);
+    e.id = Some("S0801".into());
+    e.notes.push(LIB_HELP.into());
+    Box::new(e)
+}
+
+fn publisher_text(publisher: &str, human: bool) -> String {
+    if publisher == "toolchain" {
+        return "built by this toolchain from source".into();
+    }
+    format!("signed by {publisher}{}", if human { " with a security key" } else { " (software key)" })
+}
+
+fn diff_lines(d: &ApiDiff) -> Vec<String> {
+    let mut out = vec![];
+    out.extend(d.added.iter().map(|n| format!("  + {n}")));
+    out.extend(d.removed.iter().map(|n| format!("  - {n}  (removed: code using it gets a to-do)")));
+    out.extend(d.retyped.iter().map(|n| format!("  ! {n}  (type changed: callers are re-checked)")));
+    out.extend(d.reimplemented.iter().map(|n| format!("  ~ {n}  (new code, same type)")));
+    if !d.footprint.added.is_empty() {
+        out.push(format!("  ! performs new effects: {{{}}}", d.footprint.added.join(", ")));
+    }
+    if out.is_empty() {
+        out.push("  no change to the API".into());
+    }
+    out.push(format!("  this is a {} change", required_bump(d)));
+    out
+}
+
+fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> {
+    r.ok_or_else(|| {
+        let mut e = ShadowError::simple("lib", format!("no registry to {what}"));
+        e.id = Some("S0906".into());
+        e.help.push(Help::msg("pass `--registry <folder>`, or set \"registry\" in .shadow/config.json"));
+        Box::new(e)
+    })
+}
+
+/// The registry from SHADOW_REGISTRY or "registry" in the workspace config (the tool passes no --registry).
+pub fn open_registry(ws: &Workspace) -> R<Option<Registry>> {
+    let w = std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()).or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string));
+    let Some(w) = w else { return Ok(None) };
+    open_registry_at(ws, w).map(Some)
+}
+
+/// A registry by its address: a folder, a bucket, or a Shadow Hub's `/r/<name>`.
+pub fn open_registry_at(ws: &Workspace, w: String) -> R<Registry> {
+    let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
+        let vars: HashMap<String, String> = std::env::vars().collect();
+        shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| err("store", e.to_string()))?))
+    } else if w.starts_with("http://") || w.starts_with("https://") {
+        // A Shadow Hub registry: signed in with `shadow hub login`, read private registries as you.
+        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| !v.is_empty()).or_else(|| ws.hub_token.and_then(|f| f(&w, "r")));
+        shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| err("store", e.to_string()))?))
+    } else {
+        let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
+        shadow_store::packed::packed(Arc::new(DirStore::open(dir).map_err(|e| err("store", e.to_string()))?))
+    };
+    Ok(Registry::new(store, w))
+}
+
+/// On a Hub, the first of a library's owner's registry, the public one and the configured one
+/// that has it; an upgrade goes back to the registry its pin came from.
+async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: Option<&str>, arg: Option<&str>, branch: &str) -> R<Option<Registry>> {
+    match (action, arg) {
+        (Some("add" | "show"), Some(name)) if name.contains('/') => {
+            let Some(c) = configured else { return Ok(None) };
+            for url in shadow_libs::registry_candidates(&c.r#where, name) {
+                if url == c.r#where.trim_end_matches('/') {
+                    break;
+                }
+                if let Ok(reg) = open_registry_at(ws, url)
+                    && reg.versions(name).await.is_ok_and(|v| !v.is_empty())
+                {
+                    return Ok(Some(reg));
+                }
+            }
+            Ok(Some(c))
+        }
+        (Some("diff" | "upgrade"), Some(alias)) => {
+            let cb = &mut ws.envs.cb;
+            let source = async {
+                let ns = cb.get_ns(&cb.ns_hash_of(branch).await.ok()?).await.ok()?;
+                cb.load_ns(&ns).await.ok()?;
+                libs_of(&ns, cb).get(alias)?.source.clone()
+            }
+            .await;
+            match source {
+                Some(s) => open_registry_at(ws, s).map(Some),
+                None => Ok(configured),
+            }
+        }
+        _ => Ok(configured),
+    }
+}
+
+/// An edit summary without the hundreds of mounted names a library brings.
+fn format_edit_short(r: &EditResult) -> String {
+    let name_of = |o: &PatchOp| -> Option<String> {
+        match o {
+            PatchOp::Add { name, .. } | PatchOp::Replace { name, .. } | PatchOp::Propagate { name, .. } | PatchOp::Delete { name, .. } => Some(name.clone()),
+            PatchOp::Rename { .. } => None,
+        }
+    };
+    let names: Vec<String> = r.ops.iter().filter_map(name_of).collect();
+    let mounted = |n: &str| n.find('.').is_some_and(|i| names.iter().any(|m| m == &n[..i]));
+    let ops: Vec<PatchOp> = r.ops.iter().filter(|o| name_of(o).is_none_or(|n| !mounted(&n))).cloned().collect();
+    let hidden = r.ops.len() - ops.len();
+    let text = format_edit(&EditResult { ops, ..r.clone() });
+    if hidden > 0 { format!("{text}\n  ({hidden} library name{} mounted, moved or unmounted)", if hidden == 1 { "" } else { "s" }) } else { text }
+}
+
+fn kind_of(d: &Def) -> &'static str {
+    match d {
+        Def::Fn(_) => "fn",
+        Def::Test(_) => "test",
+        Def::Type(_) => "type",
+        Def::Table(_) => "table",
+        Def::Lib(_) => "lib",
+    }
+}
+
+/// Run one `shadow lib` subcommand and return what it would print.
+pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
+    let registry = open_registry(ws)?;
+    let branch = a.branch;
+    let arg = a.name;
+    let registry = registry_for(ws, registry, a.action, arg, branch).await?;
+    let identity = ws.identity.clone();
+    let cb = &mut ws.envs.cb;
+    match a.action {
+        None | Some("ls") => {
+            let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+            cb.load_ns(&ns).await?;
+            let pins = libs_of(&ns, cb);
+            if pins.is_empty() {
+                return Ok("no libraries pinned. Add one with `shadow lib add <owner/name>`, or the standard library with `shadow lib add std`.".into());
+            }
+            Ok(pins
+                .iter()
+                .map(|(alias, p)| {
+                    format!(
+                        "{} {} {}  {} names, may perform {{{}}}, {}",
+                        shadow_tools::nav::pad_end(alias, 12),
+                        p.name,
+                        p.version,
+                        p.exports.len(),
+                        p.allow.join(", "),
+                        publisher_text(&p.publisher, p.human)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        Some("add") => {
+            let Some(arg) = arg else { return Err(usage("`shadow lib add` needs a library name, such as acme/text or std")) };
+            let is_std = arg == STD_ALIAS || arg == STD_NAME;
+            let reg = if is_std { None } else { Some(require_registry(registry.as_ref(), &format!("install {arg} from"))?) };
+            let r = add_library(
+                cb,
+                AddOptions {
+                    branch,
+                    author: &identity,
+                    name: arg,
+                    version: a.version,
+                    registry: reg,
+                    alias: a.alias,
+                    allow: a.allow.unwrap_or_default(),
+                    require_human: false,
+                },
+            )
+            .await?;
+            let v = &r.verified;
+            Ok([
+                format!("added {}: {} {} ({}), {}", r.alias, v.release.name(), v.release.version(), short_hash(&v.hash), publisher_text(&v.publisher, v.human)),
+                format!("  {} names under {}.*, every definition re-checked here; performs {{{}}}", v.release.exports().len(), r.alias, v.footprint.join(", ")),
+                r.also
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "also pinned {}: {} {} ({}), because {}'s API uses `{}`\n",
+                            a.alias,
+                            a.name,
+                            a.version,
+                            short_hash(&a.release),
+                            a.for_,
+                            a.because
+                        )
+                    })
+                    .collect::<String>()
+                    + &format_edit_short(&r.edit),
+            ]
+            .join("\n"))
+        }
+        Some("show") => {
+            let Some(arg) = arg else { return Err(usage("`shadow lib show` needs an alias or a library name")) };
+            let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+            cb.load_ns(&ns).await?;
+            let pins = libs_of(&ns, cb);
+            let pin = pins.get(arg).cloned();
+            let mut memo = HashMap::new();
+            let mut versions: Vec<String> = vec![];
+            let v: Verified = if let Some(p) = &pin {
+                verify_release(cb, &p.release, &mut memo).await?
+            } else if arg == STD_ALIAS || arg == STD_NAME {
+                let std = std_release().await?;
+                std.fetch_into(cb.store.as_ref()).await?;
+                verify_release(cb, &std.hash, &mut memo).await?
+            } else {
+                let reg = require_registry(registry.as_ref(), &format!("look {arg} up in"))?;
+                let (_, hash) = reg.release_of(arg, a.version).await?;
+                fetch_release(reg.store.clone(), cb.store.as_ref(), &hash).await?;
+                versions = reg.versions(arg).await?;
+                verify_release(cb, &hash, &mut memo).await?
+            };
+            let exports = v.release.exports();
+            cb.preload(exports.values()).await?;
+            let rns: NsMap = cb.get_ns(v.release.ns()).await?;
+            let names = cb.names(&rns);
+            let deps = v.release.deps();
+            let mut lines = vec![
+                format!(
+                    "{} {}  release {}{}",
+                    v.release.name(),
+                    v.release.version(),
+                    short_hash(&v.hash),
+                    if pin.is_some() { format!(", pinned here as {arg}") } else { String::new() }
+                ),
+                format!("  {}", publisher_text(&v.publisher, v.human)),
+                format!(
+                    "  performs {{{}}}{}",
+                    v.footprint.join(", "),
+                    pin.as_ref().map(|p| format!("; this codebase allows {{{}}}", p.allow.join(", "))).unwrap_or_default()
+                ),
+            ];
+            if !deps.is_empty() {
+                lines.push(format!("  depends on {}", deps.iter().map(|(al, (n, ver, _))| format!("{n} {ver} (as {al})")).collect::<Vec<_>>().join(", ")));
+            }
+            if !versions.is_empty() {
+                lines.push(format!("  versions: {}", versions.join(", ")));
+            }
+            lines.push(String::new());
+            for (n, h) in exports.iter() {
+                let d = cb.def(h);
+                let sig = match &*d {
+                    Def::Fn(t) | Def::Test(t) => print_sig(t, &names),
+                    _ => String::new(),
+                };
+                let prefix = if pin.is_some() { format!("{arg}.") } else { String::new() };
+                let tail = if !sig.is_empty() {
+                    format!(" : {sig}")
+                } else if kind_of(&d) == "type" {
+                    "  (type)".into()
+                } else {
+                    String::new()
+                };
+                lines.push(format!("  {prefix}{n}{tail}"));
+            }
+            Ok(lines.join("\n"))
+        }
+        Some(s @ ("diff" | "upgrade")) => {
+            let Some(arg) = arg else { return Err(usage(&format!("`shadow lib {s}` needs the alias of a pinned library"))) };
+            let o = UpgradeOptions { branch, author: &identity, alias: arg, version: a.version, registry: registry.as_ref(), allow: a.allow };
+            let head = |p: &shadow_libs::UpgradePlan| {
+                format!(
+                    "{arg}: {} {} -> {}, {}",
+                    p.from.release.name(),
+                    p.from.release.version(),
+                    p.to.release.version(),
+                    publisher_text(&p.to.publisher, p.to.human)
+                )
+            };
+            if s == "diff" {
+                let plan = plan_upgrade(cb, &o).await?;
+                let mut lines = vec![head(&plan)];
+                lines.extend(diff_lines(&plan.diff));
+                return Ok(lines.join("\n"));
+            }
+            let (plan, edit) = upgrade_library(cb, &o).await?;
+            Ok(match &edit {
+                Some(e) => {
+                    let mut lines = vec![head(&plan)];
+                    lines.extend(diff_lines(&plan.diff));
+                    lines.push(format_edit_short(e));
+                    lines.join("\n")
+                }
+                None => format!("{arg} is already at {}", plan.to.release.version()),
+            })
+        }
+        Some("remove") => {
+            let Some(arg) = arg else { return Err(usage("`shadow lib remove` needs the alias of a pinned library")) };
+            let r = remove_library(cb, branch, &identity, arg).await?;
+            Ok(format!("removed {arg}\n{}", format_edit_short(&r)))
+        }
+        Some("test") => {
+            let Some(arg) = arg else { return Err(usage("`shadow lib test` needs the alias of a pinned library")) };
+            let (_, tests) = library_tests(cb, branch, arg).await?;
+            let only: NsMap = tests.into_iter().collect();
+            let results = ws.envs.run_tests(&only).await?;
+            let bad = results.iter().filter(|t| !t.pass).count();
+            let mut lines: Vec<String> = results
+                .iter()
+                .map(|t| format!("{} {}{}", if t.pass { "ok  " } else { "FAIL" }, t.name, t.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()))
+                .collect();
+            lines.push(format!("{}/{} pass", results.len() - bad, results.len()));
+            Ok(lines.join("\n"))
+        }
+        Some("verify") => {
+            let rows = verify_pins(cb, branch).await?;
+            if rows.is_empty() {
+                return Ok("no libraries pinned".into());
+            }
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    let tail =
+                        if r.ok { format!(", performs {{{}}}", r.footprint.join(", ")) } else { format!(": {}", r.error.as_deref().unwrap_or_default()) };
+                    format!("{} {}: {} {}{tail}", if r.ok { "ok  " } else { "FAIL" }, r.alias, r.name, r.version)
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        // The tool never passes a version as a second word, so publishing is always refused here:
+        // it is a person's step, signed on their machine.
+        Some("publish") => Err(usage("`shadow lib publish` needs a name and a version: shadow lib publish acme/text 1.0.0")),
+        Some("search") => {
+            let reg = require_registry(registry.as_ref(), "search")?;
+            let q = arg.unwrap_or_default().to_lowercase();
+            let mut rows = vec![];
+            for n in reg.names().await? {
+                if !q.is_empty() && !n.to_lowercase().contains(&q) {
+                    continue;
+                }
+                let vs = reg.versions(&n).await?;
+                let k = vs.len();
+                rows.push(format!("{n} {}  ({k} version{})", vs.last().map(String::as_str).unwrap_or("(no versions)"), if k == 1 { "" } else { "s" }));
+            }
+            Ok(if rows.is_empty() {
+                format!("nothing in {}{}", reg.r#where, if q.is_empty() { String::new() } else { format!(" matches \"{q}\"") })
+            } else {
+                rows.join("\n")
+            })
+        }
+        Some(other) => Err(usage(&format!("unknown `shadow lib` command `{other}`"))),
+    }
+}

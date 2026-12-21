@@ -1,0 +1,350 @@
+//! Jets: native implementations of standard library definitions, found by hash.
+//!
+//! A definition is its hash, so a runtime that knows a hash's meaning may run it natively. A
+//! jet answers exactly what the definition answers (the same value, the same error, the same
+//! callback calls in the same order, so the same effects); only the time it takes and the fuel it
+//! charges differ. Fuel stays deterministic: a jet charges one step per call plus one per item it
+//! touches. A definition whose hash is not listed here runs as written, and a new std release
+//! (new hashes) runs as written until its jets are listed.
+//!
+//! `shadow-libs/tests/jets.rs` checks that every hash below is the std definition it names, and
+//! that each jet answers as its definition does over a corpus of inputs.
+
+use crate::eval::{MAX_LIST, R, Runtime, fail, sized};
+use crate::value::Value;
+use shadow_core::text;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+pub(crate) type Jet = fn(&Runtime, &[Value]) -> R<Value>;
+
+/// (hash, the std name it is pinned as), once per hash version std is built in.
+pub const JETS: &[(&str, &str)] = &[
+    ("sh1_e2c3500246f749409595443fc08a5d62", "std.Int.abs"),
+    ("sh1_6600e45ae6dca28d301341f2d6ba2f3a", "std.Int.clamp"),
+    ("sh1_6e6d9cb01e192ab23060a1c948c7df33", "std.Int.max"),
+    ("sh1_e8ad6de6f454009dac0f107d19237153", "std.Int.min"),
+    ("sh1_ae2ec140d5ea65bbaced246d51f56f64", "std.Int.sign"),
+    ("sh1_79a20cbcaa6e77a65ec39031d590c272", "std.List.all"),
+    ("sh1_70e50390f0bf57db52ef87566c552748", "std.List.any"),
+    ("sh1_836871426b6b7543769d1371b3a4a9ac", "std.List.count"),
+    ("sh1_fd3aff50c916ede5a3aa2eda8134c968", "std.List.drop"),
+    ("sh1_ed48a2f27e50680120d7aaa689a8042b", "std.List.filterMap"),
+    ("sh1_c87e9331e13c4011ffcd4895f5d67c23", "std.List.find"),
+    ("sh1_c85144e5112b3945da5792fbc74ea82a", "std.List.findIndex"),
+    ("sh1_fdf7b06e1c96c6036e01af2db41d0c91", "std.List.first"),
+    ("sh1_14e3b5c6f0e88b3c3da2a71248074c87", "std.List.flatMap"),
+    ("sh1_2083f04ecdde7d14c4dc030016882290", "std.List.flatten"),
+    ("sh1_4b5839522c1e64a3496ae97d2d178cf7", "std.List.indexed"),
+    ("sh1_69b7e00e57f28edcad8d13685d51c047", "std.List.last"),
+    ("sh1_5eb661ab82486f4c9e7826966d6af663", "std.List.repeat"),
+    ("sh1_6dba0ed03d8fef1408f075bd1084bb7e", "std.List.take"),
+    ("sh1_4ea693957b33bd4d5016c20c8e364d11", "std.List.zip"),
+    ("sh1_c4bf150d8a94d13d5464c3c82c4262cd", "std.Text.endsWith"),
+    ("sh1_f08b093e8db8ee3ed2b39b820d25430b", "std.Text.lines"),
+    ("sh1_a818252aab775989b13703e60c03a460", "std.Text.padEnd"),
+    ("sh1_35aa5ae797ca9f74e21da96971e59752", "std.Text.padStart"),
+    ("sh1_7530657147fb9197ed7abf875ba85cf3", "std.Text.repeat"),
+    ("sh1_e572e470912da48dd8d97d475cc8a018", "std.Text.replace"),
+    ("sh1_ca877cee5fe65744f42b00de0b15e4e3", "std.Text.truncate"),
+    ("sh1_781e2ff0a4f36303457a7f82c95fa8c0", "std.Text.words"),
+    // The same definitions under sh2 (std is built in the hash version a process writes).
+    ("sh2_e2c3500246f749409595443fc08a5d6273d5186fda8e6f34d08b59eba9200eeb", "std.Int.abs"),
+    ("sh2_9f21bc9f3e0c005cc2c36a3f115fd9a28068a1c6ceeed6179e88d21b042dc333", "std.Int.clamp"),
+    ("sh2_6e6d9cb01e192ab23060a1c948c7df33584d440799e90eca972ccd79abebd9a1", "std.Int.max"),
+    ("sh2_e8ad6de6f454009dac0f107d19237153592ddd8986c15bf9ebc76912ede18ef0", "std.Int.min"),
+    ("sh2_ae2ec140d5ea65bbaced246d51f56f64d80b5d9298fae0cf3b5a39e668aec65e", "std.Int.sign"),
+    ("sh2_79a20cbcaa6e77a65ec39031d590c272e203d33b0e4bb37d5fcd9f2d86474d4b", "std.List.all"),
+    ("sh2_70e50390f0bf57db52ef87566c5527480ba11a7c1c60686c2d17274564fd50fa", "std.List.any"),
+    ("sh2_836871426b6b7543769d1371b3a4a9acdded1b0442cfd71c38703293c1713904", "std.List.count"),
+    ("sh2_8aa89e2657d0a9a1bb658f6faf070dcc02f34c2dce89955454b7e46e9ba2f1c0", "std.List.drop"),
+    ("sh2_ed48a2f27e50680120d7aaa689a8042bc160ad9de8bf3119fceea21ee7b18cd4", "std.List.filterMap"),
+    ("sh2_c87e9331e13c4011ffcd4895f5d67c23c7ed5f233e4e4dc4de640572e87fdc83", "std.List.find"),
+    ("sh2_c85144e5112b3945da5792fbc74ea82a5f4a29c515bc58e15e4aae55567443c8", "std.List.findIndex"),
+    ("sh2_fdf7b06e1c96c6036e01af2db41d0c9167c0b9fdaf64616a4f61474d03604060", "std.List.first"),
+    ("sh2_14e3b5c6f0e88b3c3da2a71248074c87ffa5d3a9567cf92ffaf13dd8495b6cdf", "std.List.flatMap"),
+    ("sh2_2083f04ecdde7d14c4dc030016882290bd6baebb08de89c61667d7088197a93b", "std.List.flatten"),
+    ("sh2_b30f64d69dbc7add6c0196009fe363ddb7325b6532e3489819faa691f1eb99dc", "std.List.indexed"),
+    ("sh2_69b7e00e57f28edcad8d13685d51c047ee384c488c374ce1bf282f6f7fe76da6", "std.List.last"),
+    ("sh2_5eb661ab82486f4c9e7826966d6af663e87b001f7ebfd6447048b65d34778024", "std.List.repeat"),
+    ("sh2_48dca98580be7663e5ab5a0ce183f8e86acd03a790960d425e0b04cf7ee87908", "std.List.take"),
+    ("sh2_305a3a295828456c06cd30a38cad72f624f2da532f2542ecb3a46603af5247ca", "std.List.zip"),
+    ("sh2_ff07075a5e7091b7635574228acb6552a2a829c7ea12227215bd2ab1689708f3", "std.Text.endsWith"),
+    ("sh2_93e4cc7a8f2140a91500c9f704a48f6de8cfdc9d9e54e80e14fedf2c98a1fdac", "std.Text.lines"),
+    ("sh2_bf87ef26f9fa96f7391980f021d924c2f9c3c8556b76f1d77015c1a90f6a3a44", "std.Text.padEnd"),
+    ("sh2_dcc0464e68c6eb85e1d503c627ea846752648adc3c96fe5a9b3a67216c17249a", "std.Text.padStart"),
+    ("sh2_28b66894fed52454c0fbfd15cabc9fe35dcc8a5570e1109583cdd72015e2bb8b", "std.Text.repeat"),
+    ("sh2_e572e470912da48dd8d97d475cc8a018b0836f32a7507c505411876539addf90", "std.Text.replace"),
+    ("sh2_f6cb6d38718d33a00fc2a8e8b5899a27d9907b2e152f40ff9a341a5cd4aec285", "std.Text.truncate"),
+    ("sh2_65a0c982fc32e9173faab285310a6f3864b89bf09bb807eddd38c3e0f63e6e98", "std.Text.words"),
+];
+
+fn native(name: &str) -> Jet {
+    match name {
+        "std.Int.abs" => |_, a| if int(a, 0) < 0 { crate::builtins::arith("-", 0, int(a, 0)) } else { Ok(Value::Int(int(a, 0))) },
+        "std.Int.clamp" => |_, a| Ok(Value::Int(int(a, 1).max(int(a, 0).min(int(a, 2))))),
+        "std.Int.max" => |_, a| Ok(Value::Int(int(a, 0).max(int(a, 1)))),
+        "std.Int.min" => |_, a| Ok(Value::Int(int(a, 0).min(int(a, 1)))),
+        "std.Int.sign" => |_, a| Ok(Value::Int(int(a, 0).signum())),
+        "std.List.all" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            let mut acc = Value::Bool(true);
+            for x in xs {
+                // `acc && check(x)`: once false, check is not called again.
+                if acc.truthy() {
+                    acc = rt.apply(f, vec![x.clone()])?;
+                }
+            }
+            Ok(acc)
+        },
+        "std.List.any" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            let mut acc = Value::Bool(false);
+            for x in xs {
+                if !acc.truthy() {
+                    acc = rt.apply(f, vec![x.clone()])?;
+                }
+            }
+            Ok(acc)
+        },
+        "std.List.count" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            let mut n: i64 = 0;
+            for x in xs {
+                if rt.apply(f, vec![x.clone()])?.truthy() {
+                    n += 1;
+                }
+            }
+            Ok(Value::Int(n))
+        },
+        "std.List.drop" => |rt, a| {
+            let xs = list(a, 0);
+            let from = int(a, 1).max(0);
+            let from = if from as u64 >= xs.len() as u64 { xs.len() } else { from as usize };
+            rt.charge(xs.len() - from)?;
+            Ok(Value::list(xs[from..].to_vec()))
+        },
+        "std.List.filterMap" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            let mut out = Vec::new();
+            for x in xs {
+                let y = rt.apply(f, vec![x.clone()])?;
+                match &y {
+                    Value::Ctor(c) if &*c.c == "Some" => out.push(c.a.first().cloned().unwrap_or_default()),
+                    Value::Ctor(c) if &*c.c == "None" => {}
+                    _ => return fail("runtime", "no match arm matched"),
+                }
+            }
+            Ok(Value::list(out))
+        },
+        "std.List.find" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            for x in xs {
+                if rt.apply(f, vec![x.clone()])?.truthy() {
+                    return Ok(Value::some(x.clone()));
+                }
+            }
+            Ok(Value::none())
+        },
+        "std.List.findIndex" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            for (i, x) in xs.iter().enumerate() {
+                if rt.apply(f, vec![x.clone()])?.truthy() {
+                    return Ok(Value::some(Value::Int(i as i64)));
+                }
+            }
+            Ok(Value::none())
+        },
+        "std.List.first" => |_, a| Ok(Value::opt(list(a, 0).first().cloned())),
+        "std.List.flatMap" => |rt, a| {
+            let (xs, f) = (list(a, 0), arg(a, 1));
+            rt.charge(xs.len())?;
+            let mut out: Vec<Value> = Vec::new();
+            for x in xs {
+                let ys = rt.apply(f, vec![x.clone()])?;
+                out.extend_from_slice(ys.as_list().unwrap_or_default());
+                if out.len() > MAX_LIST {
+                    return fail("limit", format!("a List grew past {MAX_LIST} items"));
+                }
+            }
+            Ok(Value::list(out))
+        },
+        "std.List.flatten" => |rt, a| {
+            let xss = list(a, 0);
+            rt.charge(xss.len())?;
+            let mut out: Vec<Value> = Vec::new();
+            for xs in xss {
+                out.extend_from_slice(xs.as_list().unwrap_or_default());
+                if out.len() > MAX_LIST {
+                    return fail("limit", format!("a List grew past {MAX_LIST} items"));
+                }
+            }
+            Ok(Value::list(out))
+        },
+        "std.List.indexed" => |rt, a| {
+            let xs = list(a, 0);
+            rt.charge(xs.len())?;
+            Ok(Value::list(xs.iter().enumerate().map(|(i, x)| pair(Value::Int(i as i64), x.clone())).collect()))
+        },
+        "std.List.last" => |_, a| Ok(Value::opt(list(a, 0).last().cloned())),
+        "std.List.repeat" => |rt, a| {
+            let n = repeat_count(int(a, 1))?;
+            rt.charge(n)?;
+            Ok(Value::list(vec![arg(a, 0).clone(); n]))
+        },
+        "std.List.take" => |rt, a| {
+            let xs = list(a, 0);
+            let n = int(a, 1).clamp(0, xs.len() as i64) as usize;
+            rt.charge(n)?;
+            Ok(Value::list(xs[..n].to_vec()))
+        },
+        "std.List.zip" => |rt, a| {
+            let (xs, ys) = (list(a, 0), list(a, 1));
+            rt.charge(xs.len().min(ys.len()))?;
+            Ok(Value::list(xs.iter().zip(ys.iter()).map(|(x, y)| pair(x.clone(), y.clone())).collect()))
+        },
+        // The Text jets cut and count characters (grapheme clusters) with `shadow_core::text`,
+        // as the builtins their definitions call do.
+        "std.Text.endsWith" => |rt, a| {
+            let (t, s) = (text(a, 0), text(a, 1));
+            rt.charge(s.len())?;
+            let (n, m) = (text::count(t), text::count(s));
+            if m > n {
+                return Ok(Value::Bool(false));
+            }
+            fits(n)?;
+            let cs = text::chars(t);
+            Ok(Value::Bool(Value::text(cs[n - m..].concat()).as_str() == Some(s)))
+        },
+        "std.Text.lines" => |rt, a| {
+            let t = text(a, 0);
+            rt.charge(t.len())?;
+            let t = replace(t, "\r\n", "\n")?;
+            let ls = text::split(t.as_str().unwrap_or_default(), "\n");
+            fits(ls.len())?;
+            Ok(Value::list(ls.into_iter().map(Value::text).collect()))
+        },
+        "std.Text.padEnd" => |rt, a| {
+            let (t, fill) = (text(a, 0), text(a, 2));
+            if fill.is_empty() {
+                return Ok(Value::text(t));
+            }
+            let pad = padding(rt, t, int(a, 1), fill)?;
+            sized(Value::text(format!("{t}{pad}")))
+        },
+        "std.Text.padStart" => |rt, a| {
+            let (t, fill) = (text(a, 0), text(a, 2));
+            if fill.is_empty() {
+                return Ok(Value::text(t));
+            }
+            let pad = padding(rt, t, int(a, 1), fill)?;
+            sized(Value::text(format!("{pad}{t}")))
+        },
+        "std.Text.repeat" => |rt, a| {
+            let (t, n) = (text(a, 0), repeat_count(int(a, 1))?);
+            rt.charge(n)?;
+            sized(Value::text(t.repeat(n)))
+        },
+        "std.Text.replace" => |rt, a| {
+            let (t, target, with) = (text(a, 0), text(a, 1), text(a, 2));
+            if target.is_empty() {
+                return Ok(Value::text(t));
+            }
+            rt.charge(t.len())?;
+            sized(replace(t, target, with)?)
+        },
+        "std.Text.truncate" => |rt, a| {
+            let (t, n) = (text(a, 0), int(a, 1));
+            let len = text::count(t);
+            if (len as i64) <= n {
+                return Ok(Value::text(t));
+            }
+            fits(len)?;
+            let keep = (n.max(3) - 3) as usize;
+            rt.charge(keep)?;
+            sized(Value::text(format!("{}...", text::chars(t)[..keep.min(len)].concat())))
+        },
+        "std.Text.words" => |rt, a| {
+            let t = text(a, 0);
+            rt.charge(t.len())?;
+            let t = replace(t, "\n", " ")?;
+            let t = replace(t.as_str().unwrap_or_default(), "\t", " ")?;
+            let ws = text::split(t.as_str().unwrap_or_default(), " ");
+            fits(ws.len())?;
+            Ok(Value::list(ws.into_iter().filter(|w| !w.is_empty()).map(Value::text).collect()))
+        },
+        other => unreachable!("no jet for {other}"),
+    }
+}
+
+/// The jet for a definition's hash, if it has one.
+pub(crate) fn jet(h: &str) -> Option<Jet> {
+    static MAP: OnceLock<HashMap<&'static str, Jet>> = OnceLock::new();
+    MAP.get_or_init(|| JETS.iter().map(|(h, name)| (*h, native(name))).collect()).get(h).copied()
+}
+
+fn arg(a: &[Value], i: usize) -> &Value {
+    a.get(i).unwrap_or(&Value::Unit)
+}
+
+fn int(a: &[Value], i: usize) -> i64 {
+    arg(a, i).as_int().unwrap_or(0)
+}
+
+fn text(a: &[Value], i: usize) -> &str {
+    arg(a, i).as_str().unwrap_or_default()
+}
+
+fn list(a: &[Value], i: usize) -> &[Value] {
+    arg(a, i).as_list().unwrap_or_default()
+}
+
+fn pair(x: Value, y: Value) -> Value {
+    let mut f = crate::value::Fields::with_capacity(2);
+    f.insert("first".into(), x);
+    f.insert("second".into(), y);
+    Value::rec(f)
+}
+
+/// A List of `n` items made on the way (by Text.split or Text.chars) must fit, as it must there.
+fn fits(n: usize) -> R<()> {
+    if n > MAX_LIST {
+        return fail("limit", format!("a List grew past {MAX_LIST} items"));
+    }
+    Ok(())
+}
+
+/// How many copies `List.range(0, n)` makes, with its limit.
+fn repeat_count(n: i64) -> R<usize> {
+    if n > MAX_LIST as i64 {
+        return fail("limit", format!("a List grew past {MAX_LIST} items"));
+    }
+    Ok(n.max(0) as usize)
+}
+
+/// `Text.join(List.take(Text.chars(Text.repeat(fill, width)), width - Text.length(t)), "")`.
+fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
+    let n = repeat_count(width)?;
+    let repeated = sized(Value::text(fill.repeat(n)))?;
+    let cs = text::chars(repeated.as_str().unwrap_or_default());
+    if !cs.is_empty() {
+        fits(cs.len())?;
+    }
+    let need = width.saturating_sub(text::count(t) as i64).max(0) as usize;
+    rt.charge(need)?;
+    Ok(cs[..need.min(cs.len())].concat())
+}
+
+/// std.Text.replace as written: `Text.join(Text.split(t, target), with)`, with `target` not
+/// empty. The split's List must fit.
+fn replace(t: &str, target: &str, with: &str) -> R<Value> {
+    let parts = text::split(t, target);
+    fits(parts.len())?;
+    Ok(Value::text(parts.join(with)))
+}

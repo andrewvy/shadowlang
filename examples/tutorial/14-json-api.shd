@@ -1,0 +1,88 @@
+// A JSON API: handlers ask for typed parameters (extractors), and errors are
+// JSON with Result<T, HttpError>. Stands on its own. 06-http.shd reads JSON
+// field by field with Request.json; this is the shorter way.
+//
+//   shadow edit examples/tutorial/14-json-api.shd --intent "items api"
+//   shadow env set dev --router items.router --grant Db
+//   shadow promote dev
+
+type NewItem = { title: Text, due: Option<Int>, tags: List<Text> }
+type Item = { list: Text, title: Text, due: Int, tags: List<Text>, by: Text }
+type ListAt = { list: Text }           // the route's :list
+type Caller = { name: Text }
+
+// Who is calling: the bearer token's owner, or a 401. A handler that takes a
+// Caller gets one from this impl, before it runs. It reads only the request.
+impl Extract<Caller> {
+  fn extract(req: Request): Result<Caller, HttpError> {
+    match Request.bearer(req) {
+      Some(t) => if t == "s3cret" { Ok(Caller { name: "ann" }) } else { Err(HttpError.unauthorized("unknown token")) },
+      None => Err(HttpError.unauthorized("send Authorization: Bearer <token>")),
+    }
+  }
+}
+
+// Each parameter is filled before the handler runs, left to right, and the
+// first that fails is the answer: a body that doesn't fit NewItem is a 400
+// naming the field ("tags[0]: expected Text, found 7").
+fn items.create(who: Caller, at: Path<ListAt>, body: Body<NewItem>): Result<Response, HttpError> / {Db} {
+  let new = body.value;
+  if Text.trim(new.title) == "" {
+    Err(HttpError.new(422, "title: must not be empty"))
+  } else {
+    let item = Item { list: at.value.list, title: new.title, due: Option.withDefault(new.due, 0), tags: new.tags, by: who.name };
+    Db.put("item:" ++ item.list ++ ":" ++ item.title, Json.encode(item));
+    Ok(Response.json(201, item))
+  }
+}
+
+// The query string into a record: ?q=milk&page=2. "?page=two" is a 400 before this runs.
+type Search = { q: Text, page: Option<Int> }
+
+// Ok(x) answers as x would: a list is 200 JSON.
+fn items.search(s: Query<Search>): Result<List<Text>, HttpError> / {Db} {
+  if Option.withDefault(s.value.page, 1) < 1 {
+    Err(HttpError.badRequest("page: starts at 1"))
+  } else {
+    Ok(List.filter(Db.keys("item:"), fn(k: Text) => Text.contains(k, s.value.q)))
+  }
+}
+
+fn items.router(): Router {
+  Router.routes([
+    Route.post("/lists/:list/items", items.create),
+    Route.get("/search", items.search),
+  ])
+}
+
+// A request as a client would send it, for the tests.
+fn items.post(list: Text, token: Text, body: Text): Request {
+  Request.withHeader(Request.new("POST", "/lists/" ++ list ++ "/items", body), "Authorization", "Bearer " ++ token)
+}
+
+// Router.handle sends a request through the router, extractors and all.
+test createsAnItem {
+  let res = Router.handle(items.router(), items.post("home", "s3cret", "{\"title\": \"milk\", \"tags\": [\"shop\"]}"));
+  Response.status(res) == 201 && Db.keys("item:home:") == ["item:home:milk"]
+}
+
+test badBodiesNameTheField {
+  let res = Router.handle(items.router(), items.post("home", "s3cret", "{\"title\": \"milk\", \"tags\": [7]}"));
+  Response.status(res) == 400 && Response.body(res) == "{\"error\":{\"code\":\"bad_request\",\"message\":\"tags[0]: expected Text, found 7\"}}"
+}
+
+test strangersGet401 {
+  Response.status(Router.handle(items.router(), items.post("home", "guess", "{}"))) == 401
+}
+
+test pagesAreWholeNumbers {
+  Response.status(Router.handle(items.router(), Request.new("GET", "/search?q=milk&page=two", ""))) == 400
+}
+
+// Handlers are still plain functions: a test can call one with its values.
+test emptyTitlesAre422 {
+  match items.create(Caller { name: "ann" }, Path { value: ListAt { list: "home" } }, Body { value: NewItem { title: " ", due: None, tags: [] } }) {
+    Ok(_) => false,
+    Err(e) => e.status == 422,
+  }
+}

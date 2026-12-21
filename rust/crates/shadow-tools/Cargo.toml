@@ -1,0 +1,29 @@
+[package]
+name = "shadow-tools"
+description = "Tools for people and agents over a codebase: find, the workbench (scratch and save)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-lang.workspace = true
+shadow-codebase.workspace = true
+shadow-docs.workspace = true
+shadow-libs.workspace = true
+shadow-deploy.workspace = true
+shadow-server.workspace = true
+shadow-runtime.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+indexmap.workspace = true
+regex = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+shadow-store.workspace = true
+indexmap.workspace = true
+regex = "1"
+serde_json.workspace = true

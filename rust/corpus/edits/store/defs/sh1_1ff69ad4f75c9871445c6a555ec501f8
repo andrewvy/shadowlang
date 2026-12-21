@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"GuestEntry","record":[["id",{"t":"Int"}],["message",{"t":"Text"}],["name",{"t":"Text"}]]}}

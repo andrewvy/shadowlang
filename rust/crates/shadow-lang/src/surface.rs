@@ -1,0 +1,439 @@
+//! The surface AST: what the parser makes from text. It serializes to stable
+//! JSON, which the corpus tests compare.
+
+use serde::Serialize;
+use shadow_core::error::{JsNum, Pos, Span};
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "k")]
+pub enum SType {
+    #[serde(rename = "name")]
+    Name {
+        name: String,
+        args: Vec<SType>,
+        pos: Pos,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<Pos>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    #[serde(rename = "fn")]
+    Fn {
+        params: Vec<SType>,
+        ret: Box<SType>,
+        effects: Vec<String>,
+        pos: Pos,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<Pos>,
+    },
+}
+
+impl SType {
+    pub fn pos(&self) -> Pos {
+        match self {
+            SType::Name { pos, .. } | SType::Fn { pos, .. } => *pos,
+        }
+    }
+    pub fn end(&self) -> Option<Pos> {
+        match self {
+            SType::Name { end, .. } | SType::Fn { end, .. } => *end,
+        }
+    }
+}
+
+/// A type parameter as written: `a`, or `a: Show + Eq` with trait bounds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct STParam {
+    pub name: String,
+    pub bounds: Vec<String>,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum LitV {
+    Num(JsNum),
+    Text(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "p")]
+pub enum SPat {
+    #[serde(rename = "wild")]
+    Wild,
+    #[serde(rename = "bind")]
+    Bind { name: String },
+    #[serde(rename = "lit")]
+    Lit { v: LitV },
+    #[serde(rename = "ctor")]
+    Ctor { name: String, args: Vec<SPat>, pos: Pos },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "k")]
+pub enum SStmt {
+    #[serde(rename = "let")]
+    Let {
+        name: String,
+        #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+        ty: Option<SType>,
+        value: SExpr,
+        pos: Pos,
+        #[serde(rename = "namePos", skip_serializing_if = "Option::is_none")]
+        name_pos: Option<Pos>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<Pos>,
+    },
+    /// `let Some(x) = value else { .. };`
+    #[serde(rename = "letElse")]
+    LetElse { pat: SPat, value: SExpr, els: SExpr, pos: Pos, end: Option<Pos> },
+    /// `let { a, b: c } = value;`: (field, name bound, where the field is written).
+    #[serde(rename = "letFields")]
+    LetFields { fields: Vec<(String, String, Pos)>, value: SExpr, pos: Pos, end: Option<Pos> },
+    #[serde(rename = "expr")]
+    Expr {
+        e: SExpr,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        semi: Option<Pos>,
+    },
+}
+
+/// A parameter of a function or lambda. `pos` is where its name starts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SParam {
+    pub name: String,
+    /// A lambda parameter written without `: Type`; `ty` is then a placeholder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred: bool,
+    #[serde(rename = "type")]
+    pub ty: SType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<Pos>,
+}
+
+/// A match arm. `start`/`end` cover the pattern through the trailing comma, if any.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SCase {
+    pub pat: SPat,
+    pub body: SExpr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<Pos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<Pos>,
+}
+
+/// A handler clause: `op(x, y) => body`, or `return(v) => body`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SClause {
+    pub op: String,
+    pub names: Vec<String>,
+    pub body: SExpr,
+    pub pos: Pos,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SHandleState {
+    pub name: String,
+    pub init: Box<SExpr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ty: Option<SType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "k")]
+pub enum SExprKind {
+    #[serde(rename = "int")]
+    Int { v: JsNum },
+    #[serde(rename = "text")]
+    Text {
+        v: String,
+        /// Written as `"""..."""`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        raw: bool,
+    },
+    #[serde(rename = "bool")]
+    Bool { v: bool },
+    #[serde(rename = "unit")]
+    Unit,
+    #[serde(rename = "path")]
+    Path { parts: Vec<String> },
+    #[serde(rename = "call")]
+    Call {
+        f: Box<SExpr>,
+        args: Vec<SExpr>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        using: Option<Vec<SExpr>>,
+        /// `args[0] |> f(rest)`.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pipe: bool,
+    },
+    #[serde(rename = "field")]
+    Field { e: Box<SExpr>, name: String },
+    /// `.done` or `.by.name`: a field path, a value of type `Field<r, a>`.
+    #[serde(rename = "fieldpath")]
+    FieldPath { names: Vec<String> },
+    #[serde(rename = "binop")]
+    Binop { op: String, l: Box<SExpr>, r: Box<SExpr> },
+    #[serde(rename = "unop")]
+    Unop { op: String, e: Box<SExpr> },
+    #[serde(rename = "if")]
+    If { c: Box<SExpr>, t: Box<SExpr>, e: Box<SExpr> },
+    #[serde(rename = "block")]
+    Block { stmts: Vec<SStmt>, result: Option<Box<SExpr>> },
+    #[serde(rename = "match")]
+    Match {
+        scrut: Box<SExpr>,
+        cases: Vec<SCase>,
+        #[serde(rename = "trailingComma", skip_serializing_if = "Option::is_none")]
+        trailing_comma: Option<bool>,
+    },
+    #[serde(rename = "lam")]
+    Lam { params: Vec<SParam>, body: Box<SExpr> },
+    #[serde(rename = "list")]
+    List { items: Vec<SExpr> },
+    /// `base`: `T { f: x, ..base }` copies the fields not written from `base`.
+    #[serde(rename = "record")]
+    Record {
+        #[serde(rename = "typeName")]
+        type_name: String,
+        fields: Vec<(String, SExpr)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        base: Option<Box<SExpr>>,
+        /// Fields written as `name` alone, for `name: name`.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        short: Vec<String>,
+    },
+    #[serde(rename = "hole")]
+    Hole { name: String },
+    #[serde(rename = "try")]
+    Try { e: Box<SExpr> },
+    #[serde(rename = "handle")]
+    Handle {
+        body: Box<SExpr>,
+        /// The effect handled, as written after `with`.
+        eff: String,
+        #[serde(rename = "effArgs")]
+        eff_args: Vec<SType>,
+        #[serde(rename = "effPos")]
+        eff_pos: Pos,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<SHandleState>,
+        clauses: Vec<SClause>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SExpr {
+    #[serde(flatten)]
+    pub kind: SExprKind,
+    pub pos: Pos,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<Pos>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<Pos>,
+}
+
+impl SExpr {
+    pub fn new(kind: SExprKind, pos: Pos) -> SExpr {
+        SExpr { kind, pos, start: None, end: None }
+    }
+    pub fn with_end(mut self, end: Pos) -> SExpr {
+        self.end = Some(end);
+        self
+    }
+    pub fn with_start(mut self, start: Pos) -> SExpr {
+        self.start = Some(start);
+        self
+    }
+    /// Where the expression starts: `start` when known, else `pos`.
+    pub fn first(&self) -> Pos {
+        self.start.unwrap_or(self.pos)
+    }
+}
+
+/// A method signature in a trait, or a method with its body in an impl.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TraitMethodDecl {
+    pub name: String,
+    pub params: Vec<SParam>,
+    pub ret: SType,
+    pub effects: Vec<String>,
+    pub pos: Pos,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<SExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TableFrom {
+    #[serde(rename = "type")]
+    pub ty: SType,
+    pub up: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub down: Option<String>,
+    pub pos: Pos,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "k")]
+pub enum Decl {
+    #[serde(rename = "fn")]
+    Fn {
+        name: String,
+        params: Vec<SParam>,
+        ret: SType,
+        effects: Vec<String>,
+        body: SExpr,
+        pos: Pos,
+        /// The `/ {..}` part of the signature, when present.
+        #[serde(rename = "effSpan", skip_serializing_if = "Option::is_none")]
+        eff_span: Option<Span>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tparams: Option<Vec<STParam>>,
+    },
+    #[serde(rename = "type")]
+    Type {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        params: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record: Option<Vec<(String, SType)>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        variants: Option<Vec<(String, Vec<SType>)>>,
+        /// `opaque type T = ... for a, b`: the definitions that may see inside.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opaque: Option<Vec<String>>,
+        /// `origin stripe = "https://api.stripe.com"`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        origin: Option<String>,
+        /// `asset logo = "ui/logo.png"`: the file to read (relative to the source file), or
+        /// `"sha256:<hex>"` for an asset already in the code store.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        asset: Option<String>,
+        pos: Pos,
+    },
+    #[serde(rename = "test")]
+    Test { name: String, body: SExpr, pos: Pos },
+    #[serde(rename = "trait")]
+    Trait {
+        name: String,
+        /// The implementing type's name, as in `trait Show<a>`. Empty for an effect.
+        param: String,
+        methods: Vec<TraitMethodDecl>,
+        pos: Pos,
+        #[serde(skip_serializing_if = "is_false")]
+        effect: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        params: Option<Vec<String>>,
+    },
+    #[serde(rename = "impl")]
+    Impl {
+        name: String,
+        named: bool,
+        #[serde(rename = "trait")]
+        trait_: String,
+        head: SType,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tparams: Option<Vec<STParam>>,
+        methods: Vec<TraitMethodDecl>,
+        pos: Pos,
+    },
+    #[serde(rename = "table")]
+    Table {
+        name: String,
+        #[serde(rename = "type")]
+        ty: SType,
+        from: Vec<TableFrom>,
+        pos: Pos,
+    },
+}
+
+impl Decl {
+    pub fn name(&self) -> &str {
+        match self {
+            Decl::Fn { name, .. }
+            | Decl::Type { name, .. }
+            | Decl::Test { name, .. }
+            | Decl::Trait { name, .. }
+            | Decl::Impl { name, .. }
+            | Decl::Table { name, .. } => name,
+        }
+    }
+    pub fn pos(&self) -> Pos {
+        match self {
+            Decl::Fn { pos, .. }
+            | Decl::Type { pos, .. }
+            | Decl::Test { pos, .. }
+            | Decl::Trait { pos, .. }
+            | Decl::Impl { pos, .. }
+            | Decl::Table { pos, .. } => *pos,
+        }
+    }
+}
+
+/// A written type as text again, for effect atoms with type arguments (`Fail<List<Text>>`).
+pub fn s_type_text(t: &SType) -> String {
+    match t {
+        SType::Fn { params, ret, effects, .. } => {
+            let ps: Vec<String> = params.iter().map(s_type_text).collect();
+            let eff = if effects.is_empty() { String::new() } else { format!(" / {{{}}}", effects.join(", ")) };
+            format!("fn({}) -> {}{eff}", ps.join(", "), s_type_text(ret))
+        }
+        SType::Name { name, args, .. } => {
+            if args.is_empty() {
+                name.clone()
+            } else {
+                let a: Vec<String> = args.iter().map(s_type_text).collect();
+                format!("{name}<{}>", a.join(", "))
+            }
+        }
+    }
+}
+
+/// What a `///` block documents.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "k", rename_all = "lowercase")]
+pub enum DocTarget {
+    /// A definition: a function, type, test, trait, effect, impl or table.
+    Def { name: String },
+    /// A record field, a variant, or an operation or method of an effect or trait.
+    Member { name: String, member: String },
+    /// A namespace page, written as `doc List`.
+    Page { name: String },
+    /// A guide: a Markdown file (`docs/intro.md` is the guide `intro`).
+    Guide { name: String },
+}
+
+/// A `///` block as written: its text with the `///` taken off, and where it starts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceDoc {
+    pub target: DocTarget,
+    pub text: String,
+    pub pos: Pos,
+}
+
+/// One name a `use` line brings into a file: `use ui.{page}` writes `ui.page` as `page`, and
+/// `use std.List` writes `std.List.take` as `List.take`. Imports are syntax only: names are
+/// resolved to hashes before anything is stored, so an import never changes a hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Import {
+    /// The name the file writes: `page`, `List`, or the name after `as`.
+    pub short: String,
+    /// The name it stands for: `ui.page`, `std.List`.
+    pub full: String,
+    pub pos: Pos,
+}
+
+/// A parsed source file.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedFile {
+    pub decls: Vec<Decl>,
+    pub docs: Vec<SourceDoc>,
+    pub imports: Vec<Import>,
+    /// The declarations written `pub`.
+    pub public: Vec<String>,
+}

@@ -1,0 +1,136 @@
+// One router for a whole API: the routes as a value, a guard in front of the
+// handlers that need a signed-in caller, a layer around everything, and a
+// fallback for what matches nothing. Stands on its own; it builds on
+// 14-json-api.shd (extractors, HttpError).
+//
+//   shadow edit examples/tutorial/15-routers.shd --intent "notes router"
+//   shadow env set dev --router notes.router --grant Db,Log
+//   shadow promote dev
+
+type Caller = { name: Text, admin: Bool }
+type NewNote = { title: Text, body: Text }
+type Note = { id: Text, title: Text, body: Text, by: Text }
+type NoteAt = { id: Text }             // the route's :id
+
+// A guard: Ok(caller) goes to every handler under it, as its first argument;
+// Err is the answer, and the handler never runs. Unlike an extractor, a guard
+// may perform effects (look a session up in Db), and it covers a whole router.
+fn notes.caller(req: Request): Result<Caller, HttpError> {
+  match Request.bearer(req) {
+    None => Err(HttpError.unauthorized("send Authorization: Bearer <token>")),
+    Some(t) => if t == "ann-token" {
+      Ok(Caller { name: "ann", admin: true })
+    } else {
+      if t == "bob-token" { Ok(Caller { name: "bob", admin: false }) } else { Err(HttpError.unauthorized("unknown token")) }
+    },
+  }
+}
+
+// A guard inside another gets the outer one's value first.
+fn notes.admin(c: Caller, _req: Request): Result<Caller, HttpError> {
+  if c.admin { Ok(c) } else { Err(HttpError.forbidden("admins only")) }
+}
+
+// A layer wraps every route under it. It is generic over what it wraps (`e`),
+// so a route's effects are the layer's (Log) and the handler's together.
+fn notes.logged<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Log, e} {
+  let res = next(req);
+  Log.info(Request.method(req) ++ " " ++ Request.path(req) ++ " " ++ Int.toText(Response.status(res)));
+  res
+}
+
+fn notes.home(_req: Request): Text { "notes: GET /notes with Authorization: Bearer ann-token" }
+
+// Any method: GET, HEAD, POST ... all answer here.
+fn notes.health(_req: Request): Text { "ok" }
+
+// Under a guard, a handler takes the guard's value first, then its extractors.
+fn notes.list(_c: Caller): List<Text> / {Db} { Db.keys("note:") }
+
+fn notes.create(c: Caller, body: Body<NewNote>): Result<Response, HttpError> / {Db} {
+  let new = body.value;
+  if Text.trim(new.title) == "" {
+    Err(HttpError.new(422, "title: must not be empty"))
+  } else {
+    let note = Note { id: Text.lower(Text.join(Text.split(Text.trim(new.title), " "), "-")), title: new.title, body: new.body, by: c.name };
+    Db.put("note:" ++ note.id, Json.encode(note));
+    Ok(Response.json(201, note))
+  }
+}
+
+fn notes.show(_c: Caller, at: Path<NoteAt>): Result<Json, HttpError> / {Db} {
+  match Option.andThen(Db.get("note:" ++ at.value.id), Json.parse) {
+    Some(j) => Ok(j),
+    None => Err(HttpError.notFound("no note " ++ at.value.id)),
+  }
+}
+
+fn notes.remove(_c: Caller, at: Path<NoteAt>): Result<Unit, HttpError> / {Db} {
+  Db.delete("note:" ++ at.value.id);
+  Ok(())
+}
+
+// What answers when no route matches.
+fn notes.missing(req: Request): Response { Response.error(404, "no route for " ++ Request.method(req) ++ " " ++ Request.path(req)) }
+
+// The whole API. Promote runs this once, checks every route as if it were a
+// --route (signatures, effects against the grants, overlaps), and serves the
+// flattened table; the evidence names each route's guards, layers and handler.
+fn notes.router(): Router {
+  // Router<Caller>: these routes take the Caller that notes.caller passes on.
+  let signedIn: Router<Caller> = Router.routes([
+    Route.get("/", notes.list),
+    Route.post("/", notes.create),
+    Route.get("/:id", notes.show),
+    Route.with(notes.admin, Router.routes([Route.delete("/:id", notes.remove)])),
+  ]);
+  let app = Router.all([
+    Router.routes([Route.get("/", notes.home), Route.any("/health", notes.health)]),
+    Router.routes([Router.nest("/notes", Router.routes([Route.with(notes.caller, signedIn)]))]),
+  ]);
+  Router.fallback(Router.layer(app, notes.logged), notes.missing)
+}
+
+// Guards and handlers are plain functions, so tests call them directly.
+fn notes.as(token: Text, method: Text, path: Text, body: Text): Request {
+  Request.withHeader(Request.new(method, path, body), "Authorization", "Bearer " ++ token)
+}
+
+test strangersGet401 {
+  match notes.caller(Request.new("GET", "/notes", "")) {
+    Ok(_) => false,
+    Err(e) => e.status == 401,
+  }
+}
+
+test onlyAdminsRemove {
+  match notes.admin(Caller { name: "bob", admin: false }, Request.new("DELETE", "/notes/x", "")) {
+    Ok(_) => false,
+    Err(e) => e.status == 403,
+  }
+}
+
+test createThenShow {
+  let ann = Caller { name: "ann", admin: true };
+  match notes.create(ann, Body { value: NewNote { title: "Milk run", body: "2 litres" } }) {
+    Err(_) => false,
+    Ok(res) => Response.status(res) == 201
+      && notes.show(ann, Path { value: NoteAt { id: "milk-run" } }) != Err(HttpError.notFound("no note milk-run")),
+  }
+}
+
+// Router.handle sends a request through the whole router, as the server would:
+// guards, layers, 405s and the fallback. Only tests can call it (effect Test).
+test deleteNeedsAToken {
+  let res = Router.handle(notes.router(), Request.new("DELETE", "/notes/n1", ""));
+  Response.status(res) == 401
+}
+
+test wrongMethodIs405 {
+  let res = Router.handle(notes.router(), Request.new("PUT", "/notes", ""));
+  Response.status(res) == 405 && Response.header(res, "allow") == Some("GET, HEAD, POST, OPTIONS")
+}
+
+test bobCannotDelete {
+  Response.status(Router.handle(notes.router(), notes.as("bob-token", "DELETE", "/notes/milk-run", ""))) == 403
+}

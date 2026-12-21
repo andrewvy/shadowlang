@@ -1,0 +1,68 @@
+// ---------- Map ----------
+// A sorted map from keys that have an Order. It is opaque: only these
+// functions see the entries, so the order is always kept.
+
+opaque type Map<k, v> = { entries: List<Pair<k, v>> } for Map.empty, Map.insert, Map.get, Map.remove, Map.size, Map.toList
+
+fn Map.empty<k, v>(): Map<k, v> { Map { entries: [] } }
+
+// Add or replace the value for `key`.
+fn Map.insert<k: Order, v>(m: Map<k, v>, key: k, value: v): Map<k, v> {
+  let smaller = List.filter(m.entries, fn(p: Pair<k, v>) => Order.compare(p.first, key) == Less);
+  let larger = List.filter(m.entries, fn(p: Pair<k, v>) => Order.compare(p.first, key) == Greater);
+  Map { entries: List.concat(List.append(smaller, Pair { first: key, second: value }), larger) }
+}
+
+fn Map.get<k: Order, v>(m: Map<k, v>, key: k): Option<v> {
+  Option.map(List.find(m.entries, fn(p: Pair<k, v>) => Order.compare(p.first, key) == Equal), fn(p: Pair<k, v>) => p.second)
+}
+
+fn Map.remove<k: Order, v>(m: Map<k, v>, key: k): Map<k, v> {
+  Map { entries: List.filter(m.entries, fn(p: Pair<k, v>) => Order.compare(p.first, key) != Equal) }
+}
+
+fn Map.size<k, v>(m: Map<k, v>): Int { List.length(m.entries) }
+
+// The entries, smallest key first.
+fn Map.toList<k, v>(m: Map<k, v>): List<Pair<k, v>> { m.entries }
+
+fn Map.has<k: Order, v>(m: Map<k, v>, key: k): Bool { Option.isSome(Map.get(m, key)) }
+
+fn Map.isEmpty<k, v>(m: Map<k, v>): Bool { Map.size(m) == 0 }
+
+fn Map.keys<k, v>(m: Map<k, v>): List<k> { List.map(Map.toList(m), fn(p: Pair<k, v>) => p.first) }
+
+fn Map.values<k, v>(m: Map<k, v>): List<v> { List.map(Map.toList(m), fn(p: Pair<k, v>) => p.second) }
+
+fn Map.fromList<k: Order, v>(entries: List<Pair<k, v>>): Map<k, v> {
+  List.fold(entries, Map.empty(), fn(m: Map<k, v>, p: Pair<k, v>) => Map.insert(m, p.first, p.second))
+}
+
+// Change the value for `key`: `f` gets the current value (None if absent) and returns the new one (None removes it).
+fn Map.update<k: Order, v, e>(m: Map<k, v>, key: k, f: fn(Option<v>) -> Option<v> / {e}): Map<k, v> / {e} {
+  match f(Map.get(m, key)) {
+    Some(v) => Map.insert(m, key, v),
+    None => Map.remove(m, key),
+  }
+}
+
+// Items grouped by a key, each group in its original order.
+fn List.groupBy<a, k: Order, e>(xs: List<a>, key: fn(a) -> k / {e}): Map<k, List<a>> / {e} {
+  List.fold(xs, Map.empty(), fn(m: Map<k, List<a>>, x: a) => {
+    let kx = key(x);
+    Map.insert(m, kx, List.append(Option.withDefault(Map.get(m, kx), []), x))
+  })
+}
+
+// How many times each item appears.
+fn List.frequencies<a: Order>(xs: List<a>): Map<a, Int> {
+  List.fold(xs, Map.empty(), fn(m: Map<a, Int>, x: a) => Map.insert(m, x, Option.withDefault(Map.get(m, x), 0) + 1))
+}
+
+test mapsWork {
+  let m = Map.insert(Map.insert(Map.insert(Map.empty(), "b", 2), "a", 1), "b", 20);
+  Map.keys(m) == ["a", "b"] && Map.get(m, "b") == Some(20) && Map.get(m, "z") == None && Map.size(Map.remove(m, "a")) == 1
+    && Map.values(Map.update(m, "a", fn(v: Option<Int>) => Option.map(v, fn(n: Int) => n + 1))) == [2, 20]
+    && Map.keys(List.groupBy(["apple", "avocado", "banana"], fn(t: Text) => Text.length(t) > 5)) == [false, true]
+    && Map.toList(List.frequencies(["x", "y", "x"])) == [Pair { first: "x", second: 2 }, Pair { first: "y", second: 1 }]
+}

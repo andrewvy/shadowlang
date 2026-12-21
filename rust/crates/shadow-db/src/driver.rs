@@ -1,0 +1,339 @@
+//! The database driver interface: the one stable line between the runtime and a database.
+//! The engine decides what happens (which tables exist, their columns, which rows to read and
+//! write, when a transaction starts and ends); the driver decides how to say it to its database.
+//! What crosses the line is a statement as data ([`Stmt`]): never SQL text. Each driver writes
+//! its own SQL, DDL included, so SQLite, Postgres and later MySQL can each migrate their own way.
+//!
+//! - Drivers are compiled in and chosen by URL scheme. The bundled SQLite driver writes its SQL
+//!   in Rust ([`crate::sql`]); the Postgres driver writes its SQL in Shadowlang
+//!   (`shadowlang/postgres`) and runs it in a sandbox of its own.
+//! - A [`Database`] hands out connections ([`SqlDriver`]): one at a time for SQLite, from a pool
+//!   for a database server. A connection is the engine's alone until it lets go of it.
+//! - The interface is synchronous. The evaluator runs each request in a coroutine on an
+//!   evaluation thread, and a network driver waits with `shadow_runtime::co::co_await`, which
+//!   suspends only the request's coroutine.
+
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use shadow_core::error::ShadowError;
+
+/// The interface version this runtime speaks. Bumped only for a change drivers must follow.
+/// 2: statements as data ([`Stmt`]) instead of SQL text, and databases that pool connections.
+pub const DRIVER_API: u32 = 2;
+
+/// How a Shadowlang value is kept in one column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Int,
+    Text,
+    Bool,
+    Bytes,
+    Json,
+}
+
+/// A value as a database holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Bool(bool),
+    Bytes(Vec<u8>),
+}
+
+/// One row, by column name, in the order the statement named the columns.
+pub type SqlRow = IndexMap<String, SqlValue>;
+
+/// One column of a table the engine creates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnSpec {
+    pub name: String,
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A condition on a table's columns. The engine writes it so it is true or false, never NULL
+/// (it says where a column may be NULL), so a driver renders it as it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    True,
+    False,
+    /// `column op value`. The value is never Null. Text compares by code point.
+    Cmp {
+        col: String,
+        kind: Kind,
+        op: Cmp,
+        value: SqlValue,
+    },
+    IsNull(String),
+    NotNull(String),
+    /// The column holds one of these values (at least one, none Null).
+    In {
+        col: String,
+        kind: Kind,
+        values: Vec<SqlValue>,
+    },
+    /// The text column contains this text anywhere (case-sensitive).
+    Contains {
+        col: String,
+        text: String,
+    },
+    /// The text column starts with this text (case-sensitive).
+    StartsWith {
+        col: String,
+        text: String,
+    },
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
+    Not(Box<Expr>),
+}
+
+/// One ORDER BY term. Ascending puts NULLs first, descending puts them last (None comes
+/// before every value). Text orders by code point.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    pub col: String,
+    pub kind: Kind,
+    pub desc: bool,
+}
+
+/// What an insert does when a row with the same key is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// Fail the statement.
+    Fail,
+    /// Insert nothing (and say 0 rows changed).
+    Ignore,
+    /// Replace every column but the key's with the new row's.
+    Update,
+}
+
+/// Which lock a transaction takes. Requests share one; a migration takes it alone, so no
+/// request runs on a table while it is rewritten, and two servers never migrate at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lock {
+    Shared,
+    Migration,
+}
+
+/// What the engine asks a connection to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    Begin {
+        lock: Lock,
+    },
+    Commit,
+    Rollback,
+    /// Create a table. `key` names the primary key's columns.
+    Create {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        key: Vec<String>,
+        if_missing: bool,
+    },
+    Drop {
+        table: String,
+        if_exists: bool,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    /// Read rows: these columns, where `cond`, ordered, with an optional limit and an offset.
+    /// `lock` reads them to change them inside the transaction (no one else may meanwhile).
+    Select {
+        table: String,
+        columns: Vec<String>,
+        cond: Expr,
+        order: Vec<Order>,
+        limit: Option<i64>,
+        offset: i64,
+        lock: bool,
+    },
+    /// How many rows meet `cond`, answered as one row with the column `n`.
+    Count {
+        table: String,
+        cond: Expr,
+    },
+    /// Insert one row. `key` names the columns a conflict is found on.
+    Insert {
+        table: String,
+        columns: Vec<String>,
+        values: Vec<SqlValue>,
+        key: Vec<String>,
+        conflict: Conflict,
+    },
+    Delete {
+        table: String,
+        cond: Expr,
+    },
+}
+
+/// What a statement did: the rows it read, and how many rows it changed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answer {
+    pub rows: Vec<SqlRow>,
+    pub changed: usize,
+}
+
+/// One connection, held by the engine until it lets go of it (drops it). Errors are messages;
+/// the engine says what it was doing.
+pub trait SqlDriver: Send {
+    fn run(&mut self, s: &Stmt) -> Result<Answer, String>;
+    /// Read with SQL text, for tests and an operator's tools only: the engine never calls it,
+    /// and no Shadowlang code can reach it.
+    fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String>;
+}
+
+/// A database the engine keeps its tables in: hands out connections.
+pub trait Database: Send + Sync {
+    /// The driver's name ("sqlite", "postgres").
+    fn engine(&self) -> &'static str;
+    /// Where it points, without credentials (for messages).
+    fn where_(&self) -> &str;
+    /// A connection of the caller's own: waits (in a coroutine, suspending only it) while all
+    /// are in use.
+    fn connect(&self) -> Result<Box<dyn SqlDriver>, String>;
+    /// Close every connection; connections still held close as they are let go of.
+    fn close(&self) -> Result<(), String>;
+}
+
+/// The few places SQL databases differ, for a driver that writes its SQL in Rust with [`crate::sql`].
+pub struct Dialect {
+    pub name: &'static str,
+    /// The column type for a kind.
+    pub type_of: fn(Kind) -> &'static str,
+    /// A CHECK constraint the column needs beyond its type, if any (`c` is the quoted column name).
+    pub check: fn(Kind, &str) -> Option<String>,
+    /// The n-th query parameter (from 1).
+    pub param: fn(usize) -> String,
+    /// Appended to CREATE TABLE.
+    pub table_suffix: &'static str,
+    /// The statements that start a transaction taking each lock.
+    pub begin_shared: &'static [&'static str],
+    pub begin_migration: &'static [&'static str],
+    /// Appended to a SELECT that reads a row it will then write, inside a write transaction.
+    pub for_update: &'static str,
+    /// Put after a text column in comparisons and ORDER BY, so text orders by code point.
+    pub text_order: &'static str,
+    /// The function that finds text in text: `f(haystack, needle)`, 1-based, 0 when absent.
+    pub find_text: &'static str,
+    /// What LIMIT says for "no limit", when only an OFFSET is wanted.
+    pub no_limit: &'static str,
+}
+
+/// What a driver crate exports.
+pub struct DriverModule {
+    /// The DRIVER_API it was written for.
+    pub api: u32,
+    pub name: &'static str,
+    pub version: &'static str,
+    /// URL schemes it opens.
+    pub schemes: &'static [&'static str],
+    pub open: fn(&str) -> Result<Box<dyn Database>, String>,
+}
+
+/// A name for SQL: in double quotes, with quotes inside doubled.
+pub fn quote(id: &str) -> String {
+    format!("\"{}\"", id.replace('"', "\"\""))
+}
+
+/// A database URL with any password taken out, for messages.
+pub fn safe_url(url: &str) -> String {
+    // `//user:password@` -> `//`, as url.replace(/\/\/[^@/]*@/g, "//")
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(i) = rest.find("//") {
+        out.push_str(&rest[..i + 2]);
+        let after = &rest[i + 2..];
+        rest = match after.find(['@', '/']) {
+            Some(j) if after.as_bytes()[j] == b'@' => &after[j + 1..],
+            _ => after,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn config(msg: impl Into<String>) -> Box<ShadowError> {
+    Box::new(ShadowError::simple("config", msg.into()))
+}
+
+/// The URL scheme a database URL names: `sqlite:app.db` is sqlite, and so is a bare
+/// path ending in .db, .sqlite or .sqlite3. A one-letter "scheme" is a Windows drive.
+pub fn scheme_of(url: &str) -> Result<String, Box<ShadowError>> {
+    let b = url.as_bytes();
+    if let Some(i) = url.find(':')
+        && i > 1
+        && b[0].is_ascii_alphabetic()
+        && url[1..i].bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+    {
+        return Ok(url[..i].to_ascii_lowercase());
+    }
+    let lower = url.to_ascii_lowercase();
+    if [".db", ".sqlite", ".sqlite3"].iter().any(|e| lower.ends_with(e)) {
+        return Ok("sqlite".into());
+    }
+    Err(config(format!("don't know how to open the database {}: give a URL such as sqlite:app.db", serde_json::to_string(&safe_url(url)).unwrap_or_default())))
+}
+
+/// Choose the driver for a database URL from the drivers this build has.
+///
+/// `module` and `sha256` are SHADOW_DB_DRIVER and SHADOW_DB_DRIVER_SHA256 (an old
+/// way to load a driver from a file, and its pin). This build cannot load one,
+/// and refuses rather than ignore a pin someone set.
+pub fn load_driver<'a>(url: &str, drivers: &[&'a DriverModule], module: Option<&str>, sha256: Option<&str>) -> Result<&'a DriverModule, Box<ShadowError>> {
+    let scheme = scheme_of(url)?;
+    if module.is_some_and(|m| !m.is_empty()) || sha256.is_some_and(|s| !s.is_empty()) {
+        let have: Vec<String> = drivers.iter().map(|d| format!("{} {}", d.name, d.version)).collect();
+        return Err(config(format!(
+            "this build has its database drivers built in ({}) and cannot load one from a file; unset SHADOW_DB_DRIVER and SHADOW_DB_DRIVER_SHA256",
+            have.join(", ")
+        )));
+    }
+    let Some(d) = drivers.iter().find(|d| d.schemes.contains(&scheme.as_str())) else {
+        return Err(config(format!("no driver for {scheme}: databases in this build")));
+    };
+    if d.api != DRIVER_API {
+        return Err(config(format!(
+            "the {} driver {} speaks driver interface {}, and this runtime speaks {DRIVER_API}; use a driver release for interface {DRIVER_API}",
+            d.name, d.version, d.api
+        )));
+    }
+    Ok(d)
+}
+
+/// Open the database a server keeps its tables in.
+pub fn open_database(url: &str, drivers: &[&DriverModule], module: Option<&str>, sha256: Option<&str>) -> Result<Box<dyn Database>, Box<ShadowError>> {
+    let d = load_driver(url, drivers, module, sha256)?;
+    // A driver's message may quote the URL it was given: never let a password through.
+    (d.open)(url).map_err(|e| {
+        let mut e = e;
+        if let Some(pw) = password_of(url) {
+            e = e.replace(&pw, "***");
+        }
+        config(e)
+    })
+}
+
+fn password_of(url: &str) -> Option<String> {
+    let after = &url[url.find("//")? + 2..];
+    let at = after.find('@')?;
+    let creds = &after[..at];
+    if creds.contains('/') {
+        return None;
+    }
+    creds.split_once(':').map(|(_, p)| p.to_string()).filter(|p| !p.is_empty())
+}

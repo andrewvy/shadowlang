@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Counter","effect":true,"record":[["next",{"t":"fn","params":[],"ret":{"t":"Int"},"eff":[]}]]}}

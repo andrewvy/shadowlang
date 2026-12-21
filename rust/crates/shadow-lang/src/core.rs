@@ -1,0 +1,790 @@
+//! Builtins, effects and generic walks over the core AST (the types live in
+//! `shadow_core::ast`).
+
+use serde::Deserialize;
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TParam, TermDef, Type, TypeDef};
+use shadow_core::hash::canonical;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
+
+pub use shadow_core::ast::Label;
+
+// ---------- builtin tables ----------
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Builtin {
+    pub sig: Type,
+    /// Trait bounds on generic names in sig, in order: (name, trait).
+    #[serde(default)]
+    pub bounds: Option<Vec<(String, String)>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EffectInfo {
+    pub reversible: bool,
+    pub doc: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LeafTrait {
+    pub leaves: Vec<String>,
+    pub lists: bool,
+    /// Whether an Option of a leaf is one too (None is nothing). Not for ToText, where a
+    /// missing value should be decided by the code, not printed as "".
+    #[serde(default = "yes")]
+    pub options: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tables {
+    typedefs: Vec<(String, TypeDef)>,
+    builtins: Vec<(String, Builtin)>,
+    effects: Vec<(String, EffectInfo)>,
+    opaque_traits: Vec<(String, Vec<String>)>,
+    leaf_traits: Vec<(String, LeafTrait)>,
+    derivable_traits: Vec<String>,
+    builtin_types: Vec<String>,
+}
+
+/// The builtin tables, in declaration order, with indexes by name.
+pub struct Builtins {
+    pub typedefs: Vec<(String, TypeDef)>,
+    pub builtins: Vec<(String, Builtin)>,
+    pub effects: Vec<(String, EffectInfo)>,
+    pub opaque_traits: HashMap<String, Vec<String>>,
+    pub leaf_traits: HashMap<String, LeafTrait>,
+    pub derivable_traits: HashSet<String>,
+    pub builtin_types: Vec<String>,
+    typedef_ix: HashMap<String, usize>,
+    builtin_ix: HashMap<String, usize>,
+    effect_ix: HashMap<String, usize>,
+}
+
+pub fn tables() -> &'static Builtins {
+    static T: OnceLock<Builtins> = OnceLock::new();
+    T.get_or_init(|| {
+        let t: Tables = serde_json::from_str(include_str!("../data/builtins.json")).expect("builtins.json");
+        let ix = |names: Vec<&String>| names.into_iter().enumerate().map(|(i, n)| (n.clone(), i)).collect::<HashMap<_, _>>();
+        Builtins {
+            typedef_ix: ix(t.typedefs.iter().map(|x| &x.0).collect()),
+            builtin_ix: ix(t.builtins.iter().map(|x| &x.0).collect()),
+            effect_ix: ix(t.effects.iter().map(|x| &x.0).collect()),
+            typedefs: t.typedefs,
+            builtins: t.builtins,
+            effects: t.effects,
+            opaque_traits: t.opaque_traits.into_iter().collect(),
+            leaf_traits: t.leaf_traits.into_iter().collect(),
+            derivable_traits: t.derivable_traits.into_iter().collect(),
+            builtin_types: t.builtin_types,
+        }
+    })
+}
+
+/// A builtin type or trait by name (Result, Eq, Html, ...).
+pub fn builtin_typedef(name: &str) -> Option<&'static TypeDef> {
+    let t = tables();
+    t.typedef_ix.get(name).map(|&i| &t.typedefs[i].1)
+}
+
+pub fn is_builtin_typedef(h: &str) -> bool {
+    tables().typedef_ix.contains_key(h)
+}
+
+/// Prose for a built-in function, type or effect (data/builtin_docs.json): `///`-style Markdown,
+/// links by name.
+pub fn builtin_doc(name: &str) -> Option<&'static str> {
+    static D: OnceLock<HashMap<String, String>> = OnceLock::new();
+    D.get_or_init(|| serde_json::from_str(include_str!("../data/builtin_docs.json")).expect("builtin_docs.json")).get(name).map(String::as_str)
+}
+
+pub fn builtin(name: &str) -> Option<&'static Builtin> {
+    let t = tables();
+    t.builtin_ix.get(name).map(|&i| &t.builtins[i].1)
+}
+
+/// The current version of a builtin whose output may change between runtimes (`Image.encode` is
+/// `Image.encode@1`): the version is part of the name a definition stores, so it is hashed into
+/// every caller, and a new version gives new recipe keys while old outputs stay valid.
+pub fn versioned_builtin(name: &str) -> Option<String> {
+    let t = tables();
+    let prefix = format!("{name}@");
+    t.builtin_ix.keys().filter_map(|k| k.strip_prefix(&prefix).and_then(|v| v.parse::<u32>().ok()).map(|v| (v, k))).max().map(|(_, k)| k.to_string())
+}
+
+/// A builtin's name as code writes it: without its version.
+pub fn unversioned(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(n, _)| n)
+}
+
+pub fn is_builtin_type(name: &str) -> bool {
+    tables().builtin_types.iter().any(|n| n == name)
+}
+
+/// The builtin type that owns a constructor name, bare ("Ok") or qualified ("Result.Ok").
+pub fn builtin_ctor(name: &str) -> Option<(String, String)> {
+    for (tn, td) in &tables().typedefs {
+        for (c, _) in td.variants.iter().flatten() {
+            if name == c || name == format!("{tn}.{c}") {
+                return Some((tn.clone(), c.clone()));
+            }
+        }
+    }
+    None
+}
+
+// ---------- effects ----------
+
+pub fn eff_param(i: usize) -> String {
+    format!("${i}")
+}
+pub fn is_eff_param(e: &str) -> bool {
+    e.starts_with('$')
+}
+pub fn eff_param_index(e: &str) -> usize {
+    e[1..].parse().unwrap_or(0)
+}
+/// The effect a granted atom belongs to: "Db" for "Db<links>".
+pub fn eff_base(e: &str) -> &str {
+    e.find('<').map_or(e, |i| &e[..i])
+}
+/// The target of an indexed atom ("links" for "Db<links>"), or None for a bare one.
+pub fn eff_index(e: &str) -> Option<&str> {
+    e.find('<').map(|i| &e[i + 1..e.len() - 1])
+}
+pub fn effect_info(e: &str) -> Option<&'static EffectInfo> {
+    let t = tables();
+    t.effect_ix.get(eff_base(e)).map(|&i| &t.effects[i].1)
+}
+/// Effects no environment can grant: `Test` is performed only by test-only builtins
+/// (`Router.handle`), and tests may perform any effect.
+pub const UNGRANTABLE: &[&str] = &["Test"];
+
+/// Can an environment grant this effect?
+pub fn grantable(e: &str) -> bool {
+    !UNGRANTABLE.contains(&eff_base(e))
+}
+
+/// Effects whose grant narrows to a key prefix: `Objects<p/>` covers `Objects<p/a>` and `Objects<p/a/>`.
+pub const PREFIX_EFFECTS: &[&str] = &["Objects"];
+
+/// Standard library types (pinned as `std`) that code may name without the `std.` prefix, with
+/// their functions (`Pair.of`), when the branch has no type of that name itself. Names resolve to
+/// hashes, so this changes no stored definition.
+pub const PRELUDE_TYPES: &[&str] = &["Pair"];
+
+/// The `std.` name a bare name stands for, if it is a prelude type or one of its functions.
+pub fn prelude_name(name: &str) -> Option<(String, &'static str)> {
+    let head = name.split('.').next().unwrap_or(name);
+    PRELUDE_TYPES.iter().find(|t| **t == head).map(|t| (format!("std.{name}"), *t))
+}
+
+/// Does a set of grants allow this effect? A bare grant covers all of its targets, and a prefix
+/// grant ([PREFIX_EFFECTS]) every target that starts with its prefix.
+pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
+    grants.into_iter().any(|g| {
+        if g == e || g == eff_base(e) {
+            return true;
+        }
+        let base = eff_base(g);
+        PREFIX_EFFECTS.contains(&base) && eff_base(e) == base && matches!((eff_index(g), eff_index(e)), (Some(p), Some(k)) if k.starts_with(p))
+    })
+}
+
+/// Does a set of grants allow code whose type says it performs `e`? As [grant_covers], and a bare
+/// prefix effect (`Objects`) is allowed by any of its prefix grants: which keys a call names is
+/// known only when it runs, where the grant is checked again.
+pub fn grant_allows_code<'a>(grants: impl IntoIterator<Item = &'a String> + Clone, e: &str) -> bool {
+    grant_covers(grants.clone(), e) || (PREFIX_EFFECTS.contains(&e) && grants.into_iter().any(|g| eff_base(g) == e))
+}
+
+/// Is this a prefix an `Objects<prefix>` grant can name: up to 512 bytes of printable ASCII
+/// without spaces, ending in `/`, no empty, `.` or `..` part, not starting with `/`.
+pub fn object_prefix_ok(p: &str) -> bool {
+    p.len() <= 512
+        && p.ends_with('/')
+        && !p.starts_with('/')
+        && p.bytes().all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>' && b != b'\\')
+        && p[..p.len() - 1].split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+/// Only the granted effects of a set: what environments grant and policy checks.
+pub fn granted_effects(eff: &[String]) -> Vec<String> {
+    eff.iter().filter(|e| e.chars().next().is_some_and(|c| c.is_ascii_uppercase())).cloned().collect()
+}
+
+/// An http(s) origin, normalized ("https://api.stripe.com"), or None if `u` is not exactly an origin.
+pub fn normalize_origin(u: &str) -> Option<String> {
+    let x = url::Url::parse(u).ok()?;
+    // `tcp://host:port`: where Net.connect may open a raw connection (a database, say). The port is required.
+    if x.scheme() == "tcp" {
+        let host = x.host_str().filter(|h| !h.is_empty())?;
+        let plain = x.username().is_empty() && x.password().is_none() && x.query().is_none() && x.fragment().is_none() && matches!(x.path(), "" | "/");
+        let port = x.port()?;
+        return plain.then(|| format!("tcp://{}:{port}", host.to_ascii_lowercase()));
+    }
+    if !matches!(x.scheme(), "http" | "https") || !x.username().is_empty() || x.password().is_some() {
+        return None;
+    }
+    // JavaScript's URL reports "" for an empty `?` or `#`, so only non-empty ones disqualify.
+    if x.query().is_some_and(|q| !q.is_empty()) || x.fragment().is_some_and(|f| !f.is_empty()) {
+        return None;
+    }
+    if x.path() != "/" && !x.path().is_empty() {
+        return None;
+    }
+    Some(x.origin().ascii_serialization())
+}
+
+/// An effect narrowed to a declared origin, `Http<o>` or `Net<o>`: its base and the origin (a hash or a URL).
+pub fn origin_eff(e: &str) -> Option<(&'static str, &str)> {
+    ["Http", "Net"].into_iter().find_map(|b| e.strip_prefix(b).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|h| (b, h)))
+}
+
+pub fn is_local_eff(e: &str) -> bool {
+    e.starts_with('#')
+}
+/// A local effect atom: "#<type hash>", then its type arguments as canonical JSON when generic.
+pub fn local_eff(h: &str, args: Option<&[Type]>) -> String {
+    match args {
+        Some(a) if !a.is_empty() => format!("#{h}{}", canonical(&serde_json::to_value(a).expect("type json"))),
+        _ => format!("#{h}"),
+    }
+}
+pub fn parse_local_eff(e: &str) -> (String, Vec<Type>) {
+    match e.find('[') {
+        None => (e[1..].to_string(), vec![]),
+        Some(i) => (e[1..i].to_string(), serde_json::from_str(&e[i..]).unwrap_or_default()),
+    }
+}
+/// The effect an atom belongs to: its name for a granted effect, its type hash for a local one.
+pub fn eff_head(e: &str) -> String {
+    if is_local_eff(e) { parse_local_eff(e).0 } else { e.to_string() }
+}
+
+/// True for operations of a granted effect, such as Db.get.
+/// The operations of a granted effect that a `handle` may wrap, by short name (`get` for
+/// `Db.get`) with their signatures: those of an effect that can be undone, whose types are fixed
+/// (not generic over a table's rows). Empty for an effect that can't be wrapped.
+pub fn wrappable_ops(eff: &str) -> Vec<(String, Type)> {
+    if !effect_info(eff).is_some_and(|i| i.reversible) || eff_base(eff) != eff {
+        return vec![];
+    }
+    let prefix = format!("{eff}.");
+    tables()
+        .builtins
+        .iter()
+        .filter(|(n, b)| {
+            let mut generic = false;
+            walk_type(&b.sig, &mut |t| generic |= matches!(t, Type::Gen { .. }));
+            n.starts_with(&prefix) && !generic && fn_eff(&b.sig).iter().any(|e| eff_base(e) == eff)
+        })
+        .map(|(n, b)| (n[prefix.len()..].to_string(), b.sig.clone()))
+        .collect()
+}
+
+pub fn is_effect_op(name: &str) -> bool {
+    // A builtin whose effect no environment grants (Router.handle's Test) is not an operation
+    // of an effect handler: the runtime runs it, and checks the effect itself.
+    builtin(name).is_some_and(|b| granted_effects(fn_eff(&b.sig)).iter().any(|e| grantable(e)))
+}
+
+/// The effect an operation belongs to: Db for Db.get and for Table.get.
+pub fn effect_of_op(name: &str) -> String {
+    builtin(name).and_then(|b| granted_effects(fn_eff(&b.sig)).into_iter().next()).unwrap_or_else(|| name.split('.').next().unwrap_or(name).to_string())
+}
+
+fn fn_eff(t: &Type) -> &[String] {
+    match t {
+        Type::Fn { eff, .. } => eff,
+        _ => &[],
+    }
+}
+
+// ---------- types ----------
+
+pub fn named(h: &str) -> Type {
+    Type::Named { h: h.to_string(), args: None }
+}
+pub fn named_args(h: &str, args: Vec<Type>) -> Type {
+    Type::Named { h: h.to_string(), args: Some(args) }
+}
+pub fn list(a: Type) -> Type {
+    Type::List { a: Box::new(a) }
+}
+pub fn option(a: Type) -> Type {
+    Type::Option { a: Box::new(a) }
+}
+pub fn func(params: Vec<Type>, ret: Type, eff: Vec<String>) -> Type {
+    Type::Fn { params, ret: Box::new(ret), eff }
+}
+
+/// Apply a type map to the type arguments (and the head, as a named type) of an effect atom.
+fn map_eff_atom(e: &str, f: &mut dyn FnMut(Type) -> Type) -> String {
+    // `Http<origin hash>` moves with its origin declaration, like a type.
+    if let Some((base, h)) = origin_eff(e)
+        && shadow_core::hash::is_hash_like(h)
+    {
+        return match map_type(named(h), f) {
+            Type::Named { h, .. } => format!("{base}<{h}>"),
+            _ => e.to_string(),
+        };
+    }
+    if !is_local_eff(e) {
+        return e.to_string();
+    }
+    let (h, args) = parse_local_eff(e);
+    let t = if args.is_empty() { named(&h) } else { named_args(&h, args) };
+    match map_type(t, f) {
+        Type::Named { h, args } => local_eff(&h, args.as_deref()),
+        _ => e.to_string(),
+    }
+}
+
+/// Rebuild a type bottom-up, applying `f` to every node (post-order).
+pub fn map_type(t: Type, f: &mut dyn FnMut(Type) -> Type) -> Type {
+    let r = match t {
+        Type::List { a } => Type::List { a: Box::new(map_type(*a, f)) },
+        Type::Option { a } => Type::Option { a: Box::new(map_type(*a, f)) },
+        Type::Fn { params, ret, eff } => Type::Fn {
+            params: params.into_iter().map(|p| map_type(p, f)).collect(),
+            ret: Box::new(map_type(*ret, f)),
+            eff: eff.iter().map(|e| map_eff_atom(e, f)).collect(),
+        },
+        Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h, args: Some(args.into_iter().map(|a| map_type(a, f)).collect()) },
+        Type::SelfRef { args: Some(args) } if !args.is_empty() => Type::SelfRef { args: Some(args.into_iter().map(|a| map_type(a, f)).collect()) },
+        other => other,
+    };
+    f(r)
+}
+
+/// Visit every node of a type (post-order), without rebuilding it.
+pub fn walk_type(t: &Type, f: &mut dyn FnMut(&Type)) {
+    match t {
+        Type::List { a } | Type::Option { a } => walk_type(a, f),
+        Type::Fn { params, ret, eff } => {
+            for p in params {
+                walk_type(p, f);
+            }
+            walk_type(ret, f);
+            for e in eff {
+                if origin_eff(e).is_some_and(|(_, h)| shadow_core::hash::has_hash_prefix(h)) || is_local_eff(e) {
+                    // Effect atoms carry types too; mapping is the simplest way to reach them.
+                    map_eff_atom(e, &mut |x| {
+                        f(&x);
+                        x
+                    });
+                }
+            }
+        }
+        Type::Named { args: Some(args), .. } | Type::SelfRef { args: Some(args) } => {
+            for a in args {
+                walk_type(a, f);
+            }
+        }
+        _ => {}
+    }
+    f(t);
+}
+
+/// Replace type parameters by position.
+pub fn subst_params(t: &Type, args: &[Type]) -> Type {
+    map_type(t.clone(), &mut |x| match x {
+        Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
+        x => x,
+    })
+}
+
+// ---------- expressions ----------
+
+/// Rebuild `e` with `m` applied to each direct sub-expression (including dictionaries and `using`).
+pub fn map_children(e: Expr, m: &mut dyn FnMut(Expr) -> Expr) -> Expr {
+    let span = e.span;
+    let all = |v: Vec<Expr>, m: &mut dyn FnMut(Expr) -> Expr| v.into_iter().map(&mut *m).collect::<Vec<_>>();
+    let k = match e.k {
+        ExprKind::Call { f, args, using, pipe } => ExprKind::Call { f: Box::new(m(*f)), args: all(args, m), using: using.map(|u| all(u, m)), pipe },
+        ExprKind::Ref { h, d } => ExprKind::Ref { h, d: d.map(|d| all(d, m)) },
+        ExprKind::CRef { i, d } => ExprKind::CRef { i, d: d.map(|d| all(d, m)) },
+        ExprKind::BRef { name, d } => ExprKind::BRef { name, d: d.map(|d| all(d, m)) },
+        ExprKind::Builtin { name, d } => ExprKind::Builtin { name, d: d.map(|d| all(d, m)) },
+        ExprKind::Method { trait_, m: name, d } => ExprKind::Method { trait_, m: name, d: d.map(|d| Box::new(m(*d))) },
+        ExprKind::Derive { trait_, ty, d } => ExprKind::Derive { trait_, ty, d: all(d, m) },
+        ExprKind::Lam { params, body } => ExprKind::Lam { params, body: Box::new(m(*body)) },
+        ExprKind::Let { n, t, value, body, fields } => {
+            let value = Box::new(m(*value));
+            ExprKind::Let { n, t, value, body: Box::new(m(*body)), fields }
+        }
+        ExprKind::If { c, t, e } => {
+            let c = Box::new(m(*c));
+            let t = Box::new(m(*t));
+            ExprKind::If { c, t, e: Box::new(m(*e)) }
+        }
+        ExprKind::Match { scrut, cases, let_else } => {
+            let scrut = Box::new(m(*scrut));
+            ExprKind::Match { scrut, cases: cases.into_iter().map(|c| shadow_core::ast::Case { pat: c.pat, body: m(c.body), span: None }).collect(), let_else }
+        }
+        ExprKind::Record { type_, fields, short } => ExprKind::Record { type_, fields: fields.into_iter().map(|(n, x)| (n, m(x))).collect(), short },
+        ExprKind::Field { e, name } => ExprKind::Field { e: Box::new(m(*e)), name },
+        ExprKind::Ctor { type_, ctor, args, as_fn } => ExprKind::Ctor { type_, ctor, args: all(args, m), as_fn },
+        ExprKind::List { items } => ExprKind::List { items: all(items, m) },
+        ExprKind::Try { e } => ExprKind::Try { e: Box::new(m(*e)) },
+        ExprKind::Handle { eff, args, state, body, ops, ret } => {
+            let state = state.map(|s| shadow_core::ast::HandleState { n: s.n, init: Box::new(m(*s.init)), t: s.t });
+            let body = Box::new(m(*body));
+            let ops = ops.into_iter().map(|c| HandleClause { op: c.op, names: c.names, body: m(c.body) }).collect();
+            let ret = ret.map(|c| Box::new(HandleClause { op: c.op, names: c.names, body: m(c.body) }));
+            ExprKind::Handle { eff, args, state, body, ops, ret }
+        }
+        ExprKind::Resume { v, s } => {
+            let v = Box::new(m(*v));
+            ExprKind::Resume { v, s: s.map(|s| Box::new(m(*s))) }
+        }
+        other => other,
+    };
+    Expr { k, span }
+}
+
+/// Apply `f` to every sub-expression (post-order), rebuilding the tree.
+pub fn map_expr(e: Expr, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
+    let inner = map_children(e, &mut |x| map_expr(x, f));
+    f(inner)
+}
+
+/// The direct sub-expressions of `e`, in the order map_children visits them.
+pub fn children(e: &Expr) -> Vec<&Expr> {
+    let mut out: Vec<&Expr> = Vec::new();
+    match &e.k {
+        ExprKind::Call { f, args, using, .. } => {
+            out.push(f);
+            out.extend(args);
+            if let Some(u) = using {
+                out.extend(u);
+            }
+        }
+        ExprKind::Ref { d: Some(d), .. } | ExprKind::CRef { d: Some(d), .. } | ExprKind::BRef { d: Some(d), .. } | ExprKind::Builtin { d: Some(d), .. } => {
+            out.extend(d)
+        }
+        ExprKind::Method { d: Some(d), .. } => out.push(d),
+        ExprKind::Derive { d, .. } => out.extend(d),
+        ExprKind::Lam { body, .. } => out.push(body),
+        ExprKind::Let { value, body, .. } => {
+            out.push(value);
+            out.push(body);
+        }
+        ExprKind::If { c, t, e } => {
+            out.push(c);
+            out.push(t);
+            out.push(e);
+        }
+        ExprKind::Match { scrut, cases, .. } => {
+            out.push(scrut);
+            out.extend(cases.iter().map(|c| &c.body));
+        }
+        ExprKind::Record { fields, .. } => out.extend(fields.iter().map(|(_, x)| x)),
+        ExprKind::Field { e, .. } | ExprKind::Try { e } => out.push(e),
+        ExprKind::Ctor { args, .. } => out.extend(args),
+        ExprKind::List { items } => out.extend(items),
+        ExprKind::Handle { state, body, ops, ret, .. } => {
+            if let Some(s) = state {
+                out.push(&s.init);
+            }
+            out.push(body);
+            out.extend(ops.iter().map(|c| &c.body));
+            if let Some(r) = ret {
+                out.push(&r.body);
+            }
+        }
+        ExprKind::Resume { v, s } => {
+            out.push(v);
+            if let Some(s) = s {
+                out.push(s);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Visit every sub-expression (post-order, as walkExpr does).
+pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    for c in children(e) {
+        walk_expr(c, f);
+    }
+    f(e);
+}
+
+/// Flattened trait bounds of a definition's type parameters: dictionary i is for bounds[i].
+pub fn flat_bounds(tparams: Option<&[TParam]>) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, p) in tparams.unwrap_or_default().iter().enumerate() {
+        for t in p.bounds.iter().flatten() {
+            out.push((i, t.clone()));
+        }
+    }
+    out
+}
+
+/// Attach tparams only when there are some, so non-generic definitions keep their hashes.
+pub fn with_tparams(mut d: TermDef, tparams: Option<Vec<TParam>>) -> TermDef {
+    d.tparams = tparams.filter(|t| !t.is_empty());
+    d
+}
+
+/// Map every type mentioned by a term definition (signature, lambda params, let annotations).
+pub fn map_term_types(d: &TermDef, f: &mut dyn FnMut(Type) -> Type) -> TermDef {
+    // Trait keys are type hashes (or builtin names), so they move with the types.
+    fn tk(k: String, f: &mut dyn FnMut(Type) -> Type) -> String {
+        // A granted effect a handler wraps (`with Db`) is a name, not a hash.
+        if is_builtin_typedef(&k) || effect_info(&k).is_some() {
+            return k;
+        }
+        match map_type(named(&k), f) {
+            Type::Named { h, .. } => h,
+            _ => k,
+        }
+    }
+    let body = map_expr(d.body.clone(), &mut |e| {
+        let span = e.span.clone();
+        let k = match e.k {
+            ExprKind::Method { trait_, m, d } => ExprKind::Method { trait_: tk(trait_, f), m, d },
+            ExprKind::Op { eff, op } => ExprKind::Op { eff: tk(eff, f), op },
+            ExprKind::Origin { h } => ExprKind::Origin { h: tk(h, f) },
+            ExprKind::Asset { h } => ExprKind::Asset { h: tk(h, f) },
+            ExprKind::Handle { eff, args, state, body, ops, ret } => ExprKind::Handle {
+                eff: tk(eff, f),
+                args: args.map(|a| a.into_iter().map(|t| map_type(t, f)).collect()),
+                state: state.map(|s| shadow_core::ast::HandleState { t: s.t.map(|t| map_type(t, f)), ..s }),
+                body,
+                ops,
+                ret,
+            },
+            ExprKind::Derive { trait_, ty, d } => ExprKind::Derive { trait_: tk(trait_, f), ty: map_type(ty, f), d },
+            ExprKind::Lam { params, body } => ExprKind::Lam {
+                params: params.into_iter().map(|p| shadow_core::ast::Param { n: p.n, t: map_type(p.t, f), inferred: p.inferred }).collect(),
+                body,
+            },
+            ExprKind::Let { n, t: Some(t), value, body, fields } => ExprKind::Let { n, t: Some(map_type(t, f)), value, body, fields },
+            ExprKind::Record { type_, fields, short } => match map_type(named(&type_), f) {
+                Type::Named { h, .. } => ExprKind::Record { type_: h, fields, short },
+                _ => ExprKind::Record { type_, fields, short },
+            },
+            ExprKind::Ctor { type_, ctor, args, as_fn } if type_ != "Option" && !is_builtin_typedef(&type_) => match map_type(named(&type_), f) {
+                Type::Named { h, .. } => ExprKind::Ctor { type_: h, ctor, args, as_fn },
+                _ => ExprKind::Ctor { type_, ctor, args, as_fn },
+            },
+            k => k,
+        };
+        Expr { k, span }
+    });
+    let tparams = d.tparams.as_ref().map(|ps| {
+        ps.iter()
+            .map(|p| TParam { n: p.n.clone(), eff: p.eff, bounds: p.bounds.as_ref().map(|b| b.iter().map(|k| tk(k.clone(), f)).collect()) })
+            .collect::<Vec<_>>()
+    });
+    let mut out = with_tparams(TermDef { sig: map_type(d.sig.clone(), f), body, tparams: None, impl_: None, labels: None, spans: d.spans.clone() }, tparams);
+    if let Some(i) = &d.impl_ {
+        out.impl_ = Some(shadow_core::ast::Impl { trait_: tk(i.trait_.clone(), f), named: i.named });
+    }
+    out.labels = d.labels.clone();
+    out
+}
+
+/// Hashes a definition refers to directly (terms and types).
+pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut terms = BTreeSet::new();
+    let mut types = BTreeSet::new();
+    let add_type = |t: &Type, types: &mut BTreeSet<String>| {
+        walk_type(t, &mut |x| {
+            if let Type::Named { h, .. } = x
+                && !is_builtin_typedef(h)
+            {
+                types.insert(h.clone());
+            }
+        })
+    };
+    match d {
+        Def::Type(td) => {
+            for (_, t) in td.record.iter().flatten() {
+                add_type(t, &mut types);
+            }
+            for (_, ts) in td.variants.iter().flatten() {
+                for t in ts {
+                    add_type(t, &mut types);
+                }
+            }
+        }
+        Def::Lib(l) => terms.extend(l.exports.values().cloned()),
+        Def::Table(t) => {
+            add_type(&t.key, &mut types);
+            add_type(&t.row, &mut types);
+            for m in t.from.iter().flatten() {
+                add_type(&m.from, &mut types);
+                add_type(&m.to, &mut types);
+                terms.insert(m.up.clone());
+                if let Some(d) = &m.down {
+                    terms.insert(d.clone());
+                }
+            }
+        }
+        Def::Fn(t) | Def::Test(t) => {
+            // Trait keys count as type dependencies (walk_term_types visits them as types).
+            walk_term_types(t, &mut |x| {
+                if let Type::Named { h, .. } = x
+                    && !is_builtin_typedef(h)
+                {
+                    types.insert(h.clone());
+                }
+            });
+            #[cfg(debug_assertions)]
+            {
+                let mut slow = BTreeSet::new();
+                map_term_types(t, &mut |x| {
+                    if let Type::Named { h, .. } = &x
+                        && !is_builtin_typedef(h)
+                    {
+                        slow.insert(h.clone());
+                    }
+                    x
+                });
+                debug_assert_eq!(slow, types, "walk_term_types must visit what map_term_types maps");
+            }
+            walk_expr(&t.body, &mut |e| {
+                if let ExprKind::Ref { h, .. } = &e.k {
+                    terms.insert(h.clone());
+                }
+            });
+        }
+    }
+    (terms, types)
+}
+
+/// Every type [`map_type`] would pass to its function, visited in place.
+fn visit_type(t: &Type, f: &mut dyn FnMut(&Type)) {
+    match t {
+        Type::List { a } | Type::Option { a } => visit_type(a, f),
+        Type::Fn { params, ret, eff } => {
+            for p in params {
+                visit_type(p, f);
+            }
+            visit_type(ret, f);
+            for e in eff {
+                // Rare (an origin's or a local effect's types): mapping is the simplest way to reach them.
+                map_eff_atom(e, &mut |x| {
+                    f(&x);
+                    x
+                });
+            }
+        }
+        Type::Named { args: Some(args), .. } | Type::SelfRef { args: Some(args) } => {
+            for a in args {
+                visit_type(a, f);
+            }
+        }
+        _ => {}
+    }
+    f(t);
+}
+
+/// Every type [`map_term_types`] would pass to its function, visited without rebuilding the
+/// definition (finding a definition's dependencies is on the path of every load).
+pub fn walk_term_types(d: &TermDef, f: &mut dyn FnMut(&Type)) {
+    fn tk(k: &str, f: &mut dyn FnMut(&Type)) {
+        if is_builtin_typedef(k) || effect_info(k).is_some() {
+            return;
+        }
+        f(&named(k));
+    }
+    walk_expr(&d.body, &mut |e| match &e.k {
+        ExprKind::Method { trait_, .. } => tk(trait_, f),
+        ExprKind::Op { eff, .. } => tk(eff, f),
+        ExprKind::Origin { h } | ExprKind::Asset { h } => tk(h, f),
+        ExprKind::Handle { eff, args, state, .. } => {
+            tk(eff, f);
+            for t in args.iter().flatten() {
+                visit_type(t, f);
+            }
+            if let Some(t) = state.as_ref().and_then(|s| s.t.as_ref()) {
+                visit_type(t, f);
+            }
+        }
+        ExprKind::Derive { trait_, ty, .. } => {
+            tk(trait_, f);
+            visit_type(ty, f);
+        }
+        ExprKind::Lam { params, .. } => {
+            for p in params {
+                visit_type(&p.t, f);
+            }
+        }
+        ExprKind::Let { t: Some(t), .. } => visit_type(t, f),
+        ExprKind::Record { type_, .. } => f(&named(type_)),
+        ExprKind::Ctor { type_, .. } if type_ != "Option" && !is_builtin_typedef(type_) => f(&named(type_)),
+        _ => {}
+    });
+    for p in d.tparams.iter().flatten() {
+        for k in p.bounds.iter().flatten() {
+            tk(k, f);
+        }
+    }
+    visit_type(&d.sig, f);
+    if let Some(i) = &d.impl_ {
+        tk(&i.trait_, f);
+    }
+}
+
+/// True when type parameter i appears in a signature only as the message type of Html or Attribute.
+pub fn msg_only_param(sig: &Type, i: u32) -> bool {
+    let mut uses = 0;
+    let mut other = false;
+    fn walk(t: &Type, i: u32, uses: &mut u32, other: &mut bool) {
+        match t {
+            Type::Param { i: j } if *j == i => *other = true,
+            Type::List { a } | Type::Option { a } => walk(a, i, uses, other),
+            Type::Fn { params, ret, .. } => {
+                for p in params {
+                    walk(p, i, uses, other);
+                }
+                walk(ret, i, uses, other);
+            }
+            Type::Named { h, args } => {
+                let args = args.as_deref().unwrap_or_default();
+                if (h == "Html" || h == "Attribute") && args.len() == 1 && matches!(args[0], Type::Param { i: j } if j == i) {
+                    *uses += 1;
+                } else {
+                    for a in args {
+                        walk(a, i, uses, other);
+                    }
+                }
+            }
+            Type::SelfRef { args } => {
+                for a in args.iter().flatten() {
+                    walk(a, i, uses, other);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(sig, i, &mut uses, &mut other);
+    uses > 0 && !other
+}
+
+pub fn pat_binds(p: &Pat) -> Vec<String> {
+    match p {
+        Pat::Bind { n } => vec![n.clone()],
+        Pat::Ctor { args, .. } => args.iter().flat_map(pat_binds).collect(),
+        _ => vec![],
+    }
+}
+
+/// The hash a definition is stored under: sh1 of its stripped JSON.
+pub fn def_hash(d: &Def) -> String {
+    shadow_core::hash_of(&shadow_core::strip_names_owned(serde_json::to_value(d).expect("def json")))
+}
+
+/// Canonical JSON of a type, for comparing types structurally.
+pub fn type_key(t: &Type) -> String {
+    canonical(&serde_json::to_value(t).expect("type json"))
+}

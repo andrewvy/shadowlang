@@ -1,0 +1,954 @@
+//! Shadow Hub as a person: `shadow hub login`, me, sessions, org, member, invite, project create
+//! (signed in), bucket, registry and use.
+//!
+//! Signing in is the OAuth 2.0 device authorization grant (RFC 8628): the terminal gets a short
+//! code, the browser opens on the Hub's confirm page, you type the code and confirm with your
+//! passkey, and the terminal, which has been polling, receives a session. No password or token
+//! is ever typed or pasted.
+
+use crate::Args;
+use crate::workspace::{R, err, init_workspace, open_workspace, read_config, workspace_root, write_config};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+fn color() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+fn bold(s: &str) -> String {
+    if color() { format!("\x1b[1m{s}\x1b[22m") } else { s.to_string() }
+}
+fn green(s: &str) -> String {
+    if color() { format!("\x1b[32m{s}\x1b[39m") } else { s.to_string() }
+}
+fn dim(s: &str) -> String {
+    if color() { format!("\x1b[2m{s}\x1b[22m") } else { s.to_string() }
+}
+
+fn env_var(k: &str) -> Option<String> {
+    std::env::var(k).ok().filter(|v| !v.is_empty())
+}
+
+fn home() -> PathBuf {
+    env_var("HOME").or_else(|| env_var("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+// ---------- the session ----------
+
+/// Where `shadow hub login` keeps the session for this user: the Hub's address and a reference to the token.
+pub fn hub_session_file() -> PathBuf {
+    env_var("SHADOW_HUB_SESSION").map(PathBuf::from).unwrap_or_else(|| home().join(".config").join("shadowlang").join("hub.json"))
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct HubSessionFile {
+    url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    /// Where the token is kept (vault.rs); the file holds only a reference to it, except for kind "file".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r#ref: Option<String>,
+    /// Sessions written before the OS secret stores were used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HubSession {
+    pub url: String,
+    pub token: String,
+    pub handle: Option<String>,
+    /// Where the token is kept, in words (shown after login).
+    #[allow(dead_code)]
+    pub vault: String,
+}
+
+static CACHE: Mutex<Option<(PathBuf, Option<HubSession>)>> = Mutex::new(None);
+
+/// The signed-in Shadow Hub session, if any: its address and token, read from wherever it is kept.
+pub fn read_hub_session() -> Option<HubSession> {
+    let f = hub_session_file();
+    if let Some((at, s)) = CACHE.lock().unwrap().as_ref()
+        && *at == f
+    {
+        return s.clone();
+    }
+    let out = (|| {
+        let s: HubSessionFile = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
+        let v = crate::vault::vault_of(s.vault.as_deref());
+        let token = s.token.clone().or_else(|| s.r#ref.as_deref().and_then(|r| v.get(r)))?;
+        (!s.url.is_empty()).then(|| HubSession { url: s.url, token, handle: s.handle, vault: v.label() })
+    })();
+    *CACHE.lock().unwrap() = Some((f, out.clone()));
+    out
+}
+
+/// Keep a new session: the token in the best secret store this machine has, a pointer to it in the session file.
+fn write_hub_session(url: &str, token: &str, handle: &str) -> R<String> {
+    clear_hub_session();
+    let v = crate::vault::choose_vault();
+    let r = v.put(url, token)?;
+    let f = hub_session_file();
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d).map_err(|e| err("io", format!("{}: {e}", d.display())))?;
+    }
+    let body = HubSessionFile { url: url.into(), handle: Some(handle.into()), vault: Some(v.kind().to_string()), r#ref: Some(r), token: None };
+    shadow_deploy::keys::write_private(&f, &serde_json::to_string_pretty(&body).unwrap_or_default())?;
+    *CACHE.lock().unwrap() = None;
+    Ok(v.label())
+}
+
+pub fn clear_hub_session() {
+    let f = hub_session_file();
+    if let Ok(t) = std::fs::read_to_string(&f)
+        && let Ok(s) = serde_json::from_str::<HubSessionFile>(&t)
+        && let Some(r) = &s.r#ref
+    {
+        crate::vault::vault_of(s.vault.as_deref()).remove(r);
+    }
+    let _ = std::fs::remove_file(&f);
+    *CACHE.lock().unwrap() = None;
+}
+
+/// The session token for a store or registry address on the signed-in Hub (`<hub>/p/..` or `<hub>/r/..`).
+pub fn hub_token_for(url: &str, kind: &str) -> Option<String> {
+    let s = read_hub_session()?;
+    url.trim_end_matches('/').starts_with(&format!("{}/{kind}/", s.url)).then_some(s.token)
+}
+
+fn hub_session() -> R<HubSession> {
+    read_hub_session().ok_or_else(|| err("auth", "not signed in to a Shadow Hub: shadow hub login <https://hub address>"))
+}
+
+fn client() -> R<reqwest::Client> {
+    reqwest::Client::builder().timeout(Duration::from_secs(60)).build().map_err(|e| err("internal", e.to_string()))
+}
+
+async fn hub_api(method: &str, p: &str, body: Option<Value>) -> R<Value> {
+    let s = hub_session()?;
+    call_api(&s.url, &s.token, method, p, body).await
+}
+
+/// One call of the Hub's API (docs/hub-api.md) with this bearer token: the JSON answer, or the
+/// Hub's {"error": {"message"}} as an error.
+async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Option<Value>) -> R<Value> {
+    let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut rq = client()?.request(m, format!("{url}{p}")).bearer_auth(token).header("content-type", "application/json");
+    if let Some(b) = body {
+        rq = rq.body(b.to_string());
+    }
+    let r = rq.send().await.map_err(|e| err("unavailable", format!("can't reach {url}: {e}")))?;
+    let status = r.status().as_u16();
+    let j: Value = r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
+    if !(200..300).contains(&status) {
+        let failed = j.pointer("/error/detail/failed").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut msg = j.pointer("/error/message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("HTTP {status}"));
+        for f in failed {
+            msg += &format!("\n  {}: {}", f["step"].as_str().unwrap_or(""), f["detail"].as_str().unwrap_or("failed"));
+        }
+        return Err(err(
+            match status {
+                401 => "auth",
+                404 => "missing",
+                _ => "usage",
+            },
+            msg,
+        ));
+    }
+    Ok(j)
+}
+
+fn enc(s: &str) -> String {
+    shadow_store::http::encode_component(s)
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| match u.port() {
+            Some(p) => format!("{}:{p}", u.host_str().unwrap_or("")),
+            None => u.host_str().unwrap_or("").to_string(),
+        })
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// Open a web page in the person's browser, when there is one to open: not over SSH, not in CI.
+pub fn open_browser(url: &str) -> bool {
+    let ok = (url.starts_with("http://") || url.starts_with("https://")) && !url.chars().any(|c| c.is_whitespace() || "\"'<>".contains(c));
+    if !ok {
+        return false;
+    }
+    if env_var("SHADOW_NO_BROWSER").as_deref() == Some("1")
+        || env_var("CI").is_some()
+        || env_var("SSH_CONNECTION").is_some()
+        || env_var("SSH_TTY").is_some()
+        || env_var("BROWSER").as_deref() == Some("none")
+    {
+        return false;
+    }
+    let (cmd, args): (String, Vec<String>) = if let Some(b) = env_var("BROWSER") {
+        (b, vec![url.into()])
+    } else if cfg!(target_os = "macos") {
+        ("open".into(), vec![url.into()])
+    } else if cfg!(windows) {
+        ("rundll32".into(), vec!["url.dll,FileProtocolHandler".into(), url.into()])
+    } else if env_var("DISPLAY").is_some() || env_var("WAYLAND_DISPLAY").is_some() {
+        ("xdg-open".into(), vec![url.into()])
+    } else {
+        return false;
+    };
+    std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn ask(question: &str, dflt: bool) -> bool {
+    eprint!("{question}");
+    let mut a = String::new();
+    if std::io::stdin().read_line(&mut a).is_err() {
+        return dflt;
+    }
+    let a = a.trim().to_lowercase();
+    if a.is_empty() { dflt } else { a.starts_with('y') }
+}
+
+fn hostname() -> String {
+    env_var("COMPUTERNAME")
+        .or_else(|| env_var("HOSTNAME"))
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))
+        .unwrap_or_else(|| "this machine".into())
+}
+
+fn mmss(ms: i64) -> String {
+    let s = (ms.max(0) as f64 / 1000.0).round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+async fn post_json(http: &reqwest::Client, url: &str, body: Value) -> Result<(u16, Value), reqwest::Error> {
+    let r = http.post(url).header("content-type", "application/json").body(body.to_string()).send().await?;
+    let status = r.status().as_u16();
+    Ok((status, r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}))))
+}
+
+/// `shadow hub join <sj_token> --hub <url> [--dir /var/lib/shadow] [--name server] [--systemd]`:
+/// what install.sh runs on a server. It spends a one-use join token from an environment's page for
+/// this server's own runtime token, keeps that token and the project's store in DIR (the server's
+/// SHADOW_HOME), and serves the environment from there, its data in DIR (SQLite tables, folder
+/// store): as a systemd service with --systemd, else it prints the command.
+pub async fn hub_join(a: &Args) -> R<u8> {
+    let usage = "shadow hub join <sj_token> --hub <https://hub address> [--dir /var/lib/shadow] [--name server] [--systemd]";
+    let token = a.pos.get(2).cloned().unwrap_or_default();
+    if !token.starts_with("sj_") {
+        return Err(err("usage", usage));
+    }
+    let hub = a.flag("hub").map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).unwrap_or_default().trim_end_matches('/').to_string();
+    if !(hub.starts_with("http://") || hub.starts_with("https://")) {
+        return Err(err("usage", usage));
+    }
+    shadow_store::http::HttpStore::new(&hub, None, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?;
+    let dir = PathBuf::from(a.flag("dir").map(str::to_string).or_else(|| env_var("SHADOW_HOME")).unwrap_or_else(|| "/var/lib/shadow".into()));
+    let name = a.flag("name").map(str::to_string).unwrap_or_else(hostname);
+    let (status, j) = post_json(&client()?, &format!("{hub}/v1/hub/join"), json!({ "token": token, "name": name }))
+        .await
+        .map_err(|e| err("unavailable", format!("can't reach {}: {e}", host_of(&hub))))?;
+    if !(200..300).contains(&status) {
+        return Err(err("auth", j.pointer("/error/message").and_then(Value::as_str).unwrap_or("the Hub refused this join token").to_string()));
+    }
+    let field = |k: &str| j[k].as_str().unwrap_or_default().to_string();
+    let (store, runtime, env, principal, project) = (field("store"), field("token"), field("env"), field("principal"), field("project"));
+    if store.is_empty() || runtime.is_empty() || env.is_empty() {
+        return Err(err("internal", "the Hub's answer had no store, token or environment"));
+    }
+    let mut c = read_config(&dir);
+    c.insert("store".into(), json!(store));
+    c.insert("identity".into(), json!(principal));
+    write_config(&dir, &c)?;
+    let token_file = dir.join("store-token");
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let mut f = o.open(&token_file).map_err(|e| err("io", format!("{}: {e}", token_file.display())))?;
+        f.write_all(format!("{runtime}\n").as_bytes()).map_err(|e| err("io", format!("{}: {e}", token_file.display())))?;
+    }
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).map_err(|e| err("io", format!("{}: {e}", data.display())))?;
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "shadow".into());
+    let serve = format!("{exe} serve {env} --data {} --db sqlite:{} --host 0.0.0.0", data.display(), dir.join("app.db").display());
+    eprintln!("{} Joined {project} {env} as {principal}.", green("✓"));
+    if a.on("systemd") {
+        let unit = format!(
+            "[Unit]\nDescription=Shadowlang {project} {env}\nWants=network-online.target\nAfter=network-online.target\n\n[Service]\nEnvironment=SHADOW_HOME={}\nWorkingDirectory={}\nExecStart={serve}\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+            dir.display(),
+            dir.display()
+        );
+        let path = "/etc/systemd/system/shadow.service";
+        std::fs::write(path, unit).map_err(|e| err("io", format!("{path}: {e}")))?;
+        for args in [&["daemon-reload"][..], &["enable", "--now", "shadow.service"][..]] {
+            let ok = std::process::Command::new("systemctl").args(args).status().map(|s| s.success()).unwrap_or(false);
+            if !ok {
+                return Err(err("io", format!("systemctl {} failed", args.join(" "))));
+            }
+        }
+        eprintln!("{} Serving {env} (systemctl status shadow).", green("✓"));
+    } else {
+        println!("SHADOW_HOME={} {serve}", dir.display());
+    }
+    Ok(0)
+}
+
+/// `shadow hub login [url]`: sign this terminal in.
+pub async fn hub_login(url_arg: Option<&str>, no_browser: bool, force: bool) -> R<u8> {
+    let prev = read_hub_session();
+    let url = url_arg.map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).or_else(|| prev.as_ref().map(|p| p.url.clone())).unwrap_or_default();
+    let url = url.trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(err("usage", "shadow hub login <https://hub address>"));
+    }
+    // The rule every store follows: no plain HTTP except to this machine or a private network.
+    shadow_store::http::HttpStore::new(&url, None, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?;
+    let host = host_of(&url);
+    let http = client()?;
+
+    // Already signed in here: say so, and only start over if asked.
+    if let Some(p) = &prev
+        && p.url == url
+        && !force
+        && let Ok(r) = http.get(format!("{url}/v1/hub/me")).bearer_auth(&p.token).send().await
+        && r.status().is_success()
+    {
+        let me: Value = r.text().await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(json!({}));
+        eprintln!("{} Already signed in to {host} as {}.", green("✓"), bold(me["handle"].as_str().unwrap_or("?")));
+        if !std::io::stdin().is_terminal() || !ask("Sign in as someone else? (y/N) ", false) {
+            return Ok(0);
+        }
+    }
+
+    let (status, start) = post_json(&http, &format!("{url}/v1/hub/device"), json!({ "client": format!("shadow CLI on {}", hostname()) }))
+        .await
+        .map_err(|e| err("unavailable", format!("can't reach {host}: {e}")))?;
+    let (Some(device_code), Some(user_code), 200) = (start["deviceCode"].as_str(), start["userCode"].as_str(), status) else {
+        return Err(err(
+            "unavailable",
+            start.pointer("/error/message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("{host} answered {status}")),
+        ));
+    };
+    let (device_code, user_code) = (device_code.to_string(), user_code.to_string());
+    // The page to open is built here from the address you gave, never taken from the server's answer.
+    // The code is never put in the link: you type it, so a link someone else sends can't carry theirs.
+    let page = format!("{url}/device");
+    let deadline = Instant::now() + Duration::from_secs(start["expiresIn"].as_f64().unwrap_or(600.0) as u64);
+    let mut interval = Duration::from_secs(start["interval"].as_f64().unwrap_or(2.0).max(1.0) as u64);
+
+    eprintln!("\nYour one-time code: {}\n", bold(&user_code));
+    let opened = !no_browser && open_browser(&page);
+    if opened {
+        eprintln!("Opened {page} in your browser.\nType the code there, then confirm with your passkey.");
+    } else {
+        eprintln!("Open {} in a browser,\ntype the code there, then confirm with your passkey.", bold(&page));
+    }
+    eprintln!();
+    let left = || mmss(deadline.saturating_duration_since(Instant::now()).as_millis() as i64);
+    eprintln!("Waiting for you to confirm in your browser {}", dim(&format!("· {} left · Ctrl-C to cancel", left())));
+    let expired = || err("auth", "The code expired before anyone confirmed it. Run shadow hub login again.");
+    let mut backoff = Duration::ZERO;
+    let poll = async {
+        loop {
+            if Instant::now() > deadline {
+                return Err(expired());
+            }
+            tokio::time::sleep(interval + backoff).await;
+            let (status, r) = match post_json(&http, &format!("{url}/v1/hub/device/token"), json!({ "deviceCode": device_code })).await {
+                Ok(x) => x,
+                Err(_) => {
+                    // The network blinked: keep the code, wait longer each time, up to 30 s.
+                    backoff = if backoff.is_zero() { Duration::from_secs(2) } else { (backoff * 2).min(Duration::from_secs(30)) };
+                    eprintln!("Can't reach {host}, trying again in {} s", (interval + backoff).as_secs());
+                    continue;
+                }
+            };
+            if status == 200
+                && let Some(token) = r["token"].as_str()
+            {
+                return Ok(token.to_string());
+            }
+            backoff = Duration::ZERO;
+            match r["error"].as_str().unwrap_or("") {
+                "authorization_pending" => continue,
+                "slow_down" => {
+                    interval = (interval + Duration::from_secs(5)).max(Duration::from_secs(r["interval"].as_f64().unwrap_or(0.0) as u64));
+                    continue;
+                }
+                "access_denied" => {
+                    return Err(err("auth", "Sign-in was denied in the browser. If that wasn't you, nothing was shared; run shadow hub login to try again."));
+                }
+                "expired_token" => return Err(expired()),
+                _ => {}
+            }
+            if status == 429 || status >= 500 {
+                backoff = if backoff.is_zero() { Duration::from_secs(2) } else { (backoff * 2).min(Duration::from_secs(30)) };
+                continue;
+            }
+            let why = r["error_description"]
+                .as_str()
+                .or_else(|| r.pointer("/error/message").and_then(Value::as_str))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{host} answered {status}"));
+            return Err(err("auth", why));
+        }
+    };
+    let token = tokio::select! {
+        t = poll => t?,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("Cancelled. Nothing was signed in.");
+            return Ok(130);
+        }
+    };
+    let me: Value = http
+        .get(format!("{url}/v1/hub/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| err("unavailable", e.to_string()))?
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(json!({}));
+    let handle = me["handle"].as_str().unwrap_or("").to_string();
+    let vault = write_hub_session(&url, &token, &handle)?;
+    eprintln!("{} Signed in to {host} as {}.", green("✓"), bold(&handle));
+    eprintln!("{}", dim(&format!("  Your session is kept in {vault}. Next: shadow hub project create {handle}/<name>")));
+    Ok(0)
+}
+
+/// Point a workspace at a Hub project. A store-token left by an older `hub use` would shadow the session, so it goes.
+/// Code saved here is then labelled with the person the Hub knows, not the machine's default `human:local`.
+fn use_hub_project(root: &Path, store: &str, handle: Option<&str>) -> R<()> {
+    let mut cfg = read_config(root);
+    cfg.insert("store".into(), json!(store));
+    if let Some(h) = handle {
+        let id = cfg.get("identity").and_then(Value::as_str);
+        if id.is_none() || id == Some("human:local") {
+            cfg.insert("identity".into(), json!(format!("human:{h}")));
+        }
+    }
+    write_config(root, &cfg)?;
+    let old = root.join("store-token");
+    if let (Some(s), Ok(t)) = (read_hub_session(), std::fs::read_to_string(&old))
+        && t.trim() == s.token
+    {
+        let _ = std::fs::remove_file(&old);
+    }
+    Ok(())
+}
+
+// ---------- the operator, over the Hub's API ----------
+
+/// Who acts for the Hub's operator: its address and operator token (shh_..).
+struct Operator {
+    url: String,
+    token: String,
+}
+
+/// The operator token, when this command has one: SHADOW_HUB_OPERATOR_TOKEN, or the first line
+/// of --operator-token-file (never a flag's value, which other users of the machine can see).
+fn operator_token(a: &Args) -> R<Option<String>> {
+    if let Some(f) = a.flag("operator-token-file").filter(|f| !f.is_empty() && *f != "true") {
+        let t = std::fs::read_to_string(f).map_err(|e| err("io", format!("--operator-token-file {f}: {e}")))?;
+        let t = t.lines().next().unwrap_or("").trim().to_string();
+        return if t.is_empty() { Err(err("usage", format!("--operator-token-file {f} is empty"))) } else { Ok(Some(t)) };
+    }
+    Ok(env_var("SHADOW_HUB_OPERATOR_TOKEN").map(|t| t.trim().to_string()))
+}
+
+/// The Hub an operator command goes to: --hub-url, else SHADOW_HUB_URL, else the Hub this
+/// terminal is signed in to; and the operator token.
+fn operator(a: &Args) -> R<Operator> {
+    let Some(token) = operator_token(a)? else {
+        return Err(err(
+            "auth",
+            "this needs the Hub's operator token: set SHADOW_HUB_OPERATOR_TOKEN or pass --operator-token-file <file> (the first one is made on the Hub's machine)",
+        ));
+    };
+    let url = a
+        .flag("hub-url")
+        .filter(|u| *u != "true")
+        .map(str::to_string)
+        .or_else(|| env_var("SHADOW_HUB_URL"))
+        .or_else(|| read_hub_session().map(|s| s.url))
+        .unwrap_or_default();
+    let url = url.trim_end_matches('/').to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(err("usage", "which Hub? pass --hub-url https://<hub> or set SHADOW_HUB_URL"));
+    }
+    // The rule every store follows: no plain HTTP except to this machine or a private network.
+    shadow_store::http::HttpStore::new(&url, None, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?;
+    Ok(Operator { url, token })
+}
+
+/// `shadow hub operator rotate | plan <org> <plan> | token --project <org>/<project> <principal> |
+/// project delete <org>/<project> | org delete <org>`, and `invite` with an operator token: the operator's calls of the Hub's API (docs/hub-api.md).
+/// None for anything else.
+async fn operator_command(a: &Args) -> R<Option<u8>> {
+    let p = |i: usize| a.pos.get(i).map(String::as_str);
+    let sub = p(1).unwrap_or("");
+    if sub == "operator" && p(2) == Some("rotate") {
+        let o = operator(a)?;
+        let r = call_api(&o.url, &o.token, "POST", "/v1/hub/operator/rotate", Some(json!({}))).await?;
+        let t = r["token"].as_str().unwrap_or_default().to_string();
+        // With a token file, the new token goes back into it, not to the terminal.
+        if let Some(f) = a.flag("operator-token-file").filter(|f| !f.is_empty() && *f != "true")
+            && shadow_deploy::keys::write_private(Path::new(f), &format!("{t}\n")).is_ok()
+        {
+            eprintln!("The new operator token is in {f}. Every older one stopped working, the one this used too.");
+            return Ok(Some(0));
+        }
+        println!("{t}");
+        eprintln!("Every older operator token stopped working, the one this used too. Keep this one somewhere safe.");
+        return Ok(Some(0));
+    }
+    if sub == "plan" {
+        let (Some(org), Some(plan)) = (p(2), p(3)) else { return Err(err("usage", "shadow hub plan <org> <free|pro|unlimited>")) };
+        let o = operator(a)?;
+        call_api(&o.url, &o.token, "POST", "/v1/hub/plan", Some(json!({ "org": org, "plan": plan }))).await?;
+        println!("{org} is on the {plan} plan");
+        return Ok(Some(0));
+    }
+    if sub == "project" && p(2) == Some("delete") {
+        let usage = || err("usage", "shadow hub project delete <org>/<project> [--yes]   (the Hub's operator, with SHADOW_HUB_OPERATOR_TOKEN)");
+        let slug = p(3).ok_or_else(usage)?;
+        let (org, name) = slug.split_once('/').ok_or_else(usage)?;
+        if org.is_empty() || name.is_empty() || name.contains('/') {
+            return Err(usage());
+        }
+        let o = operator(a)?;
+        if !confirmed(a, slug, &format!("This deletes {} on {} for good: its code, environments, data, keys and tokens.", bold(slug), host_of(&o.url)))? {
+            return Ok(Some(1));
+        }
+        let r = call_api(&o.url, &o.token, "DELETE", &format!("/v1/hub/projects/{}/{}", enc(org), enc(name)), Some(json!({ "confirm": slug }))).await?;
+        let n = |k: &str| r[k].as_i64().unwrap_or(0);
+        let plural = |n: i64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        eprintln!("{} Deleted {} ({}, {}).", green("✓"), bold(slug), plural(n("objects"), "object"), plural(n("tokens"), "token"));
+        if let Some(b) = r["ownBucket"].as_str() {
+            eprintln!("Its objects in its org's own bucket {b} were left there; the Hub no longer keeps that bucket's key.");
+        }
+        return Ok(Some(0));
+    }
+    if sub == "org" && p(2) == Some("delete") {
+        let usage = || err("usage", "shadow hub org delete <org> [--yes]   (the Hub's operator, with SHADOW_HUB_OPERATOR_TOKEN)");
+        let org = p(3).filter(|o| !o.is_empty() && !o.contains('/')).ok_or_else(usage)?;
+        let o = operator(a)?;
+        if !confirmed(
+            a,
+            org,
+            &format!(
+                "This deletes the organization {} on {} for good, with every project in it (code, environments, data, keys, tokens) and its private library registry. Its members keep their accounts.",
+                bold(org),
+                host_of(&o.url)
+            ),
+        )? {
+            return Ok(Some(1));
+        }
+        let r = call_api(&o.url, &o.token, "DELETE", &format!("/v1/hub/operator/orgs/{}", enc(org)), Some(json!({ "confirm": org }))).await?;
+        let n = |k: &str| r[k].as_i64().unwrap_or(0);
+        let plural = |n: i64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let projects: Vec<&str> = r["projects"].as_array().map(|l| l.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        eprintln!(
+            "{} Deleted {} ({}{}, {}, {}).",
+            green("✓"),
+            bold(org),
+            plural(projects.len() as i64, "project"),
+            if projects.is_empty() { String::new() } else { format!(": {}", projects.join(", ")) },
+            plural(n("objects") + n("libraryObjects"), "object"),
+            plural(n("tokens"), "token")
+        );
+        eprintln!("{}", dim(&format!("  Its name stays taken, so nobody else can become {org}.")));
+        return Ok(Some(0));
+    }
+    if sub == "token"
+        && let Some(project) = a.flag("project")
+    {
+        let Some(principal) = p(2) else {
+            return Err(err("usage", "shadow hub token --project <org>/<project> <agent:name|runtime:name> --scopes read,write [--env dev,..]"));
+        };
+        let o = operator(a)?;
+        let list = |v: &str| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+        let scopes = list(a.flag("scopes").unwrap_or("read,write"));
+        let envs = a.flag("env").map(list);
+        let mut body = json!({ "project": project, "principal": principal, "scopes": scopes });
+        if let Some(e) = &envs {
+            body["envs"] = json!(e);
+        }
+        let r = call_api(&o.url, &o.token, "POST", "/v1/hub/operator/tokens", Some(body)).await?;
+        println!("{}", r["token"].as_str().unwrap_or_default());
+        let only = match &envs {
+            Some(e) => format!("; only {}", e.join(", ")),
+            None => "; every environment".into(),
+        };
+        eprintln!("token for {principal} in {project} ({}{only}). It is shown once.", scopes.join(", "));
+        return Ok(Some(0));
+    }
+    Ok(None)
+}
+
+/// There is no undo: a person types the name again; a script says --yes. False: nothing to do.
+fn confirmed(a: &Args, name: &str, what: &str) -> R<bool> {
+    if a.on("yes") {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(err("usage", format!("deleting {name} can't be undone: run it in a terminal to confirm, or add --yes")));
+    }
+    eprintln!("{what}");
+    eprint!("Type {name} to go ahead: ");
+    let mut typed = String::new();
+    let _ = std::io::stdin().read_line(&mut typed);
+    if typed.trim() != name {
+        eprintln!("Nothing was deleted.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+static SLUG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+/// The commands a person runs against a Hub. None for the ones that run a Hub instead.
+pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
+    let pos = &a.pos;
+    let p = |i: usize| pos.get(i).map(String::as_str);
+    let sub = p(1).unwrap_or("");
+    if sub == "login" {
+        return Ok(Some(hub_login(p(2), a.on("no-browser"), a.on("force")).await?));
+    }
+    if sub == "join" {
+        return Ok(Some(hub_join(a).await?));
+    }
+    if sub == "logout" {
+        let Some(s) = read_hub_session() else {
+            eprintln!("Not signed in to a Shadow Hub.");
+            return Ok(Some(0));
+        };
+        let _ = hub_api("POST", "/v1/hub/signout", None).await;
+        clear_hub_session();
+        eprintln!("Signed out of {}. The session is gone from this machine and the Hub.", host_of(&s.url));
+        return Ok(Some(0));
+    }
+    // The operator's commands go to the Hub's API, unless --dir names a store's own directory
+    // (`shadow hub token --dir`, a single-project store) or --hub-env runs them in the Hub's
+    // environment (deprecated).
+    let rust_dir = a.has("dir") || env_var("SHADOW_STORE_DIR").is_some();
+    if !rust_dir
+        && !a.has("hub-env")
+        && let Some(code) = operator_command(a).await?
+    {
+        return Ok(Some(code));
+    }
+    if sub == "invite" && !a.has("dir") {
+        // With an operator token, as the operator: anyone into any org, or an account of their own.
+        let op = match operator_token(a)? {
+            Some(_) => Some(operator(a)?),
+            None => None,
+        };
+        let api = |method: &'static str, path: String, body: Option<Value>| {
+            let op = op.as_ref().map(|o| (o.url.clone(), o.token.clone()));
+            async move {
+                match op {
+                    Some((url, token)) => call_api(&url, &token, method, &path, body).await,
+                    None => hub_api(method, &path, body).await,
+                }
+            }
+        };
+        if p(2) == Some("ls") {
+            let q = p(3).map(|o| format!("?org={}", enc(o))).unwrap_or_default();
+            let list = api("GET", format!("/v1/hub/invites{q}"), None).await?;
+            let list = list.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                eprintln!("No open invites.");
+            }
+            for i in list {
+                let to = match i["org"].as_str() {
+                    Some(o) => format!("{o} as {}", i["role"].as_str().unwrap_or("member")),
+                    None => "an account".into(),
+                };
+                let note = i["note"].as_str().map(|n| format!("  ({n})")).unwrap_or_default();
+                println!("{}  {to}  until {}{note}", i["id"].as_str().unwrap_or(""), i["expires"].as_str().unwrap_or("").chars().take(10).collect::<String>());
+            }
+            return Ok(Some(0));
+        }
+        if p(2) == Some("rm")
+            && let Some(id) = p(3)
+        {
+            api("DELETE", format!("/v1/hub/invites/{}", enc(id)), None).await?;
+            eprintln!("{} Withdrawn. That link no longer works.", green("✓"));
+            return Ok(Some(0));
+        }
+        let org = p(2).or(a.flag("org"));
+        if org.is_none() && op.is_none() {
+            return Err(err(
+                "usage",
+                "shadow hub invite <org> [--role member|viewer|admin|owner] [--note who-for] | invite ls [org] | invite rm <id>  (an operator, with SHADOW_HUB_OPERATOR_TOKEN: invite [<org>] for an account of their own or into any org)",
+            ));
+        }
+        let role = a.flag("role").unwrap_or("member");
+        let mut body = match org {
+            Some(o) => json!({ "org": o, "role": role }),
+            None => json!({}),
+        };
+        if let Some(n) = a.flag("note") {
+            body["note"] = json!(n);
+        }
+        if let Some(d) = a.flag("days") {
+            body["days"] = json!(d.parse::<f64>().map_err(|_| err("usage", format!("bad --days {d}")))?);
+        }
+        let r = api("POST", "/v1/hub/invites".into(), Some(body)).await?;
+        println!("{}", r["link"].as_str().unwrap_or(""));
+        let until = r["expires"].as_str().unwrap_or("").chars().take(10).collect::<String>();
+        let what = match org {
+            Some(o) => format!("It makes their account and adds them to {o} as {role}"),
+            None => "It makes their account".into(),
+        };
+        eprintln!("{}", dim(&format!("Send it to one person. {what}; it works once, until {until}.")));
+        return Ok(Some(0));
+    }
+    if sub == "me" || sub == "whoami" {
+        let me = hub_api("GET", "/v1/hub/me", None).await?;
+        println!("{} on {}", me["handle"].as_str().unwrap_or(""), hub_session()?.url);
+        for o in me["orgs"].as_array().cloned().unwrap_or_default() {
+            println!("  {:<24} {}", o["slug"].as_str().unwrap_or(""), o["role"].as_str().unwrap_or(""));
+        }
+        let n = me["newSignIns"].as_u64().unwrap_or(0);
+        if n > 0 {
+            eprintln!("{}", dim(&format!("{n} other sign-in{} this week. See them with: shadow hub sessions", if n == 1 { "" } else { "s" })));
+        }
+        return Ok(Some(0));
+    }
+    if sub == "sessions" {
+        if p(2) == Some("rm")
+            && let Some(id) = p(3)
+        {
+            hub_api("DELETE", &format!("/v1/hub/sessions/{}", enc(id)), None).await?;
+            eprintln!("{} Signed out that session.", green("✓"));
+            return Ok(Some(0));
+        }
+        if p(2).is_some() {
+            return Err(err("usage", "shadow hub sessions | sessions rm <id>"));
+        }
+        let r = hub_api("GET", "/v1/hub/sessions", None).await?;
+        for x in r["sessions"].as_array().cloned().unwrap_or_default() {
+            let when = x["created"].as_str().map(|c| c.chars().take(16).collect::<String>().replace('T', " ")).unwrap_or_else(|| "earlier".into());
+            println!(
+                "{}  {}  {when} UTC  {}{}{}",
+                x["id"].as_str().unwrap_or(""),
+                if x["kind"].as_str() == Some("cli") { "terminal" } else { "browser " },
+                x["client"].as_str().unwrap_or(""),
+                x["ip"].as_str().map(|i| format!("  from {i}")).unwrap_or_default(),
+                if x["current"].as_bool() == Some(true) { "  (this one)" } else { "" }
+            );
+        }
+        eprintln!("{}", dim("End one with: shadow hub sessions rm <id>"));
+        return Ok(Some(0));
+    }
+    if sub == "org" {
+        if p(2) == Some("create")
+            && let Some(name) = p(3)
+        {
+            hub_api("POST", "/v1/hub/orgs", Some(json!({ "slug": name }))).await?;
+            println!("created {name}; you are its owner");
+            return Ok(Some(0));
+        }
+        if p(2) == Some("show")
+            && let Some(name) = p(3)
+        {
+            let o = hub_api("GET", &format!("/v1/hub/orgs/{}", enc(name)), None).await?;
+            let slug = o["slug"].as_str().unwrap_or("");
+            let members: Vec<String> = o["members"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|m| format!("  {:<24} {}", m["handle"].as_str().unwrap_or("null"), m["role"].as_str().unwrap_or("")))
+                .collect();
+            let projects: Vec<String> =
+                o["projects"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("  {slug}/{}", x.as_str().unwrap_or(""))).collect();
+            println!(
+                "{slug} (you: {})\nmembers:\n{}\nprojects:\n{}",
+                o["role"].as_str().unwrap_or(""),
+                members.join("\n"),
+                if projects.is_empty() { "  (none)".to_string() } else { projects.join("\n") }
+            );
+            return Ok(Some(0));
+        }
+        return Err(err("usage", "shadow hub org create <name> | org show <name>"));
+    }
+    if sub == "member" {
+        let (op, org, handle) = (p(2), p(3), p(4));
+        let role = a.flag("role").unwrap_or("member");
+        if let (Some("add"), Some(org), Some(handle)) = (op, org, handle) {
+            hub_api("POST", &format!("/v1/hub/orgs/{}/members", enc(org)), Some(json!({ "handle": handle, "role": role }))).await?;
+            println!("{handle} is {role} in {org}");
+            return Ok(Some(0));
+        }
+        if let (Some("rm"), Some(org), Some(handle)) = (op, org, handle) {
+            let r = hub_api("DELETE", &format!("/v1/hub/orgs/{}/members/{}", enc(org), enc(handle)), None).await?;
+            let n = r["revokedTokens"].as_u64().unwrap_or(0);
+            println!("removed {handle} from {org}{}", if n > 0 { format!("; revoked {n} token(s) issued to them") } else { String::new() });
+            return Ok(Some(0));
+        }
+        return Err(err("usage", "shadow hub member add <org> <handle> [--role owner|admin|member|viewer] | member rm <org> <handle>"));
+    }
+    if sub == "project"
+        && p(2) == Some("create")
+        && let Some(slug) = p(3)
+        && !a.has("dir")
+    {
+        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
+        if org.is_empty() || name.is_empty() {
+            return Err(err("usage", "shadow hub project create <org>/<name>   (your own org is your handle)"));
+        }
+        let r = hub_api("POST", &format!("/v1/hub/orgs/{}/projects", enc(org)), Some(json!({ "name": name }))).await?;
+        let project = r["project"].as_str().unwrap_or(slug).to_string();
+        eprintln!("{} Created {}.", green("✓"), bold(&project));
+        // Inside a workspace that has no store yet, link it: that is almost always why you made the project.
+        // A fresh `shadow init` writes no config.json, so the workspace folder itself is what counts.
+        let root = workspace_root();
+        let in_ws = root.exists();
+        if in_ws && !a.on("no-link") {
+            let cfg = read_config(&root);
+            match cfg.get("store").and_then(Value::as_str) {
+                Some(s) if !a.on("link") => eprintln!("{}", dim(&format!("  This workspace still uses {s}; run shadow hub use {project} to switch."))),
+                _ => {
+                    use_hub_project(&root, r["url"].as_str().unwrap_or(""), hub_session()?.handle.as_deref())?;
+                    // A new project is empty: give it `main` (with std pinned) and a relaxed `dev`, as `shadow init` does locally.
+                    let ws = init_workspace(Some(root.clone()), true, true).await?;
+                    eprintln!(
+                        "{} This workspace now keeps its code and environments there{}.",
+                        green("✓"),
+                        if ws.created_dev { ", starting with branch main and a dev environment" } else { "" }
+                    );
+                }
+            }
+        }
+        if let Some(setup) = r["setupUrl"].as_str() {
+            // The project's trust root: the passkey that approves promotions to strict environments.
+            let opened = !a.on("no-browser") && open_browser(setup);
+            if opened {
+                eprintln!("Opened its setup page in your browser: add the passkey that will approve changes to live.");
+            } else {
+                eprintln!("Next, add the passkey that will approve changes to live:\n  {}", bold(setup));
+            }
+        }
+        eprintln!("{}", dim(&if in_ws { "  Then: shadow promote".to_string() } else { format!("  Then, in a workspace: shadow hub use {project}") }));
+        return Ok(Some(0));
+    }
+    if sub == "project"
+        && let Some(v @ ("public" | "private")) = p(2)
+        && let Some(slug) = p(3)
+    {
+        // Who may look at a project's pages: its org (private, the default) or anyone (public).
+        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
+        if org.is_empty() || name.is_empty() {
+            return Err(err("usage", "shadow hub project public|private <org>/<name>"));
+        }
+        hub_api("POST", &format!("/v1/hub/orgs/{}/projects/{}/visibility", enc(org), enc(name)), Some(json!({ "visibility": v }))).await?;
+        let who = if v == "public" {
+            "anyone can see its code, environments and requests; tokens, settings and data stay private"
+        } else {
+            "only members of its org can see it"
+        };
+        eprintln!("{} {slug} is {v}: {who}.", green("✓"));
+        return Ok(Some(0));
+    }
+    if sub == "bucket"
+        && let Some(slug) = p(3)
+    {
+        // An org's own bucket for a project. The key comes from the environment, never the command line
+        // (which other users of the machine can see), and the Hub never shows it again.
+        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
+        let at = format!("/v1/hub/orgs/{}/projects/{}/bucket", enc(org), enc(name));
+        match p(2) {
+            Some("show") => {
+                let b = hub_api("GET", &at, None).await?;
+                match b["address"].as_str() {
+                    Some(addr) => println!(
+                        "{slug} keeps its objects in {addr} (key …{}, set {})",
+                        b["keyHint"].as_str().filter(|h| !h.is_empty()).unwrap_or("removed"),
+                        b["set"].as_str().unwrap_or("")
+                    ),
+                    None => println!("{slug} keeps its objects in the Hub's bucket"),
+                }
+                return Ok(Some(0));
+            }
+            Some("rm") => {
+                println!("{}", hub_api("DELETE", &at, None).await?["message"].as_str().unwrap_or(""));
+                return Ok(Some(0));
+            }
+            Some("set") if p(4).is_some() => {
+                let (Some(id), Some(secret)) = (env_var("AWS_ACCESS_KEY_ID"), env_var("AWS_SECRET_ACCESS_KEY")) else {
+                    return Err(err("usage", "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY to a key that reaches only this bucket"));
+                };
+                let r = hub_api("POST", &at, Some(json!({ "address": p(4), "accessKeyId": id, "secretAccessKey": secret }))).await?;
+                println!(
+                    "{} now keeps its objects in {} (key …{}). The Hub stores the key sealed and won't show it again.",
+                    r["project"].as_str().unwrap_or(""),
+                    r["address"].as_str().unwrap_or(""),
+                    r["keyHint"].as_str().unwrap_or("")
+                );
+                return Ok(Some(0));
+            }
+            _ => return Err(err("usage", "shadow hub bucket set <org>/<project> <bucket address> | bucket show <org>/<project> | bucket rm <org>/<project>")),
+        }
+    }
+    if sub == "registry"
+        && let Some(name) = p(2)
+    {
+        // Use the Hub's public registry, or an org's private one, for `shadow lib` in this workspace.
+        let s = hub_session()?;
+        if !SLUG.get_or_init(|| regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,38}$").unwrap()).is_match(name) {
+            return Err(err("usage", "shadow hub registry public | shadow hub registry <org>"));
+        }
+        let root = workspace_root();
+        let mut cfg = read_config(&root);
+        let reg = format!("{}/r/{name}", s.url);
+        cfg.insert("registry".into(), json!(reg));
+        write_config(&root, &cfg)?;
+        println!("shadow lib now uses {reg}{}", if name == "public" { String::new() } else { format!(" (private to {name})") });
+        return Ok(Some(0));
+    }
+    if sub == "use"
+        && let Some(slug) = p(2)
+    {
+        // Point this workspace at a project, signed in as you. The session stays in your keychain;
+        // the workspace only records the address.
+        let s = hub_session()?;
+        let root = workspace_root();
+        let me = hub_api("GET", "/v1/hub/me", None).await?["handle"].as_str().unwrap_or("").to_string();
+        use_hub_project(&root, &format!("{}/p/{slug}", s.url), Some(&me))?;
+        // A project made on the Hub's pages starts empty; give it `main` so saves have somewhere to go. Nothing that exists changes.
+        let ws = open_workspace(Some(root.clone()), None)?;
+        let fresh = ws.envs.cb.get_branch("main").await?.is_none();
+        if fresh {
+            init_workspace(Some(root), false, true).await?;
+        }
+        eprintln!(
+            "{} This workspace now uses {} on {} as {me}{}.",
+            green("✓"),
+            bold(slug),
+            host_of(&s.url),
+            if fresh { ", with a new main branch" } else { "" }
+        );
+        return Ok(Some(0));
+    }
+    Ok(None)
+}

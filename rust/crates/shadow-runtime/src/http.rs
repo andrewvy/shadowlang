@@ -1,0 +1,873 @@
+//! HTTP values: requests, responses and JSON, as plain data. Everything here is pure.
+//!
+//! A Request is `{$:"req", method, path, params, query, headers, body, form?, files?}`
+//! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
+
+use crate::eval::{R, fail};
+use crate::value::*;
+use sha2::{Digest, Sha256};
+use shadow_core::ast::Type;
+
+/// Request bodies larger than this are refused with 413 before any code runs.
+pub const MAX_BODY: usize = 1024 * 1024;
+
+const RESERVED_HEADERS: &[&str] = &[
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "trailer",
+    "te",
+    "date",
+    "server",
+    "content-security-policy",
+    "content-security-policy-report-only",
+    "x-content-type-options",
+];
+
+fn is_token(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+/// Types a browser would run as a page or script: served as downloads, never inline.
+fn active_type(t: &str) -> bool {
+    let t = t.to_lowercase();
+    ["html", "xml", "svg", "javascript", "ecmascript"].iter().any(|x| t.contains(x))
+}
+
+pub fn check_header(name: &str, value: &str, for_response: bool) -> R<()> {
+    if !is_token(name) {
+        return fail("runtime", format!("bad header name {}", quote(name)));
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        return fail("runtime", format!("header {name} contains a line break; refusing it (header injection)"));
+    }
+    if for_response {
+        let n = name.to_lowercase();
+        if RESERVED_HEADERS.contains(&n.as_str()) || n.starts_with("x-shadow-") {
+            return fail("runtime", format!("header {name} is set by the server, not by code"));
+        }
+        if n == "content-type" && active_type(value) {
+            return fail(
+                "runtime",
+                format!("content type {value} would let the body run script: make pages with markup and Response.html, and send files with Response.file"),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn check_status(s: &Value) -> R<i64> {
+    match s {
+        Value::Int(n) if (100..=599).contains(n) => Ok(*n),
+        other => fail("runtime", format!("status {} is not an HTTP status code (100 to 599)", crate::structural::js_string(other))),
+    }
+}
+
+fn pair(k: &str, v: &str) -> Value {
+    Value::list(vec![Value::text(k), Value::text(v)])
+}
+
+/// A response value.
+pub fn resp(status: i64, headers: Vec<(&str, String)>, body: &str, extra: Vec<(&str, Value)>) -> Value {
+    let mut f = Fields::new();
+    f.insert("$".into(), Value::text("resp"));
+    f.insert("status".into(), Value::Int(status));
+    f.insert("headers".into(), Value::list(headers.iter().map(|(k, v)| pair(k, v)).collect()));
+    f.insert("body".into(), Value::text(body));
+    for (k, v) in extra {
+        f.insert(k.into(), v);
+    }
+    Value::obj(f)
+}
+
+pub fn response(status: &Value, body: &str, content_type: &str) -> R<Value> {
+    let s = check_status(status)?;
+    Ok(resp(s, vec![("content-type", content_type.to_string())], body, vec![]))
+}
+
+/// The short word `Response.error` puts in `error.code` for a status: the same body shape the
+/// Hub answers its own errors with, `{"error": {"code": ..., "message": ...}}`.
+pub fn error_code(status: i64) -> &'static str {
+    match status {
+        400 => "bad_request",
+        401 => "unauthorized",
+        402 => "payment_required",
+        403 => "forbidden",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        406 => "not_acceptable",
+        408 => "timeout",
+        409 => "conflict",
+        410 => "gone",
+        412 => "precondition_failed",
+        413 => "too_large",
+        415 => "unsupported_media_type",
+        422 => "invalid",
+        423 => "locked",
+        428 => "precondition_required",
+        429 => "rate_limited",
+        500 => "internal",
+        501 => "not_implemented",
+        502 => "bad_gateway",
+        503 => "unavailable",
+        504 => "gateway_timeout",
+        s if s < 500 => "client_error",
+        _ => "server_error",
+    }
+}
+
+/// `Response.error(status, message)`: a JSON error body for a 4xx or 5xx status.
+fn error_response(status: &Value, message: &str) -> R<Value> {
+    let s = match status {
+        Value::Int(n) if (400..=599).contains(n) => *n,
+        other => return fail("runtime", format!("Response.error takes an error status (400 to 599), not {}", crate::structural::js_string(other))),
+    };
+    let body = serde_json::json!({ "error": { "code": error_code(s), "message": message } });
+    Ok(resp(s, vec![("content-type", "application/json".to_string())], &stringify(&body), vec![]))
+}
+
+/// An `HttpError` record: `{status, code, message}`, the code the word for the status.
+pub fn http_error(status: i64, message: &str) -> Value {
+    let mut f = Fields::new();
+    f.insert("code".into(), Value::text(error_code(status)));
+    f.insert("message".into(), Value::text(message));
+    f.insert("status".into(), Value::Int(status));
+    Value::rec(f)
+}
+
+/// `HttpError.new(status, message)`: only error statuses, as for `Response.error`.
+fn new_http_error(status: &Value, message: &str) -> R<Value> {
+    match status {
+        Value::Int(n) if (400..=599).contains(n) => Ok(http_error(*n, message)),
+        other => fail("runtime", format!("HttpError.new takes an error status (400 to 599), not {}", crate::structural::js_string(other))),
+    }
+}
+
+/// The response an `HttpError` answers with: `Response.error`'s JSON body, with the record's own
+/// code (the status's word when the code is empty). A status outside 400 to 599 is a bug in the
+/// program, a runtime error.
+pub fn error_to_response(e: &Value) -> R<Value> {
+    let status = e.field("status").cloned().unwrap_or_default();
+    let s = match status {
+        Value::Int(n) if (400..=599).contains(&n) => n,
+        other => return fail("runtime", format!("an HttpError's status must be 400 to 599, not {}", crate::structural::js_string(&other))),
+    };
+    let code = e.field("code").and_then(|c| c.as_str()).filter(|c| !c.is_empty()).unwrap_or(error_code(s)).to_string();
+    let message = e.field("message").and_then(|m| m.as_str()).unwrap_or_default();
+    let body = serde_json::json!({ "error": { "code": code, "message": message } });
+    Ok(resp(s, vec![("content-type", "application/json".to_string())], &stringify(&body), vec![]))
+}
+
+/// `Request.bearer(req)`: the token of `Authorization: Bearer <token>` (the scheme in any case).
+fn bearer(r: &Value) -> Option<String> {
+    let h = lookup(r, "headers", "authorization")?;
+    let h = js_trim(h.as_str()?);
+    let (scheme, rest) = h.split_once([' ', '\t'])?;
+    let token = js_trim(rest);
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
+}
+
+/// A request's JSON body for `Request.decode`, or the 400 that says why there is none.
+pub(crate) fn body_json(r: &Value) -> Result<serde_json::Value, Value> {
+    let body = r.field("body").and_then(|b| b.as_str()).unwrap_or_default();
+    if js_trim(body).is_empty() {
+        return Err(http_error(400, "the request has no body: send a JSON object"));
+    }
+    parse_json(body).ok_or_else(|| http_error(400, "the body is not valid JSON"))
+}
+
+/// A request's query parameters as a JSON object of texts, for `Request.decodeQuery`.
+pub(crate) fn query_json(r: &Value) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    if let Some(Value::Obj(f)) = r.field("query") {
+        for (k, v) in f.iter() {
+            m.insert(k.to_string(), serde_json::Value::String(v.as_str().unwrap_or_default().to_string()));
+        }
+    }
+    serde_json::Value::Object(m)
+}
+
+fn text_map(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
+    let mut f = Fields::new();
+    for (k, v) in pairs {
+        f.insert(k.into(), Value::text(v));
+    }
+    Value::obj(f)
+}
+
+/// `new URLSearchParams(s)`: the first value of each name wins.
+fn search_params(s: &str) -> Vec<(String, String)> {
+    let s = s.strip_prefix('?').unwrap_or(s);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(s.as_bytes()) {
+        if !out.iter().any(|(x, _)| *x == k) {
+            out.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    out
+}
+
+pub fn make_request(method: &str, path_and_query: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
+    let base = url::Url::parse("http://x").expect("base url");
+    let (path, query) = match base.join(path_and_query) {
+        Ok(u) => (u.path().to_string(), search_params(u.query().unwrap_or_default())),
+        Err(_) => (path_and_query.to_string(), vec![]),
+    };
+    let mut f = Fields::new();
+    f.insert("$".into(), Value::text("req"));
+    f.insert("method".into(), Value::text(method.to_uppercase()));
+    f.insert("path".into(), Value::text(path));
+    f.insert("params".into(), text_map(params));
+    f.insert("query".into(), text_map(query));
+    f.insert("headers".into(), text_map(headers));
+    f.insert("body".into(), Value::text(body));
+    Value::obj(f)
+}
+
+/// The JSON form of a value. Records become objects, lists arrays, Some(x) x,
+/// None and Unit null, a variant without arguments its name, any other variant
+/// {"tag": name, "values": [...]}.
+pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
+    use serde_json::Value as J;
+    if depth > 64 {
+        return fail("runtime", "value is nested too deeply to encode as JSON");
+    }
+    Ok(match v {
+        Value::Unit => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Text(s) => J::String(s.to_string()),
+        Value::Int(n) => J::from(*n),
+        Value::List(xs) => J::Array(xs.iter().map(|x| to_wire_json(x, depth + 1)).collect::<R<_>>()?),
+        Value::Rec(f) => {
+            let mut m = serde_json::Map::new();
+            for (k, x) in f.iter() {
+                m.insert(k.clone(), to_wire_json(x, depth + 1)?);
+            }
+            J::Object(m)
+        }
+        Value::Ctor(c) => {
+            if &*c.c == "Some" {
+                return to_wire_json(&c.a[0], depth + 1);
+            }
+            if &*c.c == "None" {
+                return Ok(J::Null);
+            }
+            if c.a.is_empty() {
+                J::String(c.c.to_string())
+            } else {
+                let mut m = serde_json::Map::new();
+                m.insert("tag".into(), J::String(c.c.to_string()));
+                m.insert("values".into(), J::Array(c.a.iter().map(|x| to_wire_json(x, depth + 1)).collect::<R<_>>()?));
+                J::Object(m)
+            }
+        }
+        Value::Json(j) => (**j).clone(),
+        Value::Secret(_) => return fail("runtime", "a Secret cannot be sent as JSON; declassify it first, with a reason"),
+        Value::Bytes(_) => to_json(v).get("b").cloned().unwrap_or(J::Null),
+        Value::Obj(f) => match v.tag() {
+            Some("html") => J::String(crate::html::render_html(f.get("n").unwrap_or(&Value::Unit))),
+            Some("attr") => return fail("runtime", "an Attribute cannot be encoded as JSON"),
+            Some("resp") => return fail("runtime", "a Response cannot be encoded as JSON"),
+            Some("req") => return fail("runtime", "a Request cannot be encoded as JSON"),
+            Some("router") => return fail("runtime", "a Router cannot be encoded as JSON"),
+            _ => return fail("runtime", "a function cannot be encoded as JSON"),
+        },
+        _ => return fail("runtime", "a function cannot be encoded as JSON"),
+    })
+}
+
+pub fn parse_json(text: &str) -> Option<serde_json::Value> {
+    if utf16_len(text) > MAX_BODY {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(text).ok().map(js_key_order)
+}
+
+/// Cookies sent with a request, by name (the first of a name wins).
+pub fn parse_cookies(header: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in header.unwrap_or_default().split(';') {
+        let Some(i) = part.find('=') else { continue };
+        let k = js_trim(&part[..i]).to_string();
+        let mut v = js_trim(&part[i + 1..]).to_string();
+        if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
+            v = v[1..v.len() - 1].to_string();
+        }
+        if !k.is_empty() && !out.iter().any(|(x, _)| *x == k) {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+fn cookie_value_ok(v: &str) -> bool {
+    v.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E))
+}
+
+/// The attributes of a Set-Cookie other than Secure, which is always sent (the server drops it
+/// only for plain HTTP to a loopback address).
+struct CookieAttrs {
+    path: String,
+    same_site: &'static str,
+    http_only: bool,
+}
+
+fn default_cookie() -> CookieAttrs {
+    CookieAttrs { path: "/".into(), same_site: "Lax", http_only: true }
+}
+
+/// `Cookie.defaults()`: the options `Response.withCookie` uses.
+fn cookie_defaults() -> Value {
+    let mut f = Fields::new();
+    f.insert("httpOnly".into(), Value::Bool(true));
+    f.insert("maxAge".into(), Value::none());
+    f.insert("path".into(), Value::text("/"));
+    f.insert("sameSite".into(), Value::text("Lax"));
+    Value::rec(f)
+}
+
+/// A CookieOptions record, checked: what `Response.withCookieOpts` sends, and the Max-Age.
+fn cookie_options(name: &str, o: &Value) -> R<(CookieAttrs, Option<Value>)> {
+    let path = o.field("path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    if !path.starts_with('/') || path.len() > 1024 || !path.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b';' && b != b',') {
+        return fail(
+            "runtime",
+            format!(
+                "cookie {name}: path must start with / and hold no spaces, semicolons, commas or control characters, not {}",
+                utf16_slice(&quote(&path), 0, 80)
+            ),
+        );
+    }
+    let same_site = match o.field("sameSite").and_then(|v| v.as_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "strict" => "Strict",
+        "lax" => "Lax",
+        "none" => "None",
+        other => return fail("runtime", format!("cookie {name}: sameSite is Strict, Lax or None, not {}", utf16_slice(&quote(other), 0, 40))),
+    };
+    // A __Host- cookie belongs to this host and every path on it (RFC 6265bis 4.1.3.2).
+    if name.starts_with("__Host-") && path != "/" {
+        return fail("runtime", format!("cookie {name}: a __Host- cookie must have path /"));
+    }
+    let http_only = !matches!(o.field("httpOnly"), Some(Value::Bool(false)));
+    let max_age = match o.field("maxAge") {
+        Some(Value::Ctor(c)) if &*c.c == "Some" => c.a.first().cloned(),
+        _ => None,
+    };
+    Ok((CookieAttrs { path, same_site, http_only }, max_age))
+}
+
+fn set_cookie(r: &Value, name: &str, value: &str, max_age: Option<&Value>) -> R<Value> {
+    set_cookie_with(r, name, value, max_age, default_cookie())
+}
+
+fn set_cookie_with(r: &Value, name: &str, value: &str, max_age: Option<&Value>, a: CookieAttrs) -> R<Value> {
+    if !is_token(name) {
+        return fail("runtime", format!("bad cookie name {}", quote(name)));
+    }
+    if !cookie_value_ok(value) {
+        return fail("runtime", format!("cookie {name}: the value may not hold spaces, quotes, commas, semicolons or backslashes; encode it first"));
+    }
+    let max_age = match max_age {
+        None => None,
+        Some(Value::Int(n)) if *n >= 0 && n.unsigned_abs() < (1 << 53) => Some(*n),
+        Some(_) => return fail("runtime", format!("cookie {name}: max age must be a whole number of seconds, 0 or more")),
+    };
+    let mut attrs = vec![format!("{name}={value}"), format!("Path={}", a.path)];
+    if a.http_only {
+        attrs.push("HttpOnly".into());
+    }
+    attrs.push("Secure".into());
+    attrs.push(format!("SameSite={}", a.same_site));
+    if let Some(m) = max_age {
+        attrs.push(format!("Max-Age={m}"));
+    }
+    // One Set-Cookie per name: a later call replaces an earlier one.
+    let prefix = format!("{name}=");
+    let mut headers: Vec<Value> =
+        headers_of(r).into_iter().filter(|(k, v)| !(k == "set-cookie" && v.starts_with(&prefix))).map(|(k, v)| pair(&k, &v)).collect();
+    headers.push(pair("set-cookie", &attrs.join("; ")));
+    Ok(with(r, "headers", Value::list(headers)))
+}
+
+fn headers_of(r: &Value) -> Vec<(String, String)> {
+    r.field("headers")
+        .and_then(|h| h.as_list())
+        .unwrap_or_default()
+        .iter()
+        .map(|kv| {
+            let kv = kv.as_list().unwrap_or_default();
+            (kv.first().and_then(|x| x.as_str()).unwrap_or_default().to_string(), kv.get(1).and_then(|x| x.as_str()).unwrap_or_default().to_string())
+        })
+        .collect()
+}
+
+/// `{...r, [k]: v}`.
+pub(crate) fn with(r: &Value, k: &str, v: Value) -> Value {
+    let mut f = match r {
+        Value::Obj(f) => (**f).clone(),
+        _ => Fields::new(),
+    };
+    f.insert(k.into(), v);
+    Value::obj(f)
+}
+
+/// `{...r.m, [k]: v}` for one of a request's maps.
+/// The request with a path parameter set, as the server sets the route's.
+pub(crate) fn with_param(r: &Value, k: &str, v: &str) -> Value {
+    with_in(r, "params", k, v)
+}
+
+fn with_in(r: &Value, m: &str, k: &str, v: &str) -> Value {
+    let mut inner = match r.field(m) {
+        Some(Value::Obj(f)) => (**f).clone(),
+        _ => Fields::new(),
+    };
+    inner.insert(k.into(), Value::text(v));
+    with(r, m, Value::obj(inner))
+}
+
+/// `r` with `k` gone from one of a request's maps.
+fn without_in(r: &Value, m: &str, k: &str) -> Value {
+    let mut inner = match r.field(m) {
+        Some(Value::Obj(f)) => (**f).clone(),
+        _ => Fields::new(),
+    };
+    inner.shift_remove(k);
+    with(r, m, Value::obj(inner))
+}
+
+pub(crate) fn lookup(r: &Value, m: &str, k: &str) -> Option<Value> {
+    match r.field(m) {
+        Some(Value::Obj(f)) => f.get(k).cloned(),
+        _ => None,
+    }
+}
+
+/// Form fields: from a multipart body (set by the server), or parsed from a urlencoded body.
+pub(crate) fn form_of(r: &Value) -> Vec<(String, String)> {
+    if let Some(Value::Obj(f)) = r.field("form") {
+        return f.iter().map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string())).collect();
+    }
+    let ct = lookup(r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    if ct.to_lowercase().starts_with("application/x-www-form-urlencoded") {
+        return search_params(r.field("body").and_then(|b| b.as_str()).unwrap_or_default());
+    }
+    vec![]
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn topic_ok(t: &str) -> bool {
+    !t.is_empty() && t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+fn topics(v: &Value) -> R<Value> {
+    let ts = v.as_list().unwrap_or_default();
+    if ts.len() > 32 {
+        return fail("runtime", "a stream can follow at most 32 topics");
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for t in ts {
+        let s = t.as_str().unwrap_or_default();
+        if !topic_ok(s) {
+            return fail("runtime", format!("bad topic {}: letters, digits and _ . : - only, up to 128", utf16_slice(&quote(s), 0, 80)));
+        }
+        if !out.iter().any(|x| x.as_str() == Some(s)) {
+            out.push(t.clone());
+        }
+    }
+    Ok(Value::list(out))
+}
+
+fn stream(kind: &str, rest: Vec<(&str, Value)>) -> Value {
+    let mut f = Fields::new();
+    f.insert("kind".into(), Value::text(kind));
+    for (k, v) in rest {
+        f.insert(k.into(), v);
+    }
+    Value::obj(f)
+}
+
+fn upload_value(u: &Value) -> Value {
+    let mut f = Fields::new();
+    for k in ["field", "filename", "contentType", "size", "sha256"] {
+        f.insert(k.into(), u.field(k).cloned().unwrap_or_default());
+    }
+    Value::rec(f)
+}
+
+pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
+    let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
+    let txt = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let j = |i: usize| match a.get(i) {
+        Some(Value::Json(j)) => (**j).clone(),
+        _ => serde_json::Value::Null,
+    };
+    let plain = "text/plain; charset=utf-8";
+    let r = arg(0);
+    Some(match name {
+        "Response.ok" => response(&Value::Int(200), &txt(0), plain),
+        "Response.created" => response(&Value::Int(201), &txt(0), plain),
+        "Response.noContent" => Ok(resp(204, vec![], "", vec![])),
+        "Response.redirect" => check_header("location", &txt(0), false).map(|_| resp(302, vec![("location", txt(0))], "", vec![])),
+        // The error helpers answer as Response.error and an HttpError do: the JSON error body.
+        "Response.badRequest" => error_response(&Value::Int(400), &txt(0)),
+        "Response.unauthorized" => error_response(&Value::Int(401), &txt(0)),
+        "Response.forbidden" => error_response(&Value::Int(403), &txt(0)),
+        "Response.notFound" => error_response(&Value::Int(404), &txt(0)),
+        "Response.conflict" => error_response(&Value::Int(409), &txt(0)),
+        "Response.text" => response(&arg(0), &txt(1), plain),
+        "Response.json" => (|| {
+            let body = stringify(&to_wire_json(&arg(1), 0)?);
+            response(&arg(0), &body, "application/json")
+        })(),
+        "Response.error" => error_response(&arg(0), &txt(1)),
+        "HttpError.new" => new_http_error(&arg(0), &txt(1)),
+        "HttpError.badRequest" => Ok(http_error(400, &txt(0))),
+        "HttpError.unauthorized" => Ok(http_error(401, &txt(0))),
+        "HttpError.forbidden" => Ok(http_error(403, &txt(0))),
+        "HttpError.notFound" => Ok(http_error(404, &txt(0))),
+        "HttpError.conflict" => Ok(http_error(409, &txt(0))),
+        "Response.fromError" => error_to_response(&arg(0)),
+        "Response.withHeader" => (|| {
+            check_header(&txt(1), &txt(2), true)?;
+            let n = txt(1).to_lowercase();
+            let mut hs: Vec<Value> = headers_of(&r).into_iter().filter(|(k, _)| *k != n).map(|(k, v)| pair(&k, &v)).collect();
+            hs.push(pair(&n, &txt(2)));
+            Ok(with(&r, "headers", Value::list(hs)))
+        })(),
+        "Response.status" => Ok(r.field("status").cloned().unwrap_or_default()),
+        "Response.body" => Ok(r.field("body").cloned().unwrap_or_default()),
+        "Response.header" => {
+            let n = txt(1).to_lowercase();
+            Ok(Value::opt(headers_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+        }
+
+        "Request.new" => Ok(make_request(&txt(0), &txt(1), &txt(2), vec![], vec![])),
+        "Request.withHeader" => check_header(&txt(1), &txt(2), false).map(|_| with_in(&r, "headers", &txt(1).to_lowercase(), &txt(2))),
+        "Request.withoutHeader" => Ok(without_in(&r, "headers", &txt(1).to_lowercase())),
+        // The request without one cookie (the others stay, in their order); no cookie header when none is left.
+        "Request.withoutCookie" => {
+            let n = txt(1);
+            let header = lookup(&r, "headers", "cookie").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            let kept: Vec<&str> = header.split(';').map(js_trim).filter(|p| !p.is_empty() && p.split('=').next().map(js_trim) != Some(n.as_str())).collect();
+            Ok(if kept.is_empty() { without_in(&r, "headers", "cookie") } else { with_in(&r, "headers", "cookie", &kept.join("; ")) })
+        }
+        "Request.withParam" => Ok(with_in(&r, "params", &txt(1), &txt(2))),
+        "Request.method" => Ok(r.field("method").cloned().unwrap_or_default()),
+        "Request.path" => Ok(r.field("path").cloned().unwrap_or_default()),
+        "Request.param" => Ok(Value::opt(lookup(&r, "params", &txt(1)))),
+        // A matched route always has its own :params, so a missing one is a bug in the program.
+        "Request.need" => Ok(match lookup(&r, "params", &txt(1)) {
+            Some(v) => Value::ctor("Ok", vec![v]),
+            None => Value::ctor("Err", vec![http_error(500, &format!("this route has no :{} parameter", txt(1)))]),
+        }),
+        "Request.bearer" => Ok(Value::opt(bearer(&r).map(Value::text))),
+        "Request.query" => Ok(Value::opt(lookup(&r, "query", &txt(1)))),
+        "Request.header" => Ok(Value::opt(lookup(&r, "headers", &txt(1).to_lowercase()))),
+        "Request.body" => Ok(r.field("body").cloned().unwrap_or_default()),
+        "Request.json" => Ok(Value::opt(parse_json(r.field("body").and_then(|b| b.as_str()).unwrap_or_default()).map(Value::json))),
+        "Request.cookie" => {
+            let c = parse_cookies(lookup(&r, "headers", "cookie").as_ref().and_then(|v| v.as_str()));
+            let n = txt(1);
+            Ok(Value::opt(c.into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+        }
+        "Request.form" => {
+            let n = txt(1);
+            Ok(Value::opt(form_of(&r).into_iter().find(|(k, _)| *k == n).map(|(_, v)| Value::text(v))))
+        }
+        // Set by the server from the proxy header it was told to trust, else the socket's peer; "" in tests.
+        "Request.id" => Ok(Value::opt(r.field("id").filter(|v| v.as_str().is_some()).cloned())),
+        "Request.clientIp" => Ok(r.field("clientIp").cloned().filter(|v| v.as_str().is_some()).unwrap_or_else(|| Value::text(""))),
+        "Request.withClientIp" => Ok(with(&r, "clientIp", Value::text(txt(1)))),
+        "Request.files" => Ok(Value::list(r.field("files").and_then(|f| f.as_list()).unwrap_or_default().iter().map(upload_value).collect())),
+        "Request.withCookie" => {
+            let pair = format!("{}={}", txt(1), txt(2));
+            let cookie = match lookup(&r, "headers", "cookie").and_then(|v| v.as_str().map(String::from)) {
+                Some(prev) if !prev.is_empty() => format!("{prev}; {pair}"),
+                _ => pair,
+            };
+            Ok(with_in(&r, "headers", "cookie", &cookie))
+        }
+        "Request.withFile" => {
+            let bytes = txt(4).into_bytes();
+            let mut info = Fields::new();
+            info.insert("field".into(), Value::text(txt(1)));
+            info.insert("filename".into(), Value::text(txt(2)));
+            info.insert("contentType".into(), Value::text(txt(3)));
+            info.insert("size".into(), Value::Int(bytes.len() as i64));
+            info.insert("sha256".into(), Value::text(hex::encode(Sha256::digest(&bytes))));
+            let mut files: Vec<Value> = r.field("files").and_then(|f| f.as_list()).unwrap_or_default().to_vec();
+            files.push(Value::obj(info));
+            Ok(with(&r, "files", Value::list(files)))
+        }
+
+        "Response.withCookie" => set_cookie(&r, &txt(1), &txt(2), None),
+        "Response.withCookieFor" => set_cookie(&r, &txt(1), &txt(2), Some(&arg(3))),
+        "Response.expireCookie" => set_cookie(&r, &txt(1), "", Some(&Value::Int(0))),
+        // Every Set-Cookie for that name gone (a response from elsewhere may not set it).
+        "Response.withoutCookie" => {
+            let n = txt(1);
+            let hs: Vec<Value> = headers_of(&r)
+                .into_iter()
+                .filter(|(k, v)| !(k == "set-cookie" && v.split(['=', ';']).next().map(js_trim) == Some(n.as_str())))
+                .map(|(k, v)| pair(&k, &v))
+                .collect();
+            Ok(with(&r, "headers", Value::list(hs)))
+        }
+        "Response.withCookieOpts" => cookie_options(&txt(1), &arg(3)).and_then(|(a, max_age)| set_cookie_with(&r, &txt(1), &txt(2), max_age.as_ref(), a)),
+        "Cookie.defaults" => Ok(cookie_defaults()),
+        "Response.file" => (|| {
+            let h = txt(0);
+            if !is_sha256(&h) {
+                return fail("runtime", format!("Response.file takes the sha256 Files.save returned, not {}", utf16_slice(&quote(&h), 0, 80)));
+            }
+            check_header("content-type", &txt(1), false)?;
+            let mut headers = vec![("content-type", txt(1)), ("x-content-type-options", "nosniff".to_string())];
+            if active_type(&txt(1)) {
+                headers.push(("content-disposition", "attachment".into()));
+            }
+            Ok(resp(200, headers, "", vec![("file", Value::text(h))]))
+        })(),
+        // Unnamed events (only id: and data: lines), so a browser's EventSource.onmessage sees them.
+        "Response.events" => topics(&arg(0)).map(|ts| resp(200, vec![], "", vec![("stream", stream("events", vec![("topics", ts)]))])),
+        // Each event named after its topic (an event: line): read with addEventListener(topic, ...).
+        "Response.namedEvents" => {
+            topics(&arg(0)).map(|ts| resp(200, vec![], "", vec![("stream", stream("events", vec![("topics", ts), ("named", Value::Bool(true))]))]))
+        }
+        "Response.socket" => topics(&arg(0)).map(|ts| resp(101, vec![], "", vec![("stream", stream("socket", vec![("topics", ts), ("onMessage", arg(1))]))])),
+        "Response.binarySocket" => topics(&arg(0))
+            .map(|ts| resp(101, vec![], "", vec![("stream", stream("socket", vec![("topics", ts), ("onMessage", arg(1)), ("binary", Value::Bool(true))]))])),
+        // The same, with onOpen: it runs once right after the upgrade, and what it returns is sent first.
+        "Response.socketWith" => {
+            topics(&arg(0)).map(|ts| resp(101, vec![], "", vec![("stream", stream("socket", vec![("topics", ts), ("onOpen", arg(1)), ("onMessage", arg(2))]))]))
+        }
+        "Response.binarySocketWith" => topics(&arg(0)).map(|ts| {
+            resp(
+                101,
+                vec![],
+                "",
+                vec![("stream", stream("socket", vec![("topics", ts), ("onOpen", arg(1)), ("onMessage", arg(2)), ("binary", Value::Bool(true))]))],
+            )
+        }),
+        "Live.app" => Ok(resp(
+            200,
+            vec![],
+            "",
+            vec![("stream", stream("live", vec![("title", Value::text(txt(0))), ("init", arg(1)), ("update", arg(2)), ("view", arg(3))]))],
+        )),
+        "Live.appWith" => Ok(resp(
+            200,
+            vec![],
+            "",
+            vec![("stream", stream("live", vec![("title", Value::text(txt(0))), ("init", arg(1)), ("update", arg(2)), ("view", arg(3)), ("subs", arg(4))]))],
+        )),
+        "Sub.topic" => topics(&Value::list(vec![arg(0)])).map(|_| Value::ctor("Sub.topic", vec![arg(0), arg(1)])),
+        "Sub.task" => match arg(0) {
+            Value::Text(k) if !k.is_empty() && k.len() <= 200 => Ok(Value::ctor("Sub.task", vec![arg(0), arg(1), arg(2)])),
+            other => fail("runtime", format!("Sub.task: the key is 1 to 200 characters of text, not {}", crate::structural::js_string(&other))),
+        },
+        "Sub.every" => match arg(0) {
+            Value::Int(ms) if (1000..(1 << 53)).contains(&ms) => Ok(Value::ctor("Sub.every", vec![arg(0), arg(1)])),
+            other => fail("runtime", format!("Sub.every waits at least 1000 ms, not {}", crate::structural::js_string(&other))),
+        },
+
+        "Json.parse" => Ok(Value::opt(parse_json(&txt(0)).map(Value::json))),
+        "Json.encode" => to_wire_json(&arg(0), 0).map(|x| Value::text(stringify(&x))),
+        "Json.from" => to_wire_json(&arg(0), 0).map(Value::json),
+        "Json.get" => Ok(Value::opt(match j(0) {
+            serde_json::Value::Object(o) => o.get(&txt(1)).cloned().map(Value::json),
+            _ => None,
+        })),
+        "Json.at" => Ok(Value::opt(match (j(0), arg(1)) {
+            (serde_json::Value::Array(xs), Value::Int(i)) if i >= 0 && (i as usize) < xs.len() => Some(Value::json(xs[i as usize].clone())),
+            _ => None,
+        })),
+        "Json.text" => Ok(Value::opt(j(0).as_str().map(Value::text))),
+        "Json.int" => Ok(Value::opt(match j(0) {
+            serde_json::Value::Number(n) => json_int(&n).filter(|x| x.unsigned_abs() < (1 << 53)).map(Value::Int),
+            _ => None,
+        })),
+        "Json.bool" => Ok(Value::opt(j(0).as_bool().map(Value::Bool))),
+        "Json.list" => Ok(Value::opt(match j(0) {
+            serde_json::Value::Array(xs) => Some(Value::list(xs.into_iter().map(Value::json).collect())),
+            _ => None,
+        })),
+        "Json.keys" => Ok(Value::list(match j(0) {
+            serde_json::Value::Object(o) => o.keys().map(Value::text).collect(),
+            _ => vec![],
+        })),
+        "Json.isNull" => Ok(Value::Bool(j(0).is_null())),
+        _ => return None,
+    })
+}
+
+const BODY_METHODS: [&str; 3] = ["POST", "PUT", "PATCH"];
+
+/// A parameter type's `t` tag ("Text", "Int", "Request", ...).
+pub fn type_tag_of(t: &Type) -> String {
+    serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(str::to_string)).unwrap_or_default()
+}
+
+/// Why a definition cannot serve `route`, or None if it can. A handler takes either one
+/// Request, or one Text per `:param` in the path plus the body (Text) for POST/PUT/PATCH.
+pub fn route_signature_problem(route: &str, params: &[String]) -> Option<String> {
+    if crate::schedule::is_schedule_key(route) {
+        return crate::schedule::signature_problem(route, params);
+    }
+    if route == crate::router::ROUTER {
+        return None;
+    }
+    let mut sp = route.split(' ');
+    let method = sp.next().unwrap_or("");
+    let pattern = sp.next().unwrap_or("");
+    if params.len() == 1 && params[0] == "Request" {
+        return None;
+    }
+    // Any method, or no route at all: whether a body comes is not known, so the whole Request.
+    if method == "ANY" || route == crate::router::FALLBACK {
+        let what = if method == "ANY" { "answers any method" } else { "answers what no route matches" };
+        let takes = if params.is_empty() { "nothing".to_string() } else { params.join(", ") };
+        return Some(format!("{route} {what}, so its handler takes one Request; this one takes {takes}"));
+    }
+    // `:name` parts, and a last `*name` that takes the rest of the path.
+    let names: Vec<&str> = pattern.split('/').filter(|p| p.starts_with(':') || p.starts_with('*')).collect();
+    let body = BODY_METHODS.contains(&method);
+    let want = names.len() + usize::from(body);
+    let mut shape: Vec<String> = names.iter().map(|n| n[1..].to_string()).collect();
+    if body {
+        shape.push("body".into());
+    }
+    let mut kinds = vec![];
+    if !names.is_empty() {
+        kinds.push("path parts are Text or Int");
+    }
+    if body {
+        kinds.push("the body is Text");
+    }
+    let want_text = if shape.is_empty() { "no parameters".to_string() } else { format!("{want} parameter(s) ({}): {}", shape.join(", "), kinds.join(", ")) };
+    let bad = params.iter().enumerate().any(|(i, p)| !(p == "Text" || (p == "Int" && i < names.len() && !names[i].starts_with('*'))));
+    if params.len() != want || bad {
+        let takes = if params.is_empty() { "nothing".to_string() } else { params.join(", ") };
+        return Some(format!("{route} needs a handler that takes one Request, or {want_text}; this one takes {takes}"));
+    }
+    None
+}
+
+/// What a handler declared to return, as it changes the answer: `Result<T, E>` with an
+/// `HttpError` or `Response` error, or a bare `HttpError`. Other types answer by value (render).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Answers {
+    ByValue,
+    /// `Result<T, HttpError>` or `Result<T, Response>`: Ok answers as T would, Err as the error.
+    Result,
+    HttpError,
+}
+
+fn is_named(t: &Type, name: &str) -> bool {
+    matches!(t, Type::Named { h, .. } if h == name)
+}
+
+/// The rule for a handler's declared return type (see `Answers`).
+pub fn answers(ret: &Type) -> Answers {
+    match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 && (is_named(&a[1], "HttpError") || matches!(a[1], Type::Response)) => {
+            Answers::Result
+        }
+        t if is_named(t, "HttpError") => Answers::HttpError,
+        _ => Answers::ByValue,
+    }
+}
+
+/// What a handler's value means as a response, as a Response value: Text is 200 text, Unit
+/// 204, a Response itself, Html a page, None 404, Some its value, anything else 200 JSON. The
+/// server answers by this (`wire::render`), and so do routes behind guards and layers, which
+/// turn their handler's value into a Response inside the run (`router`).
+pub fn render_value(v: &Value) -> R<Value> {
+    const TEXT: &str = "text/plain; charset=utf-8";
+    match v {
+        Value::Text(s) => Ok(resp(200, vec![("content-type", TEXT.to_string())], s, vec![])),
+        Value::Unit => Ok(resp(204, vec![], "", vec![])),
+        Value::Obj(_) if v.tag() == Some("resp") => Ok(v.clone()),
+        Value::Obj(_) if v.tag() == Some("html") => crate::html::html_response(&Value::Int(200), v),
+        Value::Ctor(c) if &*c.c == "None" => Ok(resp(404, vec![("content-type", TEXT.to_string())], "not found\n", vec![])),
+        Value::Ctor(c) if &*c.c == "Some" => render_value(&c.a[0]),
+        other => {
+            let j = to_wire_json(other, 0)?;
+            Ok(resp(200, vec![("content-type", "application/json".to_string())], &stringify(&j), vec![]))
+        }
+    }
+}
+
+/// A handler's value as a Response value, by the rule its declared return type gives (`answers`).
+pub fn render_value_as(v: &Value, rule: Answers) -> R<Value> {
+    match (rule, v) {
+        (Answers::Result, Value::Ctor(c)) if &*c.c == "Ok" => render_value(&c.a[0]),
+        (Answers::Result, Value::Ctor(c)) if &*c.c == "Err" => match &c.a[0] {
+            r @ Value::Obj(_) if r.tag() == Some("resp") => Ok(r.clone()),
+            e => error_to_response(e),
+        },
+        (Answers::HttpError, e) => error_to_response(e),
+        _ => render_value(v),
+    }
+}
+
+/// Why `promote` refuses a handler's return type, or None. A `Result` whose error is neither an
+/// `HttpError` nor a `Response` has no answer of its own for `Err` (it would go out as a 200).
+/// (Promote does not ask this of a route whose `Err` answers through an `impl Respond`.)
+pub fn return_problem(route: &str, ret: &Type, shown_err: impl Fn(&Type) -> String) -> Option<String> {
+    match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 && answers(ret) == Answers::ByValue => {
+            let e = shown_err(&a[1]);
+            let own = matches!(&a[1], Type::Named { h, .. } if !shadow_lang::core::is_builtin_typedef(h));
+            let or_impl = if own { format!(", or answer it with `impl Respond<{e}> {{ fn respond(e: {e}): Response {{ ... }} }}`") } else { String::new() };
+            Some(format!(
+                "{route} returns a Result whose error is {e}; a handler's Err must be an HttpError or a Response, so map it first, as in `std.Result.mapErr(r, HttpError.badRequest)?`{or_impl}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Pairs of routes that match exactly the same paths, like `GET /:code` and `GET /:id`.
+pub fn ambiguous_routes<S: AsRef<str>>(routes: &[S]) -> Vec<(String, String)> {
+    let shape = |r: &str| {
+        let mut sp = r.split(' ');
+        let m = sp.next().unwrap_or("");
+        let p = sp.next().unwrap_or("");
+        let parts: Vec<&str> = p
+            .split('/')
+            .filter(|x| !x.is_empty())
+            .map(|x| {
+                if x.starts_with(':') {
+                    ":"
+                } else if x.starts_with('*') {
+                    "*"
+                } else {
+                    x
+                }
+            })
+            .collect();
+        format!("{m} {}", parts.join("/"))
+    };
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut out = vec![];
+    for r in routes {
+        let r = r.as_ref();
+        if crate::schedule::is_schedule_key(r) || r == crate::router::ROUTER || r == crate::router::FALLBACK {
+            continue;
+        }
+        let k = shape(r);
+        match seen.get(&k) {
+            Some(prev) => out.push((prev.clone(), r.to_string())),
+            None => {
+                seen.insert(k, r.to_string());
+            }
+        }
+    }
+    out
+}

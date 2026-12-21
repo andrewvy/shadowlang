@@ -1,0 +1,72 @@
+// An app that pins all four blessed libraries (libs/test.sh adds them as css, ui, highlight and
+// markdown) and builds a library's page from them: the kind of page the Hub shows for a
+// shadowlang/* project. Route: GET / = demo.home
+
+fn demo.readme(): Text {
+  """
+  # shadowlang/ui
+
+  The design system Shadow Hub's pages use, as a library. **No script**, no third-party
+  resources, and every class is a `css.Style` with a hashed name.
+
+  - Pin it: `shadow lib add shadowlang/ui`
+  - Build a page with *ui.page* and the components
+  - Read [the guide](https://example.test/docs)
+
+  > Pages work without JavaScript.
+  """
+}
+
+fn demo.sample(): Text {
+  """
+  // A page with a notice, from the library.
+  fn hello.page(name: Text): Html {
+    ui.page("Hello", ui.topBar(ui.bar("Hello")), ui.noHead(), ui.notice(Success, "Hi " ++ name, ""))
+  }
+  """
+}
+
+// The app's own style, next to the library's: a two-column grid of cards.
+fn demo.cards(): css.Style {
+  css.style("cards", [css.display(Grid), css.gridColumns([css.fr(1), css.fr(1)]), css.gap([css.px(16)])])
+    |> css.narrow(css.px(700), [css.gridColumns([css.fr(1)])])
+}
+
+fn demo.bar(): ui.TopBar {
+  ui.TopBar { brand: "Shadow Hub", logo: ui.mark(), home: "/",
+    search: Some(ui.Search { href: "/search", placeholder: "Search names, types and projects", query: "" }),
+    links: [ui.Link { label: "Docs", href: "/docs" }, ui.Link { label: "Registry", href: "/registry" }],
+    me: Some(ui.Me { name: "morgan", href: "/account" }), signIn: None }
+}
+
+fn demo.home(): Html {
+  let head = ui.crumbs([ui.Link { label: "shadowlang", href: "/shadowlang" }, ui.Link { label: "ui", href: "/shadowlang/ui" }], "Project", [
+    ui.tab("Overview", "/shadowlang/ui", 0, true), ui.tab("Code", "/shadowlang/ui/code", 168, false), ui.tab("Releases", "/shadowlang/ui/releases", 1, false),
+  ]);
+  let main = <>
+    {ui.notice(Attention, "Release 0.1.0 waits for a signature", "A person signs each release of a shadowlang/* library before the registry serves it.")}
+    {ui.section("README", markdown.render(demo.readme()))}
+    {ui.section("Example", highlight.source(demo.sample()))}
+    {ui.section("Releases", ui.items([
+      ui.Item { href: "/shadowlang/ui/releases/0.1.0", name: "0.1.0", when: "2026-12-20", desc: "First release, taken from the Hub's pages.", badges: [ui.badge(Success, "verified")] },
+    ]))}
+    <div class={demo.cards()}>
+      {ui.terminal("Publish it", [ui.Command("shadow lib publish shadowlang/ui 0.1.0"), ui.Passed("9 tests"), ui.Output("published shadowlang/ui 0.1.0")])}
+      {ui.empty("No dependents yet", "Codebases that pin this library show here.", "shadow lib add shadowlang/ui")}
+    </div>
+  </>;
+  let side = <>
+    {ui.section("About", ui.facts([ui.Fact { label: "Version", value: "0.1.0" }, ui.Fact { label: "Performs", value: "nothing (pure)" }, ui.Fact { label: "Depends on", value: "shadowlang/css" }]))}
+    {ui.section("People", <div class={ui.styles.people()}>{ui.person("morgan", "owner")}{ui.person("claude", "agent")}</div>)}
+    <div class={ui.styles.row()}>{ui.linkButton(Primary, "/shadowlang/ui/code", "Browse code")}{ui.linkButton(Secondary, "/shadowlang/ui/releases", "Releases")}</div>
+    {ui.cli(["shadow lib add shadowlang/ui", "shadow lib show ui"])}
+  </>;
+  ui.pageWith(ui.theme(), List.concat(List.concat(highlight.sheet(), markdown.sheet()), [demo.cards()]), "shadowlang/ui", ui.topBar(demo.bar()), head, ui.columns(main, side))
+}
+
+test thePageUsesAllFourLibraries {
+  let html = Html.render(demo.home());
+  Text.contains(html, "<h2>shadowlang/ui</h2>") && Text.contains(html, css.nameOf(highlight.styles.keyword())) &&
+  Text.contains(html, "." ++ css.nameOf(demo.cards()) ++ " {") && Text.contains(html, ">morgan</span>") &&
+  css.problems(List.concat(highlight.sheet(), [demo.cards()])) == []
+}

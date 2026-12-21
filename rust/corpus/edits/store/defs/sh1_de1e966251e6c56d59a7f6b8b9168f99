@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"test","sig":{"t":"fn","params":[],"ret":{"t":"Bool"},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"call","f":{"k":"builtin","name":"=="},"args":[{"k":"call","f":{"k":"builtin","name":"Response.status"},"args":[{"k":"call","f":{"k":"ref","h":"sh1_f03d59e9d3b3958520ec6a219aca243e"},"args":[]}]},{"k":"lit","v":200}]}}}}

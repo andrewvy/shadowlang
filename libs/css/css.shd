@@ -1,0 +1,547 @@
+// shadowlang/css: styles as Shadowlang values.
+//
+// A style is a value with a hashed class name ("btn-3fa2c1"), built from typed declarations.
+// Markup takes it as an attribute value (class={button}), so a typo is an unknown name that
+// `shadow edit` refuses, never a page that silently looks wrong, and two libraries can't both
+// own ".btn". A page's stylesheet is computed from the styles it uses: stylesheet([..]) gives
+// the <style> element, sheet([..]) the CSS text.
+//
+// Nothing here can break out of a rule or out of <style>: every property, value, selector and
+// media query is checked when the sheet is written, and a bad one is left out. problems([..])
+// lists what was left out and why, so a test can say `css.problems(styles) == []`.
+//
+// Pure: no effects, no tables. Load order: this one file.
+
+// ---------- numbers ----------
+
+/// A decimal number: digits / 10^places. num(2) is 2, dec(15, 1) is 1.5, dec(-25, 2) is -0.25.
+pub type Num = { digits: Int, places: Int }
+
+/// A whole number.
+pub fn num(n: Int): Num { Num { digits: n, places: 0 } }
+
+/// A decimal: dec(15, 1) is 1.5, dec(125, 1) is 12.5, dec(6, 1) is 0.6.
+pub fn dec(digits: Int, places: Int): Num { Num { digits, places: std.Int.max(places, 0) } }
+
+fn internal.numText(n: Num): Text {
+  let neg = n.digits < 0;
+  let d = Int.toText(std.Int.abs(n.digits));
+  let body = if n.places == 0 { d } else {
+    let padded = std.Text.padStart(d, n.places + 1, "0");
+    let cut = Text.length(padded) - n.places;
+    let frac = internal.trimZeros(Text.substring(padded, cut, Text.length(padded)));
+    let whole = Text.substring(padded, 0, cut);
+    if frac == "" { whole } else { whole ++ "." ++ frac }
+  };
+  if neg && body != "0" { "-" ++ body } else { body }
+}
+
+fn internal.trimZeros(t: Text): Text {
+  if std.Text.endsWith(t, "0") { internal.trimZeros(Text.substring(t, 0, Text.length(t) - 1)) } else { t }
+}
+
+// ---------- lengths ----------
+
+/// A CSS length (6px, 1.5em, 100%, auto). Build one with px, em, rem, pct, vw, vh, ch, fr, of,
+/// zero or auto.
+pub type Length = { length: Text }
+
+/// The units a length can have.
+pub type LengthUnit = Px | Em | Rem | Percent | Vw | Vh | Ch | Fr
+
+fn internal.unitText(u: LengthUnit): Text {
+  match u { Px => "px", Em => "em", Rem => "rem", Percent => "%", Vw => "vw", Vh => "vh", Ch => "ch", Fr => "fr" }
+}
+
+/// A length from a number and a unit: of(dec(125, 1), Px) is 12.5px.
+pub fn of(n: Num, u: LengthUnit): Length { Length { length: internal.numText(n) ++ internal.unitText(u) } }
+
+pub fn px(n: Int): Length { of(num(n), Px) }
+pub fn em(n: Int): Length { of(num(n), Em) }
+pub fn rem(n: Int): Length { of(num(n), Rem) }
+pub fn pct(n: Int): Length { of(num(n), Percent) }
+pub fn vw(n: Int): Length { of(num(n), Vw) }
+pub fn vh(n: Int): Length { of(num(n), Vh) }
+pub fn ch(n: Int): Length { of(num(n), Ch) }
+pub fn fr(n: Int): Length { of(num(n), Fr) }
+pub fn zero(): Length { Length { length: "0" } }
+pub fn auto(): Length { Length { length: "auto" } }
+
+fn internal.lengths(ls: List<Length>): Text { Text.join(List.map(ls, fn(l) => l.length), " ") }
+
+// ---------- colours ----------
+
+/// A CSS colour. Build one with hex, rgb, rgba, white, black, transparent, currentColor or
+/// token (a design token defined with define).
+pub type Color = { color: Text }
+
+/// "#1f5fae", "#fff" or "#1f5fae80". Anything else gives an empty colour, which the sheet
+/// leaves out and problems reports.
+pub fn hex(t: Text): Color {
+  let body = if Text.startsWith(t, "#") { Text.substring(t, 1, Text.length(t)) } else { t };
+  let n = Text.length(body);
+  let digits = std.List.all(Text.chars(Text.lower(body)), fn(c) => Text.contains("0123456789abcdef", c));
+  if digits && (n == 3 || n == 4 || n == 6 || n == 8) { Color { color: "#" ++ Text.lower(body) } } else { Color { color: "" } }
+}
+
+/// Red, green and blue from 0 to 255 (clamped).
+pub fn rgb(r: Int, g: Int, b: Int): Color {
+  Color { color: "rgb(" ++ Text.join(List.map([r, g, b], fn(x) => Int.toText(std.Int.clamp(x, 0, 255))), " ") ++ ")" }
+}
+
+/// rgb with an opacity in percent (0 to 100).
+pub fn rgba(r: Int, g: Int, b: Int, alphaPercent: Int): Color {
+  Color { color: "rgb(" ++ Text.join(List.map([r, g, b], fn(x) => Int.toText(std.Int.clamp(x, 0, 255))), " ") ++ " / " ++ Int.toText(std.Int.clamp(alphaPercent, 0, 100)) ++ "%)" }
+}
+
+pub fn white(): Color { Color { color: "#fff" } }
+pub fn black(): Color { Color { color: "#000" } }
+pub fn transparent(): Color { Color { color: "transparent" } }
+pub fn currentColor(): Color { Color { color: "currentColor" } }
+pub fn inheritColor(): Color { Color { color: "inherit" } }
+
+// ---------- design tokens ----------
+
+/// A design token's name, checked: lower-case letters, digits and dashes ("ink", "link-hover").
+fn internal.tokenName(name: Text): Text {
+  if name != "" && std.List.all(Text.chars(name), fn(c) => Text.contains("abcdefghijklmnopqrstuvwxyz0123456789-", c)) { name } else { "" }
+}
+
+/// A colour token, var(--name). Define it with define(name, colour) in a :root rule.
+pub fn token(name: Text): Color {
+  let n = internal.tokenName(name);
+  Color { color: if n == "" { "" } else { "var(--" ++ n ++ ")" } }
+}
+
+/// A length token, var(--name).
+pub fn tokenLength(name: Text): Length {
+  let n = internal.tokenName(name);
+  Length { length: if n == "" { "" } else { "var(--" ++ n ++ ")" } }
+}
+
+/// Defines a colour token: --name: colour.
+pub fn define(name: Text, c: Color): Decl {
+  let n = internal.tokenName(name);
+  Decl { property: if n == "" { "" } else { "--" ++ n }, value: c.color }
+}
+
+/// Defines a length token: --name: length.
+pub fn defineLength(name: Text, l: Length): Decl {
+  let n = internal.tokenName(name);
+  Decl { property: if n == "" { "" } else { "--" ++ n }, value: l.length }
+}
+
+// ---------- declarations ----------
+
+/// One property: value pair. Build them with the functions below; raw covers the rest.
+pub type Decl = { property: Text, value: Text }
+
+/// Any property and value. Checked when the sheet is written: the property must be a CSS
+/// property name, and the value can't hold { } ; < \ a line break or a comment.
+pub fn raw(property: Text, value: Text): Decl { Decl { property, value } }
+
+fn internal.d(property: Text, value: Text): Decl { Decl { property, value } }
+
+pub type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | InlineGrid | Contents | NoDisplay
+pub type Position = Static | Relative | Absolute | Fixed | Sticky
+pub type Direction = Row | RowReverse | Column | ColumnReverse
+pub type Wrapping = NoWrap | Wrap | WrapReverse
+pub type Align = Start | End | Center | Stretch | Baseline | SpaceBetween | SpaceAround | SpaceEvenly
+pub type TextAlign = TextLeft | TextRight | TextCenter | TextJustify | TextStart | TextEnd
+pub type WhiteSpace = WhiteNormal | WhiteNowrap | WhitePre | WhitePreWrap | WhitePreLine
+pub type Overflow = OverflowVisible | OverflowHidden | OverflowAuto | OverflowScroll | OverflowClip
+pub type LineStyle = Solid | Dashed | Dotted | Double | NoLine
+pub type Cursor = CursorPointer | CursorDefault | CursorText | CursorWait | CursorNotAllowed | CursorMove | CursorGrab
+pub type Decoration = Underline | LineThrough | NoDecoration
+pub type Transform = Uppercase | Lowercase | Capitalize | NoTransform
+pub type Select = SelectAll | SelectNone | SelectText | SelectAuto
+
+fn internal.displayText(d: Display): Text {
+  match d { Block => "block", Inline => "inline", InlineBlock => "inline-block", Flex => "flex", InlineFlex => "inline-flex", Grid => "grid", InlineGrid => "inline-grid", Contents => "contents", NoDisplay => "none" }
+}
+
+fn internal.alignText(a: Align): Text {
+  match a { Start => "flex-start", End => "flex-end", Center => "center", Stretch => "stretch", Baseline => "baseline", SpaceBetween => "space-between", SpaceAround => "space-around", SpaceEvenly => "space-evenly" }
+}
+
+fn internal.lineText(s: LineStyle): Text {
+  match s { Solid => "solid", Dashed => "dashed", Dotted => "dotted", Double => "double", NoLine => "none" }
+}
+
+fn internal.overflowText(o: Overflow): Text {
+  match o { OverflowVisible => "visible", OverflowHidden => "hidden", OverflowAuto => "auto", OverflowScroll => "scroll", OverflowClip => "clip" }
+}
+
+// layout
+pub fn display(d: Display): Decl { internal.d("display", internal.displayText(d)) }
+pub fn position(p: Position): Decl {
+  internal.d("position", match p { Static => "static", Relative => "relative", Absolute => "absolute", Fixed => "fixed", Sticky => "sticky" })
+}
+pub fn top(l: Length): Decl { internal.d("top", l.length) }
+pub fn right(l: Length): Decl { internal.d("right", l.length) }
+pub fn bottom(l: Length): Decl { internal.d("bottom", l.length) }
+pub fn left(l: Length): Decl { internal.d("left", l.length) }
+/// One to four lengths, as CSS reads them (top, right, bottom, left).
+pub fn inset(ls: List<Length>): Decl { internal.d("inset", internal.lengths(ls)) }
+pub fn zIndex(n: Int): Decl { internal.d("z-index", Int.toText(n)) }
+pub fn width(l: Length): Decl { internal.d("width", l.length) }
+pub fn height(l: Length): Decl { internal.d("height", l.length) }
+pub fn minWidth(l: Length): Decl { internal.d("min-width", l.length) }
+pub fn maxWidth(l: Length): Decl { internal.d("max-width", l.length) }
+pub fn minHeight(l: Length): Decl { internal.d("min-height", l.length) }
+pub fn maxHeight(l: Length): Decl { internal.d("max-height", l.length) }
+/// One to four lengths, as CSS reads them: [all], [vertical, horizontal], [top, right, bottom, left].
+pub fn margin(ls: List<Length>): Decl { internal.d("margin", internal.lengths(ls)) }
+pub fn marginTop(l: Length): Decl { internal.d("margin-top", l.length) }
+pub fn marginBottom(l: Length): Decl { internal.d("margin-bottom", l.length) }
+pub fn marginLeft(l: Length): Decl { internal.d("margin-left", l.length) }
+pub fn marginRight(l: Length): Decl { internal.d("margin-right", l.length) }
+pub fn padding(ls: List<Length>): Decl { internal.d("padding", internal.lengths(ls)) }
+pub fn paddingTop(l: Length): Decl { internal.d("padding-top", l.length) }
+pub fn paddingBottom(l: Length): Decl { internal.d("padding-bottom", l.length) }
+pub fn paddingLeft(l: Length): Decl { internal.d("padding-left", l.length) }
+pub fn paddingRight(l: Length): Decl { internal.d("padding-right", l.length) }
+pub fn boxSizing(borderBox: Bool): Decl { internal.d("box-sizing", if borderBox { "border-box" } else { "content-box" }) }
+pub fn overflow(o: Overflow): Decl { internal.d("overflow", internal.overflowText(o)) }
+pub fn overflowX(o: Overflow): Decl { internal.d("overflow-x", internal.overflowText(o)) }
+pub fn overflowY(o: Overflow): Decl { internal.d("overflow-y", internal.overflowText(o)) }
+
+// flex and grid
+/// One gap, or [row gap, column gap].
+pub fn gap(ls: List<Length>): Decl { internal.d("gap", internal.lengths(ls)) }
+pub fn flexDirection(d: Direction): Decl {
+  internal.d("flex-direction", match d { Row => "row", RowReverse => "row-reverse", Column => "column", ColumnReverse => "column-reverse" })
+}
+pub fn flexWrap(w: Wrapping): Decl { internal.d("flex-wrap", match w { NoWrap => "nowrap", Wrap => "wrap", WrapReverse => "wrap-reverse" }) }
+/// flex: grow shrink basis.
+pub fn flex(grow: Int, shrink: Int, basis: Length): Decl { internal.d("flex", Int.toText(grow) ++ " " ++ Int.toText(shrink) ++ " " ++ basis.length) }
+/// flex: none, for an item that keeps its size.
+pub fn flexNone(): Decl { internal.d("flex", "none") }
+pub fn order(n: Int): Decl { internal.d("order", Int.toText(n)) }
+pub fn alignItems(a: Align): Decl { internal.d("align-items", internal.alignText(a)) }
+pub fn alignSelf(a: Align): Decl { internal.d("align-self", internal.alignText(a)) }
+pub fn justifyContent(a: Align): Decl { internal.d("justify-content", internal.alignText(a)) }
+pub fn placeItems(a: Align): Decl { internal.d("place-items", match a { Start => "start", End => "end", _ => internal.alignText(a) }) }
+/// grid-template-columns from a list of lengths: [fr(1), px(260)].
+pub fn gridColumns(ls: List<Length>): Decl { internal.d("grid-template-columns", internal.lengths(ls)) }
+
+// text
+pub fn color(c: Color): Decl { internal.d("color", c.color) }
+pub fn background(c: Color): Decl { internal.d("background", c.color) }
+/// Font names in order of preference; names with spaces are quoted, generic families are not.
+pub fn fontFamily(names: List<Text>): Decl { internal.d("font-family", Text.join(List.map(names, internal.fontName), ", ")) }
+fn internal.fontName(n: Text): Text {
+  let ok = n != "" && std.List.all(Text.chars(n), fn(c) => Text.contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -", c));
+  if !ok { "\"\"" } else if Text.contains(n, " ") { "\"" ++ n ++ "\"" } else { n }
+}
+pub fn fontSize(l: Length): Decl { internal.d("font-size", l.length) }
+/// 100 to 900: 400 is normal, 600 semibold, 700 bold.
+pub fn fontWeight(w: Int): Decl { internal.d("font-weight", Int.toText(std.Int.clamp(w, 1, 1000))) }
+pub fn italic(): Decl { internal.d("font-style", "italic") }
+/// line-height as a number: lineHeight(dec(15, 1)) is 1.5.
+pub fn lineHeight(n: Num): Decl { internal.d("line-height", internal.numText(n)) }
+pub fn letterSpacing(l: Length): Decl { internal.d("letter-spacing", l.length) }
+pub fn textAlign(a: TextAlign): Decl {
+  internal.d("text-align", match a { TextLeft => "left", TextRight => "right", TextCenter => "center", TextJustify => "justify", TextStart => "start", TextEnd => "end" })
+}
+pub fn textDecoration(d: Decoration): Decl { internal.d("text-decoration", match d { Underline => "underline", LineThrough => "line-through", NoDecoration => "none" }) }
+pub fn textTransform(t: Transform): Decl { internal.d("text-transform", match t { Uppercase => "uppercase", Lowercase => "lowercase", Capitalize => "capitalize", NoTransform => "none" }) }
+pub fn whiteSpace(w: WhiteSpace): Decl {
+  internal.d("white-space", match w { WhiteNormal => "normal", WhiteNowrap => "nowrap", WhitePre => "pre", WhitePreWrap => "pre-wrap", WhitePreLine => "pre-line" })
+}
+/// Text that doesn't fit ends in an ellipsis (with overflow hidden and nowrap).
+pub fn ellipsis(): List<Decl> { [overflow(OverflowHidden), internal.d("text-overflow", "ellipsis"), whiteSpace(WhiteNowrap)] }
+/// Long words break anywhere rather than overflow.
+pub fn breakAnywhere(): Decl { internal.d("overflow-wrap", "anywhere") }
+pub fn verticalAlign(l: Length): Decl { internal.d("vertical-align", l.length) }
+pub fn verticalAlignBaseline(): Decl { internal.d("vertical-align", "baseline") }
+pub fn userSelect(s: Select): Decl { internal.d("user-select", match s { SelectAll => "all", SelectNone => "none", SelectText => "text", SelectAuto => "auto" }) }
+pub fn cursor(c: Cursor): Decl {
+  internal.d("cursor", match c { CursorPointer => "pointer", CursorDefault => "default", CursorText => "text", CursorWait => "wait", CursorNotAllowed => "not-allowed", CursorMove => "move", CursorGrab => "grab" })
+}
+
+// boxes
+pub fn border(w: Length, s: LineStyle, c: Color): Decl { internal.d("border", internal.borderText(w, s, c)) }
+pub fn borderTop(w: Length, s: LineStyle, c: Color): Decl { internal.d("border-top", internal.borderText(w, s, c)) }
+pub fn borderBottom(w: Length, s: LineStyle, c: Color): Decl { internal.d("border-bottom", internal.borderText(w, s, c)) }
+pub fn borderLeft(w: Length, s: LineStyle, c: Color): Decl { internal.d("border-left", internal.borderText(w, s, c)) }
+pub fn borderRight(w: Length, s: LineStyle, c: Color): Decl { internal.d("border-right", internal.borderText(w, s, c)) }
+pub fn borderNone(): Decl { internal.d("border", "0") }
+pub fn borderColor(c: Color): Decl { internal.d("border-color", c.color) }
+pub fn borderBottomColor(c: Color): Decl { internal.d("border-bottom-color", c.color) }
+/// One to four radii.
+pub fn radius(ls: List<Length>): Decl { internal.d("border-radius", internal.lengths(ls)) }
+pub fn round(): Decl { internal.d("border-radius", "50%") }
+pub fn outline(w: Length, s: LineStyle, c: Color): Decl { internal.d("outline", internal.borderText(w, s, c)) }
+pub fn outlineOffset(l: Length): Decl { internal.d("outline-offset", l.length) }
+fn internal.borderText(w: Length, s: LineStyle, c: Color): Text {
+  if w.length == "" || c.color == "" { "" } else { w.length ++ " " ++ internal.lineText(s) ++ " " ++ c.color }
+}
+/// box-shadow: x y blur colour.
+pub fn shadow(x: Length, y: Length, blur: Length, c: Color): Decl {
+  internal.d("box-shadow", if c.color == "" { "" } else { internal.lengths([x, y, blur]) ++ " " ++ c.color })
+}
+pub fn opacity(n: Num): Decl { internal.d("opacity", internal.numText(n)) }
+/// transition: property duration (in milliseconds) ease.
+pub fn transition(property: Text, ms: Int): Decl { internal.d("transition", property ++ " " ++ Int.toText(std.Int.max(ms, 0)) ++ "ms ease") }
+/// color-scheme: light, or light dark when the page has a dark theme.
+pub fn colorScheme(dark: Bool): Decl { internal.d("color-scheme", if dark { "light dark" } else { "light" }) }
+
+// ---------- media queries ----------
+
+/// When a rule applies. Build one with below, above, dark, light, print, reducedMotion, both.
+pub type Media = { query: Text }
+
+/// Screens at most this wide.
+pub fn below(l: Length): Media { Media { query: "(max-width: " ++ l.length ++ ")" } }
+/// Screens at least this wide.
+pub fn above(l: Length): Media { Media { query: "(min-width: " ++ l.length ++ ")" } }
+pub fn dark(): Media { Media { query: "(prefers-color-scheme: dark)" } }
+pub fn light(): Media { Media { query: "(prefers-color-scheme: light)" } }
+pub fn print(): Media { Media { query: "print" } }
+pub fn reducedMotion(): Media { Media { query: "(prefers-reduced-motion: reduce)" } }
+/// Both must hold.
+pub fn both(a: Media, b: Media): Media { Media { query: a.query ++ " and " ++ b.query } }
+
+// ---------- styles ----------
+
+/// One CSS rule: a selector (where & stands for the style's own classes), an optional media
+/// query ("" for none), and its declarations.
+pub type Rule = { selector: Text, media: Text, decls: List<Decl> }
+
+/// A style: the classes it puts on an element (its own last), and its rules.
+pub type Style = { names: List<Text>, rules: List<Rule> }
+
+impl AttributeValue<Style> {
+  fn attributeValue(s: Style): Option<Text> { if List.isEmpty(s.names) { None } else { Some(Text.join(s.names, " ")) } }
+}
+
+impl ToText<Style> {
+  fn toText(s: Style): Text { Text.join(s.names, " ") }
+}
+
+/// A style whose class name is `base` and a short hash of everything in it. Use it in markup
+/// as `class={btn}`.
+///
+/// ```
+/// css.sheet([css.style("btn", [css.display(Flex)])])
+/// ```
+pub fn style(
+  /// The readable part of the class name (`btn` in `btn-3fa2c1`), made into a slug.
+  base: Text,
+  /// Its declarations, in order: [css.padding], [css.color], [css.display] and the rest.
+  decls: List<Decl>,
+): Style {
+  internal.named(base, [], [Rule { selector: "&", media: "", decls }])
+}
+
+/// A variant of a style: it carries the parent's classes and rules too, and its own rules win
+/// over the parent's (`.btn-x.primary-y`).
+pub fn variant(
+  /// The style it varies; an element with the variant needs no other class.
+  parent: Style,
+  /// The readable part of the variant's own class name.
+  base: Text,
+  /// What it changes.
+  decls: List<Decl>,
+): Style {
+  let resolved = internal.resolve(parent);
+  let s = internal.named(base, parent.names, [Rule { selector: "&", media: "", decls }]);
+  Style { names: s.names, rules: List.concat(resolved, s.rules) }
+}
+
+fn internal.named(base: Text, parents: List<Text>, rules: List<Rule>): Style {
+  let b = std.Text.slug(base);
+  let stem = if b == "" { "s" } else { b };
+  let fingerprint = Text.join(parents, " ") ++ "|" ++ Text.join(List.map(rules, internal.ruleText), "");
+  let name = stem ++ "-" ++ Text.substring(std.Crypto.Digest.hex(std.Crypto.sha256(Bytes.fromText(stem ++ "|" ++ fingerprint))), 0, 6);
+  Style { names: List.append(parents, name), rules }
+}
+
+// The style's rules with & replaced by its classes, so they can be moved into another style.
+fn internal.resolve(s: Style): List<Rule> {
+  let compound = internal.compound(s.names);
+  List.map(s.rules, fn(r) => Rule { selector: std.Text.replace(r.selector, "&", compound), ..r })
+}
+
+fn internal.compound(names: List<Text>): Text { Text.join(List.map(names, fn(n) => "." ++ n), "") }
+
+// Adds a rule and renames the style, so its class name always covers all of its rules.
+fn internal.add(s: Style, selector: Text, media: Text, decls: List<Decl>): Style {
+  let sel = if Text.contains(selector, "&") { selector } else { "& " ++ selector };
+  let own = Option.withDefault(std.List.last(s.names), "s");
+  let parents = std.List.take(s.names, List.length(s.names) - 1);
+  let stem = internal.stemOf(own);
+  internal.named(stem, parents, List.append(s.rules, Rule { selector: sel, media, decls }))
+}
+
+fn internal.stemOf(name: Text): Text {
+  let parts = Text.split(name, "-");
+  if List.length(parts) < 2 { name } else { Text.join(std.List.take(parts, List.length(parts) - 1), "-") }
+}
+
+/// A rule for this style under a selector, where & is the style itself: on(s, "&:hover", [..]),
+/// on(s, "& > a", [..]), on(s, "&[aria-current=page]", [..]). A selector without & applies
+/// inside the style: on(s, "a", [..]) is "& a".
+pub fn on(s: Style, selector: Text, decls: List<Decl>): Style { internal.add(s, selector, "", decls) }
+
+/// The same, under a media query: at(s, below(px(640)), "&", [..]).
+pub fn at(s: Style, m: Media, selector: Text, decls: List<Decl>): Style { internal.add(s, selector, m.query, decls) }
+
+pub fn hover(s: Style, decls: List<Decl>): Style { on(s, "&:hover", decls) }
+pub fn focus(s: Style, decls: List<Decl>): Style { on(s, "&:focus", decls) }
+pub fn focusVisible(s: Style, decls: List<Decl>): Style { on(s, "&:focus-visible", decls) }
+pub fn active(s: Style, decls: List<Decl>): Style { on(s, "&:active", decls) }
+pub fn disabled(s: Style, decls: List<Decl>): Style { on(s, "&:disabled", decls) }
+pub fn lastChild(s: Style, decls: List<Decl>): Style { on(s, "&:last-child", decls) }
+/// The element marked aria-current="page" (the tab or link of the page you're on).
+pub fn current(s: Style, decls: List<Decl>): Style { on(s, "&[aria-current=page]", decls) }
+/// Elements inside the style matching a selector: inside(s, "a", [..]) is ".s a".
+pub fn inside(s: Style, selector: Text, decls: List<Decl>): Style { on(s, "& " ++ selector, decls) }
+/// Direct children: child(s, "a", [..]) is ".s > a".
+pub fn child(s: Style, selector: Text, decls: List<Decl>): Style { on(s, "& > " ++ selector, decls) }
+/// On narrow screens (at most this wide).
+pub fn narrow(s: Style, l: Length, decls: List<Decl>): Style { at(s, below(l), "&", decls) }
+/// With a dark colour scheme.
+pub fn inDark(s: Style, decls: List<Decl>): Style { at(s, dark(), "&", decls) }
+
+/// Several styles on one element: class={all([row, muted])}.
+pub fn all(ss: List<Style>): Style {
+  Style { names: List.dedup(std.List.flatMap(ss, fn(s) => s.names)), rules: std.List.flatMap(ss, internal.resolve) }
+}
+
+/// A rule for plain elements, not a class: global("a", [..]), global(":root", [define(..)]).
+/// Global rules go in an app's own sheet; a library's styles should stay on classes.
+pub fn global(selector: Text, decls: List<Decl>): Style {
+  Style { names: [], rules: [Rule { selector: if Text.contains(selector, "&") { "" } else { selector }, media: "", decls }] }
+}
+
+/// A global rule under a media query: globalAt(dark(), ":root", [..]).
+pub fn globalAt(m: Media, selector: Text, decls: List<Decl>): Style {
+  Style { names: [], rules: [Rule { selector: if Text.contains(selector, "&") { "" } else { selector }, media: m.query, decls }] }
+}
+
+/// A style's class name as text, for the few places that need it bare (a test, a selector in
+/// another style's rule: inside(card, ".x", ..) works with selectorOf(x)).
+pub fn nameOf(s: Style): Text { Option.withDefault(std.List.last(s.names), "") }
+
+/// The selector that matches a style: ".btn-x.primary-y".
+pub fn selectorOf(s: Style): Text { internal.compound(s.names) }
+
+// ---------- writing the sheet ----------
+
+fn internal.badIn(t: Text): Bool {
+  std.List.any(["{", "}", ";", "<", "\\", "\n", "/*", "*/"], fn(c) => Text.contains(t, c))
+}
+
+fn internal.okProperty(p: Text): Bool {
+  let body = if Text.startsWith(p, "--") { Text.substring(p, 2, Text.length(p)) } else { p };
+  body != "" && !Text.startsWith(body, "-") && std.List.all(Text.chars(body), fn(c) => Text.contains("abcdefghijklmnopqrstuvwxyz0123456789-", c))
+}
+
+fn internal.declProblem(d: Decl): Option<Text> {
+  if !internal.okProperty(d.property) { Some("property `" ++ d.property ++ "` is not a CSS property name") }
+  else if Text.trim(d.value) == "" { Some(d.property ++ " has no value (a bad colour or token name?)") }
+  else if internal.badIn(d.value) { Some(d.property ++ " has a value with { } ; < \\ a comment or a line break in it") }
+  else if List.length(Text.split(d.value, "\"")) % 2 == 0 { Some(d.property ++ " has an unclosed quote") }
+  else { None }
+}
+
+fn internal.ruleProblem(r: Rule): Option<Text> {
+  if Text.trim(r.selector) == "" { Some("a rule has no selector (global rules can't use &)") }
+  else if internal.badIn(r.selector) { Some("selector `" ++ r.selector ++ "` has { } ; < \\ a comment or a line break in it") }
+  else if internal.badIn(r.media) { Some("media query `" ++ r.media ++ "` has { } ; < \\ a comment or a line break in it") }
+  else { None }
+}
+
+fn internal.ruleText(r: Rule): Text {
+  let decls = List.filter(r.decls, fn(d) => !Option.isSome(internal.declProblem(d)));
+  if Option.isSome(internal.ruleProblem(r)) || List.isEmpty(decls) { "" } else {
+    let body = r.selector ++ " { " ++ Text.join(List.map(decls, fn(d) => d.property ++ ": " ++ d.value ++ ";"), " ") ++ " }";
+    if r.media == "" { body } else { "@media " ++ r.media ++ " { " ++ body ++ " }" }
+  }
+}
+
+/// The CSS for these styles, one rule per line, in order, each rule once.
+pub fn sheet(ss: List<Style>): Text {
+  let rules = std.List.flatMap(ss, internal.resolve);
+  Text.join(List.filter(List.dedup(List.map(rules, internal.ruleText)), fn(t) => t != ""), "\n")
+}
+
+/// The <style> element for these styles.
+pub fn stylesheet(ss: List<Style>): Html { <style>{sheet(ss)}</style> }
+
+/// What the sheet leaves out, and why. A test can assert `problems(styles) == []`.
+pub fn problems(ss: List<Style>): List<Text> {
+  let rules = std.List.flatMap(ss, internal.resolve);
+  List.dedup(std.List.flatMap(rules, fn(r) => match internal.ruleProblem(r) {
+    Some(p) => [p],
+    None => std.List.filterMap(r.decls, internal.declProblem),
+  }))
+}
+
+/// Declarations as a style="" attribute's text, for a one-off element.
+pub fn inline(decls: List<Decl>): Text {
+  Text.join(List.map(List.filter(decls, fn(d) => !Option.isSome(internal.declProblem(d))), fn(d) => d.property ++ ": " ++ d.value), "; ")
+}
+
+// ---------- tests ----------
+
+test numbersPrintAsCssReadsThem {
+  internal.numText(num(2)) == "2" && internal.numText(dec(15, 1)) == "1.5" && internal.numText(dec(6, 1)) == "0.6" &&
+  internal.numText(dec(-25, 2)) == "-0.25" && internal.numText(dec(120, 1)) == "12" && internal.numText(dec(1650, 3)) == "1.65" &&
+  of(dec(125, 1), Px).length == "12.5px" && pct(100).length == "100%" && zero().length == "0"
+}
+
+test coloursAreChecked {
+  hex("#1F5FAE").color == "#1f5fae" && hex("fff").color == "#fff" && hex("#12345").color == "" && hex("red; x").color == "" &&
+  rgb(300, 0, -4).color == "rgb(255 0 0)" && token("link-hover").color == "var(--link-hover)" && token("x}").color == ""
+}
+
+test aStyleGetsAHashedNameThatCoversItsRules {
+  let a = style("btn", [padding([px(6), px(12)])]);
+  let b = style("btn", [padding([px(6), px(12)])]);
+  let c = style("btn", [padding([px(6), px(14)])]);
+  let h = hover(a, [color(hex("#000"))]);
+  nameOf(a) == nameOf(b) && nameOf(a) != nameOf(c) && nameOf(h) != nameOf(a) && Text.startsWith(nameOf(a), "btn-") && Text.length(nameOf(a)) == 10
+}
+
+test markupTakesAStyleAsItsClass {
+  let s = style("card", [display(Flex)]);
+  Html.render(<div class={s}>x</div>) == "<div class=\"" ++ nameOf(s) ++ "\">x</div>" &&
+  Html.render(<div class={all([s, global("a", [])])}>x</div>) == "<div class=\"" ++ nameOf(s) ++ "\">x</div>" &&
+  "${s}" == nameOf(s)
+}
+
+test theSheetResolvesSelectorsAndMedia {
+  let s = style("bar", [display(Flex), gap([px(8)])]) |> hover([background(hex("#eee"))]) |> child("a", [color(token("ink"))]) |> narrow(px(640), [flexDirection(Column)]);
+  let n = nameOf(s);
+  sheet([s]) == Text.join([
+    "." ++ n ++ " { display: flex; gap: 8px; }",
+    "." ++ n ++ ":hover { background: #eee; }",
+    "." ++ n ++ " > a { color: var(--ink); }",
+    "@media (max-width: 640px) { ." ++ n ++ " { flex-direction: column; } }",
+  ], "\n")
+}
+
+test variantsCarryTheirParentAndWin {
+  let btn = style("btn", [height(px(32))]);
+  let primary = variant(btn, "primary", [background(hex("#000")), color(white())]);
+  Html.render(<a class={primary}>x</a>) == "<a class=\"" ++ nameOf(btn) ++ " " ++ nameOf(primary) ++ "\">x</a>" &&
+  sheet([btn, primary]) == "." ++ nameOf(btn) ++ " { height: 32px; }\n." ++ nameOf(btn) ++ "." ++ nameOf(primary) ++ " { background: #000; color: #fff; }"
+}
+
+test nothingCanBreakOutOfARule {
+  let s = style("x", [raw("color", "red; } body { display: none"), raw("Color", "red"), color(hex("nope")), raw("content", "\"a"), raw("width", "</style><script>")]);
+  let g = global("p } a {", [color(black())]);
+  sheet([s, g]) == "" && List.length(problems([s, g])) == 6 &&
+  problems([style("ok", [color(black()), fontFamily(["Inter", "system-ui", "Segoe UI"])])]) == [] &&
+  fontFamily(["Segoe UI", "x\"y", "monospace"]).value == "\"Segoe UI\", \"\", monospace"
+}
+
+test tokensAndGlobalRules {
+  let root = global(":root", [define("ink", hex("#1c1c1f")), defineLength("radius", px(6)), colorScheme(false)]);
+  let darkRoot = globalAt(dark(), ":root", [define("ink", hex("#eee"))]);
+  sheet([root, darkRoot]) == ":root { --ink: #1c1c1f; --radius: 6px; color-scheme: light; }\n@media (prefers-color-scheme: dark) { :root { --ink: #eee; } }" &&
+  inline([color(token("ink")), raw("x", "{")]) == "color: var(--ink)"
+}

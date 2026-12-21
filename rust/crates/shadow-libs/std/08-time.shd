@@ -1,0 +1,822 @@
+// ---------- Time ----------
+/// Instants (a moment, as milliseconds since 1970-01-01 UTC), durations, calendar
+/// dates, ISO 8601 text, and time zones. Everything is UTC unless a Zone says
+/// otherwise. A Zone holds its offset changes as data: build one with
+/// Zone.fixed or Zone.posix here, or get a named one ("Europe/Oslo") from the
+/// shadowlang/tzdata library, which ships the IANA data as Zone values.
+///
+/// Nothing here reads the clock (std is pure): the instant now is
+/// std.Time.fromMs(Clock.now()), in code that performs Clock.
+doc Time
+
+/// A moment in time: milliseconds since 1970-01-01 UTC. Build one with [Time.fromMs]; the instant now is `Time.fromMs(Clock.now())`, in code that performs `Clock`.
+pub opaque type Instant = { ms: Int } for Time.fromMs, Time.toMs
+
+/// A length of time, in milliseconds. Build one with [Duration.seconds], [Duration.minutes] and the rest.
+pub opaque type Duration = { ms: Int } for Duration.ms, Duration.toMs
+
+/// A day on the calendar (proleptic Gregorian). Built only by Date.of and the
+/// functions here, so the month and day are always real ones.
+pub opaque type Date = { year: Int, month: Int, day: Int } for Date.internal.make, Date.year, Date.month, Date.day
+
+/// A day of the week, Monday to Sunday.
+pub type Weekday = Monday | Tuesday | Wednesday | Thursday | Friday | Saturday | Sunday
+
+/// A date and a time of day on a wall clock, with no zone: what Time.inZone
+/// gives, and what Time.fromLocal reads (fields past their range carry over, so
+/// hour 24 is midnight of the next day).
+pub type DateTime = { date: Date, hour: Int, minute: Int, second: Int, ms: Int }
+
+// ---------- helpers ----------
+
+// Division that rounds toward minus infinity, so times before 1970 land on the right day.
+fn Time.internal.floorDiv(a: Int, b: Int): Int { if a % b < 0 { a / b - 1 } else { a / b } }
+
+fn Time.internal.floorMod(a: Int, b: Int): Int { a - Time.internal.floorDiv(a, b) * b }
+
+fn Time.internal.two(n: Int): Text { Text.padStart(Int.toText(n), 2, "0") }
+
+fn Time.internal.digitsOnly(t: Text): Bool {
+  t != "" && List.all(Bytes.toList(Bytes.fromText(t)), fn(b: Int) => b >= 48 && b <= 57)
+}
+
+// The number in `t` if it is exactly `n` digits.
+fn Time.internal.fixedDigits(t: Text, n: Int): Option<Int> {
+  if Text.length(t) == n && Time.internal.digitsOnly(t) { Text.toInt(t) } else { None }
+}
+
+// ---------- Instant ----------
+
+/// The instant `ms` milliseconds after 1970-01-01 UTC.
+///
+/// ```
+/// Time.iso(Time.fromMs(0)) == "1970-01-01T00:00:00.000Z"
+/// ```
+pub fn Time.fromMs(ms: Int): Instant { Instant { ms: ms } }
+
+/// Milliseconds since 1970-01-01 UTC.
+pub fn Time.toMs(i: Instant): Int { i.ms }
+
+/// The instant `s` seconds after 1970-01-01 UTC (a Unix time).
+pub fn Time.fromSeconds(s: Int): Instant { Time.fromMs(s * 1000) }
+
+/// Whole seconds since 1970, rounded down (the Unix time).
+pub fn Time.toSeconds(i: Instant): Int { Time.internal.floorDiv(Time.toMs(i), 1000) }
+
+/// 1970-01-01T00:00:00Z.
+pub fn Time.epoch(): Instant { Time.fromMs(0) }
+
+/// The instant `d` later.
+///
+/// ```
+/// Time.toMs(Time.add(Time.epoch(), Duration.seconds(2))) == 2000
+/// ```
+pub fn Time.add(i: Instant, d: Duration): Instant { Time.fromMs(Time.toMs(i) + Duration.toMs(d)) }
+
+/// The instant `d` earlier.
+pub fn Time.sub(i: Instant, d: Duration): Instant { Time.fromMs(Time.toMs(i) - Duration.toMs(d)) }
+
+/// How long from `start` to `finish` (negative if `finish` is earlier).
+pub fn Time.between(start: Instant, finish: Instant): Duration { Duration.ms(Time.toMs(finish) - Time.toMs(start)) }
+
+/// Whether `a` is earlier than `b`.
+pub fn Time.isBefore(a: Instant, b: Instant): Bool { Time.toMs(a) < Time.toMs(b) }
+
+/// Whether `a` is later than `b`.
+pub fn Time.isAfter(a: Instant, b: Instant): Bool { Time.toMs(a) > Time.toMs(b) }
+
+// ---------- Duration ----------
+
+/// A duration of `n` milliseconds.
+pub fn Duration.ms(n: Int): Duration { Duration { ms: n } }
+
+/// A duration in milliseconds.
+pub fn Duration.toMs(d: Duration): Int { d.ms }
+
+/// A duration of `n` seconds.
+///
+/// ```
+/// Duration.toText(Duration.seconds(90)) == "1m 30s"
+/// ```
+pub fn Duration.seconds(n: Int): Duration { Duration.ms(n * 1000) }
+
+/// A duration of `n` minutes.
+pub fn Duration.minutes(n: Int): Duration { Duration.ms(n * 60000) }
+
+/// A duration of `n` hours.
+pub fn Duration.hours(n: Int): Duration { Duration.ms(n * 3600000) }
+
+/// A duration of `n` days of 24 hours.
+pub fn Duration.days(n: Int): Duration { Duration.ms(n * 86400000) }
+
+/// A duration of `n` weeks of 7 days.
+pub fn Duration.weeks(n: Int): Duration { Duration.ms(n * 604800000) }
+
+/// No time at all.
+pub fn Duration.zero(): Duration { Duration.ms(0) }
+
+/// Whole units, cut toward zero: Duration.toMinutes(Duration.seconds(150)) is 2.
+pub fn Duration.toSeconds(d: Duration): Int { Duration.toMs(d) / 1000 }
+
+/// Whole minutes, cut toward zero.
+pub fn Duration.toMinutes(d: Duration): Int { Duration.toMs(d) / 60000 }
+
+/// Whole hours, cut toward zero.
+pub fn Duration.toHours(d: Duration): Int { Duration.toMs(d) / 3600000 }
+
+/// Whole days of 24 hours, cut toward zero.
+pub fn Duration.toDays(d: Duration): Int { Duration.toMs(d) / 86400000 }
+
+/// Two durations added.
+pub fn Duration.add(a: Duration, b: Duration): Duration { Duration.ms(Duration.toMs(a) + Duration.toMs(b)) }
+
+/// `b` taken from `a`.
+pub fn Duration.sub(a: Duration, b: Duration): Duration { Duration.ms(Duration.toMs(a) - Duration.toMs(b)) }
+
+/// `d` times `n`.
+pub fn Duration.times(d: Duration, n: Int): Duration { Duration.ms(Duration.toMs(d) * n) }
+
+/// `d` with its sign flipped.
+pub fn Duration.neg(d: Duration): Duration { Duration.ms(0 - Duration.toMs(d)) }
+
+/// `d` without its sign.
+pub fn Duration.abs(d: Duration): Duration { Duration.ms(Int.abs(Duration.toMs(d))) }
+
+/// For people: "1d 2h 5m", "45s", "1.5s", "250ms", "0s", "-3m".
+pub fn Duration.toText(d: Duration): Text {
+  let total = Duration.toMs(d);
+  let n = Int.abs(total);
+  let sign = if total < 0 { "-" } else { "" };
+  if n == 0 { "0s" } else {
+    if n < 1000 { sign ++ Int.toText(n) ++ "ms" } else {
+      let ms = n % 1000;
+      let s = n / 1000 % 60;
+      let parts = [Pair.of(n / 86400000, "d"), Pair.of(n / 3600000 % 24, "h"), Pair.of(n / 60000 % 60, "m")];
+      let big = List.filterMap(parts, fn(p: Pair<Int, Text>) => if p.first == 0 { None } else { Some(Int.toText(p.first) ++ p.second) });
+      let secs = if ms == 0 { if s == 0 { [] } else { [Int.toText(s) ++ "s"] } } else {
+        [Int.toText(s) ++ "." ++ Text.replace(Text.padStart(Int.toText(ms), 3, "0") ++ "|", "0|", "|") ++ "s"]
+      };
+      sign ++ Text.replace(Text.replace(Text.join(List.concat(big, secs), " "), "0|", ""), "|", "")
+    }
+  }
+}
+
+// ---------- Date ----------
+
+fn Date.internal.make(year: Int, month: Int, day: Int): Date { Date { year: year, month: month, day: day } }
+
+/// The year.
+pub fn Date.year(d: Date): Int { d.year }
+
+/// 1 for January to 12 for December.
+pub fn Date.month(d: Date): Int { d.month }
+
+/// The day of the month, from 1.
+pub fn Date.day(d: Date): Int { d.day }
+
+/// Whether a year has a February 29.
+///
+/// ```
+/// Date.isLeapYear(2024)
+/// !Date.isLeapYear(2100)
+/// ```
+pub fn Date.isLeapYear(year: Int): Bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+/// How many days a month has in a year (month 1 is January).
+///
+/// ```
+/// Date.daysInMonth(2024, 2) == 29
+/// ```
+pub fn Date.daysInMonth(year: Int, month: Int): Int {
+  if month == 2 { if Date.isLeapYear(year) { 29 } else { 28 } } else {
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+  }
+}
+
+/// The date, if it is a real one: Date.of(2026, 2, 30) is None.
+pub fn Date.of(year: Int, month: Int, day: Int): Option<Date> {
+  if month >= 1 && month <= 12 && day >= 1 && day <= Date.daysInMonth(year, month) { Some(Date.internal.make(year, month, day)) } else { None }
+}
+
+/// Days since 1970-01-01 (negative before it), by Howard Hinnant's civil-date algorithm.
+pub fn Date.toDays(d: Date): Int {
+  let y = if Date.month(d) <= 2 { Date.year(d) - 1 } else { Date.year(d) };
+  let era = Time.internal.floorDiv(y, 400);
+  let yoe = y - era * 400;
+  let mp = (Date.month(d) + 9) % 12;
+  let doy = (153 * mp + 2) / 5 + Date.day(d) - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146097 + doe - 719468
+}
+
+/// The date `days` days after 1970-01-01 (before it, for negative days).
+pub fn Date.fromDays(days: Int): Date {
+  let z = days + 719468;
+  let era = Time.internal.floorDiv(z, 146097);
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let m = if mp < 10 { mp + 3 } else { mp - 9 };
+  Date.internal.make(yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+/// The date `n` days on (or back, for negative `n`).
+///
+/// ```
+/// Option.map(Date.of(2026, 12, 31), fn(d: Date) => Date.iso(Date.addDays(d, 1))) == Some("2027-01-01")
+/// ```
+pub fn Date.addDays(d: Date, n: Int): Date { Date.fromDays(Date.toDays(d) + n) }
+
+/// Days from `a` to `b` (negative if `b` is earlier).
+pub fn Date.daysBetween(a: Date, b: Date): Int { Date.toDays(b) - Date.toDays(a) }
+
+/// `n` months on (or back), keeping the day where the month has it and the
+/// month's last day where it doesn't: Jan 31 plus one month is Feb 28 (or 29).
+pub fn Date.addMonths(d: Date, n: Int): Date {
+  let index = Date.year(d) * 12 + Date.month(d) - 1 + n;
+  let year = Time.internal.floorDiv(index, 12);
+  let month = Time.internal.floorMod(index, 12) + 1;
+  Date.internal.make(year, month, Int.min(Date.day(d), Date.daysInMonth(year, month)))
+}
+
+/// `n` years on (or back), keeping the day where the month has it: February 29 plus one year is February 28.
+pub fn Date.addYears(d: Date, n: Int): Date { Date.addMonths(d, n * 12) }
+
+/// The day of the week a date falls on.
+///
+/// ```
+/// Option.map(Date.of(2026, 12, 20), Date.weekday) == Some(Sunday)
+/// ```
+pub fn Date.weekday(d: Date): Weekday {
+  // 1970-01-01 was a Thursday.
+  match Time.internal.floorMod(Date.toDays(d) + 3, 7) {
+    0 => Monday,
+    1 => Tuesday,
+    2 => Wednesday,
+    3 => Thursday,
+    4 => Friday,
+    5 => Saturday,
+    _ => Sunday,
+  }
+}
+
+/// 1 for Monday to 7 for Sunday (ISO 8601).
+pub fn Weekday.number(w: Weekday): Int {
+  match w {
+    Monday => 1,
+    Tuesday => 2,
+    Wednesday => 3,
+    Thursday => 4,
+    Friday => 5,
+    Saturday => 6,
+    Sunday => 7,
+  }
+}
+
+/// The English name: "Monday" to "Sunday".
+pub fn Weekday.name(w: Weekday): Text {
+  match w {
+    Monday => "Monday",
+    Tuesday => "Tuesday",
+    Wednesday => "Wednesday",
+    Thursday => "Thursday",
+    Friday => "Friday",
+    Saturday => "Saturday",
+    Sunday => "Sunday",
+  }
+}
+
+/// "Mon" to "Sun".
+pub fn Weekday.short(w: Weekday): Text { Text.substring(Weekday.name(w), 0, 3) }
+
+fn Date.internal.monthShort(month: Int): Text {
+  Option.withDefault(List.get(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], month - 1), "")
+}
+
+fn Date.internal.yearText(y: Int): Text {
+  if y >= 0 && y <= 9999 { Text.padStart(Int.toText(y), 4, "0") } else { (if y < 0 { "-" } else { "+" }) ++ Text.padStart(Int.toText(Int.abs(y)), 6, "0") }
+}
+
+/// "2026-12-20".
+pub fn Date.iso(d: Date): Text { Date.internal.yearText(Date.year(d)) ++ "-" ++ Time.internal.two(Date.month(d)) ++ "-" ++ Time.internal.two(Date.day(d)) }
+
+/// "2026-12-20" back into a date; None if it is not one.
+pub fn Date.parse(t: Text): Option<Date> {
+  let parts = Text.split(t, "-");
+  if List.length(parts) != 3 { None } else {
+    let y = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 0), ""), 4)?;
+    let m = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 1), ""), 2)?;
+    let d = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 2), ""), 2)?;
+    Date.of(y, m, d)
+  }
+}
+
+/// Midnight UTC at the start of the date.
+pub fn Date.toInstant(d: Date): Instant { Time.fromMs(Date.toDays(d) * 86400000) }
+
+/// The date in UTC.
+pub fn Time.date(i: Instant): Date { Date.fromDays(Time.internal.floorDiv(Time.toMs(i), 86400000)) }
+
+/// Midnight UTC at the start of the instant's day.
+pub fn Time.startOfDay(i: Instant): Instant { Date.toInstant(Time.date(i)) }
+
+// ---------- DateTime ----------
+
+/// A wall-clock reading: a date and a time of day, with no zone. Fields past their range carry over, so hour 24 is midnight of the next day.
+pub fn DateTime.of(date: Date, hour: Int, minute: Int, second: Int): DateTime {
+  DateTime { date: date, hour: hour, minute: minute, second: second, ms: 0 }
+}
+
+/// The wall-clock reading `offsetSeconds` east of UTC.
+pub fn Time.atOffset(i: Instant, offsetSeconds: Int): DateTime {
+  let local = Time.toMs(i) + offsetSeconds * 1000;
+  let inDay = Time.internal.floorMod(local, 86400000);
+  DateTime { date: Date.fromDays(Time.internal.floorDiv(local, 86400000)), hour: inDay / 3600000, minute: inDay / 60000 % 60, second: inDay / 1000 % 60, ms: inDay % 1000 }
+}
+
+/// The wall-clock reading as milliseconds, as if it were UTC.
+pub fn DateTime.toLocalMs(t: DateTime): Int {
+  Date.toDays(t.date) * 86400000 + t.hour * 3600000 + t.minute * 60000 + t.second * 1000 + t.ms
+}
+
+/// "2026-12-20T15:03:19"
+pub fn DateTime.iso(t: DateTime): Text {
+  let n = Time.atOffset(Time.fromMs(DateTime.toLocalMs(t)), 0);
+  Date.iso(n.date) ++ "T" ++ Time.internal.two(n.hour) ++ ":" ++ Time.internal.two(n.minute) ++ ":" ++ Time.internal.two(n.second)
+}
+
+// ---------- ISO 8601 and HTTP dates ----------
+
+fn Time.internal.offsetText(offsetSeconds: Int): Text {
+  if offsetSeconds == 0 { "Z" } else {
+    let m = Int.abs(offsetSeconds) / 60;
+    (if offsetSeconds < 0 { "-" } else { "+" }) ++ Time.internal.two(m / 60) ++ ":" ++ Time.internal.two(m % 60)
+  }
+}
+
+/// ISO 8601 text for an instant, at `offsetSeconds` east of UTC.
+///
+/// ```
+/// Time.isoAt(Time.fromMs(0), 3600) == "1970-01-01T01:00:00.000+01:00"
+/// ```
+pub fn Time.isoAt(i: Instant, offsetSeconds: Int): Text {
+  let t = Time.atOffset(i, offsetSeconds);
+  Date.iso(t.date) ++ "T" ++ Time.internal.two(t.hour) ++ ":" ++ Time.internal.two(t.minute) ++ ":" ++ Time.internal.two(t.second) ++ "."
+    ++ Text.padStart(Int.toText(t.ms), 3, "0") ++ Time.internal.offsetText(offsetSeconds)
+}
+
+/// "2026-12-19T14:19:49.000Z" (UTC, with milliseconds), as JavaScript's toISOString writes it.
+pub fn Time.iso(i: Instant): Text { Time.isoAt(i, 0) }
+
+// The `n` digits after a decimal point as milliseconds ("5" is 500, "123456" is 123).
+fn Time.internal.fractionMs(t: Text): Option<Int> {
+  if !Time.internal.digitsOnly(t) { None } else { Text.toInt(Text.substring(Text.padEnd(t, 3, "0"), 0, 3)) }
+}
+
+// "+01:00", "-0530", "Z" as seconds east of UTC.
+fn Time.internal.parseOffset(t: Text): Option<Int> {
+  if t == "Z" || t == "z" { Some(0) } else {
+    let sign = if Text.startsWith(t, "+") { 1 } else { if Text.startsWith(t, "-") { 0 - 1 } else { 0 } };
+    let rest = Text.replace(Text.substring(t, 1, Text.length(t)), ":", "");
+    let h = Time.internal.fixedDigits(Text.substring(rest, 0, 2), 2)?;
+    let m = Time.internal.fixedDigits(Text.substring(rest, 2, Text.length(rest)), 2)?;
+    if sign == 0 || Text.length(rest) != 4 || h > 23 || m > 59 { None } else { Some(sign * (h * 3600 + m * 60)) }
+  }
+}
+
+/// An ISO 8601 / RFC 3339 time back into an instant: "2026-12-19T14:19:49Z",
+/// "2026-12-19T14:19:49.5+01:00", "2026-12-19 14:19Z", or a bare date
+/// ("2026-12-19", midnight UTC). A time without a zone is refused (None): it
+/// means a different instant in every zone; read it with Time.fromLocal.
+pub fn Time.parseIso(t: Text): Option<Instant> {
+  let sep = if Text.contains(t, "T") { "T" } else { if Text.contains(t, "t") { "t" } else { " " } };
+  let halves = Text.split(t, sep);
+  let date = Date.parse(Option.withDefault(List.get(halves, 0), ""))?;
+  if List.length(halves) == 1 { Some(Date.toInstant(date)) } else {
+    if List.length(halves) != 2 { None } else {
+      let rest = Option.withDefault(List.get(halves, 1), "");
+      // The zone starts at the first Z, + or - after the time of day.
+      let chars = Text.chars(rest);
+      let at = Option.withDefault(List.findIndex(chars, fn(c: Text) => c == "Z" || c == "z" || c == "+" || c == "-"), 0 - 1);
+      if at < 0 { None } else {
+        let clock = Text.substring(rest, 0, at);
+        let offset = Time.internal.parseOffset(Text.substring(rest, at, Text.length(rest)))?;
+        let hms = Text.split(clock, ":");
+        let h = Time.internal.fixedDigits(Option.withDefault(List.get(hms, 0), ""), 2)?;
+        let m = Time.internal.fixedDigits(Option.withDefault(List.get(hms, 1), ""), 2)?;
+        let secText = Option.withDefault(List.get(hms, 2), "00");
+        let sp = Text.split(secText, ".");
+        let s = Time.internal.fixedDigits(Option.withDefault(List.get(sp, 0), ""), 2)?;
+        let ms = if List.length(sp) == 2 { Time.internal.fractionMs(Option.withDefault(List.get(sp, 1), ""))? } else { 0 };
+        if List.length(hms) > 3 || List.length(hms) < 2 || List.length(sp) > 2 || h > 23 || m > 59 || s > 60 { None } else {
+          // A leap second (:60) reads as the next second's start, as most systems do.
+          Some(Time.fromMs(Date.toDays(date) * 86400000 + h * 3600000 + m * 60000 + s * 1000 + ms - offset * 1000))
+        }
+      }
+    }
+  }
+}
+
+/// "Sun, 20 Dec 2026 15:03:19 GMT", the form HTTP headers (Expires, Last-Modified) use.
+pub fn Time.http(i: Instant): Text {
+  let t = Time.atOffset(i, 0);
+  Weekday.short(Date.weekday(t.date)) ++ ", " ++ Time.internal.two(Date.day(t.date)) ++ " " ++ Date.internal.monthShort(Date.month(t.date)) ++ " "
+    ++ Date.internal.yearText(Date.year(t.date)) ++ " " ++ Time.internal.two(t.hour) ++ ":" ++ Time.internal.two(t.minute) ++ ":" ++ Time.internal.two(t.second) ++ " GMT"
+}
+
+// ---------- Zone ----------
+/// A zone is the offsets it has used, as data: a first offset, the changes after
+/// it (each an instant and the offset from then on), and optionally a yearly
+/// rule for after the last change, in the POSIX TZ form tzdata ends each zone
+/// with ("CET-1CEST,M3.5.0,M10.5.0/3"). This is the TZif file's content, so the
+/// tzdata library is one Zone.make per zone.
+doc Zone
+
+/// An offset in force: seconds east of UTC (Oslo in winter is 3600), its
+/// abbreviation ("CET") and whether it is daylight saving time.
+pub type Zone.Period = { offset: Int, abbr: Text, dst: Bool }
+
+/// From `at` on, `period` is in force.
+pub type Zone.Change = { at: Instant, period: Zone.Period }
+
+/// A yearly change day: the `week`th `weekday` (0 is Sunday) of `month`, where
+/// week 5 means the last one, at `seconds` after local midnight (POSIX Mm.w.d/time).
+pub type Zone.When = { month: Int, week: Int, weekday: Int, seconds: Int }
+
+/// A zone's yearly rule for after its last recorded change: the standard period, the daylight saving period if it has one, and the days they start.
+pub type Zone.Rule = { std: Zone.Period, dst: Option<Zone.Period>, start: Zone.When, end: Zone.When }
+
+/// A time zone as data: the offsets it has used and when each changed. Build one with [Zone.fixed] or [Zone.posix]; named zones ("Europe/Oslo") come from the shadowlang/tzdata library.
+pub opaque type Zone = { name: Text, first: Zone.Period, changes: List<Zone.Change>, rule: Option<Zone.Rule> } for Zone.internal.build, Zone.name, Zone.first, Zone.changes, Zone.rule
+
+fn Zone.internal.build(name: Text, first: Zone.Period, changes: List<Zone.Change>, rule: Option<Zone.Rule>): Zone {
+  Zone { name: name, first: first, changes: changes, rule: rule }
+}
+
+/// The zone's name, such as "Europe/Oslo" or "UTC".
+pub fn Zone.name(z: Zone): Text { z.name }
+
+/// The period in force before the zone's first change.
+pub fn Zone.first(z: Zone): Zone.Period { z.first }
+
+/// The zone's recorded changes, oldest first.
+pub fn Zone.changes(z: Zone): List<Zone.Change> { z.changes }
+
+/// The zone's yearly rule for after its last change, if it has one.
+pub fn Zone.rule(z: Zone): Option<Zone.Rule> { z.rule }
+
+/// UTC: offset 0 all year.
+///
+/// ```
+/// Zone.name(Zone.utc()) == "UTC"
+/// ```
+pub fn Zone.utc(): Zone { Zone.fixed("UTC", 0) }
+
+/// The same offset all year: Zone.fixed("UTC+5:30", 19800).
+pub fn Zone.fixed(name: Text, offsetSeconds: Int): Zone {
+  Zone.internal.build(name, Zone.Period { offset: offsetSeconds, abbr: name, dst: false }, [], None)
+}
+
+/// A zone from its history: the period in force before the first change, the
+/// changes (oldest first), and the POSIX TZ rule for after the last one ("" for
+/// none). None if the changes are out of order or the rule doesn't read.
+pub fn Zone.make(name: Text, first: Zone.Period, changes: List<Zone.Change>, posix: Text): Option<Zone> {
+  let ordered = List.all(List.zip(changes, List.drop(changes, 1)), fn(p: Pair<Zone.Change, Zone.Change>) => Time.isBefore(p.first.at, p.second.at));
+  if !ordered { None } else {
+    if posix == "" { Some(Zone.internal.build(name, first, changes, None)) } else {
+      Option.map(Zone.internal.readRule(posix), fn(r: Zone.Rule) => Zone.internal.build(name, first, changes, Some(r)))
+    }
+  }
+}
+
+/// A zone from a POSIX TZ rule alone: Zone.posix("Europe/Oslo", "CET-1CEST,M3.5.0,M10.5.0/3").
+pub fn Zone.posix(name: Text, tz: Text): Option<Zone> {
+  Option.map(Zone.internal.readRule(tz), fn(r: Zone.Rule) => Zone.internal.build(name, r.std, [], Some(r)))
+}
+
+// The leading characters of `t` that `keep` says yes to, and the rest.
+fn Zone.internal.span(t: Text, keep: fn(Text) -> Bool): Pair<Text, Text> {
+  let chars = Text.chars(t);
+  let n = Option.withDefault(List.findIndex(chars, fn(c: Text) => !keep(c)), List.length(chars));
+  Pair { first: Text.join(List.take(chars, n), ""), second: Text.join(List.drop(chars, n), "") }
+}
+
+fn Zone.internal.isLetter(c: Text): Bool { Text.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", c) && c != "" }
+
+// An abbreviation: three or more letters, or anything in <..> ("<+0530>").
+fn Zone.internal.readAbbr(t: Text): Option<Pair<Text, Text>> {
+  if Text.startsWith(t, "<") {
+    let parts = Text.split(Text.substring(t, 1, Text.length(t)), ">");
+    match List.get(parts, 0) {
+      Some(a) => if List.length(parts) < 2 || a == "" { None } else { Some(Pair { first: a, second: Text.join(List.drop(parts, 1), ">") }) },
+      None => None,
+    }
+  } else {
+    let s = Zone.internal.span(t, Zone.internal.isLetter);
+    if Text.length(s.first) >= 3 { Some(s) } else { None }
+  }
+}
+
+// [+-]hh[:mm[:ss]] as seconds, and the rest. Hours up to 167, as the TZ
+// rule times may go past a day.
+fn Zone.internal.readHms(t: Text): Option<Pair<Int, Text>> {
+  let sign = if Text.startsWith(t, "-") { 0 - 1 } else { 1 };
+  let body = if Text.startsWith(t, "-") || Text.startsWith(t, "+") { Text.substring(t, 1, Text.length(t)) } else { t };
+  let s = Zone.internal.span(body, fn(c: Text) => Text.contains("0123456789:", c) && c != "");
+  let parts = Text.split(s.first, ":");
+  let nums = List.filterMap(parts, fn(p: Text) => if Time.internal.digitsOnly(p) && Text.length(p) <= 3 { Text.toInt(p) } else { None });
+  if s.first == "" || List.length(nums) != List.length(parts) || List.length(parts) > 3 { None } else {
+    let h = Option.withDefault(List.get(nums, 0), 0);
+    let m = Option.withDefault(List.get(nums, 1), 0);
+    let sec = Option.withDefault(List.get(nums, 2), 0);
+    if h > 167 || m > 59 || sec > 59 { None } else { Some(Pair { first: sign * (h * 3600 + m * 60 + sec), second: s.second }) }
+  }
+}
+
+// Mm.w.d[/time], the only rule form tzdata writes today.
+fn Zone.internal.readWhen(t: Text): Option<Pair<Zone.When, Text>> {
+  if !Text.startsWith(t, "M") { None } else {
+    let s = Zone.internal.span(Text.substring(t, 1, Text.length(t)), fn(c: Text) => Text.contains("0123456789.", c) && c != "");
+    let nums = List.filterMap(Text.split(s.first, "."), Text.toInt);
+    let month = Option.withDefault(List.get(nums, 0), 0);
+    let week = Option.withDefault(List.get(nums, 1), 0);
+    let weekday = Option.withDefault(List.get(nums, 2), 0 - 1);
+    if List.length(nums) != 3 || month < 1 || month > 12 || week < 1 || week > 5 || weekday < 0 || weekday > 6 { None } else {
+      let timed = if Text.startsWith(s.second, "/") { Zone.internal.readHms(Text.substring(s.second, 1, Text.length(s.second))) } else { Some(Pair { first: 7200, second: s.second }) };
+      Option.map(timed, fn(p: Pair<Int, Text>) => Pair { first: Zone.When { month: month, week: week, weekday: weekday, seconds: p.first }, second: p.second })
+    }
+  }
+}
+
+// A POSIX TZ string: std abbreviation and offset (hours west of UTC, so CET is
+// "-1"), then optionally the DST abbreviation, its offset (one hour more than
+// std when left out) and the two change days.
+fn Zone.internal.readRule(tz: Text): Option<Zone.Rule> {
+  let a = Zone.internal.readAbbr(tz)?;
+  let o = Zone.internal.readHms(a.second)?;
+  let std = Zone.Period { offset: 0 - o.first, abbr: a.first, dst: false };
+  if o.second == "" {
+    Some(Zone.Rule { std: std, dst: None, start: Zone.When { month: 1, week: 1, weekday: 0, seconds: 0 }, end: Zone.When { month: 1, week: 1, weekday: 0, seconds: 0 } })
+  } else {
+    let d = Zone.internal.readAbbr(o.second)?;
+    let dOff = if Text.startsWith(d.second, ",") { Some(Pair { first: 0 - (std.offset + 3600), second: d.second }) } else { Zone.internal.readHms(d.second) };
+    let doff = dOff?;
+    if !Text.startsWith(doff.second, ",") { None } else {
+      let start = Zone.internal.readWhen(Text.substring(doff.second, 1, Text.length(doff.second)))?;
+      if !Text.startsWith(start.second, ",") { None } else {
+        let end = Zone.internal.readWhen(Text.substring(start.second, 1, Text.length(start.second)))?;
+        if end.second != "" { None } else {
+          Some(Zone.Rule { std: std, dst: Some(Zone.Period { offset: 0 - doff.first, abbr: d.first, dst: true }), start: start.first, end: end.first })
+        }
+      }
+    }
+  }
+}
+
+// The day of the month a rule picks in `year`.
+fn Zone.internal.dayOf(year: Int, w: Zone.When): Int {
+  let firstWeekday = Time.internal.floorMod(Option.withDefault(Option.map(Date.of(year, w.month, 1), Date.toDays), 0) + 4, 7);
+  let first = 1 + Time.internal.floorMod(w.weekday - firstWeekday, 7);
+  let wanted = first + (w.week - 1) * 7;
+  let last = Date.daysInMonth(year, w.month);
+  if wanted > last { wanted - 7 * ((wanted - last + 6) / 7) } else { wanted }
+}
+
+// The instant a rule's change happens in `year`, read with the offset in force before it.
+fn Zone.internal.changeAt(year: Int, w: Zone.When, before: Int): Int {
+  (Date.toDays(Date.internal.make(year, w.month, Zone.internal.dayOf(year, w))) * 86400 + w.seconds - before) * 1000
+}
+
+fn Zone.internal.ruleAt(r: Zone.Rule, ms: Int): Zone.Period {
+  match r.dst {
+    None => r.std,
+    Some(dst) => {
+      let year = Date.year(Date.fromDays(Time.internal.floorDiv(ms + r.std.offset * 1000, 86400000)));
+      let start = Zone.internal.changeAt(year, r.start, r.std.offset);
+      let end = Zone.internal.changeAt(year, r.end, dst.offset);
+      let inDst = if start < end { ms >= start && ms < end } else { !(ms >= end && ms < start) };
+      if inDst { dst } else { r.std }
+    },
+  }
+}
+
+// The index of the last change at or before `ms` in changes[lo..hi), by halving.
+fn Zone.internal.search(changes: List<Zone.Change>, ms: Int, lo: Int, hi: Int): Int {
+  if hi - lo <= 1 { lo } else {
+    let mid = (lo + hi) / 2;
+    let atMid = Option.withDefault(Option.map(List.get(changes, mid), fn(c: Zone.Change) => Time.toMs(c.at)), 0);
+    if atMid <= ms { Zone.internal.search(changes, ms, mid, hi) } else { Zone.internal.search(changes, ms, lo, mid) }
+  }
+}
+
+/// The offset, abbreviation and DST flag in force at an instant.
+pub fn Zone.periodAt(z: Zone, i: Instant): Zone.Period {
+  let ms = Time.toMs(i);
+  let changes = Zone.changes(z);
+  let n = List.length(changes);
+  let firstAt = Option.withDefault(Option.map(List.first(changes), fn(c: Zone.Change) => Time.toMs(c.at)), 0);
+  if n == 0 || ms < firstAt {
+    if n == 0 { Option.withDefault(Option.map(Zone.rule(z), fn(r: Zone.Rule) => Zone.internal.ruleAt(r, ms)), Zone.first(z)) } else { Zone.first(z) }
+  } else {
+    let k = Zone.internal.search(changes, ms, 0, n);
+    match Zone.rule(z) {
+      Some(r) => if k == n - 1 { Zone.internal.ruleAt(r, ms) } else { Option.withDefault(Option.map(List.get(changes, k), fn(c: Zone.Change) => c.period), Zone.first(z)) },
+      None => Option.withDefault(Option.map(List.get(changes, k), fn(c: Zone.Change) => c.period), Zone.first(z)),
+    }
+  }
+}
+
+/// Seconds east of UTC at an instant: 3600 for Oslo in winter, 7200 in summer.
+pub fn Zone.offsetAt(z: Zone, i: Instant): Int { Zone.periodAt(z, i).offset }
+
+/// The zone's abbreviation (such as "CET") at an instant.
+pub fn Zone.abbrAt(z: Zone, i: Instant): Text { Zone.periodAt(z, i).abbr }
+
+/// Whether daylight saving time is in force in the zone at an instant.
+pub fn Zone.isDst(z: Zone, i: Instant): Bool { Zone.periodAt(z, i).dst }
+
+/// The wall clock in a zone at an instant.
+pub fn Time.inZone(i: Instant, z: Zone): DateTime { Time.atOffset(i, Zone.offsetAt(z, i)) }
+
+/// "2026-07-01T14:00:00.000+02:00": ISO 8601 with the zone's offset at that instant.
+pub fn Time.isoIn(i: Instant, z: Zone): Text { Time.isoAt(i, Zone.offsetAt(z, i)) }
+
+/// The instant a wall-clock reading in a zone means. Where the clock went back
+/// and the reading happened twice, the earlier; where it jumped forward and the
+/// reading never happened, the reading as if the jump hadn't (02:30 on the
+/// spring-forward night is 03:30). This is what JavaScript's Temporal calls "compatible".
+pub fn Time.fromLocal(t: DateTime, z: Zone): Instant {
+  let local = DateTime.toLocalMs(t);
+  let before = Zone.offsetAt(z, Time.fromMs(local - 86400000));
+  let after = Zone.offsetAt(z, Time.fromMs(local + 86400000));
+  let a = local - before * 1000;
+  let b = local - after * 1000;
+  let aOk = Zone.offsetAt(z, Time.fromMs(a)) == before;
+  let bOk = Zone.offsetAt(z, Time.fromMs(b)) == after;
+  Time.fromMs(if aOk && bOk { Int.min(a, b) } else { if bOk { b } else { a } })
+}
+
+// ---------- reading from JSON and tables ----------
+// Json.from writes these as their fields ({"ms": ...}); they also read from
+// the forms APIs send: an instant from ISO text or milliseconds, a date from
+// "2026-12-20", a duration from milliseconds, a Dec from a number or text.
+
+fn Time.internal.jsonMs(j: Json): Option<Int> {
+  match Json.int(j) {
+    Some(n) => Some(n),
+    None => Option.andThen(Json.get(j, "ms"), Json.int),
+  }
+}
+
+impl Decode<Instant> {
+  fn decode(j: Json): Result<Instant, Text> {
+    match Option.orElse(Option.andThen(Json.text(j), Time.parseIso), Option.map(Time.internal.jsonMs(j), Time.fromMs)) {
+      Some(i) => Ok(i),
+      None => Err("expected an ISO 8601 time or milliseconds since 1970"),
+    }
+  }
+}
+
+impl Decode<Duration> {
+  fn decode(j: Json): Result<Duration, Text> {
+    match Time.internal.jsonMs(j) {
+      Some(n) => Ok(Duration.ms(n)),
+      None => Err("expected a duration in milliseconds"),
+    }
+  }
+}
+
+impl Decode<Date> {
+  fn decode(j: Json): Result<Date, Text> {
+    let fields = Option.andThen(Option.andThen(Json.get(j, "year"), Json.int), fn(y: Int) =>
+      Option.andThen(Option.andThen(Json.get(j, "month"), Json.int), fn(m: Int) =>
+        Option.andThen(Option.andThen(Json.get(j, "day"), Json.int), fn(d: Int) => Date.of(y, m, d))));
+    match Option.orElse(Option.andThen(Json.text(j), Date.parse), fields) {
+      Some(d) => Ok(d),
+      None => Err("expected a date such as 2026-12-20"),
+    }
+  }
+}
+
+impl Decode<Dec> {
+  fn decode(j: Json): Result<Dec, Text> {
+    let fields = Option.andThen(Option.andThen(Json.get(j, "units"), Json.int), fn(u: Int) =>
+      Option.map(Option.andThen(Json.get(j, "places"), Json.int), fn(p: Int) => Dec.of(u, p)));
+    match Option.orElse(Dec.fromJson(j), fields) {
+      Some(d) => Ok(d),
+      None => Err("expected a decimal number such as 9.99"),
+    }
+  }
+}
+
+impl ToText<Instant> {
+  fn toText(i: Instant): Text { Time.iso(i) }
+}
+
+impl ToText<Date> {
+  fn toText(d: Date): Text { Date.iso(d) }
+}
+
+impl ToText<Duration> {
+  fn toText(d: Duration): Text { Duration.toText(d) }
+}
+
+test instantsWork {
+  List.all([
+    Time.iso(Time.fromMs(0)) == "1970-01-01T00:00:00.000Z" && Time.iso(Time.fromMs(1797689989000)) == "2026-12-19T14:19:49.000Z",
+    Time.iso(Time.fromMs(951782400123)) == "2000-02-29T00:00:00.123Z" && Time.iso(Time.fromMs(0 - 1)) == "1969-12-31T23:59:59.999Z",
+    Time.toSeconds(Time.fromMs(0 - 1)) == 0 - 1,
+    Time.add(Time.epoch(), Duration.days(1)) == Time.fromMs(86400000) && Time.between(Time.fromMs(5000), Time.fromMs(2000)) == Duration.seconds(0 - 3),
+    Time.http(Time.fromMs(1797689989000)) == "Sat, 19 Dec 2026 14:19:49 GMT" && "${Time.fromSeconds(60)}" == "1970-01-01T00:01:00.000Z",
+  ], fn(ok: Bool) => ok)
+}
+
+test isoTimesParse {
+  List.all([
+    Time.parseIso("2026-12-19T14:19:49.000Z") == Some(Time.fromMs(1797689989000)) && Time.parseIso("2026-12-19T15:19:49+01:00") == Some(Time.fromMs(1797689989000)),
+    Time.parseIso("2026-12-19t09:19:49-0500") == Some(Time.fromMs(1797689989000)) && Time.parseIso("2026-12-19 14:19:49.5Z") == Some(Time.fromMs(1797689989500)),
+    Time.parseIso("2026-12-19T14:19Z") == Some(Time.fromMs(1797689940000)) && Time.parseIso("2000-02-29") == Some(Time.fromMs(951782400000)),
+    Time.parseIso("2026-12-19T14:19:49.123456Z") == Some(Time.fromMs(1797689989123)),
+    Time.parseIso("2026-12-19T14:19:49") == None && Time.parseIso("2026-02-30T00:00:00Z") == None && Time.parseIso("2026-12-19T24:00:00Z") == None,
+    Time.parseIso("yesterday") == None && Time.parseIso("2026-1-9") == None && Time.parseIso("2026-12-19T14:19:49+1") == None,
+  ], fn(ok: Bool) => ok)
+}
+
+test datesWork {
+  List.all([
+    Date.of(2026, 2, 29) == None && Option.map(Date.of(2024, 2, 29), Date.iso) == Some("2024-02-29"),
+    Option.map(Date.parse("2026-12-20"), Date.weekday) == Some(Sunday) && Option.map(Date.parse("1970-01-01"), Date.weekday) == Some(Thursday),
+    Option.map(Date.parse("1969-12-31"), fn(d: Date) => Weekday.number(Date.weekday(d))) == Some(3),
+    Option.map(Date.parse("2026-01-31"), fn(d: Date) => Date.iso(Date.addMonths(d, 1))) == Some("2026-02-28"),
+    Option.map(Date.parse("2024-02-29"), fn(d: Date) => Date.iso(Date.addYears(d, 1))) == Some("2025-02-28"),
+    Option.map(Date.parse("2026-03-01"), fn(d: Date) => Date.iso(Date.addDays(d, 0 - 1))) == Some("2026-02-28"),
+    Option.map(Date.parse("0001-01-01"), Date.toDays) == Some(0 - 719162) && Date.iso(Date.fromDays(0 - 719162)) == "0001-01-01",
+    Date.iso(Time.date(Time.fromMs(0 - 1))) == "1969-12-31" && Date.parse("2026-13-01") == None,
+    Duration.toText(Duration.add(Duration.days(1), Duration.minutes(125))) == "1d 2h 5m" && Duration.toText(Duration.ms(1500)) == "1.5s",
+    Duration.toText(Duration.ms(250)) == "250ms" && Duration.toText(Duration.zero()) == "0s" && Duration.toText(Duration.minutes(0 - 3)) == "-3m",
+    Duration.toText(Duration.ms(61001)) == "1m 1.001s",
+  ], fn(ok: Bool) => ok)
+}
+
+test zonesWork {
+  let oslo = Option.withDefault(Zone.posix("Europe/Oslo", "CET-1CEST,M3.5.0,M10.5.0/3"), Zone.utc());
+  let ny = Option.withDefault(Zone.posix("America/New_York", "EST5EDT,M3.2.0,M11.1.0"), Zone.utc());
+  let sydney = Option.withDefault(Zone.posix("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"), Zone.utc());
+  let at = fn(t: Text) => Option.withDefault(Time.parseIso(t), Time.epoch());
+  List.all([
+    Zone.offsetAt(oslo, at("2026-01-15T12:00:00Z")) == 3600 && Zone.offsetAt(oslo, at("2026-07-01T12:00:00Z")) == 7200,
+    Zone.abbrAt(oslo, at("2026-07-01T12:00:00Z")) == "CEST" && Zone.isDst(oslo, at("2026-07-01T12:00:00Z")),
+    // Oslo springs forward at 01:00 UTC on the last Sunday of March (2026-03-29) and falls back at 01:00 UTC on 2026-10-25.
+    Zone.offsetAt(oslo, at("2026-03-29T00:59:59Z")) == 3600 && Zone.offsetAt(oslo, at("2026-03-29T01:00:00Z")) == 7200,
+    Zone.offsetAt(oslo, at("2026-10-25T00:59:59Z")) == 7200 && Zone.offsetAt(oslo, at("2026-10-25T01:00:00Z")) == 3600,
+    Zone.offsetAt(ny, at("2026-03-08T06:59:59Z")) == 0 - 18000 && Zone.offsetAt(ny, at("2026-03-08T07:00:00Z")) == 0 - 14400,
+    Zone.offsetAt(ny, at("2026-11-01T05:59:59Z")) == 0 - 14400 && Zone.offsetAt(ny, at("2026-11-01T06:00:00Z")) == 0 - 18000,
+    Zone.offsetAt(sydney, at("2026-01-15T00:00:00Z")) == 39600 && Zone.offsetAt(sydney, at("2026-06-15T00:00:00Z")) == 36000,
+    Zone.offsetAt(sydney, at("2026-04-04T15:59:59Z")) == 39600 && Zone.offsetAt(sydney, at("2026-04-04T16:00:00Z")) == 36000,
+    Zone.offsetAt(sydney, at("2026-10-03T15:59:59Z")) == 36000 && Zone.offsetAt(sydney, at("2026-10-03T16:00:00Z")) == 39600,
+    Time.isoIn(at("2026-07-01T12:00:00Z"), oslo) == "2026-07-01T14:00:00.000+02:00",
+    Time.isoIn(at("2026-07-01T12:00:00Z"), Zone.fixed("IST", 19800)) == "2026-07-01T17:30:00.000+05:30",
+    Zone.posix("x", "CET") == None && Zone.posix("x", "CET-1CEST,J60,J300") == None && Option.isSome(Zone.posix("x", "<+0330>-3:30")),
+  ], fn(ok: Bool) => ok)
+}
+
+test localTimesResolve {
+  let oslo = Option.withDefault(Zone.posix("Europe/Oslo", "CET-1CEST,M3.5.0,M10.5.0/3"), Zone.utc());
+  let day = fn(t: Text) => Option.withDefault(Date.parse(t), Date.fromDays(0));
+  let local = fn(d: Text, h: Int, m: Int) => Time.iso(Time.fromLocal(DateTime.of(day(d), h, m, 0), oslo));
+  List.all([
+    local("2026-07-01", 14, 0) == "2026-07-01T12:00:00.000Z" && local("2026-01-01", 0, 0) == "2025-12-31T23:00:00.000Z",
+    // 02:30 never happened on 2026-03-29 in Oslo: read as 03:30.
+    local("2026-03-29", 2, 30) == "2026-03-29T01:30:00.000Z",
+    // 02:30 happened twice on 2026-10-25: the earlier one, in summer time.
+    local("2026-10-25", 2, 30) == "2026-10-25T00:30:00.000Z",
+    DateTime.iso(Time.inZone(Time.fromMs(1797689989000), oslo)) == "2026-12-19T15:19:49",
+  ], fn(ok: Bool) => ok)
+}
+
+test zonesFromHistory {
+  // Two changes, then a rule: the shape tzdata releases take.
+  let lmt = Zone.Period { offset: 2580, abbr: "LMT", dst: false };
+  let cet = Zone.Period { offset: 3600, abbr: "CET", dst: false };
+  let z = Zone.make("Test/Zone", lmt, [Zone.Change { at: Time.fromMs(0 - 2366755200000), period: cet }, Zone.Change { at: Time.fromMs(0), period: cet }], "CET-1CEST,M3.5.0,M10.5.0/3");
+  let bad = Zone.make("Bad/Zone", lmt, [Zone.Change { at: Time.fromMs(10), period: cet }, Zone.Change { at: Time.fromMs(5), period: cet }], "");
+  Option.map(z, fn(zz: Zone) => [Zone.offsetAt(zz, Time.fromMs(0 - 3000000000000)), Zone.offsetAt(zz, Time.fromMs(0 - 1000)), Zone.offsetAt(zz, Option.withDefault(Time.parseIso("2026-07-01T00:00:00Z"), Time.epoch()))])
+    == Some([2580, 3600, 7200]) && bad == None
+}
+
+test timesDecode {
+  let day: Result<Date, HttpError> = Json.decode(Json.from("2026-12-20"));
+  let roundTrip: Result<Date, HttpError> = Json.decode(Json.from(Option.withDefault(Date.of(2026, 1, 2), Date.fromDays(0))));
+  let badDay: Result<Date, HttpError> = Json.decode(Json.from("2026-02-30"));
+  let instants: List<Result<Instant, HttpError>> = [Json.decode(Json.from("2026-12-19T14:19:49Z")), Json.decode(Json.from(Time.fromMs(5))), Json.decode(Json.from(5))];
+  let durations: List<Result<Duration, HttpError>> = [Json.decode(Json.from(1500)), Json.decode(Json.from(Duration.ms(1500)))];
+  let decs: List<Result<Dec, HttpError>> = [Json.decode(Json.from(Dec.of(999, 2))), Json.decode(Json.from("9.99")), Json.decode(Json.parse("9.99") |> Option.withDefault(Json.from(0)))];
+  List.all([
+    List.map(instants, Result.toOption) == [Some(Time.fromMs(1797689989000)), Some(Time.fromMs(5)), Some(Time.fromMs(5))],
+    List.map(durations, Result.toOption) == [Some(Duration.ms(1500)), Some(Duration.ms(1500))],
+    Result.toOption(day) == Date.parse("2026-12-20") && Result.toOption(roundTrip) == Date.of(2026, 1, 2) && !Result.isOk(badDay),
+    List.map(decs, Result.toOption) == [Some(Dec.of(999, 2)), Some(Dec.of(999, 2)), Some(Dec.of(999, 2))],
+  ], fn(ok: Bool) => ok)
+}

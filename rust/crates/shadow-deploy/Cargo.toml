@@ -1,0 +1,40 @@
+[package]
+name = "shadow-deploy"
+description = "Shadowlang deploys: keys, SSHSIG and passkey checks, the trust log, Hub signatures, environments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-lang.workspace = true
+shadow-codebase.workspace = true
+shadow-runtime.workspace = true
+shadow-webauthn.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+rsa = { version = "0.9", features = ["sha2"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+indexmap = { workspace = true, features = ["serde"] }
+regex = "1"
+# Secrets sealed to an environment (secrets.rs): the post-quantum hybrid KEM X-Wing
+# (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem), HKDF-SHA256 and AES-256-GCM.
+x-wing = { version = "0.1", features = ["getrandom", "zeroize"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+hmac.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio.workspace = true

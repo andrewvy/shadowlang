@@ -1,0 +1,17 @@
+// Shadowlang workbench · branch main
+// pulled in: greet, api.hello
+// Save to patch only the definitions you changed. Each //@ line records the version you started from; keep it.
+
+//@ greeting sh1_3bd93705e5b3f715f156ede13fe72a0c
+fn greeting(name: Text): Text {
+  // a comment is not a change
+  "Hi, " ++ name ++ "!"
+}
+
+//@ api.hello sh1_f95061a60127f8d313915cf5e74dbf03
+fn api.hello(name: Text): Text {
+  greeting(name)
+}
+
+//@ greetTwice sh1_85ed72ea67eba02db1d391f1927ecbd2
+fn greetTwice(n: Text): Text { greeting(n) ++ " " ++ greeting(n) }

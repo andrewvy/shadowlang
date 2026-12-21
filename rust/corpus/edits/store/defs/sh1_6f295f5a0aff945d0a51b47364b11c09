@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[{"t":"Text"}],"ret":{"t":"Response"},"eff":[]},"body":{"k":"lam","params":[{"n":"sha","t":{"t":"Text"}}],"body":{"k":"call","f":{"k":"builtin","name":"Response.file"},"args":[{"k":"local","i":0},{"k":"lit","v":"image/png"}]}}}}

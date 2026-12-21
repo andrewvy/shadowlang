@@ -1,0 +1,939 @@
+{
+ "payloads": [
+  {
+   "a": 1,
+   "b": [
+    true,
+    null,
+    "é"
+   ]
+  },
+  "text",
+  {
+   "env": "prod",
+   "seq": 3,
+   "nested": {
+    "z": 1,
+    "a": 2
+   }
+  },
+  [],
+  {
+   "emoji": "😀",
+   "n": 1.5e-7
+  }
+ ],
+ "softKeys": [
+  {
+   "principal": "agent:ci",
+   "pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIK4JOag+oBS1L72hYctIkIy5ali+dWzodSlKKfhDmKaW\n-----END PRIVATE KEY-----\n",
+   "keyId": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+   "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17",
+   "sigs": [
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECGiwBJTsmt21TTBhe6FFt83ywbI/5VTTt/o+r1TxlXWE04AhHbbDEMfaxUBWhDOzJCnv4vIMfNWcL2hBSdSmwE",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQBV/wt23rZ7quDBw0CMRuwD1OPAATkFIsxQJHmltjGyKs7AISu3ND/Gsw5UMNTMhSg6etSdrPXaTSxXj6avl1gg=",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEC63cgGgqHxHMJZ7qmusOQ6Y7lnsJeE+V1g4Adnv9rXyXlMYcSIbbxQSOk3O9wDKMkErIWdw5Gg0/2jgi6LxFkO",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQOo26JUIwA4R9OxwIPHZjh+l/9EEKfvFndZhAGgXKpCQ8OywD+SY7B3CccBypJB2UiWNf1njPMFEkLFCdP0CYgk=",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECDuYmFCzhQ/d6yMY3P9b//5pIWkeIZy2KaWp1cBgU1vY9ObfwT5vrnvD2/PRgM7vcb4gEBTKD3G7KgQe4t6FAM"
+   ]
+  },
+  {
+   "principal": "human:dev.one",
+   "pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIBnbKONNQxSN7USYnOh342PpCtOfEd81E/mouQpzE2yH\n-----END PRIVATE KEY-----\n",
+   "keyId": "SHA256:3rcLp4D0lg7WJtUFWhPhDoLlXg+Xd8NYnoFesHsyvBY",
+   "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILK5h/FwNgkdkvB/mt+jL7WiLmsgNpqmKqk6tbDnuyeu",
+   "sigs": [
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECd+YsT2bg0acboIC+/cFmYgda/QX7bJgfgU5/+Cn0cSw3598MyQx7uQPiEMLFq5rhKwjX9dSMkDS1aj8gLob8B",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQCgMVPBtFwhplmStDWY1FerHUiDQDjv7YOkQUoL5s/eXSpuG+FLC/oZYlzwzMUEo6H/oTSIz+h5KrM1G914bwwI=",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDLOE6jOz+Ibmjr+E6in3yPro7fK0I2dvZkr1JxtM7j8/X+1QxdrH2hqYVMKTXJDYdZGXqgxl4tEJV3vce2dscA",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQObKvuyHDSEHPOWlMwkaLOk0v1f7e0WUh9xpeOqYr0ER3L1ywO5QqUP6llAn+geiRWN+asolzTCNVxJS9PG90QM=",
+    "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEC6b3eh6VMmFdBdaEkLANtK5PP6b/15lqjkjhfdnYjXKIan8KsnesQLtmiQui63GB53QM5JT/BjqUJfvECySO4J"
+   ]
+  }
+ ],
+ "published": {
+  "keys/3rcLp4D0lg7WJtUFWhPhDoLlXg-Xd8NYnoFesHsyvBY.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILK5h/FwNgkdkvB/mt+jL7WiLmsgNpqmKqk6tbDnuyeu\n",
+  "keys/5i0gnHpi41O1qG4JkbawL_Sf_vO2ich-Wf52CEvMJPc.pub": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\n"
+ },
+ "sshsig": [
+  {
+   "name": "sk ed25519",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/ncL14ekEvGe+N+WXLj68AAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAJyv5dBnqd5Sqz2bGiW4AasAlzMJr3axeB1cr3F7qYtld5rEd3gJzxGIEFEcvFt6t\n3uNfV8rSJFjEn0RkTLqsAQUAAAAB\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": true,
+    "verified": true,
+    "counter": 1,
+    "keyId": "SHA256:lzg1FTiIVa3TFzxi4dW7hwA8HTMX5VZ2nz8RYz4XB4I"
+   }
+  },
+  {
+   "name": "sk ecdsa",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\nAAAAhuaXN0cDI1NgAAAEEEP3Li0JUlgcbYzrrJQKZTfqrtSbr/B7rfCMcHeMxT/nIKfsBv\nt2cYG/0+NiesZuAJpOxP6VW09w7CrhkyRlrGBwAAAARzc2g6AAAAEnNoYWRvd2xhbmctYX\nBwcm92ZQAAAAAAAAAGc2hhNTEyAAAAeAAAACJzay1lY2RzYS1zaGEyLW5pc3RwMjU2QG9w\nZW5zc2guY29tAAAASQAAACEAnbmRyv32I9BeQpTkmMRDHg0QLMHvz9rDbTTQ2vUaFg4AAA\nAgVE5DggmnB8gQuzEEO1VbPMRdbh6x/jroydcbEYHYmyAFAAAAAQ==\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBD9y4tCVJYHG2M66yUCmU36q7Um6/we63wjHB3jMU/5yCn7Ab7dnGBv9PjYnrGbgCaTsT+lVtPcOwq4ZMkZaxgcAAAAEc3NoOg==",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": true,
+    "verified": true,
+    "counter": 1,
+    "keyId": "SHA256:5C0WILuZt2dQPFSf8wW+hsgk0kTfJ6+akOzWCE49Mnc"
+   }
+  },
+  {
+   "name": "software",
+   "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNO3jejfAX/l95oQxSnrKN/2BxM0a5ZpWGfKIxxuI/xYhktkhrcL5xIztiCrRnM8/63+n809fsbGLiMAJfx6cwM=",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc"
+   }
+  },
+  {
+   "name": "software, no pin",
+   "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNO3jejfAX/l95oQxSnrKN/2BxM0a5ZpWGfKIxxuI/xYhktkhrcL5xIztiCrRnM8/63+n809fsbGLiMAJfx6cwM=",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc"
+   }
+  },
+  {
+   "name": "ecdsa",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE\nEESh9Rqp82wYWvCoMtwtkGXFO+zqozCdknhQEOyQH0X5WUoQMJ1P6kQXilmu2OWYAg4nkz\nJYSZ3DCZN/0qCOj0LwAAABJzaGFkb3dsYW5nLWFwcHJvdmUAAAAAAAAABnNoYTUxMgAAAG\nQAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAEkAAAAgHGs3S7XyZpGHPWgCHvI+1cpn2tF8\njYAgWbDgwfTuJ9IAAAAhAKc0R1mcnmI41wqgm3MnluQ/OIyXJwMkwVfLTvLWjk3V\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEofUaqfNsGFrwqDLcLZBlxTvs6qMwnZJ4UBDskB9F+VlKEDCdT+pEF4pZrtjlmAIOJ5MyWEmdwwmTf9Kgjo9C8=",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": "SHA256:8Ib5vx2MmTEoDMGDLadPqW+UiR9f2RlROBPmiBVnPF8"
+   }
+  },
+  {
+   "name": "ecdsa sha256",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE\nEESh9Rqp82wYWvCoMtwtkGXFO+zqozCdknhQEOyQH0X5WUoQMJ1P6kQXilmu2OWYAg4nkz\nJYSZ3DCZN/0qCOj0LwAAABJzaGFkb3dsYW5nLWFwcHJvdmUAAAAAAAAABnNoYTI1NgAAAG\nUAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAEoAAAAhAN6qvjTiWvBvh1vXMPYxozuN4nmr\nVs/FI0xJsUUZhujiAAAAIQCYma9pl4cjw5to64oF7FwFx3ENA7DfgHuceBv/u/PScA==\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEofUaqfNsGFrwqDLcLZBlxTvs6qMwnZJ4UBDskB9F+VlKEDCdT+pEF4pZrtjlmAIOJ5MyWEmdwwmTf9Kgjo9C8=",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": "SHA256:8Ib5vx2MmTEoDMGDLadPqW+UiR9f2RlROBPmiBVnPF8"
+   }
+  },
+  {
+   "name": "wrong namespace",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/ncL14ekEvGe+N+WXLj68AAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\nAAQMfqbwbm/k6vBhfYUj+CPXF3e6PpVCTpP+idwnORjQBAF2Qt950FybrC3+xhPN+kLT/4\nMVDE2e+KDEUE0xd6EAQFAAAAAg==\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": false,
+    "error": "signature is for namespace 'shadowlang-trust', not 'shadowlang-approve'",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  },
+  {
+   "name": "other message",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/ncL14ekEvGe+N+WXLj68AAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAJ2Miro0rtHLjB2a3qdWC8Davh6Dl7kSx671jR5QAKm6lwilXXeejbDILBL34E3v9\nPxSc/7hMPucke8Zm0dDODgUAAAAD\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoiZGV2In0=",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": false,
+    "error": "bad signature",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  },
+  {
+   "name": "other key",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\nAAAAhuaXN0cDI1NgAAAEEEP3Li0JUlgcbYzrrJQKZTfqrtSbr/B7rfCMcHeMxT/nIKfsBv\nt2cYG/0+NiesZuAJpOxP6VW09w7CrhkyRlrGBwAAAARzc2g6AAAAEnNoYWRvd2xhbmctYX\nBwcm92ZQAAAAAAAAAGc2hhNTEyAAAAeAAAACJzay1lY2RzYS1zaGEyLW5pc3RwMjU2QG9w\nZW5zc2guY29tAAAASQAAACBbOJdRaGGPJfTANPoprL+SGLuOwdbf4mjQmQOGJN++lAAAAC\nEAorqmpf6A3EzAN+VxECiyulZ5UT08TIPDYtITtPRaUl8FAAAAAg==\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": false,
+    "error": "signed by a different key",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  },
+  {
+   "name": "no touch",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/ncL14ekEvGe+N+WXLj68AAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAzlZQNlWHuo3kk4y6sIKBsMlhZHDr+KSql6SWY2NOose0VcdaR3xtchjgnSS59e10\nQPnb+tvOZZqKVVTMtdX2DQAAAAAE\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": false,
+    "verified": false,
+    "counter": 4,
+    "keyId": "SHA256:lzg1FTiIVa3TFzxi4dW7hwA8HTMX5VZ2nz8RYz4XB4I"
+   }
+  },
+  {
+   "name": "touch, no pin",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/ncL14ekEvGe+N+WXLj68AAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAAd9VlwChIJbKXgDMgLdqRX3yJIG1FbLOkdFH99BXBFZs8MF6rvHgsJA306ocyHRO\nNbZ6ii7t88RfKaB2WDiXDQEAAAAF\n-----END SSH SIGNATURE-----\n",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "result": {
+    "ok": true,
+    "error": null,
+    "present": true,
+    "verified": false,
+    "counter": 5,
+    "keyId": "SHA256:lzg1FTiIVa3TFzxi4dW7hwA8HTMX5VZ2nz8RYz4XB4I"
+   }
+  },
+  {
+   "name": "garbage",
+   "sig": "not a signature",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "result": {
+    "ok": false,
+    "error": "not an SSHSIG blob",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  },
+  {
+   "name": "truncated",
+   "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgOHGkl7\nqa8GeuLPHQJVsXJL/nc\n-----END SSH SIGNATURE-----",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "result": {
+    "ok": false,
+    "error": "truncated",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  },
+  {
+   "name": "flipped bit",
+   "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQNO3jejfAX/l95oQxSnrKN/2BxM0a5ZpWGfKIxxuI/xYhktkhrcL5xIztiCrRnM8/63+n809fsbGLiMAJPx6cwM=",
+   "message": "eyJhcHByb3ZlIjoicHJvZCJ9",
+   "namespace": "shadowlang-approve",
+   "expected": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17",
+   "result": {
+    "ok": false,
+    "error": "bad signature",
+    "present": false,
+    "verified": false,
+    "counter": null,
+    "keyId": null
+   }
+  }
+ ],
+ "publicKeys": [
+  {
+   "line": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo=",
+   "keyId": "SHA256:lzg1FTiIVa3TFzxi4dW7hwA8HTMX5VZ2nz8RYz4XB4I",
+   "type": "sk-ssh-ed25519@openssh.com",
+   "hardware": true,
+   "text": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDhxpJe6mvBnrizx0CVbFyS/53C9eHpBLxnvjflly4+vAAAABHNzaDo="
+  },
+  {
+   "line": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBD9y4tCVJYHG2M66yUCmU36q7Um6/we63wjHB3jMU/5yCn7Ab7dnGBv9PjYnrGbgCaTsT+lVtPcOwq4ZMkZaxgcAAAAEc3NoOg==",
+   "keyId": "SHA256:5C0WILuZt2dQPFSf8wW+hsgk0kTfJ6+akOzWCE49Mnc",
+   "type": "sk-ecdsa-sha2-nistp256@openssh.com",
+   "hardware": true,
+   "text": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBD9y4tCVJYHG2M66yUCmU36q7Um6/we63wjHB3jMU/5yCn7Ab7dnGBv9PjYnrGbgCaTsT+lVtPcOwq4ZMkZaxgcAAAAEc3NoOg=="
+  },
+  {
+   "line": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17",
+   "keyId": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+   "type": "ssh-ed25519",
+   "hardware": false,
+   "text": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17"
+  },
+  {
+   "line": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEofUaqfNsGFrwqDLcLZBlxTvs6qMwnZJ4UBDskB9F+VlKEDCdT+pEF4pZrtjlmAIOJ5MyWEmdwwmTf9Kgjo9C8=",
+   "keyId": "SHA256:8Ib5vx2MmTEoDMGDLadPqW+UiR9f2RlROBPmiBVnPF8",
+   "type": "ecdsa-sha2-nistp256",
+   "hardware": false,
+   "text": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEofUaqfNsGFrwqDLcLZBlxTvs6qMwnZJ4UBDskB9F+VlKEDCdT+pEF4pZrtjlmAIOJ5MyWEmdwwmTf9Kgjo9C8="
+  },
+  {
+   "line": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ",
+   "error": "unsupported key type ssh-rsa (supported: ssh-ed25519, sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com, ecdsa-sha2-nistp256)"
+  },
+  {
+   "line": "nope",
+   "error": "not an OpenSSH public key line"
+  }
+ ],
+ "webauthn": {
+  "registration": {
+   "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+   "attestationObject": "o2NmbXRkbm9uZWdhdHRTdG10oGhhdXRoRGF0YViU3a_SF8viM3uD1k42B5PQntAKpXz5VCfUvGFo-_HXn4FFAAAAAAAAAAAAAAAAAAAAAAAAAAAAEINzssvpmuXhcl_YEMEa5_WlAQIDJiABIVggSeS_hTlhWEoMomPdZIyDBIvvqcF2z3pWFp3d4M__XJIiWCBP8vGd8cLbL3tuB3tZEsbmj6WL0AKvMLAI-hevJiWVNA",
+   "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uY3JlYXRlIiwiY2hhbGxlbmdlIjoiU3FETms2MDFpV2djS2hsSVIxMGJZZ0M4UE11aXdwbnNndzdLdjZJMl9vMCIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0"
+  },
+  "challenge": "SqDNk601iWgcKhlIR10bYgC8PMuiwpnsgw7Kv6I2/o0=",
+  "rpId": "hub.example.test",
+  "origins": [
+   "https://hub.example.test"
+  ],
+  "cred": {
+   "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+   "alg": -7,
+   "jwk": {
+    "kty": "EC",
+    "crv": "P-256",
+    "x": "SeS_hTlhWEoMomPdZIyDBIvvqcF2z3pWFp3d4M__XJI",
+    "y": "T_LxnfHC2y97bgd7WRLG5o-li9ACrzCwCPoXryYllTQ"
+   },
+   "rpId": "hub.example.test",
+   "origins": [
+    "https://hub.example.test"
+   ]
+  },
+  "flags": 69,
+  "wrongRp": "registration is for a different relying party",
+  "wrongOrigin": "origin https://hub.example.test is not allowed (allowed: https://elsewhere.test)",
+  "assertions": [
+   {
+    "name": "good",
+    "assertion": {
+     "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+     "authenticatorData": "3a_SF8viM3uD1k42B5PQntAKpXz5VCfUvGFo-_HXn4EFAAAAAQ",
+     "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkNUNnF5UTE1OUpIOGNhUmRpMHA4Z2FHRlZvXzBEU2hjNFhmbTh4dVRsUSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEQCIBTnfblboY5VuMkSEaOxlV_FFYguVU7aLEj6Gx7-8iXRAiB3o3Ai-rZnMEIVF_uFbmDMuDogevE5_-85aoCR0scNVA"
+    },
+    "challenge": "FCT6qyQ159JH8caRdi0p8gaGFVo/0DShc4Xfm8xuTlQ=",
+    "result": {
+     "ok": true,
+     "error": null,
+     "present": true,
+     "verified": true,
+     "counter": 1
+    }
+   },
+   {
+    "name": "other challenge",
+    "assertion": {
+     "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+     "authenticatorData": "3a_SF8viM3uD1k42B5PQntAKpXz5VCfUvGFo-_HXn4EFAAAAAQ",
+     "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkNUNnF5UTE1OUpIOGNhUmRpMHA4Z2FHRlZvXzBEU2hjNFhmbTh4dVRsUSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEQCIBTnfblboY5VuMkSEaOxlV_FFYguVU7aLEj6Gx7-8iXRAiB3o3Ai-rZnMEIVF_uFbmDMuDogevE5_-85aoCR0scNVA"
+    },
+    "challenge": "XSrAIlFRRDn7FOUTXNUsVCRu6snNichFyQaYnRv3cCU=",
+    "result": {
+     "ok": false,
+     "error": "challenge does not match",
+     "present": false,
+     "verified": false,
+     "counter": 0
+    }
+   },
+   {
+    "name": "no touch",
+    "assertion": {
+     "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+     "authenticatorData": "3a_SF8viM3uD1k42B5PQntAKpXz5VCfUvGFo-_HXn4EAAAAAAg",
+     "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkNUNnF5UTE1OUpIOGNhUmRpMHA4Z2FHRlZvXzBEU2hjNFhmbTh4dVRsUSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEYCIQCgp2D-OrTAMA2sJEjzofnic36gkvBmRfdoU148UU4D9QIhAJAzZuxS7dwAZoHJ06aq-QRDcLonqIBPatom9K05WQ2B"
+    },
+    "challenge": "FCT6qyQ159JH8caRdi0p8gaGFVo/0DShc4Xfm8xuTlQ=",
+    "result": {
+     "ok": true,
+     "error": null,
+     "present": false,
+     "verified": false,
+     "counter": 2
+    }
+   },
+   {
+    "name": "bad signature",
+    "assertion": {
+     "credentialId": "g3Oyy-ma5eFyX9gQwRrn9Q",
+     "authenticatorData": "3a_SF8viM3uD1k42B5PQntAKpXz5VCfUvGFo-_HXn4EFAAAAAQ",
+     "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiRkNUNnF5UTE1OUpIOGNhUmRpMHA4Z2FHRlZvXzBEU2hjNFhmbTh4dVRsUSIsIm9yaWdpbiI6Imh0dHBzOi8vaHViLmV4YW1wbGUudGVzdCIsImNyb3NzT3JpZ2luIjpmYWxzZX0",
+     "signature": "MEQCIDCmfali5yRSjdMLvF_4PEjRlt1K3eP5CXObERAIgyQUAiAtka8-hVEEWvuYGq_98XQpE79PFcs_JAXc5CDYensxXQ"
+    },
+    "challenge": "FCT6qyQ159JH8caRdi0p8gaGFVo/0DShc4Xfm8xuTlQ=",
+    "result": {
+     "ok": false,
+     "error": "bad signature",
+     "present": false,
+     "verified": false,
+     "counter": 0
+    }
+   }
+  ]
+ },
+ "trust": [
+  {
+   "name": "full",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "state": {
+    "root": "sh1_70aa0595cd90f0cf7cdc9d2e3091a614",
+    "head": "sh1_82030379086a6f684743ed7d1f094d17",
+    "seq": 8,
+    "dev": false,
+    "policy": {
+     "threshold": 2,
+     "requireUV": false,
+     "unenrolled": "relaxed",
+     "approvalTtlMinutes": 30
+    },
+    "keys": [
+     {
+      "keyId": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+      "principal": "human:morgan",
+      "kind": "human",
+      "ssh": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=",
+      "presence": "required"
+     },
+     {
+      "keyId": "SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y",
+      "principal": "human:ana",
+      "kind": "human",
+      "ssh": "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==",
+      "presence": "required"
+     }
+    ],
+    "revoked": [
+     {
+      "id": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+      "principal": "agent:ci",
+      "reason": "rotated"
+     }
+    ],
+    "envs": {
+     "prod": {
+      "approve": "always",
+      "min": 2,
+      "rollback": "anyone",
+      "notInitiator": true
+     }
+    },
+    "hubKey": "ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o",
+    "humans": [
+     "human:ana",
+     "human:morgan"
+    ]
+   },
+   "approval": {
+    "payload": {
+     "env": "prod",
+     "ns": "sh1_x",
+     "request": "req_1"
+    },
+    "sigs": [
+     {
+      "keyId": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+      "format": "sshsig",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAKbcRxrplkfwbWR3K0I/M/g39JD6dOAVRk5dwfXsUXjQDNBN1gP1CjZ3wsjLkcCOi\nn2RZFquPUKljCh0WVNoEBgUAAAAJ\n-----END SSH SIGNATURE-----\n"
+     },
+     {
+      "keyId": "SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y",
+      "format": "sshsig",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEnNoYWRvd2xhbmctYX\nBwcm92ZQAAAAAAAAAGc2hhNTEyAAAAeAAAACJzay1lY2RzYS1zaGEyLW5pc3RwMjU2QG9w\nZW5zc2guY29tAAAASQAAACEA2dzpijppduSlR7QLJOU3OjJ9KrcsvTDHFl1ys9lRcuYAAA\nAgcyIwoYIyvVwrDY0CfN0hbfGuGuubRQBVi8Ido1HrmT8FAAAABQ==\n-----END SSH SIGNATURE-----\n"
+     },
+     {
+      "keyId": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+      "format": "sshsig",
+      "sig": "U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAASc2hhZG93bGFuZy1hcHByb3ZlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5AAAAQEJ//xi7YZtBgyJ6xibA7yxowotbwM9QCXHZTScappsrYs/N5dzxqBHhAOIYbkO/fNBNyVsP7EndONMSqF3vKQY="
+     },
+     {
+      "keyId": "SHA256:nobody",
+      "format": "sshsig",
+      "sig": "x"
+     },
+     {
+      "keyId": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+      "format": "sshsig",
+      "sig": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABJzaGFkb3dsYW5nLWFw\ncHJvdmUAAAAAAAAABnNoYTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb2\n0AAABAeTGLYlbvNkLghEjemse3GFqsZsS+rQXnL7fznV+Nj9BAqj1+e5gSZ360S1YYDhuf\nvkybmpnLkY+goQdOFd2cBwUAAAAK\n-----END SSH SIGNATURE-----\n"
+     },
+     "not an object"
+    ],
+    "humans": [
+     "human:ana",
+     "human:morgan"
+    ],
+    "problems": [
+     "key SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc was revoked: rotated",
+     "key SHA256:nobody is not enrolled",
+     "bad signature",
+     "key undefined is not enrolled"
+    ],
+    "checks": [
+     {
+      "ok": true,
+      "error": null,
+      "human": true,
+      "present": true,
+      "verified": true,
+      "principal": "human:morgan"
+     },
+     {
+      "ok": true,
+      "error": null,
+      "human": true,
+      "present": true,
+      "verified": true,
+      "principal": "human:ana"
+     },
+     {
+      "ok": false,
+      "error": "key SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc was revoked: rotated",
+      "human": false,
+      "present": false,
+      "verified": false,
+      "principal": null
+     },
+     {
+      "ok": false,
+      "error": "key SHA256:nobody is not enrolled",
+      "human": false,
+      "present": false,
+      "verified": false,
+      "principal": null
+     },
+     {
+      "ok": false,
+      "error": "bad signature",
+      "human": false,
+      "present": false,
+      "verified": false,
+      "principal": "human:morgan"
+     },
+     {
+      "ok": false,
+      "error": "key undefined is not enrolled",
+      "human": false,
+      "present": false,
+      "verified": false,
+      "principal": null
+     }
+    ]
+   },
+   "maySign": [
+    {
+     "key": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+     "env": "prod",
+     "ok": true,
+     "why": null
+    },
+    {
+     "key": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+     "env": "prod",
+     "ok": false,
+     "why": "key SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc was revoked"
+    },
+    {
+     "key": "SHA256:nobody",
+     "env": "prod",
+     "ok": true,
+     "why": null
+    },
+    {
+     "key": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+     "env": "dev",
+     "ok": true,
+     "why": null
+    },
+    {
+     "key": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+     "env": "dev",
+     "ok": false,
+     "why": "key SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc was revoked"
+    },
+    {
+     "key": "SHA256:nobody",
+     "env": "dev",
+     "ok": true,
+     "why": null
+    },
+    {
+     "key": "SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c",
+     "env": "staging",
+     "ok": true,
+     "why": null
+    },
+    {
+     "key": "SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc",
+     "env": "staging",
+     "ok": false,
+     "why": "key SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc was revoked"
+    },
+    {
+     "key": "SHA256:nobody",
+     "env": "staging",
+     "ok": true,
+     "why": null
+    }
+   ]
+  },
+  {
+   "name": "dev",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.810Z\",\"by\":\"human:dev.one\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:3rcLp4D0lg7WJtUFWhPhDoLlXg+Xd8NYnoFesHsyvBY\",\"principal\":\"human:dev.one\",\"kind\":\"human\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILK5h/FwNgkdkvB/mt+jL7WiLmsgNpqmKqk6tbDnuyeu\",\"presence\":\"none\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":true},\"sigs\":[{\"keyId\":\"SHA256:3rcLp4D0lg7WJtUFWhPhDoLlXg+Xd8NYnoFesHsyvBY\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgsrmH8XA2CR2S8H+a36MvtaIuayA2mqYqqTq1sOe7J64AAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEClo2ql90YDGF4arfKIkKe/cBc5bcDhKCQzWpgMLF+1Bu/Fy5KRtXvalE2saGl5UyE16o5+AKZJF54iolm6/WUK\"}]}"
+   },
+   "state": {
+    "root": "sh1_6a4825ef1ab98c30d860941c2dc76540",
+    "head": "sh1_6a4825ef1ab98c30d860941c2dc76540",
+    "seq": 0,
+    "dev": true,
+    "policy": {
+     "threshold": 1,
+     "requireUV": false,
+     "unenrolled": "relaxed",
+     "approvalTtlMinutes": 60
+    },
+    "keys": [
+     {
+      "keyId": "SHA256:3rcLp4D0lg7WJtUFWhPhDoLlXg+Xd8NYnoFesHsyvBY",
+      "principal": "human:dev.one",
+      "kind": "human",
+      "ssh": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILK5h/FwNgkdkvB/mt+jL7WiLmsgNpqmKqk6tbDnuyeu",
+      "presence": "none"
+     }
+    ],
+    "revoked": [],
+    "envs": {},
+    "hubKey": null,
+    "humans": [
+     "human:dev.one"
+    ]
+   }
+  },
+  {
+   "name": "tampered: root signature",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2000-01-01T00:00:00.000Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "root signature by human:morgan does not verify: bad signature"
+  },
+  {
+   "name": "tampered: broken chain",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_00000000000000000000000000000000\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "trust entry 3 does not chain to the previous entry"
+  },
+  {
+   "name": "tampered: wrong seq",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "trust entry 7 does not follow 1"
+  },
+  {
+   "name": "tampered: unsigned rule",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":1,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "trust entry 3 (env) needs 1 human signature(s) with presence, has 0: bad signature"
+  },
+  {
+   "name": "tampered: no signatures",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "trust entry 4 (env) needs 1 human signature(s) with presence, has 0"
+  },
+  {
+   "name": "tampered: second root",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"root\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "only the first entry can be a root"
+  },
+  {
+   "name": "tampered: root without humans",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "error": "a trust root needs at least one human key"
+  },
+  {
+   "name": "pinned elsewhere",
+   "objects": {
+    "trust/000000": "{\"entry\":{\"v\":1,\"seq\":0,\"prev\":null,\"time\":\"2026-12-19T12:33:39.770Z\",\"by\":\"human:morgan\",\"op\":\"root\",\"keys\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"principal\":\"human:morgan\",\"kind\":\"human\",\"ssh\":\"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIKzB6sc03dmFo+Gh2u3wM16HlAjJRDv/NnPHwE/SA8YMAAAABHNzaDo=\",\"presence\":\"required\"}],\"policy\":{\"threshold\":1,\"requireUV\":false,\"unenrolled\":\"relaxed\",\"approvalTtlMinutes\":60},\"dev\":false},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQA3g+ZvHB7PLuLx9SouYE8eo4chifAs4Fz3OihaYdQq4Tb/0yhm1OwIX5TZjM0d5mjDZ\\nzpZR4b6P0bfXZlGliQUFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000001": "{\"entry\":{\"v\":1,\"seq\":1,\"prev\":\"sh1_70aa0595cd90f0cf7cdc9d2e3091a614\",\"time\":\"2026-12-19T12:33:39.774Z\",\"by\":\"human:ana\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"principal\":\"human:ana\",\"kind\":\"human\",\"ssh\":\"sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBHZjAzdBWRKUNr5AFjmxveqfRxNZhxxaIUpWanMdQejbQ/WnPyGtLUnDUOeu/JvRmGFJdO6BZur4rM0cE4IbOdgAAAAEc3NoOg==\",\"presence\":\"required\"}},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgVDzhrfjYO3Mz7g+UmNhm98vhnrjgdair+V2rxRfnLpEAAAAgPl\\nL+Q2HUWHt/TFQvHPaGRrcYVLCR07Mx9UUUqgXQE4UFAAAAAQ==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQDcnoP+ziWR4JdLGo3+CqE+nQZrGHtDjz53Ko74OxzH7xzvu8WyAGen8MPAqWt+s4ZdD\\npcSur32PDzgvfyKxWwQFAAAAAg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000002": "{\"entry\":{\"v\":1,\"seq\":2,\"prev\":\"sh1_4259d4867b2675ff4d6504147d1b23be\",\"time\":\"2026-12-19T12:33:39.776Z\",\"by\":\"human:morgan\",\"op\":\"enroll\",\"key\":{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"principal\":\"agent:ci\",\"kind\":\"agent\",\"ssh\":\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIhQa7YbggYKHM9KKK0OQ7hi4vdwG/fIUQ9IJNcumr17\",\"presence\":\"none\",\"scopes\":[\"env:staging\",\"rollback:prod\"],\"expires\":\"2099-01-01T00:00:00.000Z\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQKqDCOpHDtsE8kuFVrl1EAQ1LCULQ/521bNmcvYtF64rhSD91xCoviJYTPvBvl9hmiat\\nSQja5OkSBND7IaYqtwwFAAAAAw==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHgAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEkAAAAhAI78WCxCiwf/dFZMSSdVZD/hr6VE3z0LMVAfXf/EL/7zAAAAIG\\nVu32UIG3C4/uugdzBD382ZhWIGSb8+VSDGndqy+1MuBQAAAAI=\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"format\":\"sshsig\",\"sig\":\"U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgiFBrthuCBgocz0oorQ5DuGLi93Ab98hRD0gk1y6avXsAAAAQc2hhZG93bGFuZy10cnVzdAAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECyW18kLegqT1e1L5oQYbvSS5Yv9OfP/3xiiuTscmA5FMnuvNyVR+YIVwBNOUSjnm+RJrHHOHUbAoX/Gm+f3KkP\"}]}",
+    "trust/000003": "{\"entry\":{\"v\":1,\"seq\":3,\"prev\":\"sh1_a9e775a579e4994f712121d9257b8672\",\"time\":\"2026-12-19T12:33:39.779Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"prod\",\"rule\":{\"approve\":\"always\",\"min\":2,\"rollback\":\"anyone\",\"notInitiator\":true}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQBcXElMlDo7lwEm1ebAZdSs+/gdH/BJAhX741JKEZsajp3f/+/uHGMPuRbpANmAGXe9j\\nacUmzxWInt3u3nXuyA4FAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000004": "{\"entry\":{\"v\":1,\"seq\":4,\"prev\":\"sh1_a29456bbb58aa87ea8492638d473b4d3\",\"time\":\"2026-12-19T12:33:39.783Z\",\"by\":\"human:morgan\",\"op\":\"env\",\"env\":\"staging\",\"rule\":{\"approve\":\"widening\",\"min\":1,\"rollback\":\"anyone\"}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQOo533P5Ejtm+f3DDweHPG8U9nmEGvL8tkA3KUY281E5LkPYkPjvfJQgExLRfSERMglo\\nESkBXPvgb/caJZTtFAwFAAAABQ==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000005": "{\"entry\":{\"v\":1,\"seq\":5,\"prev\":\"sh1_dddacb0abea4e5882dd07f0fe7bce60e\",\"time\":\"2026-12-19T12:33:39.787Z\",\"by\":\"human:ana\",\"op\":\"env\",\"env\":\"staging\",\"rule\":null},\"sigs\":[{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHkAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEoAAAAhAPaYgaIuvI/9oeDgkxWh/VB4A7CcJrdQ8hoQnKzQPl5rAAAAIQ\\nCMhxhWriVShbWCFPIdJY3FhLrLaBNcuNuvzELSUoZYUgUAAAAD\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000006": "{\"entry\":{\"v\":1,\"seq\":6,\"prev\":\"sh1_c51e18eca9f734ccc1a23e63a2078ae9\",\"time\":\"2026-12-19T12:33:39.791Z\",\"by\":\"human:morgan\",\"op\":\"hub\",\"key\":\"ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQGZujOrdQFbMls+pL4dw7crwyV7K/C9mcnq3rZxdZZTkKONLGO3wGE1SKyt47y/6f9Ng\\nkMfUGvRyniU6YXgF1gEFAAAABg==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000007": "{\"entry\":{\"v\":1,\"seq\":7,\"prev\":\"sh1_7081aa9e682df19ec3f2504c58e42cc8\",\"time\":\"2026-12-19T12:33:39.796Z\",\"by\":\"human:morgan\",\"op\":\"policy\",\"policy\":{\"threshold\":2,\"approvalTtlMinutes\":30}},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCdbDpDn5qhVdHHLz5Moi3BGjwSRmYv28VUlAarrzAt2mRaUbJYPJ3RPyymCshyfxvOi\\nxEIi03thv6tlr2B13QUFAAAABw==\\n-----END SSH SIGNATURE-----\\n\"}]}",
+    "trust/000008": "{\"entry\":{\"v\":1,\"seq\":8,\"prev\":\"sh1_329ab23dcc124e329eaabbcb8d6213c6\",\"time\":\"2026-12-19T12:33:39.801Z\",\"by\":\"human:morgan\",\"op\":\"revoke\",\"keyId\":\"SHA256:5i0gnHpi41O1qG4JkbawL/Sf/vO2ich+Wf52CEvMJPc\",\"reason\":\"rotated\"},\"sigs\":[{\"keyId\":\"SHA256:H1ctS2mFFmVQu4PVj1NCXaRQbNucnwb5swOU7MEYG3c\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgrMHqxz\\nTd2YWj4aHa7fAzXoeUCMlEO/82c8fAT9IDxgwAAAAEc3NoOgAAABBzaGFkb3dsYW5nLXRy\\ndXN0AAAAAAAAAAZzaGE1MTIAAABnAAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAA\\nAAQCsu0d0G2fCTJV2U3KIP8qOqirLVWG/cb+ML6fTflUlnI2YSQrWtLnvMSTog/zOj1fT1\\nUUd8VBYGfTKHqBL49wIFAAAACA==\\n-----END SSH SIGNATURE-----\\n\"},{\"keyId\":\"SHA256:huTWP4Wmhu7p1StTgVho0GsEMpMbwVvbpEYOM/PpL4Y\",\"format\":\"sshsig\",\"sig\":\"-----BEGIN SSH SIGNATURE-----\\nU1NIU0lHAAAAAQAAAH8AAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVuc3NoLmNvbQ\\nAAAAhuaXN0cDI1NgAAAEEEdmMDN0FZEpQ2vkAWObG96p9HE1mHHFohSlZqcx1B6NtD9ac/\\nIa0tScNQ5678m9GYYUl07oFm6viszRwTghs52AAAAARzc2g6AAAAEHNoYWRvd2xhbmctdH\\nJ1c3QAAAAAAAAABnNoYTUxMgAAAHcAAAAic2stZWNkc2Etc2hhMi1uaXN0cDI1NkBvcGVu\\nc3NoLmNvbQAAAEgAAAAgJvSOQwCnIpc+TnottuyjPUkofrWIjKspil8iCWdlqsUAAAAgfA\\n3OgR7ntGJiw/ZSgzhfZvAR1z/8qTv6Buouycgm1SYFAAAABA==\\n-----END SSH SIGNATURE-----\\n\"}]}"
+   },
+   "pinned": "sh1_0123456789abcdef0123456789abcdef",
+   "error": "the store's trust root #70aa0595cd is not the pinned root #0123456789; refusing to trust it"
+  }
+ ],
+ "hub": {
+  "pem": "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHKhDaSspPyPgjYLGWnP04P5jRewhRPro5hhj2+X06wD\n-----END PRIVATE KEY-----\n",
+  "pub": "ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o",
+  "record": {
+   "env": "prod",
+   "ns": "sh1_abc",
+   "seq": 4,
+   "routes": {
+    "GET /": "app.home"
+   },
+   "by": "agent:ci"
+  },
+  "signed": {
+   "env": "prod",
+   "ns": "sh1_abc",
+   "seq": 4,
+   "routes": {
+    "GET /": "app.home"
+   },
+   "by": "agent:ci",
+   "hub": {
+    "key": "ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o",
+    "sig": "jc1Yni3JMveXqViortB7L0Yqwd95zsq76hkppFg_mXQYbvpgzwC5DIbAuZxbIFyXWAYons9w3o3BMUHrbf2rBw"
+   }
+  },
+  "checks": [
+   {
+    "record": {
+     "env": "prod",
+     "ns": "sh1_abc",
+     "seq": 4,
+     "routes": {
+      "GET /": "app.home"
+     },
+     "by": "agent:ci",
+     "hub": {
+      "key": "ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o",
+      "sig": "jc1Yni3JMveXqViortB7L0Yqwd95zsq76hkppFg_mXQYbvpgzwC5DIbAuZxbIFyXWAYons9w3o3BMUHrbf2rBw"
+     }
+    },
+    "ok": {
+     "ok": true
+    }
+   },
+   {
+    "record": {
+     "env": "prod",
+     "ns": "sh1_abc",
+     "seq": 5,
+     "routes": {
+      "GET /": "app.home"
+     },
+     "by": "agent:ci",
+     "hub": {
+      "key": "ed25519:qz29lo6TF1wp_qKDj0D5bHTcg_GB207fSQStf4Aat_o",
+      "sig": "jc1Yni3JMveXqViortB7L0Yqwd95zsq76hkppFg_mXQYbvpgzwC5DIbAuZxbIFyXWAYons9w3o3BMUHrbf2rBw"
+     }
+    },
+    "ok": {
+     "ok": false,
+     "why": "the hub signature does not match"
+    }
+   },
+   {
+    "record": {
+     "env": "prod",
+     "ns": "sh1_abc",
+     "seq": 4,
+     "routes": {
+      "GET /": "app.home"
+     },
+     "by": "agent:ci"
+    },
+    "ok": {
+     "ok": false,
+     "why": "it was not written through the hub (no hub signature)"
+    }
+   },
+   {
+    "record": {
+     "env": "prod",
+     "ns": "sh1_abc",
+     "seq": 4,
+     "routes": {
+      "GET /": "app.home"
+     },
+     "by": "agent:ci",
+     "hub": {
+      "key": "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "sig": "jc1Yni3JMveXqViortB7L0Yqwd95zsq76hkppFg_mXQYbvpgzwC5DIbAuZxbIFyXWAYons9w3o3BMUHrbf2rBw"
+     }
+    },
+    "ok": {
+     "ok": false,
+     "why": "it was signed by a different hub key"
+    }
+   }
+  ],
+  "envOfKey": [
+   {
+    "key": "refs/env/prod",
+    "env": "prod",
+    "prod": true
+   },
+   {
+    "key": "refs/env/",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "data/prod/users/1",
+    "env": "prod",
+    "prod": true
+   },
+   {
+    "key": "data/prod",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "data/",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "data",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "refs/",
+    "env": "*",
+    "prod": false
+   },
+   {
+    "key": "outbox/dev/x",
+    "env": "dev",
+    "prod": false
+   },
+   {
+    "key": "defs/sh1_x",
+    "env": null,
+    "prod": true
+   },
+   {
+    "key": "trust/000001",
+    "env": null,
+    "prod": true
+   },
+   {
+    "key": "approvals/prod/a",
+    "env": "prod",
+    "prod": true
+   },
+   {
+    "key": "pending/x",
+    "env": "*",
+    "prod": false
+   }
+  ]
+ }
+}

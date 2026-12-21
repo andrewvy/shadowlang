@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = ["crates/shadow-core", "crates/shadow-store", "crates/shadow-lang", "crates/shadow-docs", "crates/shadow-codebase", "crates/shadow-runtime", "crates/shadow-crypto", "crates/shadow-webauthn", "crates/shadow-deploy", "crates/shadow-server", "crates/shadow-libs", "crates/shadow-db", "crates/shadow-db-sqlite", "crates/shadow-db-postgres",
+    "crates/shadow-tools", "crates/shadow-codestore", "crates/shadow-cli", "crates/shadow-lsp", "crates/shadow-mcp", "crates/shadow-bench"]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.97"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: parse decimals with correct rounding, as JavaScript does.
+# Without it some floats read back one ulp off and hash differently.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+md-5 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+ryu-js = "1"
+hmac = "0.12"
+url = "2"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+futures = "0.3"
+# TLS for `shadow serve --tls-cert` and the Hub: ring, the provider reqwest's rustls already uses (no C toolchain).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+indexmap = "2"
+# Text: characters are grapheme clusters (UAX #29) and every Text is NFC (UAX #15).
+unicode-segmentation = "1"
+unicode-normalization = "0.1"
+shadow-core = { path = "crates/shadow-core" }
+shadow-store = { path = "crates/shadow-store" }
+shadow-lang = { path = "crates/shadow-lang" }
+shadow-docs = { path = "crates/shadow-docs" }
+shadow-codebase = { path = "crates/shadow-codebase" }
+shadow-runtime = { path = "crates/shadow-runtime" }
+shadow-deploy = { path = "crates/shadow-deploy" }
+shadow-crypto = { path = "crates/shadow-crypto" }
+shadow-webauthn = { path = "crates/shadow-webauthn" }
+shadow-server = { path = "crates/shadow-server" }
+shadow-libs = { path = "crates/shadow-libs" }
+shadow-db = { path = "crates/shadow-db" }
+shadow-db-sqlite = { path = "crates/shadow-db-sqlite" }
+shadow-db-postgres = { path = "crates/shadow-db-postgres" }
+shadow-tools = { path = "crates/shadow-tools" }
+shadow-codestore = { path = "crates/shadow-codestore" }
+shadow-mcp = { path = "crates/shadow-mcp" }
+shadow-lsp = { path = "crates/shadow-lsp" }
+
+# Debug info is line tables only: panics and backtraces still name file:line, and builds link about
+# twice as fast and take half the disk (full debug info made one test binary per crate ~600 MB).
+# For a debugger session: CARGO_PROFILE_DEV_DEBUG=2 cargo build.
+[profile.dev]
+debug = "line-tables-only"
+
+# Codecs are far too slow unoptimised, even in tests.
+[profile.dev.package.rav1e]
+opt-level = 3
+[profile.dev.package.ravif]
+opt-level = 3
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# What bin/shadow builds when rust/ has local changes: optimized like release, but without
+# link-time optimization and with incremental builds, so an edit rebuilds in seconds, not minutes.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

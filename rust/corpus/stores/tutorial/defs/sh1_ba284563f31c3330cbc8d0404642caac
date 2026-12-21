@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Shopping","record":[["draft",{"t":"Text"}],["items",{"t":"List","a":{"t":"named","h":"sh1_9f720deaf5828ac2c901d8478ec46035"}}],["next",{"t":"Int"}],["shared",{"t":"Int"}]]}}

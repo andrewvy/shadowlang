@@ -1,0 +1,2897 @@
+//! Environments: signed compare-and-swap pointer records.
+//!
+//! An environment is a namespace hash bound to routes, granted effects and a
+//! policy. Promote and rollback are one conditional write to refs/env/<name>.
+//! Every record is signed and chains to the record it replaced.
+//!
+//! Strict environments are named in the trust log, not chosen by a name like
+//! "prod". A change to what a strict environment serves needs approvals from
+//! enrolled humans over a payload that binds the exact change.
+
+use crate::hub::verify_hub;
+use crate::keys::{Keyring, Sign, published_key};
+use crate::records::*;
+use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
+use crate::util::{iso, iso_now, now_ms};
+use crate::{Result, err, store_err};
+use async_trait::async_trait;
+use indexmap::{IndexMap, IndexSet};
+use serde_json::{Map, Value, json};
+use shadow_codebase::rehash::Rehash;
+use shadow_codebase::{Codebase, NsMap};
+use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type};
+use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_core::{canonical, hash_of, short_hash};
+use shadow_lang::core::{eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin};
+use shadow_runtime::eval::{Runtime, RuntimeOptions};
+use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
+use shadow_runtime::tablecheck::{CheckKind, check_tables, one_way_tables};
+use shadow_runtime::value::Value as RtValue;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
+const MAX_STATIC_PAGES: usize = 2000;
+const MAX_STATIC_RECIPES: usize = 2000;
+
+/// The handler set tests run with. Its hash is part of every cached test result.
+/// Int is a 64-bit whole number (it was once a float), so results are cached
+/// apart from those of the float days.
+/// Schedules sit in the routes map as `SCHEDULE <name> <when>`: each must read as a
+/// schedule, and two must not share a name (their runs are recorded by name).
+pub fn check_schedules(routes: &Entries) -> Result<()> {
+    use shadow_runtime::schedule;
+    let mut seen = std::collections::HashSet::new();
+    for k in routes.keys().filter(|k| schedule::is_schedule_key(k)) {
+        let Some((name, when)) = schedule::split_key(k) else {
+            return Err(err("config", format!("'{k}' is not a schedule: write `SCHEDULE <name> <when>`")));
+        };
+        if !schedule::name_ok(name) {
+            return Err(err("config", format!("schedule name '{name}' may only hold letters, digits, -, _ and . (64 at most)")));
+        }
+        let s = schedule::parse(when).map_err(|m| err("config", format!("schedule {name}: {m}")))?;
+        if s.text != when {
+            return Err(err("config", format!("schedule {name}: write it as `{}`", s.text)));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(err("config", format!("two schedules are named {name}: give each its own name")));
+        }
+    }
+    Ok(())
+}
+
+pub fn test_handlers_id() -> String {
+    hash_of(&json!({"handlers": "test-v2", "clock": 0, "random": "lcg-1", "int": "i64"}))
+}
+
+/// A Hub that changes environments itself. With one, create, configure, promote and
+/// rollback are single calls: the Hub builds the evidence next to the bucket.
+#[async_trait]
+pub trait RemoteEnvs: Send + Sync {
+    async fn env_call(&self, env: &str, op: &str, body: Value) -> Result<Value>;
+    /// POST to another of the Hub's calls, such as `/v1/requests/<n>/merge`.
+    async fn call(&self, path: &str, _body: Value) -> Result<Value> {
+        Err(err("usage", format!("this store can't answer {path}")))
+    }
+    /// A link where a person approves merge request `n` with a passkey.
+    async fn merge_link(&self, _n: u64) -> Result<String> {
+        Err(err("usage", "this store gives no approval links"))
+    }
+}
+
+#[derive(Default)]
+pub struct EnvOptions {
+    /// The trust root this process pins. None: accept the store's root on first sight.
+    pub trust_root: Option<String>,
+    /// The Hub key this process pins. None: use the key the store reports. Some(None): do not check.
+    pub hub_key: Option<Option<String>>,
+    pub remote: Option<Arc<dyn RemoteEnvs>>,
+    /// The most time one round of tests may take; past it, the rest fail.
+    pub test_budget_ms: Option<i64>,
+}
+
+#[derive(Default, Clone)]
+pub struct PromoteOptions {
+    /// Run tests without the shared cache, so an approver never trusts results someone else wrote.
+    pub fresh: bool,
+    /// Accept a table change the version served now could not read back.
+    pub one_way: bool,
+    /// On a Hub: the person behind the token asking.
+    pub responsible: Option<String>,
+    /// Queued jobs for these function names may be lost by this promote ("*": any).
+    pub drop_pending: Vec<String>,
+}
+
+pub struct Promoted {
+    pub record: EnvRecord,
+    pub evidence: Evidence,
+    pub evidence_hash: String,
+}
+
+pub struct Review {
+    pub request: PendingRequest,
+    pub evidence: Evidence,
+    pub core: String,
+    /// The evidence rebuilt here hashes to what the request claims.
+    pub matches: bool,
+    /// Patch intents between the served namespace and the candidate. Not checked.
+    pub intents: Vec<Value>,
+    pub defs: DefChanges,
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Default, Debug, Clone, serde::Serialize)]
+pub struct DefChanges {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+pub struct Need {
+    pub needed: bool,
+    pub min: i64,
+    pub not_initiator: bool,
+    pub reasons: Vec<String>,
+    pub carry: Option<Vec<Approval>>,
+}
+
+type Listener = Box<dyn Fn(&str) + Send + Sync>;
+
+pub struct Environments {
+    pub cb: Codebase,
+    pub keys: Keyring,
+    trust_root: Option<String>,
+    trust_cache: Option<Arc<Trust>>,
+    hub_key: Option<Option<String>>,
+    remote: Option<Arc<dyn RemoteEnvs>>,
+    test_budget_ms: Option<i64>,
+    test_deadline: Option<i64>,
+    /// The newest record seen per environment: a record older than it is a replay and is refused.
+    newest: HashMap<String, (i64, String)>,
+    listeners: Vec<Listener>,
+    /// Conflicts the branch being checked or promoted holds (`Codebase::held`): a version whose
+    /// entry points reach a held name, or any of its candidates, is blocked until a change
+    /// resolves it. Whoever reads the branch sets this; a bare namespace hash holds none.
+    pub held: Vec<shadow_codebase::Held>,
+}
+
+fn check_grant(g: &str) -> Result<()> {
+    if effect_info(g).is_none() {
+        return Err(err("config", format!("unknown effect '{g}'")));
+    }
+    if eff_base(g) == "Durable" {
+        return Err(err("config", "Durable is never granted: only a workflow has it, as it runs (start one with Workflows.start)"));
+    }
+    if !shadow_lang::core::grantable(g) {
+        return Err(err("config", format!("no environment can grant '{g}': it is the effect of test-only builtins (Router.handle), so only tests perform it")));
+    }
+    let Some(ix) = eff_index(g) else { return Ok(()) };
+    let base = eff_base(g);
+    let ident = |s: &str| {
+        let mut c = s.chars();
+        c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '.')
+    };
+    if base == "Db" && ident(ix) {
+        return Ok(());
+    }
+    if (base == "Http" || base == "Net") && normalize_origin(ix).as_deref() == Some(ix) {
+        return Ok(());
+    }
+    if base == "Objects" && shadow_lang::core::object_prefix_ok(ix) {
+        return Ok(());
+    }
+    Err(Box::new(ShadowError::new(
+        "config",
+        format!(
+            "'{g}' is not a grant: narrow Db to a table (Db<links>), Http or Net to an origin (Net<https://api.example.com>) or Objects to a key prefix ending in / (Objects<uploads/>)"
+        ),
+        None,
+        Map::new(),
+        DiagParts { id: Some("S0405".into()), ..Default::default() },
+    )))
+}
+
+fn reversible(e: &str) -> bool {
+    effect_info(e).is_some_and(|i| i.reversible)
+}
+
+fn sig_eff(t: &Type) -> Vec<String> {
+    match t {
+        Type::Fn { eff, .. } => eff.clone(),
+        _ => vec![],
+    }
+}
+
+fn sig_params(t: &Type) -> Vec<String> {
+    match t {
+        Type::Fn { params, .. } => params.iter().map(type_tag_of).collect(),
+        _ => vec![],
+    }
+}
+
+fn dedup_sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+    v.dedup();
+    v
+}
+
+fn uniq(v: impl IntoIterator<Item = String>) -> Vec<String> {
+    let s: IndexSet<String> = v.into_iter().collect();
+    s.into_iter().collect()
+}
+
+/// Fuel for evaluating an environment's router function at promote.
+const ROUTER_FUEL: i64 = 1_000_000;
+
+fn lit_text(s: &str) -> Expr {
+    Expr::new(ExprKind::Lit { v: json!(s), raw: false })
+}
+
+/// A builtin layer's argument as a literal: text, a whole number, or a list of them.
+fn lit_expr(j: &serde_json::Value) -> Expr {
+    match j {
+        serde_json::Value::Array(a) => Expr::new(ExprKind::List { items: a.iter().map(lit_expr).collect() }),
+        other => Expr::new(ExprKind::Lit { v: other.clone(), raw: false }),
+    }
+}
+
+/// A builtin layer's argument as the evidence shows it: JSON, and a record as
+/// `{hsts: 0, referrerPolicy: "no-referrer"}`.
+fn shown_arg(v: &RtValue) -> String {
+    match v {
+        RtValue::Rec(f) => format!("{{{}}}", f.to_fields().iter().map(|(k, x)| format!("{k}: {}", shown_arg(x))).collect::<Vec<_>>().join(", ")),
+        other => shadow_runtime::value::to_json(other).to_string(),
+    }
+}
+
+/// A step in front of a router's handler: a named function (None when it is not one, already
+/// reported), or a builtin layer with its arguments as expressions.
+enum Step {
+    Named(Option<String>),
+    /// `exprs` is None for a layer that is the builtin itself (`Layer.etag`), written as a reference.
+    Builtin {
+        name: &'static str,
+        exprs: Option<Vec<Expr>>,
+        shown: String,
+        uses: Vec<String>,
+    },
+}
+
+fn ref_to(h: &str) -> Expr {
+    Expr::new(ExprKind::Ref { h: h.to_string(), d: None })
+}
+
+/// The definition a route behind guards or layers is served by: `fn(req: Request): Response`
+/// with the chain's effects, whose body hands the chain (guards and layers in order, by hash)
+/// and the handler to `Router.serve`. Its hash is fixed by theirs, so the same router always
+/// flattens to the same table.
+///
+/// With impls of `Respond` for the handler's value (`resp`), they are the call's dictionaries
+/// and their roles its fourth argument, so the impls' hashes fix this one's too. Without, the
+/// call is the three-argument one routes have always had, so their hashes do not move.
+fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[(&str, String)], extract: &[Expr]) -> Def {
+    // The impls of Respond by role, then one extractor dictionary per handler parameter (`arg`).
+    let mut dicts: Vec<(&str, Expr)> = resp.iter().map(|(r, h)| (*r, ref_to(h))).collect();
+    dicts.extend(extract.iter().map(|e| ("arg", e.clone())));
+    let serve = Expr::new(ExprKind::Builtin {
+        name: shadow_runtime::router::SERVE.to_string(),
+        d: (!dicts.is_empty()).then(|| dicts.iter().map(|(_, e)| e.clone()).collect()),
+    });
+    let mut args = vec![Expr::new(ExprKind::List { items: steps }), ref_to(handler), Expr::new(ExprKind::Local { i: 0 })];
+    if !dicts.is_empty() {
+        args.push(Expr::new(ExprKind::List { items: dicts.iter().map(|(r, _)| lit_text(r)).collect() }));
+    }
+    let call = Expr::new(ExprKind::Call { f: Box::new(serve), args, using: None, pipe: false });
+    let body = Expr::new(ExprKind::Lam { params: vec![Param { n: "req".into(), t: Type::Request, inferred: false }], body: Box::new(call) });
+    Def::Fn(TermDef {
+        sig: Type::Fn { params: vec![Type::Request], ret: Box::new(Type::Response), eff },
+        body,
+        tparams: None,
+        impl_: None,
+        labels: None,
+        spans: None,
+    })
+}
+
+/// A builtin whose dictionaries are these impls (`None` without any).
+fn builtin_with(name: &str, resp: &[(&str, String)]) -> Expr {
+    let d = (!resp.is_empty()).then(|| resp.iter().map(|(_, h)| ref_to(h)).collect());
+    Expr::new(ExprKind::Builtin { name: name.to_string(), d })
+}
+
+/// What each impl answers (`"value"`, `"ok"`, `"err"`), in the order of the dictionaries.
+fn roles(resp: &[(&str, String)]) -> Expr {
+    Expr::new(ExprKind::List { items: resp.iter().map(|(r, _)| lit_text(r)).collect() })
+}
+
+/// The definition a route with nothing in front of its handler is served by when the handler's
+/// value answers through impls of `Respond`: the handler's parameters (so the server passes
+/// what it passed the handler), its effects, and a body that answers its value through them:
+/// `fn(id: Text): Response { Router.respond(h(id), ["value"]) }`.
+fn respond_def(handler: &str, t: &TermDef, resp: &[(&str, String)]) -> Option<Def> {
+    let Type::Fn { params, eff, .. } = &t.sig else { return None };
+    let names: Vec<String> = match &t.body.k {
+        ExprKind::Lam { params: ps, .. } if ps.len() == params.len() => ps.iter().map(|p| p.n.clone()).collect(),
+        _ => (0..params.len()).map(|i| format!("p{i}")).collect(),
+    };
+    let n = params.len() as u32;
+    let call = Expr::new(ExprKind::Call {
+        f: Box::new(ref_to(handler)),
+        args: (0..n).map(|k| Expr::new(ExprKind::Local { i: n - 1 - k })).collect(),
+        using: None,
+        pipe: false,
+    });
+    let answer =
+        Expr::new(ExprKind::Call { f: Box::new(builtin_with(shadow_runtime::router::RESPOND, resp)), args: vec![call, roles(resp)], using: None, pipe: false });
+    let ps = params.iter().zip(names).map(|(t, n)| Param { n, t: t.clone(), inferred: false }).collect();
+    let body = Expr::new(ExprKind::Lam { params: ps, body: Box::new(answer) });
+    Some(Def::Fn(TermDef {
+        sig: Type::Fn { params: params.clone(), ret: Box::new(Type::Response), eff: eff.clone() },
+        body,
+        tparams: None,
+        impl_: None,
+        labels: None,
+        spans: None,
+    }))
+}
+
+/// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the
+/// value a guard passes on).
+fn no_dict() -> Expr {
+    Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d: vec![] })
+}
+
+/// The `:name` and `*name` parameters of a route's pattern (`GET /notes/:id`).
+fn pattern_params(key: &str) -> Vec<String> {
+    let pattern = key.split_once(' ').map(|(_, p)| p).unwrap_or_default();
+    pattern.split('/').filter_map(|s| s.strip_prefix(':').or_else(|| s.strip_prefix('*'))).map(str::to_string).collect()
+}
+
+fn bounded_impl(route: &str, name: &str) -> String {
+    format!("{route} answers through {name}, which has trait bounds of its own; a route has no dictionaries to give it, so write an impl for the concrete type")
+}
+
+/// A canonical `impl Respond<T>` of the namespace: its hash and name, and whether it has trait
+/// bounds of its own (a route has no dictionaries to give it).
+struct RespondImpl {
+    h: String,
+    name: String,
+    bounded: bool,
+}
+
+/// The impls of `Respond` a handler's declared return type answers through, by role: the
+/// whole value, else the `Ok` and the `Err` of a `Result`. Only the program's own types are
+/// looked up: a builtin type (Text, HttpError, Option ...) keeps its builtin answer.
+fn responders<'a>(ret: &Type, impls: &'a HashMap<String, RespondImpl>) -> Vec<(&'static str, &'a RespondImpl)> {
+    let own = |t: &Type| match t {
+        Type::Named { h, .. } if !shadow_lang::core::is_builtin_typedef(h) => impls.get(h),
+        _ => None,
+    };
+    if let Some(i) = own(ret) {
+        return vec![("value", i)];
+    }
+    match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => {
+            [("ok", own(&a[0])), ("err", own(&a[1]))].into_iter().filter_map(|(r, i)| i.map(|i| (r, i))).collect()
+        }
+        _ => vec![],
+    }
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
+    let Some(o) = cb.store.get(key).await.map_err(store_err)? else { return Ok(None) };
+    let v = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
+    Ok(Some((v, o.etag)))
+}
+
+/// Libraries whose exported code is reachable from these entry points, by alias.
+pub async fn served_libraries(cb: &mut Codebase, ns_hash: Option<&str>, entries: &Entries) -> Result<IndexMap<String, shadow_core::ast::LibDef>> {
+    let mut out = IndexMap::new();
+    let Some(ns_hash) = ns_hash else { return Ok(out) };
+    if entries.is_empty() {
+        return Ok(out);
+    }
+    let ns = cb.get_ns(ns_hash).await?;
+    let mut closure: Option<IndexSet<String>> = None;
+    for (alias, h) in ns.iter().filter(|(n, _)| !n.contains('.')) {
+        let d = cb.get_def(h).await?;
+        let Def::Lib(l) = &*d else { continue };
+        if closure.is_none() {
+            let roots: Vec<String> = entries.values().cloned().collect();
+            closure = Some(cb.closure(&roots).await?);
+        }
+        if l.exports.values().any(|x| closure.as_ref().is_some_and(|c| c.contains(x))) {
+            out.insert(alias.clone(), l.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// What changes in served library code between two versions.
+pub async fn library_changes(cb: &mut Codebase, before: (Option<&str>, &Entries), after: (Option<&str>, &Entries)) -> Result<Vec<LibraryChange>> {
+    let a = served_libraries(cb, before.0, before.1).await?;
+    let b = served_libraries(cb, after.0, after.1).await?;
+    let known: Vec<&String> = a.values().map(|l| &l.publisher).collect();
+    let mut out = vec![];
+    for (alias, l) in &b {
+        let old = a.values().find(|o| o.name == l.name).or_else(|| a.get(alias));
+        if let Some(o) = old
+            && o.release == l.release
+            && same_json(&o.allow, &l.allow)
+        {
+            continue;
+        }
+        out.push(LibraryChange {
+            alias: alias.clone(),
+            name: l.name.clone(),
+            before: old.map(|o| o.version.clone()),
+            after: Some(l.version.clone()),
+            publisher: l.publisher.clone(),
+            new_publisher: l.publisher != "toolchain" && !known.contains(&&l.publisher),
+            allow: l.allow.clone(),
+        });
+    }
+    for (alias, l) in &a {
+        if b.values().any(|n| n.name == l.name) {
+            continue;
+        }
+        out.push(LibraryChange {
+            alias: alias.clone(),
+            name: l.name.clone(),
+            before: Some(l.version.clone()),
+            after: None,
+            publisher: l.publisher.clone(),
+            new_publisher: false,
+            allow: l.allow.clone(),
+        });
+    }
+    // localeCompare on aliases, which are plain identifiers.
+    out.sort_by(|x, y| x.alias.to_lowercase().cmp(&y.alias.to_lowercase()).then(x.alias.cmp(&y.alias)));
+    Ok(out)
+}
+
+/// Verify a record's own signature. v1 records use the old published-key scheme.
+pub async fn verify_record_sig(cb: &Codebase, trust: Option<&Trust>, rec: &EnvRecord) -> std::result::Result<(), String> {
+    let unsigned = rec.unsigned();
+    if rec.v == 1 || rec.sig.is_string() {
+        let pub_obj = cb.store.get(&format!("keys/{}.pub", rec.signer)).await.map_err(|e| e.to_string())?;
+        let Some(p) = pub_obj else { return Err(format!("no public key for {}", rec.signer)) };
+        return verify_v1(&p.body, &canonical(&unsigned), rec.sig.as_str().unwrap_or(""));
+    }
+    let Ok(sig) = parse_signature(&rec.sig) else { return Err("record names no signing key".into()) };
+    let Some(kid) = rec.key_id.as_deref().filter(|k| *k == sig.key_id()) else { return Err("record names no signing key".into()) };
+    if let Some(t) = trust {
+        if t.keys.contains_key(kid) {
+            // A stored record: one signed before its algorithm was retired stays valid.
+            let c = t.check_stored(&unsigned, NS_RECORD, &rec.sig, Some(now_ms()));
+            return if c.ok { Ok(()) } else { Err(c.error.unwrap_or_default()) };
+        }
+        if t.revoked.contains_key(kid) {
+            return Err(format!("record signed by revoked key {kid}"));
+        }
+    }
+    let pk = published_key(&*cb.store, kid).await.map_err(|e| e.message())?;
+    let Some(pk) = pk else { return Err(format!("key {kid} is neither enrolled nor published")) };
+    if matches!(sig, Signature::Webauthn { .. }) {
+        return Err("a passkey must be enrolled to sign records".into());
+    }
+    if trust.and_then(|t| t.policy.algorithms.as_ref()).is_some_and(|p| p.distrusts(pk.alg)) {
+        return Err(format!("key {kid} uses {}, which this project's trust policy distrusts", pk.alg));
+    }
+    crate::sigs::verify(&pk, &sig, &signed_bytes(&unsigned), NS_RECORD).map(|_| ())
+}
+
+/// v1 records: base64 ed25519 over canonical JSON, with a PEM (SPKI) public key.
+fn verify_v1(pem: &str, msg: &str, sig: &str) -> std::result::Result<(), String> {
+    use ed25519_dalek::pkcs8::DecodePublicKey;
+    let k = ed25519_dalek::VerifyingKey::from_public_key_pem(pem.trim()).map_err(|e| e.to_string())?;
+    let raw = crate::util::b64_decode_lenient(sig);
+    let arr: [u8; 64] = raw.try_into().map_err(|_| "bad signature".to_string())?;
+    k.verify_strict(msg.as_bytes(), &ed25519_dalek::Signature::from_bytes(&arr)).map_err(|_| "bad signature".to_string())
+}
+
+impl Environments {
+    pub fn new(cb: Codebase, keys: Keyring, opts: EnvOptions) -> Environments {
+        Environments {
+            cb,
+            keys,
+            trust_root: opts.trust_root,
+            trust_cache: None,
+            hub_key: opts.hub_key,
+            remote: opts.remote,
+            test_budget_ms: opts.test_budget_ms,
+            test_deadline: None,
+            newest: HashMap::new(),
+            listeners: vec![],
+            held: vec![],
+        }
+    }
+
+    fn store(&self) -> Arc<dyn shadow_store::ObjectStore> {
+        self.cb.store.clone()
+    }
+
+    /// Hear about environment records this process writes.
+    /// The most time one round of tests may take from now on (None: no limit).
+    pub fn set_test_budget(&mut self, ms: Option<i64>) {
+        self.test_budget_ms = ms;
+    }
+
+    /// The Hub this store is behind, if any.
+    pub fn remote(&self) -> Option<Arc<dyn RemoteEnvs>> {
+        self.remote.clone()
+    }
+
+    pub fn on_write(&mut self, f: impl Fn(&str) + Send + Sync + 'static) {
+        self.listeners.push(Box::new(f));
+    }
+
+    fn notify(&self, env: &str) {
+        for l in &self.listeners {
+            l(env);
+        }
+    }
+
+    async fn via_hub(&self, env: &str, op: &str, body: Value) -> Result<Option<Value>> {
+        let Some(r) = &self.remote else { return Ok(None) };
+        let v = r.env_call(env, op, body).await.map_err(|e| older_hub(e, env, op))?;
+        self.notify(env);
+        Ok(Some(v))
+    }
+
+    /// The current trust log, or None when this store has none (then no environment is strict).
+    pub async fn trust(&mut self) -> Result<Option<Arc<Trust>>> {
+        if let Some(t) = &self.trust_cache {
+            // Cheap check for new entries: one read of the next sequence number.
+            let next = self.store().get(&crate::trust::trust_seq_key(t.seq + 1)).await.map_err(store_err)?;
+            if next.is_none() {
+                return Ok(Some(t.clone()));
+            }
+        }
+        let t = Trust::load(&*self.store(), self.trust_root.as_deref()).await?;
+        if let Some(t) = &t
+            && self.trust_root.is_none()
+        {
+            self.trust_root = Some(t.root.clone()); // trust on first use, then pinned for this process
+        }
+        self.trust_cache = t.map(Arc::new);
+        Ok(self.trust_cache.clone())
+    }
+
+    /// The Hub key records must carry, if any: named in the trust log, pinned, or the store's own.
+    pub async fn hub(&mut self, trust: Option<&Trust>) -> Result<Option<String>> {
+        if let Some(k) = trust.and_then(|t| t.hub_key.clone()) {
+            return Ok(Some(k));
+        }
+        if self.hub_key.is_none() {
+            let info = self.store().describe().await.ok();
+            self.hub_key = Some(info.and_then(|i| i.hub_key));
+        }
+        Ok(self.hub_key.clone().flatten())
+    }
+
+    pub async fn rule(&mut self, env: &str) -> Result<Option<EnvRule>> {
+        Ok(self.trust().await?.and_then(|t| t.rule(env).cloned()))
+    }
+
+    pub async fn get(&mut self, env: &str) -> Result<Option<(EnvRecord, String)>> {
+        let Some((rec, etag)) = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{env}")).await? else { return Ok(None) };
+        let trust = self.trust().await?;
+        if let Some(hub) = self.hub(trust.as_deref()).await?
+            && let Err(why) = verify_hub(&rec.to_value(), &hub)
+        {
+            return Err(err("auth", format!("environment record for {env} is not trusted: {why}")));
+        }
+        let h = record_hash(&rec);
+        if let Some((seq, hash)) = self.newest.get(env)
+            && (rec.seq < *seq || (rec.seq == *seq && h != *hash))
+        {
+            return Err(err(
+                "auth",
+                format!("environment record for {env} went backwards (record {} after record {seq}): an old record was put back", rec.seq),
+            ));
+        }
+        self.newest.insert(env.to_string(), (rec.seq, h));
+        if let Err(why) = verify_record_sig(&self.cb, trust.as_deref(), &rec).await {
+            return Err(err("auth", format!("environment record for {env} has an invalid signature: {why}")));
+        }
+        if let Some(t) = &trust
+            && let Some(rule) = t.rule(env)
+            && !adopted(rule, rec.ns.as_deref(), &rec.entries, &rec.config)
+        {
+            if rec.v != 2 {
+                return Err(err("auth", format!("{env} is strict, but its record predates approvals; promote it again through the hub")));
+            }
+            if rec.ns.is_some() && rule.approve == "always" {
+                let c = approvals_cover(
+                    t,
+                    rule,
+                    &Served { env: &rec.env, ns: rec.ns.as_deref(), entries: &rec.entries, config: &rec.config },
+                    rec.approvals.as_deref(),
+                    &CoverOpts::default(),
+                );
+                if !c.ok {
+                    let tail = if c.problems.is_empty() { String::new() } else { format!(": {}", c.problems.join("; ")) };
+                    return Err(err("auth", format!("{env} is strict, but what it serves is not covered by human approvals{tail}")));
+                }
+            }
+        }
+        Ok(Some((rec, etag)))
+    }
+
+    pub async fn list(&self) -> Result<Vec<String>> {
+        Ok(self.store().list("refs/env/").await.map_err(store_err)?.into_iter().map(|k| k["refs/env/".len()..].to_string()).collect())
+    }
+
+    async fn write(&mut self, mut rec: EnvRecord, etag: Option<&str>) -> Result<EnvRecord> {
+        // Servers load a version with one read of its bundle. Written before the pointer moves;
+        // a failure only costs them speed.
+        if rec.ns.is_some() {
+            let _ = self.cb.put_bundle(rec.entries.values()).await;
+        }
+        let signer = self.keys.ensure(&rec.signer).await?;
+        rec.v = 2;
+        rec.key_id = Some(signer.key_id.clone());
+        rec.sig = Value::Null;
+        rec.hub = None;
+        let sig = signer.sign(&signed_bytes(&rec.unsigned()), NS_RECORD)?;
+        rec.sig = sig.to_value();
+        let body = serde_json::to_string(&rec).map_err(|e| err("internal", e.to_string()))?;
+        let ok = match self.store().put_if_match(&format!("refs/env/{}", rec.env), &body, etag).await {
+            Ok(r) => r,
+            Err(e) => return Err(err("guard", e.to_string())),
+        };
+        if ok.is_none() {
+            return Err(err("raced", format!("environment {} changed while this update was in flight; retry", rec.env)));
+        }
+        self.notify(&rec.env);
+        Ok(rec)
+    }
+
+    /// Strict environments can only live behind a Hub, which checks every write.
+    async fn require_guard(&self, env: &str) -> Result<()> {
+        let guarded = self.store().describe().await.map(|i| i.guarded).unwrap_or(false);
+        if !guarded {
+            return Err(err(
+                "policy",
+                format!(
+                    "{env} is strict, and strict environments need a hub: a plain store accepts any write. Serve this store with 'shadow hub serve' and point SHADOW_STORE at it."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sandbox_check(env: &str, grants: &[String]) -> Result<()> {
+        if env.starts_with("sandbox") {
+            let bad: Vec<&String> = grants.iter().filter(|g| !reversible(g)).collect();
+            if !bad.is_empty() {
+                return Err(err(
+                    "policy",
+                    format!("sandboxes never hold irreversible effects ({})", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn create(&mut self, env: &str, routes: Option<Entries>, grants: Option<Vec<String>>, policy: Option<Policy>, signer: &str) -> Result<EnvRecord> {
+        if let Some(r) = &routes {
+            check_schedules(r)?;
+        }
+        let mut cfg = Map::new();
+        if let Some(r) = &routes {
+            cfg.insert("routes".into(), serde_json::to_value(r).unwrap_or(Value::Null));
+        }
+        if let Some(g) = &grants {
+            cfg.insert("grants".into(), json!(g));
+        }
+        if let Some(p) = &policy {
+            cfg.insert("policy".into(), serde_json::to_value(p).unwrap_or(Value::Null));
+        }
+        if let Some(r) = self.via_hub(env, "create", json!({"config": cfg, "signer": signer})).await? {
+            return record_of(&r);
+        }
+        let strict = self.rule(env).await?.is_some();
+        if strict {
+            self.require_guard(env).await?;
+        }
+        // Quality checks default to strict for strict environments and for anything named like production.
+        let strict_checks = strict || env == "prod" || env == "production";
+        let config = EnvConfig {
+            routes: routes.unwrap_or_default(),
+            grants: grants.unwrap_or_default(),
+            policy: policy.unwrap_or_else(|| if strict_checks { Policy::strict() } else { Policy::relaxed() }),
+            extra: Map::new(),
+        };
+        for g in &config.grants {
+            check_grant(g)?;
+        }
+        Self::sandbox_check(env, &config.grants)?;
+        if self.store().get(&format!("refs/env/{env}")).await.map_err(store_err)?.is_some() {
+            return Err(err("exists", format!("environment {env} already exists")));
+        }
+        let rec = EnvRecord {
+            v: 2,
+            env: env.into(),
+            seq: 0,
+            ns: None,
+            entries: Entries::new(),
+            config,
+            history: vec![],
+            entry_history: None,
+            approval_history: None,
+            approvals: None,
+            evidence: None,
+            prev: None,
+            route_settings: None,
+            route_settings_history: None,
+            signer: signer.into(),
+            key_id: None,
+            sig: Value::Null,
+            hub: None,
+            extra: Map::new(),
+        };
+        self.write(rec, None).await
+    }
+
+    /// Change routes, grants or policy. Route changes are staged until the next promote.
+    pub async fn configure(
+        &mut self,
+        env: &str,
+        routes: Option<Entries>,
+        grants: Option<Vec<String>>,
+        policy: Option<Policy>,
+        signer: &str,
+        responsible: Option<&str>,
+    ) -> Result<EnvRecord> {
+        if let Some(r) = &routes {
+            check_schedules(r)?;
+        }
+        let mut change = Map::new();
+        if let Some(r) = &routes {
+            change.insert("routes".into(), serde_json::to_value(r).unwrap_or(Value::Null));
+        }
+        if let Some(g) = &grants {
+            change.insert("grants".into(), json!(g));
+        }
+        if let Some(p) = &policy {
+            change.insert("policy".into(), serde_json::to_value(p).unwrap_or(Value::Null));
+        }
+        if let Some(r) = self.via_hub(env, "configure", json!({"change": change, "signer": signer})).await? {
+            return record_of(&r);
+        }
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        let mut config = cur.config.clone();
+        if let Some(r) = routes {
+            config.routes = r;
+        }
+        if let Some(g) = grants {
+            config.grants = g;
+        }
+        if let Some(p) = policy {
+            config.policy = p;
+        }
+        for g in &config.grants {
+            check_grant(g)?;
+        }
+        Self::sandbox_check(env, &config.grants)?;
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.config = config.clone();
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        let evidence = config_evidence(&cur, &config);
+        Ok(self.commit(&cur, &etag, next, evidence, signer, "configure", responsible).await?.record)
+    }
+
+    /// Set or remove (null) config keys beyond routes, grants and policy: `secrets`,
+    /// `secretsKey` and `settings`. Each change is a new signed record, and on a strict
+    /// environment it waits for humans like any other change (the approval binds the new
+    /// values' hash). Secret values are sealed before they get here: these keys hold only the
+    /// hashes of sealed objects and where each may go.
+    pub async fn set_config(&mut self, env: &str, set: Map<String, Value>, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        check_config_extra(&set)?;
+        if let Some(r) = self.via_hub(env, "configure", json!({"change": {"extra": set}, "signer": signer})).await? {
+            return record_of(&r);
+        }
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        let mut config = cur.config.clone();
+        for (k, v) in set {
+            if v.is_null() {
+                config.extra.remove(&k);
+            } else {
+                config.extra.insert(k, v);
+            }
+        }
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.config = config.clone();
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        let evidence = config_evidence(&cur, &config);
+        Ok(self.commit(&cur, &etag, next, evidence, signer, "configure", responsible).await?.record)
+    }
+
+    /// Finish an approved configure request: write the config it asked for, which humans
+    /// approved. (A promote or rollback is finished by running it again; a configure can't
+    /// always be, because a secret sealed again is a different ciphertext.)
+    pub async fn finish(&mut self, env: &str, id: &str, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        if let Some(r) = self.via_hub(env, "finish", json!({"request": id, "signer": signer})).await? {
+            return record_of(&r);
+        }
+        let req = self.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        if req.kind != "configure" {
+            return Err(err("usage", format!("request {id} is a {}: finish it with shadow {} {env}", req.kind, req.kind)));
+        }
+        if !record_hash_is(&req.prev, &cur) {
+            return Err(err("stale", format!("{env} changed since request {id} was made; make the change again")));
+        }
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.config = req.config.clone();
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        let evidence = config_evidence(&cur, &req.config);
+        Ok(self.commit(&cur, &etag, next, evidence, signer, "configure", responsible).await?.record)
+    }
+
+    /// Route changes configured on an environment that are not live yet.
+    pub async fn staged_routes(&mut self, rec: &EnvRecord) -> Result<RouteChanges> {
+        let served = match &rec.ns {
+            Some(ns) => self.cb.get_ns(ns).await?,
+            None => NsMap::new(),
+        };
+        let mut out = RouteChanges::default();
+        for (route, name) in &rec.config.routes {
+            match rec.entries.get(route) {
+                None => out.added.push(route.clone()),
+                Some(h) if served.get(name) != Some(h) => out.changed.push(route.clone()),
+                _ => {}
+            }
+        }
+        // A router's routes are known only once promote evaluates it: while one is configured,
+        // the routes it gave last time are not staged removals.
+        let routed = rec.config.routes.contains_key(shadow_runtime::router::ROUTER);
+        for route in rec.entries.keys() {
+            if !rec.config.routes.contains_key(route) && !(routed && route != shadow_runtime::router::ROUTER) {
+                out.removed.push(route.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve_entries(&mut self, ns: &NsMap, routes: &Entries) -> Result<Entries> {
+        let mut out = Entries::new();
+        for (route, name) in routes {
+            let Some(h) = ns.get(name) else {
+                return Err(err("missing", format!("route {route} points at '{name}', which does not exist in the candidate namespace")));
+            };
+            let d = self.cb.get_def(h).await?;
+            if let Def::Fn(t) = &*d {
+                self.entry_problem(ns, route, name, t, false)?;
+            }
+            out.insert(route.clone(), h.clone());
+        }
+        Ok(out)
+    }
+
+    /// Why a function cannot be an entry point, as an error: generic (environments grant
+    /// concrete effects and serve concrete types), or performing a local effect it does not
+    /// handle. A layer (`effect_params`) may be generic over effects: it runs what it wraps.
+    fn entry_problem(&self, ns: &NsMap, route: &str, name: &str, t: &TermDef, effect_params: bool) -> Result<()> {
+        if let Some(tp) = &t.tparams
+            && tp
+                .iter()
+                .enumerate()
+                .any(|(i, p)| (p.eff && !effect_params) || p.bounds.as_ref().is_some_and(|b| !b.is_empty()) || (!p.eff && !msg_only_param(&t.sig, i as u32)))
+        {
+            let names: Vec<&str> = tp.iter().map(|p| p.n.as_str()).collect();
+            let mut detail = Map::new();
+            detail.insert("route".into(), json!(route));
+            detail.insert("name".into(), json!(name));
+            return Err(Box::new(ShadowError::new(
+                "config",
+                format!("route {route} points at '{name}', which is generic (<{}>); routes need a concrete function", names.join(", ")),
+                None,
+                detail,
+                DiagParts {
+                    id: Some("S0313".into()),
+                    help: Some(vec![Help::msg(format!("add a non-generic function that calls '{name}' with concrete types, and route to it"))]),
+                    ..Default::default()
+                },
+            )));
+        }
+        // A local effect is the program's own business: it must be handled before it reaches a route.
+        let local: Vec<String> = sig_eff(&t.sig).into_iter().filter(|e| is_local_eff(e)).collect();
+        if !local.is_empty() {
+            let tparams: Vec<String> = t.tparams.iter().flatten().map(|p| p.n.clone()).collect();
+            let names = self.cb.names(ns);
+            let shown: Vec<String> = local.iter().map(|e| shadow_lang::print::print_effect(e, &tparams, Some(&names))).collect();
+            let mut detail = Map::new();
+            detail.insert("route".into(), json!(route));
+            detail.insert("name".into(), json!(name));
+            detail.insert("effects".into(), json!(shown));
+            let first = shown[0].split('<').next().unwrap_or("").to_string();
+            return Err(Box::new(ShadowError::new(
+                "config",
+                format!("route {route} points at '{name}', which performs {} without handling it", shown.join(", ")),
+                None,
+                detail,
+                DiagParts {
+                    id: Some("S0404".into()),
+                    help: Some(vec![Help::msg(format!(
+                        "handle it inside '{name}' (`handle ... with {first} {{ ... }}`, or `catch(fn() => ...)` for Fail), or route to a wrapper that does"
+                    ))]),
+                    ..Default::default()
+                },
+            )));
+        }
+        Ok(())
+    }
+
+    /// The routes of the environment's router function (`--router`), added to `entries`. The
+    /// function is evaluated here, once, with no effects granted and a fuel budget, and its
+    /// value flattened: a route with nothing in front of its handler points at the handler, as
+    /// a `--route` would; one behind guards or layers at a definition made for it, whose body
+    /// runs the chain and whose effects are the chain's together. Problems with a route are
+    /// blocks, as for `--route`; what each route runs goes into the evidence.
+    #[allow(clippy::too_many_arguments)]
+    async fn expand_router(
+        &mut self,
+        ns: &NsMap,
+        routes: &Entries,
+        entries: &mut Entries,
+        blocked: &mut Vec<String>,
+        impls: &HashMap<String, RespondImpl>,
+        responds: &mut Vec<Responds>,
+        settings: &mut RouteSettingsMap,
+    ) -> Result<Vec<Routed>> {
+        use shadow_runtime::router::{ROUTER, check_settings, flatten};
+        let (Some(name), Some(h)) = (routes.get(ROUTER).cloned(), entries.get(ROUTER).cloned()) else { return Ok(vec![]) };
+        self.cb.preload([h.as_str()]).await?;
+        let d = self.cb.get_def(&h).await?;
+        let shape_ok = match &*d {
+            Def::Fn(t) => {
+                matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && matches!(&**ret, Type::Named { h, .. } if h == "Router"))
+            }
+            _ => false,
+        };
+        if !shape_ok {
+            blocked.push(format!("the router {name} must be a function that takes nothing, performs no effects and returns a Router, as in `fn {name}(): Router {{ Router.routes([...]) }}`"));
+            return Ok(vec![]);
+        }
+        // A `Router<c>` for any c but Unit has routes waiting for a guard's value nothing passes on.
+        if let Def::Fn(t) = &*d
+            && let Type::Fn { ret, .. } = &t.sig
+            && let Type::Named { args: Some(a), .. } = &**ret
+            && let Some(c) = a.first().filter(|c| !matches!(c, Type::Unit))
+        {
+            let names = self.cb.names(ns);
+            let shown = shadow_lang::print::print_type(c, &names, None, &[]);
+            blocked.push(format!("the router {name} returns Router<{shown}>: its routes take the {shown} a guard passes on, so put them under Route.with(guard, ...) and return a Router"));
+            return Ok(vec![]);
+        }
+        let defs = FrozenDefs::of(&self.cb);
+        let h2 = h.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(std::collections::HashSet::new()), fuel: Some(ROUTER_FUEL) });
+            rt.call(&h2, vec![]).map_err(|e| e.message()).and_then(|v| flatten(&v))
+        });
+        let flat = match run.await {
+            Ok(Ok(f)) => f,
+            Ok(Err(m)) => {
+                blocked.push(format!("the router {name} could not be evaluated: {m}"));
+                return Ok(vec![]);
+            }
+            Err(e) => {
+                blocked.push(format!("the router {name} could not be evaluated: it crashed ({e})"));
+                return Ok(vec![]);
+            }
+        };
+        if let Err(m) = check_settings(&flat) {
+            blocked.push(format!("{name}: {m}"));
+            return Ok(vec![]);
+        }
+        let names = self.cb.names(ns);
+        let fn_name = |h: &str| shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
+        let show = |t: &Type| shadow_lang::print::print_type(t, &names, None, &[]);
+        let extract_impls = self.trait_impls(ns, "Extract");
+        let decode_impls = self.trait_impls(ns, "Decode");
+        let mut routed = vec![];
+        let mut built: Vec<(String, std::result::Result<String, Def>)> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for r in flat {
+            let key = r.key.clone();
+            if !seen.insert(key.clone()) {
+                blocked.push(format!("{name} has two routes for {key}; keep one"));
+                continue;
+            }
+            if entries.contains_key(&key) {
+                blocked.push(format!("{key} is both a --route of this environment and a route of {name}; drop one"));
+                continue;
+            }
+            // Every step is a named function, so the evidence can name it and its hash is its own.
+            let mut problems = vec![];
+            let mut named = |role: &str, v: &RtValue| -> Option<String> {
+                match v {
+                    RtValue::Fn(f) if f.dicts.is_none() => Some(f.h.clone()),
+                    RtValue::Fn(_) => {
+                        problems.push(format!("{key} in {name}: its {role} has trait bounds; a router's functions must be concrete"));
+                        None
+                    }
+                    RtValue::Clo(_) => {
+                        problems.push(format!("{key} in {name}: its {role} is a lambda; a router's handlers, guards and layers are named top-level functions, so the evidence can name them"));
+                        None
+                    }
+                    other => {
+                        problems.push(format!("{key} in {name}: its {role} is {}, not a named function", shadow_runtime::show_value(other)));
+                        None
+                    }
+                }
+            };
+            let handler = named("handler", &r.handler);
+            // A builtin layer (Layer.sameOrigin(...)) is written back as the call that made it;
+            // the functions it takes (a rate limit's key, or its rule and refusal) are named like
+            // any other step, and their effects are the route's.
+            let chain: Vec<(String, Step)> = r
+                .chain
+                .iter()
+                .map(|(k, f)| match shadow_runtime::router::builtin_layer(f) {
+                    Some((b, None)) if k == "layer" => (k.clone(), Step::Builtin { name: b, exprs: None, shown: b.to_string(), uses: vec![] }),
+                    Some((b, Some(args))) if k == "layer" => {
+                        let mut exprs = vec![];
+                        let mut shown = vec![];
+                        let mut uses = vec![];
+                        for a in &args {
+                            match a {
+                                RtValue::Fn(_) | RtValue::Clo(_) => {
+                                    let h = named(&format!("{b}'s function"), a).unwrap_or_default();
+                                    exprs.push(ref_to(&h));
+                                    shown.push(fn_name(&h));
+                                    uses.push(h);
+                                }
+                                other => {
+                                    let j = shadow_runtime::value::to_json(other);
+                                    shown.push(shown_arg(other));
+                                    exprs.push(lit_expr(&j));
+                                }
+                            }
+                        }
+                        (k.clone(), Step::Builtin { name: b, exprs: Some(exprs), shown: format!("{b}({})", shown.join(", ")), uses })
+                    }
+                    _ => (k.clone(), Step::Named(named(k, f))),
+                })
+                .collect();
+            if !problems.is_empty() {
+                blocked.extend(problems);
+                continue;
+            }
+            let handler = handler.unwrap_or_default();
+            let term = |h: &str| self.cb.try_def(h).and_then(|d| d.as_term().cloned());
+            let mut effects: Vec<String> = vec![];
+            let mut ctx: Option<Type> = None;
+            let mut shown_chain = vec![];
+            let mut steps = vec![];
+            // Takes one Request, or the guard's value and a Request.
+            let takes = |params: &[Type], ctx: &Option<Type>| -> std::result::Result<(), String> {
+                match (params, ctx) {
+                    ([Type::Request], _) => Ok(()),
+                    ([c, Type::Request], Some(want)) if c == want => Ok(()),
+                    ([c, Type::Request], Some(want)) => Err(format!("takes {} first, but the guard in front of it passes on {}", show(c), show(want))),
+                    ([_, Type::Request], None) => Err("takes a guard's value first, but no guard (Route.with) is in front of it".to_string()),
+                    _ => Err(format!(
+                        "takes {}; it must take one Request, or a guard's value and then a Request",
+                        if params.is_empty() { "nothing".to_string() } else { params.iter().map(show).collect::<Vec<_>>().join(", ") }
+                    )),
+                }
+            };
+            for (kind, step) in &chain {
+                let h = match step {
+                    Step::Named(h) => h.clone().unwrap_or_default(),
+                    Step::Builtin { name: b, exprs, shown, uses } => {
+                        shown_chain.push(format!("layer {shown}"));
+                        if *b == "Layer.rateLimit" || *b == "Layer.rateLimitBy" {
+                            effects.push("RateLimit".into());
+                        }
+                        for u in uses {
+                            if let Some(t) = term(u) {
+                                self.entry_problem(ns, &key, &fn_name(u), &t, false)?;
+                                if let Type::Fn { eff, .. } = &t.sig {
+                                    effects.extend(eff.iter().cloned());
+                                }
+                            }
+                        }
+                        let bref = Expr::new(ExprKind::Builtin { name: b.to_string(), d: None });
+                        let call = match exprs {
+                            Some(args) => Expr::new(ExprKind::Call { f: Box::new(bref), args: args.clone(), using: None, pipe: false }),
+                            None => bref,
+                        };
+                        steps.push(Expr::new(ExprKind::List { items: vec![lit_text(kind), call] }));
+                        continue;
+                    }
+                };
+                let fname = fn_name(&h);
+                shown_chain.push(format!("{kind} {fname}"));
+                let Some(t) = term(&h) else {
+                    problems.push(format!("{key} in {name}: its {kind} {fname} is not a function"));
+                    continue;
+                };
+                self.entry_problem(ns, &key, &fname, &t, kind == "layer")?;
+                let Type::Fn { params, ret, eff } = &t.sig else { continue };
+                effects.extend(eff.iter().filter(|e| !shadow_lang::core::is_eff_param(e)).cloned());
+                if kind == "guard" {
+                    if let Err(m) = takes(params, &ctx) {
+                        problems.push(format!("{key} in {name}: the guard {fname} {m}"));
+                    }
+                    match &**ret {
+                        Type::Named { h: rh, args: Some(a) } if rh == "Result" && a.len() == 2 && shadow_runtime::http::answers(ret) == shadow_runtime::http::Answers::Result => ctx = Some(a[0].clone()),
+                        other => problems.push(format!("{key} in {name}: the guard {fname} returns {}; a guard returns Result<c, HttpError> (or Result<c, Response>): Ok(c) lets the request through, Err answers it", show(other))),
+                    }
+                } else {
+                    let ok = matches!(&params[..], [Type::Request, Type::Fn { params: np, ret: nr, .. }] if matches!(&np[..], [Type::Request]) && matches!(**nr, Type::Response))
+                        && matches!(**ret, Type::Response);
+                    if !ok {
+                        problems.push(format!(
+                            "{key} in {name}: the layer {fname} has type {}; a layer is fn(Request, fn(Request) -> Response / {{e}}) -> Response / {{e, ...}}",
+                            show(&t.sig)
+                        ));
+                    }
+                }
+                steps.push(shadow_core::ast::Expr::new(ExprKind::List { items: vec![lit_text(kind), ref_to(&h)] }));
+            }
+            let hname = fn_name(&handler);
+            let Some(t) = term(&handler) else {
+                blocked.push(format!("{key} in {name}: its handler {hname} is not a function"));
+                continue;
+            };
+            self.entry_problem(ns, &key, &hname, &t, false)?;
+            // A route with nothing in front of its handler gets its impls later, as a --route does.
+            let mut resp: Vec<(&str, String)> = vec![];
+            let mut extract: Vec<Expr> = vec![];
+            let mut reads: Vec<String> = vec![];
+            // A handler that takes anything but one Request is served through Router.serve,
+            // which fills its parameters: the guard's value, then each extractor.
+            let plain = matches!(&t.sig, Type::Fn { params, .. } if matches!(&params[..], [Type::Request]));
+            let classic = matches!(&t.sig, Type::Fn { params, .. } if matches!(&params[..], [Type::Request]) || (matches!(&params[..], [_, Type::Request]) && ctx.is_some()));
+            if let Type::Fn { params, .. } = &t.sig
+                && !classic
+            {
+                match self.extractors(&key, params, &ctx, &extract_impls, &decode_impls, &show) {
+                    Ok((x, r)) => {
+                        extract = x;
+                        reads = r;
+                    }
+                    Err(m) => problems.push(format!("{key} in {name}: the handler {hname} {m}")),
+                }
+            }
+            if let Type::Fn { params, ret, eff } = &t.sig {
+                if chain.is_empty() && plain {
+                    // Served as a --route would be; the checks every entry gets run later. Only
+                    // the shape that needs a guard is caught here, with its own message.
+                    if let [_, Type::Request] = &params[..] {
+                        problems.push(format!("{key} in {name}: the handler {hname} takes a guard's value first, but no guard (Route.with) is in front of it"));
+                    }
+                } else {
+                    if classic && let Err(m) = takes(params, &ctx) {
+                        problems.push(format!("{key} in {name}: the handler {hname} {m}"));
+                    }
+                    let found = responders(ret, impls);
+                    problems.extend(found.iter().filter(|(_, i)| i.bounded).map(|(_, i)| bounded_impl(&key, &i.name)));
+                    if !found.iter().any(|(r, _)| *r == "err") {
+                        problems.extend(return_problem(&key, ret, |e| show(e)));
+                    }
+                    if !found.is_empty() {
+                        responds.push(Responds {
+                            route: key.clone(),
+                            handler: hname.clone(),
+                            impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect(),
+                        });
+                    }
+                    resp = found.iter().map(|(r, i)| (*r, i.h.clone())).collect();
+                }
+                effects.extend(eff.iter().cloned());
+            }
+            if !problems.is_empty() {
+                blocked.extend(problems);
+                continue;
+            }
+            if !r.settings.is_empty() {
+                settings.insert(key.clone(), r.settings.clone());
+            }
+            routed.push(Routed { route: key.clone(), router: name.clone(), handler: hname, chain: shown_chain, reads, settings: r.settings.describe() });
+            built.push((key, if chain.is_empty() && plain { Ok(handler) } else { Err(chain_def(steps, &handler, dedup_sorted(effects), &resp, &extract)) }));
+        }
+        // In the router's order: the handler itself, or the definition made for its chain.
+        for (key, target) in built {
+            let h = match target {
+                Ok(h) => h,
+                Err(def) => self.cb.put_built(def),
+            };
+            entries.insert(key, h);
+        }
+        self.cb.flush().await?;
+        Ok(routed)
+    }
+
+    /// The dictionaries `Router.serve` fills a handler's parameters with, one per parameter, and
+    /// what they read, for the evidence. The first parameter is the guard's value when a guard is
+    /// in front of the handler; the others are `Body<T>` (the JSON body, through `Decode`),
+    /// `Query<T>`, `Path<T>`, `FormBody<T>` (through `Form`), `Request`, or a type with an
+    /// `impl Extract`. `Path<T>` must name only the route's own parameters.
+    #[allow(clippy::too_many_arguments)]
+    fn extractors(
+        &self,
+        key: &str,
+        params: &[Type],
+        ctx: &Option<Type>,
+        extract: &HashMap<String, RespondImpl>,
+        decode: &HashMap<String, RespondImpl>,
+        show: &dyn Fn(&Type) -> String,
+    ) -> std::result::Result<(Vec<Expr>, Vec<String>), String> {
+        let mut out = vec![];
+        let mut reads = vec![];
+        for (i, p) in params.iter().enumerate() {
+            if i == 0
+                && let Some(c) = ctx
+            {
+                if p != c {
+                    return Err(format!("takes {} first, but the guard in front of it passes on {}", show(p), show(c)));
+                }
+                out.push(no_dict());
+                continue;
+            }
+            let wrapped = shadow_runtime::router::wrapper(p);
+            let inner = match p {
+                Type::Named { args: Some(a), .. } if wrapped.is_some() => a[0].clone(),
+                _ => Type::Unit,
+            };
+            match (p, wrapped) {
+                (Type::Request, _) => {
+                    reads.push("the request".into());
+                    out.push(no_dict());
+                }
+                (_, Some("Body")) => {
+                    reads.push(format!("body {}", show(&inner)));
+                    out.push(match &inner {
+                        Type::Named { h, .. } if decode.contains_key(h) => {
+                            let i = &decode[h];
+                            if i.bounded {
+                                return Err(format!(
+                                    "reads {} through {}, which has trait bounds of its own; write an impl for the concrete type",
+                                    show(&inner),
+                                    i.name
+                                ));
+                            }
+                            ref_to(&i.h)
+                        }
+                        _ => Expr::new(ExprKind::Derive { trait_: "Decode".into(), ty: inner.clone(), d: vec![] }),
+                    });
+                }
+                (_, Some(w)) => {
+                    if w == "Path" {
+                        let have = pattern_params(key);
+                        let fields: Vec<String> = match &inner {
+                            Type::Named { h, .. } => match self.cb.try_def(h).as_deref() {
+                                Some(Def::Type(td)) => td.record.iter().flatten().map(|(n, _)| n.clone()).collect(),
+                                _ => vec![],
+                            },
+                            _ => vec![],
+                        };
+                        let missing: Vec<&String> = fields.iter().filter(|f| !have.contains(f)).collect();
+                        if !missing.is_empty() {
+                            let names: Vec<String> = missing.iter().map(|m| format!(":{m}")).collect();
+                            let has = if have.is_empty() { "none".to_string() } else { have.iter().map(|h| format!(":{h}")).collect::<Vec<_>>().join(", ") };
+                            return Err(format!("reads {} from the path, but the route has no {} (it has {has})", show(p), names.join(", ")));
+                        }
+                    }
+                    let what = match w {
+                        "Query" => "query",
+                        "Path" => "path",
+                        _ => "form",
+                    };
+                    reads.push(format!("{what} {}", show(&inner)));
+                    out.push(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: inner.clone(), d: vec![] }));
+                }
+                _ => match p {
+                    Type::Named { h, .. } if extract.contains_key(h) => {
+                        let i = &extract[h];
+                        if i.bounded {
+                            return Err(format!(
+                                "takes {} through {}, which has trait bounds of its own; write an impl for the concrete type",
+                                show(p),
+                                i.name
+                            ));
+                        }
+                        reads.push(show(p));
+                        out.push(ref_to(&i.h));
+                    }
+                    _ if i == 0 => {
+                        return Err(format!(
+                            "takes {} first, but no guard (Route.with) is in front of it to pass one on, and {} has no `impl Extract`",
+                            show(p),
+                            show(p)
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "takes {}, which no extractor fills: use Body<T>, Query<T>, Path<T>, FormBody<T>, Request, or a type with `impl Extract`",
+                            show(p)
+                        ));
+                    }
+                },
+            }
+        }
+        Ok((out, reads))
+    }
+
+    /// The canonical impls of `Respond` in a namespace, by the hash of the type they answer for.
+    fn respond_impls(&self, ns: &NsMap) -> HashMap<String, RespondImpl> {
+        self.trait_impls(ns, "Respond")
+    }
+
+    /// The canonical impls of a builtin trait in a namespace, by the hash of their type.
+    fn trait_impls(&self, ns: &NsMap, trait_: &str) -> HashMap<String, RespondImpl> {
+        let mut out = HashMap::new();
+        for (name, h) in ns {
+            let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
+            if !t.impl_.as_ref().is_some_and(|i| !i.named && i.trait_ == trait_) {
+                continue;
+            }
+            let Type::Fn { ret, .. } = &t.sig else { continue };
+            let Type::Named { args: Some(a), .. } = &**ret else { continue };
+            let Some(Type::Named { h: ty, .. }) = a.first() else { continue };
+            let bounded = t.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
+            out.insert(ty.clone(), RespondImpl { h: h.clone(), name: name.clone(), bounded });
+        }
+        out
+    }
+
+    /// Routes with nothing in front of their handler (`--route`s, and a router's plain routes)
+    /// whose handler's value answers through impls of `Respond`: each is served by a definition
+    /// made for it (`respond_def`) instead of the handler itself. Routes without one keep
+    /// pointing at their handler, as before.
+    async fn answer_through_impls(
+        &mut self,
+        ns: &NsMap,
+        entries: &mut Entries,
+        blocked: &mut Vec<String>,
+        impls: &HashMap<String, RespondImpl>,
+        responds: &mut Vec<Responds>,
+    ) -> Result<()> {
+        if impls.is_empty() {
+            return Ok(());
+        }
+        let names = self.cb.names(ns);
+        let mut made = vec![];
+        for (route, h) in entries.iter() {
+            if route == shadow_runtime::router::ROUTER || shadow_runtime::schedule::is_schedule_key(route) {
+                continue;
+            }
+            let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
+            let Type::Fn { ret, .. } = &t.sig else { continue };
+            let found = responders(ret, impls);
+            if found.is_empty() {
+                continue;
+            }
+            if let Some((_, i)) = found.iter().find(|(_, i)| i.bounded) {
+                blocked.push(bounded_impl(route, &i.name));
+                continue;
+            }
+            let resp: Vec<(&str, String)> = found.iter().map(|(r, i)| (*r, i.h.clone())).collect();
+            let Some(def) = respond_def(h, &t, &resp) else { continue };
+            let handler = shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
+            responds.push(Responds { route: route.clone(), handler, impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect() });
+            made.push((route.clone(), def));
+        }
+        for (route, def) in made {
+            let h = self.cb.put_built(def);
+            entries.insert(route, h);
+        }
+        self.cb.flush().await?;
+        Ok(())
+    }
+
+    // ---------- evidence ----------
+
+    fn test_key(h: &str) -> String {
+        format!("testcache/{h}--{}", test_handlers_id())
+    }
+
+    pub async fn run_tests(&mut self, ns: &NsMap) -> Result<Vec<TestResult>> {
+        self.budgeted(ns, false).await
+    }
+
+    /// Every test, run now. Approvers use this so a cached result someone else wrote never decides what they see.
+    pub async fn run_tests_fresh(&mut self, ns: &NsMap) -> Result<Vec<TestResult>> {
+        self.budgeted(ns, true).await
+    }
+
+    async fn budgeted(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
+        let own = self.test_budget_ms.is_some() && self.test_deadline.is_none();
+        if own {
+            self.test_deadline = Some(now_ms() + self.test_budget_ms.unwrap_or(0));
+        }
+        let r = self.run_tests_now(ns, fresh).await;
+        if own {
+            self.test_deadline = None;
+        }
+        r
+    }
+
+    async fn run_tests_now(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
+        self.cb.load_ns(ns).await?;
+        let mut tests: Vec<(String, String)> =
+            ns.iter().filter(|(_, h)| matches!(*self.cb.def(h), Def::Test(_))).map(|(n, h)| (n.clone(), h.clone())).collect();
+        tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(&a.0, &b.0).then(shadow_core::hash::utf16_cmp(&a.1, &b.1)));
+        let mut out = vec![];
+        let mut new_results = vec![];
+        let cached: Vec<Option<Value>> = if fresh {
+            vec![None; tests.len()]
+        } else {
+            let store = self.store();
+            futures::future::join_all(tests.iter().map(|(_, h)| {
+                let store = store.clone();
+                let key = Self::test_key(h);
+                async move { store.get(&key).await.ok().flatten().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()) }
+            }))
+            .await
+        };
+        for ((name, h), c) in tests.into_iter().zip(cached) {
+            if let Some(c) = c {
+                out.push(TestResult {
+                    name,
+                    hash: h,
+                    pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
+                    cached: true,
+                    error: c.get("error").and_then(Value::as_str).map(str::to_string),
+                });
+                continue;
+            }
+            let (pass, error) = self.run_test_uncached(&h).await;
+            // A test stopped for time says nothing about the code, so it isn't remembered.
+            if !fresh && !error.as_deref().is_some_and(|e| e.starts_with("out of time")) {
+                new_results.push((Self::test_key(&h), test_body(pass, &error)));
+            }
+            out.push(TestResult { name, hash: h, pass, cached: false, error });
+        }
+        let store = self.store();
+        let wrote = futures::future::join_all(new_results.iter().map(|(k, b)| {
+            let store = store.clone();
+            async move { store.put_if_absent(k, b).await }
+        }))
+        .await;
+        // A Hub writes test results only from its own runs: keep a refused one in the local cache.
+        let refused: Vec<(String, String)> = new_results.into_iter().zip(wrote).filter(|(_, w)| w.is_err()).map(|(kb, _)| kb).collect();
+        if !refused.is_empty() {
+            store.remember(&refused).await;
+        }
+        Ok(out)
+    }
+
+    /// One test by hash, using and filling the same cache as run_tests.
+    pub async fn run_test(&mut self, name: &str, h: &str) -> Result<TestResult> {
+        self.cb.preload([h]).await?;
+        let key = Self::test_key(h);
+        if let Some((c, _)) = get_json::<Value>(&self.cb, &key).await? {
+            return Ok(TestResult {
+                name: name.into(),
+                hash: h.into(),
+                pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
+                cached: true,
+                error: c.get("error").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+        let (pass, error) = self.run_test_uncached(h).await;
+        if !error.as_deref().is_some_and(|e| e.starts_with("out of time")) {
+            let (store, body) = (self.store(), test_body(pass, &error));
+            // A Hub writes test results only from its own runs: keep a refused one in the local cache.
+            if store.put_if_absent(&key, &body).await.is_err() {
+                store.remember(&[(key, body)]).await;
+            }
+        }
+        Ok(TestResult { name: name.into(), hash: h.into(), pass, cached: false, error })
+    }
+
+    /// The checks in a branch's doc examples, as (label, test hash): `doc List.take`,
+    /// `doc List.take #2` for a second one.
+    pub async fn doc_tests(&mut self, map: &shadow_codebase::DocMap) -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        let docs: Vec<(String, String)> = map
+            .names
+            .iter()
+            .map(|(n, e)| (n.clone(), e.doc.clone()))
+            .chain(map.pages.iter().map(|(n, h)| (format!("doc {n}"), h.clone())))
+            .chain(map.guides.iter().map(|(n, h)| (format!("guide {n}"), h.clone())))
+            .collect();
+        for (name, h) in docs {
+            let obj = self.cb.get_doc(&h).await?;
+            let parts = std::iter::once((name.clone(), &obj.part)).chain(obj.members.iter().map(|(m, p)| (format!("{name}.{m}"), p)));
+            for (label, part) in parts {
+                let tests: Vec<&String> = part.examples.iter().filter(|e| e.kind == "test").filter_map(|e| e.def.as_ref()).collect();
+                for (i, t) in tests.iter().enumerate() {
+                    let label = if label.starts_with("doc ") || label.starts_with("guide ") { label.clone() } else { format!("doc {label}") };
+                    out.push((if i == 0 { label } else { format!("{label} #{}", i + 1) }, t.to_string()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run a branch's doc examples that are checks, cached by hash like tests.
+    pub async fn run_doc_tests(&mut self, map: &shadow_codebase::DocMap) -> Result<Vec<TestResult>> {
+        let mut out = vec![];
+        for (label, h) in self.doc_tests(map).await? {
+            out.push(self.run_test(&label, &h).await?);
+        }
+        Ok(out)
+    }
+
+    /// The values of doc examples that show one, by the example's stored function: computed
+    /// once (pure, with a step budget) and kept in the store by hash.
+    pub async fn doc_results(&mut self, hashes: &[String]) -> HashMap<String, std::result::Result<String, String>> {
+        let mut out = HashMap::new();
+        for h in hashes {
+            let key = format!("docresults/{h}");
+            if let Ok(Some((v, _))) = get_json::<Value>(&self.cb, &key).await {
+                let r = match (v.get("ok").and_then(Value::as_str), v.get("error").and_then(Value::as_str)) {
+                    (Some(t), _) => Ok(t.to_string()),
+                    (_, Some(e)) => Err(e.to_string()),
+                    _ => continue,
+                };
+                out.insert(h.clone(), r);
+                continue;
+            }
+            if self.cb.preload([h.as_str()]).await.is_err() || self.cb.storage_closure([h.as_str()]).await.is_err() {
+                continue;
+            }
+            let defs = FrozenDefs::of(&self.cb);
+            let hh = h.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: Some(Default::default()), fuel: Some(1_000_000) });
+                rt.call(&hh, vec![]).map(|v| shadow_runtime::show_value(&v)).map_err(|e| e.message())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("the example crashed: {e}")));
+            let body = match &r {
+                Ok(t) => json!({ "ok": t }),
+                Err(e) => json!({ "error": e }),
+            };
+            let _ = self.store().put_if_absent(&key, &body.to_string()).await;
+            out.insert(h.clone(), r);
+        }
+        out
+    }
+
+    async fn run_test_uncached(&mut self, h: &str) -> (bool, Option<String>) {
+        if let Some(d) = self.test_deadline
+            && now_ms() > d
+        {
+            return (false, Some(format!("out of time: tests may take {} ms in all here", self.test_budget_ms.unwrap_or(0))));
+        }
+        if let Err(e) = self.cb.preload([h]).await {
+            return (false, Some(e.message()));
+        }
+        if let Err(e) = self.cb.storage_closure([h]).await {
+            return (false, Some(e.message()));
+        }
+        let defs = FrozenDefs::of(&self.cb);
+        let h = h.to_string();
+        let run = tokio::task::spawn_blocking(move || {
+            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+            let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(1_000_000) });
+            match rt.call(&h, vec![]) {
+                Ok(RtValue::Bool(true)) => (true, None),
+                Ok(_) => (false, Some("returned false".to_string())),
+                Err(e) => (false, Some(e.message())),
+            }
+        });
+        run.await.unwrap_or_else(|e| (false, Some(format!("the test crashed: {e}"))))
+    }
+
+    /// The effects a definition performs, as environments grant them.
+    pub fn effects_of(&self, h: &str) -> Vec<String> {
+        match self.cb.try_def(h).as_deref() {
+            Some(Def::Fn(t)) | Some(Def::Test(t)) => dedup_sorted(sig_eff(&t.sig).iter().map(|e| self.grant_form(e)).collect()),
+            _ => vec![],
+        }
+    }
+
+    /// `Http<origin hash>` becomes `Http<https://its.url>`.
+    fn grant_form(&self, e: &str) -> String {
+        if let Some((base, h)) = shadow_lang::core::origin_eff(e)
+            && shadow_core::hash::is_hash_like(h)
+            && let Some(Def::Type(t)) = self.cb.try_def(h).as_deref()
+            && let Some(o) = &t.origin
+        {
+            return format!("{base}<{o}>");
+        }
+        e.to_string()
+    }
+
+    /// Gather evidence for moving `env` to `ns_hash` without moving anything.
+    pub async fn evaluate(&mut self, env: &str, ns_hash: &str, opts: &PromoteOptions) -> Result<(Evidence, Entries, EnvRecord, String)> {
+        let ph = crate::timing::Phases::new("evaluate");
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        ph.done("environment record");
+        let config = cur.config.clone();
+        let ns = self.cb.get_ns(ns_hash).await?;
+        self.cb.load_ns(&ns).await?;
+        ph.done("load code");
+        check_schedules(&config.routes)?;
+        let mut entries = self.resolve_entries(&ns, &config.routes).await?;
+        let mut blocked = vec![];
+        blocked.extend(mixed_hash_versions(&ns, &self.cb));
+        let impls = self.respond_impls(&ns);
+        let mut responds = vec![];
+        let mut route_settings = RouteSettingsMap::new();
+        let routed = self.expand_router(&ns, &config.routes, &mut entries, &mut blocked, &impls, &mut responds, &mut route_settings).await?;
+        self.answer_through_impls(&ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
+        let roots: Vec<String> = entries.values().cloned().collect();
+        self.cb.preload(roots.iter()).await?;
+        ph.done("entries and router");
+
+        let holes = self.cb.reachable_holes(&roots).await?;
+        if !holes.is_empty() && config.policy.block_holes {
+            blocked.push(format!("{} hole(s) reachable from entry points", holes.len()));
+        }
+        if !self.held.is_empty() {
+            let reached = self.cb.storage_closure(roots.iter()).await?;
+            for h in &self.held {
+                let mut hashes: Vec<&str> = h.candidates.iter().filter_map(|c| c.hash.as_deref()).collect();
+                hashes.extend(ns.get(&h.name).map(String::as_str));
+                if hashes.iter().any(|x| reached.contains(x.rsplit_once('.').map_or(*x, |(k, _)| k))) {
+                    let who: Vec<String> = h.candidates.iter().map(|c| short_hash(&c.change)).collect();
+                    blocked.push(format!("`{}` is held as a conflict between changes {}; edit it to settle on one", h.name, who.join(" and ")));
+                }
+            }
+        }
+        ph.done("holes");
+        let tests = if opts.fresh { self.run_tests_fresh(&ns).await? } else { self.run_tests(&ns).await? };
+        // Static recipes: made here, before the swap, so no visitor waits for one.
+        let (outputs, recipe_problems) = self.static_outputs(&roots, &cur).await?;
+        blocked.extend(recipe_problems);
+        ph.done("static recipes");
+        ph.done("tests");
+        let failing: Vec<&str> = tests.iter().filter(|t| !t.pass).map(|t| t.name.as_str()).collect();
+        if !failing.is_empty() && config.policy.require_tests {
+            blocked.push(format!("failing tests: {}", failing.join(", ")));
+        }
+        for (route, h) in &entries {
+            let d = self.cb.get_def(h).await?;
+            let problem = match &*d {
+                Def::Fn(t) | Def::Test(t) => route_signature_problem(route, &sig_params(&t.sig)).or_else(|| match &t.sig {
+                    Type::Fn { ret, .. } if !shadow_runtime::schedule::is_schedule_key(route) => return_problem(route, ret, |e| match e {
+                        Type::Named { h, .. } => self.type_names(&ns).get(h).cloned().unwrap_or_else(|| h.clone()),
+                        other => type_tag_of(other),
+                    }),
+                    _ => None,
+                }),
+                other => Some(format!("{route} points at a {}, not a function", def_kind(other))),
+            };
+            blocked.extend(problem);
+        }
+        let routes: Vec<&String> = entries.keys().collect();
+        for (a, b) in ambiguous_routes(&routes) {
+            blocked.push(format!("{a} and {b} match the same requests; drop one, or give one a literal path segment"));
+        }
+
+        let old_entries = cur.entries.clone();
+        if !old_entries.is_empty() {
+            self.cb.preload(old_entries.values()).await?;
+        }
+        let mut effect_delta = vec![];
+        for (route, h) in entries.iter().filter(|(r, _)| *r != shadow_runtime::router::ROUTER) {
+            let after = self.effects_of(h);
+            let before = old_entries.get(route).map(|o| self.effects_of(o)).unwrap_or_default();
+            let not_granted: Vec<String> = granted_effects(&after).into_iter().filter(|e| !shadow_lang::core::grant_allows_code(&config.grants, e)).collect();
+            if !not_granted.is_empty() {
+                blocked.push(format!("{route} needs {}, which {env} does not grant", not_granted.join(", ")));
+            }
+            // No request waits on a transform: only jobs, schedules and other recipes wait.
+            // (A route that queues a job takes on the job's effects, so a route that also performs
+            // Jobs may only be queueing the wait; the server refuses Derive in requests either way.)
+            let waits = after.iter().any(|e| e == "Derive" || e.starts_with("Derive<"));
+            let queues = after.iter().any(|e| e == "Jobs" || e.starts_with("Jobs<"));
+            if !shadow_runtime::schedule::is_schedule_key(route) && waits && !queues {
+                blocked.push(format!(
+                    "{route} waits on a recipe (Derive); a request never waits on a transform, so link the recipe in markup or wait on it in a job"
+                ));
+            }
+            let added = after.iter().filter(|e| !before.contains(e)).cloned().collect();
+            let removed = before.iter().filter(|e| !after.contains(e)).cloned().collect();
+            effect_delta.push(EffectDelta { route: route.clone(), before, after, added, removed });
+        }
+        let irreversible = uniq(effect_delta.iter().flat_map(|d| d.after.clone()).filter(|e| !reversible(e)));
+        ph.done("signatures and effects");
+
+        // Every row this environment holds must stay readable by what will be served.
+        let before_roots: Vec<String> = old_entries.values().cloned().collect();
+        let type_names = self.type_names(&ns);
+        let store = self.store();
+        let (tables, tblocked) =
+            check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &|t| type_names.get(t).cloned()).await?;
+        blocked.extend(tblocked);
+        ph.done("tables");
+
+        // Queued jobs run what their function's name is in the version served when they run.
+        blocked.extend(self.check_queued_jobs(env, &cur, &ns, opts).await?);
+        ph.done("queued jobs");
+
+        // Routes that change which code is reachable from outside.
+        let staged = self.staged_routes(&cur).await?;
+        let mut route_changes = RouteChanges::default();
+        for route in entries.keys() {
+            if !old_entries.contains_key(route) {
+                route_changes.added.push(route.clone());
+            } else if staged.changed.contains(route) {
+                route_changes.changed.push(route.clone());
+            }
+        }
+        for route in old_entries.keys() {
+            if !entries.contains_key(route) {
+                route_changes.removed.push(route.clone());
+            }
+        }
+        let libraries = library_changes(&mut self.cb, (cur.ns.as_deref(), &old_entries), (Some(ns_hash), &entries)).await?;
+        ph.done("routes and libraries");
+
+        let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
+        evidence.tests = tests;
+        evidence.effect_delta = effect_delta;
+        evidence.irreversible = irreversible;
+        evidence.holes = holes.into_iter().map(|(hash, name)| Hole { hash, name }).collect();
+        evidence.blocked = blocked;
+        if !route_changes.is_empty() {
+            evidence.routes = Some(route_changes);
+        }
+        if !tables.is_empty() {
+            evidence.tables = Some(tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
+        }
+        if !libraries.is_empty() {
+            evidence.libraries = Some(libraries);
+        }
+        if !outputs.is_empty() {
+            evidence.outputs = Some(outputs);
+        }
+        if !routed.is_empty() {
+            evidence.routed = Some(routed);
+        }
+        if !responds.is_empty() {
+            evidence.responds = Some(responds);
+        }
+        if !route_settings.is_empty() {
+            evidence.route_settings = Some(route_settings);
+        }
+        if let Some(rule) = self.rule(env).await? {
+            let trust = self.trust().await?.ok_or_else(|| err("internal", "no trust log"))?;
+            let mut history = cur.history.clone();
+            history.extend(cur.ns.clone());
+            let next = NextView { ns: Some(ns_hash), entries: &entries, config: &config, history: &history };
+            let need = approval_needed_for(&mut self.cb, &trust, &rule, &cur, &next).await?;
+            if need.needed {
+                evidence.approval = Some(ApprovalNeed { needed: true, min: need.min, not_initiator: need.not_initiator, reasons: need.reasons });
+            }
+        }
+        ph.done("approval rule");
+        ph.total();
+        Ok((evidence, entries, cur, etag))
+    }
+
+    /// Jobs waiting in `env`'s queue must still find their function, taking the same
+    /// argument, in the version about to be served.
+    async fn check_queued_jobs(&mut self, env: &str, cur: &EnvRecord, next: &NsMap, opts: &PromoteOptions) -> Result<Vec<String>> {
+        let store = self.store();
+        let (pending, _) = shadow_runtime::background::scan(&*store, env).await.map_err(store_err)?;
+        if pending.is_empty() {
+            return Ok(vec![]);
+        }
+        // Which name each queued hash has: in what is served now, or in the versions before it.
+        let mut nss = vec![];
+        for h in cur.ns.iter().chain(cur.history.iter().rev()) {
+            if let Ok(m) = self.cb.get_ns(h).await {
+                nss.push(m);
+            }
+        }
+        let mut by_name: IndexMap<String, (String, usize)> = IndexMap::new();
+        for p in &pending {
+            let Some(name) = nss.iter().find_map(|m| m.iter().find(|(_, h)| **h == p.entry.f).map(|(n, _)| n.clone())) else { continue };
+            by_name.entry(name).or_insert((p.entry.f.clone(), 0)).1 += 1;
+        }
+        let params = |cb: &Codebase, h: &str| -> Option<Value> {
+            match cb.try_def(h).as_deref() {
+                Some(Def::Fn(t)) => match &t.sig {
+                    Type::Fn { params, .. } => serde_json::to_value(params).ok(),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let mut out = vec![];
+        for (name, (old, n)) in by_name {
+            if opts.drop_pending.iter().any(|d| d == &name || d == "*") {
+                continue;
+            }
+            let jobs = format!("{n} queued job{} call{} {name}", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" });
+            let fix = format!(
+                "let {} finish first, or drop {} (`shadow jobs drop {env} {name}`, or promote with --drop-pending {name})",
+                if n == 1 { "it" } else { "them" },
+                if n == 1 { "it" } else { "them" }
+            );
+            match next.get(&name) {
+                None => out.push(format!("{jobs}, which this version does not have: {fix}")),
+                Some(h) if *h != old => {
+                    self.cb.preload([old.clone(), h.clone()].iter()).await?;
+                    if params(&self.cb, &old) != params(&self.cb, h) {
+                        out.push(format!("{jobs}, whose argument type this version changes: {fix}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hash -> name for every type in a namespace, with replaced versions as "an earlier X".
+    fn type_names(&self, ns: &NsMap) -> HashMap<String, String> {
+        use shadow_lang::print::Names;
+        let names = self.cb.names(ns);
+        let mut out = HashMap::new();
+        for d in self.cb.defs_snapshot().keys() {
+            if let Some(n) = names.type_(d) {
+                out.insert(d.clone(), if ns.get(&n) == Some(d) { n } else { format!("an earlier {n}") });
+            }
+        }
+        out
+    }
+
+    /// Promote: gather evidence, then one signed compare-and-swap of the environment pointer.
+    /// On a strict environment this either completes with approvals already given for exactly
+    /// this change, or stops with a pending request (error code "pending").
+    pub async fn promote(&mut self, env: &str, ns_hash: &str, signer: &str, opts: PromoteOptions) -> Result<Promoted> {
+        let mut body = json!({"ns": ns_hash, "signer": signer});
+        if opts.fresh {
+            body["fresh"] = json!(true);
+        }
+        if opts.one_way {
+            body["oneWay"] = json!(true);
+        }
+        if let Some(r) = &opts.responsible {
+            body["responsible"] = json!(r);
+        }
+        if !opts.drop_pending.is_empty() {
+            body["dropPending"] = json!(opts.drop_pending);
+        }
+        if let Some(r) = self.via_hub(env, "promote", body).await? {
+            return promoted_of(&r);
+        }
+        let (evidence, entries, cur, etag) = self.evaluate(env, ns_hash, &opts).await?;
+        let ph = crate::timing::Phases::new("promote");
+        let evidence_hash = evidence.hash();
+        self.put_evidence(&evidence_hash, &evidence).await?;
+        ph.done("evidence written");
+        if !evidence.blocked.is_empty() {
+            let mut detail = Map::new();
+            detail.insert("evidence".into(), json!(evidence_hash));
+            detail.insert("blocked".into(), json!(evidence.blocked));
+            return Err(Box::new(ShadowError::new(
+                "blocked",
+                format!("promotion of {} to {env} blocked:\n  - {}", short_hash(ns_hash), evidence.blocked.join("\n  - ")),
+                None,
+                detail,
+                DiagParts::default(),
+            )));
+        }
+        let settings = evidence.route_settings.clone();
+        let changed =
+            cur.ns.is_some() && (cur.ns.as_deref() != Some(ns_hash) || !same_json(&cur.entries, &entries) || !same_json(&cur.route_settings, &settings));
+        let eh = align_history(cur.history.len(), cur.entry_history.as_ref());
+        let ah = align_history(cur.history.len(), cur.approval_history.as_ref());
+        // Settings history is kept once any version has had settings, so rollback restores them.
+        let keep_sh = cur.route_settings_history.is_some() || cur.route_settings.is_some() || settings.is_some();
+        let sh = align_history(cur.history.len(), cur.route_settings_history.as_ref());
+        let (history, entry_history, approval_history, settings_history) = if changed {
+            let mut h = cur.history.clone();
+            h.push(cur.ns.clone().unwrap_or_default());
+            let mut e = eh;
+            e.push(Some(cur.entries.clone()));
+            let mut a = ah;
+            a.push(cur.approvals.clone());
+            let mut s = sh;
+            s.push(cur.route_settings.clone());
+            (last10(h), last10(e), last10(a), last10(s))
+        } else {
+            (cur.history.clone(), eh, ah, sh)
+        };
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.ns = Some(ns_hash.to_string());
+        next.entries = entries;
+        next.history = history;
+        next.entry_history = Some(entry_history);
+        next.approval_history = Some(approval_history);
+        next.route_settings = settings;
+        next.route_settings_history = if keep_sh { Some(settings_history) } else { None };
+        next.evidence = Some(evidence_hash);
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        let r = self.commit(&cur, &etag, next, evidence, signer, "promote", opts.responsible.as_deref()).await;
+        ph.done("record written");
+        ph.total();
+        r
+    }
+
+    /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
+    /// on this machine: every pure definition that takes nothing and can give a page or a recipe
+    /// is run, the recipes it links are made (or taken from the version served now), and their
+    /// files are kept by hash under `cache/outputs/`. A recipe that fails blocks the promote.
+    async fn static_outputs(&mut self, roots: &[String], cur: &EnvRecord) -> Result<(Vec<Value>, Vec<String>)> {
+        fn gives_page(t: &Type) -> bool {
+            match t {
+                Type::Response => true,
+                Type::Named { h, args } => h == "Html" || h == "Derived" || args.iter().flatten().any(gives_page),
+                Type::List { a } | Type::Option { a } => gives_page(a),
+                _ => false,
+            }
+        }
+        let reached = self.cb.storage_closure(roots.iter()).await?;
+        let defs = FrozenDefs::of(&self.cb);
+        let mut cands: Vec<String> = defs
+            .0
+            .iter()
+            .filter(|(h, d)| {
+                reached.contains(h.as_str())
+                    && matches!(&***d, Def::Fn(t) if matches!(&t.sig, Type::Fn { params, ret, eff } if params.is_empty() && eff.is_empty() && gives_page(ret)))
+            })
+            .map(|(h, _)| h.clone())
+            .collect();
+        cands.sort();
+        if cands.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        // What the version served now already made: kept, not made again.
+        let mut before = HashMap::new();
+        if let Some(eh) = &cur.evidence
+            && let Ok(Some(o)) = self.store().get(&format!("evidence/{eh}")).await
+            && let Ok(e) = serde_json::from_str::<Evidence>(&o.body)
+        {
+            for x in e.outputs.unwrap_or_default() {
+                if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {
+                    before.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        let store = self.store();
+        let made = tokio::task::spawn_blocking(move || {
+            let handler = Arc::new(shadow_runtime::handlers::StaticHandler::new(store, before));
+            let mut linked: Vec<Arc<shadow_runtime::value::DerivedVal>> = vec![];
+            for h in cands.iter().take(MAX_STATIC_PAGES) {
+                // Pages are pure: run with nothing granted, and keep the recipes they link.
+                let rt = Runtime::new(
+                    defs.clone(),
+                    RuntimeOptions { handler: handler.clone(), granted: Some(std::collections::HashSet::new()), fuel: Some(1_000_000) },
+                );
+                if let Ok(RtValue::Derived(d)) = rt.call(h, vec![]) {
+                    linked.push(d);
+                }
+                linked.extend(rt.take_linked());
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut outputs = vec![];
+            let mut problems = vec![];
+            for d in linked.into_iter().filter(|d| seen.insert(d.key.clone())).take(MAX_STATIC_RECIPES) {
+                let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: None, fuel: None });
+                match rt.realize(&d) {
+                    Ok(v) => outputs.push(json!({ "key": d.hex(), "value": shadow_runtime::value::to_json(&v) })),
+                    Err(e) => problems.push(format!("recipe {} ({}) failed: {}", short_hash(&d.key), short_hash(&d.work), e.text)),
+                }
+            }
+            (outputs, problems)
+        })
+        .await
+        .map_err(|e| err("internal", e.to_string()))?;
+        Ok(made)
+    }
+
+    async fn put_evidence(&self, h: &str, e: &Evidence) -> Result<()> {
+        let body = serde_json::to_string(e).map_err(|x| err("internal", x.to_string()))?;
+        self.store().put_if_absent(&format!("evidence/{h}"), &body).await.map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Write `next`, or, if the trust log says this change needs humans, use the approvals
+    /// given for it or open a pending request.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit(
+        &mut self,
+        cur: &EnvRecord,
+        etag: &str,
+        mut next: EnvRecord,
+        mut evidence: Evidence,
+        signer: &str,
+        kind: &str,
+        responsible: Option<&str>,
+    ) -> Result<Promoted> {
+        let env = cur.env.clone();
+        let trust = self.trust().await?;
+        let rule = trust.as_ref().and_then(|t| t.rule(&env).cloned());
+        let mut evidence_hash = evidence.hash();
+        let (Some(trust), Some(rule)) = (trust, rule) else {
+            next.approvals = None;
+            let record = self.write(next, Some(etag)).await?;
+            return Ok(Promoted { record, evidence, evidence_hash });
+        };
+        self.require_guard(&env).await?;
+        let need = approval_needed_for(
+            &mut self.cb,
+            &trust,
+            &rule,
+            cur,
+            &NextView { ns: next.ns.as_deref(), entries: &next.entries, config: &next.config, history: &next.history },
+        )
+        .await?;
+        if !need.needed {
+            next.approvals = need.carry;
+            let record = self.write(next, Some(etag)).await?;
+            return Ok(Promoted { record, evidence, evidence_hash });
+        }
+        let prev = record_hash(cur);
+        let id = request_id_of(&env, &prev, next.ns.as_deref(), &next.entries, &next.config);
+        let core = evidence_core_hash(&evidence);
+        let signer_key = self.keys.ensure(signer).await?;
+        if self.pending(&env, &id).await?.is_none() {
+            let req = PendingRequest {
+                v: 1,
+                id: id.clone(),
+                env: env.clone(),
+                kind: kind.into(),
+                prev: prev.clone(),
+                from: cur.ns.clone(),
+                ns: next.ns.clone(),
+                entries: next.entries.clone(),
+                config: next.config.clone(),
+                evidence: core.clone(),
+                initiator: signer.into(),
+                initiator_key: signer_key.key_id.clone(),
+                responsible: responsible.map(str::to_string),
+                created: iso_now(),
+                needs: Needs { min: need.min, not_initiator: need.not_initiator, reasons: need.reasons.clone() },
+                extra: Map::new(),
+            };
+            let body = serde_json::to_string(&req).map_err(|e| err("internal", e.to_string()))?;
+            self.store().put_if_absent(&format!("pending/{env}/{id}"), &body).await.map_err(store_err)?;
+        }
+        let req = self.pending(&env, &id).await?.ok_or_else(|| err("missing", format!("pending request {id} vanished")))?;
+        let approvals = self.approvals_for(&env, &id).await?;
+        let usable: Vec<Approval> =
+            approvals.iter().filter(|a| a.field("evidence") == Some(core.as_str()) && a.field("prev") == Some(prev.as_str())).cloned().collect();
+        let mut resp = IndexMap::new();
+        resp.insert(id.clone(), req.responsible.clone());
+        let cover = approvals_cover(
+            &trust,
+            &rule,
+            &Served { env: &env, ns: next.ns.as_deref(), entries: &next.entries, config: &next.config },
+            Some(&usable),
+            &CoverOpts {
+                now: Some(now_ms()),
+                prev: Some(&prev),
+                min: Some(need.min),
+                not_initiator: need.not_initiator,
+                fresh: true,
+                responsible: Some(&resp),
+                also_not: responsible,
+            },
+        );
+        if !cover.ok {
+            let stale: Vec<String> = approvals.iter().filter(|a| a.field("evidence") != Some(core.as_str())).map(|a| a.principal.clone()).collect();
+            let so_far = if cover.humans.is_empty() { String::new() } else { format!("; approved so far by {}", cover.humans.join(", ")) };
+            let stale_t =
+                if stale.is_empty() { String::new() } else { format!("; the evidence changed since {} approved, so they must look again", stale.join(", ")) };
+            let mut detail = Map::new();
+            detail.insert("request".into(), json!(id));
+            detail.insert("env".into(), json!(env));
+            detail.insert("needs".into(), serde_json::to_value(&req.needs).unwrap_or(Value::Null));
+            detail.insert("approvedBy".into(), json!(cover.humans));
+            detail.insert("problems".into(), json!(cover.problems));
+            detail.insert("evidence".into(), json!(evidence_hash));
+            return Err(Box::new(ShadowError::new(
+                "pending",
+                format!("{env} needs {} human approval(s) for this change ({}). Request {id} is waiting{so_far}{stale_t}.", need.min, need.reasons.join("; ")),
+                None,
+                detail,
+                DiagParts::default(),
+            )));
+        }
+        let used: Vec<Approval> = usable.into_iter().filter(|a| cover.humans.contains(&a.principal)).collect();
+        evidence.approvals = used.iter().map(|a| UsedApproval { principal: a.principal.clone(), key_id: a.key_id() }).collect();
+        evidence_hash = evidence.hash();
+        self.put_evidence(&evidence_hash, &evidence).await?;
+        if next.evidence.is_some() {
+            next.evidence = Some(evidence_hash.clone());
+        }
+        next.approvals = Some(used);
+        let record = self.write(next, Some(etag)).await?;
+        Ok(Promoted { record, evidence, evidence_hash })
+    }
+
+    // ---------- pending requests and approvals ----------
+
+    pub async fn pending(&self, env: &str, id: &str) -> Result<Option<PendingRequest>> {
+        Ok(get_json::<PendingRequest>(&self.cb, &format!("pending/{env}/{id}")).await?.map(|x| x.0))
+    }
+
+    pub async fn pending_requests(&self, env: Option<&str>) -> Result<Vec<PendingRequest>> {
+        let prefix = match env {
+            Some(e) => format!("pending/{e}/"),
+            None => "pending/".into(),
+        };
+        let mut out = vec![];
+        for k in self.store().list(&prefix).await.map_err(store_err)? {
+            let Ok(Some((r, _))) = get_json::<PendingRequest>(&self.cb, &k).await else { continue };
+            let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
+            // requests for an older state can never be used
+            if cur.is_some_and(|(c, _)| record_hash_is(&r.prev, &c)) {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn approvals_for(&self, env: &str, id: &str) -> Result<Vec<Approval>> {
+        let mut out = vec![];
+        for k in self.store().list(&format!("approvals/{env}/{id}/")).await.map_err(store_err)? {
+            if let Some((a, _)) = get_json::<Approval>(&self.cb, &k).await? {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rebuild a request's evidence on this machine, from the store, with fresh test runs,
+    /// and check it matches what the request claims. This is what an approver is shown.
+    pub async fn review(&mut self, env: &str, id: &str) -> Result<Review> {
+        let Some(req) = self.pending(env, id).await? else { return Err(err("missing", format!("no pending request {id} for {env}"))) };
+        if !request_id_matches(id, &req.env, &req.prev, req.ns.as_deref(), &req.entries, &req.config) {
+            return Err(err("auth", format!("request {id} does not match its own contents; refusing to show it")));
+        }
+        let Some((cur, _)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        if !record_hash_is(&req.prev, &cur) {
+            return Err(err("stale", format!("{env} has changed since request {id} was made; ask for a new one")));
+        }
+        let evidence = match req.kind.as_str() {
+            "promote" => {
+                let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
+                if !same_json(&req.config, &cur.config) {
+                    return Err(err("auth", format!("request {id} carries a different config than {env} has")));
+                }
+                self.evaluate(env, &ns, &PromoteOptions { fresh: true, one_way: true, responsible: None, drop_pending: vec!["*".into()] }).await?.0
+            }
+            "rollback" => rollback_evidence(&cur, req.ns.clone().unwrap_or_default(), req.entries.clone()),
+            "rehash" => {
+                // Re-derive the move from the content alone: same code, new hashes, or refuse.
+                let mut rh = Rehash::new(self.store(), shadow_core::hash::write_version(), true);
+                rh.use_stored_map = false;
+                let (ns, entries, _, _) = rehash_parts(&mut rh, &cur).await?;
+                if req.ns.as_deref() != Some(ns.as_str()) || req.entries != entries {
+                    return Err(err(
+                        "auth",
+                        format!("request {id} is not {env}'s code under new hashes: re-deriving it gives {}; refusing to show it", short_hash(&ns)),
+                    ));
+                }
+                rehash_evidence(&cur, ns, entries)
+            }
+            _ => config_evidence(&cur, &req.config),
+        };
+        let core = evidence_core_hash(&evidence);
+        let intents = match (&req.kind[..], &req.ns) {
+            ("promote", Some(ns)) => self.intents_between(req.from.as_deref(), ns).await?,
+            _ => vec![],
+        };
+        let defs = match &req.ns {
+            Some(ns) => self.def_changes(req.from.as_deref(), ns).await?,
+            None => DefChanges::default(),
+        };
+        let approvals = self.approvals_for(env, id).await?;
+        Ok(Review { matches: evidence_core_hash_is(&req.evidence, &evidence), request: req, evidence, core, intents, defs, approvals })
+    }
+
+    /// The payload a human signs for a request they reviewed.
+    pub fn approval_payload(review: &Review, ttl_minutes: f64) -> Value {
+        let r = &review.request;
+        let b = binding_of(&r.env, r.ns.as_deref(), &r.entries, &r.config);
+        let mut nonce = [0u8; 12];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        let mut p = json!({
+            "v": 1, "kind": "approve", "env": r.env, "request": r.id, "prev": r.prev,
+            "ns": b.ns, "entries": b.entries, "grants": b.grants, "policy": b.policy,
+            "evidence": review.core, "initiator": r.initiator,
+            "expires": iso(now_ms() + (ttl_minutes * 60_000.0) as i64),
+            "nonce": crate::util::b64url(&nonce),
+        });
+        // The secrets and settings the approver saw, so the approval covers exactly them.
+        if let Some(c) = b.config {
+            p["config"] = json!(c);
+        }
+        p
+    }
+
+    /// Approve with a security key. The caller shows the review first.
+    pub async fn approve(&mut self, review: &Review, human: &dyn Sign, ttl_minutes: Option<f64>) -> Result<Approval> {
+        if !review.matches {
+            return Err(err(
+                "auth",
+                format!(
+                    "the evidence rebuilt on this machine does not match request {}; refusing to approve something other than what will run",
+                    review.request.id
+                ),
+            ));
+        }
+        let trust = self.trust().await?;
+        let Some(trust) = trust.filter(|t| t.rule(&review.request.env).is_some()) else {
+            return Err(err("usage", format!("{} is not strict; nothing to approve", review.request.env)));
+        };
+        let payload = Self::approval_payload(review, ttl_minutes.unwrap_or(trust.policy.approval_ttl_minutes));
+        let sig = human.sign(&signed_bytes(&payload), NS_APPROVE)?;
+        self.submit_approval(Approval { principal: human.principal().to_string(), payload, sig: sig.to_value() }).await
+    }
+
+    /// Store an approval after checking it is a real human's.
+    pub async fn submit_approval(&mut self, a: Approval) -> Result<Approval> {
+        let Some(trust) = self.trust().await? else { return Err(err("usage", "this store has no trust log")) };
+        let c = trust.check(&a.payload, NS_APPROVE, &a.sig, Some(now_ms()), false);
+        if !c.ok {
+            return Err(err("auth", format!("approval does not verify: {}", c.error.unwrap_or_default())));
+        }
+        let k = c.key.clone().unwrap_or_else(unreachable_key);
+        if !c.human {
+            return Err(err("auth", format!("{} is not an enrolled human key, or the key was not touched", k.principal)));
+        }
+        if k.principal != a.principal {
+            return Err(err("auth", format!("approval names {} but key {} belongs to {}", a.principal, a.key_id(), k.principal)));
+        }
+        let key = format!(
+            "approvals/{}/{}/{}-{}",
+            a.field("env").unwrap_or(""),
+            a.field("request").unwrap_or(""),
+            safe_key_id(&a.key_id()),
+            a.field("nonce").unwrap_or("")
+        );
+        let body = serde_json::to_string(&a).map_err(|e| err("internal", e.to_string()))?;
+        self.store().put_if_absent(&key, &body).await.map_err(store_err)?;
+        Ok(a)
+    }
+
+    async fn intents_between(&mut self, from: Option<&str>, to: &str) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        for b in self.cb.branches().await? {
+            let Some((ptr, _)) = self.cb.get_branch(&b).await? else { continue };
+            if ptr.ns != to {
+                continue;
+            }
+            for p in self.cb.log(&b, 50).await? {
+                if from.is_some_and(|f| p.patch.result == f) {
+                    break;
+                }
+                out.push(json!({"author": p.patch.author, "intent": p.patch.intent, "time": p.patch.time}));
+            }
+            break;
+        }
+        Ok(out)
+    }
+
+    async fn def_changes(&mut self, from: Option<&str>, to: &str) -> Result<DefChanges> {
+        let a = match from {
+            Some(f) => self.cb.get_ns(f).await?,
+            None => NsMap::new(),
+        };
+        let b = self.cb.get_ns(to).await?;
+        let mut names: Vec<String> = a.keys().chain(b.keys()).cloned().collect::<IndexSet<_>>().into_iter().collect();
+        names.sort_by(|x, y| shadow_core::hash::utf16_cmp(x, y));
+        let mut out = DefChanges::default();
+        for n in names {
+            match (a.get(&n), b.get(&n)) {
+                (x, y) if x == y => {}
+                (None, _) => out.added.push(n),
+                (_, None) => out.removed.push(n),
+                _ => out.changed.push(n),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete an environment: remove its pointer record, so `env ls` no longer lists it and
+    /// a new `create` may use the name again. Its data (data/<env>/: tables, events, files)
+    /// and the code it served stay in the store. Refused for a strict environment (it is named
+    /// in the trust log: make it relaxed there first, which its humans sign), and, unless
+    /// `force`, for one that serves a version: a server following it would keep serving that
+    /// version until it restarts. Behind a Hub this is one call, which needs an admin token.
+    /// Returns the record that was removed.
+    pub async fn remove(&mut self, env: &str, signer: &str, force: bool) -> Result<EnvRecord> {
+        if let Some(r) = self.via_hub(env, "delete", json!({"signer": signer, "force": force})).await? {
+            self.newest.remove(env);
+            return record_of(&r);
+        }
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        if self.rule(env).await?.is_some() {
+            return Err(err(
+                "policy",
+                format!(
+                    "{env} is strict, so it can't be deleted: the trust log names it. Make it relaxed first with `shadow trust env {env} --relaxed` (signed like any trust change), then delete it"
+                ),
+            ));
+        }
+        if let Some(ns) = cur.ns.as_deref().filter(|_| !force) {
+            return Err(err(
+                "policy",
+                format!(
+                    "{env} serves {}, and a server following it would keep serving that version until it restarts. Stop its servers, then delete it with --force",
+                    short_hash(ns)
+                ),
+            ));
+        }
+        let key = format!("refs/env/{env}");
+        // Only the record read above: if it changed meanwhile, look again.
+        match self.store().get(&key).await.map_err(store_err)? {
+            Some(o) if o.etag == etag => {}
+            _ => return Err(err("raced", format!("environment {env} changed while it was being deleted; retry"))),
+        }
+        if !self.store().delete(&key).await.map_err(store_err)? {
+            return Err(err("missing", format!("no environment {env}")));
+        }
+        self.newest.remove(env);
+        self.notify(env);
+        Ok(cur)
+    }
+
+    /// Rollback: move the pointer back to the previous namespace. Nothing to build or load.
+    pub async fn rollback(&mut self, env: &str, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
+        if let Some(r) = self.via_hub(env, "rollback", json!({"signer": signer})).await? {
+            return record_of(&r);
+        }
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        let Some(target) = cur.history.last().cloned() else { return Err(err("missing", format!("{env} has no earlier version to roll back to"))) };
+        // Restore exactly what was served before, routes included. Records from before
+        // entryHistory existed fall back to today's live routes, resolved in the old namespace.
+        let entry_history = align_history(cur.history.len(), cur.entry_history.as_ref());
+        let approval_history = align_history(cur.history.len(), cur.approval_history.as_ref());
+        let settings_history = align_history(cur.history.len(), cur.route_settings_history.as_ref());
+        let entries = match entry_history.last().cloned().flatten() {
+            Some(e) => e,
+            None => {
+                let live: Entries = cur.config.routes.iter().filter(|(r, _)| cur.entries.contains_key(*r)).map(|(a, b)| (a.clone(), b.clone())).collect();
+                let tns = self.cb.get_ns(&target).await?;
+                self.resolve_entries(&tns, &live).await?
+            }
+        };
+        let mut evidence = rollback_evidence(&cur, target.clone(), entries.clone());
+        // Rows written since must be readable by the version being restored.
+        let tns = self.cb.get_ns(&target).await?;
+        self.cb.load_ns(&tns).await?;
+        let type_names = self.type_names(&tns);
+        let store = self.store();
+        let before: Vec<String> = cur.entries.values().cloned().collect();
+        let after: Vec<String> = entries.values().cloned().collect();
+        let (_, tblocked) = check_tables(&mut self.cb, &*store, env, &before, &after, CheckKind::Rollback, false, &|t| type_names.get(t).cloned()).await?;
+        evidence.blocked.extend(tblocked);
+        // The version comes back with its static outputs: kept ones are reused, collected ones made again.
+        self.cb.preload(after.iter()).await?;
+        let (outputs, recipe_problems) = self.static_outputs(&after, &cur).await?;
+        evidence.blocked.extend(recipe_problems);
+        if !outputs.is_empty() {
+            evidence.outputs = Some(outputs);
+        }
+        let evidence_hash = evidence.hash();
+        self.put_evidence(&evidence_hash, &evidence).await?;
+        if !evidence.blocked.is_empty() {
+            let mut detail = Map::new();
+            detail.insert("evidence".into(), json!(evidence_hash));
+            detail.insert("blocked".into(), json!(evidence.blocked));
+            return Err(Box::new(ShadowError::new(
+                "blocked",
+                format!("rollback of {env} to {} blocked:\n  - {}", short_hash(&target), evidence.blocked.join("\n  - ")),
+                None,
+                detail,
+                DiagParts::default(),
+            )));
+        }
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.ns = Some(target);
+        next.entries = entries;
+        next.history = cur.history[..cur.history.len() - 1].to_vec();
+        next.entry_history = Some(entry_history[..entry_history.len() - 1].to_vec());
+        next.approval_history = Some(approval_history[..approval_history.len() - 1].to_vec());
+        if cur.route_settings_history.is_some() || cur.route_settings.is_some() {
+            next.route_settings = settings_history.last().cloned().flatten();
+            next.route_settings_history = Some(settings_history[..settings_history.len() - 1].to_vec());
+        }
+        next.evidence = Some(evidence_hash);
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+}
+
+impl Environments {
+    /// Move an environment to the same code under the hash version `rh` writes (`shadow store
+    /// rehash`). A strict environment needs its humans to approve the move once, as any
+    /// change; what they are shown is re-derived, so they approve "same code, new hashes".
+    /// None if the environment serves nothing, or already serves the rehashed version; in a
+    /// dry run, Some(from, to) without writing anything.
+    pub async fn rehash(&mut self, env: &str, rh: &mut Rehash, signer: &str) -> Result<Option<RehashMove>> {
+        if self.remote.is_some() {
+            let r = self.via_hub(env, "rehash", json!({ "signer": signer, "dryRun": rh.is_dry_run(), "to": rh.target().name })).await?.unwrap_or(Value::Null);
+            let m = &r["moved"];
+            if m.is_null() {
+                return Ok(None);
+            }
+            let record = match m.get("record").filter(|v| !v.is_null()) {
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| err("store", format!("the Hub's rehash answer: {e}")))?),
+                None => None,
+            };
+            let s = |k: &str| m.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            return Ok(Some(RehashMove { from: s("from"), to: s("to"), record }));
+        }
+        let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        if cur.ns.is_none() {
+            return Ok(None);
+        }
+        let (ns, entries, history, entry_history) = rehash_parts(rh, &cur).await?;
+        let ns_for_record = ns.clone();
+        if cur.ns.as_deref() == Some(ns.as_str()) && cur.entries == entries && cur.history == history {
+            return Ok(None);
+        }
+        let from = cur.ns.clone().unwrap_or_default();
+        if rh.is_dry_run() {
+            return Ok(Some(RehashMove { from, to: ns, record: None }));
+        }
+        rh.flush().await?;
+        let evidence = rehash_evidence(&cur, ns.clone(), entries.clone());
+        let evidence_hash = evidence.hash();
+        self.put_evidence(&evidence_hash, &evidence).await?;
+        let mut next = cur.clone();
+        next.seq = cur.seq + 1;
+        next.ns = Some(ns_for_record);
+        next.entries = entries;
+        next.history = history;
+        next.entry_history = entry_history;
+        next.evidence = Some(evidence_hash);
+        next.prev = Some(record_hash(&cur));
+        next.signer = signer.into();
+        next.key_id = None;
+        let p = self.commit(&cur, &etag, next, evidence, signer, "rehash", None).await?;
+        Ok(Some(RehashMove { from, to: ns, record: Some(p.record) }))
+    }
+}
+
+/// What `Environments::rehash` did to an environment.
+pub struct RehashMove {
+    pub from: String,
+    pub to: String,
+    /// The new record; None in a dry run.
+    pub record: Option<EnvRecord>,
+}
+
+/// What a record serves, and served before, under the version `rh` writes.
+async fn rehash_parts(rh: &mut Rehash, cur: &EnvRecord) -> Result<(String, Entries, Vec<String>, Option<Vec<Option<Entries>>>)> {
+    async fn entries_of(rh: &mut Rehash, e: &Entries) -> Result<Entries> {
+        let mut out = Entries::new();
+        for (k, v) in e {
+            out.insert(k.clone(), rh.rewrite_text(v).await?);
+        }
+        Ok(out)
+    }
+    let ns = rh.hash(cur.ns.as_deref().unwrap_or_default()).await?;
+    let entries = entries_of(rh, &cur.entries).await?;
+    let mut history = Vec::with_capacity(cur.history.len());
+    for h in &cur.history {
+        history.push(if h.is_empty() { h.clone() } else { rh.hash(h).await? });
+    }
+    let entry_history = match &cur.entry_history {
+        None => None,
+        Some(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for e in list {
+                out.push(match e {
+                    Some(e) => Some(entries_of(rh, e).await?),
+                    None => None,
+                });
+            }
+            Some(out)
+        }
+    };
+    Ok((ns, entries, history, entry_history))
+}
+
+fn unreachable_key() -> crate::trust::TrustKey {
+    crate::trust::TrustKey {
+        key_id: String::new(),
+        principal: "?".into(),
+        kind: "agent".into(),
+        ssh: None,
+        pq: None,
+        webauthn: None,
+        presence: "none".into(),
+        scopes: None,
+        expires: None,
+        label: None,
+    }
+}
+
+fn last10<T>(mut v: Vec<T>) -> Vec<T> {
+    let n = v.len();
+    if n > 10 {
+        v.drain(..n - 10);
+    }
+    v
+}
+
+fn test_body(pass: bool, error: &Option<String>) -> String {
+    let mut m = Map::new();
+    m.insert("pass".into(), json!(pass));
+    if let Some(e) = error {
+        m.insert("error".into(), json!(e));
+    }
+    Value::Object(m).to_string()
+}
+
+fn def_kind(d: &Def) -> &'static str {
+    match d {
+        Def::Fn(_) => "fn",
+        Def::Test(_) => "test",
+        Def::Type(_) => "type",
+        Def::Table(_) => "table",
+        Def::Lib(_) => "lib",
+    }
+}
+
+fn record_of(v: &Value) -> Result<EnvRecord> {
+    serde_json::from_value(v.get("record").cloned().unwrap_or(Value::Null)).map_err(|e| err("hub", format!("the hub answered with an unreadable record: {e}")))
+}
+
+/// The builtins of routers (HTTP library phase 2): an older Hub does not know them.
+const ROUTER_BUILTINS: &[&str] = &["Router", "Route", "Handler"];
+
+/// A Hub built before a builtin existed reads a definition that uses it as a reference to a
+/// missing definition, and refuses the promote with "definition Router is not in the store".
+/// A real missing definition shows as a hash (`#0a1b2c3d4e`); a builtin's name is the sign of
+/// an older Hub, so the error says that, and what to do.
+fn older_hub(e: crate::Error, env: &str, op: &str) -> crate::Error {
+    let message = e.message();
+    let Some(name) = message.strip_prefix("definition ").and_then(|m| m.strip_suffix(" is not in the store")) else { return e };
+    let known = shadow_lang::core::is_builtin_typedef(name) || shadow_lang::core::is_builtin_type(name) || shadow_lang::core::builtin(name).is_some();
+    if e.code != "missing" || name.starts_with('#') || !known {
+        return e;
+    }
+    let base = name.split('.').next().unwrap_or(name);
+    let mut help = vec![Help::msg("upgrade the Hub to a build of this version (or newer); nothing was changed by this call")];
+    if ROUTER_BUILTINS.contains(&base) {
+        help.insert(
+            0,
+            Help::msg(format!(
+                "routers (`--router`, Router, Route, Layer) need a Hub from HTTP library phase 2 or later. Until it is upgraded, serve {env} with --route keys (`shadow env set {env} --no-router --route \"GET /=...\"`) and promote a branch without router code: such a Hub cannot load any definition that uses them"
+            )),
+        );
+    }
+    let mut detail = Map::new();
+    detail.insert("builtin".into(), json!(name));
+    detail.insert("hubSaid".into(), json!(message));
+    Box::new(ShadowError::new(
+        "hub",
+        format!("the Hub is older than this shadow: it does not know the builtin `{name}`, which code in this {op} uses (the Hub said: {message})"),
+        None,
+        detail,
+        DiagParts { help: Some(help), ..Default::default() },
+    ))
+}
+
+fn promoted_of(v: &Value) -> Result<Promoted> {
+    let record = record_of(v)?;
+    let evidence = serde_json::from_value(v.get("evidence").cloned().unwrap_or(Value::Null))
+        .map_err(|e| err("hub", format!("the hub answered with unreadable evidence: {e}")))?;
+    let evidence_hash = v.get("evidenceHash").and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(Promoted { record, evidence, evidence_hash })
+}
+
+fn config_evidence(rec: &EnvRecord, config: &EnvConfig) -> Evidence {
+    let added = config.grants.iter().filter(|g| !grant_covers(&rec.config.grants, g)).cloned().collect();
+    let removed = rec.config.grants.iter().filter(|g| !config.grants.contains(g)).cloned().collect();
+    let mut e = Evidence::new(&rec.env, rec.ns.clone(), rec.ns.clone().unwrap_or_default(), "configure", Some(rec.entries.clone()));
+    e.irreversible = uniq(config.grants.iter().filter(|g| !reversible(g)).cloned());
+    e.grants = Some(GrantChange { before: rec.config.grants.clone(), after: config.grants.clone(), added, removed });
+    if !same_json(&rec.config.policy, &config.policy) {
+        e.policy_change = Some(PolicyChange { before: rec.config.policy.clone(), after: config.policy.clone() });
+    }
+    e.config_change = ConfigChange::between(&rec.config.extra, &config.extra);
+    e
+}
+
+/// A namespace's own definitions must share one hash version: a definition's hash covers its
+/// dependencies' hashes, so an sh2 definition over sh1 ones is only as strong as those.
+/// Libraries keep the version they were signed in until their publisher re-releases them.
+pub fn mixed_hash_versions(ns: &NsMap, cb: &Codebase) -> Option<String> {
+    let libs = shadow_codebase::libs_of(ns, cb);
+    let own = ns.iter().filter(|(n, _)| !libs.keys().any(|a| *n == a || n.strip_prefix(a.as_str()).is_some_and(|r| r.starts_with('.'))));
+    let mut by_version: IndexMap<&'static str, Vec<&str>> = IndexMap::new();
+    for (n, h) in own {
+        if let Some((v, _)) = shadow_core::hash::split_hash(h) {
+            by_version.entry(v.name).or_default().push(n);
+        }
+    }
+    if by_version.len() < 2 {
+        return None;
+    }
+    let mut parts: Vec<String> = by_version
+        .iter()
+        .map(|(v, names)| {
+            format!(
+                "{v} ({}{})",
+                names.iter().take(3).copied().collect::<Vec<_>>().join(", "),
+                if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() }
+            )
+        })
+        .collect();
+    parts.sort();
+    Some(format!(
+        "this version mixes hash versions: {}; run `shadow store rehash` to move the store to {}",
+        parts.join(" and "),
+        shadow_core::hash::current_version()
+    ))
+}
+
+fn rehash_evidence(rec: &EnvRecord, to: String, entries: Entries) -> Evidence {
+    Evidence::new(&rec.env, rec.ns.clone(), to, "rehash", Some(entries))
+}
+
+fn rollback_evidence(rec: &EnvRecord, target: String, entries: Entries) -> Evidence {
+    Evidence::new(&rec.env, rec.ns.clone(), target, "rollback", Some(entries))
+}
+
+/// The config keys beyond routes, grants and policy that `set_config` takes, and their shapes.
+pub const CONFIG_EXTRA_KEYS: [&str; 3] = ["secrets", "secretsKey", "settings"];
+
+fn check_config_extra(set: &Map<String, Value>) -> Result<()> {
+    for (k, v) in set {
+        if !CONFIG_EXTRA_KEYS.contains(&k.as_str()) {
+            return Err(err("usage", format!("config key {k} is not one an environment holds ({})", CONFIG_EXTRA_KEYS.join(", "))));
+        }
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "secretsKey" => {
+                if !v.as_str().is_some_and(|s| s.starts_with(crate::secrets::KEY_PREFIX)) {
+                    return Err(err("usage", format!("secretsKey is a public key ({}<base64>)", crate::secrets::KEY_PREFIX)));
+                }
+            }
+            "secrets" => crate::secrets::check_refs(v)?,
+            _ => {
+                if !v.is_object() {
+                    return Err(err("usage", format!("{k} is an object")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why a change to secrets or settings needs humans, one line per kind: names only, never values.
+pub fn config_change_reasons(c: &ConfigChange) -> Vec<String> {
+    let mut out = vec![];
+    for (k, after) in &c.after {
+        let before = c.before.get(k).unwrap_or(&Value::Null);
+        match k.as_str() {
+            "secretsKey" => {
+                out.push(if before.is_null() { "secrets get a key to be sealed to".into() } else { "the key secrets are sealed to changes".into() })
+            }
+            "secrets" | "settings" => {
+                let obj = |v: &Value| v.as_object().cloned().unwrap_or_default();
+                let (b, a) = (obj(before), obj(after));
+                let mut parts = vec![];
+                for (n, v) in &a {
+                    match b.get(n) {
+                        None => parts.push(format!("+{n}")),
+                        Some(o) if canonical(o) != canonical(v) => {
+                            // A secret whose value stays and whose origins change says so.
+                            let what = if k == "secrets" && o.get("hash") == v.get("hash") { "where it may go" } else { "new value" };
+                            parts.push(format!("~{n} ({what})"))
+                        }
+                        _ => {}
+                    }
+                }
+                for n in b.keys().filter(|n| !a.contains_key(*n)) {
+                    parts.push(format!("-{n}"));
+                }
+                out.push(format!("{k} change: {}", parts.join(", ")));
+            }
+            other => out.push(format!("config {other} changes")),
+        }
+    }
+    out
+}
+
+/// What a change will serve, for deciding whether it needs humans.
+pub struct NextView<'a> {
+    pub ns: Option<&'a str>,
+    pub entries: &'a Entries,
+    pub config: &'a EnvConfig,
+    pub history: &'a [String],
+}
+
+/// The approval rule, shared by clients and the Hub. A change needs humans unless it only
+/// stages routes or narrows grants, or it is a rollback to the version served just before
+/// and the rule lets anyone roll back.
+pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRule, old: &EnvRecord, next: &NextView<'_>) -> Result<Need> {
+    let humans = trust.human_principals().len() as i64;
+    async fn effects(cb: &mut Codebase, h: &str) -> Result<Vec<String>> {
+        let d = cb.get_def(h).await?;
+        Ok(match &*d {
+            Def::Fn(t) | Def::Test(t) => sig_eff(&t.sig),
+            _ => vec![],
+        })
+    }
+    // Irreversible effects reachable from what will be served raise the bar.
+    let mut irreversible = false;
+    for h in next.entries.values() {
+        if effects(cb, h).await?.iter().any(|e| effect_info(e).is_some_and(|i| !i.reversible)) {
+            irreversible = true;
+        }
+    }
+    // So does newly granting one: the grant is the permission the code will use.
+    if next.config.grants.iter().any(|g| !grant_covers(&old.config.grants, g) && effect_info(g).is_some_and(|i| !i.reversible)) {
+        irreversible = true;
+    }
+    let min = if irreversible { rule.min.max(rule.irreversible_min.unwrap_or(2).min(humans)) } else { rule.min };
+    let not_initiator = rule.not_initiator.unwrap_or(irreversible && humans >= 2);
+    let need = |needed: bool, reasons: Vec<String>, carry: Option<Vec<Approval>>| Need { needed, min, not_initiator, reasons, carry };
+
+    let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
+    let narrower = next.config.grants.iter().all(|g| grant_covers(&old.config.grants, g));
+    let same_policy = same_json(&next.config.policy, &old.config.policy);
+    // Secrets, the key they are sealed to, and settings: a change to any of them changes what
+    // the code does or where a key may go as surely as a code change, so it needs humans.
+    let config_change = ConfigChange::between(&old.config.extra, &next.config.extra);
+    let same_config = config_change.is_none();
+    if same_served && narrower && same_policy && same_config {
+        return Ok(need(false, vec![], old.approvals.clone()));
+    }
+
+    let eh = align_history(old.history.len(), old.entry_history.as_ref());
+    let is_rollback = !old.history.is_empty()
+        && next.ns == old.history.last().map(String::as_str)
+        && same_json(&next.history.to_vec(), &old.history[..old.history.len() - 1].to_vec())
+        && same_json(&Some(next.entries.clone()), &eh.last().cloned().flatten())
+        && narrower
+        && same_policy
+        && same_config;
+    if is_rollback && rule.rollback == "anyone" {
+        let carry = align_history(old.history.len(), old.approval_history.as_ref()).last().cloned().flatten();
+        // The approvals of the version being restored bind the secrets and settings it was
+        // approved with; they carry over only if those are still the ones served.
+        let want = hash_config_extra(&next.config.extra);
+        let covers_config = |a: &Approval| match (a.payload.get("config").and_then(Value::as_str), &want) {
+            (None, None) => true,
+            (Some(h), Some(_)) => config_extra_hash_is(h, &next.config.extra),
+            _ => false,
+        };
+        if carry.as_ref().is_some_and(|c| !c.is_empty() && c.iter().all(covers_config)) {
+            return Ok(need(false, vec![], carry));
+        }
+        // Back to the version the environment served when it became strict, which its humans vouched for.
+        if rule.adopt.is_some() && adopted(rule, next.ns, next.entries, next.config) {
+            return Ok(need(false, vec![], None));
+        }
+    }
+
+    let mut reasons = vec![];
+    if is_rollback {
+        reasons.push(
+            "rollback (the rule asks for a human, or the version being restored was never approved with the secrets and settings served now)".to_string(),
+        );
+    }
+    if !narrower {
+        let w: Vec<&String> = next.config.grants.iter().filter(|g| !grant_covers(&old.config.grants, g)).collect();
+        reasons.push(format!("grants widen: +{}", w.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", +")));
+    }
+    if !same_policy {
+        reasons.push("policy changes".into());
+    }
+    if let Some(c) = &config_change {
+        reasons.extend(config_change_reasons(c));
+    }
+    if !same_served {
+        if old.ns.is_none() {
+            reasons.push("first promotion".into());
+        }
+        let new_routes: Vec<&String> = next.entries.keys().filter(|r| !old.entries.contains_key(*r)).collect();
+        // A route is repointed when the name it serves differs from the name that served it before.
+        let old_ns = match &old.ns {
+            Some(n) => cb.get_ns(n).await?,
+            None => NsMap::new(),
+        };
+        let served_name = |h: &str| old_ns.iter().find(|(_, x)| *x == h).map(|(n, _)| n.clone());
+        let repointed: Vec<&String> = next
+            .entries
+            .keys()
+            .filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && served_name(o).as_ref() != next.config.routes.get(*r)))
+            .collect();
+        if !new_routes.is_empty() {
+            reasons.push(format!("new routes: {}", new_routes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if !repointed.is_empty() {
+            reasons.push(format!("routes pointed at other code: {}", repointed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        let mut widened = vec![];
+        for (route, h) in next.entries {
+            let after = effects(cb, h).await?;
+            let before = match old.entries.get(route) {
+                Some(o) => effects(cb, o).await?,
+                None => vec![],
+            };
+            let add: Vec<String> = after.into_iter().filter(|e| !before.contains(e)).collect();
+            if !add.is_empty() {
+                widened.push(format!("{route} +{{{}}}", add.join(", ")));
+            }
+        }
+        if !widened.is_empty() {
+            reasons.push(format!("effects widen: {}", widened.join("; ")));
+        }
+        if !is_rollback {
+            let before: Vec<String> = old.entries.values().cloned().collect();
+            let after: Vec<String> = next.entries.values().cloned().collect();
+            let one_way = one_way_tables(cb, &before, &after).await?;
+            if !one_way.is_empty() {
+                reasons.push(format!("one-way table change: {} (the version served now could not read the new rows)", one_way.join(", ")));
+            }
+        }
+        // Code from a publisher this environment has never served is a new party to trust.
+        let fresh: Vec<LibraryChange> =
+            library_changes(cb, (old.ns.as_deref(), &old.entries), (next.ns, next.entries)).await?.into_iter().filter(|l| l.new_publisher).collect();
+        if !fresh.is_empty() {
+            let list: Vec<String> =
+                fresh.iter().map(|l| format!("{} {} signed by {}", l.name, l.after.clone().unwrap_or_else(|| "null".into()), l.publisher)).collect();
+            reasons.push(format!("code from a new publisher: {}", list.join(", ")));
+        }
+        if rule.approve == "always" && reasons.is_empty() {
+            reasons.push(format!("{} approves every change to what it serves", old.env));
+        }
+    }
+    if irreversible && !reasons.is_empty() && (min > rule.min || not_initiator) {
+        reasons.push(format!("irreversible effects reachable, so {min} distinct human(s){}", if not_initiator { ", not the initiator alone" } else { "" }));
+    }
+    let needed = !reasons.is_empty();
+    Ok(need(needed, reasons, None))
+}
+
+/// A Hub changes environments itself: one call each, made next to the bucket.
+#[async_trait::async_trait]
+impl RemoteEnvs for shadow_store::http::HttpStore {
+    async fn env_call(&self, env: &str, op: &str, body: Value) -> Result<Value> {
+        match shadow_store::http::HttpStore::env_call(self, env, op, &body).await {
+            Ok(v) => Ok(v),
+            Err(Ok(h)) => Err(Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default()))),
+            Err(Err(e)) => Err(store_err(e)),
+        }
+    }
+
+    async fn call(&self, path: &str, body: Value) -> Result<Value> {
+        match shadow_store::http::HttpStore::post_json(self, path, &body, path).await {
+            Ok(v) => Ok(v),
+            Err(Ok(h)) => Err(Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default()))),
+            Err(Err(e)) => Err(store_err(e)),
+        }
+    }
+
+    async fn merge_link(&self, n: u64) -> Result<String> {
+        self.merge_approval_link(n).await.map_err(store_err)
+    }
+}

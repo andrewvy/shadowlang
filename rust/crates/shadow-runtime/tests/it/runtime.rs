@@ -1,0 +1,176 @@
+//! The evaluator against the frozen corpus: every test and every seeded call in
+//! rust/corpus/runtime.json (frozen: see rust/corpus/README.md) must give the same
+//! result or error, the same effect calls, and use fuel the same way.
+//!
+//! RUNTIME_ONLY=<name> runs only the entries with that name.
+//!
+//! Two differences are deliberate, and counted rather than failed:
+//! - Int is a 64-bit whole number that stops with an "Int overflow" error, where the
+//!   the corpus used doubles (results past 2^53 lost precision or became
+//!   Infinity, written as null).
+//! - Text.split(t, "") splits into characters, not UTF-16 units (BY_CHARS below).
+//!
+//! - `Response.badRequest`, `.unauthorized`, `.forbidden`, `.notFound` and `.conflict` answer
+//!   with the JSON error body (`{"error": {"code", "message"}}`, as `Response.error` does), where
+//!   the corpus has plain text (ERROR_HELPERS below).
+//!
+//! A third is counted too: std definitions with a jet (src/jets.rs) run natively and charge
+//! less fuel, so a call whose definition runs out of fuel may finish. Such a call must still
+//! match the corpus, fuel and all, when evaluated as written (`without_jets`).
+
+use serde_json::{Value as J, json};
+use shadow_codebase::Codebase;
+use shadow_runtime::{CodebaseDefs, Defs, Runtime, RuntimeOptions, TestHandler, from_json, to_json};
+use shadow_store::DirStore;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn corpus() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
+}
+
+fn events_json(rt: &Runtime) -> J {
+    J::Array(rt.events().iter().map(|e| json!({"op": e.op, "args": e.args.iter().map(to_json).collect::<Vec<_>>(), "result": to_json(&e.result)})).collect())
+}
+
+/// The std functions built on Text.chars: given text with characters outside the BMP
+/// (emoji), the corpus cut those in half and counted the halves.
+const BY_CHARS: &[&str] = &["std.Text.chars", "std.Text.padStart", "std.Text.padEnd", "std.Text.endsWith", "std.Text.truncate", "std.Text.slug"];
+
+fn astral(args: &J) -> bool {
+    args.to_string().chars().any(|c| c as u32 > 0xffff)
+}
+
+fn error_json(e: &shadow_runtime::Error) -> J {
+    json!({"code": e.code, "message": e.message()})
+}
+
+/// The statuses of the error helpers that now answer JSON, and the code each has.
+const ERROR_HELPERS: &[(i64, &str)] = &[(400, "bad_request"), (401, "unauthorized"), (403, "forbidden"), (404, "not_found"), (409, "conflict")];
+
+/// Is `got` `want` but for responses of the error helpers, which answer JSON now?
+fn json_errors(want: &J, got: &J) -> bool {
+    fn same(w: &J, g: &J) -> bool {
+        if w == g {
+            return true;
+        }
+        if w["$"] == "resp" && g["$"] == "resp" && w["status"] == g["status"] {
+            let status = w["status"].as_i64().unwrap_or_default();
+            let Some((_, code)) = ERROR_HELPERS.iter().find(|(s, _)| *s == status) else { return false };
+            let plain = w["headers"] == json!([["content-type", "text/plain; charset=utf-8"]]);
+            let as_json = g["headers"] == json!([["content-type", "application/json"]]);
+            let body = serde_json::to_string(&json!({"error": {"code": code, "message": w["body"]}})).unwrap();
+            return plain && as_json && g["body"] == J::String(body);
+        }
+        match (w, g) {
+            (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y)),
+            (J::Object(a), J::Object(b)) => a.len() == b.len() && a.iter().all(|(k, x)| b.get(k).is_some_and(|y| same(x, y))),
+            _ => false,
+        }
+    }
+    same(want, got)
+}
+
+#[test]
+fn runtime_matches_the_corpus() {
+    let data: J = serde_json::from_str(&std::fs::read_to_string(corpus().join("runtime.json")).unwrap()).unwrap();
+    let ns_hash = data["ns"].as_str().unwrap().to_string();
+    let fuel = data["fuel"].as_i64().unwrap();
+
+    // Load the codebase (the directory store needs a tokio runtime); evaluation runs outside it.
+    let tokio = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let cb = tokio.block_on(async {
+        let mut cb = Codebase::new(Arc::new(DirStore::open(corpus().join("edits/store")).unwrap()));
+        let ns = cb.get_ns(&ns_hash).await.unwrap();
+        cb.load_ns(&ns).await.unwrap();
+        cb
+    });
+    drop(tokio);
+    let defs: Arc<dyn Defs> = CodebaseDefs::new(cb);
+    let only = std::env::var("RUNTIME_ONLY").ok();
+    let mut bad = Vec::new();
+    let mut n = 0;
+    let mut int_overflow = 0;
+    let mut known = 0;
+    let mut jets_finish = 0;
+
+    for t in data["tests"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        n += 1;
+        let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+        let rt = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: Some(1_000_000) });
+        let got = match rt.call(t["hash"].as_str().unwrap(), vec![]) {
+            Ok(v) => json!({"name": name, "hash": t["hash"], "pass": matches!(v, shadow_runtime::Value::Bool(true)), "events": events_json(&rt)}),
+            Err(e) => json!({"name": name, "hash": t["hash"], "pass": false, "error": error_json(&e)}),
+        };
+        if &got != t {
+            bad.push(format!("test {name}\n  want {t}\n  got  {got}"));
+        }
+    }
+
+    for c in data["calls"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        if only.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        n += 1;
+        if c["halves"] == true {
+            known += 1;
+            continue;
+        }
+        let call = |jets: bool| {
+            let args: Vec<_> = c["args"].as_array().unwrap().iter().map(|a| from_json(a).unwrap()).collect();
+            let handler = Arc::new(TestHandler::new(Some(defs.clone())));
+            let rt = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: None, fuel: Some(fuel) });
+            let rt = if jets { rt } else { rt.without_jets() };
+            let mut got = json!({"name": name, "hash": c["hash"], "args": c["args"]});
+            match rt.call(c["hash"].as_str().unwrap(), args) {
+                Ok(v) => got["result"] = to_json(&v),
+                Err(e) => got["error"] = error_json(&e),
+            }
+            got["events"] = events_json(&rt);
+            got
+        };
+        let got = call(true);
+        if &got != c && c["error"]["code"] == "fuel" && got.get("result").is_some() && &call(false) == c {
+            jets_finish += 1;
+            continue;
+        }
+        if &got != c && got["error"]["message"].as_str().is_some_and(|m| m.starts_with("Int overflow")) {
+            int_overflow += 1;
+            continue;
+        }
+        if &got != c && json_errors(c, &got) {
+            known += 1;
+            continue;
+        }
+        if &got != c && BY_CHARS.contains(&name) && astral(&c["args"]) {
+            known += 1;
+            continue;
+        }
+        if &got != c {
+            bad.push(format!("call {name} {}\n  want {}\n  got  {}", c["args"], strip(c), strip(&got)));
+        }
+    }
+
+    for b in bad.iter().take(25) {
+        eprintln!("{b}\n");
+    }
+    assert!(bad.is_empty(), "{} of {n} runtime cases differ from the corpus", bad.len());
+    eprintln!(
+        "{n} runtime cases match ({int_overflow} stop with Int overflow where the corpus lost precision, {known} split characters the corpus cut in half, {jets_finish} finish with a jet where the definition runs out of fuel)"
+    );
+}
+
+fn strip(c: &J) -> J {
+    let mut c = c.clone();
+    if let Some(o) = c.as_object_mut() {
+        o.remove("args");
+        o.remove("name");
+        o.remove("hash");
+    }
+    c
+}

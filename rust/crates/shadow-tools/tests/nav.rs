@@ -1,0 +1,207 @@
+//! Search by name, type, effect and route, and workbench files with hash-guarded
+//! saves.
+
+use indexmap::IndexMap;
+use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_store::{MemoryStore, ObjectStore};
+use shadow_tools::nav::Navigator;
+use shadow_tools::workbench::{SaveOptions, SaveResult, WorkbenchEntry, render_workbench, save_workbench};
+use std::sync::Arc;
+
+const NOTES: &str = r#"
+type Note = { id: Text, body: Text }
+
+fn notes.get(id: Text): Option<Note> / {Db} {
+  match Db.get("note:" ++ id) {
+    Some(b) => Some(Note { id: id, body: b }),
+    None => None,
+  }
+}
+
+fn notes.add(id: Text, body: Text): Text / {Db, Log} {
+  Db.put("note:" ++ id, body);
+  Log.info("note " ++ id);
+  id
+}
+
+fn notes.show(id: Text): Text / {Db} {
+  match notes.get(id) {
+    Some(n) => n.body,
+    None => "no note " ++ id,
+  }
+}
+
+origin stripe = "https://api.stripe.com"
+
+fn billing.charge(who: Text, cents: Int): Text / {Net} {
+  Response.body(Http.send(stripe, Request.new("POST", "/v1/charges", "customer=" ++ who ++ "&amount=" ++ Int.toText(cents))))
+}
+
+fn shop.checkout(who: Text): Text / {Net, Log} {
+  Log.info("checkout " ++ who);
+  billing.charge(who, 500)
+}
+"#;
+
+fn app() -> String {
+    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../examples/app.shd")).unwrap()
+}
+
+async fn edit(cb: &mut Codebase, source: &str, author: &str, intent: &str) {
+    let req = EditRequest { source: Some(source.into()), author: author.into(), intent: intent.into(), ..Default::default() };
+    cb.edit("main", &req).await.unwrap();
+}
+
+async fn setup() -> (Environments, tempfile::TempDir) {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    edit(&mut cb, &app(), "human:morgan", "load app").await;
+    edit(&mut cb, NOTES, "human:morgan", "notes and billing").await;
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store).unwrap(), EnvOptions::default());
+    let routes: IndexMap<String, String> =
+        [("GET /hello/:name", "api.hello"), ("GET /users/:id", "api.getUser"), ("POST /users/:id", "api.createUser"), ("GET /notes/:id", "notes.show")]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:morgan").await.unwrap();
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    (envs, dir)
+}
+
+async fn ns(envs: &mut Environments) -> NsMap {
+    Navigator::new(envs).ns("main").await.unwrap().1
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let ns = ns(&mut envs).await;
+    let cb = &envs.cb;
+    assert_eq!(Navigator::find_by_name(cb, &ns, "notes.add", 50)[0].name, "notes.add");
+    assert_eq!(Navigator::find_by_name(cb, &ns, "checkout", 50)[0].name, "shop.checkout");
+    assert!(Navigator::find_by_name(cb, &ns, "ntsadd", 50).iter().any(|h| h.name == "notes.add"), "fuzzy subsequence");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_type_shape_matches_regardless_of_names_order_or_extra_parameters() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let ns = ns(&mut envs).await;
+    let cb = &envs.cb;
+    let exact = Navigator::find_by_type(cb, &ns, "Text -> Option<Note>", 50).unwrap();
+    assert_eq!((exact[0].name.as_str(), exact[0].why.as_deref()), ("notes.get", Some("exact")));
+    let swapped = Navigator::find_by_type(cb, &ns, "Int, Text -> Text", 50).unwrap();
+    assert_eq!((swapped[0].name.as_str(), swapped[0].why.as_deref()), ("billing.charge", Some("same parameters, another order")));
+    assert!(Navigator::find_by_type(cb, &ns, "Text -> Text", 50).unwrap().iter().any(|h| h.name == "Text.upper" && h.kind == "builtin"));
+    let pure: Vec<String> = Navigator::find_by_type(cb, &ns, "Text -> Text / {}", 50).unwrap().into_iter().map(|h| h.name).collect();
+    assert!(pure.contains(&"greet".to_string()) && !pure.contains(&"api.getUser".to_string()) && !pure.contains(&"Http.get".to_string()));
+    assert!(Navigator::find_by_type(cb, &ns, "Option<Note>", 50).unwrap().iter().any(|h| h.name == "notes.get"));
+    assert!(Navigator::find_by_type(cb, &ns, "List<a>, fn(a) -> b -> List<b>", 50).unwrap().iter().any(|h| h.name == "List.map"));
+    let e = Navigator::find_by_type(cb, &ns, "Text -> Notee", 50).unwrap_err();
+    assert!(e.message().contains("unknown type 'Notee'"), "{}", e.message());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_effect_direct_and_through_whom() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let ns = ns(&mut envs).await;
+    let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, "net").unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
+    assert_eq!(hits, [("billing.charge".to_string(), "calls Http.send".to_string()), ("shop.checkout".to_string(), "via billing.charge".to_string())]);
+    assert!(Navigator::find_by_effect(&envs.cb, &ns, "Paymnts").unwrap_err().message().contains("unknown effect"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_route_live_handler_and_what_it_reaches() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let hit = Navigator::new(&mut envs).find_route(Some("GET"), "/notes/42", None, "main").await.unwrap().remove(0);
+    assert_eq!((hit.env.as_str(), hit.route.as_str(), hit.name.as_str(), hit.live), ("prod", "GET /notes/:id", "notes.show", true));
+    assert_eq!(hit.reaches, ["notes.get", "notes.show"]);
+    // A route on an environment that has not been promoted yet resolves on the branch.
+    let routes: IndexMap<String, String> = [("POST /checkout/:who".to_string(), "shop.checkout".to_string())].into_iter().collect();
+    envs.create("staging", Some(routes), Some(vec!["Log".into()]), None, "human:morgan").await.unwrap();
+    let pending = Navigator::new(&mut envs).find_route(None, "/checkout/ada", None, "main").await.unwrap().remove(0);
+    assert_eq!((pending.env.as_str(), pending.live), ("staging", false));
+    assert_eq!(pending.reaches, ["billing.charge", "shop.checkout"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_saves_only_what_changed_and_refuses_what_moved_under_you() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    let text = render_workbench(cb, "main", &[WorkbenchEntry::new("notes.add"), WorkbenchEntry::new("notes.show")], Some("test")).await.unwrap();
+    assert!(regex::Regex::new(r"(?m)^//@ notes\.add sh1_").unwrap().is_match(&text));
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    assert_eq!(save_workbench(cb, &text, &human).await.unwrap().status(), "noop");
+    let commented = text.replace("  id\n}", "  // the id is the result\n  id\n}");
+    assert_eq!(save_workbench(cb, &commented, &human).await.unwrap().status(), "noop");
+    // An agent changes notes.show while the human has the workbench open.
+    edit(cb, r#"fn notes.show(id: Text): Text / {Db} { "?" }"#, "agent:claude", "stub show").await;
+    let mine = text.replace(r#"Log.info("note " ++ id)"#, r#"Log.info("added note " ++ id)"#);
+    let SaveResult::Saved { result, text: saved, .. } = save_workbench(cb, &mine, &human).await.unwrap() else { panic!("not saved") };
+    let ops: Vec<String> = result.ops.iter().map(|o| serde_json::to_value(o).unwrap()["op"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ops, ["replace"]);
+    let now = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert!(saved.contains(&format!("//@ notes.add {}", now["notes.add"])));
+    assert!(!saved.contains(&format!("//@ notes.show {}", now["notes.show"])));
+    // Editing notes.show too is refused, with who changed it and why.
+    let theirs = saved.replace(r#""no note " ++ id"#, r#""nothing for " ++ id"#);
+    let SaveResult::Conflict { conflicts, message } = save_workbench(cb, &theirs, &human).await.unwrap() else { panic!("no conflict") };
+    assert_eq!(conflicts[0].name, "notes.show");
+    assert_eq!(conflicts[0].by.as_ref().unwrap().author, "agent:claude");
+    assert!(regex::Regex::new(r#"moved under you.*agent:claude \("stub show"\)"#).unwrap().is_match(&message), "{message}");
+    let after = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_eq!(after["notes.add"], now["notes.add"], "a refused save writes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_drafts_type_errors_and_renames() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    let text = render_workbench(cb, "main", &[WorkbenchEntry::new("greet"), WorkbenchEntry::new("api.hello")], None).await.unwrap();
+    let before = cb.ns_hash_of("main").await.unwrap();
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    let broken = text.replace("fn greet(name: Text)", "fn greet(name Text)");
+    assert_eq!(save_workbench(cb, &broken, &human).await.unwrap().status(), "draft");
+    assert_eq!(cb.ns_hash_of("main").await.unwrap(), before);
+    let wrong = text.replace(r#""Hello, " ++ name"#, r#""Hello, " ++ 3"#);
+    let SaveResult::Rejected { diags, .. } = save_workbench(cb, &wrong, &human).await.unwrap() else { panic!("not rejected") };
+    let line = wrong.split('\n').position(|l| l.contains("++ 3")).unwrap();
+    assert_eq!((diags[0].line, diags[0].col, diags[0].code.as_str()), (line, wrong.split('\n').nth(line).unwrap().find('3'), "S0302"));
+    let renamed = text.replace("fn greet(", "fn greeting(").replace("greet(name)", "greeting(name)");
+    let SaveResult::Saved { text: t2, .. } = save_workbench(cb, &renamed, &human).await.unwrap() else { panic!("rename not saved") };
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert!(ns.contains_key("greeting") && !ns.contains_key("greet"));
+    let more = format!("{t2}\nfn greetTwice(n: Text): Text {{ greeting(n) ++ greeting(n) }}\n");
+    let SaveResult::Saved { text: t3, .. } = save_workbench(cb, &more, &human).await.unwrap() else { panic!("add not saved") };
+    assert!(regex::Regex::new(r"(?m)^//@ greetTwice sh1_").unwrap().is_match(&t3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workbench_header_imports_names_for_every_definition_in_it() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    let text = render_workbench(cb, "main", &[WorkbenchEntry::new("notes.show")], Some("test")).await.unwrap();
+    let before = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    // The same code written through an import: nothing to save, because nothing changed.
+    let short = format!("use notes.{{get}}\n{}", text.replace("match notes.get(id)", "match get(id)"));
+    assert_eq!(save_workbench(cb, &short, &human).await.unwrap().status(), "noop");
+    // A change written with the import saves, and stores full references.
+    let changed = short.replace(r#""no note " ++ id"#, r#""nothing for " ++ id"#);
+    assert_eq!(save_workbench(cb, &changed, &human).await.unwrap().status(), "saved");
+    let after = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_ne!(after["notes.show"], before["notes.show"]);
+    let shown = shadow_tools::workbench::render_def(cb, &after, "notes.show", &after["notes.show"]);
+    assert!(shown.contains("match notes.get(id)"), "{shown}");
+}

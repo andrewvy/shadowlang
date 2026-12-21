@@ -1,0 +1,128 @@
+//! `shadow call <env> <fn> [args..] --grant <effects>`: run one function of a promoted
+//! environment once, as that environment's server would run it: the code the environment serves
+//! (not the branch), its tables where `shadow serve` keeps them (the workspace's store, `--data` /
+//! SHADOW_DATA, or `--db` / SHADOW_DB), its `--config` settings, and only the effects named with
+//! `--grant` (each one the environment itself grants). For an app's one-off tasks on the machine
+//! that holds its data: a first admin token, a backfill, a repair.
+
+use crate::Args;
+use crate::workspace::{R, Workspace, err, open_data_store, open_workspace, open_workspace_with};
+use shadow_core::ast::{Def, Type};
+use shadow_runtime::Value as V;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// The current workspace, with its environments' data where `shadow serve` keeps it (--data / SHADOW_DATA).
+fn data_workspace(a: &Args) -> R<Workspace> {
+    let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
+    match data {
+        None => open_workspace(None, a.flag("as")),
+        Some(d) => {
+            let data_store = open_data_store(&d)?;
+            open_workspace_with(None, a.flag("as"), |code| Ok(Arc::new(shadow_server::KeptStore::new(code, data_store))))
+        }
+    }
+}
+
+/// What a function of an environment takes: its hash and parameter types.
+pub struct Served {
+    pub hash: String,
+    pub params: Vec<Type>,
+}
+
+/// The function `name` as the environment `env` serves it.
+async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
+    let (rec, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env} in this workspace")))?;
+    let Some(ns_hash) = rec.ns.clone() else { return Err(err("missing", format!("{env} serves nothing yet: promote it first"))) };
+    let ns = ws.envs.cb.get_ns(&ns_hash).await?;
+    let (_, h) =
+        ws.envs.cb.lookup(&ns, name).await.map_err(|_| err("missing", format!("{env} does not serve {name}: promote the version that has it first")))?;
+    let def = ws.envs.cb.get_def(&h).await?;
+    let Def::Fn(td) = &*def else { return Err(err("usage", format!("{name} is not a function"))) };
+    let params = match &td.sig {
+        Type::Fn { params, .. } => params.clone(),
+        _ => vec![],
+    };
+    Ok(Served { hash: h, params })
+}
+
+/// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
+/// (and --db / SHADOW_DB as `shadow serve` takes it), granting only `grants`. Answers the value.
+pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
+    let mut ws = data_workspace(a)?;
+    let f = served(&mut ws, env, name).await?;
+    run(a, &mut ws, env, &f.hash, args, grants).await
+}
+
+async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
+    ws.envs.cb.storage_closure([h]).await?;
+    let defs: Arc<dyn shadow_runtime::Defs> = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
+    let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
+    let store = ws.store.clone();
+    let sql = match crate::open_db(a)? {
+        None => None,
+        Some((_, db)) => {
+            let (d, st, e) = (defs.clone(), store.clone(), env.to_string());
+            let t = tokio::task::spawn_blocking(move || shadow_db::SqlTables::open(db, d, &e, Some(st))).await.map_err(|e| err("runtime", e.to_string()))??;
+            Some(Arc::new(t))
+        }
+    };
+    let log: shadow_server::handler::Log = Arc::new(|m: &str| eprintln!("{m}"));
+    let events = shadow_server::events::EventHub::new(store.clone(), env, 1000, 0);
+    let uploads = Arc::new(shadow_server::handler::Uploads::default());
+    let handler = Arc::new(shadow_server::handler::LiveHandler::new(store, env, defs.clone(), events, uploads, log).with_sql(sql).with_config(config));
+    let granted: HashSet<String> = grants.iter().map(|g| g.to_string()).collect();
+    let h = h.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: Some(granted), fuel: Some(4_000_000_000) });
+        rt.call(&h, args).map_err(|e| e.message())
+    })
+    .await
+    .map_err(|e| err("runtime", e.to_string()))?;
+    res.map_err(|m| err("runtime", m))
+}
+
+/// `shadow call <env> <fn> [args..] --grant A,B [--data ..] [--db ..] [--config k=v ..]`.
+/// A Text argument is taken as written, a Request as `shadow run` takes one, anything else as JSON.
+/// Prints a Text answer as is and any other as JSON; a Result's Ok is printed, its Err fails the command.
+pub async fn call_command(a: &Args) -> R<u8> {
+    let usage = "shadow call <env> <function> [args..] --grant Db,Random [--data <bucket or folder>] [--db ..] [--config name=value ..]";
+    let (Some(env), Some(name)) = (a.pos.get(1), a.pos.get(2)) else { return Err(err("usage", usage)) };
+    let Some(grant) = a.flag("grant").filter(|g| !g.is_empty() && *g != "true") else {
+        return Err(err("usage", format!("name the effects this call may use with --grant (each one the environment grants, or --grant none): {usage}")));
+    };
+    let grants: Vec<String> = if grant == "none" { vec![] } else { grant.split(',').map(|g| g.trim().to_string()).filter(|g| !g.is_empty()).collect() };
+    let mut ws = data_workspace(a)?;
+    let (rec, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("no environment {env} in this workspace")))?;
+    if let Some(g) = grants.iter().find(|g| !rec.config.grants.contains(g)) {
+        return Err(err(
+            "usage",
+            format!(
+                "{env} does not grant {g} (it grants {}): a call gets no more than its environment",
+                if rec.config.grants.is_empty() { "nothing".to_string() } else { rec.config.grants.join(", ") }
+            ),
+        ));
+    }
+    let f = served(&mut ws, env, name).await?;
+    let raw = &a.pos[3..];
+    let args = crate::args_of(name, &f.params, raw)?;
+    let g: Vec<&str> = grants.iter().map(String::as_str).collect();
+    let v = run(a, &mut ws, env, &f.hash, args, &g).await?;
+    let v = match &v {
+        V::Ctor(c) if &*c.c == "Ok" => c.a.first().cloned().unwrap_or(V::Unit),
+        V::Ctor(c) if &*c.c == "Err" => {
+            let why = c.a.first().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| shadow_runtime::show_value(x))).unwrap_or_default();
+            return Err(err("failed", format!("{name}: {why}")));
+        }
+        _ => v,
+    };
+    let wire = shadow_runtime::http::to_wire_json(&v, 0).unwrap_or(serde_json::Value::Null);
+    if a.on("json") {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "value": wire })).unwrap_or_default());
+    } else if let Some(s) = v.as_str() {
+        println!("{s}");
+    } else if !matches!(v, V::Unit) {
+        println!("{}", serde_json::to_string_pretty(&wire).unwrap_or_default());
+    }
+    Ok(0)
+}

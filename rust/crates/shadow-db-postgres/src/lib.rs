@@ -1,0 +1,535 @@
+//! Postgres driver for Shadowlang typed tables, written in Shadowlang.
+//!
+//! The library `shadowlang/postgres` (`rust/crates/shadow-libs/libs/postgres`) is the whole
+//! driver: the wire protocol (start-up, TLS upgrade, SCRAM-SHA-256 sign-in, the extended query
+//! protocol) and the SQL. The engine hands it statements as data ([`Stmt`]); `pg.render` says
+//! each in Postgres's SQL, DDL included, and `pg.run` runs it with every value bound.
+//!
+//! This crate only connects the two: it builds the library into a codebase of its own, keeps a
+//! pool of its connections (`shadow_runtime::resources`), turns the engine's statements into
+//! Shadowlang values and the answers back. Driver code runs in the pool's sandbox: its own fuel
+//! and deadline for every call, its own sockets, and only the effects `Net<tcp://host:port>`
+//! (the one database the URL names) and `Random` (the SCRAM nonce). TLS is done by the runtime
+//! (rustls, certificates checked against the web's roots), never by driver code.
+//!
+//! URLs: `postgres://user:password@host:5432/database?sslmode=prefer&pool=10`. `sslmode` is
+//! `disable`, `prefer` (the default: TLS when the server offers it) or `require`; with TLS
+//! the server's certificate is always checked, whatever the mode says. `pool` is how many
+//! connections a server keeps at most (10 unless it says).
+
+use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt};
+use shadow_runtime::net::NetSockets;
+use shadow_runtime::resources::{Driver, Lease, Pool, PoolSpec};
+use shadow_runtime::value::{Fields, OriginVal};
+use shadow_runtime::{Defs, EffectHandler, Value, rt_error};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
+
+pub const VERSION: &str = "0.2.0";
+
+/// The driver's Shadowlang source: the wire protocol, then the SQL.
+pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/postgres.shd"), include_str!("../../shadow-libs/libs/postgres/sql.shd")];
+
+/// Fuel for one call of driver code. Reading a row costs a few hundred steps.
+pub const FUEL: i64 = 20_000_000;
+/// Longest one call of driver code may run.
+pub const CALL_MS: u64 = 60_000;
+/// Most connections a server keeps unless the URL says (`pool=`).
+pub const POOL: usize = 10;
+
+pub static DRIVER: DriverModule = DriverModule { api: 2, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+
+/// The glue the pool calls to connect: settings in as a record of text.
+const GLUE: &str = r#"
+type pgdriver.Settings = { database: Text, password: Text, tls: Text, user: Text }
+
+fn pgdriver.connect(o: Origin, s: pgdriver.Settings): Result<pg.Conn, Text> / {Net, Random} {
+  let mode = if s.tls == "disable" { Disable } else { if s.tls == "require" { Require } else { Prefer } };
+  pg.connect(o, pg.Settings { user: s.user, password: s.password, database: s.database, tls: mode })
+}
+"#;
+
+struct Compiled {
+    defs: Arc<dyn Defs>,
+    connect: String,
+    ping: String,
+    close: String,
+    run: String,
+    render: String,
+    inspect: String,
+}
+
+fn compiled() -> Result<&'static Compiled, String> {
+    static C: OnceLock<Result<Compiled, String>> = OnceLock::new();
+    C.get_or_init(|| shadow_runtime::tables::block_on(compile())).as_ref().map_err(Clone::clone)
+}
+
+async fn compile() -> Result<Compiled, String> {
+    use shadow_codebase::{Codebase, EditRequest};
+    let bad = |e: String| format!("the Postgres driver's Shadowlang code did not load: {e}");
+    let mut cb = Codebase::new(Arc::new(shadow_store::MemoryStore::new()));
+    cb.init().await.map_err(|e| bad(e.to_string()))?;
+    for s in SOURCES.iter().copied().chain([GLUE]) {
+        let req = EditRequest {
+            source: Some(s.to_string()),
+            author: "agent:postgres-driver".into(),
+            intent: "load the Postgres driver".into(),
+            ..Default::default()
+        };
+        cb.edit("main", &req).await.map_err(|e| bad(e.to_string()))?;
+    }
+    let h = cb.ns_hash_of("main").await.map_err(|e| bad(e.to_string()))?;
+    let ns = cb.get_ns(&h).await.map_err(|e| bad(e.to_string()))?;
+    cb.load_ns(&ns).await.map_err(|e| bad(e.to_string()))?;
+    let names: HashMap<String, String> = ns.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let get = |n: &str| names.get(n).cloned().ok_or_else(|| bad(format!("{n} is missing")));
+    Ok(Compiled {
+        connect: get("pgdriver.connect")?,
+        ping: get("pg.ping")?,
+        close: get("pg.close")?,
+        run: get("pg.run")?,
+        render: get("pg.render")?,
+        inspect: get("pg.inspect")?,
+        defs: shadow_runtime::CodebaseDefs::new(cb),
+    })
+}
+
+/// What driver code may do: open sockets (the pool's own) and draw random bytes.
+struct Handler {
+    net: NetSockets,
+}
+
+impl EffectHandler for Handler {
+    fn perform(&self, op: &str, args: &[Value]) -> Result<Value, shadow_runtime::Error> {
+        if op.starts_with("Net.") {
+            return self.net.perform(op, args);
+        }
+        if op == "Random.bytes" {
+            use rand::RngCore;
+            let mut out = vec![0u8; shadow_runtime::handlers::random_bytes_count(args)?];
+            rand::rngs::OsRng.try_fill_bytes(&mut out).map_err(|e| rt_error("runtime", format!("the system's random generator failed: {e}")))?;
+            return Ok(Value::Bytes(Arc::new(out)));
+        }
+        Err(rt_error("runtime", format!("the Postgres driver may not perform {op}")))
+    }
+}
+
+/// Where to connect, from a `postgres://` URL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub tls: String,
+    pub pool: usize,
+}
+
+impl Target {
+    /// `tcp://host:port`, the one origin the driver may reach.
+    pub fn origin(&self) -> String {
+        if self.host.contains(':') { format!("tcp://[{}]:{}", self.host, self.port) } else { format!("tcp://{}:{}", self.host, self.port) }
+    }
+}
+
+fn unescape(s: &str) -> Result<String, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let h = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()).ok_or("a bad %-escape in the database URL")?;
+            out.push(h);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "the database URL is not UTF-8 once unescaped".to_string())
+}
+
+/// Read `postgres://user:password@host:port/database?sslmode=..`.
+pub fn parse_url(url: &str) -> Result<Target, String> {
+    let rest = ["postgres://", "postgresql://"]
+        .iter()
+        .find_map(|p| (url.len() >= p.len() && url[..p.len()].eq_ignore_ascii_case(p)).then(|| &url[p.len()..]))
+        .ok_or("a Postgres URL starts with postgres://")?;
+    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (auth_host, db) = rest.split_once('/').unwrap_or((rest, ""));
+    let (auth, hostport) = match auth_host.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, auth_host),
+    };
+    let (user, password) = match auth {
+        Some(a) => match a.split_once(':') {
+            Some((u, p)) => (unescape(u)?, unescape(p)?),
+            None => (unescape(a)?, String::new()),
+        },
+        None => (String::new(), String::new()),
+    };
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let (h, after) = h.split_once(']').ok_or("an IPv6 host needs its closing ]")?;
+        (h.to_string(), after.strip_prefix(':').unwrap_or(""))
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p),
+            None => (hostport.to_string(), ""),
+        }
+    };
+    if host.is_empty() {
+        return Err("the Postgres URL names no host (postgres://user:password@host:5432/database)".into());
+    }
+    let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("{port:?} is not a port"))? };
+    let user = if user.is_empty() { "postgres".to_string() } else { user };
+    let database = if db.is_empty() { user.clone() } else { unescape(db)? };
+    let mut tls = "prefer".to_string();
+    let mut pool = POOL;
+    for kv in query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        match k {
+            "sslmode" => {
+                tls = match v {
+                    "disable" => "disable",
+                    "prefer" | "allow" => "prefer",
+                    "require" | "verify-ca" | "verify-full" => "require",
+                    other => return Err(format!("sslmode={other} is not one of disable, prefer, require")),
+                }
+                .into()
+            }
+            "pool" => {
+                pool = v.parse().ok().filter(|n| (1..=1000).contains(n)).ok_or_else(|| format!("pool={v} is not a number of connections from 1 to 1000"))?
+            }
+            other => return Err(format!("the Postgres driver doesn't know the URL setting {other}")),
+        }
+    }
+    Ok(Target { host, port, user, password, database, tls, pool })
+}
+
+// ---------- values between the engine and the driver ----------
+
+/// A record, its fields in name order as records are kept.
+fn rec(mut fields: Vec<(&str, Value)>) -> Value {
+    fields.sort_by(|a, b| a.0.cmp(b.0));
+    let mut f = Fields::new();
+    for (k, v) in fields {
+        f.insert(k.into(), v);
+    }
+    Value::rec(f)
+}
+
+fn texts(xs: &[String]) -> Value {
+    Value::list(xs.iter().map(Value::text).collect())
+}
+
+fn val(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::ctor("VNull", vec![]),
+        SqlValue::Int(n) => Value::ctor("VInt", vec![Value::Int(*n)]),
+        SqlValue::Real(f) => Value::ctor("VText", vec![Value::text(f.to_string())]),
+        SqlValue::Text(s) => Value::ctor("VText", vec![Value::text(s)]),
+        SqlValue::Bool(b) => Value::ctor("VBool", vec![Value::Bool(*b)]),
+        SqlValue::Bytes(b) => Value::ctor("VBytes", vec![Value::Bytes(Arc::new(b.clone()))]),
+    }
+}
+
+fn kind(k: Kind) -> Value {
+    Value::ctor(
+        match k {
+            Kind::Int => "KInt",
+            Kind::Text => "KText",
+            Kind::Bool => "KBool",
+            Kind::Bytes => "KBytes",
+            Kind::Json => "KJson",
+        },
+        vec![],
+    )
+}
+
+fn expr(e: &Expr) -> Value {
+    let list = |xs: &[Expr]| Value::list(xs.iter().map(expr).collect());
+    match e {
+        Expr::True => Value::ctor("ETrue", vec![]),
+        Expr::False => Value::ctor("EFalse", vec![]),
+        Expr::Cmp { col, kind: k, op, value } => {
+            let op = match op {
+                Cmp::Eq => "OpEq",
+                Cmp::Ne => "OpNe",
+                Cmp::Lt => "OpLt",
+                Cmp::Le => "OpLe",
+                Cmp::Gt => "OpGt",
+                Cmp::Ge => "OpGe",
+            };
+            Value::ctor("ECmp", vec![Value::text(col), kind(*k), Value::ctor(op, vec![]), val(value)])
+        }
+        Expr::IsNull(c) => Value::ctor("EIsNull", vec![Value::text(c)]),
+        Expr::NotNull(c) => Value::ctor("ENotNull", vec![Value::text(c)]),
+        Expr::In { col, values, .. } => Value::ctor("EIn", vec![Value::text(col), Value::list(values.iter().map(val).collect())]),
+        Expr::Contains { col, text } => Value::ctor("EContains", vec![Value::text(col), Value::text(text)]),
+        Expr::StartsWith { col, text } => Value::ctor("EStartsWith", vec![Value::text(col), Value::text(text)]),
+        Expr::And(xs) => Value::ctor("EAnd", vec![list(xs)]),
+        Expr::Or(xs) => Value::ctor("EOr", vec![list(xs)]),
+        Expr::Not(x) => Value::ctor("ENot", vec![list(std::slice::from_ref(x))]),
+    }
+}
+
+fn column(c: &ColumnSpec) -> Value {
+    rec(vec![("kind", kind(c.kind)), ("name", Value::text(&c.name)), ("nullable", Value::Bool(c.nullable))])
+}
+
+fn order(o: &Order) -> Value {
+    rec(vec![("col", Value::text(&o.col)), ("desc", Value::Bool(o.desc)), ("kind", kind(o.kind))])
+}
+
+/// A statement as the library's `pg.Stmt`.
+pub fn stmt(s: &Stmt) -> Value {
+    match s {
+        Stmt::Begin { lock } => Value::ctor("SBegin", vec![Value::ctor(if *lock == Lock::Migration { "LockMigration" } else { "LockShared" }, vec![])]),
+        Stmt::Commit => Value::ctor("SCommit", vec![]),
+        Stmt::Rollback => Value::ctor("SRollback", vec![]),
+        Stmt::Create { table, columns, key, if_missing } => Value::ctor(
+            "SCreate",
+            vec![rec(vec![
+                ("columns", Value::list(columns.iter().map(column).collect())),
+                ("ifMissing", Value::Bool(*if_missing)),
+                ("key", texts(key)),
+                ("table", Value::text(table)),
+            ])],
+        ),
+        Stmt::Drop { table, if_exists } => Value::ctor("SDrop", vec![Value::text(table), Value::Bool(*if_exists)]),
+        Stmt::Rename { from, to } => Value::ctor("SRename", vec![Value::text(from), Value::text(to)]),
+        Stmt::Select { table, columns, cond, order: o, limit, offset, lock } => Value::ctor(
+            "SSelect",
+            vec![rec(vec![
+                ("columns", texts(columns)),
+                ("cond", expr(cond)),
+                ("limit", limit.map_or_else(Value::none, |n| Value::some(Value::Int(n)))),
+                ("lock", Value::Bool(*lock)),
+                ("offset", Value::Int(*offset)),
+                ("order", Value::list(o.iter().map(order).collect())),
+                ("table", Value::text(table)),
+            ])],
+        ),
+        Stmt::Count { table, cond } => Value::ctor("SCount", vec![Value::text(table), expr(cond)]),
+        Stmt::Insert { table, columns, values, key, conflict } => Value::ctor(
+            "SInsert",
+            vec![rec(vec![
+                ("columns", texts(columns)),
+                (
+                    "conflict",
+                    Value::ctor(
+                        match conflict {
+                            Conflict::Fail => "ConflictFail",
+                            Conflict::Ignore => "ConflictIgnore",
+                            Conflict::Update => "ConflictUpdate",
+                        },
+                        vec![],
+                    ),
+                ),
+                ("key", texts(key)),
+                ("table", Value::text(table)),
+                ("values", Value::list(values.iter().map(val).collect())),
+            ])],
+        ),
+        Stmt::Delete { table, cond } => Value::ctor("SDelete", vec![Value::text(table), expr(cond)]),
+    }
+}
+
+fn unval(v: &Value) -> SqlValue {
+    let Value::Ctor(c) = v else { return SqlValue::Null };
+    let a = c.a.first();
+    match &*c.c {
+        "VInt" => SqlValue::Int(a.and_then(Value::as_int).unwrap_or_default()),
+        "VText" => SqlValue::Text(a.and_then(Value::as_str).unwrap_or_default().to_string()),
+        "VBool" => SqlValue::Bool(matches!(a, Some(Value::Bool(true)))),
+        "VBytes" => match a {
+            Some(Value::Bytes(b)) => SqlValue::Bytes((**b).clone()),
+            _ => SqlValue::Bytes(vec![]),
+        },
+        _ => SqlValue::Null,
+    }
+}
+
+fn result(v: Value) -> Result<Value, String> {
+    match v {
+        Value::Ctor(c) if &*c.c == "Ok" => Ok(c.a.first().cloned().unwrap_or_default()),
+        Value::Ctor(c) if &*c.c == "Err" => Err(c.a.first().and_then(|v| v.as_str()).unwrap_or("no reason given").to_string()),
+        _ => Err("the Postgres driver returned something other than Ok or Err".into()),
+    }
+}
+
+/// A `pg.Answer` as the engine reads it.
+fn answer(v: &Value) -> Answer {
+    let names: Vec<String> =
+        v.field("columns").and_then(Value::as_list).unwrap_or_default().iter().map(|c| c.as_str().unwrap_or_default().to_string()).collect();
+    let rows = v
+        .field("rows")
+        .and_then(Value::as_list)
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            let cells = r.as_list().unwrap_or_default();
+            names.iter().enumerate().map(|(i, n)| (n.clone(), cells.get(i).map(unval).unwrap_or(SqlValue::Null))).collect::<SqlRow>()
+        })
+        .collect();
+    Answer { rows, changed: v.field("changed").and_then(Value::as_int).unwrap_or_default().max(0) as usize }
+}
+
+/// One SQL statement's text and its parameters (None is NULL).
+pub type Sql = (String, Vec<Option<String>>);
+
+/// The SQL the driver writes for a statement, as (text, parameters) pairs: for tests and to
+/// read what a migration will do.
+pub fn render(s: &Stmt) -> Result<Vec<Sql>, String> {
+    let c = compiled()?;
+    let rt = shadow_runtime::Runtime::new(
+        c.defs.clone(),
+        shadow_runtime::RuntimeOptions { handler: Arc::new(Handler { net: NetSockets::default() }), granted: Some(HashSet::new()), fuel: Some(FUEL) },
+    );
+    let out = rt.call(&c.render, vec![stmt(s)]).map_err(|e| e.message().to_string())?;
+    Ok(out
+        .as_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|q| {
+            let text = q.field("text").and_then(Value::as_str).unwrap_or_default().to_string();
+            let params = q
+                .field("params")
+                .and_then(Value::as_list)
+                .unwrap_or_default()
+                .iter()
+                .map(|p| match p {
+                    Value::Ctor(o) if &*o.c == "Some" => o.a.first().and_then(Value::as_str).map(str::to_string),
+                    _ => None,
+                })
+                .collect();
+            (text, params)
+        })
+        .collect())
+}
+
+// ---------- connections ----------
+
+/// A connection borrowed from the pool, the engine's until it lets go. One let go of in the
+/// middle of a transaction is closed, not reused.
+struct Conn {
+    lease: Lease,
+    c: &'static Compiled,
+    in_tx: bool,
+}
+
+impl Conn {
+    fn call(&mut self, f: &str, arg: Value) -> Result<Answer, String> {
+        let out = self.lease.call(&Value::fn_ref(f), vec![arg]).map_err(|e| format!("the Postgres driver stopped: {}", e.message()))?;
+        let got = result(out)?;
+        if let Some(conn) = got.field("conn") {
+            self.lease.replace(conn.clone());
+        }
+        Ok(answer(got.field("value").unwrap_or(&Value::Unit)))
+    }
+}
+
+impl SqlDriver for Conn {
+    fn run(&mut self, s: &Stmt) -> Result<Answer, String> {
+        let f = self.c.run.clone();
+        let r = self.call(&f, stmt(s));
+        match s {
+            Stmt::Begin { .. } => self.in_tx = r.is_ok(),
+            Stmt::Commit | Stmt::Rollback => self.in_tx = false,
+            _ => {}
+        }
+        r
+    }
+    fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
+        let f = self.c.inspect.clone();
+        Ok(self.call(&f, Value::text(sql))?.rows)
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.in_tx {
+            self.lease.broken();
+        }
+    }
+}
+
+struct Server {
+    pool: Arc<Pool>,
+    c: &'static Compiled,
+    where_: String,
+}
+
+impl Database for Server {
+    fn engine(&self) -> &'static str {
+        "postgres"
+    }
+    fn where_(&self) -> &str {
+        &self.where_
+    }
+    fn connect(&self) -> Result<Box<dyn SqlDriver>, String> {
+        let lease = self.pool.borrow(None).map_err(|e| format!("{}: {}", self.where_, e.message()))?;
+        Ok(Box::new(Conn { lease, c: self.c, in_tx: false }))
+    }
+    fn close(&self) -> Result<(), String> {
+        self.pool.close();
+        Ok(())
+    }
+}
+
+fn open(url: &str) -> Result<Box<dyn Database>, String> {
+    let t = parse_url(url)?;
+    let c = compiled()?;
+    let origin = t.origin();
+    let where_ = format!("postgres://{}:{}/{}", t.host, t.port, t.database);
+    let grants = HashSet::from([format!("Net<{origin}>"), "Random".to_string()]);
+    let settings =
+        rec(vec![("database", Value::text(&t.database)), ("password", Value::text(&t.password)), ("tls", Value::text(&t.tls)), ("user", Value::text(&t.user))]);
+    let o = Value::Origin(Arc::new(OriginVal { h: String::new(), url: origin }));
+    let mut spec = PoolSpec::new(Driver { connect: c.connect.clone(), ping: Some(c.ping.clone()), close: Some(c.close.clone()) }, o, settings, grants);
+    spec.max = t.pool;
+    spec.fuel = FUEL;
+    spec.call_ms = CALL_MS;
+    let pool = Pool::new(c.defs.clone(), spec, Box::new(|| Arc::new(Handler { net: NetSockets::default() }) as Arc<dyn EffectHandler>));
+    // One connection now, so a bad password or a host that is down is known before anything serves.
+    pool.check().map_err(|e| format!("could not connect to {where_}: {}", e.message().trim_start_matches("the driver could not connect: ")))?;
+    Ok(Box::new(Server { pool, c, where_ }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        let t = parse_url("postgres://ada:p%40ss@db.internal:6543/app?sslmode=require").unwrap();
+        assert_eq!(
+            t,
+            Target {
+                host: "db.internal".into(),
+                port: 6543,
+                user: "ada".into(),
+                password: "p@ss".into(),
+                database: "app".into(),
+                tls: "require".into(),
+                pool: POOL
+            }
+        );
+        assert_eq!(parse_url("postgres://db/app?pool=3").unwrap().pool, 3);
+        assert!(parse_url("postgres://db/app?pool=0").is_err());
+        assert_eq!(t.origin(), "tcp://db.internal:6543");
+        let d = parse_url("postgresql://[::1]/").unwrap();
+        assert_eq!((d.host.as_str(), d.port, d.user.as_str(), d.database.as_str(), d.tls.as_str()), ("::1", 5432, "postgres", "postgres", "prefer"));
+        assert_eq!(d.origin(), "tcp://[::1]:5432");
+        assert!(parse_url("postgres://db?sslmode=maybe").is_err());
+        assert!(parse_url("postgres:///app").is_err());
+        assert!(parse_url("mysql://db").is_err());
+    }
+
+    #[test]
+    fn the_shadowlang_code_loads() {
+        let c = compiled().unwrap();
+        assert!(!c.connect.is_empty() && !c.run.is_empty());
+    }
+}

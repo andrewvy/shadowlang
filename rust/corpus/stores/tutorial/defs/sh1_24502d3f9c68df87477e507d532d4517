@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Describe","params":["a"],"trait":true,"record":[["describe",{"t":"fn","params":[{"t":"param","i":0}],"ret":{"t":"Text"},"eff":[]}]]}}

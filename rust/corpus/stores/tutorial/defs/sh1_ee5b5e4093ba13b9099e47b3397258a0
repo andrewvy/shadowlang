@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"User","record":[["email",{"t":"Text"}],["id",{"t":"Int"}],["name",{"t":"Text"}],["passwordHash",{"t":"Text"}],["salt",{"t":"Text"}]],"labels":{"email":"Personal","passwordHash":"Secret","salt":"Secret"}}}

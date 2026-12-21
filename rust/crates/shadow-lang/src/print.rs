@@ -1,0 +1,949 @@
+//! Text projection: render types and stored definitions back to Shadowlang
+//! source. Names are resolved at view time, so a
+//! rename shows up everywhere at once.
+
+use crate::core::{eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, msg_only_param, parse_local_eff, pat_binds};
+use serde_json::Value;
+use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Pat, TParam, TableDef, TermDef, Type, TypeDef};
+use shadow_core::short_hash;
+
+/// Names for hashes, at view time.
+pub trait Names {
+    fn term(&self, h: &str) -> Option<String>;
+    fn type_(&self, h: &str) -> Option<String>;
+}
+
+/// Names as a file with these `use` lines writes them: `ui.page` prints `page` under
+/// `use ui.{page}`, `std.List.take` prints `List.take` under `use std.List`.
+pub struct Imported<'a> {
+    pub names: &'a dyn Names,
+    pub imports: &'a [crate::surface::Import],
+}
+
+/// The shortest way a file with these imports writes a full name.
+pub fn shorten(full: &str, imports: &[crate::surface::Import]) -> String {
+    let mut best: Option<(usize, String)> = None;
+    for i in imports {
+        let short = if full == i.full {
+            i.short.clone()
+        } else if let Some(rest) = full.strip_prefix(i.full.as_str()).and_then(|r| r.strip_prefix('.')) {
+            format!("{}.{rest}", i.short)
+        } else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(len, _)| i.full.len() > *len) {
+            best = Some((i.full.len(), short));
+        }
+    }
+    best.map(|(_, s)| s).unwrap_or_else(|| full.to_string())
+}
+
+impl Names for Imported<'_> {
+    fn term(&self, h: &str) -> Option<String> {
+        self.names.term(h).map(|n| shorten(&n, self.imports))
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        self.names.type_(h).map(|n| shorten(&n, self.imports))
+    }
+}
+
+/// No names: every hash prints short.
+pub struct NoNames;
+impl Names for NoNames {
+    fn term(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn type_(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+/// A function's implicit message parameter (bare `Html` in its signature).
+pub const IMPLICIT_MSG: &str = "\u{0}msg";
+/// Marks a type printed inside a signature, where `Html<Never>` is written out.
+pub const IN_SIGNATURE: &str = "\u{0}sig";
+
+/// `tparams` names the type parameters in scope, so `param` types print as the names the author wrote.
+pub fn print_type(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams: &[String]) -> String {
+    let p = |x: &Type| print_type(x, names, self_name, tparams);
+    let args_of = |args: &Option<Vec<Type>>| match args {
+        Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(p).collect::<Vec<_>>().join(", ")),
+        _ => String::new(),
+    };
+    match t {
+        Type::List { a } => format!("List<{}>", p(a)),
+        Type::Option { a } => format!("Option<{}>", p(a)),
+        Type::Named { h, args } => {
+            // `Html<Never>` prints bare, and so does a function's implicit message parameter.
+            if (h == "Html" || h == "Attribute") && args.as_ref().is_some_and(|a| a.len() == 1) {
+                let m = &args.as_ref().unwrap()[0];
+                let bare = match m {
+                    Type::Never => !tparams.iter().any(|x| x == IN_SIGNATURE),
+                    Type::Param { i } => tparams.get(*i as usize).is_some_and(|x| x == IMPLICIT_MSG),
+                    _ => false,
+                };
+                if bare {
+                    return h.clone();
+                }
+            }
+            // `Router<Unit>` prints bare: a router that needs no guard's value.
+            if (h == "Router" || h == "Route") && matches!(args.as_deref(), Some([Type::Unit])) {
+                return h.clone();
+            }
+            format!("{}{}", names.type_(h).unwrap_or_else(|| short_hash(h)), args_of(args))
+        }
+        Type::SelfRef { args } => format!("{}{}", self_name.unwrap_or("Self"), args_of(args)),
+        Type::Fn { params, ret, eff } => {
+            format!("fn({}) -> {}{}", params.iter().map(p).collect::<Vec<_>>().join(", "), p(ret), effs(eff, tparams, Some(names)))
+        }
+        Type::Param { i } => tparams.get(*i as usize).cloned().unwrap_or_else(|| format!("t{i}")),
+        Type::Var { .. } => "_".into(),
+        Type::Gen { n } => n.clone(),
+        Type::Int => "Int".into(),
+        Type::Text => "Text".into(),
+        Type::Bool => "Bool".into(),
+        Type::Unit => "Unit".into(),
+        Type::Request => "Request".into(),
+        Type::Response => "Response".into(),
+        Type::Json => "Json".into(),
+        Type::Never => "Never".into(),
+    }
+}
+
+pub fn effs(e: &[String], tparams: &[String], names: Option<&dyn Names>) -> String {
+    if e.is_empty() {
+        return String::new();
+    }
+    format!(" / {{{}}}", e.iter().map(|x| print_effect(x, tparams, names)).collect::<Vec<_>>().join(", "))
+}
+
+/// One effect of a set: a granted effect's name, an effect parameter, or a local effect with its type arguments.
+pub fn print_effect(x: &str, tparams: &[String], names: Option<&dyn Names>) -> String {
+    if is_eff_param(x) {
+        let i = eff_param_index(x);
+        return tparams.get(i).cloned().unwrap_or_else(|| if i > 0 { format!("e{i}") } else { "e".into() });
+    }
+    if let Some((base, h)) = crate::core::origin_eff(x)
+        && shadow_core::hash::is_hash_like(h)
+    {
+        return format!("{base}<{}>", names.and_then(|n| n.type_(h)).unwrap_or_else(|| short_hash(h)));
+    }
+    if is_local_eff(x) {
+        let (h, args) = parse_local_eff(x);
+        let n = if is_builtin_typedef(&h) { h.clone() } else { names.and_then(|n| n.type_(&h)).unwrap_or_else(|| short_hash(&h)) };
+        return match names {
+            Some(names) if !args.is_empty() => format!("{n}<{}>", args.iter().map(|a| print_type(a, names, None, tparams)).collect::<Vec<_>>().join(", ")),
+            _ => n,
+        };
+    }
+    x.to_string()
+}
+
+/// A trait's name from its key (a hash, or a builtin name).
+pub fn trait_name(key: &str, names: &dyn Names) -> String {
+    if is_builtin_typedef(key) || crate::core::effect_info(key).is_some() { key.to_string() } else { names.type_(key).unwrap_or_else(|| short_hash(key)) }
+}
+
+/// A function's signature as a type, with its type parameters in front: `<a: Show> fn(List<a>) -> Option<a>`.
+pub fn print_sig(d: &TermDef, names: &dyn Names) -> String {
+    let tps: Vec<String> = d.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect();
+    format!("{}{}{}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if tps.is_empty() { "" } else { " " }, print_type(&d.sig, names, None, &tps))
+}
+
+/// `<a, b: Show + Eq>` for a generic definition.
+pub fn print_tparams(tps: &[String], params: Option<&[TParam]>, names: Option<&dyn Names>) -> String {
+    if tps.is_empty() {
+        return String::new();
+    }
+    let one = |(i, n): (usize, &String)| {
+        let bs: &[String] = params.and_then(|p| p.get(i)).and_then(|p| p.bounds.as_deref()).unwrap_or_default();
+        match names {
+            Some(names) if !bs.is_empty() => format!("{n}: {}", bs.iter().map(|b| trait_name(b, names)).collect::<Vec<_>>().join(" + ")),
+            _ => n.clone(),
+        }
+    };
+    format!("<{}>", tps.iter().enumerate().map(one).collect::<Vec<_>>().join(", "))
+}
+
+// ---------- definitions ----------
+
+const PREC: [(&str, u8); 14] =
+    [("||", 1), ("&&", 2), ("==", 3), ("!=", 3), ("<", 4), ("<=", 4), (">", 4), (">=", 4), ("++", 5), ("+", 5), ("-", 5), ("*", 6), ("/", 6), ("%", 6)];
+
+fn prec(op: &str) -> Option<u8> {
+    PREC.iter().find(|(o, _)| *o == op).map(|(_, p)| *p)
+}
+
+fn js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// `JSON.stringify` of a literal: numbers as JavaScript writes them.
+fn lit_text(v: &Value) -> String {
+    let t = shadow_core::canonical(v);
+    // `${` inside text starts an interpolation, so text that holds those characters escapes them.
+    if v.is_string() && t.contains("${") { t.replace("${", "\\${") } else { t }
+}
+
+fn tps_of(d: &TermDef) -> Vec<String> {
+    d.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect()
+}
+
+fn comp_of(h: &str) -> &str {
+    h.rfind('.').map_or(h, |i| &h[..i])
+}
+
+/// A stored definition as source text, as `shadow view` shows it.
+pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
+    match d {
+        Def::Type(t) if t.trait_ || t.effect => print_trait(name, t, names),
+        Def::Type(t) => print_type_def(name, t, names),
+        Def::Table(t) => print_table_def(name, t, names),
+        Def::Lib(l) => print_lib_def(name, l),
+        Def::Fn(t) if t.impl_.is_some() => print_impl(name, t, h, names),
+        Def::Test(t) if t.impl_.is_some() => print_impl(name, t, h, names),
+        Def::Fn(t) => print_term(name, t, false, h, names),
+        Def::Test(t) => print_term(name, t, true, h, names),
+    }
+}
+
+/// A pinned library. Not source: libraries change only through `shadow lib`.
+fn print_lib_def(alias: &str, d: &LibDef) -> String {
+    let mut exports: Vec<&String> = d.exports.keys().collect();
+    exports.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+    let ex: Vec<String> = exports.iter().map(|n| format!("{alias}.{n}")).collect();
+    [
+        format!("// library {alias} = {} {}, published by {}{}", d.name, d.version, d.publisher, if d.human { " (signed with a security key)" } else { "" }),
+        format!("// allowed effects: {{{}}}", d.allow.join(", ")),
+        format!("// exports: {}", if ex.is_empty() { "(none)".to_string() } else { ex.join(", ") }),
+    ]
+    .join("\n")
+}
+
+const ARG_NAMES: [&str; 6] = ["x", "y", "z", "w", "v", "u"];
+
+fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
+    let tps: Vec<String> = d.params.clone().unwrap_or_else(|| if d.effect { vec![] } else { vec!["a".into()] });
+    let ms: Vec<String> = d
+        .record
+        .iter()
+        .flatten()
+        .map(|(m, t)| match t {
+            Type::Fn { params, ret, eff } => {
+                let ps: Vec<String> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("{}: {}", ARG_NAMES.get(i).map_or(format!("x{i}"), |s| s.to_string()), print_type(p, names, None, &tps)))
+                    .collect();
+                format!("  fn {m}({}): {}{}", ps.join(", "), print_type(ret, names, None, &tps), effs(eff, &tps, Some(names)))
+            }
+            _ => format!("  fn {m}(): {}", print_type(t, names, None, &tps)),
+        })
+        .collect();
+    if d.effect {
+        return format!("effect {name}{} {{\n{}\n}}", if tps.is_empty() { String::new() } else { format!("<{}>", tps.join(", ")) }, ms.join("\n"));
+    }
+    format!("trait {name}<{}> {{\n{}\n}}", tps[0], ms.join("\n"))
+}
+
+/// An impl, as written: each method's declared return type is the annotation the resolver wrapped its body in.
+fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
+    let tps = tps_of(d);
+    let p = Printer { names, comp: comp_of(h).to_string(), tps: tps.clone() };
+    let Type::Fn { ret, .. } = &d.sig else { return String::new() };
+    let Type::Named { h: th, args } = &**ret else { return String::new() };
+    let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, &tps)).unwrap_or_default();
+    let head = format!("{}<{arg0}>", trait_name(th, names));
+    let named = d.impl_.as_ref().is_some_and(|i| i.named);
+    let intro = format!("impl{} {}{head}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if named { format!("{name}: ") } else { String::new() });
+    let ExprKind::Lam { body: rec, .. } = &d.body.k else { return intro };
+    let fields: &[(String, Expr)] = match &rec.k {
+        ExprKind::Record { fields, .. } => fields,
+        _ => &[],
+    };
+    let ms: Vec<String> = fields
+        .iter()
+        .map(|(m, lam)| {
+            let ExprKind::Lam { params, body: b } = &lam.k else { return format!("  fn {m}(): _ {{ {} }}", p.expr(lam, &[], 2)) };
+            let ps: Vec<String> = params.iter().map(|x| format!("{}: {}", x.n, print_type(&x.t, names, None, &tps))).collect();
+            let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
+            let (rt, inner) = match &b.k {
+                ExprKind::Let { t: Some(t), value, body, .. } if matches!(body.k, ExprKind::Local { i: 0 }) => (print_type(t, names, None, &tps), &**value),
+                _ => ("_".to_string(), &**b),
+            };
+            format!("  fn {m}({}): {rt} {{\n{}\n  }}", ps.join(", "), p.block_body(inner, &scope, 2))
+        })
+        .collect();
+    format!("{intro} {{\n{}\n}}", ms.join("\n"))
+}
+
+fn print_table_def(name: &str, d: &TableDef, names: &dyn Names) -> String {
+    let head = format!("table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
+    let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return head };
+    let f = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
+    let lines: Vec<String> = from
+        .iter()
+        .map(|m| {
+            format!("  from {} up {}{}", print_type(&m.from, names, None, &[]), f(&m.up), m.down.as_ref().map_or(String::new(), |d| format!(" down {}", f(d))))
+        })
+        .collect();
+    format!("{head} {{\n{}\n}}", lines.join("\n"))
+}
+
+/// Text as markup writes it: `<` and entity-like `&` escaped, so it lexes back to the same text.
+fn markup_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i..].chars().next().unwrap();
+        if c == '&' {
+            let rest = &b[i + 1..];
+            let entity = if rest.first() == Some(&b'#') && matches!(rest.get(1), Some(b'x')) {
+                let n = rest[2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+                (1..=6).contains(&n) && rest.get(2 + n) == Some(&b';')
+            } else if rest.first() == Some(&b'#') {
+                let n = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                (1..=7).contains(&n) && rest.get(1 + n) == Some(&b';')
+            } else {
+                let n = rest.iter().take_while(|c| c.is_ascii_alphabetic()).count();
+                n >= 1 && rest.get(n) == Some(&b';')
+            };
+            out.push_str(if entity { "&amp;" } else { "&" });
+        } else if c == '<' {
+            out.push_str("&lt;");
+        } else {
+            out.push(c);
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// A sensitivity label as written after a type: ` @Personal`. Public is never written.
+fn lab(l: Option<&Label>) -> String {
+    match l {
+        Some(Label::Personal) => " @Personal".into(),
+        Some(Label::Secret) => " @Secret".into(),
+        _ => String::new(),
+    }
+}
+
+fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
+    if let Some(o) = &d.origin {
+        return format!("origin {name} = {}", lit_text(&Value::String(o.clone())));
+    }
+    if let Some(a) = &d.asset {
+        // The path it was read from is not part of the definition: print the bytes' hash,
+        // which `shadow edit` reads back from the code store.
+        return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
+    }
+    let tps: Vec<String> = d.params.clone().unwrap_or_default();
+    let head = format!("type {name}{}", print_tparams(&tps, None, None));
+    if let Some(rec) = &d.record {
+        let fs: Vec<String> =
+            rec.iter().map(|(f, t)| format!("  {f}: {}{}", print_type(t, names, Some(name), &tps), lab(d.labels.as_ref().and_then(|l| l.get(f))))).collect();
+        return format!("{head} = {{\n{}\n}}", fs.join(",\n"));
+    }
+    let vs: Vec<String> = d
+        .variants
+        .iter()
+        .flatten()
+        .map(|(c, ts)| {
+            if ts.is_empty() { c.clone() } else { format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), &tps)).collect::<Vec<_>>().join(", ")) }
+        })
+        .collect();
+    format!("{head} =\n  | {}", vs.join("\n  | "))
+}
+
+/// The last type parameter, when it is only ever an argument of Html/Attribute in the signature, with no bounds.
+fn implicit_msg_param(d: &TermDef) -> Option<usize> {
+    let tps = d.tparams.as_ref()?;
+    let i = tps.len().checked_sub(1)?;
+    let tp = &tps[i];
+    if tp.eff || tp.bounds.as_ref().is_some_and(|b| !b.is_empty()) || !msg_only_param(&d.sig, i as u32) {
+        return None;
+    }
+    // The body must not name it either (a `let x: Html<msg>` annotation, say).
+    let body = serde_json::to_string(&d.body).unwrap_or_default();
+    if body.contains(&format!("{{\"t\":\"param\",\"i\":{i}}}")) { None } else { Some(i) }
+}
+
+fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -> String {
+    let tps = tps_of(d);
+    let p = Printer { names, comp: comp_of(h).to_string(), tps: tps.clone() };
+    let ExprKind::Lam { params, body } = &d.body.k else { return String::new() };
+    let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
+    let text = p.block_body(body, &scope, 1);
+    if test {
+        return format!("test {name} {{\n{text}\n}}");
+    }
+    let im = implicit_msg_param(d);
+    let mut stps: Vec<String> = tps.iter().enumerate().map(|(i, n)| if Some(i) == im { IMPLICIT_MSG.to_string() } else { n.clone() }).collect();
+    stps.push(IN_SIGNATURE.to_string());
+    let shown: Vec<String> = match im {
+        Some(i) => tps[..i].to_vec(),
+        None => tps.clone(),
+    };
+    let plabels = d.labels.as_ref().and_then(|l| l.params.as_ref());
+    let ps: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, x)| format!("{}: {}{}", x.n, print_type(&x.t, names, None, &stps), lab(plabels.and_then(|p| p.get(i)).and_then(|l| l.as_ref()))))
+        .collect();
+    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
+    format!(
+        "fn {name}{}({}): {}{}{} {{\n{text}\n}}",
+        print_tparams(&shown, d.tparams.as_deref(), Some(names)),
+        ps.join(", "),
+        print_type(ret, names, None, &stps),
+        lab(d.labels.as_ref().and_then(|l| l.ret.as_ref())),
+        effs(eff, &tps, Some(names))
+    )
+}
+
+/// A markup child: text, a `{hole}`, or a nested element.
+enum Kid<'e> {
+    Text(String),
+    Hole(String),
+    El(&'e Expr),
+}
+
+fn js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+struct Printer<'a> {
+    names: &'a dyn Names,
+    comp: String,
+    tps: Vec<String>,
+}
+
+fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
+    match &x.k {
+        ExprKind::Call { f, args, .. } if matches!(&f.k, ExprKind::Builtin { name: n, .. } if n == name) => Some(args),
+        _ => None,
+    }
+}
+
+fn str_of(x: Option<&Expr>) -> Option<&str> {
+    match x.map(|x| &x.k) {
+        Some(ExprKind::Lit { v: Value::String(s), .. }) => Some(s),
+        _ => None,
+    }
+}
+
+fn is_tag(s: &str) -> bool {
+    let mut parts = s.split('-');
+    let first = parts.next().unwrap_or("");
+    let mut cs = first.chars();
+    cs.next().is_some_and(|c| c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_alphanumeric())
+        && parts.all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+fn is_attr_name(s: &str) -> bool {
+    let mut cs = s.chars();
+    cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == ':') && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
+}
+
+impl Printer<'_> {
+    fn ind(&self, n: usize) -> String {
+        "  ".repeat(n)
+    }
+
+    fn block_body(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        let mut lines: Vec<String> = vec![];
+        let mut cur = e;
+        let mut sc: Vec<String> = scope.to_vec();
+        loop {
+            if let ExprKind::Match { scrut, cases, let_else: true } = &cur.k
+                && let [first, other] = &cases[..]
+            {
+                let els = self.block(&other.body, &sc, depth);
+                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), self.expr(scrut, &sc, depth)));
+                sc.extend(pat_binds(&first.pat));
+                cur = &first.body;
+                continue;
+            }
+            let ExprKind::Let { n, t, value, body, fields } = &cur.k else { break };
+            if *fields > 0 {
+                // `let { a, b: c } = value;`: the next lets read the fields.
+                let v = self.expr(value, &sc, depth);
+                sc.push(n.clone());
+                let mut parts = vec![];
+                let mut inner = &**body;
+                for _ in 0..*fields {
+                    let ExprKind::Let { n: name, value: read, body: b, .. } = &inner.k else { break };
+                    let field = match &read.k {
+                        ExprKind::Field { name: f, .. } => f.clone(),
+                        _ => name.clone(),
+                    };
+                    parts.push(if &field == name { field } else { format!("{field}: {name}") });
+                    sc.push(name.clone());
+                    inner = b;
+                }
+                lines.push(format!("{}let {{ {} }} = {v};", self.ind(depth), parts.join(", ")));
+                cur = inner;
+                continue;
+            }
+            let v = self.expr(value, &sc, depth);
+            // The annotation is part of the definition (and can choose a trait impl, as for
+            // `let body: NewNote = Request.decode(req)?`), so it prints.
+            let ann = t.as_ref().map(|t| format!(": {}", print_type(t, self.names, None, &self.tps))).unwrap_or_default();
+            if n == "_" && ann.is_empty() {
+                lines.push(format!("{}{v};", self.ind(depth)));
+            } else {
+                lines.push(format!("{}let {}{ann} = {v};", self.ind(depth), if n.is_empty() { "x" } else { n }));
+            }
+            sc.push(n.clone());
+            cur = body;
+        }
+        if !(matches!(&cur.k, ExprKind::Lit { v: Value::Null, .. }) && !lines.is_empty()) {
+            lines.push(self.ind(depth) + &self.expr(cur, &sc, depth));
+        }
+        lines.join("\n")
+    }
+
+    fn kids_of<'e>(&self, list: Option<&'e Expr>, scope: &[String], depth: usize) -> Option<Vec<Kid<'e>>> {
+        let ExprKind::List { items } = &list?.k else { return None };
+        let mut out: Vec<Kid> = vec![];
+        for k in items {
+            if let Some(t) = call_of(k, "Html.text") {
+                let v = str_of(t.first())?;
+                if v.is_empty() || v.contains(['\r', '\n']) {
+                    return None;
+                }
+                out.push(Kid::Text(v.to_string()));
+                continue;
+            }
+            if let Some(o) = call_of(k, "Html.of")
+                && o.len() == 1
+            {
+                out.push(Kid::Hole(self.expr(&o[0], scope, depth + 1)));
+                continue;
+            }
+            if call_of(k, "Html.el").is_some() || call_of(k, "Html.fragment").is_some() {
+                self.markup(k, scope, depth + 1)?;
+                out.push(Kid::El(k));
+                continue;
+            }
+            return None;
+        }
+        // Two texts in a row would lex as one.
+        if out.windows(2).any(|w| matches!((&w[0], &w[1]), (Kid::Text(_), Kid::Text(_)))) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// A call written as a pipe prints back as one: `x |> f(a)`, or `x |> f` when nothing else is
+    /// passed. A function that is itself a call (`x |> make()(y)`) has no pipe form.
+    fn pipe(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
+        let ExprKind::Call { f, args, using, pipe: true } = &e.k else { return None };
+        let first = args.first()?;
+        if matches!(f.k, ExprKind::Call { .. }) {
+            return None;
+        }
+        let left = match &first.k {
+            ExprKind::Call { pipe: true, .. } => self.expr(first, scope, depth),
+            _ => {
+                let s = self.expr(first, scope, depth);
+                // Anything looser than `||` (a lambda, an if, a match) is wrapped.
+                let tight = matches!(
+                    &first.k,
+                    ExprKind::Call { .. }
+                        | ExprKind::Lit { .. }
+                        | ExprKind::Local { .. }
+                        | ExprKind::Ref { .. }
+                        | ExprKind::BRef { .. }
+                        | ExprKind::CRef { .. }
+                        | ExprKind::Builtin { .. }
+                        | ExprKind::Field { .. }
+                        | ExprKind::Record { .. }
+                        | ExprKind::List { .. }
+                        | ExprKind::Ctor { .. }
+                );
+                if tight { s } else { format!("({s})") }
+            }
+        };
+        let fs = self.expr(f, scope, depth);
+        let fs = if matches!(f.k, ExprKind::Lam { .. }) { format!("({fs})") } else { fs };
+        let mut rest: Vec<String> = args[1..].iter().map(|a| self.expr(a, scope, depth)).collect();
+        for u in using.iter().flatten() {
+            rest.push(format!("using {}", self.expr(u, scope, depth)));
+        }
+        Some(if rest.is_empty() { format!("{left} |> {fs}") } else { format!("{left} |> {fs}({})", rest.join(", ")) })
+    }
+
+    /// A `++` chain of text and Text.of calls prints back as the text it came from
+    /// (`"Hi ${name}"`), when that text would parse to exactly the same chain: nested to the
+    /// left, at least one Text.of, no empty text and no two texts side by side, and every
+    /// `${...}` on one line.
+    fn interpolation(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
+        let mut leaves: Vec<&Expr> = Vec::new();
+        let mut cur = e;
+        while let Some(a) = call_of(cur, "++") {
+            if a.len() != 2 {
+                return None;
+            }
+            leaves.push(&a[1]);
+            cur = &a[0];
+        }
+        leaves.push(cur);
+        leaves.reverse();
+        let mut out = String::from("\"");
+        let (mut any, mut last_text) = (false, false);
+        for l in leaves {
+            if let Some(a) = call_of(l, "Text.of") {
+                if a.len() != 1 {
+                    return None;
+                }
+                let inner = self.expr(&a[0], scope, depth);
+                if inner.contains(['\n', '\r']) || inner.starts_with('<') {
+                    return None;
+                }
+                out.push_str("${");
+                out.push_str(&inner);
+                out.push('}');
+                any = true;
+                last_text = false;
+            } else if let ExprKind::Lit { v: Value::String(t), raw: false } = &l.k {
+                if t.is_empty() || last_text {
+                    return None;
+                }
+                let q = lit_text(&Value::String(t.clone()));
+                out.push_str(&q[1..q.len() - 1]);
+                last_text = true;
+            } else {
+                return None;
+            }
+        }
+        if !any {
+            return None;
+        }
+        out.push('"');
+        Some(out)
+    }
+
+    /// Html.el and Html.fragment calls print back as the markup they came from, when
+    /// the markup would parse to exactly the same calls; otherwise as calls.
+    fn markup(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
+        let (mut open, close, kids);
+        if let Some(el) = call_of(e, "Html.el") {
+            let tag = str_of(el.first())?;
+            let attrs = el.get(1)?;
+            let ExprKind::List { items: attrs } = &attrs.k else { return None };
+            if !is_tag(tag) {
+                return None;
+            }
+            let mut as_: Vec<String> = vec![];
+            for a in attrs {
+                // Events: `on:click={msg}`, `on:input={f}`, `on:submit={f}`.
+                let ev = call_of(a, "Html.on")
+                    .map(|x| (x, "msg"))
+                    .or_else(|| call_of(a, "Html.onText").map(|x| (x, "text")))
+                    .or_else(|| call_of(a, "Html.onSubmit").map(|x| (x, "form")));
+                if let Some((ev, want)) = ev {
+                    let en = if want == "form" { Some("submit") } else { str_of(ev.first()) };
+                    let en = en?;
+                    let kind = crate::parser::MARKUP_EVENTS.iter().find(|(k, _)| *k == en).map(|(_, v)| *v);
+                    if kind != Some(want) || ev.len() != if want == "form" { 1 } else { 2 } {
+                        return None;
+                    }
+                    as_.push(format!("on:{en}={{{}}}", self.expr(&ev[ev.len() - 1], scope, depth + 1)));
+                    continue;
+                }
+                let c = call_of(a, "Html.attr")?;
+                let n = str_of(c.first())?;
+                if !is_attr_name(n) || n.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
+                    return None;
+                }
+                let v = c.get(1)?;
+                if matches!(&v.k, ExprKind::Lit { v: Value::Bool(true), .. }) {
+                    as_.push(n.to_string());
+                } else if let Some(s) = str_of(Some(v)) {
+                    as_.push(format!("{n}=\"{}\"", markup_escape(s).replace('"', "&quot;")));
+                } else {
+                    as_.push(format!("{n}={{{}}}", self.expr(v, scope, depth + 1)));
+                }
+            }
+            kids = self.kids_of(el.get(2), scope, depth)?;
+            open = format!("<{tag}{}", as_.iter().map(|a| format!(" {a}")).collect::<String>());
+            if kids.is_empty() {
+                return Some(format!("{open} />"));
+            }
+            open.push('>');
+            close = format!("</{tag}>");
+        } else {
+            let f = call_of(e, "Html.fragment")?;
+            kids = self.kids_of(f.first(), scope, depth)?;
+            open = "<>".into();
+            close = "</>".into();
+        }
+        let one = |k: &Kid, d: usize| -> String {
+            match k {
+                Kid::Text(t) => markup_escape(t).replace('{', "&#123;").replace('}', "&#125;"),
+                Kid::Hole(h) => format!("{{{h}}}"),
+                Kid::El(x) => self.markup(x, scope, d).unwrap_or_default(),
+            }
+        };
+        let inline = format!("{open}{}{close}", kids.iter().map(|k| one(k, depth)).collect::<String>());
+        if !inline.contains('\n') && js_len(&inline) + depth * 2 <= 100 {
+            return Some(inline);
+        }
+        // One child per line, where a line break does not change the text: JSX trims
+        // whitespace next to line breaks, so a text that starts or ends with a space
+        // stays on the line of its neighbour.
+        let lead = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().next().is_some_and(js_space));
+        let trail = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().last().is_some_and(js_space));
+        if lead(&kids[0]) || trail(&kids[kids.len() - 1]) {
+            return Some(inline);
+        }
+        let mut groups: Vec<Vec<&Kid>> = vec![vec![&kids[0]]];
+        for i in 1..kids.len() {
+            let (a, b) = (&kids[i - 1], &kids[i]);
+            if trail(a) || lead(b) || (!matches!(a, Kid::El(_)) && !matches!(b, Kid::El(_))) {
+                groups.last_mut().unwrap().push(b);
+            } else {
+                groups.push(vec![b]);
+            }
+        }
+        let pad = self.ind(depth + 1);
+        let lines: Vec<String> = groups.iter().map(|g| format!("{pad}{}", g.iter().map(|k| one(k, depth + 1)).collect::<String>())).collect();
+        Some(format!("{open}\n{}\n{}{close}", lines.join("\n"), self.ind(depth)))
+    }
+
+    /// Raw text as written: on one line, or with each line at the indent of the closing quotes.
+    fn raw_text(&self, t: &str, depth: usize) -> String {
+        if !t.contains('\n') {
+            return format!("\"\"\"{t}\"\"\"");
+        }
+        let ind = self.ind(depth);
+        let lines: Vec<String> = t.split('\n').map(|l| if l.is_empty() { String::new() } else { format!("{ind}{l}") }).collect();
+        format!("\"\"\"\n{}\n{ind}\"\"\"", lines.join("\n"))
+    }
+
+    fn block(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        format!("{{\n{}\n{}}}", self.block_body(e, scope, depth + 1), self.ind(depth))
+    }
+
+    fn pat(&self, p: &Pat) -> String {
+        match p {
+            Pat::Wild => "_".into(),
+            Pat::Bind { n } => {
+                if n.is_empty() {
+                    "x".into()
+                } else {
+                    n.clone()
+                }
+            }
+            Pat::Lit { v } => lit_text(v),
+            Pat::Ctor { ctor, args, .. } => {
+                if args.is_empty() {
+                    ctor.clone()
+                } else {
+                    format!("{ctor}({})", args.iter().map(|a| self.pat(a)).collect::<Vec<_>>().join(", "))
+                }
+            }
+        }
+    }
+
+    fn ref_name(&self, h: &str) -> String {
+        self.names.term(h).unwrap_or_else(|| short_hash(h))
+    }
+
+    fn expr(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        // Parenthesize an operand only when precedence requires it.
+        let sub = |x: &Expr, parent: u8, right: bool| {
+            if let Some(t) = self.interpolation(x, scope, depth) {
+                return t;
+            }
+            let s = self.expr(x, scope, depth);
+            let p = match &x.k {
+                ExprKind::Call { pipe: true, .. } if self.pipe(x, scope, depth).is_some() => 0,
+                ExprKind::Call { f, .. } => match &f.k {
+                    ExprKind::Builtin { name, .. } => prec(name).unwrap_or(99),
+                    _ => 99,
+                },
+                _ => 99,
+            };
+            if p < parent || (right && p == parent) { format!("({s})") } else { s }
+        };
+        let all = |xs: &[Expr], sc: &[String], d: usize| xs.iter().map(|a| self.expr(a, sc, d)).collect::<Vec<_>>();
+        match &e.k {
+            ExprKind::Lit { v: Value::String(t), raw: true } if !t.contains("\"\"\"") => self.raw_text(t, depth),
+            ExprKind::Lit { v, .. } => {
+                if v.is_null() {
+                    "()".into()
+                } else {
+                    lit_text(v)
+                }
+            }
+            ExprKind::Local { i } => {
+                let i = *i as usize;
+                scope.len().checked_sub(1 + i).map(|j| scope[j].clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("x{i}"))
+            }
+            ExprKind::Ref { h, .. } => self.ref_name(h),
+            ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
+            ExprKind::CRef { i, .. } => self.ref_name(&format!("{}.{i}", self.comp)),
+            ExprKind::BRef { name, .. } => name.clone(),
+            ExprKind::Builtin { name, .. } => crate::core::unversioned(name).to_string(),
+            ExprKind::Call { f, args, using, pipe } => {
+                if *pipe && let Some(t) = self.pipe(e, scope, depth) {
+                    return t;
+                }
+                if let ExprKind::Builtin { name, .. } = &f.k {
+                    if (name == "++" || name == "Text.of")
+                        && let Some(t) = self.interpolation(e, scope, depth)
+                    {
+                        return t;
+                    }
+                    if let (Some(p), 2) = (prec(name), args.len()) {
+                        return format!("{} {name} {}", sub(&args[0], p, false), sub(&args[1], p, true));
+                    }
+                    if name == "neg" {
+                        return format!("-{}", sub(&args[0], 98, false));
+                    }
+                    if name == "!" {
+                        return format!("!{}", sub(&args[0], 98, false));
+                    }
+                    if (name == "Html.el" || name == "Html.fragment")
+                        && let Some(m) = self.markup(e, scope, depth)
+                    {
+                        return m;
+                    }
+                }
+                let mut parts = all(args, scope, depth);
+                for u in using.iter().flatten() {
+                    parts.push(format!("using {}", self.expr(u, scope, depth)));
+                }
+                format!("{}({})", self.expr(f, scope, depth), parts.join(", "))
+            }
+            ExprKind::Method { trait_, m, .. } => format!("{}.{m}", trait_name(trait_, self.names)),
+            ExprKind::Dict { .. } | ExprKind::Derive { .. } => "?dictionary".into(),
+            // A field path used as a getter: `fn(x) => Field.get(.title, x)` prints as `.title`.
+            ExprKind::Lam { params, body }
+                if matches!(params.as_slice(), [p] if p.inferred)
+                    && matches!(&body.k, ExprKind::Call { f, args, pipe: false, .. }
+                        if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Field.get")
+                        && matches!(args.as_slice(), [a, b] if matches!(a.k, ExprKind::FieldPath { .. }) && matches!(b.k, ExprKind::Local { i: 0 }))) =>
+            {
+                let ExprKind::Call { args, .. } = &body.k else { unreachable!() };
+                self.expr(&args[0], scope, depth)
+            }
+            ExprKind::Lam { params, body } => {
+                let mut sc = scope.to_vec();
+                sc.extend(params.iter().map(|p| p.n.clone()));
+                format!(
+                    "fn({}) => {}",
+                    params
+                        .iter()
+                        .map(|p| if p.inferred { p.n.clone() } else { format!("{}: {}", p.n, print_type(&p.t, self.names, None, &self.tps)) })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    self.expr(body, &sc, depth)
+                )
+            }
+            ExprKind::Let { .. } | ExprKind::Match { let_else: true, .. } => self.block(e, scope, depth),
+            ExprKind::If { c, t, e: el } => format!(
+                "if {} {} else {}",
+                self.expr(c, scope, depth),
+                self.block(t, scope, depth),
+                if matches!(el.k, ExprKind::If { .. }) { self.expr(el, scope, depth) } else { self.block(el, scope, depth) }
+            ),
+            ExprKind::Match { scrut, cases, .. } => {
+                let arms: Vec<String> = cases
+                    .iter()
+                    .map(|c| {
+                        let mut sc = scope.to_vec();
+                        sc.extend(pat_binds(&c.pat));
+                        format!("{}{} => {},", self.ind(depth + 1), self.pat(&c.pat), self.expr(&c.body, &sc, depth + 1))
+                    })
+                    .collect();
+                format!("match {} {{\n{}\n{}}}", self.expr(scrut, scope, depth), arms.join("\n"), self.ind(depth))
+            }
+            ExprKind::Record { type_, fields, short } => {
+                // Fields copied from one local (`g: m.g`) print as `..m`, the way `T { f: x, ..m }` resolves.
+                let copied_from = |f: &str, x: &Expr| -> Option<u32> {
+                    match &x.k {
+                        ExprKind::Field { e: inner, name } if name == f => match inner.k {
+                            ExprKind::Local { i } => Some(i),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+                let mut count: Vec<(u32, usize)> = vec![];
+                for (f, x) in fields {
+                    if let Some(i) = copied_from(f, x) {
+                        match count.iter_mut().find(|(j, _)| *j == i) {
+                            Some(c) => c.1 += 1,
+                            None => count.push((i, 1)),
+                        }
+                    }
+                }
+                count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+                let best = count.first().map(|c| c.0);
+                let mut parts: Vec<String> = fields
+                    .iter()
+                    .filter(|(f, x)| !(best.is_some() && copied_from(f, x) == best))
+                    .map(|(f, x)| {
+                        let v = self.expr(x, scope, depth);
+                        if short.contains(f) && &v == f { f.clone() } else { format!("{f}: {v}") }
+                    })
+                    .collect();
+                if let Some(b) = best {
+                    parts.push(format!("..{}", self.expr(&Expr::new(ExprKind::Local { i: b }), scope, depth)));
+                }
+                // A lone short field takes a trailing comma: `T { name }` would read as `T` and a block.
+                let comma = if parts.len() == 1 && !parts[0].contains([':', '.']) { "," } else { "" };
+                format!("{} {{ {}{comma} }}", trait_name(type_, self.names), parts.join(", "))
+            }
+            ExprKind::Field { e: x, name } => format!("{}.{name}", self.expr(x, scope, depth)),
+            ExprKind::Ctor { ctor, args, .. } => {
+                if args.is_empty() {
+                    ctor.clone()
+                } else {
+                    format!("{ctor}({})", all(args, scope, depth).join(", "))
+                }
+            }
+            ExprKind::List { items } => format!("[{}]", all(items, scope, depth).join(", ")),
+            ExprKind::Hole { name } => format!("?{}", if name.is_empty() { "hole" } else { name }),
+            ExprKind::Op { eff, op } => format!("{}.{op}", trait_name(eff, self.names)),
+            ExprKind::Origin { h } | ExprKind::Asset { h } => trait_name(h, self.names),
+            ExprKind::Resume { v, s } => {
+                format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
+            }
+            ExprKind::Handle { eff, args, state, body, ops, ret } => {
+                let st: Vec<String> = state.iter().map(|s| if s.n.is_empty() { "s".to_string() } else { s.n.clone() }).collect();
+                let targs = match args {
+                    Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(|t| print_type(t, self.names, None, &self.tps)).collect::<Vec<_>>().join(", ")),
+                    _ => String::new(),
+                };
+                let init = state.as_ref().map_or(String::new(), |s| {
+                    let ty = s.t.as_ref().map_or(String::new(), |t| format!(": {}", print_type(t, self.names, None, &self.tps)));
+                    format!("({}{ty} = {})", st[0], self.expr(&s.init, scope, depth))
+                });
+                let clause = |c: &shadow_core::ast::HandleClause| {
+                    let ns: Vec<String> = c.names.iter().enumerate().map(|(i, n)| if n.is_empty() { format!("x{i}") } else { n.clone() }).collect();
+                    let mut sc = scope.to_vec();
+                    sc.extend(st.iter().cloned());
+                    sc.extend(ns.iter().cloned());
+                    format!("{}{}({}) => {},", self.ind(depth + 1), c.op, ns.join(", "), self.expr(&c.body, &sc, depth + 1))
+                };
+                let lines: Vec<String> = ops.iter().chain(ret.as_deref()).map(clause).collect();
+                let b = if matches!(body.k, ExprKind::Let { .. }) { self.block(body, scope, depth) } else { self.expr(body, scope, depth) };
+                format!("handle {b} with {}{targs}{init} {{\n{}\n{}}}", trait_name(eff, self.names), lines.join("\n"), self.ind(depth))
+            }
+            ExprKind::Try { e: x } => {
+                let inner = self.expr(x, scope, depth);
+                let wrap = match &x.k {
+                    ExprKind::Call { f, .. } => matches!(&f.k, ExprKind::Builtin { name, .. } if prec(name).is_some() || name == "neg" || name == "!"),
+                    _ => false,
+                };
+                if wrap { format!("({inner})?") } else { format!("{inner}?") }
+            }
+        }
+    }
+}

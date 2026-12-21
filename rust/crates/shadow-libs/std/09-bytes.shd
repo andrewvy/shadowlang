@@ -1,0 +1,54 @@
+// ---------- Bytes ----------
+// Encodings and readers that protocols need: base64url (RFC 4648 section 5), hex, and
+// big-endian numbers. Builtins (Bytes.slice, Bytes.base64, ...) stay builtins.
+
+/// No bytes.
+pub fn Bytes.empty(): Bytes { Bytes.fromText("") }
+
+/// Bytes.base64 with the URL-safe alphabet and no padding, as WebAuthn and JWTs write it.
+pub fn Bytes.base64url(b: Bytes): Text {
+  Text.replace(Text.replace(Text.replace(Bytes.base64(b), "+", "-"), "/", "_"), "=", "")
+}
+
+/// Only one text decodes to given bytes: characters outside the alphabet, padding, and stray
+/// bits in the last character are all refused (None).
+pub fn Bytes.fromBase64url(t: Text): Option<Bytes> {
+  let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  if Text.length(t) % 4 == 1 || !List.all(Text.chars(t), fn(c: Text) => Text.contains(alphabet, c)) {
+    None
+  } else {
+    let padded = Text.replace(Text.replace(t, "-", "+"), "_", "/") ++ Text.repeat("=", (4 - Text.length(t) % 4) % 4);
+    Option.filter(Bytes.fromBase64(padded), fn(b: Bytes) => Bytes.base64url(b) == t)
+  }
+}
+
+/// Hex in either case, two digits a byte. None for an odd length or another character.
+pub fn Bytes.fromHex(t: Text): Option<Bytes> {
+  let digits = List.map(Text.chars(Text.lower(t)), fn(c: Text) => List.findIndex(Text.chars("0123456789abcdef"), fn(d: Text) => d == c));
+  if List.length(digits) % 2 == 1 || List.any(digits, Option.isNone) {
+    None
+  } else {
+    let ns = List.map(digits, fn(d: Option<Int>) => Option.withDefault(d, 0));
+    Bytes.fromList(List.map(List.chunk(ns, 2), fn(p: List<Int>) => Option.withDefault(List.get(p, 0), 0) * 16 + Option.withDefault(List.get(p, 1), 0)))
+  }
+}
+
+/// Whether `b` begins with the bytes of `prefix`.
+pub fn Bytes.startsWith(b: Bytes, prefix: Bytes): Bool {
+  Bytes.size(prefix) <= Bytes.size(b) && Bytes.slice(b, 0, Bytes.size(prefix)) == prefix
+}
+
+/// The byte at `at`, 0 past either end. For readers that have already checked the length.
+pub fn Bytes.byteAt(b: Bytes, at: Int): Int { Option.withDefault(Bytes.get(b, at), 0) }
+
+test bytesWorks {
+  Bytes.base64url(Bytes.fromText("")) == "" && Bytes.base64url(Bytes.fromText("f")) == "Zg"
+    && Bytes.base64url(Bytes.fromText("foobar")) == "Zm9vYmFy" && Bytes.fromBase64url("Zm9vYmFy") == Some(Bytes.fromText("foobar"))
+    && Bytes.base64url(Option.withDefault(Bytes.fromList([251, 255, 254]), Bytes.empty())) == "-__-"
+    && Bytes.fromBase64url("Zg==") == None && Bytes.fromBase64url("ab+c") == None && Bytes.fromBase64url("a") == None
+    && Bytes.fromBase64url("Zh") == None
+    && Option.map(Bytes.fromHex("00Ff10"), Bytes.toList) == Some([0, 255, 16]) && Bytes.fromHex("abc") == None && Bytes.fromHex("zz") == None
+    && Bytes.startsWith(Bytes.fromText("abc"), Bytes.fromText("ab")) && !Bytes.startsWith(Bytes.fromText("a"), Bytes.fromText("ab"))
+    && Bytes.readUint(Option.withDefault(Bytes.fromList([1, 2, 3]), Bytes.empty()), 1, 2) == Some(515)
+    && Bytes.readUint(Bytes.fromText("ab"), 1, 2) == None
+}

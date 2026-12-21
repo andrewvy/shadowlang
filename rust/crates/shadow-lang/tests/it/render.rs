@@ -1,0 +1,112 @@
+//! Diagnostics render exactly as recorded
+//! (`rust/corpus/render.json`, frozen: see rust/corpus/README.md).
+
+use serde_json::Value;
+use shadow_lang::diagnostics::{RenderOpts, explain, explain_index, next_step, render_all, render_warnings, to_diag};
+
+#[test]
+fn render_matches_the_corpus() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/render.json");
+    let corpus: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("rust/corpus/render.json (a frozen fixture, see rust/corpus/README.md)")).unwrap();
+    let mut bad: Vec<String> = vec![];
+    let mut n = 0;
+    for c in corpus["errors"].as_array().unwrap() {
+        n += 1;
+        let src = c["source"].as_str();
+        let opts = RenderOpts { source: src, file: Some("input.shd"), color: false };
+        let got = render_all(&c["diag"], &opts);
+        if got != c["rendered"].as_str().unwrap() {
+            bad.push(format!("--- want\n{}\n--- got\n{got}", c["rendered"].as_str().unwrap()));
+        }
+        if let Some(col) = c.get("colored").and_then(|v| v.as_str()) {
+            let got = render_all(&c["diag"], &RenderOpts { color: true, ..opts.clone() });
+            if got != col {
+                bad.push(format!("--- want (color)\n{col}\n--- got\n{got}"));
+            }
+        }
+        let d = to_diag(&c["diag"]);
+        let first = d.get("errors").and_then(|e| e.as_array()).and_then(|e| e.first()).cloned().unwrap_or(d.clone());
+        let next = next_step(&first);
+        if next != c["next"].as_str().unwrap() {
+            bad.push(format!("next: want {:?} got {next:?}", c["next"]));
+        }
+    }
+    for w in corpus["warnings"].as_array().unwrap() {
+        n += 1;
+        let ws = w["warnings"].as_array().unwrap();
+        let opts = RenderOpts { source: w["source"].as_str(), file: Some("input.shd"), color: w["color"].as_bool().unwrap() };
+        let got = render_warnings(ws, &opts, w["fixable"].as_str());
+        if got != w["rendered"].as_str().unwrap() {
+            bad.push(format!("--- want (warnings)\n{}\n--- got\n{got}", w["rendered"].as_str().unwrap()));
+        }
+        for (x, want) in ws.iter().zip(w["next"].as_array().unwrap()) {
+            let got = next_step(&to_diag(x));
+            if got != want.as_str().unwrap() {
+                bad.push(format!("warning next: want {want:?} got {got:?}"));
+            }
+        }
+    }
+    for e in corpus["explains"].as_array().unwrap() {
+        let got = explain(e[0].as_str().unwrap());
+        // S0332 says more since `resume` may also come mid-clause (`let rest = resume(v); ...`),
+        // which came after the corpus was written. Its title is unchanged.
+        if e[0] == "S0332" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0332: `resume` out of place\n\n") || !got.contains("let rest = resume(());") {
+                bad.push(format!("explain S0332: got {got:?}"));
+            }
+            continue;
+        }
+        // S0102 and S0201 describe `use` imports, which came after the corpus said there were none.
+        if e[0] == "S0102" || e[0].as_str().is_some_and(|c| c.eq_ignore_ascii_case("S0201")) {
+            let want = e[1].as_str().unwrap_or_default();
+            let got = got.unwrap_or_default();
+            let title = want.split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("`use`") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
+        // S0330, S0402 and S0403 named `Email` and `Payments` as examples of granted effects;
+        // they are libraries now (on `Http.send`), so the texts name `Net` or `Db` instead.
+        if ["S0330", "S0402", "S0403"].iter().any(|c| e[0] == *c) {
+            let want = e[1].as_str().unwrap_or_default();
+            let got = got.unwrap_or_default();
+            let title = want.split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || got.contains("Email") || got.contains("Payments") || got == want {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
+        if got.as_deref() != e[1].as_str() {
+            bad.push(format!("explain {}: want {:?} got {got:?}", e[0], e[1]));
+        }
+    }
+    // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
+    // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
+    // missing_docs, deprecated) came after the reference, and so did imports and `pub` (S0911-S0916).
+    let index: String = explain_index()
+        .lines()
+        .filter(|l| {
+            !l.contains("S0406")
+                && !["S0911", "S0912", "S0913", "S0914", "S0915", "S0916"].iter().any(|c| l.starts_with(c))
+                && !l.contains("S0108")
+                && !l.contains("S0407")
+                && !l.starts_with("S100")
+                && !l.contains("stale_docs")
+                && !l.contains("missing_docs")
+                && !l.starts_with("deprecated ")
+                && !l.starts_with("unused_import ")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let index = if explain_index().ends_with('\n') { index } else { index.trim_end_matches('\n').to_string() };
+    if index != corpus["index"].as_str().unwrap() {
+        bad.push("explain index differs".into());
+    }
+    for b in bad.iter().take(4) {
+        eprintln!("{b}\n");
+    }
+    assert!(bad.is_empty(), "{} of {n} renderings differ", bad.len());
+}

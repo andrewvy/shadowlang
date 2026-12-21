@@ -1,0 +1,853 @@
+//! Registries, publishing, and adding, upgrading, removing and verifying pinned
+//! libraries, for `shadow lib`.
+
+use crate::*;
+use shadow_deploy::keys::Sign;
+
+static VERSION: OnceLock<Regex> = OnceLock::new();
+
+fn version_re() -> &'static Regex {
+    VERSION.get_or_init(|| re(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"))
+}
+
+/// A Shadow Hub registry address, `https://hub.example/r/<org>`: the Hub's address and the
+/// registry's name (`public`, or an org).
+pub fn hub_registry(address: &str) -> Option<(String, String)> {
+    let c = re(r"^(https?://[^/]+(?:/[^/]+)*?)/r/([a-z0-9][a-z0-9-]*)/?$").captures(address)?;
+    Some((c[1].to_string(), c[2].to_string()))
+}
+
+/// Where to look for a library on a Hub, best first: its owner's org registry (org names are
+/// unique on a Hub, so nobody else can publish there), then the public one, then the one
+/// configured. Other registries are looked up as they are.
+pub fn registry_candidates(configured: &str, name: &str) -> Vec<String> {
+    let Some((hub, _)) = hub_registry(configured) else { return vec![configured.to_string()] };
+    let owner = name.split('/').next().unwrap_or_default();
+    let mut out: Vec<String> = vec![];
+    for c in [format!("{hub}/r/{owner}"), format!("{hub}/r/public"), configured.trim_end_matches('/').to_string()] {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn check_version(v: &str) -> Result<()> {
+    if version_re().is_match(v) {
+        Ok(())
+    } else {
+        Err(lib_error("S0905", format!("`{v}` is not a version number"), &["versions are MAJOR.MINOR.PATCH, such as `1.2.0`"], &[]))
+    }
+}
+
+pub fn parse_version(v: &str) -> Result<[u64; 3]> {
+    let Some(m) = version_re().captures(v) else { return Err(lib_error("S0905", format!("`{v}` is not a version number"), &[], &[])) };
+    let n = |i: usize| m[i].parse::<u64>().unwrap_or(u64::MAX);
+    Ok([n(1), n(2), n(3)])
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Result<std::cmp::Ordering> {
+    Ok(parse_version(a)?.cmp(&parse_version(b)?))
+}
+
+/// A library registry: releases and the objects they need, under `pkgs/<owner>/<name>/`.
+#[derive(Clone)]
+pub struct Registry {
+    pub store: Arc<dyn ObjectStore>,
+    pub r#where: String,
+}
+
+async fn get_json(store: &dyn ObjectStore, key: &str) -> Result<Option<Value>> {
+    Ok(store.get(key).await.map_err(store_err)?.and_then(|o| serde_json::from_str(&o.body).ok()))
+}
+
+impl Registry {
+    pub fn new(store: Arc<dyn ObjectStore>, r#where: impl Into<String>) -> Registry {
+        Registry { store, r#where: r#where.into() }
+    }
+
+    pub async fn versions(&self, name: &str) -> Result<Vec<String>> {
+        let prefix = format!("pkgs/{name}/versions/");
+        let mut v: Vec<String> = self
+            .store
+            .list(&prefix)
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .map(|k| k[prefix.len()..].to_string())
+            .filter(|v| version_re().is_match(v))
+            .collect();
+        v.sort_by(|a, b| compare_versions(a, b).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(v)
+    }
+
+    pub async fn names(&self) -> Result<Vec<String>> {
+        let r = re(r"^pkgs/([^/]+/[^/]+)/");
+        let mut out = BTreeSet::new();
+        for k in self.store.list("pkgs/").await.map_err(store_err)? {
+            if let Some(m) = r.captures(&k) {
+                out.insert(m[1].to_string());
+            }
+        }
+        let mut v: Vec<String> = out.into_iter().collect();
+        v.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+        Ok(v)
+    }
+
+    /// A version's release hash; the newest version when none is given.
+    pub async fn release_of(&self, name: &str, version: Option<&str>) -> Result<(String, String)> {
+        let versions = self.versions(name).await?;
+        if versions.is_empty() {
+            let all = self.names().await?;
+            let last = name.rsplit('/').next().unwrap_or(name);
+            let close: Vec<&String> = all.iter().filter(|n| n.split('/').nth(1) == Some(last) || n.contains(name)).collect();
+            let help = match close.first() {
+                Some(c) => format!("a library with a similar name exists: `{c}`"),
+                None => "`shadow lib search` lists the libraries a registry has".into(),
+            };
+            return Err(lib_error("S0906", format!("no library `{name}` in the registry at {}", self.r#where), &[&help], &[]));
+        }
+        let v = version.map(str::to_string).unwrap_or_else(|| versions.last().cloned().unwrap_or_default());
+        let Some(Value::String(h)) = get_json(self.store.as_ref(), &format!("pkgs/{name}/versions/{v}")).await? else {
+            return Err(lib_error(
+                "S0906",
+                format!("`{name}` has no version {v} in the registry at {}", self.r#where),
+                &[],
+                &[&format!("versions: {}", versions.join(", "))],
+            ));
+        };
+        Ok((v, h))
+    }
+
+    pub async fn owner(&self, name: &str) -> Result<Option<String>> {
+        Ok(get_json(self.store.as_ref(), &format!("pkgs/{name}/owner")).await?.and_then(|v| v.as_str().map(str::to_string)))
+    }
+}
+
+// ---------- API differences and version numbers ----------
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Footprint {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub added: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct ApiDiff {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// Same name, a different type (or, for a function, signature, labels or bounds).
+    pub retyped: Vec<String>,
+    /// Same type, new code.
+    pub reimplemented: Vec<String>,
+    pub footprint: Footprint,
+}
+
+fn api_of(d: &Def) -> String {
+    let s = strip_names(&serde_json::to_value(d).unwrap_or(Value::Null));
+    match d {
+        Def::Fn(t) | Def::Test(t) => {
+            let mut o = serde_json::Map::new();
+            o.insert("sig".into(), s["sig"].clone());
+            if let Some(tp) = s.get("tparams") {
+                o.insert("tparams".into(), tp.clone());
+            }
+            if let Some(l) = &t.labels {
+                let l = serde_json::to_value(l).unwrap_or(Value::Null);
+                let mut lo = serde_json::Map::new();
+                for k in ["params", "ret", "sinks", "flows"] {
+                    if let Some(v) = l.get(k).filter(|v| !v.is_null()) {
+                        lo.insert(k.into(), v.clone());
+                    }
+                }
+                o.insert("labels".into(), Value::Object(lo));
+            }
+            if let Some(i) = s.get("impl") {
+                o.insert("impl".into(), i.clone());
+            }
+            canonical(&Value::Object(o))
+        }
+        _ => canonical(&s),
+    }
+}
+
+pub async fn diff_api(cb: &mut Codebase, before: Option<&Verified>, after: &Verified) -> Result<ApiDiff> {
+    let a = before.map(|b| b.release.exports()).unwrap_or_default();
+    let b = after.release.exports();
+    cb.preload(a.values().chain(b.values())).await?;
+    let fb: Vec<String> = before.map(|b| b.footprint.clone()).unwrap_or_default();
+    let mut out = ApiDiff {
+        footprint: Footprint { added: after.footprint.iter().filter(|e| !fb.contains(e)).cloned().collect(), before: fb, after: after.footprint.clone() },
+        ..Default::default()
+    };
+    let mut names: Vec<&String> = a.keys().chain(b.keys()).collect::<BTreeSet<_>>().into_iter().collect();
+    names.sort_by(|x, y| shadow_core::hash::utf16_cmp(x, y));
+    for n in names {
+        match (a.get(n), b.get(n)) {
+            (None, Some(_)) => out.added.push(n.clone()),
+            (Some(_), None) => out.removed.push(n.clone()),
+            (Some(x), Some(y)) if x != y => {
+                if api_of(&cb.def(x)) == api_of(&cb.def(y)) {
+                    out.reimplemented.push(n.clone())
+                } else {
+                    out.retyped.push(n.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Whether two definitions of an export have the same API (type, or signature, labels and bounds).
+pub fn same_api(a: &Def, b: &Def) -> bool {
+    api_of(a) == api_of(b)
+}
+
+/// The smallest version step a difference needs: removing or retyping an export is major, adding one minor.
+pub fn required_bump(d: &ApiDiff) -> &'static str {
+    if !d.removed.is_empty() || !d.retyped.is_empty() {
+        "major"
+    } else if !d.added.is_empty() {
+        "minor"
+    } else {
+        "patch"
+    }
+}
+
+fn bump_of(prev: &str, next: &str) -> Result<&'static str> {
+    let [a, b, c] = parse_version(prev)?;
+    let [x, y, z] = parse_version(next)?;
+    Ok(if x > a {
+        "major"
+    } else if x == a && y > b {
+        "minor"
+    } else if x == a && y == b && z > c {
+        "patch"
+    } else {
+        "none"
+    })
+}
+
+/// Refuse a version number that is not newer, or that understates the change (0.x: breaking needs a minor).
+pub fn check_bump(prev: &str, next: &str, d: &ApiDiff, name: &str) -> Result<()> {
+    let step = bump_of(prev, next)?;
+    if step == "none" {
+        return Err(lib_error("S0905", format!("{name} {next} is not newer than {prev}"), &["publish a higher version number"], &[]));
+    }
+    let mut need = required_bump(d);
+    if parse_version(prev)?[0] == 0 && need == "major" {
+        need = "minor";
+    }
+    let rank = |s: &str| match s {
+        "patch" => 0,
+        "minor" => 1,
+        "major" => 2,
+        _ => -1,
+    };
+    if rank(step) < rank(need) {
+        let list = |v: &[String]| v.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let why: Vec<String> = [
+            if d.removed.is_empty() { String::new() } else { format!("removes {}", list(&d.removed)) },
+            if d.retyped.is_empty() { String::new() } else { format!("changes the type of {}", list(&d.retyped)) },
+            if d.added.is_empty() { String::new() } else { format!("adds {}", list(&d.added)) },
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        let [a, b, c] = parse_version(prev)?;
+        let suggest = match need {
+            "major" => format!("{}.0.0", a + 1),
+            "minor" => format!("{a}.{}.0", b + 1),
+            _ => format!("{a}.{b}.{}", c + 1),
+        };
+        return Err(lib_error(
+            "S0905",
+            format!("{name} {next} is a {step} step from {prev}, but this release {}, which needs a {need} step", why.join(" and ")),
+            &[&format!("publish it as {suggest}")],
+            &["callers that compiled against the old version may stop checking; the version number is how they find out"],
+        ));
+    }
+    Ok(())
+}
+
+// ---------- publishing ----------
+
+pub struct PublishResult {
+    pub hash: String,
+    pub release: Release,
+    pub verified: Verified,
+    pub diff: ApiDiff,
+    /// (version, release hash) of the release this one follows.
+    pub previous: Option<(String, String)>,
+    /// Exports with no `///` doc. Publishing never needs docs; this is for the summary.
+    pub undocumented: Vec<String>,
+    /// Whether the release has a README (publishing never needs one; the summary says when not).
+    pub readme: bool,
+}
+
+pub struct PublishOptions<'a> {
+    pub branch: &'a str,
+    pub name: &'a str,
+    pub version: &'a str,
+    pub registry: &'a Registry,
+    pub signer: &'a dyn Sign,
+    pub handoff: Option<&'a dyn Sign>,
+    pub time: Option<String>,
+    /// Release notes (Markdown, checked like a guide), signed into the release.
+    pub notes: Option<String>,
+}
+
+/// Publish a branch as a library release: check the version number against the API change,
+/// sign the record, verify it as an installer would, then copy everything into the registry.
+/// The version record is written last and create-only, so a version can never be replaced.
+pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result<PublishResult> {
+    check_lib_name(o.name)?;
+    check_version(o.version)?;
+    let reg = o.registry;
+    if reg.store.get(&format!("pkgs/{}/versions/{}", o.name, o.version)).await.map_err(store_err)?.is_some() {
+        return Err(lib_error(
+            "S0905",
+            format!("{} {} is already published, and versions never change", o.name, o.version),
+            &["publish a higher version number"],
+            &[],
+        ));
+    }
+    let owner = reg.owner(o.name).await?;
+    if let Some(ow) = &owner
+        && ow != o.signer.key_id()
+        && o.handoff.map(|h| h.key_id()) != Some(ow.as_str())
+    {
+        return Err(lib_error(
+            "S0902",
+            format!("{} belongs to the key {ow} in this registry, not to {}", o.name, o.signer.key_id()),
+            &["publish under another name, or have the owner hand it over: `--handoff-key <their key>`"],
+            &[],
+        ));
+    }
+    let ns_hash = cb.ns_hash_of(o.branch).await?;
+    let ns = cb.get_ns(&ns_hash).await?;
+    cb.load_ns(&ns).await?;
+    let public = cb.doc_map(o.branch).await?.public;
+    let exports = exports_of(cb, &ns, Some(&public))?;
+    if exports.is_empty() {
+        let pins = shadow_codebase::libs_of(&ns, cb);
+        let candidates: Vec<&String> = ns
+            .keys()
+            .filter(|n| !pins.keys().any(|a| *n == a || n.starts_with(&format!("{a}."))))
+            .filter(|n| matches!(&*cb.def(&ns[*n]), Def::Fn(_) | Def::Type(_)))
+            .take(5)
+            .collect();
+        let list = candidates.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+        return Err(lib_error(
+            "S0903",
+            format!("branch `{}` has nothing to export: no name on it is written `pub`", o.branch),
+            &[&format!(
+                "mark what the library offers with `pub`, as in `pub fn ...`{}",
+                if list.is_empty() { String::new() } else { format!(" (names here: {list})") }
+            )],
+            &["only `pub` names are exported; everything else stays private to the library"],
+        ));
+    }
+    // S0916: a release in a public registry can't need one only an org can read.
+    if hub_registry(&reg.r#where).is_some_and(|(_, org)| org == "public") {
+        for (alias, pin) in shadow_codebase::libs_of(&ns, cb) {
+            if let Some((_, org)) = pin.source.as_deref().and_then(hub_registry)
+                && org != "public"
+            {
+                return Err(lib_error(
+                    "S0916",
+                    format!("{} would be public, but it depends on `{alias}` ({}), which comes from {org}'s private registry", o.name, pin.name),
+                    &[
+                        &format!("publish it to {org}'s registry instead (`--registry {}`)", pin.source.as_deref().unwrap_or_default()),
+                        &format!("or publish {} publicly first and pin that", pin.name),
+                    ],
+                    &["people who can install a public library must be able to install everything it needs"],
+                ));
+            }
+        }
+    }
+    let mut deps = serde_json::Map::new();
+    for (alias, pin) in shadow_codebase::libs_of(&ns, cb) {
+        deps.insert(alias, json!({ "name": pin.name, "version": pin.version, "release": pin.release }));
+    }
+    let prev_versions = reg.versions(o.name).await?;
+    let mut previous = None;
+    let mut before = None;
+    let mut memo = HashMap::new();
+    if let Some(latest) = prev_versions.last() {
+        if compare_versions(o.version, latest)? != std::cmp::Ordering::Greater {
+            return Err(lib_error(
+                "S0905",
+                format!("{} {} is not newer than the latest release, {latest}", o.name, o.version),
+                &["publish a higher version number"],
+                &[],
+            ));
+        }
+        let (v, h) = reg.release_of(o.name, Some(latest)).await?;
+        fetch_release(reg.store.clone(), cb.store.as_ref(), &h).await?;
+        before = Some(verify_release(cb, &h, &mut memo).await?);
+        previous = Some((v, h));
+    }
+    let docs = match cb.docs_ptr(o.branch).await? {
+        Some((p, _)) => {
+            let m = cb.get_doc_map(&p.map).await?;
+            if let Some(n) = m.lib.as_deref().filter(|n| *n != o.name) {
+                return Err(Box::new(ShadowError::simple(
+                    "usage",
+                    format!(
+                        "this branch is the library {n}, and its docs write its names as `{}.x`; publishing it as {} would show readers code that doesn't compile. Run `shadow lib name {}` and save the docs again, or publish as {n}",
+                        default_alias(n),
+                        o.name,
+                        o.name
+                    ),
+                )));
+            }
+            (!m.names.is_empty() || !m.pages.is_empty() || !m.guides.is_empty() || m.readme.is_some()).then_some(p.map)
+        }
+        None => None,
+    };
+    let map = match &docs {
+        Some(d) => cb.get_doc_map(d).await?,
+        None => Default::default(),
+    };
+    // Trait impls (`Order.Dec`) are documented by their trait and type.
+    let undocumented: Vec<String> = exports
+        .iter()
+        .filter(|(n, h)| !map.names.contains_key(*n) && !h.as_str().is_some_and(|h| cb.def(h).as_term().is_some_and(|t| t.impl_.is_some())))
+        .map(|(n, _)| n.clone())
+        .collect();
+    // The README's first paragraph says what the library is for, wherever it is listed.
+    let summary = match &map.readme {
+        Some(h) => {
+            let r = cb.get_doc(h).await?;
+            let blocks = shadow_docs::parse(&r.part.md);
+            let names: Vec<String> = r.part.links.iter().map(|l| l.name.rsplit_once(':').map(|x| x.1.to_string()).unwrap_or_else(|| l.name.clone())).collect();
+            let s = shadow_docs::summary(&blocks, &|i| shadow_docs::Resolved { name: names.get(i).cloned().unwrap_or_default(), ..Default::default() });
+            if s.chars().count() > 280 { format!("{}…", s.chars().take(279).collect::<String>().trim_end()) } else { s }
+        }
+        None => String::new(),
+    };
+    // Release notes: checked against the branch like a guide, stored as a doc.
+    let notes = match o.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(text) => {
+            let ctx = shadow_codebase::DocCtx { alias: map.lib.as_deref().map(default_alias) };
+            let written = [shadow_lang::surface::SourceDoc {
+                target: shadow_lang::surface::DocTarget::Guide { name: "notes".into() },
+                text: text.to_string(),
+                pos: shadow_core::error::Pos::new(1, 1),
+            }];
+            let built = cb.build_docs(&ns, &written, &ctx).await?;
+            let h = built.guides.get("notes").cloned().flatten().map(|d| cb.put_doc(&d));
+            cb.flush().await?;
+            h
+        }
+        None => None,
+    };
+    let mut release = json!({
+        "v": 1,
+        "name": o.name,
+        "version": o.version,
+        "ns": ns_hash,
+        "exports": Value::Object(exports),
+        "deps": Value::Object(deps),
+        "previous": previous.as_ref().map(|p| p.1.clone()),
+        "publisher": { "keyId": o.signer.key_id(), "publicKey": o.signer.public_key() },
+        "time": o.time.clone().unwrap_or_else(shadow_deploy::util::iso_now),
+    });
+    if let Some(d) = &docs {
+        release["docs"] = json!(d);
+    }
+    if !summary.is_empty() {
+        release["summary"] = json!(summary);
+    }
+    if let Some(n) = &notes {
+        release["notes"] = json!(n);
+    }
+    if let Some(h) = o.handoff
+        && h.key_id() != o.signer.key_id()
+    {
+        let sig =
+            h.sign(&signed_bytes(&json!({ "name": o.name, "to": o.signer.key_id() })), NS_HANDOFF).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
+        release["handoff"] = json!({ "from": { "keyId": h.key_id(), "publicKey": h.public_key() }, "sig": sig.to_value() });
+    }
+    let sig = o.signer.sign(&signed_bytes(&release), NS_RELEASE).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
+    let hash = hash_of(&release);
+    cb.store.put_if_absent(&format!("releases/{hash}"), &json!({ "release": release, "sig": sig.to_value() }).to_string()).await.map_err(store_err)?;
+    let verified = verify_release(cb, &hash, &mut memo).await?;
+    let diff = diff_api(cb, before.as_ref(), &verified).await?;
+    if let Some((pv, _)) = &previous {
+        check_bump(pv, o.version, &diff, o.name)?;
+    }
+    fetch_release_with(cb, reg.store.as_ref(), &hash).await?;
+    // A handoff moves the name: the registry's owner record stays as the first key, and the chain of handoffs says who publishes now.
+    reg.store.put_if_absent(&format!("pkgs/{}/owner", o.name), &json!(o.signer.key_id()).to_string()).await.map_err(store_err)?;
+    if !reg.store.put_if_absent(&format!("pkgs/{}/versions/{}", o.name, o.version), &json!(hash).to_string()).await.map_err(store_err)? {
+        return Err(lib_error("S0905", format!("{} {} was published by someone else at the same moment", o.name, o.version), &[], &[]));
+    }
+    // From now on its docs may write its names as its users do (`ui.page`).
+    if map.lib.is_none() {
+        let name = o.name.to_string();
+        cb.update_docs(o.branch, &mut |_, base| {
+            let mut m = base.clone();
+            m.lib = Some(name.clone());
+            Ok(m)
+        })
+        .await?;
+    }
+    Ok(PublishResult { hash, release: Release(release), verified, diff, previous, undocumented, readme: map.readme.is_some() })
+}
+
+// ---------- adding, upgrading, removing ----------
+
+pub struct AddOptions<'a> {
+    pub branch: &'a str,
+    pub author: &'a str,
+    pub name: &'a str,
+    pub version: Option<&'a str>,
+    pub registry: Option<&'a Registry>,
+    pub alias: Option<&'a str>,
+    pub allow: Vec<String>,
+    pub require_human: bool,
+}
+
+fn no_registry(what: &str) -> Error {
+    lib_error("S0906", format!("no registry to {what}"), &["pass `--registry <folder>`, or set \"registry\" in .shadow/config.json"], &[])
+}
+
+/// Install a release from a registry (or the toolchain's standard library) and pin it on a branch.
+pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResult> {
+    let is_std = o.name == STD_NAME || o.name == STD_ALIAS;
+    let name = if is_std { STD_NAME } else { o.name };
+    check_lib_name(name)?;
+    let alias = o.alias.map(str::to_string).unwrap_or_else(|| if is_std { STD_ALIAS.into() } else { default_alias(name) });
+    check_alias(&alias)?;
+    let hash = if is_std {
+        let std = std_release().await?;
+        if let Some(v) = o.version
+            && v != std.release.version()
+        {
+            return Err(lib_error("S0906", format!("this toolchain ships {STD_NAME} {}, not {v}", std.release.version()), &[], &[]));
+        }
+        std.fetch_into(cb.store.as_ref()).await?;
+        std.hash.clone()
+    } else {
+        let Some(reg) = o.registry else { return Err(no_registry(&format!("install {name} from"))) };
+        let (_, hash) = reg.release_of(name, o.version).await?;
+        fetch_release(reg.store.clone(), cb.store.as_ref(), &hash).await?;
+        let owner = reg.owner(name).await?;
+        let signed = load_release(cb.store.as_ref(), &hash).await?;
+        let r = Release(signed["release"].clone());
+        let publisher = r.publisher();
+        if let Some(ow) = owner
+            && ow != publisher
+            && !handed_over(Some(reg.store.as_ref()), &r, &ow).await
+        {
+            return Err(lib_error(
+                "S0902",
+                format!("{name} in this registry belongs to {ow}, but this release was signed by {publisher}"),
+                &["do not install it; a release signed by a stranger is how a stolen name looks"],
+                &[],
+            ));
+        }
+        hash
+    };
+    let ns = cb.get_ns(&cb.ns_hash_of(o.branch).await?).await?;
+    cb.load_ns(&ns).await?;
+    if let Some(h) = ns.get(&alias) {
+        let d = cb.def(h);
+        return Err(match &*d {
+            Def::Lib(l) => lib_error(
+                "S0910",
+                format!("`{alias}` is already pinned to {} {}", l.name, l.version),
+                &[&format!("to move to another release: `shadow lib upgrade {alias}`")],
+                &[],
+            ),
+            _ => lib_error("S0910", format!("`{alias}` is already a name in this codebase"), &["pick another alias with `--as`"], &[]),
+        });
+    }
+    let mut memo = HashMap::new();
+    let v = verify_release(cb, &hash, &mut memo).await?;
+    let source = if is_std { None } else { o.registry.map(|r| r.r#where.as_str()) };
+    let def = make_pin(cb, &v, &o.allow, o.require_human, source)?;
+    // Libraries whose types the new pin's API uses come with it, and every pin must agree on them.
+    let mut pins = shadow_codebase::libs_of(&ns, cb);
+    let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
+    pins.insert(alias.clone(), l.clone());
+    let (more, also) = pin_public_deps(cb, &ns, &mut pins, &alias, &o.allow, o.require_human).await?;
+    check_shared(cb, &pins).await?;
+    let mut libs = vec![LibChange { alias: alias.clone(), def: Some(def) }];
+    libs.extend(more);
+    let intent = format!(
+        "add library {alias}: {} {}{}",
+        v.release.name(),
+        v.release.version(),
+        also.iter().map(|a| format!(", and {}: {} {}", a.alias, a.name, a.version)).collect::<String>()
+    );
+    let edit = cb.edit(o.branch, &EditRequest { libs, author: o.author.into(), intent, ..Default::default() }).await?;
+    Ok(AddResult { alias, verified: v, edit, also })
+}
+
+/// Does this release's key descend from `owner`? Each step back must be a
+/// release by the same key, or a handoff signed by the key before it, so a
+/// release cannot borrow the owner's history by naming one of its releases as `previous`.
+pub async fn handed_over(store: Option<&dyn ObjectStore>, r: &Release, owner: &str) -> bool {
+    let mut key = r.publisher();
+    let mut cur = r.clone();
+    for _ in 0..10000 {
+        if key == owner {
+            return true;
+        }
+        if cur.publisher() != key {
+            return false;
+        }
+        if let Some(h) = cur.0.get("handoff").filter(|h| !h.is_null()) {
+            if check_handoff(cur.name(), &key, h).is_err() {
+                return false;
+            }
+            key = h["from"]["keyId"].as_str().unwrap_or_default().to_string();
+            if key == owner {
+                return true;
+            }
+        }
+        let (Some(prev), Some(store)) = (cur.0["previous"].as_str(), store) else { return false };
+        let Ok(p) = load_release(store, prev).await else { return false };
+        if check_release_signature(&p).is_err() || p["release"]["name"].as_str() != Some(r.name()) {
+            return false;
+        }
+        cur = Release(p["release"].clone());
+    }
+    false
+}
+
+pub struct UpgradePlan {
+    pub alias: String,
+    pub from: Verified,
+    pub to: Verified,
+    pub diff: ApiDiff,
+    pub allow: Vec<String>,
+}
+
+pub struct UpgradeOptions<'a> {
+    pub branch: &'a str,
+    pub author: &'a str,
+    pub alias: &'a str,
+    pub version: Option<&'a str>,
+    pub registry: Option<&'a Registry>,
+    pub allow: Option<Vec<String>>,
+}
+
+async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -> Result<(NsMap, LibDef)> {
+    let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+    cb.load_ns(&ns).await?;
+    if let Some(h) = ns.get(alias)
+        && let Def::Lib(l) = &*cb.def(h)
+    {
+        return Ok((ns.clone(), l.clone()));
+    }
+    let note = if with_list {
+        let pins: Vec<String> = shadow_codebase::libs_of(&ns, cb).keys().map(|p| format!("`{p}`")).collect();
+        if pins.is_empty() { "this branch pins no libraries".to_string() } else { format!("pinned: {}", pins.join(", ")) }
+    } else {
+        String::new()
+    };
+    let notes: Vec<&str> = if note.is_empty() { vec![] } else { vec![note.as_str()] };
+    Err(lib_error("S0906", format!("no library pinned as `{alias}`"), &[], &notes))
+}
+
+/// What upgrading a pinned library would change, without changing anything.
+pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<UpgradePlan> {
+    let (_, pin) = pinned(cb, o.branch, o.alias, true).await?;
+    let mut memo = HashMap::new();
+    let from = verify_release(cb, &pin.release, &mut memo).await?;
+    let hash = if pin.name == STD_NAME {
+        let std = std_release().await?;
+        std.fetch_into(cb.store.as_ref()).await?;
+        std.hash.clone()
+    } else {
+        let Some(reg) = o.registry else { return Err(no_registry(&format!("upgrade {} from", pin.name))) };
+        let (_, h) = reg.release_of(&pin.name, o.version).await?;
+        fetch_release(reg.store.clone(), cb.store.as_ref(), &h).await?;
+        h
+    };
+    let to = verify_release(cb, &hash, &mut memo).await?;
+    if to.release.name() != pin.name {
+        return Err(lib_error("S0902", format!("the registry answered {} with {}", pin.name, to.release.name()), &[], &[]));
+    }
+    if hash != pin.release && pin.name != STD_NAME {
+        // The new release must descend from the pinned one, and every step must be signed by the
+        // publisher before it or carry that publisher's handoff.
+        let mut cur = to.release.clone();
+        let mut steps = 0;
+        loop {
+            let Some(prev_h) = cur.0["previous"].as_str().map(str::to_string) else {
+                return Err(lib_error(
+                    "S0907",
+                    format!("{} {} does not follow {}, the release pinned here", pin.name, to.release.version(), pin.version),
+                    &["if you really want an unrelated release, remove the library and add it again"],
+                    &["each release names the one it follows; a release that does not lead back to yours is a rollback or a fork"],
+                ));
+            };
+            let prev = match load_release(cb.store.as_ref(), &prev_h).await {
+                Ok(p) => Some(p),
+                Err(_) => match o.registry {
+                    Some(reg) => {
+                        fetch_release(reg.store.clone(), cb.store.as_ref(), &prev_h).await?;
+                        Some(load_release(cb.store.as_ref(), &prev_h).await?)
+                    }
+                    None => None,
+                },
+            };
+            let Some(prev) = prev else {
+                return Err(lib_error("S0907", format!("cannot find {}, which {} {} follows", short_hash(&prev_h), cur.name(), cur.version()), &[], &[]));
+            };
+            let pr = Release(prev["release"].clone());
+            if let Err(e) = check_release_signature(&prev) {
+                return Err(lib_error("S0902", format!("{} {}, on the way back to your pin, is refused: {e}", pr.name(), pr.version()), &[], &[]));
+            }
+            let pp = pr.publisher();
+            if cur.publisher() != pp && cur.0["handoff"]["from"]["keyId"].as_str() != Some(pp.as_str()) {
+                return Err(lib_error(
+                    "S0902",
+                    format!(
+                        "{} {} is signed by {}, but {} was signed by {pp}, and no handoff links them",
+                        cur.name(),
+                        cur.version(),
+                        cur.publisher(),
+                        pr.version()
+                    ),
+                    &["do not upgrade; a new key without the old key's handoff is how a stolen account looks"],
+                    &[],
+                ));
+            }
+            if prev_h == pin.release {
+                break;
+            }
+            cur = pr;
+            steps += 1;
+            if steps > 1000 {
+                return Err(lib_error("S0907", format!("{}: the release chain is too long", pin.name), &[], &[]));
+            }
+        }
+        if compare_versions(to.release.version(), &pin.version)? != std::cmp::Ordering::Greater {
+            return Err(lib_error("S0907", format!("{} {} is not newer than {}", pin.name, to.release.version(), pin.version), &[], &[]));
+        }
+    }
+    if pin.require_human && !to.human && to.publisher != "toolchain" {
+        return Err(lib_error(
+            "S0902",
+            format!("{} {} was not signed with a security key, and this pin accepts only releases that were", pin.name, to.release.version()),
+            &[],
+            &[],
+        ));
+    }
+    let diff = diff_api(cb, Some(&from), &to).await?;
+    Ok(UpgradePlan { alias: o.alias.into(), from, to, diff, allow: o.allow.clone().unwrap_or_else(|| pin.allow.clone()) })
+}
+
+/// Upgrade a pinned library as one patch: the pin and mounts move, and code that used them follows.
+pub async fn upgrade_library(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<(UpgradePlan, Option<EditResult>)> {
+    let plan = plan_upgrade(cb, o).await?;
+    let (ns, pin) = pinned(cb, o.branch, o.alias, false).await?;
+    let source = if pin.name == STD_NAME { None } else { o.registry.map(|r| r.r#where.clone()).or(pin.source.clone()) };
+    let def = make_pin(cb, &plan.to, &plan.allow, pin.require_human, source.as_deref())?;
+    if ns.get(o.alias) == Some(&def) {
+        return Ok((plan, None));
+    }
+    let mut pins = shadow_codebase::libs_of(&ns, cb);
+    let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
+    pins.insert(o.alias.into(), l.clone());
+    check_shared(cb, &pins).await?;
+    let edit = cb
+        .edit(
+            o.branch,
+            &EditRequest {
+                libs: vec![LibChange { alias: o.alias.into(), def: Some(def) }],
+                author: o.author.into(),
+                intent: format!("upgrade library {}: {} {} -> {}", o.alias, plan.from.release.name(), plan.from.release.version(), plan.to.release.version()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    Ok((plan, Some(edit)))
+}
+
+pub async fn remove_library(cb: &mut Codebase, branch: &str, author: &str, alias: &str) -> Result<EditResult> {
+    let (ns, pin) = pinned(cb, branch, alias, false).await?;
+    let mut pins = shadow_codebase::libs_of(&ns, cb);
+    pins.shift_remove(alias);
+    check_shared(cb, &pins).await?;
+    cb.edit(
+        branch,
+        &EditRequest {
+            libs: vec![LibChange { alias: alias.into(), def: None }],
+            author: author.into(),
+            intent: format!("remove library {alias}: {} {}", pin.name, pin.version),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PinCheck {
+    pub alias: String,
+    pub name: String,
+    pub version: String,
+    pub footprint: Vec<String>,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Re-verify every pin on a branch, and that each pin's mounts are what its release exports.
+pub async fn verify_pins(cb: &mut Codebase, branch: &str) -> Result<Vec<PinCheck>> {
+    let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
+    cb.load_ns(&ns).await?;
+    let mut out = vec![];
+    for (alias, pin) in shadow_codebase::libs_of(&ns, cb) {
+        let mut memo = HashMap::new();
+        let r: std::result::Result<Vec<String>, String> = async {
+            let v = verify_release(cb, &pin.release, &mut memo).await.map_err(|e| e.message())?;
+            let pe: serde_json::Map<String, Value> = pin.exports.iter().map(|(k, h)| (k.clone(), json!(h))).collect();
+            let ve: serde_json::Map<String, Value> = v.release.exports().iter().map(|(k, h)| (k.clone(), json!(h))).collect();
+            if canonical(&Value::Object(ve)) != canonical(&Value::Object(pe)) {
+                return Err("the pin's exports differ from its release's".to_string());
+            }
+            for (n, h) in &pin.exports {
+                if ns.get(&format!("{alias}.{n}")) != Some(h) {
+                    return Err(format!("`{alias}.{n}` is not mounted as the release exports it"));
+                }
+            }
+            let missing: Vec<&String> = v.footprint.iter().filter(|e| !grant_covers(pin.allow.iter(), e)).collect();
+            if !missing.is_empty() {
+                return Err(format!("performs effects the pin does not allow: {}", missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            Ok(v.footprint.clone())
+        }
+        .await;
+        let r = match r {
+            Ok(fp) => match check_pin_shared(cb, &alias, &pin, &shadow_codebase::libs_of(&ns, cb)).await {
+                Ok(()) => Ok(fp),
+                Err(e) => Err(e.message()),
+            },
+            Err(e) => Err(e),
+        };
+        out.push(match r {
+            Ok(fp) => PinCheck { alias, name: pin.name.clone(), version: pin.version.clone(), footprint: fp, ok: true, error: None },
+            Err(e) => PinCheck { alias, name: pin.name.clone(), version: pin.version.clone(), footprint: vec![], ok: false, error: Some(e) },
+        });
+    }
+    Ok(out)
+}
+
+/// A pinned library's own tests (they ship with the release but are not mounted): its namespace and (name, hash) of each test.
+pub async fn library_tests(cb: &mut Codebase, branch: &str, alias: &str) -> Result<(NsMap, Vec<(String, String)>)> {
+    let (_, pin) = pinned(cb, branch, alias, false).await?;
+    let signed = load_release(cb.store.as_ref(), &pin.release).await?;
+    let lns = cb.get_ns(signed["release"]["ns"].as_str().unwrap_or_default()).await?;
+    cb.load_ns(&lns).await?;
+    let tests = lns.iter().filter(|(_, h)| matches!(*cb.def(h), Def::Test(_))).map(|(n, h)| (n.clone(), h.clone())).collect();
+    Ok((lns, tests))
+}

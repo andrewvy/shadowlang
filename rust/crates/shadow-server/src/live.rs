@@ -1,0 +1,568 @@
+//! Live views: The Elm Architecture, run by the server.
+//!
+//! A GET renders the first view as a plain page. The page's live script then opens a
+//! WebSocket to the same URL, and the server keeps the model for that connection:
+//! init() -> model once; view(model) -> Html<msg> after every change (only what changed
+//! is sent); update(model, msg) -> model for every event the browser sends.
+//!
+//! Events are capabilities: each `on:click={Add}` is sent as a number that names a
+//! handler of a recent render, and the server looks the message up in its own table.
+//!
+//! The session here is plain data and synchronous; the server runs each step in an
+//! evaluation coroutine and starts and stops the subscriptions it asks for.
+
+use crate::wire::LiveSpec;
+use serde_json::{Value as J, json};
+use shadow_runtime::eval::{Error, rt_error};
+use shadow_runtime::value::{Value, stringify, utf16_len};
+use std::collections::{HashMap, HashSet};
+
+/// A node as the browser builds it: text, or [tag, attributes, children].
+#[derive(Clone, PartialEq, Debug)]
+pub enum LNode {
+    Text(String),
+    El(String, Vec<(String, String)>, Vec<LNode>),
+}
+
+impl LNode {
+    pub fn to_json(&self) -> J {
+        match self {
+            LNode::Text(s) => J::String(s.clone()),
+            LNode::El(t, a, c) => json!([t, a.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(), nodes_json(c)]),
+        }
+    }
+    fn key(&self) -> Option<&str> {
+        match self {
+            LNode::Text(_) => None,
+            LNode::El(_, a, _) => a.iter().find(|(k, _)| k == "key").map(|(_, v)| v.as_str()),
+        }
+    }
+}
+
+pub fn nodes_json(ns: &[LNode]) -> J {
+    J::Array(ns.iter().map(LNode::to_json).collect())
+}
+
+/// One change to the page, by path (child indexes from the app's root element).
+#[derive(Debug, PartialEq)]
+pub enum Op {
+    Text(Vec<usize>, String),
+    Replace(Vec<usize>, LNode),
+    Attr(Vec<usize>, String, Option<String>),
+    Append(Vec<usize>, Vec<LNode>),
+    Keep(Vec<usize>, usize),
+    Keyed(Vec<usize>, Vec<KeyedChild>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum KeyedChild {
+    Old(usize),
+    New(LNode),
+}
+
+impl Op {
+    fn to_json(&self) -> J {
+        match self {
+            Op::Text(p, t) => json!(["t", p, t]),
+            Op::Replace(p, n) => json!(["r", p, n.to_json()]),
+            Op::Attr(p, k, v) => json!(["a", p, k, v]),
+            Op::Append(p, ns) => json!(["p", p, nodes_json(ns)]),
+            Op::Keep(p, n) => json!(["x", p, n]),
+            Op::Keyed(p, spec) => json!([
+                "k",
+                p,
+                spec.iter()
+                    .map(|s| match s {
+                        KeyedChild::Old(i) => json!(i),
+                        KeyedChild::New(n) => n.to_json(),
+                    })
+                    .collect::<Vec<_>>()
+            ]),
+        }
+    }
+}
+
+/// An event of a render: what it sends, and the Html.map functions its message goes through (innermost first).
+#[derive(Clone)]
+pub struct Bound {
+    pub h: Value,
+    pub maps: Vec<Value>,
+}
+
+/// Lay out a view for the browser: fragments flattened, neighbouring text joined (as the
+/// DOM would), and each event given a number, written in the `live-on` attribute.
+pub fn layout(n: &Value) -> (Vec<LNode>, HashMap<usize, Bound>) {
+    struct L {
+        next: usize,
+        handlers: HashMap<usize, Bound>,
+    }
+    fn go(l: &mut L, x: &Value, maps: &[Value], into: &mut Vec<LNode>) {
+        match x {
+            Value::Text(s) => {
+                if s.is_empty() {
+                    return;
+                }
+                if let Some(LNode::Text(last)) = into.last_mut() {
+                    last.push_str(s);
+                } else {
+                    into.push(LNode::Text(s.to_string()));
+                }
+            }
+            Value::List(xs) => {
+                for c in xs.iter() {
+                    go(l, c, maps, into);
+                }
+            }
+            Value::Obj(f) => {
+                if f.contains_key("page") {
+                    return go(l, f.get("body").unwrap_or(&Value::Unit), maps, into);
+                }
+                if let Some(m) = f.get("map") {
+                    let mut inner = vec![m.clone()];
+                    inner.extend(maps.iter().cloned());
+                    return go(l, f.get("c").unwrap_or(&Value::Unit), &inner, into);
+                }
+                let tag = f.get("e").and_then(|e| e.as_str()).unwrap_or_default().to_string();
+                let mut a: Vec<(String, String)> = f
+                    .get("a")
+                    .and_then(|a| a.as_list())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|kv| {
+                        let kv = kv.as_list().unwrap_or_default();
+                        (
+                            kv.first().and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                            kv.get(1).and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+                if let Some(on) = f.get("on").and_then(|o| o.as_list())
+                    && !on.is_empty()
+                {
+                    let ids: Vec<String> = on
+                        .iter()
+                        .map(|p| {
+                            let p = p.as_list().unwrap_or_default();
+                            let id = l.next;
+                            l.next += 1;
+                            l.handlers.insert(id, Bound { h: p.get(1).cloned().unwrap_or_default(), maps: maps.to_vec() });
+                            format!("{}:{id}", p.first().and_then(|x| x.as_str()).unwrap_or_default())
+                        })
+                        .collect();
+                    a.push(("live-on".into(), ids.join(" ")));
+                }
+                let mut kids = Vec::new();
+                for c in f.get("c").and_then(|c| c.as_list()).unwrap_or_default() {
+                    go(l, c, maps, &mut kids);
+                }
+                into.push(LNode::El(tag, a, kids));
+            }
+            _ => {}
+        }
+    }
+    let mut l = L { next: 0, handlers: HashMap::new() };
+    let mut nodes = Vec::new();
+    go(&mut l, n, &[], &mut nodes);
+    (nodes, l.handlers)
+}
+
+fn unique_keys(ns: &[LNode]) -> bool {
+    let mut seen = HashSet::new();
+    ns.iter().all(|n| n.key().is_some_and(|k| seen.insert(k)))
+}
+
+/// What to change to turn one list of children into another. Children that all have a
+/// `key` attribute are matched by key, so a row keeps its element when rows move.
+pub fn diff_children(a: &[LNode], b: &[LNode], path: &[usize], ops: &mut Vec<Op>) {
+    if !a.is_empty() && !b.is_empty() && unique_keys(a) && unique_keys(b) {
+        let at: HashMap<&str, usize> = a.iter().enumerate().map(|(i, n)| (n.key().unwrap_or_default(), i)).collect();
+        let spec: Vec<Option<usize>> = b.iter().map(|n| at.get(n.key().unwrap_or_default()).copied()).collect();
+        let moved = spec.len() != a.len() || spec.iter().enumerate().any(|(i, s)| *s != Some(i));
+        if moved {
+            ops.push(Op::Keyed(
+                path.to_vec(),
+                spec.iter()
+                    .zip(b)
+                    .map(|(s, n)| match s {
+                        Some(i) => KeyedChild::Old(*i),
+                        None => KeyedChild::New(n.clone()),
+                    })
+                    .collect(),
+            ));
+        }
+        for (i, n) in b.iter().enumerate() {
+            if let Some(s) = spec[i] {
+                let mut p = path.to_vec();
+                p.push(i);
+                diff_node(&a[s], n, &p, ops);
+            }
+        }
+        return;
+    }
+    let m = a.len().min(b.len());
+    for i in 0..m {
+        let mut p = path.to_vec();
+        p.push(i);
+        diff_node(&a[i], &b[i], &p, ops);
+    }
+    if b.len() > m {
+        ops.push(Op::Append(path.to_vec(), b[m..].to_vec()));
+    } else if a.len() > m {
+        ops.push(Op::Keep(path.to_vec(), m));
+    }
+}
+
+fn diff_node(a: &LNode, b: &LNode, path: &[usize], ops: &mut Vec<Op>) {
+    match (a, b) {
+        (LNode::Text(x), LNode::Text(y)) => {
+            if x != y {
+                ops.push(Op::Text(path.to_vec(), y.clone()));
+            }
+        }
+        (LNode::El(ta, aa, ca), LNode::El(tb, ab, cb)) => {
+            if ta != tb || a.key() != b.key() {
+                ops.push(Op::Replace(path.to_vec(), b.clone()));
+                return;
+            }
+            // As a Map: the last of a repeated name wins, in first-seen order.
+            let as_map = |xs: &[(String, String)]| {
+                let mut m: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+                for (k, v) in xs {
+                    m.insert(k.clone(), v.clone());
+                }
+                m
+            };
+            let old = as_map(aa);
+            let now = as_map(ab);
+            for (k, v) in &now {
+                if old.get(k) != Some(v) {
+                    ops.push(Op::Attr(path.to_vec(), k.clone(), Some(v.clone())));
+                }
+            }
+            for k in old.keys() {
+                if !now.contains_key(k) {
+                    ops.push(Op::Attr(path.to_vec(), k.clone(), None));
+                }
+            }
+            diff_children(ca, cb, path, ops);
+        }
+        _ => ops.push(Op::Replace(path.to_vec(), b.clone())),
+    }
+}
+
+/// How many renders' events stay valid: a click on a page a few changes old still means what it showed.
+const KEEP_RENDERS: u64 = 16;
+/// The longest text an event may carry (an input's value, a form's fields together).
+const MAX_EVENT_TEXT: usize = 32 * 1024;
+/// Sub.every waits at least this long between messages.
+pub const MIN_EVERY_MS: u64 = 1000;
+
+/// What a session needs from the server for one step.
+pub trait LiveIo {
+    /// Call a Shadowlang function value (init, update, view, a message function).
+    fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error>;
+    /// Send one JSON message to the browser.
+    fn send(&self, text: String);
+    /// Report a failure in user code: returns an id to show the user, the details go to the log.
+    fn fail(&self, wher: &str, e: &Error) -> String;
+    /// Decode a submitted form into the record on:submit asked for. Err: a message for the user.
+    fn form(&self, fields: serde_json::Map<String, J>, dict: &Value) -> Result<Result<Value, String>, Error>;
+}
+
+/// A subscription the server should start or stop.
+#[derive(Debug, Clone)]
+pub enum SubChange {
+    Topic {
+        key: String,
+        topic: String,
+    },
+    Every {
+        key: String,
+        ms: u64,
+    },
+    /// Run `work` once, with the route's grants, and come back with Step::Task.
+    Task {
+        key: String,
+        work: Value,
+    },
+    Stop {
+        key: String,
+    },
+}
+
+struct SubEntry {
+    send: Value,
+}
+
+/// One browser's connection to a live view: its model, and the events of its recent renders.
+pub struct LiveSession {
+    pub model: Value,
+    pub spec: LiveSpec,
+    v: u64,
+    nodes: Vec<LNode>,
+    renders: HashMap<u64, HashMap<usize, Bound>>,
+    /// The browser's count of the last event handled, sent back with each render.
+    ack: i64,
+    subs: indexmap::IndexMap<String, SubEntry>,
+    /// Subscriptions to start or stop, taken by the server after each step.
+    pub changes: Vec<SubChange>,
+}
+
+/// One step of a session.
+pub enum Step {
+    Start,
+    Receive(String),
+    /// An event on a followed topic: the subscription's key and the event's data.
+    Topic(String, String),
+    /// A Sub.every timer fired.
+    Every(String),
+    /// A Sub.task's work ended: its key, and what it gave back.
+    Task(String, Result<Value, Error>),
+    /// Carry on with a new version's functions and the same model.
+    Swap(LiveSpec),
+}
+
+impl LiveSession {
+    pub fn new(spec: LiveSpec) -> LiveSession {
+        LiveSession { model: Value::Unit, spec, v: 0, nodes: vec![], renders: HashMap::new(), ack: 0, subs: indexmap::IndexMap::new(), changes: vec![] }
+    }
+
+    /// Run a step; a failure is reported to the browser and the session goes on.
+    pub fn run(&mut self, io: &dyn LiveIo, step: Step) {
+        let r = match step {
+            Step::Start => self.start(io),
+            Step::Receive(t) => self.receive(io, &t),
+            Step::Topic(key, data) => match self.subs.get(&key).map(|e| e.send.clone()) {
+                Some(f) => io.apply(&f, vec![Value::text(data)]).and_then(|m| self.dispatch(io, m)),
+                None => Ok(()),
+            },
+            Step::Every(key) => match self.subs.get(&key).map(|e| e.send.clone()) {
+                Some(m) => self.dispatch(io, m),
+                None => Ok(()),
+            },
+            // A task's answer goes to `done` only if the model still asks for it.
+            Step::Task(key, out) => match (self.subs.get(&key).map(|e| e.send.clone()), out) {
+                (Some(done), Ok(v)) => io.apply(&done, vec![v]).and_then(|m| self.dispatch(io, m)),
+                (Some(_), Err(e)) => Err(e),
+                (None, _) => Ok(()),
+            },
+            Step::Swap(spec) => {
+                self.spec = spec;
+                self.show(io, false).and_then(|_| self.resubscribe(io))
+            }
+        };
+        if let Err(e) = r {
+            let id = io.fail("live view", &e);
+            io.send(json!({ "t": "error", "text": format!("something went wrong (error {id})") }).to_string());
+        }
+    }
+
+    /// Stop every subscription (the connection is gone).
+    pub fn close(&mut self) -> Vec<String> {
+        self.subs.drain(..).map(|(k, _)| k).collect()
+    }
+
+    fn start(&mut self, io: &dyn LiveIo) -> Result<(), Error> {
+        self.model = io.apply(&self.spec.init, vec![])?;
+        self.show(io, true)?;
+        self.resubscribe(io)
+    }
+
+    /// Ask subscriptions(model) what to follow now: start the new ones, stop the ones
+    /// it no longer lists, and keep the rest running.
+    fn resubscribe(&mut self, io: &dyn LiveIo) -> Result<(), Error> {
+        let Some(subs) = self.spec.subs.clone() else { return Ok(()) };
+        let want = io.apply(&subs, vec![self.model.clone()])?;
+        let mut seen: HashSet<String> = HashSet::new();
+        for sv in want.as_list().unwrap_or_default() {
+            let Value::Ctor(c) = sv else { continue };
+            let arg = c.a.first().cloned().unwrap_or_default();
+            let send = c.a.get(1).cloned().unwrap_or_default();
+            let (key, change) = match &*c.c {
+                "Sub.topic" => {
+                    let t = arg.as_str().unwrap_or_default().to_string();
+                    (format!("topic:{t}"), SubChange::Topic { key: format!("topic:{t}"), topic: t })
+                }
+                "Sub.every" => {
+                    let ms = arg.as_int().unwrap_or(MIN_EVERY_MS as i64).max(0) as u64;
+                    (format!("every:{ms}"), SubChange::Every { key: format!("every:{ms}"), ms: ms.max(MIN_EVERY_MS) })
+                }
+                // Sub.task(key, work, done): started when its key appears, kept while it stays, stopped
+                // (its answer dropped) when it goes. Its `done` is the entry's message function.
+                "Sub.task" => {
+                    let k = format!("task:{}", arg.as_str().unwrap_or_default());
+                    let work = send.clone();
+                    let done = c.a.get(2).cloned().unwrap_or_default();
+                    if !seen.insert(k.clone()) {
+                        continue;
+                    }
+                    match self.subs.get_mut(&k) {
+                        Some(cur) => cur.send = done,
+                        None => {
+                            self.subs.insert(k.clone(), SubEntry { send: done });
+                            self.changes.push(SubChange::Task { key: k, work });
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            match self.subs.get_mut(&key) {
+                Some(cur) => cur.send = send,
+                None => {
+                    self.subs.insert(key, SubEntry { send });
+                    self.changes.push(change);
+                }
+            }
+        }
+        let gone: Vec<String> = self.subs.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+        for k in gone {
+            self.subs.shift_remove(&k);
+            self.changes.push(SubChange::Stop { key: k });
+        }
+        Ok(())
+    }
+
+    /// Render the model; send all of it, or only what changed since the last render.
+    fn show(&mut self, io: &dyn LiveIo, full: bool) -> Result<(), Error> {
+        let h = io.apply(&self.spec.view, vec![self.model.clone()])?;
+        if h.tag() != Some("html") {
+            return Err(rt_error("runtime", "view did not return Html"));
+        }
+        let (nodes, handlers) = layout(h.field("n").unwrap_or(&Value::Unit));
+        let from = self.v;
+        self.v += 1;
+        let v = self.v;
+        self.renders.insert(v, handlers);
+        if v > KEEP_RENDERS {
+            self.renders.remove(&(v - KEEP_RENDERS));
+        }
+        let mut full = full;
+        let mut ops = Vec::new();
+        if !full {
+            diff_children(&self.nodes, &nodes, &[], &mut ops);
+        }
+        let page = nodes_json(&nodes);
+        let ops_json = J::Array(ops.iter().map(Op::to_json).collect());
+        // A patch bigger than the page is not worth it.
+        if !full && utf16_len(&stringify(&ops_json)) > utf16_len(&stringify(&page)) {
+            full = true;
+        }
+        self.nodes = nodes;
+        let msg = if full {
+            json!({ "t": "full", "v": v, "ack": self.ack, "c": page })
+        } else {
+            json!({ "t": "patch", "from": from, "v": v, "ack": self.ack, "ops": ops_json })
+        };
+        io.send(stringify(&msg));
+        Ok(())
+    }
+
+    /// Run update with a message, then show the new model. Failures keep the old model.
+    fn dispatch(&mut self, io: &dyn LiveIo, msg: Value) -> Result<(), Error> {
+        match io.apply(&self.spec.update, vec![self.model.clone(), msg]) {
+            Ok(m) => self.model = m,
+            Err(e) => {
+                let id = io.fail("update", &e);
+                io.send(json!({ "t": "error", "text": format!("something went wrong (error {id})") }).to_string());
+                return Ok(());
+            }
+        }
+        self.show(io, false)?;
+        self.resubscribe(io)
+    }
+
+    /// A message from the browser: an event, or a request to resend the page whole.
+    fn receive(&mut self, io: &dyn LiveIo, text: &str) -> Result<(), Error> {
+        let Ok(J::Object(m)) = serde_json::from_str::<J>(text) else { return Ok(()) };
+        let t = m.get("t").and_then(|t| t.as_str());
+        if t == Some("resync") {
+            return self.show(io, true);
+        }
+        let (Some(J::Number(v)), Some(J::Number(id))) = (m.get("v"), m.get("id")) else { return Ok(()) };
+        if t != Some("ev") {
+            return Ok(());
+        }
+        if let Some(J::Number(n)) = m.get("n")
+            && let Some(f) = n.as_f64()
+            && f.fract() == 0.0
+            && f.abs() <= 9007199254740991.0
+        {
+            self.ack = f as i64;
+        }
+        let as_index = |x: &serde_json::Number| x.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64);
+        // Too old to trust: send the page as it is now.
+        let Some(table) = as_index(v).and_then(|v| self.renders.get(&v)) else { return self.show(io, true) };
+        let Some(b) = as_index(id).and_then(|i| table.get(&(i as usize))).cloned() else { return Ok(()) };
+        let kind = b.h.field("k").and_then(|k| k.as_str()).unwrap_or_default().to_string();
+        let mut msg = match kind.as_str() {
+            "msg" => b.h.field("v").cloned().unwrap_or_default(),
+            "text" => {
+                let Some(J::String(x)) = m.get("x") else { return Ok(()) };
+                if utf16_len(x) > MAX_EVENT_TEXT {
+                    return Ok(());
+                }
+                io.apply(b.h.field("f").unwrap_or(&Value::Unit), vec![Value::text(x)])?
+            }
+            _ => {
+                let Some(fields) = form_fields(m.get("x")) else { return Ok(()) };
+                let r = match io.form(fields, b.h.field("d").unwrap_or(&Value::Unit))? {
+                    Ok(r) => r,
+                    Err(text) => {
+                        io.send(json!({ "t": "error", "text": text }).to_string());
+                        return Ok(());
+                    }
+                };
+                io.apply(b.h.field("f").unwrap_or(&Value::Unit), vec![r])?
+            }
+        };
+        for f in &b.maps {
+            msg = io.apply(f, vec![msg])?;
+        }
+        self.dispatch(io, msg)
+    }
+}
+
+/// A submitted form as the browser sends it: field name to text.
+fn form_fields(x: Option<&J>) -> Option<serde_json::Map<String, J>> {
+    let Some(J::Object(o)) = x else { return None };
+    let mut size = 0;
+    for (k, v) in o {
+        let J::String(s) = v else { return None };
+        size += utf16_len(k) + utf16_len(s);
+        if size > MAX_EVENT_TEXT {
+            return None;
+        }
+    }
+    Some(o.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn el(t: &str, a: &[(&str, &str)], c: Vec<LNode>) -> LNode {
+        LNode::El(t.into(), a.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), c)
+    }
+
+    #[test]
+    fn diffs_keyed_children() {
+        let a =
+            vec![el("ul", &[], vec![el("li", &[("key", "1")], vec![LNode::Text("one".into())]), el("li", &[("key", "2")], vec![LNode::Text("two".into())])])];
+        let b = vec![el(
+            "ul",
+            &[],
+            vec![el("li", &[("key", "2")], vec![LNode::Text("two!".into())]), el("li", &[("key", "3")], vec![LNode::Text("three".into())])],
+        )];
+        let mut ops = vec![];
+        diff_children(&a, &b, &[], &mut ops);
+        let j: Vec<J> = ops.iter().map(Op::to_json).collect();
+        assert_eq!(stringify(&J::Array(j)), r#"[["k",[0],[1,["li",[["key","3"]],["three"]]]],["t",[0,0,0],"two!"]]"#);
+        let mut ops = vec![];
+        diff_children(&[LNode::Text("a".into()), LNode::Text("b".into())], &[LNode::Text("a".into())], &[], &mut ops);
+        assert_eq!(ops, vec![Op::Keep(vec![], 1)]);
+    }
+}

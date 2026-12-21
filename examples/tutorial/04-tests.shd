@@ -1,0 +1,18 @@
+// Tests are definitions too. Each one returns a Bool.
+
+test squareOfThree {
+  square(3) == 9
+}
+
+test fizzbuzzFirstFifteen {
+  fizzbuzz(15) == "1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz"
+}
+
+test openTasksSkipsDone {
+  List.length(openTasks(sampleTasks())) == 2
+}
+
+// A typed hole: the code still typechecks and the patch tells you what type belongs here.
+fn shout(t: Text): Text {
+  if Text.length(t) == 0 { "" } else { ?loud }
+}

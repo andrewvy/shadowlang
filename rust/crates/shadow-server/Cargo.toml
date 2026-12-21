@@ -1,0 +1,51 @@
+[package]
+name = "shadow-server"
+description = "Shadowlang's HTTP runtime: serves an environment, follows its pointer, runs requests in coroutines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+shadow-core.workspace = true
+shadow-store.workspace = true
+shadow-lang.workspace = true
+shadow-codebase.workspace = true
+shadow-runtime.workspace = true
+shadow-deploy.workspace = true
+shadow-db.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+futures.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+url.workspace = true
+indexmap.workspace = true
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+rand = "0.8"
+percent-encoding = "2"
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Compressed answers (gzip, brotli), both pure Rust.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+brotli = { version = "8", default-features = false, features = ["std"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+
+[dev-dependencies]
+shadow-db-sqlite.workspace = true
+shadow-codebase.workspace = true
+indexmap.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+tempfile = "3"
+regex = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

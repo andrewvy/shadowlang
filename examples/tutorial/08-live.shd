@@ -1,0 +1,53 @@
+// Cookies, file uploads, and live updates: server-sent events and WebSockets.
+// Stands on its own.
+
+// Sign in: a form field becomes a cookie. Cookies get safe defaults
+// (Path=/, HttpOnly, Secure, SameSite=Lax).
+fn chat.login(req: Request): Response {
+  match Request.form(req, "name") {
+    Some(name) => Response.withCookie(Response.ok("hello " ++ name), "name", name),
+    None => Response.badRequest("send a name"),
+  }
+}
+
+fn chat.whoami(req: Request): Text {
+  Option.withDefault(Request.cookie(req, "name"), "guest")
+}
+
+// Post a message: everyone following the room hears it, on every server.
+fn chat.post(req: Request): Response / {Events} {
+  let room = Option.withDefault(Request.param(req, "room"), "lobby");
+  Events.publish("room." ++ room, chat.whoami(req) ++ ": " ++ Request.body(req));
+  Response.noContent()
+}
+
+// Follow a room as server-sent events (EventSource in a browser).
+fn chat.follow(room: Text): Response {
+  Response.events(["room." ++ room])
+}
+
+// Or as a WebSocket: each message runs this function; its result goes back to the sender.
+fn chat.socket(room: Text): Response / {Events} {
+  Response.socket(["room." ++ room], fn(msg: Text) => {
+    Events.publish("room." ++ room, msg);
+    []
+  })
+}
+
+// Upload a picture: the bytes are kept by their sha256, and served back from it.
+fn chat.upload(req: Request): Response / {Db} {
+  match List.get(Request.files(req), 0) {
+    Some(f) => Response.created("/files/" ++ Files.save(f)),
+    None => Response.badRequest("attach a file"),
+  }
+}
+
+fn chat.file(sha: Text): Response {
+  Response.file(sha, "image/png")
+}
+
+test signingInSetsACookie {
+  let req = Request.withHeader(Request.new("POST", "/login", "name=ada"), "content-type", "application/x-www-form-urlencoded");
+  let res = chat.login(req);
+  Response.body(res) == "hello ada" && Option.isSome(Response.header(res, "set-cookie"))
+}

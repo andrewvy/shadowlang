@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[{"t":"Text"}],"ret":{"t":"Text"},"eff":[]},"body":{"k":"lam","params":[{"n":"name","t":{"t":"Text"}}],"body":{"k":"call","f":{"k":"ref","h":"sh1_c1ec180f449e449e2886edac1510ea6c"},"args":[{"k":"local","i":0}]}}}}

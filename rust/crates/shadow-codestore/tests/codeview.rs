@@ -1,0 +1,383 @@
+//! `GET /v1/code/*`: a project's code read through its store service, for the Hub's pages.
+//! Names, a definition with its source, a name's history, a pinned library and search, and
+//! what a token limited to some environments may not see.
+
+use serde_json::Value;
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_store::http::HttpStore;
+use shadow_store::{MemoryStore, ObjectStore};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const APP: &str = r#"fn greeting(): Text { "one" }
+fn hello(): Text { greeting() }
+fn ping(t: Text): Unit / {Log} { Log.info(t) }
+fn helper(): Int { 1 }
+test helloSaysOne { hello() == "one" }
+"#;
+
+fn tmp() -> PathBuf {
+    tempfile::tempdir().unwrap().keep()
+}
+
+struct World {
+    svc: Served,
+    dir: PathBuf,
+    envs: Environments,
+    /// A token that writes, so reads everything.
+    writer: String,
+}
+
+async fn world() -> World {
+    let dir = tmp();
+    let bucket: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, objects: Some(bucket), log: Some(Arc::new(|_: &str| {})), ..Default::default() })
+        .await
+        .unwrap();
+    let writer = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&svc.url, Some(writer.clone()), true).unwrap());
+    let mut envs = Environments::new(Codebase::new(store.clone()), Keyring::new(tmp(), store).unwrap(), EnvOptions::default());
+    envs.cb.init().await.unwrap();
+    World { svc, dir, envs, writer }
+}
+
+async fn edit(w: &mut World, req: EditRequest) {
+    w.envs.cb.edit("main", &EditRequest { author: "agent:a".into(), ..req }).await.unwrap();
+}
+
+async fn promote(w: &mut World, env: &str) {
+    if w.envs.get(env).await.unwrap().is_none() {
+        let routes = [("GET /".to_string(), "hello".to_string())].into_iter().collect();
+        w.envs.create(env, Some(routes), None, None, "agent:a").await.unwrap();
+    }
+    let ns = w.envs.cb.ns_hash_of("main").await.unwrap();
+    w.envs.promote(env, &ns, "agent:a", PromoteOptions::default()).await.unwrap();
+}
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+async fn get(w: &World, token: &str, path: &str) -> (u16, Value) {
+    let r = reqwest::Client::new().get(format!("{}{path}", w.svc.url)).bearer_auth(token).send().await.unwrap();
+    let status = r.status().as_u16();
+    (status, serde_json::from_str(&r.text().await.unwrap()).unwrap_or(Value::Null))
+}
+
+async fn ok(w: &World, token: &str, path: &str) -> Value {
+    let (s, v) = get(w, token, path).await;
+    assert_eq!(s, 200, "{path}: {v}");
+    v
+}
+
+fn names_of(v: &Value) -> Vec<&str> {
+    v.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect()
+}
+
+/// The program promoted to dev and prod, then changed on main: `greeting` edited (so `hello`
+/// is propagated) and `helper` renamed to `aid`.
+async fn promoted() -> World {
+    let mut w = world().await;
+    edit(&mut w, EditRequest { source: Some(APP.into()), intent: "first".into(), ..Default::default() }).await;
+    promote(&mut w, "dev").await;
+    promote(&mut w, "prod").await;
+    w
+}
+
+#[tokio::test]
+async fn names_and_definitions() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let mut w = promoted().await;
+    let t = w.writer.clone();
+
+    let v = ok(&w, &t, "/v1/code/names").await;
+    let main = w.envs.cb.ns_hash_of("main").await.unwrap();
+    assert_eq!(v["at"], "main");
+    assert_eq!(v["ns"], main.as_str());
+    assert_eq!(names_of(&v["names"]), vec!["greeting", "hello", "helloSaysOne", "helper", "ping"]);
+    let hello = &v["names"][1];
+    assert_eq!(hello["kind"], "fn");
+    assert_eq!(hello["sig"], "fn() -> Text");
+    assert_eq!(v["names"][2]["kind"], "test");
+
+    // The source is what `shadow view hello` prints.
+    let ns = w.envs.cb.get_ns(&main).await.unwrap();
+    let viewed = w.envs.cb.view(&ns, "hello").await.unwrap();
+    let d = ok(&w, &t, "/v1/code/def?name=hello").await;
+    assert_eq!(d["source"], viewed.as_str());
+    assert_eq!(d["name"], "hello");
+    assert_eq!(d["hash"], ns["hello"].as_str());
+    assert_eq!(d["kind"], "fn");
+    assert_eq!(d["sig"], "fn() -> Text");
+    assert_eq!(d["deps"], serde_json::json!(["greeting"]));
+    assert_eq!(d["callers"], serde_json::json!(["helloSaysOne"]));
+    assert_eq!(d["effects"], serde_json::json!([]));
+    assert_eq!(d["tests"][0]["name"], "helloSaysOne");
+    let results = d["tests"][0]["results"].as_array().unwrap();
+    assert_eq!(
+        results.iter().map(|r| (r["env"].as_str().unwrap(), r["pass"].as_bool().unwrap(), r["same"].as_bool().unwrap())).collect::<Vec<_>>(),
+        vec![("dev", true, true), ("prod", true, true)]
+    );
+    let envs: Vec<(&str, bool)> = d["envs"].as_array().unwrap().iter().map(|e| (e["env"].as_str().unwrap(), e["same"].as_bool().unwrap())).collect();
+    assert_eq!(envs, vec![("dev", true), ("prod", true)]);
+    let routes: Vec<(&str, &str, &str)> =
+        d["routes"].as_array().unwrap().iter().map(|r| (r["env"].as_str().unwrap(), r["route"].as_str().unwrap(), r["handler"].as_str().unwrap())).collect();
+    assert_eq!(routes, vec![("dev", "GET /", "hello"), ("prod", "GET /", "hello")]);
+
+    // greeting is reached through hello's route; ping has an effect and no route.
+    let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
+    assert_eq!(g["routes"].as_array().unwrap().len(), 2);
+    let p = ok(&w, &t, "/v1/code/def?name=ping").await;
+    assert_eq!(p["effects"], serde_json::json!(["Log"]));
+    assert!(p["routes"].as_array().unwrap().is_empty());
+
+    // By hash prefix, and on an environment.
+    let short = format!("#{}", &ns["hello"][4..12]);
+    assert_eq!(ok(&w, &t, &format!("/v1/code/def?name={}", enc(&short))).await["name"], "hello");
+    let on_dev = ok(&w, &t, "/v1/code/def?name=hello&at=env:dev").await;
+    assert_eq!(on_dev["at"], "env:dev");
+    assert_eq!(on_dev["ns"], main.as_str());
+
+    // An unknown name: 404 in the store's error shape, with suggestions.
+    let (s, e) = get(&w, &t, "/v1/code/def?name=helo").await;
+    assert_eq!(s, 404);
+    assert_eq!(e["error"]["code"], "missing");
+    assert!(e["error"]["message"].as_str().unwrap().contains("helo"), "{e}");
+    assert_eq!(e["error"]["detail"]["suggestions"][0], "hello");
+    // Other mistakes.
+    assert_eq!(get(&w, &t, "/v1/code/def").await.0, 400);
+    assert_eq!(get(&w, &t, "/v1/code/def?name=hello&at=nobranch").await.0, 404);
+    assert_eq!(get(&w, &t, "/v1/code/def?name=hello&at=env:nowhere").await.0, 404);
+    assert_eq!(get(&w, &t, &format!("/v1/code/names?at={}", enc("../env/dev"))).await.0, 400);
+    assert_eq!(get(&w, &t, "/v1/code/nothing").await.0, 404);
+    let (s, _) = reqwest::Client::new().get(format!("{}/v1/code/names", w.svc.url)).send().await.map(|r| (r.status().as_u16(), ())).unwrap();
+    assert_eq!(s, 401);
+    let none = add_token(&w.dir, "agent:n", &[], None).unwrap();
+    assert_eq!(get(&w, &none, "/v1/code/names").await.0, 403);
+
+    // After a change on main, the environments still serve the old version of hello.
+    edit(&mut w, EditRequest { source: Some(r#"fn greeting(): Text { "two" }"#.into()), intent: "say two".into(), ..Default::default() }).await;
+    let d = ok(&w, &t, "/v1/code/def?name=hello").await;
+    assert!(d["envs"].as_array().unwrap().iter().all(|e| e["same"] == false && e["hash"].is_string()));
+    let routes = d["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2, "the routes reach the served version of hello");
+    assert!(routes.iter().all(|r| r["hash"] != d["hash"]));
+    assert!(d["tests"][0]["results"].as_array().unwrap().iter().all(|r| r["same"] == false));
+}
+
+#[tokio::test]
+async fn history_after_an_edit_and_a_rename() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let mut w = promoted().await;
+    let t = w.writer.clone();
+    edit(&mut w, EditRequest { source: Some(r#"fn greeting(): Text { "two" }"#.into()), intent: "say two".into(), ..Default::default() }).await;
+    edit(&mut w, EditRequest { renames: vec![("helper".into(), "aid".into())], intent: "rename helper".into(), ..Default::default() }).await;
+
+    let h = ok(&w, &t, "/v1/code/history?name=hello").await;
+    assert_eq!(h["name"], "hello");
+    assert_eq!(h["complete"], true);
+    let vs = h["versions"].as_array().unwrap();
+    let ops: Vec<(&str, u64)> = vs.iter().map(|v| (v["op"].as_str().unwrap(), v["v"].as_u64().unwrap())).collect();
+    assert_eq!(ops, vec![("propagate", 2), ("add", 1)]);
+    assert_eq!(vs[0]["intent"], "say two");
+    assert_eq!(vs[0]["author"], "agent:a");
+    assert_eq!(vs[0]["from"], vs[1]["hash"]);
+    assert!(vs[0]["patch"].as_str().unwrap().starts_with("sh1_"));
+    assert!(vs[0]["time"].is_string());
+    // v1 is what the environments serve.
+    let d = ok(&w, &t, "/v1/code/def?name=hello").await;
+    assert_eq!(d["envs"][0]["hash"], vs[1]["hash"]);
+
+    let a = ok(&w, &t, "/v1/code/history?name=aid").await;
+    let ops: Vec<(&str, &str, u64)> =
+        a["versions"].as_array().unwrap().iter().map(|v| (v["op"].as_str().unwrap(), v["name"].as_str().unwrap(), v["v"].as_u64().unwrap())).collect();
+    assert_eq!(ops, vec![("rename", "aid", 1), ("add", "helper", 1)]);
+    assert_eq!(a["versions"][0]["renamedFrom"], "helper");
+
+    let one = ok(&w, &t, "/v1/code/history?name=hello&limit=1").await;
+    assert_eq!(one["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(one["total"], 2);
+    // History follows a branch; a name that never was is missing.
+    assert_eq!(get(&w, &t, "/v1/code/history?name=hello&at=env:dev").await.0, 400);
+    let (s, e) = get(&w, &t, "/v1/code/history?name=never").await;
+    assert_eq!((s, e["error"]["code"].as_str()), (404, Some("missing")));
+    assert_eq!(get(&w, &t, "/v1/code/history?name=hello&limit=x").await.0, 400);
+}
+
+#[tokio::test]
+async fn std_library() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let mut w = promoted().await;
+    let t = w.writer.clone();
+    shadow_libs::add_library(
+        &mut w.envs.cb,
+        shadow_libs::AddOptions {
+            branch: "main",
+            author: "agent:a",
+            name: "std",
+            version: None,
+            registry: None,
+            alias: None,
+            allow: vec![],
+            require_human: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let l = ok(&w, &t, "/v1/code/lib?alias=std").await;
+    assert_eq!(l["alias"], "std");
+    assert_eq!(l["name"], shadow_libs::STD_NAME);
+    assert_eq!(l["version"], shadow_libs::STD_VERSION);
+    assert!(l["release"].as_str().unwrap().starts_with("sh1_"));
+    assert!(l["hash"].as_str().unwrap().starts_with("sh1_"));
+    let exports = l["exports"].as_array().unwrap();
+    assert!(exports.len() > 20, "{}", exports.len());
+    assert_eq!(l["total"].as_u64().unwrap() as usize, exports.len());
+    assert!(exports.iter().all(|e| e["name"].as_str().unwrap() == format!("std.{}", e["export"].as_str().unwrap())));
+    let take = exports.iter().find(|e| e["export"] == "List.take").expect("std.List.take");
+    assert_eq!(take["kind"], "fn");
+    assert!(take["sig"].as_str().unwrap().contains("List<"), "{take}");
+
+    // names hides a library's names unless all=1, as `shadow ls` does.
+    let n = ok(&w, &t, "/v1/code/names").await;
+    assert!(names_of(&n["names"]).contains(&"std"));
+    assert!(!names_of(&n["names"]).iter().any(|x| x.starts_with("std.")));
+    let all = ok(&w, &t, "/v1/code/names?all=1").await;
+    assert!(names_of(&all["names"]).contains(&"std.List.take"));
+    let d = ok(&w, &t, "/v1/code/def?name=std.List.take").await;
+    assert_eq!(d["kind"], "fn");
+    assert!(d["source"].as_str().unwrap().contains("std.List.take"), "{}", d["source"]);
+
+    let (s, e) = get(&w, &t, "/v1/code/lib?alias=nolib").await;
+    assert_eq!((s, e["error"]["code"].as_str()), (404, Some("missing")));
+    assert_eq!(e["error"]["detail"]["pinned"], serde_json::json!(["std"]));
+}
+
+#[tokio::test]
+async fn find_by_name_type_effect_and_route() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let w = promoted().await;
+    let t = w.writer.clone();
+    let f = ok(&w, &t, "/v1/code/find?q=hello").await;
+    assert_eq!(f["kind"], "name");
+    assert_eq!(f["hits"][0]["name"], "hello");
+    assert!(f["hits"][0]["hash"].is_string());
+    let f = ok(&w, &t, &format!("/v1/code/find?q={}", enc(": Text"))).await;
+    assert_eq!(f["kind"], "type");
+    assert!(names_of(&f["hits"]).contains(&"hello"));
+    let f = ok(&w, &t, &format!("/v1/code/find?q={}", enc("!Log"))).await;
+    assert_eq!(f["kind"], "effect");
+    assert_eq!(names_of(&f["hits"]), vec!["ping"]);
+    let f = ok(&w, &t, &format!("/v1/code/find?q={}", enc("GET /"))).await;
+    assert_eq!(f["kind"], "route");
+    let hits: Vec<(&str, &str, bool)> =
+        f["hits"].as_array().unwrap().iter().map(|h| (h["env"].as_str().unwrap(), h["name"].as_str().unwrap(), h["live"].as_bool().unwrap())).collect();
+    assert_eq!(hits, vec![("dev", "hello", true), ("prod", "hello", true)]);
+    assert!(f["hits"][0]["reaches"].as_array().unwrap().iter().any(|r| r == "greeting"));
+    assert_eq!(get(&w, &t, &format!("/v1/code/find?q={}", enc("!NoSuchEffect"))).await.0, 400);
+    assert_eq!(get(&w, &t, "/v1/code/find").await.0, 400);
+}
+
+#[tokio::test]
+async fn a_token_for_one_environment_sees_only_that_one() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let w = promoted().await;
+    let dev = add_token(&w.dir, "agent:d", &["read".into()], Some(vec!["dev".into()])).unwrap();
+
+    // Another environment's namespace: refused.
+    let (s, e) = get(&w, &dev, "/v1/code/def?name=hello&at=env:prod").await;
+    assert_eq!(s, 403, "{e}");
+    assert_eq!(e["error"]["code"], "guard");
+    assert_eq!(get(&w, &dev, "/v1/code/names?at=env:prod").await.0, 403);
+    // Its own, and code on branches (as /v1/list shows it): fine.
+    ok(&w, &dev, "/v1/code/names?at=env:dev").await;
+    ok(&w, &dev, "/v1/code/names").await;
+
+    // Per-environment parts list only dev.
+    let r = ok(&w, &dev, "/v1/code/refs").await;
+    assert_eq!(r["envs"].as_array().unwrap().iter().map(|e| e["env"].as_str().unwrap()).collect::<Vec<_>>(), vec!["dev"]);
+    assert_eq!(r["branches"][0]["name"], "main");
+    let d = ok(&w, &dev, "/v1/code/def?name=hello").await;
+    for k in ["envs", "routes"] {
+        assert!(d[k].as_array().unwrap().iter().all(|e| e["env"] == "dev"), "{k}: {}", d[k]);
+        assert_eq!(d[k].as_array().unwrap().len(), 1);
+    }
+    assert!(d["tests"][0]["results"].as_array().unwrap().iter().all(|e| e["env"] == "dev"));
+    let f = ok(&w, &dev, &format!("/v1/code/find?q={}", enc("GET /"))).await;
+    assert!(f["hits"].as_array().unwrap().iter().all(|h| h["env"] == "dev"));
+
+    // Without the limit, both.
+    let all = ok(&w, &w.writer, "/v1/code/refs").await;
+    assert_eq!(all["envs"].as_array().unwrap().len(), 2);
+    let main = &all["branches"][0];
+    assert!(main["ns"].as_str().unwrap().starts_with("sh1_") && main["head"].is_string() && main["seq"].is_u64());
+    assert_eq!(all["envs"][0]["ns"], main["ns"]);
+    assert!(all["envs"][0]["seq"].is_i64());
+}
+
+const EFFECTS_APP: &str = r#"type Note = { text: Text }
+table notes: Table<Int, Note>
+effect Counter {
+  fn next(): Int
+}
+fn numbered(xs: List<Text>): List<Text> / {Counter} {
+  List.map(xs, fn(x: Text) => Int.toText(Counter.next()) ++ ". " ++ x)
+}
+fn save(n: Note): Unit / {Db<notes>, Log} {
+  Table.put(notes, 1, n);
+  Log.info(n.text)
+}
+"#;
+
+#[tokio::test]
+async fn effects_link_to_their_pages_and_builtins_have_pages() {
+    let mut w = world().await;
+    edit(&mut w, EditRequest { source: Some(EFFECTS_APP.into()), intent: "effects".into(), ..Default::default() }).await;
+    let t = w.writer.clone();
+
+    // A built-in effect links to its built-in page; one narrowed to a table also names the table.
+    let s = ok(&w, &t, "/v1/code/def?name=save").await;
+    let refs = s["effectRefs"].as_array().unwrap();
+    assert_eq!(refs.len(), 2, "{s}");
+    assert_eq!(refs[0]["text"], "Db<notes>");
+    assert_eq!(refs[0]["effect"], "Db");
+    assert_eq!(refs[0]["builtin"], true);
+    assert_eq!(refs[0]["page"], "Db");
+    assert_eq!(refs[0]["target"], "notes");
+    assert_eq!(refs[0]["targetPage"], "notes");
+    assert_eq!(refs[1]["text"], "Log");
+    assert_eq!(refs[1]["page"], "Log");
+
+    // The project's own effect links to its declaration.
+    let n = ok(&w, &t, "/v1/code/def?name=numbered").await;
+    let r = &n["effectRefs"][0];
+    assert_eq!(r["text"], "Counter");
+    assert_eq!(r["builtin"], false);
+    assert_eq!(r["page"], "Counter");
+
+    // Every built-in, then one of each kind.
+    let all = ok(&w, &t, "/v1/code/builtins").await;
+    assert!(names_of(&all["effects"]).contains(&"Db"));
+    assert!(names_of(&all["functions"]).contains(&"List.map"));
+    assert!(all["types"].as_array().unwrap().iter().any(|x| x == "Result"));
+    let db = ok(&w, &t, "/v1/code/builtin?name=Db").await;
+    assert_eq!(db["kind"], "effect");
+    assert_eq!(db["reversible"], true);
+    assert!(names_of(&db["ops"]).contains(&"Db.put"));
+    let net = ok(&w, &t, "/v1/code/builtin?name=Net").await;
+    assert_eq!(net["reversible"], false);
+    assert!(names_of(&net["ops"]).contains(&"Http.send"), "{net}");
+    let f = ok(&w, &t, "/v1/code/builtin?name=Log.info").await;
+    assert_eq!(f["kind"], "fn");
+    assert_eq!(f["effects"], serde_json::json!(["Log"]));
+    assert!(f["sig"].as_str().unwrap().contains("Log"), "{f}");
+    let ty = ok(&w, &t, "/v1/code/builtin?name=Result").await;
+    assert_eq!(ty["kind"], "type");
+    assert!(ty["source"].as_str().unwrap().contains("Ok"), "{ty}");
+    assert_eq!(get(&w, &t, "/v1/code/builtin?name=Nope").await.0, 404);
+    assert_eq!(get(&w, &t, "/v1/code/builtin").await.0, 400);
+}

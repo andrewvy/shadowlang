@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"fn","sig":{"t":"fn","params":[],"ret":{"t":"named","h":"Origin"},"eff":[]},"body":{"k":"lam","params":[],"body":{"k":"origin","h":"sh1_f46b55f54c2c029e0b587c8b0a049256"}}}}

@@ -1,0 +1,1 @@
+{"v":1,"def":{"kind":"type","name":"Map","params":["k","v"],"record":[["entries",{"t":"List","a":{"t":"named","h":"sh1_142e388ce10e520ac98108b5b7288588","args":[{"t":"param","i":0},{"t":"param","i":1}]}}]],"opaque":["Map.empty","Map.get","Map.insert","Map.remove","Map.size","Map.toList"]}}

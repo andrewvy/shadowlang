@@ -1,0 +1,316 @@
+// shadowlang/postgres, part two: the driver's SQL. The runtime's engine decides what happens
+// (which tables, which columns, which rows, which transaction) and hands it over as a
+// statement made of data. This file says it in Postgres's SQL. Every value becomes a bound
+// parameter; names are quoted. Nothing here runs a statement the engine didn't describe.
+
+// A value as the engine and the driver pass it.
+pub type pg.V = VNull | VInt(Int) | VText(Text) | VBool(Bool) | VBytes(Bytes)
+
+// How a column keeps its values.
+pub type pg.Kind = KInt | KText | KBool | KBytes | KJson
+
+pub type pg.Op = OpEq | OpNe | OpLt | OpLe | OpGt | OpGe
+
+// A condition, true or false and never NULL: the engine says where a column may be NULL.
+pub type pg.Expr = ETrue | EFalse | ECmp(Text, pg.Kind, pg.Op, pg.V) | EIsNull(Text) | ENotNull(Text) | EIn(Text, List<pg.V>) | EContains(Text, Text) | EStartsWith(Text, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
+
+pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
+
+// Ascending puts NULLs first, descending last: None comes before every value.
+pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind }
+
+pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
+
+// Requests share one lock; a migration takes it alone.
+pub type pg.Lock = LockShared | LockMigration
+
+pub type pg.Create = { columns: List<pg.ColumnSpec>, ifMissing: Bool, key: List<Text>, table: Text }
+
+pub type pg.Select = { columns: List<Text>, cond: pg.Expr, limit: Option<Int>, lock: Bool, offset: Int, order: List<pg.Order>, table: Text }
+
+pub type pg.Insert = { columns: List<Text>, conflict: pg.Conflict, key: List<Text>, table: Text, values: List<pg.V> }
+
+pub type pg.Stmt = SBegin(pg.Lock) | SCommit | SRollback | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SDelete(Text, pg.Expr)
+
+// One statement as Postgres runs it.
+pub type pg.Sql = { params: List<Option<Text>>, text: Text }
+
+// What a statement did: the column names, its rows, and how many rows it changed.
+pub type pg.Answer = { changed: Int, columns: List<Text>, rows: List<List<pg.V>> }
+
+// The lock every Shadowlang server on this database takes: shared by requests, alone by migrations.
+pub fn pg.lockKey(): Text { "7262876306452" }
+
+// ---------- writing SQL ----------
+
+pub fn pg.quote(name: Text): Text { "\"" ++ Text.join(Text.split(name, "\""), "\"\"") ++ "\"" }
+
+pub fn pg.names(cols: List<Text>): Text { Text.join(List.map(cols, fn(c) => pg.quote(c)), ", ") }
+
+pub fn pg.typeOf(k: pg.Kind): Text {
+  match k {
+    KInt => "BIGINT",
+    KText => "TEXT",
+    KBool => "BOOLEAN",
+    KBytes => "BYTEA",
+    KJson => "JSONB",
+  }
+}
+
+// A value as a text parameter (None is NULL).
+pub fn pg.encode(v: pg.V): Option<Text> {
+  match v {
+    VNull => None,
+    VInt(n) => Some(Int.toText(n)),
+    VText(t) => Some(t),
+    VBool(b) => Some(if b { "true" } else { "false" }),
+    VBytes(b) => Some("\\x" ++ Bytes.hex(b)),
+  }
+}
+
+// Text, with the parameters written so far: a placeholder adds one.
+pub type pg.Part = { params: List<Option<Text>>, text: Text }
+
+pub fn pg.param(v: pg.V, ps: List<Option<Text>>): pg.Part {
+  let all = List.append(ps, pg.encode(v));
+  pg.Part { params: all, text: "$" ++ Int.toText(List.length(all)) }
+}
+
+// A column in comparisons and ORDER BY: text by code point, whatever the database's collation.
+pub fn pg.col(c: Text, k: pg.Kind): Text {
+  match k {
+    KText => pg.quote(c) ++ " COLLATE \"C\"",
+    _ => pg.quote(c),
+  }
+}
+
+pub fn pg.sym(op: pg.Op): Text {
+  match op {
+    OpEq => "=",
+    OpNe => "<>",
+    OpLt => "<",
+    OpLe => "<=",
+    OpGt => ">",
+    OpGe => ">=",
+  }
+}
+
+// Several conditions joined by AND or OR, in parentheses.
+pub fn pg.joined(xs: List<pg.Expr>, sep: Text, none: Text, ps: List<Option<Text>>): pg.Part {
+  if List.isEmpty(xs) {
+    pg.Part { params: ps, text: none }
+  } else {
+    let r = List.fold(xs, pg.Part { params: ps, text: "" }, fn(acc, x) => {
+      let p = pg.expr(x, acc.params);
+      pg.Part { params: p.params, text: if acc.text == "" { p.text } else { acc.text ++ sep ++ p.text } }
+    });
+    pg.Part { params: r.params, text: "(" ++ r.text ++ ")" }
+  }
+}
+
+pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
+  match e {
+    ETrue => pg.Part { params: ps, text: "TRUE" },
+    EFalse => pg.Part { params: ps, text: "FALSE" },
+    ECmp(c, k, op, v) => {
+      let p = pg.param(v, ps);
+      pg.Part { params: p.params, text: pg.col(c, k) ++ " " ++ pg.sym(op) ++ " " ++ p.text }
+    },
+    EIsNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NULL" },
+    ENotNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NOT NULL" },
+    EIn(c, vs) => {
+      if List.isEmpty(vs) {
+        pg.Part { params: ps, text: "FALSE" }
+      } else {
+        let r = List.fold(vs, pg.Part { params: ps, text: "" }, fn(acc, v) => {
+          let p = pg.param(v, acc.params);
+          pg.Part { params: p.params, text: if acc.text == "" { p.text } else { acc.text ++ ", " ++ p.text } }
+        });
+        pg.Part { params: r.params, text: pg.quote(c) ++ " IN (" ++ r.text ++ ")" }
+      }
+    },
+    EContains(c, t) => {
+      let p = pg.param(VText(t), ps);
+      pg.Part { params: p.params, text: "strpos(" ++ pg.quote(c) ++ ", " ++ p.text ++ ") > 0" }
+    },
+    EStartsWith(c, t) => {
+      let p = pg.param(VText(t), ps);
+      pg.Part { params: p.params, text: "strpos(" ++ pg.quote(c) ++ ", " ++ p.text ++ ") = 1" }
+    },
+    EAnd(xs) => pg.joined(xs, " AND ", "TRUE", ps),
+    EOr(xs) => pg.joined(xs, " OR ", "FALSE", ps),
+    ENot(xs) => {
+      let p = pg.joined(xs, " AND ", "TRUE", ps);
+      pg.Part { params: p.params, text: "(NOT " ++ p.text ++ ")" }
+    },
+  }
+}
+
+pub fn pg.order(o: pg.Order): Text {
+  pg.col(o.col, o.kind) ++ if o.desc { " DESC NULLS LAST" } else { " ASC NULLS FIRST" }
+}
+
+pub fn pg.plain(t: Text): pg.Sql { pg.Sql { params: [], text: t } }
+
+pub fn pg.columnSql(c: pg.ColumnSpec, key: List<Text>): Text {
+  if List.length(key) == 1 && List.contains(key, c.name) {
+    pg.quote(c.name) ++ " " ++ pg.typeOf(c.kind) ++ " PRIMARY KEY NOT NULL"
+  } else {
+    pg.quote(c.name) ++ " " ++ pg.typeOf(c.kind) ++ if c.nullable { "" } else { " NOT NULL" }
+  }
+}
+
+pub fn pg.createSql(t: pg.Create): Text {
+  let cols = List.map(t.columns, fn(c) => pg.columnSql(c, t.key));
+  let all = if List.length(t.key) > 1 { List.append(cols, "PRIMARY KEY (" ++ pg.names(t.key) ++ ")") } else { cols };
+  "CREATE TABLE " ++ (if t.ifMissing { "IF NOT EXISTS " } else { "" }) ++ pg.quote(t.table) ++ " (\n  " ++ Text.join(all, ",\n  ") ++ "\n)"
+}
+
+pub fn pg.selectSql(s: pg.Select): pg.Sql {
+  let w = pg.expr(s.cond, []);
+  let ordered = if List.isEmpty(s.order) { "" } else { " ORDER BY " ++ Text.join(List.map(s.order, fn(o) => pg.order(o)), ", ") };
+  let base = "SELECT " ++ pg.names(s.columns) ++ " FROM " ++ pg.quote(s.table) ++ " WHERE " ++ w.text ++ ordered;
+  let paged = match s.limit {
+    Some(n) => {
+      let l = pg.param(VInt(n), w.params);
+      let o = pg.param(VInt(s.offset), l.params);
+      pg.Part { params: o.params, text: base ++ " LIMIT " ++ l.text ++ " OFFSET " ++ o.text }
+    },
+    None => {
+      if s.offset > 0 {
+        let o = pg.param(VInt(s.offset), w.params);
+        pg.Part { params: o.params, text: base ++ " OFFSET " ++ o.text }
+      } else {
+        pg.Part { params: w.params, text: base }
+      }
+    },
+  };
+  pg.Sql { params: paged.params, text: paged.text ++ if s.lock { " FOR UPDATE" } else { "" } }
+}
+
+pub fn pg.insertSql(i: pg.Insert): pg.Sql {
+  let vs = List.fold(i.values, pg.Part { params: [], text: "" }, fn(acc, v) => {
+    let p = pg.param(v, acc.params);
+    pg.Part { params: p.params, text: if acc.text == "" { p.text } else { acc.text ++ ", " ++ p.text } }
+  });
+  let base = "INSERT INTO " ++ pg.quote(i.table) ++ " (" ++ pg.names(i.columns) ++ ") VALUES (" ++ vs.text ++ ")";
+  let target = if List.isEmpty(i.key) { "" } else { " (" ++ pg.names(i.key) ++ ")" };
+  let set = List.map(List.filter(i.columns, fn(c) => !List.contains(i.key, c)), fn(c) => pg.quote(c) ++ " = excluded." ++ pg.quote(c));
+  let tail = match i.conflict {
+    ConflictFail => "",
+    ConflictIgnore => " ON CONFLICT" ++ target ++ " DO NOTHING",
+    ConflictUpdate => if List.isEmpty(set) { " ON CONFLICT" ++ target ++ " DO NOTHING" } else { " ON CONFLICT" ++ target ++ " DO UPDATE SET " ++ Text.join(set, ", ") },
+  };
+  pg.Sql { params: vs.params, text: base ++ tail }
+}
+
+// The SQL for a statement: one, or two for a transaction that takes its lock.
+pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
+  match s {
+    SBegin(lock) => {
+      let take = match lock {
+        LockShared => "pg_advisory_xact_lock_shared",
+        LockMigration => "pg_advisory_xact_lock",
+      };
+      [pg.plain("BEGIN"), pg.plain("SELECT " ++ take ++ "(" ++ pg.lockKey() ++ ")")]
+    },
+    SCommit => [pg.plain("COMMIT")],
+    SRollback => [pg.plain("ROLLBACK")],
+    SCreate(t) => [pg.plain(pg.createSql(t))],
+    SDrop(t, ifExists) => [pg.plain("DROP TABLE " ++ (if ifExists { "IF EXISTS " } else { "" }) ++ pg.quote(t))],
+    SRename(a, b) => [pg.plain("ALTER TABLE " ++ pg.quote(a) ++ " RENAME TO " ++ pg.quote(b))],
+    SSelect(q) => [pg.selectSql(q)],
+    SCount(t, cond) => {
+      let w = pg.expr(cond, []);
+      [pg.Sql { params: w.params, text: "SELECT COUNT(*) AS n FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
+    },
+    SInsert(i) => [pg.insertSql(i)],
+    SDelete(t, cond) => {
+      let w = pg.expr(cond, []);
+      [pg.Sql { params: w.params, text: "DELETE FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
+    },
+  }
+}
+
+// ---------- reading answers ----------
+
+pub fn pg.nibble(c: Int): Int {
+  if c >= 97 { c - 87 } else { if c >= 65 { c - 55 } else { c - 48 } }
+}
+
+// bytea in Postgres's hex output: `\x` and two hex digits a byte.
+pub fn pg.unhex(t: Text): Bytes {
+  let b = Bytes.fromText(t);
+  let n = (Bytes.size(b) - 2) / 2;
+  let digits = List.map(List.range(0, n), fn(i) => {
+    let hi = Option.withDefault(Bytes.get(b, 2 + 2 * i), 48);
+    let lo = Option.withDefault(Bytes.get(b, 3 + 2 * i), 48);
+    pg.nibble(hi) * 16 + pg.nibble(lo)
+  });
+  Option.withDefault(Bytes.fromList(digits), pg.empty())
+}
+
+// A value the server sent as text, read by its column's type.
+pub fn pg.cell(oid: Int, v: Option<Text>): pg.V {
+  match v {
+    None => VNull,
+    Some(t) => {
+      if oid == 16 {
+        VBool(t == "t")
+      } else {
+        if oid == 20 || oid == 21 || oid == 23 {
+          match Text.toInt(t) {
+            Some(n) => VInt(n),
+            None => VText(t),
+          }
+        } else {
+          if oid == 17 { VBytes(pg.unhex(t)) } else { VText(t) }
+        }
+      }
+    },
+  }
+}
+
+// How many rows a command changed, from its tag ("INSERT 0 3", "UPDATE 2", "DELETE 1").
+pub fn pg.changed(tag: Text): Int {
+  let words = Text.split(tag, " ");
+  let first = Option.withDefault(List.get(words, 0), "");
+  if first == "INSERT" || first == "UPDATE" || first == "DELETE" || first == "MERGE" {
+    Option.withDefault(Option.andThen(List.get(words, List.length(words) - 1), fn(w) => Text.toInt(w)), 0)
+  } else {
+    0
+  }
+}
+
+pub fn pg.answer(r: pg.Rows): pg.Answer {
+  let oids = List.map(r.columns, fn(c) => c.oid);
+  let n = List.length(oids);
+  pg.Answer {
+    changed: pg.changed(r.tag),
+    columns: List.map(r.columns, fn(c) => c.name),
+    rows: List.map(r.rows, fn(row) => List.map(List.range(0, n), fn(i) => pg.cell(Option.withDefault(List.get(oids, i), 25), Option.andThen(List.get(row, i), fn(x) => x)))),
+  }
+}
+
+// ---------- running ----------
+
+pub fn pg.runFrom(c: pg.Conn, sqls: List<pg.Sql>, i: Int, last: pg.Answer): Result<pg.Got<pg.Answer>, Text> / {Net} {
+  match List.get(sqls, i) {
+    None => Ok(pg.Got { conn: c, value: last }),
+    Some(q) => {
+      let r = pg.query(c, q.text, q.params)?;
+      pg.runFrom(r.conn, sqls, i + 1, pg.answer(r.value))
+    },
+  }
+}
+
+// Run one of the engine's statements.
+pub fn pg.run(c: pg.Conn, s: pg.Stmt): Result<pg.Got<pg.Answer>, Text> / {Net} {
+  pg.runFrom(c, pg.render(s), 0, pg.Answer { changed: 0, columns: [], rows: [] })
+}
+
+// Read with SQL text: for tests and an operator's tools, never reachable from app code.
+pub fn pg.inspect(c: pg.Conn, sql: Text): Result<pg.Got<pg.Answer>, Text> / {Net} {
+  let r = pg.query(c, sql, [])?;
+  Ok(pg.Got { conn: r.conn, value: pg.answer(r.value) })
+}

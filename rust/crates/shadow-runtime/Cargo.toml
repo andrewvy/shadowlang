@@ -1,0 +1,49 @@
+[package]
+name = "shadow-runtime"
+description = "Shadowlang's runtime: the evaluator, builtins, effect handlers and typed tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+shadow-core.workspace = true
+shadow-lang.workspace = true
+shadow-store.workspace = true
+shadow-codebase.workspace = true
+shadow-crypto.workspace = true
+shadow-webauthn.workspace = true
+# preserve_order: JSON objects keep their keys in the order they were written, as in JavaScript.
+serde_json = { workspace = true, features = ["preserve_order"] }
+indexmap.workspace = true
+serde.workspace = true
+sha2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+base64.workspace = true
+url.workspace = true
+percent-encoding = "2"
+futures.workspace = true
+tokio = { workspace = true, features = ["net"] }
+# The Net effect: TLS done by the runtime, against the web's root certificates.
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots = "1"
+stacker = "0.1"
+# Records keep up to four values inside their one allocation.
+smallvec = "1"
+corosensei = "0.3"
+# Schedules: local times in IANA time zones (the zone database is compiled in).
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono-tz = { version = "0.10", features = ["case-insensitive"] }
+# The Seal effect: AES-256-GCM, as the store service seals its files.
+aes-gcm = "0.10"
+# Image recipes: pure-Rust decoders (JPEG, PNG, GIF, WebP) and encoders (JPEG, PNG), and AVIF
+# encoding with rav1e (no assembly, so no C toolchain or nasm).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+
+[dev-dependencies]
+tokio.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+p256 = { version = "0.13", features = ["ecdsa"] }

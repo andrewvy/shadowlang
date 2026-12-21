@@ -1,0 +1,140 @@
+//! The parser against the frozen corpus, case by case.
+//!
+//! `corpus/parse.json` holds the recorded parse of every
+//! .shd file, every snippet in the tests and seeded mutations of them
+//! (frozen: see `corpus/README.md`). The parser must give the same syntax tree,
+//! or the same error: code, message, position, span, labels and fixes.
+//!
+//! Two differences are deliberate, and counted rather than failed: a keyword may name a record
+//! field (`{ type: Text }`), where the corpus refused it (`keyword_field` below), and
+//! `\r` in text is a carriage return, where the corpus read it as `r` (`old_escapes`).
+
+use serde_json::Value;
+use shadow_lang::parse_program;
+
+fn corpus() -> Vec<Value> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../corpus/parse.json");
+    serde_json::from_str(&std::fs::read_to_string(path).expect("read corpus/parse.json")).expect("parse corpus")
+}
+
+fn ours(src: &str) -> Value {
+    match parse_program(src) {
+        Ok(decls) => serde_json::json!({ "src": src, "decls": decls }),
+        Err(e) => serde_json::json!({ "src": src, "error": e.to_json() }),
+    }
+}
+
+/// The first place two JSON values differ, as a path, for readable failures.
+fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => {
+            // Each key once: visiting shared keys from both sides would double
+            // the work at every level of nesting.
+            for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                match (x.get(k), y.get(k)) {
+                    (Some(p), Some(q)) => {
+                        if let Some(d) = first_diff(&format!("{path}.{k}"), p, q) {
+                            return Some(d);
+                        }
+                    }
+                    (p, q) => return Some(format!("{path}.{k}: ts {} / rust {}", show(p), show(q))),
+                }
+            }
+            None
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                if let Some(d) = first_diff(&format!("{path}[{i}]"), p, q) {
+                    return Some(d);
+                }
+            }
+            (x.len() != y.len()).then(|| format!("{path}: ts has {} items, rust {}", x.len(), y.len()))
+        }
+        _ => (a != b).then(|| format!("{path}: ts {} / rust {}", show(Some(a)), show(Some(b)))),
+    }
+}
+
+fn show(v: Option<&Value>) -> String {
+    match v {
+        None => "(absent)".into(),
+        Some(v) => {
+            let s = v.to_string();
+            if s.len() > 160 { format!("{}…", &s[..s.floor_char_boundary(160)]) } else { s }
+        }
+    }
+}
+
+/// A case the corpus refused only because a keyword stood where a field name goes.
+fn keyword_field(case: &Value) -> bool {
+    let e = &case["error"];
+    e["message"].as_str().is_some_and(|m| m.starts_with("expected a field name, found `")) && e["label"].as_str().is_some_and(|l| l.ends_with("is a keyword"))
+}
+
+/// A case the corpus refused at a `.` that starts a name: that is a field path now (`.done`).
+fn field_path(case: &Value) -> bool {
+    let e = &case["error"];
+    if e["message"].as_str() != Some("expected an expression, found `.`") {
+        return false;
+    }
+    let (Some(line), Some(col)) = (e["pos"]["line"].as_u64(), e["pos"]["col"].as_u64()) else { return false };
+    let src = case["src"].as_str().unwrap_or_default();
+    let Some(l) = src.lines().nth(line as usize - 1) else { return false };
+    let after: Vec<char> = l.chars().skip(col as usize).take(1).collect();
+    after.first().is_some_and(|c| c.is_alphabetic() || *c == '_')
+}
+
+/// Our tree as the corpus read it, for source that writes `\r` in text:
+/// the old lexer kept the `r` and dropped the backslash, so each carriage return in a text literal
+/// goes back to `r`.
+fn old_escapes(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.replace('\r', "r")),
+        Value::Array(xs) => Value::Array(xs.iter().map(old_escapes).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), if k == "src" { x.clone() } else { old_escapes(x) })).collect()),
+        other => other.clone(),
+    }
+}
+
+#[test]
+fn parser_matches_the_corpus() {
+    let cases = corpus();
+    assert!(cases.len() > 1000, "corpus too small: {}", cases.len());
+    let mut failures = Vec::new();
+    let mut keyword_fields = 0;
+    let mut cr_escapes = 0;
+    for (i, case) in cases.iter().enumerate() {
+        let src = case["src"].as_str().expect("src");
+        if keyword_field(case) || field_path(case) {
+            keyword_fields += 1;
+            continue;
+        }
+        if std::env::var_os("PARSE_TRACE").is_some() {
+            eprintln!("case {i}");
+        }
+        let got = std::panic::catch_unwind(|| ours(src));
+        let got = match got {
+            Ok(v) => v,
+            Err(_) => {
+                failures.push(format!("case {i}: rust parser panicked\n  src: {}", show(Some(&case["src"]))));
+                continue;
+            }
+        };
+        let got = if src.contains("\\r") && first_diff("", case, &got).is_some() {
+            cr_escapes += 1;
+            old_escapes(&got)
+        } else {
+            got
+        };
+        if let Some(d) = first_diff("", case, &got) {
+            failures.push(format!("case {i}: {d}\n  src: {}", show(Some(&case["src"]))));
+        }
+    }
+    let total = cases.len();
+    eprintln!("{keyword_fields} case(s) with a keyword as a field name, allowed on purpose");
+    eprintln!("{cr_escapes} case(s) with `\\r` in text, compared as the old lexer read it");
+    if !failures.is_empty() {
+        let n = failures.len();
+        let shown: Vec<_> = failures.into_iter().take(25).collect();
+        panic!("{n} of {total} cases differ:\n{}", shown.join("\n"));
+    }
+}
