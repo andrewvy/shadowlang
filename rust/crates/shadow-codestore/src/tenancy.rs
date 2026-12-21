@@ -29,7 +29,7 @@ use shadow_store::{DirStore, ObjectStore};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -381,6 +381,8 @@ struct FilesState {
 enum Route {
     Svc(Arc<ProjectService>),
     Replay(String),
+    /// No machine serves it right now, and another is about to: the client asks again.
+    Moving,
 }
 
 type Made = BoxFuture<'static, R<ServeStoreOptions>>;
@@ -393,6 +395,8 @@ pub struct Hub {
     pub machine_id: String,
     public_url: Arc<Mutex<String>>,
     running: Mutex<HashMap<String, Arc<Running>>>,
+    /// Set, under `running`'s lock, once this machine is stopping: nothing starts here again.
+    closing: AtomicBool,
     lease_cache: Mutex<HashMap<String, (Option<String>, i64)>>,
     meter: Meter,
     open_streams: Arc<Mutex<HashMap<String, usize>>>,
@@ -767,6 +771,7 @@ async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
         machine_id: machine_id.clone(),
         public_url: public_url.clone(),
         running: Mutex::new(HashMap::new()),
+        closing: AtomicBool::new(false),
         lease_cache: Mutex::new(HashMap::new()),
         meter,
         open_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -813,6 +818,13 @@ fn too_many(wait: u64, what: &str) -> Response<Body> {
     r
 }
 
+/// The answer while a project goes from one machine to another.
+fn moving() -> Response<Body> {
+    let mut r = error_json(503, "unavailable", "this project is moving between Hub machines; try again in a moment");
+    set_header(&mut r, "retry-after", "1");
+    r
+}
+
 impl Hub {
     fn start_timers(self: &Arc<Self>) {
         let mut timers = self.timers.lock().unwrap();
@@ -856,7 +868,13 @@ impl Hub {
         if let Err(e) = self.meter.flush().await {
             (self.log)(&format!("usage: {}", e.message()));
         }
-        let sids: Vec<String> = self.running.lock().unwrap().keys().cloned().collect();
+        // A request still open here must not start a store again once it has stopped: that would take
+        // its lease back, and no other machine could serve it until the lease ran out.
+        let sids: Vec<String> = {
+            let map = self.running.lock().unwrap();
+            self.closing.store(true, Ordering::SeqCst);
+            map.keys().cloned().collect()
+        };
         for sid in sids {
             self.stop_running(&sid).await;
         }
@@ -1051,6 +1069,7 @@ impl Hub {
             let mut map = self.running.lock().unwrap();
             match map.get(sid) {
                 Some(x) if x.sig == sig => x.clone(),
+                _ if self.closing.load(Ordering::SeqCst) => return Ok(Route::Moving),
                 _ => {
                     let r = start();
                     map.insert(sid.to_string(), r.clone());
@@ -1078,7 +1097,7 @@ impl Hub {
             {
                 return Ok(Route::Replay(h));
             }
-            return Err(err("unavailable", "this project is starting on another Hub machine; try again in a moment"));
+            return Ok(Route::Moving);
         }
         if self.multi {
             // A machine that has just taken a project over rewrites its files, so the previous holder's next write fails and it stops.
@@ -1234,9 +1253,7 @@ impl Hub {
     /// Send a request on to the machine that serves its project (Fly replays it there), or ask the client to retry.
     fn replay(&self, req_headers: &hyper::HeaderMap, holder: &str) -> Response<Body> {
         if req_headers.contains_key("fly-replay-src") || !machine_ok(holder) {
-            let mut r = error_json(503, "unavailable", "this project is moving between Hub machines; try again in a moment");
-            set_header(&mut r, "retry-after", "1");
-            return r;
+            return moving();
         }
         let mut r = error_json(409, "unavailable", &format!("this project is served by Hub machine {holder}"));
         set_header(&mut r, "fly-replay", &format!("instance={holder}"));
@@ -1279,6 +1296,7 @@ impl Hub {
             let r = self.route_project(&project, &url).await?;
             return Ok(match r {
                 Route::Replay(h) => self.replay(req.headers(), &h),
+                Route::Moving => moving(),
                 Route::Svc(svc) => {
                     let mut res = svc.handle(req, &inner, as_).await;
                     if self.multi {
@@ -1297,6 +1315,7 @@ impl Hub {
         let r = self.route_project(&project, &url).await?;
         let svc = match r {
             Route::Replay(h) => return Ok(self.replay(req.headers(), &h)),
+            Route::Moving => return Ok(moving()),
             Route::Svc(s) => s,
         };
         self.meter.add(&org, if write { "writes" } else { "reads" }, 1);
@@ -1397,6 +1416,7 @@ impl Hub {
         let read = req.method() == hyper::Method::GET || req.method() == hyper::Method::HEAD;
         let svc = match self.route_registry(org.clone(), at).await? {
             Route::Replay(h) => return Ok(self.replay(req.headers(), &h)),
+            Route::Moving => return Ok(moving()),
             Route::Svc(s) => s,
         };
         self.meter.add(org.as_deref().unwrap_or("_public"), if read { "reads" } else { "writes" }, 1);
