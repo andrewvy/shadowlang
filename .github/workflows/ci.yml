@@ -284,7 +284,8 @@ jobs:
         if: always()
         run: sccache --show-stats
 
-  # Checks that bin/shadow and the fetch scripts find the binary just published, without building.
+  # Checks that bin/shadow, the fetch scripts and the install scripts find the binary just published,
+  # without building.
   fetch:
     name: Fetch check (${{ matrix.os }})
     needs: [plan, build]
@@ -313,6 +314,28 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-shadow.ps1
           if errorlevel 1 exit /b 1
           call bin\shadow.cmd version
+      # The install scripts the getting-started guide pipes from main (Windows PowerShell 5.1 here).
+      - name: scripts/install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          SHADOW_REPO: ${{ github.repository }}
+          SHADOW_INSTALL_DIR: ${{ runner.temp }}/shadow-install
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          sh scripts/install.sh
+          "$SHADOW_INSTALL_DIR/shadow" version
+      - name: scripts\install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          SHADOW_REPO: ${{ github.repository }}
+          SHADOW_INSTALL_DIR: ${{ runner.temp }}\shadow-install
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          Get-Content -Raw scripts\install.ps1 | Invoke-Expression
+          & "$env:SHADOW_INSTALL_DIR\shadow.exe" version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
   # Keeps the newest 80 shadow-* releases (and their tags); fetching an older one falls back to building.
   prune:
