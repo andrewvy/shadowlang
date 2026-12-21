@@ -68,25 +68,27 @@ The example files live in [`examples/tutorial/`](../examples/tutorial).
 
 ## 1. Set up
 
-You need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition). Check with `cargo --version`. From the repository folder, build and install the `shadow` command:
+Install the `shadow` command. Each change to Shadowlang's main branch is built for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64), and an install script downloads the newest build, checks it against its published SHA-256 and puts it on your PATH:
 
 ```sh
-cargo install --path rust/crates/shadow-cli
-```
-
-That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. Check with `shadow version`.
-
-If you would rather not install it, the repository's `bin/` folder has wrappers that build `shadow` the first time you run them:
-
-```sh
-# macOS / Linux
-export PATH="$PWD/bin:$PATH"
+# macOS / Linux: installs to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows PowerShell
-$env:Path = "$PWD\bin;$env:Path"      # gives you shadow.cmd
+# Windows PowerShell: installs to %LOCALAPPDATA%\Programs\shadow and adds it to your PATH
+irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 ```
+
+Check with `shadow version`, in a new terminal if the script added a folder to your PATH. Run the same command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
+
+**Building from source.** On any other platform, or to run a version you changed, you need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition):
+
+```sh
+cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli
+```
+
+That puts `shadow` in `~/.cargo/bin`, which rustup adds to your PATH. In a clone of the repository, `cargo install --path rust/crates/shadow-cli` does the same from your checkout, and the `bin/` folder has wrappers (`bin/shadow`, `bin\shadow.cmd`) that use CI's build of that exact checkout and only compile when you've changed the Rust code. [CONTRIBUTING.md](../CONTRIBUTING.md) has the details.
 
 Now create a workspace. A workspace is a `.shadow` folder holding the code store and your signing keys. Set `SHADOW_HOME` to keep it somewhere else.
 

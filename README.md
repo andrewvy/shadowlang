@@ -114,15 +114,16 @@ On a strict environment, a new grant waits for a person. The agent can type any 
 
 ## Get started
 
-You need a Rust toolchain ([rustup.rs](https://rustup.rs)).
+Install `shadow` from the binaries CI builds for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64):
 
 ```sh
-git clone https://github.com/andrewvy/shadowlang && cd shadowlang
-cargo install --path rust/crates/shadow-cli
-mkdir ../my-first-shadow && cd ../my-first-shadow && shadow init
+curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.sh | sh
+mkdir my-first-shadow && cd my-first-shadow && shadow init
 ```
 
-Then follow the **[getting-started guide](docs/getting-started.md)**. It goes from hello world to a web API with tables, live pages, approvals and rollback in about an hour. From the repository, `bash examples/demo.sh` runs the whole loop in one go.
+On Windows, in PowerShell: `irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex`. Anywhere else, build it with Rust ([rustup.rs](https://rustup.rs)): `cargo install --locked --git https://github.com/andrewvy/shadowlang shadow-cli`.
+
+Then follow the **[getting-started guide](docs/getting-started.md)**. It goes from hello world to a web API with tables, live pages, approvals and rollback in about an hour. In a clone of this repository, `bash examples/demo.sh` runs the whole loop in one go.
 
 ## More docs
 

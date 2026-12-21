@@ -30,7 +30,7 @@ If you only change `.shd` code or docs, you never need to compile Rust.
 | `examples/` | The example app, the tutorial files and an end-to-end demo (`examples/demo.sh`) |
 | `editors/vscode/` | The VS Code extension |
 | `bench/` | Programs the benchmarks run |
-| `scripts/` | Fetching CI's prebuilt binaries, and CI helpers |
+| `scripts/` | Installing and fetching CI's prebuilt binaries, and CI helpers |
 
 ## Tests
 
