@@ -49,9 +49,10 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
         envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
         v.push(ns);
     }
-    // Newest code first, wherever the environment goes from here.
-    let order = json!([v[3], v[2], v[1], v[0]]);
-    let shown = async || api(&svc.url, &token, "GET", "/v1/deploy/envs?env=prod", None).await.1["envs"][0]["order"].clone();
+    // Newest code first, wherever the environment goes from here, each with the change that made it.
+    let order = json!([[v[3], "v4"], [v[2], "v3"], [v[1], "v2"], [v[0], "v1"]]);
+    let places = |seen: &Value| -> Value { seen["envs"][0]["versions"].as_array().unwrap().iter().map(|x| json!([x["ns"], x["change"]["intent"]])).collect() };
+    let shown = async || places(&api(&svc.url, &token, "GET", "/v1/deploy/envs?env=prod", None).await.1);
     assert_eq!(shown().await, order);
     let v4_entries = envs.get("prod").await.unwrap().unwrap().0.entries;
     assert_eq!(envs.forward_version("prod", None).await.unwrap_err().message(), "prod was not rolled back, so there is no version to go forward to");
@@ -62,7 +63,7 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
     assert_eq!(back.approvals.as_ref().map(Vec::len), Some(1), "v2's approval came back with it");
     let (_, seen) = api(&svc.url, &token, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(seen["envs"][0]["rolledBack"], json!([v[3], v[2]]), "the one left last comes first: {seen}");
-    assert_eq!(seen["envs"][0]["order"], order);
+    assert_eq!(places(&seen), order);
 
     // Versions it can't go back to, and why.
     let e = envs.rollback("prod", Some(&v[3]), "agent:claude", None).await.unwrap_err();

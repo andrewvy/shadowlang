@@ -6,7 +6,7 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], order: [ns]}]}`; `order` is every version in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one; a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when none within reach did); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}` |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
@@ -169,7 +169,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             recs.push((env, rec));
         }
     }
-    let made = made_at(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
+    let made = made_by(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
     for (env, rec) in recs {
         // Handler names: a --route table names them; a router's come from the evidence.
         let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -208,7 +208,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "schedules": schedules,
             "history": history,
             "rolledBack": rec.rolled_back.iter().rev().collect::<Vec<_>>(),
-            "order": in_order(&rec, &made),
+            "versions": in_order(&rec, &made),
         }));
     }
     Ok(json!({ "envs": out }))
@@ -219,9 +219,17 @@ fn versions(rec: &EnvRecord) -> impl Iterator<Item = &String> {
     rec.ns.iter().chain(&rec.history).chain(&rec.rolled_back)
 }
 
-/// When the code of each version in `wanted` was made: its newest patch's time, then how far that
-/// patch is from the first one read. One no patch within reach made is left out.
-async fn made_at(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, (String, Reverse<usize>)> {
+/// The change that made a version's code: its newest patch.
+struct Made {
+    time: String,
+    /// How many patches were read before it: of two made at the same time, the one read first is newer.
+    read: usize,
+    author: String,
+    intent: String,
+}
+
+/// The change that made each version in `wanted`. One no patch within reach made is left out.
+async fn made_by(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, Made> {
     let mut made = HashMap::new();
     let mut read = 0;
     let mut branches = cb.branches().await.unwrap_or_default();
@@ -233,10 +241,10 @@ async fn made_at(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, 
             && read < MAX_ORDER_PATCHES
         {
             let Ok(p) = cb.get_patch(&h).await else { break };
-            read += 1;
             if wanted.remove(&p.result) {
-                made.insert(p.result, (p.time, Reverse(read)));
+                made.insert(p.result, Made { time: p.time, read, author: p.author, intent: p.intent });
             }
+            read += 1;
             at = p.parent;
         }
     }
@@ -244,12 +252,13 @@ async fn made_at(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, 
 }
 
 /// A record's versions, newest code first. The record's own lists follow the order versions were
-/// left in, which changes with every rollback; this doesn't. Versions with no known time come last.
-fn in_order<'a>(rec: &'a EnvRecord, made: &HashMap<String, (String, Reverse<usize>)>) -> Vec<&'a String> {
+/// left in, which changes with every rollback; this doesn't. Versions with no known change come last.
+fn in_order(rec: &EnvRecord, made: &HashMap<String, Made>) -> Vec<Value> {
+    let at = |h: &str| made.get(h).map(|m| (&m.time, Reverse(m.read)));
     let mut all: Vec<&String> = versions(rec).filter(|h| !h.is_empty()).collect();
-    all.sort_by(|a, b| made.get(*b).cmp(&made.get(*a)).then_with(|| a.cmp(b)));
+    all.sort_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.cmp(b)));
     all.dedup();
-    all
+    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|m| json!({ "author": m.author, "intent": m.intent, "time": m.time })) })).collect()
 }
 
 fn now_ms() -> i64 {
