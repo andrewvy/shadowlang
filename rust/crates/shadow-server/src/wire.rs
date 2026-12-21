@@ -184,11 +184,18 @@ fn res() -> &'static Res {
     })
 }
 
+/// The longest boundary accepted. RFC 2046 allows 70 characters; each search of the body costs
+/// its length times the boundary's, so the header that names it cannot be any length.
+const MAX_BOUNDARY: usize = 200;
+
 /// A multipart/form-data body: text fields (first of a name wins, 64 KiB each) and files.
 pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
     let r = res();
     let m = r.boundary.captures(content_type)?;
     let b = m.get(1).or(m.get(2))?.as_str().trim();
+    if b.len() > MAX_BOUNDARY {
+        return None;
+    }
     let boundary = format!("--{b}").into_bytes();
     let mut delim = b"\r\n".to_vec();
     delim.extend_from_slice(&boundary);
@@ -246,6 +253,11 @@ mod tests {
         assert_eq!(m.files[0].bytes, b"abc");
         assert_eq!(m.files[0].sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(parse_multipart(b"junk", "multipart/form-data; boundary=XyZ").is_none());
+        let long = |n: usize| {
+            let b = "b".repeat(n);
+            parse_multipart(format!("--{b}--\r\n").as_bytes(), &format!("multipart/form-data; boundary={b}")).is_some()
+        };
+        assert!(long(MAX_BOUNDARY) && !long(MAX_BOUNDARY + 1));
     }
 
     #[test]

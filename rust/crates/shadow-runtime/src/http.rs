@@ -7,6 +7,7 @@ use crate::eval::{R, fail};
 use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
+use std::collections::HashSet;
 
 /// Request bodies larger than this are refused with 413 before any code runs.
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -200,13 +201,14 @@ fn text_map(pairs: impl IntoIterator<Item = (String, String)>) -> Value {
 /// `new URLSearchParams(s)`: the first value of each name wins.
 fn search_params(s: &str) -> Vec<(String, String)> {
     let s = s.strip_prefix('?').unwrap_or(s);
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (k, v) in url::form_urlencoded::parse(s.as_bytes()) {
-        if !out.iter().any(|(x, _)| *x == k) {
-            out.push((k.into_owned(), v.into_owned()));
-        }
-    }
-    out
+    first_of_each(url::form_urlencoded::parse(s.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())))
+}
+
+/// The pairs whose name has not come before, in order. A caller sends any number of names, so
+/// this looks each one up in a set rather than in what it has kept.
+fn first_of_each(pairs: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    pairs.filter(|(k, _)| seen.insert(k.clone())).collect()
 }
 
 pub fn make_request(method: &str, path_and_query: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
@@ -215,7 +217,8 @@ pub fn make_request(method: &str, path_and_query: &str, body: &str, headers: Vec
         Ok(u) => {
             let q = u.query().unwrap_or_default();
             let all: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-            let repeated = all.iter().enumerate().any(|(i, (k, _))| all[..i].iter().any(|(x, _)| x == k));
+            let mut seen = HashSet::new();
+            let repeated = all.iter().any(|(k, _)| !seen.insert(k.as_str()));
             (u.path().to_string(), (search_params(q), if repeated { all } else { vec![] }))
         }
         Err(_) => (path_and_query.to_string(), (vec![], vec![])),
@@ -302,19 +305,15 @@ pub fn parse_json(text: &str) -> Option<serde_json::Value> {
 
 /// Cookies sent with a request, by name (the first of a name wins).
 pub fn parse_cookies(header: Option<&str>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for part in header.unwrap_or_default().split(';') {
-        let Some(i) = part.find('=') else { continue };
-        let k = js_trim(&part[..i]).to_string();
-        let mut v = js_trim(&part[i + 1..]).to_string();
+    first_of_each(header.unwrap_or_default().split(';').filter_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        let k = js_trim(k).to_string();
+        let mut v = js_trim(v).to_string();
         if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
             v = v[1..v.len() - 1].to_string();
         }
-        if !k.is_empty() && !out.iter().any(|(x, _)| *x == k) {
-            out.push((k, v));
-        }
-    }
-    out
+        (!k.is_empty()).then_some((k, v))
+    }))
 }
 
 fn cookie_value_ok(v: &str) -> bool {
@@ -1102,4 +1101,19 @@ pub fn ambiguous_routes<S: AsRef<str>>(routes: &[S]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_value_of_a_name_wins() {
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
+        assert_eq!(search_params("?b=1&a=2&b=3&a=4&c"), pairs(&[("b", "1"), ("a", "2"), ("c", "")]));
+        assert_eq!(parse_cookies(Some("b=1; a=\"2\"; b=3; =x; c")), pairs(&[("b", "1"), ("a", "2")]));
+        let get = |path: &str| make_request("GET", path, "", vec![], vec![]);
+        assert!(get("/p?x=1&y=2&x=3").field(QUERY_ALL).is_some());
+        assert!(get("/p?x=1&y=2").field(QUERY_ALL).is_none());
+    }
 }
