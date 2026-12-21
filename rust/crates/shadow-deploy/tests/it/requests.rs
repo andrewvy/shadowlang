@@ -88,6 +88,83 @@ async fn a_request_shows_what_it_brings_and_merges_exactly_that() {
 }
 
 #[tokio::test]
+async fn a_request_shows_tests_apart_and_marks_the_words_that_changed() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn total(a: Int, b: Int): Int { a + b }\ntest totalAdds { total(1, 2) == 3 }\n", "base", "human:ada").await;
+    cb.fork("main", "more").await.unwrap();
+    edit(
+        &mut cb,
+        "more",
+        "fn total(a: Int, b: Int): Int { a + b + 1 }\nfn fixture.pair(): Int { 4 }\ntest totalAdds { total(1, 2) == 4 }\ntest totalOfPair { total(fixture.pair(), 0) == 5 }\n",
+        "Add one",
+        "agent:claude",
+    )
+    .await;
+    requests::open(&mut cb, &opening("more", "Add one"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    let kinds: Vec<(&str, &str, bool)> = v.names.iter().map(|n| (n.name.as_str(), n.kind.as_str(), n.for_tests)).collect();
+    assert!(kinds.contains(&("total", "fn", false)), "{kinds:?}");
+    assert!(kinds.contains(&("totalAdds", "test", true)) && kinds.contains(&("totalOfPair", "test", true)), "{kinds:?}");
+    assert!(kinds.contains(&("fixture.pair", "fn", true)), "{kinds:?}");
+    // The rewritten line says which words changed, on both sides.
+    let total = v.names.iter().find(|n| n.name == "total").unwrap();
+    let changed = |op: &str| -> String {
+        let l = total.lines.iter().find(|l| l.op == op).unwrap();
+        l.parts.iter().filter(|p| p.changed).map(|p| p.text.as_str()).collect()
+    };
+    assert_eq!((changed("-"), changed("+")), (String::new(), "+ 1".to_string()));
+    // Tests that reach what it changes, and none for the tests themselves.
+    assert_eq!(total.tested_by, ["totalAdds", "totalOfPair"]);
+    assert!(v.names.iter().find(|n| n.name == "totalAdds").unwrap().tested_by.is_empty());
+    // Its type didn't change.
+    assert!(total.sig.is_empty() && total.effects_added.is_empty());
+    // The review screen lists tests after the code.
+    let screen = requests::review_text(&v);
+    let (code, tests) = screen.split_once("\nTests\n").expect(&screen);
+    assert!(code.contains("~ total") && code.contains("tested by totalAdds, totalOfPair") && !code.contains("~ totalAdds"), "{screen}");
+    assert!(tests.contains("~ totalAdds") && tests.contains("+ totalOfPair") && tests.contains("+ fixture.pair"), "{screen}");
+}
+
+#[tokio::test]
+async fn a_request_shows_renames_type_changes_and_new_effects() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn twice(n: Int): Int { n * 2 }\nfn show(): Int { twice(area(3)) }\n", "base", "human:ada").await;
+    cb.fork("main", "next").await.unwrap();
+    let rename =
+        EditRequest { author: "agent:claude".into(), intent: "Name it double".into(), renames: vec![("twice".into(), "double".into())], ..Default::default() };
+    cb.edit("next", &rename).await.unwrap();
+    edit(
+        &mut cb,
+        "next",
+        "fn area(w: Int, h: Int): Int / {Log} { Log.info(\"area\"); w * h }\nfn show(): Int / {Log} { double(area(3, 4)) }\n",
+        "Rectangles",
+        "agent:claude",
+    )
+    .await;
+    // A rename after its dependencies moved: the hash differs, the change says it was renamed.
+    let rename =
+        EditRequest { author: "agent:claude".into(), intent: "Name it display".into(), renames: vec![("show".into(), "display".into())], ..Default::default() };
+    cb.edit("next", &rename).await.unwrap();
+    requests::open(&mut cb, &opening("next", "Rectangles"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    let display = v.names.iter().find(|n| n.name == "display").unwrap();
+    assert_eq!(display.renamed_from.as_deref(), Some("show"));
+    assert_ne!(display.before, display.after);
+    assert!(!v.names.iter().any(|n| n.name == "show"));
+    let names: Vec<&str> = v.names.iter().map(|n| n.name.as_str()).collect();
+    // One entry for the rename, under its new name; the old name isn't listed as removed.
+    let double = v.names.iter().find(|n| n.name == "double").unwrap_or_else(|| panic!("{names:?}"));
+    assert_eq!(double.renamed_from.as_deref(), Some("twice"));
+    assert_eq!(double.before, double.after);
+    assert!(!names.contains(&"twice"), "{names:?}");
+    // A changed type shows as its own diff, and a new effect is named.
+    let area = v.names.iter().find(|n| n.name == "area").unwrap();
+    assert!(area.sig.iter().any(|l| l.op == "-") && area.sig.iter().any(|l| l.op == "+" && l.text.contains("Log")), "{:?}", area.sig);
+    assert_eq!(area.effects_added, ["Log"]);
+    assert!(area.effects_removed.is_empty() && area.tested_by.is_empty());
+}
+
+#[tokio::test]
 async fn revising_offers_the_branch_again_and_clears_marks() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base", "human:ada").await;

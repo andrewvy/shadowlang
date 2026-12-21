@@ -11,10 +11,10 @@ use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_term, lint_type};
-use shadow_lang::print::{Names, print_def, print_sig, print_type};
+use shadow_lang::print::{Names, print_def, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::typecheck::check_term;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One line of `shadow ls`.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -344,6 +344,67 @@ impl Codebase {
         let n = self.names(ns);
         let mut out: Vec<String> = terms.iter().chain(types.iter()).map(|h| n.term(h).or_else(|| n.type_(h)).unwrap_or_else(|| short_hash(h))).collect();
         out.sort();
+        Ok(out)
+    }
+
+    /// A function's type (`(a: Int) -> Int / {Db}`, generics first) and the effects it allows,
+    /// for a review to compare two versions of a name. None for types, tables and libraries.
+    pub async fn term_facts(&mut self, ns: &NsMap, name: &str) -> CbResult<Option<(String, Vec<String>)>> {
+        self.load_ns(ns).await?;
+        let Some(h) = ns.get(name).cloned() else { return Ok(None) };
+        self.preload([&h]).await?;
+        let d = self.def(&h);
+        let names = self.names(ns);
+        Ok(match &*d {
+            Def::Fn(t) | Def::Test(t) => {
+                let tps: Vec<String> =
+                    t.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect();
+                let effects = match &t.sig {
+                    shadow_core::ast::Type::Fn { eff, .. } => eff.iter().map(|x| print_effect(x, &tps, Some(&names))).collect(),
+                    _ => vec![],
+                };
+                Some((print_sig(t, &names), effects))
+            }
+            _ => None,
+        })
+    }
+
+    /// For each of these hashes, the tests of `ns` that reach it, directly or through what they
+    /// call (and the other members of a mutually recursive group), by name in order.
+    pub async fn tests_reaching(&mut self, ns: &NsMap, hashes: &HashSet<String>) -> CbResult<HashMap<String, Vec<String>>> {
+        self.load_ns(ns).await?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+        let mut comps: HashMap<&str, Vec<&String>> = HashMap::new();
+        for h in ns.values() {
+            if let Some(i) = h.rfind('.') {
+                comps.entry(&h[..i]).or_default().push(h);
+            }
+        }
+        let mut tests: Vec<(&String, &String)> = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(crate::Kind::Test)).collect();
+        tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(a.0, b.0));
+        for (name, h) in tests {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut todo = vec![h.clone()];
+            while let Some(x) = todo.pop() {
+                if !seen.insert(x.clone()) {
+                    continue;
+                }
+                if x != *h && hashes.contains(&x) {
+                    out.entry(x.clone()).or_default().push(name.clone());
+                }
+                if let Some(info) = self.info(&x) {
+                    todo.extend(info.deps.iter().filter(|d| !seen.contains(*d)).cloned());
+                }
+                if let Some(i) = x.rfind('.')
+                    && let Some(members) = comps.get(&x[..i])
+                {
+                    todo.extend(members.iter().filter(|m| !seen.contains(**m)).map(|m| (*m).clone()));
+                }
+            }
+        }
         Ok(out)
     }
 

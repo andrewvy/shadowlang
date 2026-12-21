@@ -31,6 +31,8 @@ use shadow_codebase::{Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_store::ObjectStore;
 use std::collections::HashSet;
 
+pub use crate::diff::{Line, Part, line_diff};
+
 /// Requests `list` returns at most, newest first.
 pub const MAX_LIST: usize = 200;
 /// Comments read per request.
@@ -40,8 +42,6 @@ pub const MAX_NAMES: usize = 200;
 /// Longest title and description, and comment.
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 20_000;
-/// Lines of a definition compared line by line; longer ones show as replaced.
-const MAX_DIFF_LINES: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,27 +131,36 @@ pub struct Opening {
 
 /// One name a request changes on its target.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NameChange {
     pub name: String,
+    /// The name it had, when the request only renames it (same hash under a new name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
     pub before: Option<String>,
     pub after: Option<String>,
-    /// Moved by the merge to follow what a change moved (a caller), not written by a change.
+    /// What it is: "fn", "test", "type", "table" or "lib" (of what it was, once removed).
+    pub kind: String,
+    /// A test, or a definition kept for tests (`for_tests`): shown apart from the code.
+    pub for_tests: bool,
+    /// Moved by the merge to follow what a change moved (a caller), not written by a change, or
+    /// written again with the same source: it reads the same and only uses new versions.
     pub derived: bool,
     /// The changes that wrote it.
     pub by: Vec<String>,
     /// The definition's source, line by line.
     pub lines: Vec<Line>,
-}
-
-/// One line of a definition's source: `op` " " kept, "-" removed, "+" added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Line {
-    pub op: String,
-    pub text: String,
-}
-
-fn line(op: &str, text: &str) -> Line {
-    Line { op: op.into(), text: text.into() }
+    /// Its type before and after, as a diff, when a function's type changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sig: Vec<Line>,
+    /// Effects its type allows now that it didn't (all of them for a new function), and
+    /// effects it no longer allows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_removed: Vec<String>,
+    /// The tests that reach it after the merge, by name (empty for tests, types and what is removed).
+    pub tested_by: Vec<String>,
 }
 
 /// A request as its page shows it.
@@ -685,19 +694,7 @@ pub fn review_text(v: &View) -> String {
     for c in &v.changes {
         t.push(format!("  {}  {}  {}", shadow_core::short_hash(&c.id), c.author, c.intent));
     }
-    t.push(String::new());
-    t.push("Names".into());
-    for n in &v.names {
-        let mark = match (&n.before, &n.after) {
-            (None, _) => "+",
-            (_, None) => "-",
-            _ => "~",
-        };
-        t.push(format!("  {mark} {}{}", n.name, if n.derived { "  (follows)" } else { "" }));
-        for l in n.lines.iter().filter(|l| l.op != " ") {
-            t.push(format!("      {} {}", l.op, l.text));
-        }
-    }
+    t.extend(names_text(v, "  "));
     if v.more_names > 0 {
         t.push(format!("  ... and {} more", v.more_names));
     }
@@ -706,6 +703,55 @@ pub fn review_text(v: &View) -> String {
         t.push(format!("Not mergeable yet: {b}"));
     }
     t.join("\n")
+}
+
+/// The names a request changes, as text: the code, then its tests (as the page shows them).
+/// Each name says whether it was renamed or only follows, then what its type, effects and tests
+/// say, then its removed and added lines; every line starts with `indent`.
+pub fn names_text(v: &View, indent: &str) -> Vec<String> {
+    let mut t = vec![];
+    for (title, tests) in [("Names", false), ("Tests", true)] {
+        let names: Vec<&NameChange> = v.names.iter().filter(|n| n.for_tests == tests).collect();
+        if names.is_empty() {
+            continue;
+        }
+        t.push(String::new());
+        t.push(title.into());
+        for n in names {
+            let mark = match (&n.before, &n.after) {
+                (None, _) => "+",
+                (_, None) => "-",
+                _ => "~",
+            };
+            let note = match (&n.renamed_from, n.derived) {
+                (Some(f), _) => format!("  (renamed from {f})"),
+                (None, true) => "  (follows)".into(),
+                _ => String::new(),
+            };
+            t.push(format!("{indent}{mark} {}{note}", n.name));
+            let more = format!("{indent}    ");
+            if let (Some(a), Some(b)) = (n.sig.iter().find(|l| l.op == "-"), n.sig.iter().find(|l| l.op == "+")) {
+                t.push(format!("{more}type: {} -> {}", a.text, b.text));
+            }
+            if !n.effects_added.is_empty() {
+                t.push(format!("{more}{}: {}", if n.before.is_some() { "now uses" } else { "uses" }, n.effects_added.join(", ")));
+            }
+            if !n.effects_removed.is_empty() {
+                t.push(format!("{more}no longer uses: {}", n.effects_removed.join(", ")));
+            }
+            if !n.derived && !n.for_tests && n.kind == "fn" && n.after.is_some() {
+                t.push(match n.tested_by.len() {
+                    0 => format!("{more}no test reaches it"),
+                    1..=3 => format!("{more}tested by {}", n.tested_by.join(", ")),
+                    k => format!("{more}tested by {k} tests"),
+                });
+            }
+            for l in n.lines.iter().filter(|l| l.op != " ") {
+                t.push(format!("{more}{} {}", l.op, l.text));
+            }
+        }
+    }
+    t
 }
 
 /// What an uncovered rule still needs, in words.
@@ -722,37 +768,24 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
     s
 }
 
-/// Lines of two texts, marked kept, removed or added (a longest common subsequence).
-pub fn line_diff(a: &str, b: &str) -> Vec<Line> {
-    let x: Vec<&str> = a.lines().collect();
-    let y: Vec<&str> = b.lines().collect();
-    if x.len() > MAX_DIFF_LINES || y.len() > MAX_DIFF_LINES {
-        return x.iter().map(|l| line("-", l)).chain(y.iter().map(|l| line("+", l))).collect();
+/// Name segments that mark a definition kept for tests (`board.fixture.issue`, `tests.seed`).
+const TEST_SEGMENTS: [&str; 7] = ["test", "tests", "testing", "fixture", "fixtures", "mock", "mocks"];
+
+/// Is a definition part of the tests rather than the code: a test, or named under a segment
+/// such as `fixture` or `tests` (a request's page shows these apart, as tests).
+pub fn for_tests(name: &str, kind: &str) -> bool {
+    kind == "test" || name.split('.').any(|s| TEST_SEGMENTS.iter().any(|t| s.eq_ignore_ascii_case(t)))
+}
+
+fn kind_name(k: Option<shadow_codebase::Kind>) -> &'static str {
+    use shadow_codebase::Kind;
+    match k {
+        Some(Kind::Test) => "test",
+        Some(Kind::Type) => "type",
+        Some(Kind::Table) => "table",
+        Some(Kind::Lib) => "lib",
+        Some(Kind::Fn | Kind::Impl) | None => "fn",
     }
-    let (n, m) = (x.len(), y.len());
-    let mut t = vec![vec![0u32; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            t[i][j] = if x[i] == y[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) };
-        }
-    }
-    let (mut i, mut j, mut out) = (0, 0, vec![]);
-    while i < n && j < m {
-        if x[i] == y[j] {
-            out.push(line(" ", x[i]));
-            i += 1;
-            j += 1;
-        } else if t[i + 1][j] >= t[i][j + 1] {
-            out.push(line("-", x[i]));
-            i += 1;
-        } else {
-            out.push(line("+", y[j]));
-            j += 1;
-        }
-    }
-    out.extend(x[i..].iter().map(|l| line("-", l)));
-    out.extend(y[j..].iter().map(|l| line("+", l)));
-    out
 }
 
 async fn source_of(cb: &mut Codebase, ns: &NsMap, name: &str) -> String {
@@ -769,19 +802,78 @@ async fn name_changes(cb: &mut Codebase, before: &NsMap, after: &NsMap, changes:
     let mut names: Vec<&String> = before.keys().chain(after.keys()).collect::<HashSet<_>>().into_iter().filter(|n| before.get(*n) != after.get(*n)).collect();
     // What the changes wrote first, then what followed them; by name within each.
     names.sort_by(|a, b| written.contains_key(*b).cmp(&written.contains_key(*a)).then_with(|| shadow_core::hash::utf16_cmp(a, b)));
+    // A name a change renamed (or that went away while another came with the same hash) shows
+    // as one entry, under its new name. Renames chain: a -> b, then b -> c is a -> c.
+    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for c in changes {
+        for m in &c.moves {
+            if let shadow_codebase::Move::Rename { from, to, .. } = m {
+                let first = renamed.remove(from).unwrap_or_else(|| from.clone());
+                renamed.insert(to.clone(), first);
+            }
+        }
+    }
+    renamed.retain(|to, from| !before.contains_key(to) && after.contains_key(to) && before.contains_key(from) && !after.contains_key(from));
+    let mut gone: std::collections::HashMap<&String, Vec<&String>> = std::collections::HashMap::new();
+    let taken: HashSet<String> = renamed.values().cloned().collect();
+    for n in names.iter().filter(|n| !after.contains_key(**n) && !taken.contains(**n)) {
+        if let Some(h) = before.get(*n) {
+            gone.entry(h).or_default().push(n);
+        }
+    }
+    let mut by_hash = vec![];
+    for n in names.iter().filter(|n| !before.contains_key(**n) && !renamed.contains_key(**n)) {
+        if let Some(old) = after.get(*n).and_then(|h| gone.get_mut(h)).and_then(|v| (!v.is_empty()).then(|| v.remove(0))) {
+            by_hash.push(((*n).clone(), old.clone()));
+        }
+    }
+    renamed.extend(by_hash);
+    let old_names: HashSet<&String> = renamed.values().collect();
+    names.retain(|n| !old_names.contains(n));
     let more = names.len().saturating_sub(MAX_NAMES);
+    let names: Vec<&String> = names.into_iter().take(MAX_NAMES).collect();
+    // Which tests reach what this request writes (functions only: a type is reached through them).
+    let targets: HashSet<String> = names
+        .iter()
+        .filter_map(|n| after.get(*n))
+        .filter(|h| matches!(cb.kind_of(h), Some(shadow_codebase::Kind::Fn | shadow_codebase::Kind::Impl) | None))
+        .cloned()
+        .collect();
+    let reaching = cb.tests_reaching(after, &targets).await.unwrap_or_default();
     let mut out = vec![];
-    for name in names.into_iter().take(MAX_NAMES) {
-        let (b, a) = (before.get(name).cloned(), after.get(name).cloned());
-        let old = if b.is_some() { source_of(cb, before, name).await } else { String::new() };
+    for name in names {
+        let from = renamed.get(name).cloned();
+        let old_name = from.as_ref().unwrap_or(name);
+        let (b, a) = (before.get(old_name).cloned(), after.get(name).cloned());
+        let old = if b.is_some() { source_of(cb, before, old_name).await } else { String::new() };
         let new = if a.is_some() { source_of(cb, after, name).await } else { String::new() };
+        let kind = kind_name(a.as_deref().or(b.as_deref()).and_then(|h| cb.kind_of(h)));
+        let was = if b.is_some() { cb.term_facts(before, old_name).await.ok().flatten() } else { None };
+        let is = if a.is_some() { cb.term_facts(after, name).await.ok().flatten() } else { None };
+        // Its type, when it changed (both versions are functions).
+        let sig = match (&was, &is) {
+            (Some((x, _)), Some((y, _))) if x != y => line_diff(x, y),
+            _ => vec![],
+        };
+        let effs = |f: &Option<(String, Vec<String>)>| f.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+        let (ew, ei) = (effs(&was), effs(&is));
+        let lines = line_diff(&old, &new);
+        let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && lines.iter().all(|l| l.op == " ");
+        let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
         out.push(NameChange {
             name: name.clone(),
+            renamed_from: from.clone(),
+            kind: kind.into(),
+            for_tests: for_tests(name, kind),
             before: b,
             after: a,
-            derived: !written.contains_key(name),
+            derived: !written.contains_key(name) || same,
             by: written.get(name).cloned().unwrap_or_default(),
-            lines: line_diff(&old, &new),
+            lines,
+            sig,
+            effects_added: ei.iter().filter(|e| !ew.contains(e)).cloned().collect(),
+            effects_removed: ew.iter().filter(|e| !ei.contains(e)).cloned().collect(),
+            tested_by,
         });
     }
     (out, more)
