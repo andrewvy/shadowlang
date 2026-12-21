@@ -129,6 +129,21 @@ new Function(...Object.keys(g), src)(...Object.values(g));
   await submit({ target: e, preventDefault() {}, submitter: null });
   assert.strictEqual(g.shown, "Saved. It still needs a signature from an enrolled human using a security key.");
   assert.strictEqual(g.went, undefined);
+
+  // live-then: a piece of a link is escaped; a link that is one {name} alone is the answer's own
+  // link, as it is, when it stays on this site.
+  const then = async (attr, body) => {
+    g.went = undefined; g.reloaded = false;
+    answers = [[200, body]];
+    await submit({ target: new HTMLFormElement({ live: "", action: "/v1/x", method: "post", "live-then": attr }, {}), preventDefault() {}, submitter: null });
+  };
+  await then("/issues/{id}", '{"id":"a/b c"}');
+  assert.strictEqual(g.went, "https://hub.test/issues/a%2Fb%20c");
+  await then("{next}", '{"next":"/acme/board/environments?env=live&join=j1"}');
+  assert.strictEqual(g.went, "https://hub.test/acme/board/environments?env=live&join=j1");
+  await then("{next}", '{"next":"https://evil.test/x"}');
+  assert.strictEqual(g.went, undefined);
+  assert.strictEqual(g.reloaded, true);
   g.location.hash = "";
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });
