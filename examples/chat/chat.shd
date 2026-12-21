@@ -1,0 +1,484 @@
+// Shadow chat: a live chat room. Rooms, names and messages are kept in typed tables, and every
+// open page updates the moment someone writes, with no JavaScript of its own: each page is a
+// live view (The Elm Architecture, run by the server) following its room's topic.
+//
+//   shadow edit chat.shd --intent "chat room"
+//   shadow env set dev --router chat.routes --grant Db,Events,Clock,Random,RateLimit,Log
+//   shadow promote && shadow serve
+//
+// Then open http://localhost:8080 in two browsers. README.md says how it is deployed.
+
+// ---------- data ----------
+
+/// One message, kept under a key that sorts by time.
+type ChatMessage = { room: Text, name: Text, text: Text, at: Int }
+
+/// What the front page lists: one row per room that has had a message.
+type ChatRoom = { name: Text, messages: Int, lastAt: Int, lastBy: Text }
+
+table chatMessages: Table<Text, ChatMessage>
+table chatRooms: Table<Text, ChatRoom>
+
+// A query plan for Table.query is plain JSON: a condition, an order and a limit. These records
+// write it, so the plan is typed here and checked against the table by the runtime.
+type PlanCond = { op: Text, path: List<Text>, value: Text }
+type PlanOrder = { path: List<Text>, desc: Bool }
+type RoomPlan = { cond: PlanCond, order: List<PlanOrder>, limit: Int }
+type AllPlan = { order: List<PlanOrder>, limit: Int }
+
+/// The newest 50 messages of a room, newest first.
+fn chat.recent(room: Text): List<TableRow<Text, ChatMessage>> / {Db} {
+  Table.query(chatMessages, Json.from(RoomPlan {
+    cond: PlanCond { op: "eq", path: ["room"], value: room },
+    order: [PlanOrder { path: ["at"], desc: true }],
+    limit: 50,
+  }))
+}
+
+/// The 30 rooms written in most recently.
+fn chat.rooms(): List<ChatRoom> / {Db} {
+  List.map(Table.query(chatRooms, Json.from(AllPlan { order: [PlanOrder { path: ["lastAt"], desc: true }], limit: 30 })),
+    fn(r: TableRow<Text, ChatRoom>) => r.value)
+}
+
+/// Keep a message and tell everyone in its room. Answers why not, when it can't.
+fn chat.post(room: Text, name: Text, raw: Text): Result<Unit, Text> / {Db, Events, Clock, Random} {
+  let text = Text.trim(raw);
+  if text == "" {
+    Err("")
+  } else if Text.length(text) > 500 {
+    Err("Messages are at most 500 characters.")
+  } else {
+    let at = Clock.now();
+    let key = chat.pad(at) ++ "-" ++ Int.toText(Random.int(1000000));
+    Table.put(chatMessages, key, ChatMessage { room: room, name: name, text: text, at: at });
+    Table.update(chatRooms, room, fn(r: Option<ChatRoom>) => match r {
+      Some(x) => Some(ChatRoom { messages: x.messages + 1, lastAt: at, lastBy: name, ..x }),
+      None => Some(ChatRoom { name: room, messages: 1, lastAt: at, lastBy: name }),
+    });
+    Events.publish("chat." ++ room, key);
+    Events.publish("rooms", room);
+    Ok(())
+  }
+}
+
+// ---------- names, rooms and times ----------
+
+/// A room name as it goes in a link: lower case letters, digits and dashes, at most 24.
+fn chat.roomName(raw: Text): Text {
+  let dashed = Text.join(Text.split(Text.lower(Text.trim(raw)), " "), "-");
+  let kept = Text.join(List.filter(Text.chars(dashed), fn(c: Text) => Text.contains("abcdefghijklmnopqrstuvwxyz0123456789-", c)), "");
+  let short = Text.substring(kept, 0, 24);
+  if short == "" { "lobby" } else { short }
+}
+
+/// A display name: trimmed, at most 24 characters, never empty.
+fn chat.displayName(raw: Text): Option<Text> {
+  let t = Text.trim(Text.substring(Text.trim(raw), 0, 24));
+  if t == "" { None } else { Some(t) }
+}
+
+fn chat.pad(n: Int): Text {
+  let t = Int.toText(n);
+  Text.substring("0000000000000000", 0, 16 - Text.length(t)) ++ t
+}
+
+fn chat.two(n: Int): Text {
+  if n < 10 { "0" ++ Int.toText(n) } else { Int.toText(n) }
+}
+
+/// "14:05", in UTC.
+fn chat.clock(at: Int): Text {
+  let mins = (at / 60000) % 1440;
+  chat.two(mins / 60) ++ ":" ++ chat.two(mins % 60)
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+fn chat.ago(now: Int, at: Int): Text {
+  let s = (now - at) / 1000;
+  if s < 60 {
+    "just now"
+  } else if s < 3600 {
+    Int.toText(s / 60) ++ " min ago"
+  } else if s < 86400 {
+    Int.toText(s / 3600) ++ " h ago"
+  } else if s < 172800 {
+    "yesterday"
+  } else {
+    Int.toText(s / 86400) ++ " days ago"
+  }
+}
+
+/// A colour for a name, the same everywhere it shows.
+fn chat.hue(name: Text): Int {
+  List.fold(Text.codePoints(name), 7, fn(acc: Int, c: Int) => (acc * 31 + c) % 360)
+}
+
+fn chat.avatar(name: Text): Html {
+  <span class="avatar" style={"background: hsl(" ++ Int.toText(chat.hue(name)) ++ " 55% 45%)"}>{Text.upper(Text.substring(name, 0, 1))}</span>
+}
+
+// ---------- a room: the live view ----------
+
+/// Who has been seen in the room lately.
+type Seen = { name: Text, at: Int }
+
+type RoomModel = {
+  room: Text,
+  name: Text,
+  messages: List<TableRow<Text, ChatMessage>>,
+  draft: Text,
+  problem: Text,
+  here: List<Seen>,
+  now: Int,
+}
+
+/// What the message box sends.
+type Draft = { text: Text }
+
+type RoomMsg = Typed(Text) | Sent(Draft) | Arrived(Text) | Beat | Present(Text)
+
+fn chat.roomInit(room: Text, name: Text): RoomModel / {Db, Clock, Events} {
+  let now = Clock.now();
+  Events.publish("here." ++ room, name);
+  RoomModel { room: room, name: name, messages: chat.recent(room), draft: "", problem: "", here: [Seen { name: name, at: now }], now: now }
+}
+
+/// Someone was seen: add or refresh them, and forget whoever hasn't been seen for 25 seconds.
+fn chat.seen(here: List<Seen>, name: Text, now: Int): List<Seen> {
+  let others = List.filter(here, fn(s: Seen) => s.name != name && now - s.at < 25000);
+  List.sort(List.append(others, Seen { name: name, at: now }))
+}
+
+fn chat.roomUpdate(ip: Text, m: RoomModel, msg: RoomMsg): RoomModel / {Db, Events, Clock, Random, RateLimit} {
+  match msg {
+    Typed(t) => RoomModel { draft: t, ..m },
+    Sent(d) => if RateLimit.take("send:" ++ ip, 30, 8) > 0 {
+      RoomModel { draft: d.text, problem: "Slow down a little: a few messages a second at most.", ..m }
+    } else {
+      match chat.post(m.room, m.name, d.text) {
+        Ok(_) => RoomModel { draft: "", problem: "", messages: chat.recent(m.room), now: Clock.now(), ..m },
+        Err(why) => RoomModel { draft: d.text, problem: why, ..m },
+      }
+    },
+    Arrived(_) => RoomModel { messages: chat.recent(m.room), now: Clock.now(), ..m },
+    Beat => {
+      let now = Clock.now();
+      Events.publish("here." ++ m.room, m.name);
+      RoomModel { here: chat.seen(m.here, m.name, now), now: now, ..m }
+    },
+    Present(who) => RoomModel { here: chat.seen(m.here, who, Clock.now()), ..m },
+  }
+}
+
+fn chat.roomSubs(m: RoomModel): List<Sub<RoomMsg>> {
+  [Sub.topic("chat." ++ m.room, Arrived), Sub.topic("here." ++ m.room, Present), Sub.every(10000, Beat)]
+}
+
+/// A message and whether it carries on from the one before it (same person, within 5 minutes),
+/// in which case it shows without the name and picture again.
+type Shown = { row: TableRow<Text, ChatMessage>, more: Bool }
+type Grouping = { shown: List<Shown>, lastName: Text, lastAt: Int }
+
+/// Newest first in, newest first out: grouped from the oldest.
+fn chat.group(rows: List<TableRow<Text, ChatMessage>>): List<Shown> {
+  let g = List.fold(List.reverse(rows), Grouping { shown: [], lastName: "", lastAt: 0 }, fn(acc: Grouping, r: TableRow<Text, ChatMessage>) => Grouping {
+    shown: List.append(acc.shown, Shown { row: r, more: r.value.name == acc.lastName && r.value.at - acc.lastAt < 300000 }),
+    lastName: r.value.name,
+    lastAt: r.value.at,
+  });
+  List.reverse(g.shown)
+}
+
+fn chat.line(me: Text, s: Shown): Html<RoomMsg> {
+  let x = s.row.value;
+  let mine = if x.name == me { " mine" } else { "" };
+  if s.more {
+    <div key={s.row.key} class={"msg more" ++ mine}>
+      <span class="gap" title={chat.clock(x.at) ++ " UTC"}></span>
+      <div class="text">{x.text}</div>
+    </div>
+  } else {
+    <div key={s.row.key} class={"msg" ++ mine}>
+      {chat.avatar(x.name)}
+      <div class="said">
+        <div><span class="who">{x.name}</span><span class="when" title="UTC">{chat.clock(x.at)}</span></div>
+        <div class="text">{x.text}</div>
+      </div>
+    </div>
+  }
+}
+
+fn chat.roomView(m: RoomModel): Html<RoomMsg> {
+  let names = Text.join(List.map(m.here, fn(s: Seen) => s.name), ", ");
+  let count = List.length(m.here);
+  <div class="app">
+    {chat.style()}
+    <header class="top">
+      <a class="brand" href="/">Shadow chat</a>
+      <span class="room"># {m.room}</span>
+      <span class="here" title={names}><span class="dot"></span>{count} {if count == 1 { "person" } else { "people" }} here</span>
+    </header>
+    <main class="log" aria-live="polite">
+      {List.map(chat.group(m.messages), fn(s: Shown) => chat.line(m.name, s))}
+      {if List.isEmpty(m.messages) { <p class="empty">No messages in #{m.room} yet. Say hello!</p> } else { <></> }}
+    </main>
+    <form class="compose" on:submit={Sent}>
+      <input name="text" value={m.draft} on:input={Typed} placeholder={"Message #" ++ m.room} autocomplete="off" maxlength="500" autofocus />
+      <button>Send</button>
+    </form>
+    <footer class="foot">
+      {if m.problem == "" { <></> } else { <span class="problem">{m.problem}</span> }}
+      <span>You are <strong>{m.name}</strong> · <a href={"/name?room=" ++ m.room}>change name</a></span>
+      <span class="muted">Messages are public and kept for a week.</span>
+    </footer>
+  </div>
+}
+
+/// GET /r/:room: the room as a live view, or the name form first.
+fn chat.room(req: Request): Response / {Db, Events, Clock, Random, RateLimit} {
+  let room = chat.roomName(Option.withDefault(Request.param(req, "room"), "lobby"));
+  if Request.param(req, "room") != Some(room) {
+    Response.redirect("/r/" ++ room)
+  } else {
+    match Option.andThen(Request.cookie(req, "chatName"), chat.displayName) {
+      None => Response.html(200, chat.namePageFor(room, "")),
+      Some(name) => {
+        let ip = Request.clientIp(req);
+        Live.appWith("#" ++ room ++ " · Shadow chat",
+          fn() => chat.roomInit(room, name),
+          fn(m: RoomModel, msg: RoomMsg) => chat.roomUpdate(ip, m, msg),
+          chat.roomView,
+          chat.roomSubs)
+      },
+    }
+  }
+}
+
+// ---------- the front page: rooms, live too ----------
+
+type HomeModel = { name: Option<Text>, rooms: List<ChatRoom>, now: Int }
+type HomeMsg = RoomsChanged(Text) | Tick
+
+fn chat.homeUpdate(m: HomeModel, msg: HomeMsg): HomeModel / {Db, Clock} {
+  match msg {
+    RoomsChanged(_) => HomeModel { rooms: chat.rooms(), now: Clock.now(), ..m },
+    Tick => HomeModel { now: Clock.now(), ..m },
+  }
+}
+
+fn chat.homeSubs(_m: HomeModel): List<Sub<HomeMsg>> {
+  [Sub.topic("rooms", RoomsChanged), Sub.every(30000, Tick)]
+}
+
+fn chat.roomRow(now: Int, r: ChatRoom): Html {
+  <a key={r.name} class="roomrow" href={"/r/" ++ r.name}>
+    <span class="rname"># {r.name}</span>
+    <span class="muted">{r.messages} {if r.messages == 1 { "message" } else { "messages" }} · last from {r.lastBy}, {chat.ago(now, r.lastAt)}</span>
+  </a>
+}
+
+fn chat.homeView(m: HomeModel): Html<HomeMsg> {
+  <div class="page">
+    {chat.style()}
+    <h1>Shadow chat</h1>
+    <p class="lead">A live chat room written in <a href="https://github.com/andrewvy/shadowlang">Shadowlang</a>, a few hundred lines and no JavaScript of its own. Every page here is a live view: the server keeps its state and sends only what changes.</p>
+    <p>{match m.name {
+      Some(n) => <>You are <strong>{n}</strong> · <a href="/name">change name</a></>,
+      None => <>Pick a name when you open a room.</>,
+    }}</p>
+    <form class="open" method="get" action="/go">
+      <input name="room" placeholder="Room name, like lobby or rust" maxlength="24" required />
+      <button>Open room</button>
+    </form>
+    <h2>Rooms</h2>
+    <div class="rooms">
+      {if List.isEmpty(m.rooms) { <a class="roomrow" href="/r/lobby"><span class="rname"># lobby</span><span class="muted">No messages yet: be the first</span></a> } else { <></> }}
+      {List.map(m.rooms, fn(r: ChatRoom) => chat.roomRow(m.now, r))}
+    </div>
+    <p class="muted small">Messages are public and kept for a week. <a href="https://github.com/andrewvy/shadowlang/tree/main/examples/chat">Source</a></p>
+  </div>
+}
+
+/// GET /
+fn chat.home(req: Request): Response / {Db, Clock} {
+  let name = Option.andThen(Request.cookie(req, "chatName"), chat.displayName);
+  Live.appWith("Shadow chat",
+    fn() => HomeModel { name: name, rooms: chat.rooms(), now: Clock.now() },
+    chat.homeUpdate,
+    chat.homeView,
+    chat.homeSubs)
+}
+
+// ---------- names: a plain form and a cookie ----------
+
+fn chat.namePageFor(room: Text, current: Text): Html {
+  Html.page("Pick a name · Shadow chat", <div class="page narrow">
+    {chat.style()}
+    <h1>Pick a name</h1>
+    <p class="lead">{if room == "" { "It shows next to everything you write." } else { "You are joining #" ++ room ++ ". Your name shows next to everything you write." }}</p>
+    <form class="open" method="post" action="/join">
+      <input type="hidden" name="room" value={room} />
+      <input name="name" value={current} placeholder="Your name" maxlength="24" required autofocus />
+      <button>{if room == "" { "Save" } else { "Join" }}</button>
+    </form>
+    <p class="muted small"><a href="/">All rooms</a></p>
+  </div>)
+}
+
+/// GET /name?room=..
+fn chat.namePage(req: Request): Response {
+  let room = match Request.query(req, "room") { Some(r) => chat.roomName(r), None => "" };
+  let current = Option.withDefault(Option.andThen(Request.cookie(req, "chatName"), chat.displayName), "");
+  Response.html(200, chat.namePageFor(room, current))
+}
+
+/// POST /join: keep the name in a cookie for a year, then go to the room.
+fn chat.join(req: Request): Response {
+  let back = match Request.form(req, "room") {
+    Some(r) => if Text.trim(r) == "" { "/" } else { "/r/" ++ chat.roomName(r) },
+    None => "/",
+  };
+  match Option.andThen(Request.form(req, "name"), chat.displayName) {
+    Some(name) => Response.withCookieFor(Response.redirect(back), "chatName", name, 31536000),
+    None => Response.redirect(back),
+  }
+}
+
+/// GET /go?room=..: the front page's "open room" form.
+fn chat.go(req: Request): Response {
+  Response.redirect("/r/" ++ chat.roomName(Option.withDefault(Request.query(req, "room"), "lobby")))
+}
+
+fn chat.routes(): Router {
+  Router.routes([
+    Route.get("/", chat.home),
+    Route.get("/r/:room", chat.room),
+    Route.get("/go", chat.go),
+    Route.get("/name", chat.namePage),
+    Route.post("/join", chat.join),
+  ])
+}
+
+// ---------- housekeeping: a schedule ----------
+
+type IntCond = { op: Text, path: List<Text>, value: Int }
+type PrunePlan = { cond: IntCond, limit: Int }
+
+/// Delete messages older than a week, a thousand at a time (a schedule runs it hourly).
+fn chat.prune(): Unit / {Db, Clock, Log} {
+  let cutoff = Clock.now() - 7 * 86400000;
+  let old = Table.query(chatMessages, Json.from(PrunePlan { cond: IntCond { op: "lt", path: ["at"], value: cutoff }, limit: 1000 }));
+  List.fold(old, (), fn(_done: Unit, r: TableRow<Text, ChatMessage>) => Table.delete(chatMessages, r.key));
+  Log.info("pruned " ++ Int.toText(List.length(old)) ++ " old message(s)")
+}
+
+// ---------- the stylesheet ----------
+
+fn chat.style(): Html {
+  <style>{Text.join([
+    ":root { color-scheme: light; --ink: #18181b; --text: #3f3f46; --muted: #6b6b76; --line: #e7e7ea; --band: #f7f7f8; --accent: #4f46e5; --accent-ink: #fff; --mine: #eef2ff; }",
+    "* { box-sizing: border-box; }",
+    "html, body { height: 100%; }",
+    "body { margin: 0; max-width: none; padding: 0; font: 15px/1.45 system-ui, -apple-system, \"Segoe UI\", Roboto, sans-serif; color: var(--ink); background: var(--band); }",
+    "a { color: var(--accent); text-decoration: none; }",
+    "a:hover { text-decoration: underline; }",
+    "h1 { font-size: 28px; margin: 0 0 8px; }",
+    "h2 { font-size: 15px; margin: 28px 0 8px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }",
+    ".muted { color: var(--muted); }",
+    ".small { font-size: 13px; }",
+    ".lead { color: var(--text); margin: 0 0 16px; }",
+    "input { font: inherit; padding: 10px 12px; border: 1px solid #d4d4d8; border-radius: 10px; background: #fff; min-width: 0; }",
+    "input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }",
+    "button { font: inherit; font-weight: 600; padding: 10px 18px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-ink); cursor: pointer; }",
+    "button:hover { filter: brightness(1.08); }",
+    ".page { max-width: 640px; margin: 0 auto; padding: 48px 20px; }",
+    ".page.narrow { max-width: 440px; }",
+    ".open { display: flex; gap: 8px; }",
+    ".open input:not([type=hidden]) { flex: 1; }",
+    ".rooms { display: flex; flex-direction: column; background: #fff; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }",
+    ".roomrow { display: flex; flex-direction: column; padding: 12px 16px; border-top: 1px solid var(--line); color: var(--ink); }",
+    ".roomrow:first-child { border-top: 0; }",
+    ".roomrow:hover { background: var(--band); text-decoration: none; }",
+    ".rname { font-weight: 600; }",
+    ".roomrow .muted { font-size: 13px; }",
+    ".app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; max-width: 860px; margin: 0 auto; background: #fff; border-left: 1px solid var(--line); border-right: 1px solid var(--line); }",
+    ".top { display: flex; align-items: center; gap: 14px; padding: 12px 18px; border-bottom: 1px solid var(--line); }",
+    ".brand { font-weight: 700; color: var(--ink); }",
+    ".room { font-weight: 600; color: var(--text); }",
+    ".here { margin-left: auto; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; cursor: default; }",
+    ".dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; }",
+    ".log { flex: 1; overflow-y: auto; display: flex; flex-direction: column-reverse; padding: 12px 18px; gap: 2px; }",
+    ".empty { margin: auto; color: var(--muted); }",
+    ".msg { display: flex; gap: 10px; padding: 6px 8px; border-radius: 10px; }",
+    ".msg.mine { background: var(--mine); }",
+    ".msg.more { padding-top: 0; margin-top: -4px; }",
+    ".msg.mine + .msg.mine.more, .msg.mine.more { border-top-left-radius: 0; border-top-right-radius: 0; }",
+    ".gap { width: 34px; flex: none; }",
+    ".avatar { width: 34px; height: 34px; border-radius: 9px; color: #fff; display: grid; place-items: center; font-weight: 700; flex: none; }",
+    ".said { min-width: 0; }",
+    ".who { font-weight: 600; }",
+    ".when { color: var(--muted); font-size: 12px; margin-left: 8px; }",
+    ".text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }",
+    ".compose { display: flex; gap: 8px; padding: 12px 18px 6px; border-top: 1px solid var(--line); }",
+    ".compose input { flex: 1; }",
+    ".foot { display: flex; flex-wrap: wrap; gap: 6px 16px; padding: 4px 18px 12px; font-size: 13px; color: var(--text); }",
+    ".foot .muted { margin-left: auto; }",
+    ".problem { color: #b42318; font-weight: 600; width: 100%; }",
+  ], "\n")}</style>
+}
+
+// ---------- tests ----------
+
+test roomNamesAreTidy {
+  chat.roomName("  Rust Lang! ") == "rust-lang" && chat.roomName("???") == "lobby" && chat.roomName("abcdefghijklmnopqrstuvwxyz") == "abcdefghijklmnopqrstuvwx"
+}
+
+test namesAreTrimmed {
+  chat.displayName("  ada  ") == Some("ada") && chat.displayName("   ") == None
+}
+
+test clockShowsUtcTime {
+  chat.clock(0) == "00:00" && chat.clock(50700000) == "14:05" && chat.pad(42) == "0000000000000042"
+}
+
+test postingKeepsTheMessageAndTheRoom {
+  let first = chat.post("lobby", "ada", "  hello  ");
+  let empty = chat.post("lobby", "ada", "   ");
+  let _ = chat.post("lobby", "bob", "hi ada");
+  let _ = chat.post("rust", "bob", "elsewhere");
+  let lobby = chat.recent("lobby");
+  first == Ok(()) && empty == Err("") && List.length(lobby) == 2
+    && List.map(chat.rooms(), fn(r: ChatRoom) => r.name) != []
+    && Option.map(Table.get(chatRooms, "lobby"), fn(r: ChatRoom) => r.messages) == Some(2)
+}
+
+test sendingClearsTheBox {
+  let m = chat.roomUpdate("", chat.roomInit("lobby", "ada"), Typed("hey"));
+  let after = chat.roomUpdate("", m, Sent(Draft { text: "hey" }));
+  m.draft == "hey" && after.draft == "" && List.length(after.messages) == 1
+}
+
+test presenceForgetsTheQuiet {
+  let here = chat.seen(chat.seen([], "ada", 0), "bob", 20000);
+  let later = chat.seen(here, "cy", 30000);
+  List.length(here) == 2 && List.map(later, fn(s: Seen) => s.name) == ["bob", "cy"]
+}
+
+test followOnMessagesAreGrouped {
+  let row = fn(k: Text, n: Text, at: Int) => TableRow { key: k, value: ChatMessage { room: "lobby", name: n, text: k, at: at } };
+  let shown = chat.group([row("4", "ada", 900000), row("3", "ada", 2000), row("2", "ada", 1000), row("1", "bob", 0)]);
+  List.map(shown, fn(s: Shown) => s.more) == [false, true, false, false]
+}
+
+test theRoomShowsItsMessages {
+  let _ = chat.post("lobby", "ada", "<b>hi</b>");
+  let page = Html.render(chat.roomView(chat.roomInit("lobby", "bob")));
+  Text.contains(page, "&lt;b&gt;hi&lt;/b&gt;") && Text.contains(page, "# lobby")
+}
+
+test joiningSetsTheNameCookie {
+  let req = Request.withHeader(Request.new("POST", "/join", "name=ada&room=Rust"), "content-type", "application/x-www-form-urlencoded");
+  let res = chat.join(req);
+  Response.status(res) == 302 && Response.header(res, "location") == Some("/r/rust") && Option.isSome(Response.header(res, "set-cookie"))
+}
