@@ -277,6 +277,33 @@ async fn every_machine_needs_the_same_master_key() {
     proxy.close().await;
 }
 
+/// A machine that is stopping has given its leases up. A request still on its way to it must not
+/// make it take one back: the next machine would wait for the lease to run out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopping_machine_never_takes_a_project_back() {
+    let bucket = Arc::new(MemoryStore::new());
+    let proxy = fly_proxy().await;
+    let key = vec![8u8; 32];
+    let dir = Shared::default();
+    let a = machine("m_a", bucket.clone(), &proxy, key.clone(), &dir).await.unwrap();
+    let (_, tok) = a.project("acme/app", "free").await;
+    let info = |id: &str| format!("http://127.0.0.1:{}/p/acme/app/v1/info", proxy.machines.lock().unwrap()[id]);
+    assert_eq!(get(&info("m_a"), Some(&tok)).await.status, 200);
+
+    a.host.close().await;
+    let late = get(&info("m_a"), Some(&tok)).await;
+    assert_eq!(late.status, 503, "{}", late.text);
+    assert_eq!(late.header("retry-after").as_deref(), Some("1"));
+    assert_eq!(late.header("fly-replay"), None);
+
+    let b = machine("m_b", bucket.clone(), &proxy, key, &dir).await.unwrap();
+    let next = get(&info("m_b"), Some(&tok)).await;
+    assert_eq!(next.status, 200, "{}", next.text);
+    a.close().await;
+    b.close().await;
+    proxy.close().await;
+}
+
 /// The Hub's machine is destroyed and another takes over (a deploy that recreates it). A server
 /// that followed the Hub through the first one must follow it through the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
