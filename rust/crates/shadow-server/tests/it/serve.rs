@@ -21,13 +21,18 @@ fn mask(s: &str) -> String {
     let s = Regex::new(r#""created":\d+"#).unwrap().replace_all(s, r#""created":0"#).to_string();
     // Intentional change since the corpus: the live script runs the passkey ceremony
     // (live-passkey) and honours live-done, so pages inline a different script.
-    Regex::new(r"(?s)<script>.*?</script>").unwrap().replace_all(&s, "<script>live.js</script>").to_string()
+    let s = Regex::new(r"(?s)<script>.*?</script>").unwrap().replace_all(&s, "<script>live.js</script>").to_string();
+    // Intentional change since the corpus: pages carry speculation rules (`live-prefetch`).
+    s.replace(&format!("<script type=\"speculationrules\">{}</script>", shadow_runtime::html::PREFETCH_RULES), "")
 }
 
 /// The CSP names the live script by its hash; the Rust one is checked against csp() instead.
+/// Since the corpus it also names the speculation rules by theirs (an intentional change).
 fn mask_csp(v: &mut Value) {
     if let Some(c) = v.get_mut("content-security-policy") {
-        let masked = Regex::new(r"sha256-[A-Za-z0-9+/=]+").unwrap().replace_all(c.as_str().unwrap(), "sha256-live.js").to_string();
+        let hash = r"'sha256-[A-Za-z0-9+/=]+'";
+        let once = Regex::new(&format!("{hash}( {hash})*")).unwrap().replace_all(c.as_str().unwrap(), "'sha256-live.js'").to_string();
+        let masked = Regex::new(r"sha256-[A-Za-z0-9+/=]+").unwrap().replace_all(&once, "sha256-live.js").to_string();
         *c = Value::String(masked);
     }
 }
