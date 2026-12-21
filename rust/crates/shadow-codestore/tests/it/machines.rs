@@ -323,7 +323,7 @@ async fn a_server_follows_its_environment_after_the_hubs_machine_is_replaced() {
 
     let s: Arc<dyn ObjectStore> = Arc::new(HttpStore::new(&url, Some(tok), true).unwrap());
     let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
-    envs.rollback("live", "agent:a", None).await.unwrap();
+    envs.rollback("live", None, "agent:a", None).await.unwrap();
     let mut said = String::new();
     for _ in 0..100 {
         said = get(&page, None).await.text;

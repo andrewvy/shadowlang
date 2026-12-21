@@ -89,6 +89,11 @@ pub struct EnvRecord {
     /// Kept only once some version had settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_settings_history: Option<Vec<Option<RouteSettingsMap>>>,
+    /// Versions this environment was rolled back from, the one left last at the end, so it can go
+    /// forward to them again (`Environments::forward_version`). Left out when there are none, so such
+    /// records hash as they did before this was kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolled_back: Vec<String>,
     pub signer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
@@ -693,6 +698,31 @@ pub fn align_history<T: Clone>(n: usize, h: Option<&Vec<Option<T>>>) -> Vec<Opti
     let eh: Vec<Option<T>> = h[h.len().saturating_sub(n)..].to_vec();
     let mut out: Vec<Option<T>> = std::iter::repeat_n(None, n - eh.len()).collect();
     out.extend(eh);
+    out
+}
+
+/// The place in `list` (versions, oldest first) of the one `to` names: a whole hash, or a short
+/// one as commands print it (`#e99a7e9e2d`). A version there twice is the later one.
+pub fn find_version(list: &[String], to: &str) -> Result<Option<usize>, String> {
+    let short = to.trim_start_matches('#');
+    let names = |h: &String| h == to || (short.len() >= 4 && shadow_core::hash::split_hash(h).is_some_and(|(_, hex)| hex.starts_with(short)));
+    let found: Vec<usize> = (0..list.len()).filter(|i| names(&list[*i])).collect();
+    match found.last() {
+        Some(last) if found.iter().any(|i| list[*i] != list[*last]) => Err(format!("{to} names more than one version; give more of its hash")),
+        last => Ok(last.copied()),
+    }
+}
+
+/// `list` (versions rolled back from) after an environment leaves `left`, oldest first, for `now`.
+pub fn left_versions(list: &[String], left: &[String], now: &str) -> Vec<String> {
+    let mut out: Vec<String> = list.iter().filter(|h| !left.contains(h)).cloned().collect();
+    for (i, h) in left.iter().enumerate() {
+        if !left[i + 1..].contains(h) {
+            out.push(h.clone());
+        }
+    }
+    out.retain(|h| h != now);
+    out.drain(..out.len().saturating_sub(10));
     out
 }
 

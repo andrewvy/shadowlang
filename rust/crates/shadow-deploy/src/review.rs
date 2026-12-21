@@ -119,7 +119,7 @@ pub fn format_review(r: &Review) -> String {
         out.push(String::new());
     }
     if q.kind == "rollback" {
-        out.push("Rolls back to the version served before. Nothing is rebuilt.\n".into());
+        out.push("Rolls back to a version served before. Nothing is rebuilt.\n".into());
     }
     let why = q.needs.reasons.join("; ");
     out.push(format!("Why it is needed: {}", if why.is_empty() { "policy" } else { &why }));

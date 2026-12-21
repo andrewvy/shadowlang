@@ -756,7 +756,8 @@ impl ProjectService {
             }
             static ENV_OP: OnceLock<Regex> = OnceLock::new();
             if method == "POST"
-                && let Some(m) = re(&ENV_OP, r"^/v1/envs/([A-Za-z0-9_.-]+)/(create|configure|promote|rollback|finish|rehash|gc|delete)$").captures(p)
+                && let Some(m) =
+                    re(&ENV_OP, r"^/v1/envs/([A-Za-z0-9_.-]+)/(create|configure|promote|rollback|rollback-to|finish|rehash|gc|delete)$").captures(p)
             {
                 let (env, op) = (m[1].to_string(), m[2].to_string());
                 let body = read_body(req).await?;
@@ -999,8 +1000,12 @@ impl ProjectService {
             let rec = envs.finish(env, id, &signer, Some(&who)).await?;
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
-        if op == "rollback" {
-            let rec = envs.rollback(env, &signer, Some(&who)).await?;
+        if op == "rollback" || op == "rollback-to" {
+            let to = b.get("to").and_then(Value::as_str);
+            if to.is_none() && op == "rollback-to" {
+                return Err(err("usage", "rollback-to needs to: the version to go back to"));
+            }
+            let rec = envs.rollback(env, to, &signer, Some(&who)).await?;
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
 

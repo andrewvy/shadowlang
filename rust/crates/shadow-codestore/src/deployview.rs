@@ -6,7 +6,7 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}]}]}`; a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns]}]}`; a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}` |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
@@ -198,6 +198,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "routes": routes,
             "schedules": schedules,
             "history": history,
+            "rolledBack": rec.rolled_back.iter().rev().collect::<Vec<_>>(),
         }));
     }
     Ok(json!({ "envs": out }))
@@ -444,7 +445,7 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         m.insert("approvedBy".into(), json!(approved_by(&given)));
         m.insert("approvals".into(), json!(given));
         if closed {
-            let done = r.ns.as_ref().is_some_and(|ns| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns));
+            let done = r.ns.as_ref().is_some_and(|ns| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns) || cur.rolled_back.contains(ns));
             m.insert("outcome".into(), json!(if done { "done" } else { "closed" }));
         }
         out.push(Value::Object(m));

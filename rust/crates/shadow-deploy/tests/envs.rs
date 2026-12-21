@@ -193,7 +193,7 @@ async fn relaxed_changes_written_by_rust_read_back() {
     let p = envs.promote("dev", &ns, "agent:rust", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.message()));
     assert_eq!(p.record.prev.as_deref(), Some(before.as_str()));
     assert_eq!(p.record.seq, dev.seq + 1);
-    let r = envs.rollback("dev", "agent:rust", None).await.unwrap_or_else(|e| panic!("{}", e.message()));
+    let r = envs.rollback("dev", None, "agent:rust", None).await.unwrap_or_else(|e| panic!("{}", e.message()));
     assert_eq!(r.ns, dev.ns);
     let c2 = envs.configure("dev", None, Some(vec!["Db".into(), "Log".into()]), None, "agent:rust", None).await.unwrap();
     assert_eq!(c2.config.grants, vec!["Db", "Log"]);

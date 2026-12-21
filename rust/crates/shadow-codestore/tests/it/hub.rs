@@ -313,7 +313,7 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
     let ns2 = envs.cb.ns_hash_of("main").await.unwrap();
     envs.promote("prod", &ns2, "agent:a", PromoteOptions::default()).await.unwrap();
     counting.calls.lock().unwrap().clear();
-    let back = envs.rollback("prod", "agent:a", None).await.unwrap();
+    let back = envs.rollback("prod", None, "agent:a", None).await.unwrap();
     assert_eq!(*counting.calls.lock().unwrap(), vec!["rollback prod".to_string()]);
     assert_eq!(back.ns.as_deref(), Some(ns1.as_str()));
     // The token decides who signs: a client cannot claim to be someone else.

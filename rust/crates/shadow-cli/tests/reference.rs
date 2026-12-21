@@ -246,6 +246,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // searches listed their builtins, and lists of effects named them.
     // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
     let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
+    let rolled_back = Regex::new(r"\n  rolled back from: [^\n]*").unwrap();
     let finish = Regex::new(r"Finish with: shadow env finish [A-Za-z0-9_.-]+ req_[0-9a-f]+").unwrap();
     let mut fix = |s: &str| -> String {
         let s = s.replace(&w, "<work>");
@@ -291,6 +292,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         // Branch rules came after it: a new trust root asks for a person's approval before an
         // agent's changes land on main, and describing the root says so.
         let s = s.replace("  branch main: 1 human(s) approve an agent's changes\n", "").replace("  branch main: 1 human(s) approve an agent's changes\\n", "");
+        // Going forward again came after it: `env show` lists the versions a rollback left.
+        let s = rolled_back.replace_all(&s, "").to_string();
         let s = under.replace_all(&s, |c: &regex::Captures| c[0].replace('\\', "/")).to_string();
         let s = time.replace_all(&s, "<time>").to_string();
         let s = ms.replace_all(&s, "in <n> ms").to_string();
@@ -312,15 +315,16 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     let canon = |s: String| -> String {
         let s = sig.replace_all(&s, "\"<sig>\"").to_string();
         match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => serde_json::to_string_pretty(&sorted(without_readme_keys(without_sig_alg(v)))).unwrap(),
+            Ok(v) => serde_json::to_string_pretty(&sorted(without_newer_keys(without_sig_alg(v)))).unwrap(),
             Err(_) => s,
         }
     };
     steps.iter().map(|s| (s.code, canon(fix(&s.stdout)), fix(&s.stderr))).collect()
 }
 
-/// A release's README summary and notes came after it: left out of `--json` when empty.
-fn without_readme_keys(v: serde_json::Value) -> serde_json::Value {
+/// Keys newer than the reference: a release's README summary and notes (left out when empty),
+/// and the versions an environment was rolled back from.
+fn without_newer_keys(v: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match v {
         Value::Object(mut m) => {
@@ -333,9 +337,10 @@ fn without_readme_keys(v: serde_json::Value) -> serde_json::Value {
             if m.get("readme") == Some(&Value::Bool(false)) {
                 m.remove("readme");
             }
-            Value::Object(m.into_iter().map(|(k, x)| (k, without_readme_keys(x))).collect())
+            m.remove("rolledBack");
+            Value::Object(m.into_iter().map(|(k, x)| (k, without_newer_keys(x))).collect())
         }
-        Value::Array(a) => Value::Array(a.into_iter().map(without_readme_keys).collect()),
+        Value::Array(a) => Value::Array(a.into_iter().map(without_newer_keys).collect()),
         x => x,
     }
 }
