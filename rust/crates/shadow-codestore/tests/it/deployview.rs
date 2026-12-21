@@ -250,3 +250,76 @@ async fn a_request_the_environment_moved_past_is_closed() {
     assert_eq!(v["envs"][0]["history"].as_array().unwrap().len(), 1);
     svc.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schedules_show_on_their_environment_and_in_a_request() {
+    let (svc, dir, _pk, mut envs, ns2, _id) = project().await;
+    let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    let env = async |name: &str| {
+        let (st, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/envs?env={name}"), None).await;
+        assert_eq!(st, 200, "{v}");
+        v["envs"][0]["schedules"].clone()
+    };
+    let routes = |schedules: &[(&str, &str)]| -> indexmap::IndexMap<String, String> {
+        let fixed = [("GET /hello/:name", "api.hello"), ("GET /bye/:name", "api.bye")];
+        fixed.iter().chain(schedules).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    };
+    assert_eq!(env("dev").await, json!([]));
+
+    envs.cb
+        .edit(
+            "main",
+            &EditRequest {
+                source: Some("fn api.sweep(): Unit / {Log} { Log.info(\"swept\") }\nfn api.count(): Unit { () }".into()),
+                author: "agent:claude".into(),
+                intent: "Sweep".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ns3 = envs.cb.ns_hash_of("main").await.unwrap();
+    assert_ne!(ns2, ns3);
+
+    // Configured, not promoted yet: it starts at the next promote, so it has no planned runs.
+    envs.configure("dev", Some(routes(&[("SCHEDULE sweep every hour", "api.sweep")])), None, None, "agent:claude", None).await.unwrap();
+    let s = env("dev").await;
+    assert_eq!(s.as_array().unwrap().len(), 1, "{s}");
+    assert_eq!((&s[0]["name"], &s[0]["when"], &s[0]["state"]), (&json!("sweep"), &json!("every hour"), &json!("starts")));
+    assert_eq!((&s[0]["handler"], &s[0]["hash"], &s[0]["next"]), (&json!("api.sweep"), &Value::Null, &json!([])));
+
+    // Promoted: live, with its effects and next runs, on the hour.
+    envs.promote("dev", &ns3, "agent:claude", PromoteOptions::default()).await.unwrap();
+    let s = env("dev").await;
+    assert_eq!((&s[0]["state"], &s[0]["effects"]), (&json!("live"), &json!(["Log"])), "{s}");
+    assert!(shadow_core::hash::is_hash(s[0]["hash"].as_str().unwrap()));
+    let next = s[0]["next"].as_array().unwrap();
+    assert_eq!(next.len(), 3, "{s}");
+    assert!(next.iter().all(|t| t.as_str().unwrap().ends_with(":00:00.000Z")), "{s}");
+
+    // Another time under the same name: the old one stops and the new one starts.
+    envs.configure("dev", Some(routes(&[("SCHEDULE sweep every 2 hours", "api.sweep")])), None, None, "agent:claude", None).await.unwrap();
+    let s = env("dev").await;
+    let states: Vec<(&str, &str)> = s.as_array().unwrap().iter().map(|x| (x["when"].as_str().unwrap(), x["state"].as_str().unwrap())).collect();
+    assert_eq!(states, vec![("every hour", "stops"), ("every 2 hours", "starts")]);
+
+    // On the strict environment the request says what it does to the schedules, and approvers see it.
+    let request = async |envs: &mut Environments| {
+        let e = envs.promote("prod", &ns3, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request");
+        assert_eq!(e.code, "pending", "{}", e.message());
+        let id = e.detail["request"].as_str().unwrap().to_string();
+        let (st, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
+        assert_eq!(st, 200, "{v}");
+        let (_, l) = api(&svc.url, &reader, "GET", "/v1/deploy/requests?env=prod", None).await;
+        let listed = l["requests"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).expect("the request in the list");
+        assert_eq!(listed["schedules"], v["schedules"]);
+        v["schedules"].clone()
+    };
+    envs.configure("prod", Some(routes(&[("SCHEDULE sweep every hour", "api.sweep")])), None, None, "agent:claude", None).await.unwrap();
+    let c = request(&mut envs).await;
+    assert_eq!(c.as_array().unwrap().len(), 1, "{c}");
+    assert_eq!((&c[0]["name"], &c[0]["change"]), (&json!("sweep"), &json!("added")));
+    assert_eq!((&c[0]["was"], &c[0]["when"]), (&Value::Null, &json!("every hour")));
+    assert_eq!((&c[0]["handler"], &c[0]["effects"]), (&json!("api.sweep"), &json!(["Log"])));
+    svc.close().await;
+}

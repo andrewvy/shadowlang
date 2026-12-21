@@ -6,9 +6,9 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], history: [{ns, routes, approvedBy}]}]}` |
-//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, approvedBy, approvals}]}`, open ones; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
-//! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, approvedBy, approvals}` |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}]}]}`; a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}` |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
 //!
 //! A token limited to some environments sees only theirs (the trust log is everyone's, as in
@@ -25,6 +25,8 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::Trust;
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
+use shadow_deploy::util::iso;
+use shadow_runtime::schedule;
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -38,6 +40,8 @@ const MAX_REQUESTS: usize = 100;
 const MAX_APPROVALS: usize = 50;
 const MAX_ROUTES: usize = 500;
 const MAX_LOG: usize = 200;
+/// Planned runs shown for each schedule.
+const NEXT_RUNS: usize = 3;
 /// Patches walked to find a request's intents.
 const MAX_PATCHES: usize = 50;
 
@@ -173,6 +177,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             .iter()
             .map(|(r, h)| json!({ "route": r, "handler": handlers.get(*r).cloned().unwrap_or_default(), "hash": h, "effects": effects(&cb, h) }))
             .collect();
+        let schedules = schedule_views(&mut cb, &rec).await;
         let n = rec.history.len();
         let eh = shadow_deploy::records::align_history(n, rec.entry_history.as_ref());
         let ah = shadow_deploy::records::align_history(n, rec.approval_history.as_ref());
@@ -191,10 +196,70 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "evidence": rec.evidence,
             "approvedBy": approvers(rec.approvals.as_ref()),
             "routes": routes,
+            "schedules": schedules,
             "history": history,
         }));
     }
     Ok(json!({ "envs": out }))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The name a schedule's code has: the configured one if it still means that code, else any
+/// name for it in the version (the configured one may be staged, pointing elsewhere).
+fn schedule_handler(ns: &HashMap<String, String>, configured: Option<&String>, hash: &str) -> String {
+    match configured {
+        Some(n) if ns.get(n).is_none_or(|h| h == hash) => n.clone(),
+        _ => ns.iter().filter(|(_, h)| *h == hash).map(|(n, _)| n).min().or(configured).cloned().unwrap_or_default(),
+    }
+}
+
+async fn names_in(cb: &mut Codebase, ns: Option<&str>) -> HashMap<String, String> {
+    match ns {
+        Some(h) => cb.get_ns(h).await.map(|m| m.into_iter().collect()).unwrap_or_default(),
+        None => HashMap::new(),
+    }
+}
+
+/// An environment's schedules by name: the ones its servers run now, with their next planned
+/// runs, and the ones configured since, which start or stop at the next promote. How past runs
+/// went is in the app's own data store, which this store never sees.
+async fn schedule_views(cb: &mut Codebase, rec: &EnvRecord) -> Vec<Value> {
+    let live: Vec<(&String, &String)> = rec.entries.iter().filter(|(k, _)| schedule::is_schedule_key(k)).collect();
+    let staged: Vec<(&String, &String)> = rec.config.routes.iter().filter(|(k, _)| schedule::is_schedule_key(k) && !rec.entries.contains_key(*k)).collect();
+    if live.is_empty() && staged.is_empty() {
+        return vec![];
+    }
+    let ns = names_in(cb, rec.ns.as_deref()).await;
+    let _ = cb.preload(live.iter().map(|(_, h)| h.as_str())).await;
+    let now = now_ms();
+    let mut out: Vec<(&str, Value)> = vec![];
+    for (k, h) in live {
+        let Some((name, when)) = schedule::split_key(k) else { continue };
+        let configured = rec.config.routes.get(k);
+        let next: Vec<String> = match (configured, schedule::parse(when)) {
+            (Some(_), Ok(s)) => s.upcoming(now, NEXT_RUNS).into_iter().map(iso).collect(),
+            // About to stop: the next run only, as a promote may come before the others.
+            (None, Ok(s)) => s.upcoming(now, 1).into_iter().map(iso).collect(),
+            _ => vec![],
+        };
+        out.push((
+            name,
+            json!({
+                "name": name, "when": when, "handler": schedule_handler(&ns, configured, h), "hash": h, "effects": effects(cb, h),
+                "state": if configured.is_some() { "live" } else { "stops" }, "next": next,
+            }),
+        ));
+    }
+    for (k, def) in staged {
+        let Some((name, when)) = schedule::split_key(k) else { continue };
+        out.push((name, json!({ "name": name, "when": when, "handler": def, "hash": null, "effects": [], "state": "starts", "next": [] })));
+    }
+    // By name; the one running now before the one that replaces it.
+    out.sort_by(|a, b| a.0.cmp(b.0));
+    out.into_iter().map(|(_, v)| v).collect()
 }
 
 // ---------- promotion requests ----------
@@ -228,6 +293,43 @@ fn route_changes(before: &IndexMapRef, after: &IndexMapRef) -> Value {
     let removed: Vec<&String> = before.keys().filter(|k| is_route(k) && !after.contains_key(*k)).collect();
     let changed: Vec<&String> = after.iter().filter(|(k, h)| is_route(k) && before.get(*k).is_some_and(|b| b != *h)).map(|(k, _)| k).collect();
     json!({ "added": added, "removed": removed, "changed": changed })
+}
+
+/// What a request does to an environment's schedules, by name. A new time is a new key in the
+/// entries, so a name in both, with another time or other code, is one change and not two.
+async fn schedule_changes(cb: &mut Codebase, cur: &EnvRecord, r: &PendingRequest) -> Vec<Value> {
+    // name -> (when, hash, configured handler)
+    type Of<'a> = std::collections::BTreeMap<&'a str, (&'a str, &'a String, Option<&'a String>)>;
+    fn of<'a>(entries: &'a IndexMapRef, routes: &'a IndexMapRef) -> Of<'a> {
+        entries.iter().filter_map(|(k, h)| schedule::split_key(k).map(|(n, w)| (n, (w, h, routes.get(k))))).collect()
+    }
+    let before = of(&cur.entries, &cur.config.routes);
+    let after = of(&r.entries, &r.config.routes);
+    let same = |n: &str| matches!((before.get(n), after.get(n)), (Some(a), Some(b)) if a.0 == b.0 && a.1 == b.1);
+    let mut names: Vec<&str> = before.keys().chain(after.keys()).copied().filter(|n| !same(n)).collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return vec![];
+    }
+    let old_ns = names_in(cb, cur.ns.as_deref()).await;
+    let new_ns = names_in(cb, r.ns.as_deref()).await;
+    let _ = cb.preload(names.iter().filter_map(|n| after.get(n).or(before.get(n))).map(|(_, h, _)| h.as_str())).await;
+    let mut out = vec![];
+    for n in names {
+        let (b, a) = (before.get(n), after.get(n));
+        let Some((_, hash, configured)) = a.or(b) else { continue };
+        out.push(json!({
+            "name": n,
+            "change": match (b, a) { (None, _) => "added", (_, None) => "removed", _ => "changed" },
+            "was": b.map(|x| x.0),
+            "when": a.map(|x| x.0),
+            "handler": schedule_handler(if a.is_some() { &new_ns } else { &old_ns }, *configured, hash),
+            "hash": hash,
+            "effects": effects(cb, hash),
+        }));
+    }
+    out
 }
 
 /// The intents of the patches between `from` and `to` on the branch now at `to`, newest first.
@@ -328,6 +430,7 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
     for (r, cur) in found {
         let routes = route_changes(&cur.entries, &r.entries);
         let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
+        let schedules = schedule_changes(&mut cb, &cur, &r).await;
         let title = match (&r.kind[..], &r.ns) {
             ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, 1).await.first().and_then(|i| i["intent"].as_str().map(str::to_string)),
             _ => None,
@@ -337,6 +440,7 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         m.insert("title".into(), json!(title));
         m.insert("defs".into(), defs);
         m.insert("routes".into(), routes);
+        m.insert("schedules".into(), json!(schedules));
         m.insert("approvedBy".into(), json!(approved_by(&given)));
         m.insert("approvals".into(), json!(given));
         if closed {
@@ -364,6 +468,10 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     let mut cb = Codebase::new(s);
     let routes = cur.as_ref().map(|c| route_changes(&c.entries, &r.entries)).unwrap_or(Value::Null);
     let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
+    let schedules = match &cur {
+        Some(c) => schedule_changes(&mut cb, c, &r).await,
+        None => vec![],
+    };
     let said = match (&r.kind[..], &r.ns) {
         ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, MAX_PATCHES).await,
         _ => vec![],
@@ -395,6 +503,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         "intents": said,
         "defs": defs,
         "routes": routes,
+        "schedules": schedules,
         "approvedBy": approved_by(&given),
         "approvals": given,
     }))
