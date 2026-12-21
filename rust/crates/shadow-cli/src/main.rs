@@ -1844,17 +1844,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             for c in &v.changes {
                 t.push(format!("  {}  {}  {}", short_hash(&c.id), c.author, c.intent));
             }
-            for n in &v.names {
-                let mark = match (&n.before, &n.after) {
-                    (None, _) => "+",
-                    (_, None) => "-",
-                    _ => "~",
-                };
-                t.push(format!("\n{mark} {}{}", n.name, if n.derived { "  (follows)" } else { "" }));
-                for l in n.lines.iter().filter(|l| l.op != " ") {
-                    t.push(format!("  {} {}", l.op, l.text));
-                }
-            }
+            t.extend(requests::names_text(&v, ""));
             if v.more_names > 0 {
                 t.push(format!("\n... and {} more name(s)", v.more_names));
             }
