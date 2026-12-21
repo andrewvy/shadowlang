@@ -1,4 +1,4 @@
-//! `Task.*` in a served request: branches' `Http.fetch` calls wait together, `Task.timeout`
+//! `Task.*` in a served request: branches' `Http.read` calls wait together, `Task.timeout`
 //! gives up on a slow origin, and `Table.getMany` reads rows by key. The same routes' tests,
 //! run at promote, take the branches one after the other.
 
@@ -37,7 +37,9 @@ fn app(port: u16) -> String {
 origin up.Site = "http://127.0.0.1:{port}"
 table up.notes: Table<Int, Text>
 
-fn up.get(ms: Int): Text / {{Http<up.Site>}} {{ Http.fetch(up.Site, "/sleep/" ++ Int.toText(ms)) }}
+fn up.get(ms: Int): Text / {{Http<up.Site>}} {{
+  match Http.read(up.Site, Request.get("/sleep/" ++ Int.toText(ms))) {{ Ok(r) => Response.body(r), Err(_) => "failed" }}
+}}
 fn up.three(req: Request): Text / {{Http<up.Site>}} {{ Text.join(Task.all([fn() => up.get(150), fn() => up.get(150), fn() => up.get(150)]), ",") }}
 fn up.quick(req: Request): Text / {{Clock, Http<up.Site>}} {{
   match Task.timeout(50, fn() => up.get(3000)) {{ Some(b) => b, None => "gave up" }}
@@ -74,7 +76,9 @@ test branchesRunInOrderInTests {{
 async fn branches_of_a_served_request_wait_together() {
     let port = slow_origin().await;
     let routes = [("GET /three", "up.three"), ("GET /quick", "up.quick"), ("GET /notes", "up.notesPage"), ("GET /live", "up.live")];
-    let (srv, _dir) = web::serve_app_granting(&app(port), &routes, &["Http", "Clock", "Db"], web::local()).await;
+    // The origin is on this machine: only a grant that names it reaches it (a bare Http grant reaches public addresses only).
+    let site = format!("Http<http://127.0.0.1:{port}>");
+    let (srv, _dir) = web::serve_app_granting(&app(port), &routes, &[site.as_str(), "Clock", "Db"], web::local()).await;
     let base = format!("http://{}", srv.addr);
     let c = reqwest::Client::new();
     let get = |p: &str| {

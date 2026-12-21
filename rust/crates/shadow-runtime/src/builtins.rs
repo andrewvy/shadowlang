@@ -380,7 +380,7 @@ fn higher(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
                 v if v.env_secret_name().is_some() => fail(
                     "runtime",
                     format!(
-                        "secret {} is sealed to the environment, so it can't be mapped: send it with Http.fetchAuth or sign with Secrets.hmacSha256",
+                        "secret {} is sealed to the environment, so it can't be mapped: send it with Request.withAuth or sign with Secrets.hmacSha256",
                         v.env_secret_name().unwrap_or_default()
                     ),
                 ),
@@ -450,6 +450,7 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             | "List.min"
             | "Request.decode"
             | "Request.decodeQuery"
+            | "Response.decode"
             | "Json.decode"
     ) {
         return None;
@@ -489,8 +490,12 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             }
             // Decoding through the Decode (or, for a query string, Form) dictionary: its Err is the
             // message, and the caller gets a 400 HttpError carrying it.
-            "Request.decode" | "Json.decode" | "Request.decodeQuery" => {
+            "Request.decode" | "Json.decode" | "Request.decodeQuery" | "Response.decode" => {
                 let (j, method, prefix) = match name {
+                    "Response.decode" => match crate::http::parse_json(x.field("body").and_then(|b| b.as_str()).unwrap_or_default()) {
+                        Some(j) => (j, "decode", ""),
+                        None => return Ok(Value::ctor("Err", vec![crate::http::http_error(502, "the answer is not JSON")])),
+                    },
                     "Request.decode" => match crate::http::body_json(&x) {
                         Ok(j) => (j, "decode", ""),
                         Err(e) => return Ok(Value::ctor("Err", vec![e])),

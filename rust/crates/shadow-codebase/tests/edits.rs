@@ -129,6 +129,46 @@ fn without_rust_builtins(v: Value) -> Value {
         "Secrets.hmacSha256",
         "Secrets.matches",
         "Http.fetchAuth",
+        // The HTTP client: Http.read (in place of Http.get and Http.fetch), requests built on purpose, credentials.
+        "Http.read",
+        "Origin.parse",
+        "Auth",
+        "Auth.bearer",
+        "Auth.basic",
+        "Auth.header",
+        "Auth.query",
+        "HttpFailure",
+        "TimedOut",
+        "Unreachable",
+        "UnknownHost",
+        "TlsFailed",
+        "TooLarge",
+        "Blocked",
+        "Request.get",
+        "Request.post",
+        "Request.put",
+        "Request.patch",
+        "Request.delete",
+        "Request.head",
+        "Request.withBody",
+        "Request.withJson",
+        "Request.withFormField",
+        "Request.withQuery",
+        "Request.withBytes",
+        "Request.withTimeout",
+        "Request.withAuth",
+        "Request.bodyBytes",
+        "Request.headerNames",
+        "Request.queryAll",
+        "Response.bodyBytes",
+        "Response.headerNames",
+        "Response.headerValues",
+        "Response.isOk",
+        "Response.bytes",
+        "Response.redirectWith",
+        "Response.decode",
+        "Secrets.hmac",
+        "Secrets.deriveHmac",
         "Signing.newKey",
         "Signing.publicKey",
         "Signing.sign",
@@ -320,10 +360,12 @@ fn db_was_refused(want: &Value) -> bool {
 }
 
 /// Builtins removed since the corpus was recorded: `Bytes.sha256` (`std.Crypto.sha256` took its
-/// place). A case or fix that calls one can't be replayed, so it is skipped, and the test counts
-/// them: exactly `REMOVED_CASES` are, so nothing else slips past this way.
-const REMOVED: &[&str] = &["Bytes.sha256("];
-const REMOVED_CASES: usize = 4 + 32 + 2;
+/// place), `Http.get` and `Http.fetch` (`Http.read` took theirs). A case or fix that calls one
+/// can't be replayed, so it is skipped, and the test counts them: exactly `REMOVED_CASES` are, so
+/// nothing else slips past this way.
+const REMOVED: &[&str] = &["Bytes.sha256(", "Http.get(", "Http.fetch("];
+// 4 + 32 + 2 for Bytes.sha256 and the removed effects, 11 for Http.get and Http.fetch.
+const REMOVED_CASES: usize = 4 + 32 + 2 + 11;
 
 /// Effects removed since the corpus was recorded: `Email` and `Payments` (with `Email.send` and
 /// `Payments.charge`) are libraries now, built on `Http.send`. A case or fix that names one is
@@ -349,15 +391,21 @@ fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
     let want = serde_json::to_string(&want)
         .unwrap()
         .replace("`Events`, `Email`, `Payments` and `Declassify`", "`Events` and `Declassify`")
-        .replace("granted effects such as `Db` or `Email`", "granted effects such as `Db` or `Net`");
+        .replace("granted effects such as `Db` or `Email`", "granted effects such as `Db` or `Net`")
+        .replace(
+            r#"paths go in each call: `Http.fetch(stripe, \"/v1/charges\")`"#,
+            r#"paths go in each request: `Http.read(stripe, Request.get(\"/v1/charges\"))`"#,
+        );
     (serde_json::from_str(&got).unwrap(), serde_json::from_str(&want).unwrap())
 }
 
-/// A misspelt name whose closest builtin was `Email.send` (`Emal.send`) now has no builtin close
-/// enough, so it gets the general help instead of that suggestion.
+/// A misspelt name whose closest builtin was one that is gone (`Emal.send` for `Email.send`,
+/// `Htp.fetch` for `Http.fetch`) now has no builtin close enough, so it gets the general help
+/// instead of that suggestion.
 fn email_was_closest(got: &Value, want: &Value) -> bool {
     let (g, w) = (serde_json::to_string(got).unwrap(), serde_json::to_string(want).unwrap());
-    w.contains("a builtin with a similar name exists: `Email.send`") && g.contains("define it in the same patch, or find it by type")
+    ["Email.send", "Http.fetch", "Http.get"].iter().any(|b| w.contains(&format!("a builtin with a similar name exists: `{b}`")))
+        && g.contains("define it in the same patch, or find it by type")
 }
 
 fn open(dir: &Path) -> Codebase {

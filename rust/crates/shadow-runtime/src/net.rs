@@ -78,7 +78,7 @@ impl NetSockets {
     /// Run a Net operation. The evaluator has already checked the grant for the socket's origin.
     pub fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         Ok(match op {
-            "Net.connect" => result(self.connect(args.first())),
+            "Net.connect" => result(self.connect(args.first(), matches!(args.get(1), Some(Value::Bool(true))))),
             "Net.send" => {
                 let data = match args.get(1) {
                     Some(Value::Bytes(b)) => b.clone(),
@@ -145,7 +145,8 @@ impl NetSockets {
         })
     }
 
-    fn connect(&self, origin: Option<&Value>) -> Result<Value, String> {
+    /// Connect to a tcp:// origin; with `public_only`, only to an address on the public internet.
+    fn connect(&self, origin: Option<&Value>, public_only: bool) -> Result<Value, String> {
         let url = match origin {
             Some(Value::Origin(o)) => o.url.clone(),
             _ => return Err("Net.connect needs an origin".into()),
@@ -158,9 +159,21 @@ impl NetSockets {
             return Err(format!("at most {MAX_SOCKETS} sockets may be open at once"));
         }
         let target = addr.clone();
-        let s = co_await(async move { tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(target)).await })
-            .map_err(|_| format!("connecting to {addr} timed out"))?
-            .map_err(|e| format!("could not connect to {addr}: {e}"))?;
+        let port: u16 = addr.rsplit_once(':').and_then(|(_, p)| p.parse().ok()).unwrap_or(0);
+        let checked_host = host.clone();
+        let s = co_await(async move {
+            tokio::time::timeout(IO_TIMEOUT, async move {
+                if public_only {
+                    let addrs = crate::netguard::resolve_public(&checked_host, port).await.map_err(std::io::Error::other)?;
+                    TcpStream::connect(&addrs[..]).await
+                } else {
+                    TcpStream::connect(target).await
+                }
+            })
+            .await
+        })
+        .map_err(|_| format!("connecting to {addr} timed out"))?
+        .map_err(|e| format!("could not connect to {addr}: {e}"))?;
         let _ = s.set_nodelay(true);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.open.lock().unwrap().insert(id, Entry { origin: url.clone(), host, conn: Some(Conn::Plain(s)) });

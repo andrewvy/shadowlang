@@ -47,6 +47,8 @@ pub struct ResOut {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// The body when the program gave bytes (`Response.bytes`), sent in place of `body`.
+    pub bytes: Option<std::sync::Arc<Vec<u8>>>,
     /// Serve this stored file (sha256) as the body.
     pub file: Option<String>,
     /// Send the stream CodeStore kept under this id as the body.
@@ -99,6 +101,10 @@ fn res_of(v: &Value) -> ResOut {
         status: v.field("status").and_then(|s| s.as_int()).unwrap_or(200) as u16,
         headers,
         body: v.field("body").and_then(|b| b.as_str()).unwrap_or_default().to_string(),
+        bytes: match v.field(shadow_runtime::http::BODY_BYTES) {
+            Some(Value::Bytes(b)) => Some(b.clone()),
+            _ => None,
+        },
         file: v.field("file").and_then(|f| f.as_str()).map(String::from),
         passthrough: v.field("passthrough").and_then(|f| f.as_str()).map(String::from),
         stream,

@@ -120,23 +120,29 @@ async fn a_secret_goes_only_where_it_is_for() {
             r#"origin api = "http://127.0.0.1:{good}"
 origin other = "http://127.0.0.1:{other}"
 
-fn callApi(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, "/v1/me", Secrets.get("apiKey")) }}
-fn leak(_req: Request): Text / {{Http<other>, Secrets}} {{ Http.fetchAuth(other, "/steal", Secrets.get("apiKey")) }}
+fn body(r: Result<Response, HttpFailure>): Text {{ match r {{ Ok(res) => Response.body(res), Err(_) => "failed" }} }}
+fn callApi(_req: Request): Text / {{Http<api>, Secrets}} {{ body(Http.read(api, Request.get("/v1/me") |> Request.withAuth(Auth.bearer(Secrets.get("apiKey"))))) }}
+fn leak(_req: Request): Text / {{Http<other>, Secrets}} {{ body(Http.read(other, Request.get("/steal") |> Request.withAuth(Auth.bearer(Secrets.get("apiKey"))))) }}
+fn signBytes(req: Request): Text / {{Secrets}} {{ Bytes.hex(Secrets.hmac("sha256", Secrets.get("hookKey"), Bytes.fromText(Option.withDefault(Request.param(req, "msg"), "")))) }}
 fn sign(req: Request): Text / {{Secrets}} {{ Secrets.hmacSha256(Secrets.get("hookKey"), Option.withDefault(Request.param(req, "msg"), "")) }}
 fn signWithApi(_req: Request): Text / {{Secrets}} {{ Secrets.hmacSha256(Secrets.get("apiKey"), "x") }}
 fn hookMatches(req: Request): Text / {{Secrets}} {{ if Secrets.matches(Secrets.get("hookKey"), Option.withDefault(Request.param(req, "t"), "")) {{ "yes" }} else {{ "no" }} }}
 fn picked(_req: Request): Text / {{Secrets}} {{ if Secret.equals(Secret.pick(Secrets.get("apiKey"), "k"), "s") {{ "picked" }} else {{ "no" }} }}
 fn resealed(_req: Request): Text / {{Secrets, Seal}} {{ Seal.seal("again", Secrets.get("apiKey")) }}
 fn reveal(_req: Request): Text / {{Secrets, Declassify}} {{ declassify(Secrets.get("apiKey"), "show it") }}
-fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ Http.fetchAuth(api, "/v1/me", Secrets.get("nope")) }}
-fn sendApi(_req: Request): Response / {{Net<api>, Secrets}} {{ Http.sendAuth(api, Request.new("POST", "/v1/charges", "amount=1"), Secrets.get("apiKey")) }}
-fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ Http.sendAuth(other, Request.new("POST", "/steal", "x"), Secrets.get("apiKey")) }}
+fn missing(_req: Request): Text / {{Http<api>, Secrets}} {{ body(Http.read(api, Request.get("/v1/me") |> Request.withAuth(Auth.bearer(Secrets.get("nope"))))) }}
+fn sent(r: Result<Response, HttpFailure>): Response {{ match r {{ Ok(res) => res, Err(_) => Response.error(502, "failed") }} }}
+fn sendApi(_req: Request): Response / {{Net<api>, Secrets}} {{ sent(Http.send(api, Request.post("/v1/charges") |> Request.withBody("amount=1") |> Request.withAuth(Auth.bearer(Secrets.get("apiKey"))))) }}
+fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send(other, Request.post("/steal") |> Request.withBody("x") |> Request.withAuth(Auth.bearer(Secrets.get("apiKey"))))) }}
 "#
         ),
     )
     .unwrap();
     shadow(work, &["init"], None);
     shadow(work, &["edit", "app.shd"], None);
+    // The origins are on this machine: only grants that name them reach them.
+    let grants =
+        format!("Http<http://127.0.0.1:{good}>,Http<http://127.0.0.1:{other}>,Net<http://127.0.0.1:{good}>,Net<http://127.0.0.1:{other}>,Secrets,Log,Seal");
     shadow(
         work,
         &[
@@ -144,13 +150,15 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ Http.sendAuth(
             "create",
             "prod",
             "--grant",
-            "Http,Net,Secrets,Log,Seal",
+            &grants,
             "--route",
             "GET /call=callApi",
             "--route",
             "GET /leak=leak",
             "--route",
             "GET /sign/:msg=sign",
+            "--route",
+            "GET /signb/:msg=signBytes",
             "--route",
             "GET /signapi=signWithApi",
             "--route",
@@ -228,14 +236,16 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ Http.sendAuth(
     assert_eq!(status, 500);
     assert!(!body.contains("sk_live"));
     assert_eq!(get("/signapi").await.0, 500);
-    // Http.sendAuth (a request that changes something, performing Net) follows the same rule.
+    // Http.send (a request that changes something, performing Net) follows the same rule.
     assert_eq!(get("/send").await, (200, "auth=Bearer sk_live_FIRST".to_string()));
     let (status, body) = get("/sendleak").await;
     assert_eq!(status, 500);
     assert!(!body.contains("sk_live"));
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(b"whsec_HOOK").unwrap();
     m.update(b"hello");
-    assert_eq!(get("/sign/hello").await, (200, hex::encode(m.finalize().into_bytes())));
+    let mac = hex::encode(m.finalize().into_bytes());
+    assert_eq!(get("/sign/hello").await, (200, mac.clone()));
+    assert_eq!(get("/signb/hello").await, (200, mac));
     assert_eq!(get("/matches/whsec_HOOK").await, (200, "yes".to_string()));
     assert_eq!(get("/matches/whsec_NOPE").await, (200, "no".to_string()));
     // The program can't read it a character at a time, or seal a copy that forgets where it may go.

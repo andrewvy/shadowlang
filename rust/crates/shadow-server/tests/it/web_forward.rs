@@ -1,5 +1,5 @@
 //! Http.forward(origin, req): a request passed on to an origin the environment is granted
-//! (Http<origin>), as it is, and the origin's answer as the Response. What to strip before or
+//! (Net<origin>, since what it passes on may change things there), as it is, and the origin's answer as the Response. What to strip before or
 //! keep after is the program's (Request.withoutHeader, Request.withoutCookie,
 //! Response.withoutCookie); hop-by-hop headers and the host never pass.
 
@@ -38,12 +38,12 @@ fn front(up: u16, down: u16) -> String {
         r#"
 origin up.Site = "http://127.0.0.1:{up}"
 origin down.Site = "http://127.0.0.1:{down}"
-fn front.all(req: Request): Response / {{Http<up.Site>}} {{ Http.forward(up.Site, req) }}
-fn front.bare(req: Request): Response / {{Http<up.Site>}} {{
+fn front.all(req: Request): Response / {{Net<up.Site>}} {{ Http.forward(up.Site, req) }}
+fn front.bare(req: Request): Response / {{Net<up.Site>}} {{
   let sent = Request.withoutCookie(Request.withoutHeader(req, "authorization"), "shs");
   Response.withoutCookie(Http.forward(up.Site, Request.withHeader(sent, "x-custom", "set by front")), "shs")
 }}
-fn front.down(req: Request): Response / {{Http<down.Site>}} {{ Http.forward(down.Site, req) }}
+fn front.down(req: Request): Response / {{Net<down.Site>}} {{ Http.forward(down.Site, req) }}
 "#
     )
 }
@@ -80,7 +80,7 @@ async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
     let (up, _up_dir) = web::serve_app_granting(&up_app(), &up_routes, &[], web::local()).await;
     let (port, down) = (up.addr.port(), free_port());
     let mut f = front_codebase(&front(port, down)).await;
-    let grants = vec![format!("Http<http://127.0.0.1:{port}>"), format!("Http<http://127.0.0.1:{down}>")];
+    let grants = vec![format!("Net<http://127.0.0.1:{port}>"), format!("Net<http://127.0.0.1:{down}>")];
     let rs = routes(&[
         ("GET /echo", "front.all"),
         ("POST /echo", "front.all"),
@@ -149,7 +149,7 @@ async fn the_program_strips_what_the_origin_must_not_see() {
     let (up, _up_dir) = web::serve_app_granting(&up_app(), &up_routes, &[], web::local()).await;
     let port = up.addr.port();
     let mut f = front_codebase(&front(port, free_port())).await;
-    let grants = vec![format!("Http<http://127.0.0.1:{port}>")];
+    let grants = vec![format!("Net<http://127.0.0.1:{port}>")];
     f.envs.create("prod", Some(routes(&[("GET /stripped", "front.bare"), ("GET /cookies", "front.bare")])), Some(grants), None, "human:morgan").await.unwrap();
     f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
     let server_envs =
@@ -182,8 +182,8 @@ async fn the_program_strips_what_the_origin_must_not_see() {
 async fn forwarding_needs_the_grant_for_that_origin() {
     let mut f = front_codebase(&front(7101, 7102)).await;
     let rs = routes(&[("GET /echo", "front.all")]);
-    // No Http grant, or one for another origin: promote refuses it.
-    for grants in [vec![], vec!["Http<http://127.0.0.1:7102>".to_string()]] {
+    // No Net grant, or one for another origin: promote refuses it.
+    for grants in [vec![], vec!["Net<http://127.0.0.1:7102>".to_string()]] {
         let label = format!("{grants:?}");
         if f.envs.get("prod").await.unwrap().is_none() {
             f.envs.create("prod", Some(rs.clone()), Some(grants), None, "human:morgan").await.unwrap();
@@ -191,17 +191,17 @@ async fn forwarding_needs_the_grant_for_that_origin() {
             f.envs.configure("prod", Some(rs.clone()), Some(grants), None, "human:morgan", None).await.unwrap();
         }
         let (evidence, ..) = f.envs.evaluate("prod", &f.ns, &PromoteOptions::default()).await.unwrap();
-        assert!(evidence.blocked.iter().any(|b| b.contains("Http<http://127.0.0.1:7101>")), "{label}: {:?}", evidence.blocked);
+        assert!(evidence.blocked.iter().any(|b| b.contains("Net<http://127.0.0.1:7101>")), "{label}: {:?}", evidence.blocked);
         assert!(f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.is_err(), "{label} promoted");
     }
     // And when it runs anyway, the runtime refuses an origin it doesn't grant, before anything is sent.
     let m = f.envs.cb.get_ns(&f.ns).await.unwrap();
     let defs = CodebaseDefs::new(Codebase::new(f.store.clone()));
-    let granted = HashSet::from(["Http<http://127.0.0.1:7102>".to_string()]);
+    let granted = HashSet::from(["Net<http://127.0.0.1:7102>".to_string()]);
     let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: Some(granted), fuel: None });
     let req = shadow_runtime::http::make_request("GET", "/echo", "", vec![], vec![]);
     let e = rt.call(&m["front.all"], vec![req.clone()]).expect_err("refused");
-    assert!(e.text.contains("effect Http<http://127.0.0.1:7101> is not granted"), "{}", e.text);
+    assert!(e.text.contains("effect Net<http://127.0.0.1:7101> is not granted"), "{}", e.text);
     // The granted one goes (to the test handler, which says what it would have sent).
     let ok = rt.call(&m["front.down"], vec![req]).unwrap();
     assert!(ok.field("body").and_then(|b| b.as_str()).unwrap_or_default().contains("\"origin\":\"http://127.0.0.1:7102\""));

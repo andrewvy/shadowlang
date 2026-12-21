@@ -462,7 +462,7 @@ pub enum Value {
     Secret(Arc<Value>),
     /// An operation of a local effect, such as Fail.fail.
     Op(Arc<OpVal>),
-    /// A declared origin: where Http.fetch may connect.
+    /// An origin: where Http.read and Http.send may connect (declared, or from Origin.parse with no hash).
     Origin(Arc<OriginVal>),
     /// A declared source asset (`asset logo = "ui/logo.png"`).
     Asset(Arc<AssetVal>),
@@ -1026,7 +1026,7 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
         (V::Clo(x), V::Clo(y)) => Arc::ptr_eq(x, y),
         (V::Sd(x), V::Sd(y)) => Arc::ptr_eq(x, y),
         (V::Op(x), V::Op(y)) => Arc::ptr_eq(x, y),
-        (V::Origin(x), V::Origin(y)) => Arc::ptr_eq(x, y),
+        (V::Origin(x), V::Origin(y)) => x.url == y.url,
         (V::Asset(x), V::Asset(y)) => x.meta.sha256 == y.meta.sha256,
         (V::Derived(x), V::Derived(y)) => x.key == y.key,
         (V::Pixels(x), V::Pixels(y)) => Arc::ptr_eq(x, y),

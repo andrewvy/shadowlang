@@ -258,13 +258,14 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // span as `op` (an AST field that leaks into the warning) in the "warnings as JSON" tail of
     // shadow_lint and shadow_edit; this build's do not there.
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
-    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
+    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward) :|Origin\.parse :|Auth\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let newer_codes = Regex::new(r#"(\\n|\n)(S091[1-6]  |unused_import +)[^\\\n"]*"#).unwrap();
     let doc_tool = Regex::new(r#"\{"name":"shadow_doc",.*?\{"name":"shadow_query""#).unwrap();
     let doc_explain = Regex::new(r#"(\\n|\n)(S100[123]  [^\\\n"]*|((stale|missing)_docs|deprecated) +[^\\\n"]*)"#).unwrap();
     // Email and Payments came out of the runtime after it (they are libraries on Http.send): its
     // type searches list their builtins, and its lists of effects name them.
-    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge) :[^\\\n"]*"#).unwrap();
+    // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
+    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
     let op = Regex::new(r#",\\"op\\":\{\\"start\\":\{[^}]*\},\\"end\\":\{[^}]*\}\}"#).unwrap();
     lines
         .iter()

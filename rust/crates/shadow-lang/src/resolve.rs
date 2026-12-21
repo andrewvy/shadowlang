@@ -517,6 +517,10 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<&SType>, ctx: Opti
         }
         return Ok(format!("Db<{arg}>"));
     }
+    if (base == "Http" || base == "Net") && arg == crate::core::PUBLIC {
+        // Any address on the public internet: what a call on an origin made as the program runs performs.
+        return Ok(format!("{base}<{arg}>"));
+    }
     if base == "Http" || base == "Net" {
         let h = if arg.starts_with('"') { None } else { ctx.and_then(|c| c.type_(arg)) };
         let ok = match (&h, ctx) {
@@ -526,7 +530,7 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<&SType>, ctx: Opti
         if !ok {
             return Err(fail(
                 format!("`{arg}` is not an origin declaration"),
-                "declare it with `origin name = \"https://...\"` and write `Http<name>`",
+                "declare it with `origin name = \"https://...\"` and write `Http<name>`, or write `Http<public>` for any public address",
                 vec![],
             ));
         }
@@ -648,7 +652,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                     format!("`{origin}` is not an origin"),
                     *pos,
                     DiagParts::default().id("S0405").label("an origin is a scheme and a host, with no path, query or user name").help(vec![Help::msg(
-                        "as in `origin stripe = \"https://api.stripe.com\"`; paths go in each call: `Http.fetch(stripe, \"/v1/charges\")`",
+                        "as in `origin stripe = \"https://api.stripe.com\"`; paths go in each request: `Http.read(stripe, Request.get(\"/v1/charges\"))`",
                     )]),
                 ));
             };

@@ -1364,6 +1364,63 @@
      ]
     ]
    }
+  ],
+  [
+   "HttpFailure",
+   {
+    "kind": "type",
+    "name": "HttpFailure",
+    "variants": [
+     [
+      "TimedOut",
+      []
+     ],
+     [
+      "Unreachable",
+      [
+       {
+        "t": "Text"
+       }
+      ]
+     ],
+     [
+      "UnknownHost",
+      []
+     ],
+     [
+      "TlsFailed",
+      [
+       {
+        "t": "Text"
+       }
+      ]
+     ],
+     [
+      "TooLarge",
+      [
+       {
+        "t": "Int"
+       }
+      ]
+     ],
+     [
+      "Blocked",
+      [
+       {
+        "t": "Text"
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
+   "Auth",
+   {
+    "kind": "type",
+    "name": "Auth",
+    "opaque": []
+   }
   ]
  ],
  "builtins": [
@@ -6169,25 +6226,6 @@
    }
   ],
   [
-   "Http.get",
-   {
-    "sig": {
-     "t": "fn",
-     "params": [
-      {
-       "t": "Text"
-      }
-     ],
-     "ret": {
-      "t": "Text"
-     },
-     "eff": [
-      "Http"
-     ]
-    }
-   }
-  ],
-  [
    "Net.connect",
    {
     "sig": {
@@ -6333,29 +6371,6 @@
    }
   ],
   [
-   "Http.fetch",
-   {
-    "sig": {
-     "t": "fn",
-     "params": [
-      {
-       "t": "named",
-       "h": "Origin"
-      },
-      {
-       "t": "Text"
-      }
-     ],
-     "ret": {
-      "t": "Text"
-     },
-     "eff": [
-      "Http"
-     ]
-    }
-   }
-  ],
-  [
    "Http.forward",
    {
     "sig": {
@@ -6373,7 +6388,7 @@
       "t": "Response"
      },
      "eff": [
-      "Http"
+      "Net"
      ]
     }
    }
@@ -7558,39 +7573,6 @@
    }
   ],
   [
-   "Http.fetchAuth",
-   {
-    "sig": {
-     "t": "fn",
-     "params": [
-      {
-       "t": "named",
-       "h": "Origin"
-      },
-      {
-       "t": "Text"
-      },
-      {
-       "t": "named",
-       "h": "Secret",
-       "args": [
-        {
-         "t": "Text"
-        }
-       ]
-      }
-     ],
-     "ret": {
-      "t": "Text"
-     },
-     "eff": [
-      "Http",
-      "Secrets"
-     ]
-    }
-   }
-  ],
-  [
    "Secrets.hmacSha256",
    {
     "sig": {
@@ -8207,43 +8189,20 @@
       }
      ],
      "ret": {
-      "t": "Response"
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Response"
+       },
+       {
+        "t": "named",
+        "h": "HttpFailure"
+       }
+      ]
      },
      "eff": [
       "Net"
-     ]
-    }
-   }
-  ],
-  [
-   "Http.sendAuth",
-   {
-    "sig": {
-     "t": "fn",
-     "params": [
-      {
-       "t": "named",
-       "h": "Origin"
-      },
-      {
-       "t": "Request"
-      },
-      {
-       "t": "named",
-       "h": "Secret",
-       "args": [
-        {
-         "t": "Text"
-        }
-       ]
-      }
-     ],
-     "ret": {
-      "t": "Response"
-     },
-     "eff": [
-      "Net",
-      "Secrets"
      ]
     }
    }
@@ -9917,6 +9876,718 @@
      "eff": []
     }
    }
+  ],
+  [
+   "Http.read",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Origin"
+      },
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "Response"
+       },
+       {
+        "t": "named",
+        "h": "HttpFailure"
+       }
+      ]
+     },
+     "eff": [
+      "Http"
+     ]
+    }
+   }
+  ],
+  [
+   "Origin.parse",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "named",
+        "h": "Origin"
+       },
+       {
+        "t": "Text"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.get",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.post",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.put",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.patch",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.delete",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.head",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withBody",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withJson",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withFormField",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withQuery",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withBytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withTimeout",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Int"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.withAuth",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "named",
+       "h": "Auth"
+      }
+     ],
+     "ret": {
+      "t": "Request"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.bodyBytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.headerNames",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.queryAll",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.bodyBytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.headerNames",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.headerValues",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "List",
+      "a": {
+       "t": "Text"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.isOk",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "Bool"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.bytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.redirectWith",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Int"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Response"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Response.decode",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Response"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Result",
+      "args": [
+       {
+        "t": "gen",
+        "n": "a"
+       },
+       {
+        "t": "named",
+        "h": "HttpError"
+       }
+      ]
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Decode"
+     ]
+    ]
+   }
+  ],
+  [
+   "Auth.bearer",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Auth"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Auth.basic",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Auth"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Auth.header",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Auth"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Auth.query",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "Text"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Auth"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Secrets.hmac",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": [
+      "Secrets"
+     ]
+    }
+   }
+  ],
+  [
+   "Secrets.deriveHmac",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Text"
+      },
+      {
+       "t": "named",
+       "h": "Secret",
+       "args": [
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      },
+      {
+       "t": "named",
+       "h": "Bytes"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Secret",
+      "args": [
+       {
+        "t": "named",
+        "h": "Bytes"
+       }
+      ]
+     },
+     "eff": []
+    }
+   }
   ]
  ],
  "effects": [
@@ -9931,14 +10602,14 @@
    "Http",
    {
     "reversible": true,
-    "doc": "outbound HTTP reads (Http.send, which changes things elsewhere, performs Net)"
+    "doc": "outbound HTTP reads (Http.read: GET and HEAD); Http<public> reaches any address on the public internet"
    }
   ],
   [
    "Net",
    {
     "reversible": false,
-    "doc": "send data to other machines: requests that change things elsewhere (Http.send to http(s) origins) and raw TCP connections to tcp:// origins, for database drivers (what is sent cannot be taken back)"
+    "doc": "send data to other machines: requests that change things elsewhere (Http.send, Http.forward to http(s) origins) and raw TCP connections to tcp:// origins, for database drivers (what is sent cannot be taken back); Net<public> reaches any address on the public internet"
    }
   ],
   [
@@ -10001,7 +10672,7 @@
    "Secrets",
    {
     "reversible": true,
-    "doc": "use secrets sealed to the environment (shadow secret set) without reading them: Secrets.get, Http.fetchAuth, Secrets.hmacSha256"
+    "doc": "use secrets sealed to the environment (shadow secret set) without reading them: Secrets.get, Auth.bearer with Http.read or Http.send, Secrets.hmac"
    }
   ],
   [

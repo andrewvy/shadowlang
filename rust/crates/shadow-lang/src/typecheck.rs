@@ -77,7 +77,7 @@ pub struct CheckResult {
 }
 
 /// Calls whose trait impl comes from the type the caller wants back, not from an argument.
-const DECODERS: &[&str] = &["Request.decode", "Json.decode", "Request.decodeQuery", "Decode.decode"];
+const DECODERS: &[&str] = &["Request.decode", "Json.decode", "Request.decodeQuery", "Response.decode", "Decode.decode"];
 
 pub fn tick(s: &str) -> String {
     format!("`{s}`")
@@ -2163,8 +2163,8 @@ impl<'e> Checker<'e> {
     }
 
     /// The effect of a call on a known target: Table ops on a named table perform Db<table>,
-    /// Http.fetch or Http.forward on a declared origin performs Http<origin>, and Http.send or
-    /// Net.connect performs Net<origin>.
+    /// Http.read on a declared origin performs Http<origin>, and Http.send, Http.forward or
+    /// Net.connect performs Net<origin>; on an origin made as the program runs, `<public>`.
     fn narrow(&self, f: &Expr, args: &[Expr], eff: &[String]) -> Vec<String> {
         let ExprKind::Builtin { name, .. } = &f.k else { return eff.to_vec() };
         let a0 = args.first();
@@ -2174,11 +2174,15 @@ impl<'e> Checker<'e> {
         {
             return eff.iter().map(|x| if x == "Db" { format!("Db<{t}>") } else { x.clone() }).collect();
         }
-        if (name == "Http.fetch" || name == "Http.fetchAuth" || name == "Http.forward" || is_net_origin_op(name))
-            && let Some(ExprKind::Origin { h }) = a0.map(|a| &a.k)
-        {
+        if name == "Http.read" || is_net_origin_op(name) {
+            // A declared origin names itself; any other (Origin.parse, a parameter) is known only as
+            // the program runs, so the call may reach any public address: `<public>`.
+            let target = match a0.map(|a| &a.k) {
+                Some(ExprKind::Origin { h }) => h.clone(),
+                _ => crate::core::PUBLIC.to_string(),
+            };
             let base = if is_net_origin_op(name) { "Net" } else { "Http" };
-            return eff.iter().map(|x| if x == base { format!("{base}<{h}>") } else { x.clone() }).collect();
+            return eff.iter().map(|x| if x == base { format!("{base}<{target}>") } else { x.clone() }).collect();
         }
         eff.to_vec()
     }
@@ -3245,7 +3249,7 @@ fn not_plain_data(t: &Type) -> Option<String> {
 }
 
 /// Builtins that take an origin first and perform `Net` on it: a request that changes something
-/// elsewhere (`Http.send`, `Http.sendAuth`) or a raw connection (`Net.connect`).
+/// elsewhere (`Http.send`, `Http.forward`) or a raw connection (`Net.connect`).
 fn is_net_origin_op(name: &str) -> bool {
-    matches!(name, "Http.send" | "Http.sendAuth" | "Net.connect")
+    matches!(name, "Http.send" | "Http.forward" | "Net.connect")
 }

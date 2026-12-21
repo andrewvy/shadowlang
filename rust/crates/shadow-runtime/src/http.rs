@@ -212,19 +212,34 @@ fn search_params(s: &str) -> Vec<(String, String)> {
 pub fn make_request(method: &str, path_and_query: &str, body: &str, headers: Vec<(String, String)>, params: Vec<(String, String)>) -> Value {
     let base = url::Url::parse("http://x").expect("base url");
     let (path, query) = match base.join(path_and_query) {
-        Ok(u) => (u.path().to_string(), search_params(u.query().unwrap_or_default())),
-        Err(_) => (path_and_query.to_string(), vec![]),
+        Ok(u) => {
+            let q = u.query().unwrap_or_default();
+            let all: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
+            let repeated = all.iter().enumerate().any(|(i, (k, _))| all[..i].iter().any(|(x, _)| x == k));
+            (u.path().to_string(), (search_params(q), if repeated { all } else { vec![] }))
+        }
+        Err(_) => (path_and_query.to_string(), (vec![], vec![])),
     };
     let mut f = Fields::new();
     f.insert("$".into(), Value::text("req"));
     f.insert("method".into(), Value::text(method.to_uppercase()));
     f.insert("path".into(), Value::text(path));
     f.insert("params".into(), text_map(params));
-    f.insert("query".into(), text_map(query));
+    f.insert("query".into(), text_map(query.0));
     f.insert("headers".into(), text_map(headers));
     f.insert("body".into(), Value::text(body));
+    // Every value of a name that appears more than once, for Request.queryAll.
+    if !query.1.is_empty() {
+        f.insert(QUERY_ALL.into(), Value::list(query.1.iter().map(|(k, v)| pair(k, v)).collect()));
+    }
     Value::obj(f)
 }
+
+/// A request's field holding every query pair, kept only when a name appears more than once.
+const QUERY_ALL: &str = "queryAll";
+
+/// A request's or response's field holding a body that is bytes, not text.
+pub const BODY_BYTES: &str = "bytes";
 
 /// The JSON form of a value. Records become objects, lists arrays, Some(x) x,
 /// None and Unit null, a variant without arguments its name, any other variant
@@ -500,6 +515,109 @@ fn upload_value(u: &Value) -> Value {
     Value::rec(f)
 }
 
+/// What an event shows of a request's credentials: the scheme and the secret's name, never a value.
+pub fn auth_shown(a: &Value) -> String {
+    let secret = a.field("secret").and_then(|s| s.env_secret_name().map(|n| format!("<secret {n}>"))).unwrap_or_else(|| "<secret>".into());
+    let name = a.field("name").and_then(|n| n.as_str()).unwrap_or_default();
+    match a.field("scheme").and_then(|s| s.as_str()).unwrap_or_default() {
+        "bearer" => format!("Bearer {secret}"),
+        "basic" => format!("Basic {name}:{secret}"),
+        "header" => format!("{name}: {secret}"),
+        _ => format!("?{name}={secret}"),
+    }
+}
+
+/// What an event shows of an `HttpFailure`: its name, and its detail if it has one.
+pub fn failure_shown(f: &Value) -> String {
+    match f {
+        Value::Ctor(c) => match c.a.first() {
+            Some(Value::Text(t)) => format!("{}: {}", c.c, t.as_str()),
+            Some(Value::Int(n)) => format!("{}: {n}", c.c),
+            _ => c.c.to_string(),
+        },
+        other => crate::structural::js_string(other),
+    }
+}
+
+/// An `HttpFailure` value.
+pub fn failure(name: &str, detail: Option<Value>) -> Value {
+    Value::ctor("Err", vec![Value::ctor(name, detail.into_iter().collect())])
+}
+
+fn auth(scheme: &str, name: &str, secret: Value) -> R<Value> {
+    if !matches!(secret, Value::Secret(_)) {
+        return fail("runtime", "Auth takes a Secret<Text> (Secrets.get(\"name\"))");
+    }
+    if scheme == "header" {
+        check_header(name, "x", false)?;
+        if matches!(name.to_ascii_lowercase().as_str(), "host" | "content-length" | "transfer-encoding" | "connection") {
+            return fail("runtime", format!("Auth.header can't set {name}"));
+        }
+    }
+    if scheme == "basic" && name.contains(':') {
+        return fail("runtime", "Auth.basic: a user name can't hold `:`");
+    }
+    if (scheme == "query" || scheme == "header") && name.is_empty() {
+        return fail("runtime", format!("Auth.{scheme} needs a name"));
+    }
+    let mut f = Fields::new();
+    f.insert("$".into(), Value::text("auth"));
+    f.insert("scheme".into(), Value::text(scheme));
+    f.insert("name".into(), Value::text(if scheme == "header" { name.to_ascii_lowercase() } else { name.to_string() }));
+    f.insert("secret".into(), secret);
+    Ok(Value::obj(f))
+}
+
+/// `Origin.parse(url)`: the origin of an http(s) URL, made as the program runs (no hash).
+fn parse_origin(t: &str) -> Value {
+    let u = match url::Url::parse(js_trim(t)) {
+        Ok(u) => u,
+        Err(e) => return Value::ctor("Err", vec![Value::text(format!("not a URL ({e})"))]),
+    };
+    if u.scheme() != "https" && u.scheme() != "http" {
+        return Value::ctor("Err", vec![Value::text(format!("an origin is http:// or https://, not {}:", u.scheme()))]);
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        return Value::ctor("Err", vec![Value::text("a URL with a user name or password is not an origin")]);
+    }
+    if u.host_str().is_none_or(str::is_empty) {
+        return Value::ctor("Err", vec![Value::text("the URL has no host")]);
+    }
+    let url = u.origin().ascii_serialization();
+    Value::ctor("Ok", vec![Value::Origin(std::sync::Arc::new(OriginVal { h: String::new(), url }))])
+}
+
+/// The body as bytes: the bytes it was given, or its text.
+fn body_bytes(r: &Value) -> Value {
+    match r.field(BODY_BYTES) {
+        Some(b @ Value::Bytes(_)) => b.clone(),
+        _ => Value::Bytes(std::sync::Arc::new(r.field("body").and_then(|b| b.as_str()).unwrap_or_default().as_bytes().to_vec())),
+    }
+}
+
+fn request_with_body(r: &Value, content_type: &str, body: &str) -> R<Value> {
+    check_header("content-type", content_type, false)?;
+    let r = with(r, "body", Value::text(body));
+    let r = without(&r, BODY_BYTES);
+    Ok(with_in(&r, "headers", "content-type", content_type))
+}
+
+/// `r` without field `k`.
+fn without(r: &Value, k: &str) -> Value {
+    match r {
+        Value::Obj(f) if f.contains_key(k) => {
+            let mut f = (**f).clone();
+            f.shift_remove(k);
+            Value::obj(f)
+        }
+        other => other.clone(),
+    }
+}
+
+const FORM_TYPE: &str = "application/x-www-form-urlencoded";
+/// The longest wait a request may ask for (`Request.withTimeout`), and the default.
+pub const MAX_TIMEOUT_MS: i64 = 30_000;
+
 pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
     let txt = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -548,6 +666,103 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         }
 
         "Request.new" => Ok(make_request(&txt(0), &txt(1), &txt(2), vec![], vec![])),
+        "Request.get" | "Request.post" | "Request.put" | "Request.patch" | "Request.delete" | "Request.head" => {
+            Ok(make_request(&name["Request.".len()..], &txt(0), "", vec![], vec![]))
+        }
+        "Request.withBody" => Ok(without(&with(&r, "body", Value::text(txt(1))), BODY_BYTES)),
+        "Request.withJson" => (|| {
+            let body = stringify(&to_wire_json(&arg(1), 0)?);
+            request_with_body(&r, "application/json", &body)
+        })(),
+        "Request.withFormField" => {
+            let ct = lookup(&r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            let prev =
+                if ct.to_lowercase().starts_with(FORM_TYPE) { r.field("body").and_then(|b| b.as_str()).unwrap_or_default().to_string() } else { String::new() };
+            let mut body = url::form_urlencoded::Serializer::new(prev);
+            body.append_pair(&txt(1), &txt(2));
+            request_with_body(&r, FORM_TYPE, &body.finish())
+        }
+        "Request.withQuery" => {
+            let n = txt(1);
+            let r = match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
+                Some(all) => {
+                    let kept: Vec<Value> = all
+                        .iter()
+                        .filter(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() != Some(n.as_str()))
+                        .cloned()
+                        .collect();
+                    with(&r, QUERY_ALL, Value::list(kept))
+                }
+                None => r,
+            };
+            Ok(with_in(&r, "query", &n, &txt(2)))
+        }
+        "Request.withBytes" => (|| {
+            check_header("content-type", &txt(1), false)?;
+            let r = with(&r, "body", Value::text(""));
+            Ok(with_in(&with(&r, BODY_BYTES, arg(2)), "headers", "content-type", &txt(1)))
+        })(),
+        "Request.withTimeout" => match arg(1) {
+            Value::Int(ms) if (1..=MAX_TIMEOUT_MS).contains(&ms) => Ok(with(&r, "timeout", Value::Int(ms))),
+            other => fail("runtime", format!("Request.withTimeout waits 1 to {MAX_TIMEOUT_MS} ms, not {}", crate::structural::js_string(&other))),
+        },
+        "Request.withAuth" => match arg(1) {
+            a @ Value::Obj(_) if a.field("$").and_then(|t| t.as_str()) == Some("auth") => Ok(with(&r, "auth", a)),
+            _ => fail("runtime", "Request.withAuth takes an Auth (Auth.bearer(secret), ...)"),
+        },
+        "Request.bodyBytes" | "Response.bodyBytes" => Ok(body_bytes(&r)),
+        "Request.headerNames" => Ok(Value::list(match r.field("headers") {
+            Some(Value::Obj(f)) => f.keys().map(Value::text).collect(),
+            _ => vec![],
+        })),
+        "Request.queryAll" => {
+            let n = txt(1);
+            Ok(Value::list(match r.field(QUERY_ALL).and_then(|l| l.as_list()) {
+                Some(all)
+                    if all
+                        .iter()
+                        .any(|kv| kv.as_list().and_then(|kv| kv.first().and_then(|k| k.as_str().map(String::from))).as_deref() == Some(n.as_str())) =>
+                {
+                    all.iter()
+                        .filter_map(|kv| {
+                            let kv = kv.as_list()?;
+                            (kv.first()?.as_str()? == n).then(|| kv.get(1).cloned().unwrap_or_default())
+                        })
+                        .collect()
+                }
+                _ => lookup(&r, "query", &n).into_iter().collect(),
+            }))
+        }
+        "Response.headerNames" => {
+            let mut names: Vec<String> = vec![];
+            for (k, _) in headers_of(&r) {
+                if !names.contains(&k) {
+                    names.push(k);
+                }
+            }
+            Ok(Value::list(names.into_iter().map(Value::text).collect()))
+        }
+        "Response.headerValues" => {
+            let n = txt(1).to_lowercase();
+            Ok(Value::list(headers_of(&r).into_iter().filter(|(k, _)| *k == n).map(|(_, v)| Value::text(v)).collect()))
+        }
+        "Response.isOk" => Ok(Value::Bool(matches!(r.field("status"), Some(Value::Int(s)) if (200..300).contains(s)))),
+        "Response.bytes" => (|| {
+            let st = check_status(&arg(0))?;
+            check_header("content-type", &txt(1), false)?;
+            Ok(resp(st, vec![("content-type", txt(1))], "", vec![(BODY_BYTES, arg(2))]))
+        })(),
+        "Response.redirectWith" => match arg(0) {
+            Value::Int(st @ (301 | 302 | 303 | 307 | 308)) => {
+                check_header("location", &txt(1), false).map(|_| resp(st, vec![("location", txt(1))], "", vec![]))
+            }
+            other => fail("runtime", format!("Response.redirectWith takes 301, 302, 303, 307 or 308, not {}", crate::structural::js_string(&other))),
+        },
+        "Auth.bearer" => auth("bearer", "", arg(0)),
+        "Auth.basic" => auth("basic", &txt(0), arg(1)),
+        "Auth.header" => auth("header", &txt(0), arg(1)),
+        "Auth.query" => auth("query", &txt(0), arg(1)),
+        "Origin.parse" => Ok(parse_origin(&txt(0))),
         "Request.withHeader" => check_header(&txt(1), &txt(2), false).map(|_| with_in(&r, "headers", &txt(1).to_lowercase(), &txt(2))),
         "Request.withoutHeader" => Ok(without_in(&r, "headers", &txt(1).to_lowercase())),
         // The request without one cookie (the others stay, in their order); no cookie header when none is left.

@@ -243,12 +243,13 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // Paths under the workspace, with `/` (the reference was written on Windows).
     let under = Regex::new(r#"<work>[^\s"']*"#).unwrap();
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
-    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.fetchAuth :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
+    let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward) :|Origin\.parse :|Auth\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let doc_lints = Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
     let email = Regex::new(r"\bEmail\b").unwrap();
     // Email and Payments came out of the runtime after it (libraries on Http.send): type
     // searches listed their builtins, and lists of effects named them.
-    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge) :[^\\\n"]*"#).unwrap();
+    // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
+    let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
     let finish = Regex::new(r"Finish with: shadow env finish [A-Za-z0-9_.-]+ req_[0-9a-f]+").unwrap();
     let mut fix = |s: &str| -> String {
         let s = s.replace(&w, "<work>");

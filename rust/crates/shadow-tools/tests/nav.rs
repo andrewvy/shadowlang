@@ -36,7 +36,10 @@ fn notes.show(id: Text): Text / {Db} {
 origin stripe = "https://api.stripe.com"
 
 fn billing.charge(who: Text, cents: Int): Text / {Net} {
-  Response.body(Http.send(stripe, Request.new("POST", "/v1/charges", "customer=" ++ who ++ "&amount=" ++ Int.toText(cents))))
+  match Http.send(stripe, Request.post("/v1/charges") |> Request.withBody("customer=" ++ who ++ "&amount=" ++ Int.toText(cents))) {
+    Ok(r) => Response.body(r),
+    Err(_) => "failed",
+  }
 }
 
 fn shop.checkout(who: Text): Text / {Net, Log} {
@@ -100,7 +103,7 @@ async fn find_by_type_shape_matches_regardless_of_names_order_or_extra_parameter
     assert_eq!((swapped[0].name.as_str(), swapped[0].why.as_deref()), ("billing.charge", Some("same parameters, another order")));
     assert!(Navigator::find_by_type(cb, &ns, "Text -> Text", 50).unwrap().iter().any(|h| h.name == "Text.upper" && h.kind == "builtin"));
     let pure: Vec<String> = Navigator::find_by_type(cb, &ns, "Text -> Text / {}", 50).unwrap().into_iter().map(|h| h.name).collect();
-    assert!(pure.contains(&"greet".to_string()) && !pure.contains(&"api.getUser".to_string()) && !pure.contains(&"Http.get".to_string()));
+    assert!(pure.contains(&"greet".to_string()) && !pure.contains(&"api.getUser".to_string()) && !pure.contains(&"Http.read".to_string()));
     assert!(Navigator::find_by_type(cb, &ns, "Option<Note>", 50).unwrap().iter().any(|h| h.name == "notes.get"));
     assert!(Navigator::find_by_type(cb, &ns, "List<a>, fn(a) -> b -> List<b>", 50).unwrap().iter().any(|h| h.name == "List.map"));
     let e = Navigator::find_by_type(cb, &ns, "Text -> Notee", 50).unwrap_err();
