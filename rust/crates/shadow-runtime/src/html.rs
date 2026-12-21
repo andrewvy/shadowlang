@@ -14,6 +14,12 @@ use std::sync::OnceLock;
 pub const LIVE_JS: &str = include_str!("../data/live.js");
 /// A small classless stylesheet, so a page looks reasonable before it has its own.
 pub const BASE_CSS: &str = include_str!("../data/base.css");
+/// The page's speculation rules: the browser fetches a same-site link's page while the pointer
+/// rests on it (or as it is pressed), so the click finds it already there. Only links that opt in
+/// with `live-prefetch` (on the link or on an element around it) are fetched, since a GET that
+/// changes something must not run because a pointer passed over it; `live-prefetch="off"` opts a
+/// link or a part of the page back out. Data, not code: the CSP allows it by its hash.
+pub const PREFETCH_RULES: &str = r#"{"prefetch":[{"source":"document","where":{"and":[{"selector_matches":"[live-prefetch] a[href^='/'], a[live-prefetch][href^='/']"},{"not":{"selector_matches":"[live-prefetch=off] a, a[live-prefetch=off], a[href^='//'], a[download], a[target]"}}]},"eagerness":"moderate"}]}"#;
 
 /// Elements that have no closing tag.
 pub const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
@@ -75,6 +81,7 @@ const BOOLEAN_ATTRS: &[&str] = &[
     "selected",
     "live",
     "live-app",
+    "live-prefetch",
 ];
 
 /// Attributes whose value is a URL: only http(s), mailto and tel links, and paths, are kept.
@@ -328,20 +335,20 @@ fn go(x: &Value, parent: &str, out: &mut String) {
 
 fn page_start(title: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{BASE_CSS}</style><script>{LIVE_JS}</script></head><body>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{BASE_CSS}</style><script>{LIVE_JS}</script><script type=\"speculationrules\">{PREFETCH_RULES}</script></head><body>",
         escape_text(title)
     )
 }
 
-/// The policy every HTML response carries: no script but the live script, no
-/// plugins, no <base>, no framing, forms post only here. Styles may be inline.
+/// The policy every HTML response carries: no script but the live script (and the page's
+/// speculation rules), no plugins, no <base>, no framing, forms post only here. Styles may be inline.
 pub fn csp() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
-        let sha = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(LIVE_JS.as_bytes()));
+        let sha = |s: &str| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(s.as_bytes()));
         [
             "default-src 'self'".to_string(),
-            format!("script-src 'sha256-{sha}'"),
+            format!("script-src 'sha256-{}' 'sha256-{}'", sha(LIVE_JS), sha(PREFETCH_RULES)),
             "style-src 'self' 'unsafe-inline'".into(),
             "img-src 'self' data: https:".into(),
             "object-src 'none'".into(),
@@ -432,6 +439,24 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Response.html" => html_response(&arg(0), &arg(1)),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn the_prefetch_rules_are_json_on_every_page_and_allowed_by_their_hash() {
+        let rules: serde_json::Value = serde_json::from_str(PREFETCH_RULES).expect("the rules are JSON");
+        assert_eq!(rules["prefetch"][0]["eagerness"], "moderate");
+        assert!(!PREFETCH_RULES.contains("</"), "nothing in the rules can end the script element");
+        let start = page_start("t");
+        assert!(start.contains(&format!("<script type=\"speculationrules\">{PREFETCH_RULES}</script>")));
+        let sha = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(PREFETCH_RULES.as_bytes()));
+        assert!(csp().contains(&format!("'sha256-{sha}'")), "{}", csp());
+        let scripts = csp().split("; ").find(|d| d.starts_with("script-src")).unwrap();
+        assert!(!scripts.contains("unsafe") && scripts.matches("'sha256-").count() == 2, "scripts stay hash-only: {scripts}");
+    }
 }
 
 #[cfg(test)]
