@@ -758,6 +758,23 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             other => fail("runtime", format!("Response.redirectWith takes 301, 302, 303, 307 or 308, not {}", crate::structural::js_string(&other))),
         },
+        // The status and type go out at once; the server runs `body`, which writes the rest.
+        "Response.stream" => (|| {
+            let st = check_status(&arg(0))?;
+            check_header("content-type", &txt(1), false)?;
+            let headers = vec![("content-type", txt(1)), ("cache-control", "no-cache".to_string()), ("x-accel-buffering", "no".to_string())];
+            Ok(resp(st, headers, "", vec![("stream", stream("body", vec![("body", arg(2))]))]))
+        })(),
+        "EventDecoder.new" => Ok(crate::sse::Decoder::default().to_value()),
+        "EventDecoder.feed" => (|| {
+            let mut d = crate::sse::Decoder::from_value(&arg(0))?;
+            let Value::Bytes(b) = arg(1) else { return fail("runtime", "EventDecoder.feed takes Bytes") };
+            let events = d.feed(&b)?;
+            let mut f = Fields::new();
+            f.insert("decoder".into(), d.to_value());
+            f.insert("events".into(), Value::list(events.into_iter().map(|e| e.to_value()).collect()));
+            Ok(Value::obj(f))
+        })(),
         "Auth.bearer" => auth("bearer", "", arg(0)),
         "Auth.basic" => auth("basic", &txt(0), arg(1)),
         "Auth.header" => auth("header", &txt(0), arg(1)),

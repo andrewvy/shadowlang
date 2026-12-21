@@ -169,6 +169,22 @@ fn without_rust_builtins(v: Value) -> Value {
         "Response.decode",
         "Secrets.hmac",
         "Secrets.deriveHmac",
+        // Streaming: answers read and written in parts.
+        "Http.readStream",
+        "Http.sendStream",
+        "Step",
+        "Continue",
+        "Stop",
+        "Response.stream",
+        "Stream",
+        "Stream.write",
+        "Stream.writeBytes",
+        "Stream.event",
+        "ServerEvent",
+        "EventDecoder",
+        "EventDecoder.new",
+        "EventDecoder.feed",
+        "DecodedEvents",
         "Signing.newKey",
         "Signing.publicKey",
         "Signing.sign",
@@ -384,10 +400,13 @@ fn is_removed(source: &str) -> bool {
 }
 
 /// The corpus's messages as they read with `Email` and `Payments` gone: the note on granted
-/// effects names `Net` instead, and the list of effects leaves them out (and `Derive`, newer
-/// than the corpus, which now comes last before `Declassify`).
+/// effects names `Net` instead, and the list of effects leaves them out (and `Derive` and
+/// `Stream`, newer than the corpus, which now come just before and after `Declassify`).
 fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
-    let got = serde_json::to_string(&got).unwrap().replace("`Events`, `Derive` and `Declassify`", "`Events` and `Declassify`");
+    let got = serde_json::to_string(&got)
+        .unwrap()
+        .replace(", `Declassify` and `Stream`", " and `Declassify`")
+        .replace("`Events`, `Derive` and `Declassify`", "`Events` and `Declassify`");
     let want = serde_json::to_string(&want)
         .unwrap()
         .replace("`Events`, `Email`, `Payments` and `Declassify`", "`Events` and `Declassify`")
@@ -527,6 +546,9 @@ fn edits_match_the_corpus() {
         let newer = || {
             table_ref()
                 || (source.contains("else {se }") && serde_json::to_string(&got).unwrap().contains("a builtin with a similar name exists: `Field.set`"))
+                // `Stream.event` came after the corpus and is now the builtin closest to `Even`.
+                || (serde_json::to_string(&got).unwrap().contains("a builtin with a similar name exists: `Stream.event`")
+                    && serde_json::to_string(&want).unwrap().contains("define it in the same patch, or find it by type"))
                 || net_send()
         };
         if got == want

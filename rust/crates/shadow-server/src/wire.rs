@@ -40,6 +40,12 @@ pub enum StreamSpec {
         binary: bool,
     },
     Live(LiveSpec),
+    /// A body the program writes as it goes (Response.stream): `body` runs once the status and
+    /// headers are sent, and each Stream.write goes out as it is made.
+    Body {
+        status: u16,
+        body: Value,
+    },
 }
 
 /// A response as a handler described it.
@@ -81,6 +87,7 @@ fn res_of(v: &Value) -> ResOut {
     let stream = v.field("stream").map(|s| {
         let get = |k: &str| s.field(k).cloned().unwrap_or_default();
         match s.field("kind").and_then(|k| k.as_str()).unwrap_or_default() {
+            "body" => StreamSpec::Body { status: 200, body: get("body") },
             "events" => StreamSpec::Events { topics: text_list(s.field("topics")), named: matches!(s.field("named"), Some(Value::Bool(true))) },
             "socket" => StreamSpec::Socket {
                 topics: text_list(s.field("topics")),

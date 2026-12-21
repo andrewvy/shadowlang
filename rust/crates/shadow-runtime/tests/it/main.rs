@@ -10,4 +10,5 @@ mod net;
 mod postgres;
 mod resources;
 mod runtime;
+mod streams;
 mod tasks;

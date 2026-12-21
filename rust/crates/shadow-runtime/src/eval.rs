@@ -209,7 +209,7 @@ pub(crate) enum Wait {
 
 /// Whether a branch stopped waiting on this effect could be dropped with nothing cut off halfway.
 pub(crate) fn changes_nothing(op: &str) -> bool {
-    READ_OPS.contains(&op) || op == "Http.read"
+    READ_OPS.contains(&op) || op == "Http.read" || op == "Http.readStream"
 }
 
 /// A branch's stop flag; a branch is stopped when its own or any enclosing branch's is set.
@@ -312,7 +312,16 @@ pub struct Runtime {
     journal: Option<Arc<dyn crate::durable::Journal>>,
     /// Jobs a transaction queued, by their id in it, until its batch is written (`job_via_core`).
     queued: RefCell<std::collections::HashMap<String, (String, Vec<Value>)>>,
+    /// Where `Stream.write` sends, while the body of a `Response.stream` runs (`run_stream_body`).
+    sink: RefCell<Option<Sink>>,
 }
+
+/// Where a streamed answer's parts go: the server sends each one on (waiting while the client
+/// is slow), a test keeps them. Err when the client has gone, which stops the body.
+pub type Sink = Arc<dyn Fn(Vec<u8>) -> Result<(), String> + Send + Sync>;
+
+/// The error a body gets when its client has gone; the server stops it quietly.
+pub const CLIENT_GONE: &str = "clientGone";
 
 /// The fuel a recipe's work gets, apart from the run that waits on it: what the waiting run
 /// pays is the same whether the output was made already or not.
@@ -367,6 +376,7 @@ impl Runtime {
             branches: Cell::new(0),
             journal: None,
             queued: RefCell::new(std::collections::HashMap::new()),
+            sink: RefCell::new(None),
         }
     }
 
@@ -603,6 +613,14 @@ impl Runtime {
     }
 
     /// Call a function value.
+    /// Run the body of a `Response.stream`, its `Stream.write`s going to `sink`.
+    pub fn run_stream_body(&self, body: &Value, sink: Sink) -> Result<(), Error> {
+        let before = self.sink.replace(Some(sink));
+        let r = self.call_value(body, vec![]);
+        self.sink.replace(before);
+        r.map(|_| ())
+    }
+
     pub fn call_value(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
         match self.apply(f, args) {
             Ok(v) => Ok(v),
@@ -848,6 +866,12 @@ impl Runtime {
         if name.starts_with("Task.") {
             return self.task(name, args);
         }
+        if name.starts_with("Stream.") {
+            return self.stream_write(name, args);
+        }
+        if name == "Http.readStream" || name == "Http.sendStream" {
+            return self.http_stream(name, args);
+        }
         if name.starts_with("Durable.") {
             return self.durable(name, args);
         }
@@ -1059,28 +1083,7 @@ impl Runtime {
             "Http.read" | "Http.send" => {
                 // A request to a path on the origin: the handler gets the origin's URL, the request
                 // (with its credentials, if any) and whether only public addresses may be reached.
-                let origin = http_origin(op, args.first())?;
-                let req = args.get(1).cloned().unwrap_or_default();
-                let method = req.field("method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
-                if op == "Http.read" && method != "GET" && method != "HEAD" {
-                    return fail(
-                        "runtime",
-                        format!("Http.read sends GET or HEAD, which change nothing elsewhere; a {method} request goes through Http.send, which performs Net"),
-                    );
-                }
-                let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
-                let same_origin =
-                    url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
-                if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
-                    return fail("runtime", format!("{op} sends a request whose path is absolute on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
-                }
-                let mut shown = vec![Value::text(format!("{method} {origin}{path}"))];
-                if let Some(auth) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
-                    // Credentials from a secret: the server puts the value onto the wire, and only if
-                    // the secret is for this origin. The event keeps the secret's name, not a value.
-                    self.require_granted("Secrets", op)?;
-                    shown.push(Value::text(crate::http::auth_shown(auth)));
-                }
+                let (origin, req, shown) = self.outbound(op, &args)?;
                 let call = vec![Value::text(&origin), req, Value::Bool(self.public_only(op, &args)?)];
                 let result = match key {
                     Some(k) if op == "Http.send" => self.handler.perform_keyed(op, &call, k)?,
@@ -1246,6 +1249,151 @@ impl Runtime {
         Ok(self.handler.perform("Derive.keep", &[key, out])?)
     }
 
+    /// `Stream.write`, `Stream.writeBytes` and `Stream.event`: the next part of a streamed answer,
+    /// sent on at once. Only the body of a `Response.stream` can write.
+    fn stream_write(&self, op: &str, args: Vec<Value>) -> R<Value> {
+        let Some(sink) = self.sink.borrow().clone() else {
+            return fail("runtime", format!("{op} writes the body of a streamed answer: call it inside the function given to Response.stream"));
+        };
+        self.check_stop()?;
+        let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let part = match op {
+            "Stream.write" => text(0).into_bytes(),
+            "Stream.writeBytes" => match args.first() {
+                Some(Value::Bytes(b)) => b.to_vec(),
+                _ => return fail("runtime", "Stream.writeBytes takes Bytes"),
+            },
+            "Stream.event" => crate::sse::frame(&text(0), &text(1))?.into_bytes(),
+            _ => return fail("runtime", format!("unknown builtin {op}")),
+        };
+        self.charge(part.len() / 64 + 1)?;
+        let w = self.wait.replace(Wait::Write);
+        let r = sink(part);
+        self.wait.set(w);
+        match r {
+            Ok(()) => Ok(Value::Unit),
+            // The client went away: the body stops here, and the server says nothing of it.
+            Err(_) => Err(Ctl::Err(rt_error(CLIENT_GONE, "the client went away; the streamed answer stopped"))),
+        }
+    }
+
+    /// `Http.readStream` and `Http.sendStream`: the request goes out as with `Http.read` or
+    /// `Http.send`; `start` gets the answer's status and headers, then `step` each part of its
+    /// body as it comes, until either says `Stop` or the body ends. The handler holds the open
+    /// answer (`Http.open`, `Http.next`, `Http.close`); the runtime runs the program's functions.
+    fn http_stream(&self, op: &str, args: Vec<Value>) -> R<Value> {
+        if self.journal.is_some() {
+            return fail(
+                "runtime",
+                format!(
+                    "{op} can't run in a workflow: a step that runs again after a crash can't read the same stream again; use Http.read or Http.send there"
+                ),
+            );
+        }
+        self.check_stop()?;
+        let atom = self.effect_atom(op, &args)?;
+        if let Some(g) = &self.granted
+            && !grant_covers(g.iter(), &atom)
+        {
+            return Err(Ctl::Err(rt_error_with(
+                "denied",
+                format!("effect {atom} is not granted in this environment (called {op})"),
+                &[("effect", &atom), ("op", op)],
+            )));
+        }
+        if irreversible(op) && self.wrapper_at("Db.write").is_some() {
+            return fail(
+                "runtime",
+                format!(
+                    "{op} ran inside a transaction (a handler of Db.write, such as db.atomic), which may run again or write nothing: queue a job that does it instead"
+                ),
+            );
+        }
+        if let Some((node, short)) = self.wrapper_checked(op)? {
+            return self.run_at(node, &short, args);
+        }
+        let (origin, req, shown) = self.outbound(op, &args)?;
+        let (start, step) = (args.get(2).cloned().unwrap_or_default(), args.get(3).cloned().unwrap_or_default());
+        let kind = if op == "Http.readStream" { "read" } else { "send" };
+        let call = vec![Value::text(&origin), req, Value::Bool(self.public_only(op, &args)?), Value::text(kind)];
+        let waiting = if changes_nothing(op) { Wait::Read } else { Wait::Write };
+        let w = self.wait.replace(waiting);
+        let opened = self.handler.perform("Http.open", &call);
+        self.wait.set(w);
+        let opened = opened?;
+        let (response, id) = match &opened {
+            Value::Ctor(c) if &*c.c == "Ok" => {
+                let o = c.a.first().cloned().unwrap_or_default();
+                (o.field("response").cloned().unwrap_or_default(), o.field("stream").cloned().unwrap_or_default())
+            }
+            Value::Ctor(c) => {
+                self.record(op, shown, c.a.first().map(|f| Value::text(crate::http::failure_shown(f))).unwrap_or_default());
+                return Ok(opened);
+            }
+            other => return fail("runtime", format!("{op}: the handler answered {}", show_value(other))),
+        };
+        self.record(op, shown, response.field("status").cloned().unwrap_or_default());
+        // However this ends (Stop, the end of the body, a failure, an error in `step`, a stopped
+        // branch), the handler lets go of the answer.
+        struct Close(Arc<dyn EffectHandler>, Value);
+        impl Drop for Close {
+            fn drop(&mut self) {
+                let _ = self.0.perform("Http.close", std::slice::from_ref(&self.1));
+            }
+        }
+        let _close = Close(self.handler.clone(), id.clone());
+        let step_of = |v: Value| -> R<(bool, Value)> {
+            match v {
+                Value::Ctor(c) if &*c.c == "Continue" || &*c.c == "Stop" => Ok((&*c.c == "Continue", c.a.first().cloned().unwrap_or_default())),
+                other => fail("runtime", format!("{op}: start and step give back Continue(state) or Stop(state), not {}", show_value(&other))),
+            }
+        };
+        let (mut more, mut state) = step_of(self.apply(&start, vec![response])?)?;
+        while more {
+            self.check_stop()?;
+            let w = self.wait.replace(waiting);
+            let part = self.handler.perform("Http.next", std::slice::from_ref(&id));
+            self.wait.set(w);
+            match part? {
+                Value::Bytes(b) => (more, state) = step_of(self.apply(&step, vec![state, Value::Bytes(b)])?)?,
+                Value::Unit => break,
+                failed @ Value::Ctor(_) => return Ok(failed),
+                other => return fail("runtime", format!("{op}: the handler answered {}", show_value(&other))),
+            }
+        }
+        Ok(Value::ctor("Ok", vec![state]))
+    }
+
+    /// The checks of a request to an origin (Http.read, Http.send and their streams): its
+    /// origin's URL, the request, and what its event shows (method and URL, and the secret's name).
+    fn outbound(&self, op: &str, args: &[Value]) -> R<(String, Value, Vec<Value>)> {
+        let origin = http_origin(op, args.first())?;
+        let req = args.get(1).cloned().unwrap_or_default();
+        let method = req.field("method").and_then(|m| m.as_str()).unwrap_or_default().to_string();
+        if (op == "Http.read" || op == "Http.readStream") && method != "GET" && method != "HEAD" {
+            return fail(
+                "runtime",
+                format!(
+                    "{op} sends GET or HEAD, which change nothing elsewhere; a {method} request goes through Http.send or Http.sendStream, which perform Net"
+                ),
+            );
+        }
+        let path = req.field("path").and_then(|p| p.as_str()).unwrap_or_default().to_string();
+        let same_origin =
+            url::Url::parse(&origin).ok().and_then(|base| base.join(&path).ok()).map(|u| u.origin().ascii_serialization()) == Some(origin.clone());
+        if !path.starts_with('/') || path.starts_with("//") || path.chars().any(|c| c == '@' || c == '\\' || js_space(c)) || !same_origin {
+            return fail("runtime", format!("{op} sends a request whose path is absolute on {origin}, such as \"/v1/charges\" (got {})", quote(&path)));
+        }
+        let mut shown = vec![Value::text(format!("{method} {origin}{path}"))];
+        if let Some(auth) = req.field("auth").filter(|a| !matches!(a, Value::Unit)) {
+            // Credentials from a secret: the server puts the value onto the wire, and only if
+            // the secret is for this origin. The event keeps the secret's name, not a value.
+            self.require_granted("Secrets", op)?;
+            shown.push(Value::text(crate::http::auth_shown(auth)));
+        }
+        Ok((origin, req, shown))
+    }
+
     /// The effect a call performs, narrowed to its target: Db<table> for a table op, Http<origin> for Http.read,
     /// Net<origin> for Http.send, Http.forward and Net.connect.
     fn effect_atom(&self, op: &str, args: &[Value]) -> R<String> {
@@ -1258,7 +1406,7 @@ impl Runtime {
                 return Ok(format!("{effect}<{}>", t.name));
             }
         }
-        if (op == "Http.read" || op == "Http.forward" || op == "Http.send" || op == "Net.connect")
+        if matches!(op, "Http.read" | "Http.readStream" | "Http.forward" | "Http.send" | "Http.sendStream" | "Net.connect")
             && let Some(Value::Origin(o)) = args.first()
         {
             return Ok(format!("{effect}<{}>", o.url));
