@@ -10,6 +10,7 @@ mod crypto_builtins;
 mod imports;
 mod interpolation_and_pipes;
 mod jets;
+mod limits;
 mod manage;
 mod passkeys;
 mod passkeys_differential;

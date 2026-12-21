@@ -2,7 +2,7 @@
 //! the program (higher-order and trait-bounded). HTTP, HTML and Bytes builtins
 //! live in their own modules.
 
-use crate::eval::{MAX_LIST, R, Runtime, fail, sized};
+use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, sized};
 use crate::value::*;
 use std::cmp::Ordering;
 
@@ -265,7 +265,13 @@ fn pure(name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             Value::some(Value::text(out))
         }
-        "Text.join" => Value::text(list(x()).iter().map(txt).collect::<Vec<_>>().join(txt(y()))),
+        "Text.join" => {
+            let (parts, sep) = (list(x()), txt(y()));
+            if let Err(e) = joined_size(parts.iter().map(txt), sep) {
+                return Some(Err(e));
+            }
+            Value::text(parts.iter().map(txt).collect::<Vec<_>>().join(sep))
+        }
         "List.length" => Value::Int(list(x()).len() as i64),
         "List.isEmpty" => Value::Bool(list(x()).is_empty()),
         "List.append" => {

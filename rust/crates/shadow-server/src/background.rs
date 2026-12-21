@@ -675,7 +675,9 @@ async fn run_flow(st: &Arc<State>, id: &str, attempt: u32) -> (Option<String>, F
             };
             // The live handler itself, not a request's gate: a pinned run doesn't restart when the pointer moves.
             let rt = background_runtime(&st2, st2.handler.clone(), &rec).with_journal(journal);
-            rt.call(&h, vec![arg]).map(|v| shadow_runtime::value::to_json(&v))
+            let v = rt.call(&h, vec![arg])?;
+            shadow_runtime::eval::check_encodable(&v, "the workflow's result")?;
+            Ok(shadow_runtime::value::to_json(&v))
         })
         .await;
     let out = match out {

@@ -4,7 +4,7 @@
 //! element `{e, a: [[name, value]], c: [nodes], on?: [[event, handler]]}`, a page
 //! `{page, body}`, or `{map, c}`. Nothing in it is ever raw HTML.
 
-use crate::eval::{R, fail};
+use crate::eval::{R, encodable, fail};
 use crate::value::*;
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -368,7 +368,9 @@ pub fn html_response(status: &Value, h: &Value) -> R<Value> {
         ("x-content-type-options", "nosniff".to_string()),
         ("referrer-policy", "same-origin".to_string()),
     ];
-    Ok(crate::http::resp(status, headers, &render_html(h.field("n").unwrap_or(&Value::Unit)), vec![]))
+    let n = h.field("n").unwrap_or(&Value::Unit);
+    encodable(n, "a page's HTML")?;
+    Ok(crate::http::resp(status, headers, &render_html(n), vec![]))
 }
 
 /// The first answer of a live view: the page with the view as it is after init, inside
@@ -426,7 +428,10 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             f.insert("body".into(), n_of(&arg(1)));
             Ok(html(Value::obj(f)))
         }
-        "Html.render" => Ok(Value::text(render_html(&n_of(&arg(0))))),
+        "Html.render" => {
+            let n = n_of(&arg(0));
+            encodable(&n, "a Text of HTML").map(|()| Value::text(render_html(&n)))
+        }
         "Html.on" => Ok(event_attr(&txt(0), handler("msg", "v", arg(1)))),
         "Html.onText" => Ok(event_attr(&txt(0), handler("text", "f", arg(1)))),
         "Html.map" => {
