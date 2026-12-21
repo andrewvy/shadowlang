@@ -75,8 +75,12 @@ async fn rows_written_before_a_rehash_read_after_it() {
     let show = shadow(work, "sh2", &["env", "show", "prod", "--json"]);
     assert!(show.contains("\"ns\": \"sh2_"), "{show}");
     // The table's row type has a new hash; the new definition says the old tag is the same shape.
-    let store = shadow_core::FsStore::open(work.join(".shadow/store")).unwrap();
-    let aliased = store.list("defs/sh2_").unwrap().into_iter().any(|k| store.get(&k).unwrap().unwrap().body.contains("\"aliases\":{\"sh1_"));
+    // Read as the workspace does: a new workspace keeps its code in packs.
+    let store = shadow_store::packed::packed(std::sync::Arc::new(shadow_store::DirStore::open(work.join(".shadow/store")).unwrap()));
+    let mut aliased = false;
+    for k in store.list("defs/sh2_").await.unwrap() {
+        aliased |= store.get(&k).await.unwrap().unwrap().body.contains("\"aliases\":{\"sh1_");
+    }
     assert!(aliased, "the rehashed table names its old row tag");
 
     let (mut child, base) = serve(work, "sh2", &data);

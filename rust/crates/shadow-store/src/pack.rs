@@ -35,6 +35,10 @@ const TRAILER: usize = 4 + 4 + 32;
 pub const MAX_BODY: usize = 64 * 1024 * 1024;
 /// zstd level for packs: most of level 19's ratio on definitions, at a fraction of its time.
 pub const LEVEL: i32 = 9;
+/// zstd level for the small pack each local write makes (an edit's definitions): level 9 made
+/// a packed `shadow edit` slower than writing loose files, and `repack` (or a Hub's) packs the
+/// code densely later.
+pub const FAST_LEVEL: i32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackError(pub String);
@@ -87,6 +91,7 @@ pub struct Dictionary {
     pub id: String,
     pub bytes: Vec<u8>,
     enc: zstd::dict::EncoderDictionary<'static>,
+    enc_fast: zstd::dict::EncoderDictionary<'static>,
     dec: zstd::dict::DecoderDictionary<'static>,
 }
 
@@ -95,6 +100,7 @@ impl Dictionary {
         Dictionary {
             id: content_name(&bytes),
             enc: zstd::dict::EncoderDictionary::copy(&bytes, LEVEL),
+            enc_fast: zstd::dict::EncoderDictionary::copy(&bytes, FAST_LEVEL),
             dec: zstd::dict::DecoderDictionary::copy(&bytes),
             bytes,
         }
@@ -118,6 +124,12 @@ pub fn builtin_dictionary() -> Arc<Dictionary> {
 
 /// A pack of these objects (key, body), compressed with `dict` if given. Keys must be unique.
 pub fn write_pack(items: &[(String, Vec<u8>)], dict: Option<&Dictionary>) -> Result<Vec<u8>, PackError> {
+    write_pack_at(items, dict, false)
+}
+
+/// write_pack, at FAST_LEVEL if `fast` (any reader reads either).
+pub fn write_pack_at(items: &[(String, Vec<u8>)], dict: Option<&Dictionary>, fast: bool) -> Result<Vec<u8>, PackError> {
+    let level = if fast { FAST_LEVEL } else { LEVEL };
     let mut sorted: Vec<&(String, Vec<u8>)> = items.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     if sorted.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -138,8 +150,8 @@ pub fn write_pack(items: &[(String, Vec<u8>)], dict: Option<&Dictionary>) -> Res
     }
     let io = |e: std::io::Error| PackError(e.to_string());
     let mut c = match dict {
-        Some(d) => zstd::bulk::Compressor::with_prepared_dictionary(&d.enc).map_err(io)?,
-        None => zstd::bulk::Compressor::new(LEVEL).map_err(io)?,
+        Some(d) => zstd::bulk::Compressor::with_prepared_dictionary(if fast { &d.enc_fast } else { &d.enc }).map_err(io)?,
+        None => zstd::bulk::Compressor::new(level).map_err(io)?,
     };
     let mut blocks: Vec<(u64, u32, u32)> = vec![];
     let mut entries = Vec::with_capacity(sorted.len());
@@ -179,7 +191,7 @@ pub fn write_pack(items: &[(String, Vec<u8>)], dict: Option<&Dictionary>) -> Res
         index.extend_from_slice(&off.to_le_bytes());
         index.extend_from_slice(&len.to_le_bytes());
     }
-    let frame = zstd::bulk::compress(&index, LEVEL).map_err(io)?;
+    let frame = zstd::bulk::compress(&index, level).map_err(io)?;
     out.extend_from_slice(&frame);
     out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
     out.extend_from_slice(&(index.len() as u32).to_le_bytes());

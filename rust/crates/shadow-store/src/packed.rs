@@ -400,7 +400,8 @@ impl PackedStore {
 
     /// Write `objects` as a pack and add it to the index, folding in `fold` (packs whose
     /// objects are all among `objects`), which are retired. Returns the new pack's id.
-    async fn write_pack(&self, objects: Vec<(String, Vec<u8>)>, fold: Vec<String>, retire_loose: Vec<String>) -> Result<String> {
+    /// `fast`: a write's own pack (FAST_LEVEL); a repack packs densely.
+    async fn write_pack(&self, objects: Vec<(String, Vec<u8>)>, fold: Vec<String>, retire_loose: Vec<String>, fast: bool) -> Result<String> {
         let dict = builtin_dictionary();
         let keys: Vec<String> = {
             let mut k: Vec<String> = objects.iter().map(|(k, _)| k.clone()).collect();
@@ -408,8 +409,10 @@ impl PackedStore {
             k
         };
         let d = dict.clone();
-        let bytes =
-            tokio::task::spawn_blocking(move || pack::write_pack(&objects, Some(&d))).await.map_err(|e| StoreError::Store(e.to_string()))?.map_err(perr)?;
+        let bytes = tokio::task::spawn_blocking(move || pack::write_pack_at(&objects, Some(&d), fast))
+            .await
+            .map_err(|e| StoreError::Store(e.to_string()))?
+            .map_err(perr)?;
         let id = content_name(&bytes);
         let size = bytes.len() as u64;
         let st = self.state().await?;
@@ -466,7 +469,7 @@ impl PackedStore {
                 }
             }
         }
-        self.write_pack(objects, fold, vec![]).await
+        self.write_pack(objects, fold, vec![], true).await
     }
 
     /// Store objects a store service accepted (shadow_store::packhost), bodies as they are to
@@ -654,7 +657,7 @@ impl PackedStore {
             report.objects = objects.len();
             report.packs_before = packs.len();
             report.loose_packed = loose.len();
-            let id = self.write_pack(objects, packs, loose).await?;
+            let id = self.write_pack(objects, packs, loose, false).await?;
             report.pack = Some(id);
         }
         // Delete what was retired long enough ago: a reader that still holds an older index
