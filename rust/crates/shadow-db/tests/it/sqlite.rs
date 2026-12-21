@@ -51,21 +51,21 @@ fn add(code: Text, url: Text): Bool / {Db} {
 }
 "#;
 
-struct Fx {
-    defs: Arc<CodebaseDefs>,
-    store: Arc<MemoryStore>,
-    tables: Arc<SqlTables>,
+pub struct Fx {
+    pub defs: Arc<CodebaseDefs>,
+    pub store: Arc<MemoryStore>,
+    pub tables: Arc<SqlTables>,
     url: String,
     _dir: Option<tempfile::TempDir>,
 }
 
-fn edit(defs: &CodebaseDefs, source: &str, renames: Vec<(String, String)>) {
+pub fn edit(defs: &CodebaseDefs, source: &str, renames: Vec<(String, String)>) {
     let mut cb = defs.0.write().unwrap();
     let req = EditRequest { source: Some(source.into()), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     block_on(cb.edit("main", &req)).unwrap();
 }
 
-fn ns(defs: &CodebaseDefs) -> NsMap {
+pub fn ns(defs: &CodebaseDefs) -> NsMap {
     let mut cb = defs.0.write().unwrap();
     let h = block_on(cb.ns_hash_of("main")).unwrap();
     block_on(cb.get_ns(&h)).unwrap()
@@ -73,7 +73,7 @@ fn ns(defs: &CodebaseDefs) -> NsMap {
 
 /// The databases a test runs on: SQLite, and Postgres when SHADOW_TEST_POSTGRES names one.
 /// Each call makes fresh, empty ones.
-fn databases() -> Vec<(String, Option<tempfile::TempDir>)> {
+pub fn databases() -> Vec<(String, Option<tempfile::TempDir>)> {
     let dir = tempfile::tempdir().unwrap();
     let mut out = vec![(common::sqlite_url(&dir), Some(dir))];
     match common::postgres_url() {
@@ -88,7 +88,7 @@ fn setup(src: &str, with_store: bool) -> Fx {
     setup_on(common::sqlite_url(&dir), Some(dir), src, with_store)
 }
 
-fn setup_on(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool) -> Fx {
+pub fn setup_on(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool) -> Fx {
     let store = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     block_on(cb.init()).unwrap();
@@ -104,19 +104,19 @@ impl Fx {
     fn rt(&self) -> Runtime {
         Runtime::new(self.defs.clone(), RuntimeOptions { handler: self.tables.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: None })
     }
-    fn call(&self, h: &str, args: Vec<Value>) -> Value {
+    pub fn call(&self, h: &str, args: Vec<Value>) -> Value {
         self.rt().call(h, args).unwrap_or_else(|e| panic!("{}", e.message()))
     }
-    fn engine(&self) -> &'static str {
+    pub fn engine(&self) -> &'static str {
         self.tables.engine()
     }
     /// A second connection to the same database, to look at what the engine wrote.
-    fn peek(&self) -> Box<dyn SqlDriver> {
+    pub fn peek(&self) -> Box<dyn SqlDriver> {
         open_database(&self.url, &DRIVERS, None, None).unwrap().connect().unwrap()
     }
 }
 
-fn t(s: &str) -> Value {
+pub fn t(s: &str) -> Value {
     Value::text(s)
 }
 
@@ -141,11 +141,11 @@ fn columns(db: &mut Box<dyn SqlDriver>, engine: &str, table: &str) -> Vec<String
         .collect()
 }
 
-fn rows(db: &mut Box<dyn SqlDriver>, sql: &str) -> Vec<Vec<SqlValue>> {
+pub fn rows(db: &mut Box<dyn SqlDriver>, sql: &str) -> Vec<Vec<SqlValue>> {
     db.inspect(sql).unwrap().into_iter().map(|r| r.into_values().collect()).collect()
 }
 
-fn fields(v: &Value) -> Vec<(String, String)> {
+pub fn fields(v: &Value) -> Vec<(String, String)> {
     let Value::Ctor(c) = v else { panic!("not an option: {v:?}") };
     assert_eq!(&*c.c, "Some", "{v:?}");
     let Value::Rec(f) = &c.a[0] else { panic!("not a record") };
@@ -154,7 +154,7 @@ fn fields(v: &Value) -> Vec<(String, String)> {
     out
 }
 
-fn txt(s: &str) -> SqlValue {
+pub fn txt(s: &str) -> SqlValue {
     SqlValue::Text(s.into())
 }
 
@@ -346,7 +346,7 @@ async fn a_request_still_on_the_old_version_writes_through_up_never_a_stale_shap
         edit(&fx.defs, V2, vec![(shadow_core::short_hash(&v1["Link"]), "LinkV1".into())]);
         let v2 = ns(&fx.defs);
         let entries: IndexMap<String, String> = [("add".to_string(), v2["add"].clone()), ("get".to_string(), v2["get"].clone())].into_iter().collect();
-        fx.tables.prepare(&entries, "").unwrap();
+        fx.tables.prepare(&entries, "", &[]).unwrap();
         // v1 code runs after the table moved to v2's shape
         assert!(fx.call(&v1["add"], vec![t("late"), t("https://late")]).truthy());
         let mut db = fx.peek();

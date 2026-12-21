@@ -1269,7 +1269,16 @@ shadow rollback dev
 curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done":false,"title":"call mom"}]
 ```
 
-Without a `down`, the change is **one-way**. `promote` then wants `--one-way`, and on a strict environment it also asks a human. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
+The old `Todo` has no room for `due`, so the rows lose it, but the database doesn't. What a migration drops is kept beside the table. Had one of the two been due on Friday, `rollback` would say so:
+
+```
+rolled back dev to #065073d7cd in 4.5 ms
+  table todos: 2 rows back to Todo (#b7faa7078c); 1 had fields it has no room for (due), kept for `shadow forward dev`
+```
+
+`shadow forward dev` then gives the row its Friday back. It works in both directions: if the new type leaves out a field, a rollback brings its values back. Changes made in between win. A field that was changed keeps the change, and a row that was deleted stays deleted. A kept field goes for good once no version you can roll back or go forward to uses it.
+
+Without a `down`, the change is **one-way**: nothing is kept, and what `up` drops is gone. `promote` then wants `--one-way`, and on a strict environment it also asks a human. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
 
 **Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
 

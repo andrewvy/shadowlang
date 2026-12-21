@@ -104,7 +104,7 @@ On a strict environment, a new grant waits for a person. The agent can type any 
 
 - **Errors read like rustc's,** with the exact span, a `help:` line and the fix as code. They know common habits from TypeScript, Python and Rust (`return`, `elif`, `null`, `'quotes'`) and tell you what to write instead. `shadow fix` applies the safe fixes.
 - **Typed holes.** Write `?describe` where you haven't decided yet. It typechecks as whatever it needs to be, and promote refuses to ship it.
-- **Data that outlives a deploy.** `table todos: Table<Text, Todo>` keeps typed rows. Changing the row type means declaring a migration, and rollback keeps working.
+- **Data that outlives a deploy.** `table todos: Table<Text, Todo>` keeps typed rows. Changing the row type means declaring a migration, and rollback keeps working: a field the older version has no room for comes back when you go forward again.
 - **Web pages without a JavaScript build.** Markup is a typed `Html` value that is always escaped. Live views run The Elm Architecture on the server: `init`, `update`, `view`, and typed messages from `on:click={Add}`.
 - **Find code by what it does,** not by file: `shadow find ': Text -> Option<Note>'` (by type), `'!Net'` (what can change things elsewhere), `'GET /notes/42'` (what a route reaches).
 - **Branches are sets of changes.** `shadow pick` takes one change to another branch and `shadow back-out` removes one. There are never text-merge conflicts.

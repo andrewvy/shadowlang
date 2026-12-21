@@ -131,7 +131,7 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     let (srv, logs, base) = start(&fx).await;
     let c = reqwest::Client::new();
     assert_eq!(text(&c, c.post(format!("{base}/links/old")).body("https://old")).await, "true");
-    let (_, v1) = ns(&mut fx.envs).await;
+    let (h1, v1) = ns(&mut fx.envs).await;
     edit(&mut fx.envs, V2, vec![(short_hash(&v1["Link"]), "LinkV1".into())]).await;
     let (h2, _) = ns(&mut fx.envs).await;
     fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
@@ -150,7 +150,16 @@ async fn migrate_on_swap_before_serving_and_rollback_runs_down() {
     assert_eq!(text(&c, c.get(format!("{base}/count"))).await, "2");
     let h: Vec<(String, String, i64)> = srv.tables().unwrap().history(50).unwrap().into_iter().map(|m| (m.table, m.action, m.rows)).collect();
     assert_eq!(h, [("links".into(), "migrated".into(), 2), ("links".into(), "migrated".into(), 1), ("links".into(), "created".into(), 0)]);
-    assert_eq!(read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap().tables["links"].shape, v1["Link"]);
+    let state = read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap();
+    assert_eq!(state.tables["links"].shape, v1["Link"]);
+    let moved = |s: &shadow_runtime::tablecheck::SqlState| s.moved.iter().map(|m| (m.rows, m.kept, m.restored)).collect::<Vec<_>>();
+    assert_eq!((state.version.as_deref(), moved(&state)), (Some(h1.as_str()), vec![(2, 1, 0)]), "it says what the rollback did");
+    // forward again: what the first version had no room for is back
+    let ahead = fx.envs.forward_version("prod", None).await.unwrap();
+    fx.envs.promote("prod", &ahead, "human:morgan", PromoteOptions::default()).await.unwrap();
+    c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
+    assert_eq!(json(c.get(format!("{base}/links/new"))).await, serde_json::json!({ "url": "https://new", "hits": 0, "title": "new" }));
+    assert_eq!(moved(&read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap()), [(2, 0, 1)]);
     srv.stop().await;
 }
 
@@ -189,7 +198,7 @@ async fn promote_checks_paths_against_what_the_database_holds_without_opening_it
     cb.init().await.unwrap();
     let defs = CodebaseDefs::new(cb);
     let tables = Arc::new(SqlTables::open(open_database(&fx.url, &DRIVERS, None, None).unwrap(), defs.clone(), "prod", Some(fx.store.clone())).unwrap());
-    tables.prepare(&[("add".to_string(), v1["add"].clone())].into_iter().collect(), "").unwrap();
+    tables.prepare(&[("add".to_string(), v1["add"].clone())].into_iter().collect(), "", &[]).unwrap();
     let rt = Runtime::new(defs.clone(), RuntimeOptions { handler: tables.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: None });
     rt.call(&v1["add"], vec![Value::text("a"), Value::text("https://a")]).unwrap();
     // a shape change with no migration is blocked, even though the store holds no rows

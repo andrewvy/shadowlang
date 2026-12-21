@@ -28,6 +28,7 @@ use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
+use shadow_runtime::tablecheck::{Moved, read_sql_state};
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -1017,11 +1018,16 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                             eprintln!("warning: dropping queued {name} jobs failed: {}", e.text);
                         }
                     }
-                    let data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
+                    let mut data = json!({ "record": to_v(&r.record), "evidence": to_v(&r.evidence), "evidenceHash": r.evidence_hash });
+                    let mut rows = String::new();
+                    if cmd == "forward" {
+                        let (text, moved) = tables_moved(ws, &r.evidence).await;
+                        (rows, data["moved"]) = (text, json!(moved));
+                    }
                     out(
                         json,
                         &format!(
-                            "{}\npromoted: {env} now serves {} (pointer swap in {ms} ms incl. evidence){notified}",
+                            "{}\npromoted: {env} now serves {} (pointer swap in {ms} ms incl. evidence){notified}{rows}",
                             format_evidence(&r.evidence),
                             short_hash(&ns_hash)
                         ),
@@ -1052,7 +1058,17 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 Ok(r) => {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let notified = notify_servers(a.flag("notify")).await;
-                    out(json, &format!("rolled back {} to {} in {ms:.1} ms{notified}", p(1), short_hash(r.ns.as_deref().unwrap_or(""))), to_v(&r));
+                    let evidence: Option<Evidence> = match &r.evidence {
+                        Some(h) => ws.store.get(&format!("evidence/{h}")).await.ok().flatten().and_then(|o| serde_json::from_str(&o.body).ok()),
+                        None => None,
+                    };
+                    let (rows, moved) = match &evidence {
+                        Some(e) => tables_moved(ws, e).await,
+                        None => (String::new(), vec![]),
+                    };
+                    let mut data = to_v(&r);
+                    data["moved"] = json!(moved);
+                    out(json, &format!("rolled back {} to {} in {ms:.1} ms{notified}{rows}", p(1), short_hash(r.ns.as_deref().unwrap_or(""))), data);
                     Ok(0)
                 }
                 Err(e) if e.code == "pending" => Ok(pending_out(ws, &e, json).await),
@@ -2589,6 +2605,56 @@ async fn notify_servers(arg: Option<&str>) -> String {
         });
     }
     format!("\nnotified:{lines}")
+}
+
+/// How long `rollback` and `forward` wait for a server to say what it did to the tables.
+const MOVED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What going to another version did to an environment's tables, a line for each: in rows, as
+/// the server that migrated them reports it, or in words if none does so soon.
+async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
+    let text = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).map(str::to_string);
+    let list = |t: &Value, k: &str| t.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let changed: Vec<&Value> = e.tables.iter().flatten().filter(|t| list(t, "shapes").iter().any(|s| Some(s) != text(t, "row").as_ref())).collect();
+    if changed.is_empty() {
+        return (String::new(), vec![]);
+    }
+    let back = e.kind == "rollback";
+    let again = format!("shadow {} {}", if back { "forward" } else { "rollback" }, e.env);
+    let t0 = Instant::now();
+    let moved = loop {
+        match read_sql_state(&*ws.store, &e.env).await {
+            Ok(Some(s)) if s.version.as_deref() == Some(e.to.as_str()) => break s.moved,
+            _ if t0.elapsed() > MOVED_WAIT => break vec![],
+            _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    };
+    let mut out = String::new();
+    for t in changed {
+        let (name, row) = (text(t, "name").unwrap_or_default(), text(t, "row").unwrap_or_default());
+        let shape = |tag: &str| match text(t, "rowName").filter(|_| tag == row) {
+            Some(n) => format!("{n} ({})", short_hash(tag)),
+            None => short_hash(tag),
+        };
+        let drops = list(t, "drops").join(", ");
+        let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == name).collect();
+        for m in &steps {
+            out +=
+                &format!("\n  table {name}: {} row{} {} {}", m.rows, if m.rows == 1 { "" } else { "s" }, if back { "back to" } else { "on to" }, shape(&m.to));
+            if m.restored > 0 {
+                out += &format!("; {} got {} kept fields back", m.restored, if m.restored == 1 { "its" } else { "their" });
+            }
+            if m.kept > 0 {
+                let what = if drops.is_empty() || steps.len() > 1 { String::new() } else { format!(" ({drops})") };
+                out += &format!("; {} had fields it has no room for{what}, kept for `{again}`", m.kept);
+            }
+        }
+        if steps.is_empty() {
+            let what = if drops.is_empty() { String::new() } else { format!("; without {drops}, which is kept for `{again}`") };
+            out += &format!("\n  table {name}: its rows go {} {} when a server serves this version{what}", if back { "back to" } else { "on to" }, shape(&row));
+        }
+    }
+    (out, moved)
 }
 
 async fn pending_out(ws: &Workspace, e: &ShadowError, json: bool) -> u8 {

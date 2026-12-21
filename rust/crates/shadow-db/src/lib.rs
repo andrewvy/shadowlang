@@ -5,6 +5,7 @@
 pub mod columns;
 pub mod driver;
 pub mod engine;
+mod kept;
 pub mod query;
 pub mod sql;
 

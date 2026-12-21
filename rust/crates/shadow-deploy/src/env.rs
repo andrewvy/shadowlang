@@ -2176,7 +2176,7 @@ impl Environments {
                 }
                 self.evaluate(env, &ns, &PromoteOptions { fresh: true, one_way: true, responsible: None, drop_pending: vec!["*".into()] }).await?.0
             }
-            "rollback" => rollback_evidence(&cur, req.ns.clone().unwrap_or_default(), req.entries.clone()),
+            "rollback" => self.rollback_evidence(&cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,
             "rehash" => {
                 // Re-derive the move from the content alone: same code, new hashes, or refuse.
                 let mut rh = Rehash::new(self.store(), shadow_core::hash::write_version(), true);
@@ -2398,17 +2398,9 @@ impl Environments {
                 self.resolve_entries(&tns, &live).await?
             }
         };
-        let mut evidence = rollback_evidence(&cur, target.clone(), entries.clone());
-        // Rows written since must be readable by the version being restored.
-        let tns = self.cb.get_ns(&target).await?;
-        self.cb.load_ns(&tns).await?;
-        let type_names = self.type_names(&tns);
-        let store = self.store();
-        let before: Vec<String> = cur.entries.values().cloned().collect();
-        let after: Vec<String> = entries.values().cloned().collect();
-        let (_, tblocked) = check_tables(&mut self.cb, &*store, env, &before, &after, CheckKind::Rollback, false, &|t| type_names.get(t).cloned()).await?;
-        evidence.blocked.extend(tblocked);
+        let mut evidence = self.rollback_evidence(&cur, &target, &entries).await?;
         // The version comes back with its static outputs: kept ones are reused, collected ones made again.
+        let after: Vec<String> = entries.values().cloned().collect();
         self.cb.preload(after.iter()).await?;
         let (outputs, recipe_problems) = self.static_outputs(&after, &cur).await?;
         evidence.blocked.extend(recipe_problems);
@@ -2447,6 +2439,25 @@ impl Environments {
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// Evidence of a rollback to `target`, serving `entries`: what it does to the tables, whose
+    /// rows, those written since included, the version restored must be able to read.
+    async fn rollback_evidence(&mut self, cur: &EnvRecord, target: &str, entries: &Entries) -> Result<Evidence> {
+        let mut evidence = Evidence::new(&cur.env, cur.ns.clone(), target.to_string(), "rollback", Some(entries.clone()));
+        let tns = self.cb.get_ns(target).await?;
+        self.cb.load_ns(&tns).await?;
+        let type_names = self.type_names(&tns);
+        let store = self.store();
+        let before: Vec<String> = cur.entries.values().cloned().collect();
+        let after: Vec<String> = entries.values().cloned().collect();
+        let (tables, blocked) =
+            check_tables(&mut self.cb, &*store, &cur.env, &before, &after, CheckKind::Rollback, false, &|t| type_names.get(t).cloned()).await?;
+        evidence.blocked = blocked;
+        if !tables.is_empty() {
+            evidence.tables = Some(tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
+        }
+        Ok(evidence)
     }
 
     /// The version to promote to undo a rollback: `to`, one of those `env` was rolled back from
@@ -2699,10 +2710,6 @@ pub fn mixed_hash_versions(ns: &NsMap, cb: &Codebase) -> Option<String> {
 
 fn rehash_evidence(rec: &EnvRecord, to: String, entries: Entries) -> Evidence {
     Evidence::new(&rec.env, rec.ns.clone(), to, "rehash", Some(entries))
-}
-
-fn rollback_evidence(rec: &EnvRecord, target: String, entries: Entries) -> Evidence {
-    Evidence::new(&rec.env, rec.ns.clone(), target, "rollback", Some(entries))
 }
 
 /// The config keys beyond routes, grants and policy that `set_config` takes, and their shapes.
