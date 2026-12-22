@@ -99,6 +99,12 @@ async fn retries_and_lost_responses() {
     f.lose_next_response(1);
     assert!(s.put_if_absent("k2", "mine").await.unwrap());
     assert_eq!(s.get("k2").await.unwrap().unwrap().body, "mine");
+    // The same where the retry comes while the bucket still has the first one in hand (409).
+    f.lose_next_response_then(409);
+    assert!(s.put_if_absent("k3", "mine").await.unwrap());
+    let tag = s.get("k3").await.unwrap().unwrap().etag;
+    f.lose_next_response_then(409);
+    assert!(s.put_if_match("k3", "newer", Some(&tag)).await.unwrap().is_some());
     // 403 is not retried and says the credentials were refused.
     f.fail_next(403, 1);
     let err = s.get("k1").await.unwrap_err();

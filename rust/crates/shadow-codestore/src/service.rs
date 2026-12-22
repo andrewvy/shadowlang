@@ -1707,7 +1707,8 @@ pub fn json_res(status: u16, v: &Value) -> Response<Body> {
     r
 }
 
-/// An error as the Hub answers it: 403 for a guard, 401 for auth, 404 for missing, 503 while standing by.
+/// An error as the Hub answers it: 403 for a guard, 401 for auth, 404 for missing, and 503 while
+/// standing by, which a client waits out: most often the lease comes back at once.
 pub fn fail(e: &ShadowError) -> Response<Body> {
     let status = match e.code.as_str() {
         "guard" => 403,
@@ -1720,7 +1721,11 @@ pub fn fail(e: &ShadowError) -> Response<Body> {
     if !e.detail.is_empty() {
         body["detail"] = Value::Object(e.detail.clone());
     }
-    json_res(status, &json!({ "error": body }))
+    let mut r = json_res(status, &json!({ "error": body }));
+    if e.message() == UNAVAILABLE {
+        set(&mut r, "retry-after", "1");
+    }
+    r
 }
 
 const PAGE: &str = include_str!("page.html");

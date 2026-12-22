@@ -58,7 +58,11 @@ struct Mem {
     /// Bumped by every write of a key, so a read that started before it doesn't put an old value back.
     version: HashMap<String, u64>,
     epoch: u64,
+    /// The lease as it is held: its tag, and until when.
     held: Option<(String, i64)>,
+    /// The leases written since the last one known to have landed, and that one: the answer to a
+    /// write can get lost, so any of them may be the one in the bucket.
+    wrote: Vec<String>,
     /// Lists by prefix, oldest use first, and the bytes of their keys.
     lists: IndexMap<String, Arc<Vec<String>>>,
     list_bytes: usize,
@@ -132,6 +136,11 @@ impl CoherentStore {
         }
     }
 
+    /// Is this the text of a lease that this store wrote itself (see `Mem::wrote`)?
+    fn wrote(&self, lease: &str) -> bool {
+        self.mem.lock().unwrap().wrote.iter().any(|w| w == lease)
+    }
+
     async fn try_claim(&self) -> R<bool> {
         let cur = self.inner.get(LEASE_KEY).await?;
         let lease = cur.as_ref().and_then(|c| serde_json::from_str::<serde_json::Value>(&c.body).ok());
@@ -148,10 +157,20 @@ impl CoherentStore {
             && let (Some(h), Some(c)) = (&held_etag, &cur)
             && &c.etag != h
         {
-            return Ok(self.lose("the lease was changed by someone else"));
+            if !self.wrote(&c.body) {
+                return Ok(self.lose("the lease was changed by someone else"));
+            }
+            self.hold(&c.etag, until);
         }
         let next_until = now + self.opts.lease_ms;
         let body = json!({ "holder": self.id, "until": next_until }).to_string();
+        {
+            let mut m = self.mem.lock().unwrap();
+            if m.held.is_none() {
+                m.wrote.clear();
+            }
+            m.wrote.push(body.clone());
+        }
         let tag = match &cur {
             Some(c) => self.inner.put_if_match(LEASE_KEY, &body, Some(&c.etag)).await?,
             None => {
@@ -162,14 +181,35 @@ impl CoherentStore {
                 }
             }
         };
-        let Some(tag) = tag else { return Ok(self.lose("lost the race for the lease")) };
+        let (tag, until) = match tag {
+            Some(tag) => {
+                self.mem.lock().unwrap().wrote = vec![body];
+                (tag, next_until)
+            }
+            // The lease is not as it was read, says the bucket. That may be another hub's doing. But
+            // when something on the way sends a write twice, the second is refused because of the
+            // first, and a bucket with copies in several places may have looked at an old one.
+            None => match self.inner.get(LEASE_KEY).await? {
+                Some(l) if self.wrote(&l.body) => {
+                    self.log("the bucket refused to renew the lease, but nobody else has it");
+                    let until = serde_json::from_str::<serde_json::Value>(&l.body).ok().and_then(|l| l["until"].as_i64());
+                    (l.etag, until.unwrap_or(0))
+                }
+                _ => return Ok(self.lose("lost the race for the lease")),
+            },
+        };
         let was_held = held_etag.is_some();
         if !was_held {
             self.clear(); // whatever was remembered from before may be stale
             self.log(&format!("holding the bucket lease as {}", self.id));
         }
-        self.mem.lock().unwrap().held = Some((tag, next_until - 1_000));
-        Ok(true)
+        self.hold(&tag, until);
+        Ok(self.leader())
+    }
+
+    /// This store has the lease with this tag, until a little before it runs out.
+    fn hold(&self, tag: &str, until: i64) {
+        self.mem.lock().unwrap().held = Some((tag.to_string(), until - 1_000));
     }
 
     fn lose(&self, why: &str) -> bool {
