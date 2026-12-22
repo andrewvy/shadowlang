@@ -1030,7 +1030,7 @@ impl Codebase {
             }
             let first: Pending = pending.iter().filter(|(n, _)| !reaches_table.contains(*n)).map(|(a, b)| (a.clone(), b.clone())).collect();
             let second: Pending = pending.iter().filter(|(n, _)| reaches_table.contains(*n)).map(|(a, b)| (a.clone(), b.clone())).collect();
-            let mut hashes = self.hash_terms(&first, &IndexMap::new());
+            let mut hashes = self.hash_terms(&first, &IndexMap::new())?;
             let mut table_hashes: IndexMap<String, String> = IndexMap::new();
             for (n, t) in &batch_tables {
                 let td = match t {
@@ -1057,7 +1057,7 @@ impl Codebase {
                 table_hashes.insert(n.clone(), h);
             }
             let fixed: IndexMap<String, String> = hashes.iter().chain(table_hashes.iter()).map(|(a, b)| (a.clone(), b.clone())).collect();
-            for (n, h) in self.hash_terms(&second, &fixed) {
+            for (n, h) in self.hash_terms(&second, &fixed)? {
                 hashes.insert(n, h);
             }
             for (n, h) in &table_hashes {
@@ -1228,7 +1228,7 @@ impl Codebase {
         if !errors.is_empty() {
             return Ok(None);
         }
-        let hashes = self.hash_terms_with(&pending, &IndexMap::new(), false);
+        let hashes = self.hash_terms_with(&pending, &IndexMap::new(), false)?;
         let changed = edited.iter().filter(|n| ns.get(*n) != hashes.get(*n)).cloned().collect();
         Ok(Some(Early { pending, holes, findings, changed }))
     }
@@ -1268,12 +1268,12 @@ impl Codebase {
 
     /// Hash pending term definitions whose cross-references are by name. Strongly connected
     /// components are hashed as one unit, so mutual recursion gets hashes `<component>.<index>`.
-    fn hash_terms(&mut self, pending: &Pending, fixed: &IndexMap<String, String>) -> IndexMap<String, String> {
+    fn hash_terms(&mut self, pending: &Pending, fixed: &IndexMap<String, String>) -> CbResult<IndexMap<String, String>> {
         self.hash_terms_with(pending, fixed, true)
     }
 
     /// [`Codebase::hash_terms`], storing the definitions only with `put`.
-    fn hash_terms_with(&mut self, pending: &Pending, fixed: &IndexMap<String, String>, put: bool) -> IndexMap<String, String> {
+    fn hash_terms_with(&mut self, pending: &Pending, fixed: &IndexMap<String, String>, put: bool) -> CbResult<IndexMap<String, String>> {
         let mut result: IndexMap<String, String> = IndexMap::new();
         let mut names: Vec<String> = pending.keys().cloned().collect();
         names.sort_by(|a, b| utf16_cmp(a, b));
@@ -1306,7 +1306,7 @@ impl Codebase {
                 let def = term_def(d, p.test);
                 let h = def_hash(&def);
                 if put {
-                    self.put_def(&h, StoredDef::One { v: 1, def });
+                    self.put_term(&scc[0], &h, StoredDef::One { v: 1, def })?;
                 }
                 result.insert(scc[0].clone(), h);
                 continue;
@@ -1330,13 +1330,13 @@ impl Codebase {
             let ms: Vec<Value> = members.iter().map(|m| shadow_core::strip_names_owned(serde_json::to_value(m).unwrap())).collect();
             let comp = hash_of(&json!({ "members": ms }));
             if put {
-                self.put_def(&comp, StoredDef::Members { v: 1, members });
+                self.put_term(&scc.join("`, `"), &comp, StoredDef::Members { v: 1, members })?;
             }
             for (n, i) in &pos {
                 result.insert(n.clone(), format!("{comp}.{i}"));
             }
         }
-        result
+        Ok(result)
     }
 
     /// A table definition from a resolved declaration. Each migration must be a pure, non-generic

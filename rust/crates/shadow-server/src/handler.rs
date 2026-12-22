@@ -6,6 +6,7 @@ use crate::events::EventHub;
 use base64::Engine;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rand::Rng;
+use shadow_core::nested;
 use shadow_db::SqlTables;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
@@ -605,7 +606,7 @@ impl EffectHandler for LiveHandler {
                 })
                 .map_err(|e: shadow_store::StoreError| store_err(e))?;
                 let v = match kept {
-                    Some(b) => Some(serde_json::from_str(&b).map_err(store_err).and_then(|j| shadow_runtime::value::from_json(&j).map_err(store_err))?),
+                    Some(b) => Some(nested::from_str(&b).map_err(store_err).and_then(|j| shadow_runtime::value::from_json(&j).map_err(store_err))?),
                     None => None,
                 };
                 Ok(if op == "Derive.keep" { v.unwrap_or_else(|| args.get(1).cloned().unwrap_or_default()) } else { Value::opt(v) })

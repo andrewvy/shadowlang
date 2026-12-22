@@ -30,6 +30,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use shadow_core::nested;
 use shadow_store::{ObjectStore, StoreError};
 
 /// How long a claim lasts without being renewed. A running server renews it every third of this.
@@ -127,7 +128,7 @@ impl RunState {
 }
 
 pub fn parse_state(body: &str) -> Option<RunState> {
-    serde_json::from_str(body).ok()
+    nested::from_str(body).ok()
 }
 
 /// Read a run state with its etag.
@@ -278,7 +279,7 @@ pub async fn enqueue(store: &dyn ObjectStore, env: &str, entry: &JobEntry) -> Re
 }
 
 pub async fn get_entry(store: &dyn ObjectStore, env: &str, seq: i64) -> Result<Option<JobEntry>> {
-    Ok(store.get(&entry_key(env, seq)).await?.and_then(|o| serde_json::from_str(&o.body).ok()))
+    Ok(store.get(&entry_key(env, seq)).await?.and_then(|o| nested::from_str(&o.body).ok()))
 }
 
 /// Fill a hole a writer left (create-only: the real entry and the filler cannot both land).
@@ -443,7 +444,7 @@ pub async fn start_flow(store: &dyn ObjectStore, env: &str, id: &str, start: &Fl
 }
 
 pub async fn flow_start(store: &dyn ObjectStore, env: &str, id: &str) -> Result<Option<FlowStart>> {
-    Ok(store.get(&flow_start_key(env, id)).await?.and_then(|o| serde_json::from_str(&o.body).ok()))
+    Ok(store.get(&flow_start_key(env, id)).await?.and_then(|o| nested::from_str(&o.body).ok()))
 }
 
 /// Runs that have not ended.
@@ -468,7 +469,7 @@ pub async fn flow_journal(store: &dyn ObjectStore, env: &str, id: &str) -> Resul
         let got = futures::future::join_all(chunk.iter().map(|k| store.get(k))).await;
         for (k, o) in chunk.iter().zip(got) {
             if let Some(o) = o?
-                && let Ok(e) = serde_json::from_str::<crate::durable::Entry>(&o.body)
+                && let Ok(e) = nested::from_str::<crate::durable::Entry>(&o.body)
             {
                 let pos = k[prefix.len()..].replace("%2F", "/");
                 out.push((pos, e));
@@ -501,12 +502,12 @@ pub async fn put_flow_entry(
     if store.put_if_absent(&k, &body).await? {
         return Ok(e.clone());
     }
-    Ok(store.get(&k).await?.and_then(|o| serde_json::from_str(&o.body).ok()).unwrap_or_else(|| e.clone()))
+    Ok(store.get(&k).await?.and_then(|o| nested::from_str(&o.body).ok()).unwrap_or_else(|| e.clone()))
 }
 
 /// The nth send of a signal to a run, if it has come.
 pub async fn flow_signal(store: &dyn ObjectStore, env: &str, id: &str, name: &str, n: u32) -> Result<Option<serde_json::Value>> {
-    Ok(store.get(&signal_key(env, id, name, n)).await?.and_then(|o| serde_json::from_str::<serde_json::Value>(&o.body).ok()).and_then(|v| v.get("v").cloned()))
+    Ok(store.get(&signal_key(env, id, name, n)).await?.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok()).and_then(|v| v.get("v").cloned()))
 }
 
 /// Send a signal to a run: false if there is no such run or it has ended. A sleeping run

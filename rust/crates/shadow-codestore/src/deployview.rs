@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
+use shadow_core::nested;
 use shadow_deploy::Trust;
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
@@ -102,7 +103,7 @@ fn sees(tok: &TokenRecord, env: &str) -> bool {
 async fn get_json<T: DeserializeOwned>(store: &GuardedStore, key: &str) -> R<Option<T>> {
     match store.get(key).await.map_err(store_fail)? {
         None => Ok(None),
-        Some(o) => Ok(serde_json::from_str(&o.body).ok()),
+        Some(o) => Ok(nested::from_str(&o.body).ok()),
     }
 }
 

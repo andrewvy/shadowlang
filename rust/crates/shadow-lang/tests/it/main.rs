@@ -3,5 +3,6 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod lint_spans;
+mod nesting;
 mod parse;
 mod render;

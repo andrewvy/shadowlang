@@ -73,6 +73,14 @@
    }
   ],
   [
+   "S0109",
+   {
+    "title": "code nested too deep",
+    "text": "Code can nest at most 2000 levels. A call inside a call is a level, and so are an `else if`, each operator of a chain such as `a ++ b ++ c`, and each statement of a block, because a statement holds the rest of its block. An element inside another is two. So a function or a test has room for close to 2000 statements in a row.",
+    "next": "move part of the code into a function of its own"
+   }
+  ],
+  [
    "S0110",
    {
     "title": "markup does not parse",

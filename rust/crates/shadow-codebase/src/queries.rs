@@ -8,7 +8,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
-use shadow_core::short_hash;
+use shadow_core::{nested, short_hash};
 use shadow_lang::core::{direct_deps, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_term, lint_type};
 use shadow_lang::print::{Names, print_def, print_effect, print_sig, print_type};
@@ -114,7 +114,7 @@ impl Codebase {
         let o = self.store.get(&bundle_key(&roots)).await.ok().flatten();
         let mut bundled = false;
         if let Some(o) = o
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&o.body)
+            && let Ok(v) = nested::from_str::<serde_json::Value>(&o.body)
             && let Some(defs) = v.get("defs").and_then(|d| d.as_object())
         {
             bundled = true;

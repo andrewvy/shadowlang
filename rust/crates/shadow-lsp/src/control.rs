@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{JsNum, ShadowError};
-use shadow_core::short_hash;
+use shadow_core::{nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{Entries, Evidence};
 use shadow_deploy::review::format_review;
@@ -322,7 +322,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                         .await
                         .map_err(|e| err("store", e.to_string()))?
                         .ok_or_else(|| err("missing", format!("no evidence {h}")))?;
-                    let evidence: Evidence = serde_json::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
+                    let evidence: Evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
                     Ok(json!({
                         "status": "blocked",
                         "message": format!("{env} was not promoted: {}", evidence.blocked.join("; ")),

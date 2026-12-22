@@ -26,9 +26,9 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Def, ExprKind, LibDef, StoredDef, TermDef};
-use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
-use shadow_core::{hash_of, short_hash};
+use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, walk_expr};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
@@ -113,6 +113,8 @@ enum Checked {
     Missing,
     /// Not a definition, or not the one its key names.
     Bad,
+    /// Nests too deep to read, and why.
+    Deep(String),
 }
 
 fn check_one(key: &str, body: Option<String>) -> Checked {
@@ -120,14 +122,19 @@ fn check_one(key: &str, body: Option<String>) -> Checked {
     if let Some(o) = checked_before(key, &body) {
         return Checked::Ok(o);
     }
-    match serde_json::from_str::<StoredDef>(&body) {
-        Ok(o) if hashes_to_key(key, &o) => {
+    match read_def(key, &body) {
+        Some(o) => {
             let o = Arc::new(o);
             remember_checked(key, body, &o);
             Checked::Ok(o)
         }
-        _ => Checked::Bad,
+        None => nested::too_deep(&body).map_or(Checked::Bad, Checked::Deep),
     }
+}
+
+/// The definition that `body` holds, if it is the one `key` names.
+fn read_def(key: &str, body: &str) -> Option<StoredDef> {
+    nested::read(body, |o: StoredDef| hashes_to_key(key, &o).then_some(o)).ok().flatten()
 }
 
 /// Definitions this process has already parsed and checked against their keys, with the
@@ -171,9 +178,6 @@ fn remember_checked(key: &str, body: String, o: &Arc<StoredDef>) {
 /// Below this many definitions, checking on other threads costs more than it saves.
 const PARALLEL_CHECK_MIN: usize = 32;
 
-/// Stack for a checking thread: as much as the CLI's main thread has (only touched pages are used).
-const CHECK_STACK: usize = 64 * 1024 * 1024;
-
 /// Parse and check definitions, in order, spread over the machine's cores.
 fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
@@ -200,10 +204,9 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|c| {
-                // Definitions nest deeply: parsing and hashing one recurses as far as the main thread may.
                 std::thread::Builder::new()
                     .name("check".into())
-                    .stack_size(CHECK_STACK)
+                    .stack_size(nested::STACK)
                     .spawn_scoped(s, move || {
                         c.into_iter()
                             .map(|(k, b)| {
@@ -358,13 +361,14 @@ impl Codebase {
                     let key = format!("defs/{k}");
                     if self.store.evict(&key)
                         && let Some(body) = self.store.get_body(&key).await.map_err(store_err)?
-                        && let Some(o) = serde_json::from_str::<StoredDef>(&body).ok().filter(|o| hashes_to_key(&k, o))
+                        && let Some(o) = read_def(&k, &body)
                     {
                         self.keep(&k, Arc::new(o));
                         continue;
                     }
                     return Err(err("integrity", format!("definition {} in the store does not hash to its key; refusing to load it", short_hash(&k))));
                 }
+                Checked::Deep(why) => return Err(err("integrity", format!("definition {} in the store can't be read: {why}", short_hash(&k)))),
             }
         }
         Ok(())
@@ -375,8 +379,7 @@ impl Codebase {
     pub fn adopt_defs(&mut self, objects: &[(String, String)]) -> CbResult<()> {
         for (k, body) in objects {
             let k = k.strip_prefix("defs/").unwrap_or(k);
-            let parsed: Option<StoredDef> = serde_json::from_str(body).ok();
-            if !parsed.is_some_and(|p| self.accept(k, p)) {
+            if !nested::read(body, |p: StoredDef| self.accept(k, p)).unwrap_or(false) {
                 return Err(err("integrity", format!("definition {} does not hash to its key; refusing to load it", short_hash(k))));
             }
         }
@@ -444,7 +447,12 @@ impl Codebase {
     }
 
     pub(crate) fn put_def(&mut self, key: &str, obj: StoredDef) {
-        self.put_object(format!("defs/{key}"), serde_json::to_string(&obj).expect("def json"));
+        let json = serde_json::to_string(&obj).expect("def json");
+        self.put_def_json(key, obj, json);
+    }
+
+    fn put_def_json(&mut self, key: &str, obj: StoredDef, json: String) {
+        self.put_object(format!("defs/{key}"), json);
         match &obj {
             StoredDef::Members { members, .. } => {
                 for (i, m) in members.iter().enumerate() {
@@ -458,6 +466,23 @@ impl Codebase {
             }
         }
         self.stored.entry(key.to_string()).or_insert_with(|| Arc::new(obj));
+    }
+
+    /// [`Codebase::put_def`] for a function or test, or a cycle of them, that was just checked.
+    /// `name` is refused if what it is stored as could not be read back.
+    pub(crate) fn put_term(&mut self, name: &str, key: &str, obj: StoredDef) -> CbResult<()> {
+        let json = serde_json::to_string(&obj).expect("def json");
+        let levels = nested::nesting(&json);
+        if levels > nested::MAX_DEFINITION {
+            return Err(err_with(
+                "check",
+                format!("`{name}` nests {levels} levels deep as it is stored, and at most {} can be read back", nested::MAX_DEFINITION),
+                [("name".to_string(), json!(name))].into_iter().collect(),
+                DiagParts::default().id("S0109").help(vec![Help::msg("move part of its code into a function of its own")]),
+            ));
+        }
+        self.put_def_json(key, obj, json);
+        Ok(())
     }
 
     /// Store a definition built by the toolchain rather than written in a patch (the chain

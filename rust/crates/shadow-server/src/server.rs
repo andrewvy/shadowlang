@@ -32,6 +32,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use shadow_codebase::Codebase;
 use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_core::hash::short_hash;
+use shadow_core::nested;
 use shadow_db::{Database, SqlTables};
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
@@ -224,7 +225,7 @@ impl State {
         let mut outputs = vec![];
         if let Some(eh) = &rec.evidence
             && let Ok(Some(o)) = self.store.get(&format!("evidence/{eh}")).await
-            && let Ok(e) = serde_json::from_str::<serde_json::Value>(&o.body)
+            && let Ok(e) = nested::from_str::<serde_json::Value>(&o.body)
         {
             let mut statics = self.handler.statics.write().unwrap();
             for x in e["outputs"].as_array().into_iter().flatten() {
@@ -1025,7 +1026,7 @@ impl State {
     async fn derived(self: &Arc<Self>, hex: &str, rec: &Arc<EnvRecord>, head: bool) -> Result<Outcome, String> {
         let env = self.env.clone();
         let not_found = || plain(404, "no such recipe\n", vec![h("x-shadow-env", env.as_str())]);
-        let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| serde_json::from_str::<serde_json::Value>(&o.body).ok());
+        let read = |o: Option<shadow_core::StoredObject>| o.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok());
         let made = self.handler.statics.read().unwrap().get(hex).cloned();
         let made = match made {
             Some(j) => Some(j),

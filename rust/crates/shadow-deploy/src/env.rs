@@ -21,7 +21,7 @@ use shadow_codebase::rehash::Rehash;
 use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type};
 use shadow_core::error::{DiagParts, Help, ShadowError};
-use shadow_core::{canonical, hash_of, short_hash};
+use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
@@ -381,7 +381,7 @@ fn responders<'a>(ret: &Type, impls: &'a HashMap<String, RespondImpl>) -> Vec<(&
 
 async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
     let Some(o) = cb.store.get(key).await.map_err(store_err)? else { return Ok(None) };
-    let v = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
+    let v = nested::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
     Ok(Some((v, o.etag)))
 }
 
@@ -1963,7 +1963,7 @@ impl Environments {
         let mut before = HashMap::new();
         if let Some(eh) = &cur.evidence
             && let Ok(Some(o)) = self.store().get(&format!("evidence/{eh}")).await
-            && let Ok(e) = serde_json::from_str::<Evidence>(&o.body)
+            && let Ok(e) = nested::from_str::<Evidence>(&o.body)
         {
             for x in e.outputs.unwrap_or_default() {
                 if let (Some(k), Some(v)) = (x["key"].as_str(), x.get("value")) {

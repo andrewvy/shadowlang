@@ -42,10 +42,35 @@ fn begin(id: Text, body: Text): Response / {Db, Net<mail>, Workflows} {
 fn approve(run: Text, body: Text): Response / {Workflows} {
   if Workflows.signal(run, approved(), true) { Response.ok("sent") } else { Response.notFound("no such run") }
 }
+
+type Nest = End | In(Nest)
+type Kept = { nest: Nest }
+table kept: Table<Text, Kept>
+
+fn nest(levels: Int, held: Nest): Nest {
+  if levels == 0 { held } else { nest(levels - 1, In(held)) }
+}
+
+fn levels(n: Nest, seen: Int): Int {
+  match n { End => seen, In(held) => levels(held, seen + 1) }
+}
+
+fn measure(given: Nest): Unit / {Db, Durable} {
+  Table.put(kept, "it", Kept { nest: given });
+  let read = Table.get(kept, "it");
+  Table.put(kept, "it", Kept { nest: End });
+  Durable.sleep(100);
+  let was = match read { Some(k) => levels(k.nest, 0), None => 0 };
+  Db.put("measured", "${levels(given, 0)} given, ${was} read")
+}
+
+fn deep(body: Text): Response / {Db, Workflows} {
+  Response.created(Workflows.start(measure, nest(400, End)))
+}
 "#;
 
 fn routes() -> IndexMap<String, String> {
-    [("POST /begin/:id", "begin"), ("POST /approve/:run", "approve")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    [("POST /begin/:id", "begin"), ("POST /approve/:run", "approve"), ("POST /deep", "deep")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
 async fn edit(envs: &mut Environments, source: &str) -> String {
@@ -206,6 +231,19 @@ async fn a_workflow_sleeps_waits_for_a_signal_and_finishes_once() {
     // An ended run takes no more signals.
     assert_eq!(post(&fx.servers[0], &format!("/approve/{run}")).await.0, 404);
     assert_eq!(post(&fx.servers[0], "/approve/wf_nope").await.0, 404);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// What a run is given, and what its journal keeps of a step, may nest deeper than JSON readers go
+/// by themselves. After the sleep both are read again; the row that was read is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workflow_keeps_deep_values() {
+    let fx = setup(1).await;
+    let (status, run) = post(&fx.servers[0], "/deep").await;
+    assert_eq!(status, 201, "{run}");
+    assert_eq!(until(|| async { kv(&fx.store, "measured").await }).await, "400 given, 400 read");
     for s in fx.servers {
         s.stop().await;
     }

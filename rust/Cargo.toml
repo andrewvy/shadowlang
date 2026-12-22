@@ -13,7 +13,9 @@ rust-version = "1.97"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: parse decimals with correct rounding, as JavaScript does.
 # Without it some floats read back one ulp off and hash differently.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# unbounded_depth: stored code nests past serde_json's own limit (shadow-core's nested.rs).
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
+stacker = "0.1"
 sha2 = "0.10"
 md-5 = "0.10"
 hex = "0.4"

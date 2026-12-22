@@ -304,6 +304,32 @@ fn many(): Bool / {Db} { Table.getMany(issues, [8, 7, 7]) == [None, Some(mk()), 
     );
 }
 
+/// Each branch is two levels of JSON.
+const TREES: &str = r#"
+type Tree = Leaf | Branch(Int, Tree)
+type Page = { tree: Tree, title: Text }
+table pages: Table<Text, Page>
+fn page(n: Int): Page { Page { tree: List.fold(List.range(0, n), Leaf, fn(t: Tree, i: Int) => Branch(i, t)), title: "p" } }
+fn save(n: Int): Unit / {Db} { Table.put(pages, "k", page(n)) }
+fn load(n: Int): Bool / {Db} { Table.get(pages, "k") == Some(page(n)) && Table.rows(pages) == [page(n)] }
+"#;
+
+#[test]
+fn deep_values_read_back_and_too_deep_ones_are_refused() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, TREES, false);
+        let ns = ns(&fx.defs);
+        for n in [1, 62, 63, 64, 65, 200, 500] {
+            fx.call(&ns["save"], vec![Value::Int(n)]);
+            assert!(matches!(fx.call(&ns["load"], vec![Value::Int(n)]), Value::Bool(true)), "{n} on {}", fx.engine());
+        }
+        let e = fx.rt().call(&ns["save"], vec![Value::Int(501)]).unwrap_err();
+        assert_eq!(e.code, "limit");
+        assert_eq!(e.message(), "column tree would nest 1002 levels of JSON, and a table keeps at most 1000");
+        assert!(matches!(fx.call(&ns["load"], vec![Value::Int(500)]), Value::Bool(true)), "the row is as it was");
+    }
+}
+
 /// How Postgres would run a statement as the driver writes it, with reading a whole table priced
 /// out: a table this small would otherwise be read whole even where an index serves.
 fn pg_plan(db: &mut Box<dyn SqlDriver>, s: &Stmt) -> String {

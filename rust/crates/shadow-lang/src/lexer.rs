@@ -3,6 +3,7 @@
 //! It works on UTF-16 code units, so every position (and so every diagnostic)
 //! has the line and column editors and the LSP expect.
 
+use crate::surface::MAX_LEVELS;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 
@@ -207,6 +208,8 @@ struct Lexer {
     toks: Vec<Tok>,
     /// `///` lines, in order: where each starts and its text after `///` (and one space).
     docs: Vec<(Pos, String)>,
+    /// How many elements and texts with `${..}` parts are being read, each inside the one before.
+    open: usize,
 }
 
 /// One `///` line: where it starts, and its text after `///` and one space.
@@ -383,6 +386,18 @@ impl Lexer {
         )
     }
 
+    /// Read something that can hold more of its kind.
+    fn inside(&mut self, read: impl FnOnce(&mut Lexer) -> PResult<()>) -> PResult<()> {
+        if self.open >= MAX_LEVELS {
+            let at = self.here();
+            return Err(too_deep(Span::new(at, Pos::new(at.line, at.col + 1)), ONE_TOO_MANY));
+        }
+        self.open += 1;
+        let r = read(self);
+        self.open -= 1;
+        r
+    }
+
     /// A text literal at i (its `"` at pos). Plain text is one Text token. Text with `${expr}`
     /// parts is TextStart (the text before the first `${`), the expression's own tokens, then
     /// TextMid for the text between `}` and the next `${`, and TextEnd for the rest.
@@ -418,7 +433,7 @@ impl Lexer {
                 if self.markup_here() {
                     self.element()?;
                 } else {
-                    self.one()?;
+                    self.inside(Self::one)?;
                 }
             }
             let at = self.here();
@@ -669,6 +684,10 @@ impl Lexer {
     }
 
     fn element(&mut self) -> PResult<()> {
+        self.inside(Self::element_inner)
+    }
+
+    fn element_inner(&mut self) -> PResult<()> {
         let pos = self.here();
         self.adv(1);
         if self.is(self.i, b'>') {
@@ -756,7 +775,7 @@ pub fn lex(src: &str) -> PResult<Vec<Tok>> {
 
 /// The tokens and the `///` doc lines.
 pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
-    let mut l = Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: Vec::new(), docs: Vec::new() };
+    let mut l = Lexer { src: src.encode_utf16().collect(), i: 0, line: 1, col: 1, toks: Vec::new(), docs: Vec::new(), open: 0 };
     while l.i < l.src.len() {
         if l.markup_here() {
             l.element()?;
@@ -768,6 +787,23 @@ pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
     l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0.0, pos: here, end: here });
     let docs = l.docs.into_iter().map(|(pos, text)| DocLine { pos, text }).collect();
     Ok((l.toks, docs))
+}
+
+/// The label where one construct more is inside others than code may nest.
+pub const ONE_TOO_MANY: &str = "one level too many";
+
+/// Code that nests more than [`MAX_LEVELS`] levels.
+pub fn too_deep(span: Span, label: impl Into<String>) -> Box<ShadowError> {
+    perr(
+        format!("code nested more than {MAX_LEVELS} levels deep"),
+        span.start,
+        DiagParts::default()
+            .id("S0109")
+            .span(span)
+            .label(label)
+            .note("a statement holds the rest of its block, and an operator the chain before it, so each of them is a level")
+            .help(vec![Help::msg("move part of this into a function of its own")]),
+    )
 }
 
 fn closer(open: &str) -> &'static str {

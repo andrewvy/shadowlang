@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{TableDef, Type};
 use shadow_core::hash::{self, HashVersion};
+use shadow_core::nested;
 use shadow_store::ObjectStore;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -117,7 +118,7 @@ impl Rehash {
             if !self.in_progress.insert(b.to_string()) {
                 return Err(err("integrity", format!("{} refers to itself through its own content", hash::short_hash(b))));
             }
-            let value: Value = serde_json::from_str(&body).map_err(|_| err("integrity", format!("{kind}/{b} is not JSON")))?;
+            let value: Value = nested::from_str(&body).map_err(|_| err("integrity", format!("{kind}/{b} is not JSON")))?;
             if kind == "releases" && value.get("sig").is_some_and(|s| !s.is_null()) {
                 self.in_progress.remove(b);
                 self.frozen.insert(b.to_string());
@@ -153,7 +154,7 @@ impl Rehash {
                 continue;
             }
             if let Some(o) = self.store.get(&format!("defs/{b}")).await.map_err(store_err)?
-                && let Ok(v) = serde_json::from_str::<Value>(&o.body)
+                && let Ok(v) = nested::from_str::<Value>(&o.body)
             {
                 self.freeze_if_signed_pin(&b, &v).await?;
             }
@@ -233,7 +234,7 @@ impl Rehash {
     /// The key a rewritten object goes under in the target version. Keeps `old` when the
     /// content did not change and `old` is already in the target version.
     fn key_of(&self, kind: &str, old: &str, value: &mut Value, old_body: &str) -> CbResult<String> {
-        let unchanged = serde_json::from_str::<Value>(old_body).is_ok_and(|v| &v == value);
+        let unchanged = nested::from_str::<Value>(old_body).is_ok_and(|v| &v == value);
         if unchanged && old.starts_with(&format!("{}_", self.to.name)) {
             return Ok(old.to_string());
         }
@@ -346,7 +347,7 @@ fn add_table_aliases(old_body: &str, value: &mut Value) {
     if new_def.get("kind").and_then(Value::as_str) != Some("table") {
         return;
     }
-    let Ok(old) = serde_json::from_str::<Value>(old_body) else { return };
+    let Ok(old) = nested::from_str::<Value>(old_body) else { return };
     let (Ok(old_t), Ok(new_t)) = (serde_json::from_value::<TableDef>(table_body(&old["def"])), serde_json::from_value::<TableDef>(table_body(new_def))) else {
         return;
     };

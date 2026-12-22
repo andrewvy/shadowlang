@@ -24,7 +24,7 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_codebase::{DocMap, NsMap, libs_of};
 use shadow_core::error::ShadowError;
-use shadow_core::short_hash;
+use shadow_core::{nested, short_hash};
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
@@ -653,7 +653,7 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
         }
         let Some(ev) = &rec.evidence else { continue };
         let Ok(Some(o)) = envs.cb.store.get(&format!("evidence/{ev}")).await else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&o.body) else { continue };
+        let Ok(v) = nested::from_str::<Value>(&o.body) else { continue };
         for t in v["tests"].as_array().into_iter().flatten() {
             let Some(n) = t["name"].as_str() else { continue };
             if let Some((_, th)) = tests.iter().find(|(tn, _)| tn == n) {
