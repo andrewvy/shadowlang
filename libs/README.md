@@ -3,7 +3,7 @@
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
 library's source. None has tables, and all are pure except assets (`Derive`), db (`Db`)
-and the mail providers (`Net` for one host each).
+and the providers of mail and models (`Net` for one host each).
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
@@ -18,6 +18,8 @@ and the mail providers (`Net` for one host each).
 | [`shadowlang/tzdata`](tzdata/tzdata.shd) | | The IANA time zones as `std.Zone` values: `tzdata.zone("Europe/Oslo")`, and `tzdata.names()` for a menu. Written by [`generate.py`](tzdata/generate.py) from an IANA release |
 | [`shadowlang/email`](email/email.shd) | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
 | [`shadowlang/resend`](resend/resend.shd), [`shadowlang/postmark`](postmark/postmark.shd) | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
+| [`shadowlang/ai`](ai/ai.shd) | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
+| [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
 
 Two more are about databases:
 
@@ -28,7 +30,8 @@ Two more are about databases:
 
 [`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's
 page from them; [`example/mail.shd`](example/mail.shd) sends mail,
-[`example/queries.shd`](example/queries.shd) queries its own tables, and
+[`example/queries.shd`](example/queries.shd) queries its own tables,
+[`example/assistant.shd`](example/assistant.shd) asks a model, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them

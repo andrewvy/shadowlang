@@ -1,0 +1,257 @@
+// shadowlang/ai: asking a language model, without saying whose. An app performs the Model
+// effect; a provider's library (shadowlang/anthropic) handles it.
+
+// ---------- what is asked ----------
+
+/// What is asked of a model: standing instructions, the conversation so far, the tools it may
+/// call, and the shape its answer must have. Start with [ask].
+pub type Ask = {
+  /// Standing instructions: who the model is here and how it should answer. "" for none.
+  system: Text,
+  turns: List<Turn>,
+  tools: List<Tool>,
+  shape: Option<Shape>,
+  /// The most tokens an answer may take, thinking included.
+  limit: Int,
+  effort: Effort,
+}
+
+/// One turn of a conversation: what a person wrote, what the model answered (its reply, kept
+/// whole, since a provider wants it back unchanged), or what came of the tools it called.
+pub type Turn = Asked(Text) | Answered(Reply) | Ran(List<Outcome>)
+
+/// How hard the model should think. More costs more and takes longer.
+pub type Effort = Low | Medium | High
+
+/// A question, with no instructions, tools or shape.
+pub fn ask(question: Text): Ask {
+  Ask { system: "", turns: [Asked(question)], tools: [], shape: None, limit: 16000, effort: Medium }
+}
+
+/// The same with standing instructions.
+pub fn withSystem(q: Ask, system: Text): Ask { Ask { system, ..q } }
+
+/// The same with tools the model may call. [run] answers the calls.
+pub fn withTools(q: Ask, tools: List<Tool>): Ask { Ask { tools, ..q } }
+
+pub fn withEffort(q: Ask, effort: Effort): Ask { Ask { effort, ..q } }
+
+/// The most tokens an answer may take, thinking included.
+pub fn withLimit(q: Ask, limit: Int): Ask { Ask { limit, ..q } }
+
+/// The conversation with an answer and what the person said next.
+pub fn next(q: Ask, answer: Reply, said: Text): Ask { Ask { turns: List.concat(q.turns, [Answered(answer), Asked(said)]), ..q } }
+
+// ---------- what comes back ----------
+
+/// A model's answer.
+pub type Reply = {
+  /// What it says to the reader.
+  text: Text,
+  /// The tools it wants called. Empty unless `stop` is `WantsTools`.
+  calls: List<Call>,
+  stop: Stop,
+  used: Used,
+  /// The answer as the provider wrote it, which the next request sends back.
+  raw: Json,
+}
+
+/// Why the model stopped: it was done, it wants tools called, or it ran into the limit and the
+/// text is cut short.
+pub type Stop = Done | WantsTools | CutShort
+
+/// The tokens of one or more answers, which is what a provider charges for. `cached` were read
+/// from the provider's cache, at a fraction of the price.
+pub type Used = { input: Int, cached: Int, output: Int }
+
+pub fn usedNothing(): Used { Used { input: 0, cached: 0, output: 0 } }
+
+pub fn addUsed(a: Used, b: Used): Used { Used { input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output } }
+
+/// Why there is no answer: the provider is busy or out of reach (`TryLater`), the request or
+/// the key is wrong (`Rejected`), the model declined to answer (`Declined`), or the answer
+/// didn't have the shape that was asked for (`Unreadable`).
+pub type Problem = TryLater(Text) | Rejected(Text) | Declined(Text) | Unreadable(Text)
+
+/// Whether asking the same again might help.
+pub fn canRetry(p: Problem): Bool { match p { TryLater(_) => true, Unreadable(_) => true, _ => false } }
+
+/// What went wrong, in words, for a log.
+pub fn problemText(p: Problem): Text {
+  match p { TryLater(why) => why, Rejected(why) => why, Declined(why) => why, Unreadable(why) => why }
+}
+
+/// Asking a model. A provider's library handles it.
+pub effect Model {
+  fn reply(q: Ask): Result<Reply, Problem>
+}
+
+/// Asks a question and gives the answer's text.
+///
+/// ```shadow
+/// ai.scripted([ai.says("Oslo")], fn() => ai.text("What is the capital of Norway?")).value == Ok("Oslo")
+/// ```
+pub fn text(question: Text): Result<Text, Problem> / {Model} {
+  match Model.reply(ask(question)) { Ok(r) => Ok(r.text), Err(p) => Err(p) }
+}
+
+// ---------- answers with a shape ----------
+
+/// The shape of a value, as JSON Schema: what an answer or a tool's input must look like.
+pub type Shape = { schema: Json }
+
+/// One field of an object: its name, and what belongs in it.
+pub type Field = { name: Text, shape: Shape }
+
+pub fn words(): Shape { internal.typed("string") }
+pub fn whole(): Shape { internal.typed("integer") }
+pub fn yesNo(): Shape { internal.typed("boolean") }
+
+/// One of these texts, and no other.
+pub fn oneOf(choices: List<Text>): Shape { Shape { schema: Json.object(["type", "enum"], [Json.from("string"), Json.from(choices)]) } }
+
+pub fn listOf(s: Shape): Shape { Shape { schema: Json.object(["type", "items"], [Json.from("array"), s.schema]) } }
+
+/// A value that may be missing: an `Option` in your record. Allow this wherever the text might
+/// not say, or the model has to make something up.
+pub fn maybe(s: Shape): Shape { Shape { schema: Json.object(["anyOf"], [Json.from([s.schema, internal.typed("null").schema])]) } }
+
+/// A field of [record]. `about` tells the model what belongs in it; "" when the name says it.
+pub fn field(name: Text, about: Text, shape: Shape): Field {
+  Field { name, shape: if about == "" { shape } else { Shape { schema: internal.put(shape.schema, "description", Json.from(about)) } } }
+}
+
+/// A record with these fields, named as in your own type.
+pub fn record(fields: List<Field>): Shape {
+  let names = List.map(fields, fn(f) => f.name);
+  Shape { schema: Json.object(["type", "properties", "required", "additionalProperties"],
+    [Json.from("object"), Json.object(names, List.map(fields, fn(f) => f.shape.schema)), Json.from(names), Json.from(false)]) }
+}
+
+fn internal.typed(name: Text): Shape { Shape { schema: Json.object(["type"], [Json.from(name)]) } }
+
+fn internal.put(j: Json, key: Text, value: Json): Json {
+  let rest = List.filter(Json.keys(j), fn(k) => k != key);
+  Json.object(List.append(rest, key), List.append(std.List.filterMap(rest, fn(k) => Json.get(j, k)), value))
+}
+
+/// Asks for an answer of this shape and reads it into your own type, which the caller names:
+/// `let bill: Result<Bill, ai.Problem> = ai.read(ask, shape);`. The shape is what the provider
+/// holds the model to, and the type is checked again here.
+pub fn read<a: Decode>(q: Ask, shape: Shape): Result<a, Problem> / {Model} {
+  match Model.reply(Ask { shape: Some(shape), ..q }) {
+    Err(p) => Err(p),
+    Ok(r) => if r.stop == CutShort { Err(Unreadable("the answer ran into its limit of ${Int.toText(q.limit)} tokens")) } else {
+      match Json.parse(r.text) {
+        None => Err(Unreadable("the answer is not JSON")),
+        Some(j) => match Json.decode(j) { Ok(v) => Ok(v), Err(why) => Err(Unreadable(why.message)) },
+      }
+    },
+  }
+}
+
+// ---------- tools ----------
+
+/// A function the model may ask you to call. `about` says what it does and when to use it.
+pub type Tool = { name: Text, about: Text, input: Shape }
+
+/// The model asks for a tool to be called with this input.
+pub type Call = { id: Text, name: Text, input: Json }
+
+/// What came of a call: its result, or what went wrong, for the model to read.
+pub type Outcome = { id: Text, text: Text, failed: Bool }
+
+/// A call's input as your own type, or why it isn't one, in words the model can act on.
+pub fn input<a: Decode>(c: Call): Result<a, Text> { match Json.decode(c.input) { Ok(v) => Ok(v), Err(why) => Err(why.message) } }
+
+/// The end of a [run]: the last answer, the whole conversation, and all the tokens it took.
+pub type Finished = { reply: Reply, turns: List<Turn>, used: Used }
+
+/// Asks, calls the tools the model wants with `call`, tells it what came of them, and goes on
+/// until it is done or has answered `most` times. What `call` gives as `Err` goes to the model
+/// as a failure, and it may try another way.
+///
+/// `call` runs with the input the model chose, so check it as you would check a stranger's: who
+/// is asking decides what a tool may read and change, not the conversation.
+pub fn run<e>(q: Ask, most: Int, call: fn(Call) -> Result<Text, Text> / {e}): Result<Finished, Problem> / {Model, e} {
+  internal.run(q, most, usedNothing(), call)
+}
+
+fn internal.run<e>(q: Ask, most: Int, used: Used, call: fn(Call) -> Result<Text, Text> / {e}): Result<Finished, Problem> / {Model, e} {
+  match Model.reply(q) {
+    Err(p) => Err(p),
+    Ok(r) => {
+      let sofar = addUsed(used, r.used);
+      let turns = List.append(q.turns, Answered(r));
+      if r.stop != WantsTools { Ok(Finished { reply: r, turns, used: sofar }) }
+      else if most <= 1 { Err(Unreadable("the model still wanted tools after its last answer")) }
+      else {
+        let ran = List.map(r.calls, fn(c) => match call(c) {
+          Ok(t) => Outcome { id: c.id, text: t, failed: false },
+          Err(t) => Outcome { id: c.id, text: t, failed: true },
+        });
+        internal.run(Ask { turns: List.append(turns, Ran(ran)), ..q }, most - 1, sofar, call)
+      }
+    },
+  }
+}
+
+// ---------- without a provider ----------
+
+/// What a function gave, and everything it asked, oldest first.
+pub type Script<a> = { value: a, asked: List<Ask> }
+
+/// An answer for [scripted] that says this.
+pub fn says(text: Text): Result<Reply, Problem> {
+  Ok(Reply { text, calls: [], stop: Done, used: usedNothing(), raw: Json.from(text) })
+}
+
+/// An answer for [scripted] that calls one tool.
+pub fn callsTool<a: Encode>(name: Text, input: a): Result<Reply, Problem> {
+  Ok(Reply { text: "", calls: [Call { id: "call-" ++ name, name, input: Json.from(input) }], stop: WantsTools, used: usedNothing(), raw: Json.from("") })
+}
+
+/// Runs f with these answers, in order, in place of a model, for tests. When they run out, the
+/// answer is a problem.
+pub fn scripted<a, e>(answers: List<Result<Reply, Problem>>, f: fn() -> a / {Model, e}): Script<a> / {e} {
+  handle f() with Model(asked = []) {
+    reply(q) => resume(Option.withDefault(List.get(answers, List.length(asked)), Err(Rejected("the script has no more answers"))), List.append(asked, q)),
+    return(v) => Script { value: v, asked },
+  }
+}
+
+// ---------- tests ----------
+
+type internal.Bill = { total: Int, due: Option<Text> }
+
+fn internal.billShape(): Shape { record([field("total", "In cents", whole()), field("due", "", maybe(words()))]) }
+
+test shapesAreJsonSchema {
+  internal.billShape().schema == Option.withDefault(Json.parse("""{"type":"object","properties":{"total":{"type":"integer","description":"In cents"},"due":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["total","due"],"additionalProperties":false}"""), Json.from(""))
+}
+
+fn internal.readBill(): Result<internal.Bill, Problem> / {Model} { read(ask("What is owed?"), internal.billShape()) }
+
+test answersAreReadIntoTypes {
+  let good = scripted([says("""{"total":1250,"due":null}""")], internal.readBill);
+  let bad = scripted([says("""{"total":"a lot","due":null}""")], internal.readBill);
+  good.value == Ok(internal.Bill { total: 1250, due: None }) && std.List.all(good.asked, fn(q) => Option.isSome(q.shape)) &&
+  (match bad.value { Err(Unreadable(why)) => Text.contains(why, "total"), _ => false })
+}
+
+test toolsAreCalledUntilTheModelIsDone {
+  let weather = Tool { name: "weather", about: "The weather in a city now.", input: record([field("city", "", words())]) };
+  let q = ask("Do I need a coat in Oslo?") |> withTools([weather]);
+  let ran = scripted([callsTool("weather", Json.object(["city"], [Json.from("Oslo")])), callsTool("tides", "x"), says("Yes.")], fn() => run(q, 5, fn(c) => match c.name {
+    "weather" => Ok("Snow"),
+    _ => Err("There is no tool " ++ c.name),
+  }));
+  let told = List.map(ran.asked, fn(a) => List.length(a.turns));
+  told == [1, 3, 5] && (match ran.value { Ok(f) => f.reply.text == "Yes." && List.length(f.turns) == 6, Err(_) => false }) &&
+  Option.isSome(std.List.find(std.List.flatMap(ran.asked, fn(a) => a.turns), fn(t) => t == Ran([Outcome { id: "call-tides", text: "There is no tool tides", failed: true }])))
+}
+
+test aRunIsNotEndless {
+  let ran = scripted([callsTool("a", 1), callsTool("a", 1), callsTool("a", 1)], fn() => run(ask("Go"), 2, fn(_c) => Ok("again")));
+  List.length(ran.asked) == 2 && (match ran.value { Err(_) => true, Ok(_) => false })
+}
