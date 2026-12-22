@@ -141,6 +141,9 @@ async fn enroll_a_second_person_through_the_enroll_page() {
     let mut morgan = FakePasskey::new(&svc.url);
     setup(&svc, &mut morgan).await;
     let writer = store(&svc, &add_token(&dir, "agent:a", &["write".into()], None).unwrap());
+    // The new root is pinned at once, not at the next start.
+    let root = Trust::load(writer.as_ref(), None).await.unwrap().unwrap().root;
+    assert_eq!(writer.describe().await.unwrap().trust_root, Some(root));
     let link = writer.enroll_link("human:ada", false).await.unwrap();
     let k = link.split("#k=").nth(1).unwrap().to_string();
     // The link is for that name only.

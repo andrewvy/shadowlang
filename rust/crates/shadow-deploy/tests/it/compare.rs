@@ -260,6 +260,8 @@ async fn a_version_says_the_merge_that_made_it() {
         History::default().said(cb, from, to).await.iter().map(|c| c["intent"].as_str().unwrap().to_string()).collect::<Vec<_>>()
     };
     assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
+    // The same version again, as when only routes or schedules change, brings nothing.
+    assert!(said(&cb, Some(&to), &to).await.is_empty());
     // An older version than its branch has now, and one that no history leads to from there.
     edit(&mut cb, "main", "fn count(): Int { 3 }", "Three of them").await;
     assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
