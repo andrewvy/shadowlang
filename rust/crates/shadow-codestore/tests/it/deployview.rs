@@ -7,7 +7,7 @@ use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::{PendingRequest, adoption_of, request_id_of};
 use shadow_deploy::trust::{change_id, trust_seq_key};
 use shadow_deploy::{EnvRule, Keyring, Sign, Trust};
@@ -62,7 +62,7 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
 
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
     let s: Arc<dyn ObjectStore> = agent.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let _ = envs.cb.init().await;
     let trust = envs.trust().await.unwrap().unwrap();
     let mut op = Map::new();
@@ -409,8 +409,11 @@ async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
     let key = envs.keys.ensure("agent:claude").await.unwrap();
     (next.signer, next.key_id, next.hub, next.sig) = ("agent:claude".into(), Some(key.key_id.clone()), None, Value::Null);
     next.sig = key.sign(&shadow_deploy::signed_bytes(&next.unsigned()), shadow_deploy::records::NS_RECORD).unwrap().to_value();
-    let e = envs.cb.store.put_if_match("refs/env/prod", &next.to_value().to_string(), Some(&before.etag)).await.unwrap_err();
+    let next = next.to_value().to_string();
+    let e = common::own_side(&dir).put_if_match("refs/env/prod", &next, Some(&before.etag)).await.unwrap_err();
     assert!(e.to_string().contains("human:ada rejected request"), "{e}");
+    let e = envs.cb.store.put_if_match("refs/env/prod", &next, Some(&before.etag)).await.unwrap_err();
+    assert!(e.to_string().contains("prod is strict, so only the Hub writes its record"), "{e}");
     svc.close().await;
 }
 
@@ -438,10 +441,15 @@ async fn a_request_is_shown_only_with_what_it_would_serve() {
         // Nothing is wrong with this one, but for the reason that it gives.
         ("promote", &|r| r.config.grants.push("Random".into()), ""),
     ];
+    // A token can't write one at all. These are in the store all the same.
+    let own = common::own_side(&dir);
     let write = async |r: &mut PendingRequest| {
         r.id = request_id_of("prod", &r.prev, r.ns.as_deref(), &r.entries, &r.config);
         r.before = None;
-        store(&svc, &ada).put_if_absent(&format!("pending/prod/{}", r.id), &serde_json::to_string(r).unwrap()).await
+        let (key, body) = (format!("pending/prod/{}", r.id), serde_json::to_string(r).unwrap());
+        let e = store(&svc, &ada).put_if_absent(&key, &body).await.unwrap_err();
+        assert!(e.to_string().contains("only the Hub writes the requests that wait for approval"), "{e}");
+        own.put_if_absent(&key, &body).await
     };
     for (kind, change, refusal) in cases {
         let mut r = asked.clone();
@@ -491,7 +499,7 @@ async fn a_request_to_change_the_configuration_shows_what_it_does() {
     let mut r: Value = serde_json::from_str(&agent.get(&key).await.unwrap().unwrap().body).unwrap();
     assert_eq!(r["before"], json!({}), "{r}");
     r["before"] = json!({ "GET /hello/:name": null });
-    let e = agent.put_if_absent(&key, &r.to_string()).await.unwrap_err();
+    let e = common::own_side(&dir).put_if_absent(&key, &r.to_string()).await.unwrap_err();
     assert!(e.to_string().contains("ran something else before it"), "{e}");
 
     // The list says so too: there is no change of code to name it after.
@@ -998,13 +1006,13 @@ test helloGreets { true }"#;
     assert!(shown["request"]["needs"]["reasons"][0] == json!("grants widen: +Clock"), "{shown}");
 
     // One with more than grants in it is not a promotion.
-    let agent = envs.cb.store.clone();
-    let mut forged: Value = serde_json::from_str(&agent.get(&format!("pending/prod/{id}")).await.unwrap().unwrap().body).unwrap();
+    let own = common::own_side(&dir);
+    let mut forged: Value = serde_json::from_str(&own.get(&format!("pending/prod/{id}")).await.unwrap().unwrap().body).unwrap();
     forged["config"]["policy"]["requireTests"] = json!(false);
     let r: shadow_deploy::records::PendingRequest = serde_json::from_value(forged.clone()).unwrap();
     let other = shadow_deploy::records::request_id_of("prod", &r.prev, r.ns.as_deref(), &r.entries, &r.config);
     forged["id"] = json!(other);
-    agent.put_if_absent(&format!("pending/prod/{other}"), &forged.to_string()).await.unwrap();
+    own.put_if_absent(&format!("pending/prod/{other}"), &forged.to_string()).await.unwrap();
     let shown = get(&format!("/v1/deploy/review?env=prod&id={other}")).await;
     assert!(shown["evidenceError"].as_str().unwrap_or_default().contains("carries a different config than prod has"), "{shown}");
 
