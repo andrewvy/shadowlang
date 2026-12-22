@@ -98,7 +98,7 @@ impl Registry {
         &self,
         store: &dyn ObjectStore,
         mut releases: Vec<(String, Option<String>)>,
-        pins: &IndexMap<String, LibDef>,
+        pins: &IndexMap<String, Arc<LibDef>>,
     ) -> Result<BTreeSet<String>> {
         let mut all = vec![];
         let mut seen = BTreeSet::new();
