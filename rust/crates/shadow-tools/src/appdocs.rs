@@ -134,7 +134,7 @@ pub struct TableDoc {
     pub summary: String,
 }
 
-/// What a type of the program that a route takes or answers holds: `{ title: Text }`, `Small | Large`.
+/// What a type of the program holds, as JSON carries it: `{ title: Text }`, `Small | Large`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypeDoc {
     pub name: String,
@@ -148,7 +148,7 @@ pub struct AppDocs {
     pub seq: i64,
     pub grants: Vec<String>,
     pub routes: Vec<RouteDoc>,
-    /// The types in what the routes take and answer, each once.
+    /// The types in what the routes take and answer, and the ones those hold.
     pub types: Vec<TypeDoc>,
     pub schedules: Vec<ScheduleDoc>,
     pub tables: Vec<TableDoc>,
@@ -245,15 +245,30 @@ fn refuses_with_a_response(cb: &Codebase, guard: &str) -> bool {
     matches!(sig, Some(Type::Fn { ret, .. }) if matches!(&**ret, Type::Named { args: Some(a), .. } if a.last() == Some(&Type::Response)))
 }
 
-/// What a type of the program holds on the wire: what its own `Encode` writes, else its fields or
-/// its variants. Nothing for a type that keeps them to itself.
-fn shape(cb: &Codebase, h: &str, written: Option<&Type>, names: &dyn Names) -> Option<String> {
-    let d = cb.try_def(h)?;
-    let Def::Type(d) = &*d else { return None };
-    match written {
-        Some(t) => Some(print_type(t, names, None, &[])),
-        None if d.opaque.is_some() => None,
-        None => Some(type_summary(d, names, plain_name(&d.name))),
+/// Adds the shape of every type of the program in `t`, and of those they hold, each once. A type
+/// with an `Encode` of its own is what that writes; one that keeps its fields to itself says nothing.
+fn add_shapes(cb: &Codebase, written: &HashMap<String, Type>, names: &dyn Names, t: &Type, out: &mut IndexMap<String, TypeDoc>) {
+    let mut found = vec![];
+    walk_type(t, &mut |t| {
+        if let Type::Named { h, .. } = t {
+            found.push(h.clone());
+        }
+    });
+    // A type before the ones in it.
+    for h in found.into_iter().rev() {
+        let d = cb.try_def(&h);
+        let Some(Def::Type(d)) = d.as_deref() else { continue };
+        if out.contains_key(&h) || (d.opaque.is_some() && !written.contains_key(&h)) {
+            continue;
+        }
+        let shape = written.get(&h).map_or_else(|| type_summary(d, names, plain_name(&d.name)), |t| print_type(t, names, None, &[]));
+        out.insert(h.clone(), TypeDoc { name: print_type(&Type::Named { h: h.clone(), args: None }, names, None, &[]), shape });
+        if !written.contains_key(&h) {
+            let fields = d.record.iter().flatten().map(|(_, t)| t);
+            for t in fields.chain(d.variants.iter().flatten().flat_map(|(_, ts)| ts)) {
+                add_shapes(cb, written, names, t, out);
+            }
+        }
     }
 }
 
@@ -331,14 +346,7 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         }
         answers.sort_by_key(|a| if a.status == 0 { u16::MAX } else { a.status });
         for t in ps.iter().map(|p| &p.t).chain([&**ret]) {
-            walk_type(t, &mut |t| {
-                if let Type::Named { h, .. } = t
-                    && !types.contains_key(h)
-                    && let Some(shape) = shape(&envs.cb, h, written.get(h), &names)
-                {
-                    types.insert(h.clone(), TypeDoc { name: show(&Type::Named { h: h.clone(), args: None }), shape });
-                }
-            });
+            add_shapes(&envs.cb, &written, &names, t, &mut types);
         }
         let guards = guards.iter().map(|h| names.term(h).unwrap_or_else(|| shadow_core::hash::short_hash(h))).collect();
         let page = answers.iter().any(|a| a.kind == "html");

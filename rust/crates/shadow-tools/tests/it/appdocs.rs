@@ -88,7 +88,10 @@ async fn a_route_is_documented_from_its_handler() {
 async fn a_typed_route_says_what_it_takes() {
     const APP: &str = r#"
         type Size = Small | Large | Other(Text)
-        type Book = { id: Int, title: Text, size: Size }
+        opaque type Day = { n: Int } for shop.day, Encode.Day
+        fn shop.day(n: Int): Day { Day { n: n } }
+        impl Encode<Day> { fn encode(d: Day): Text { Int.toText(d.n) } }
+        type Book = { id: Int, title: Text, size: Size, on: Day }
         type NewBook = { title: Text, size: Size }
         type Page<a> = { items: List<a>, next: Option<Int> }
         type BookAt = { id: Int }
@@ -104,7 +107,7 @@ async fn a_typed_route_says_what_it_takes() {
         fn shop.find(q: Query<Find>): Page<Book> { Page { items: [], next: None } }
         fn shop.home(req: Request): Text { "hi" }
         fn shop.browser(a: Agent): Text { a.name }
-        fn shop.add(who: Staff, b: Body<NewBook>): Book { Book { id: 1, title: b.value.title, size: b.value.size } }
+        fn shop.add(who: Staff, b: Body<NewBook>): Book { Book { id: 1, title: b.value.title, size: b.value.size, on: shop.day(1) } }
         fn shop.rate(who: Staff, at: Path<BookAt>, f: FormBody<Rating>): Unit { () }
         fn shop.router(): Router { Router.routes([
           Route.get("/", shop.home), Route.get("/agent", shop.browser), Route.get("/books", shop.find), Route.get("/books/:id", shop.book),
@@ -139,9 +142,11 @@ async fn a_typed_route_says_what_it_takes() {
         types,
         [
             "Agent { name: Text }",
-            "Book { id: Int, size: Size, title: Text }",
             "Page { items: List<a>, next: Option<Int> }",
-            "NewBook { size: Size, title: Text }"
+            "Book { id: Int, on: Day, size: Size, title: Text }",
+            "Day Text",
+            "Size Small | Large | Other(Text)",
+            "NewBook { size: Size, title: Text }",
         ]
     );
 
