@@ -9,16 +9,17 @@
 //! checker only borrows the tree, so addresses are stable until it returns.
 
 use crate::core::{
-    DerivedDict, FieldTypes, builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff,
-    local_eff, map_children, map_type, parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
+    DerivedDict, FieldTypes, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, flat_bounds, grant_covers,
+    is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
-use crate::labels::{LabelContext, check_labels};
+use crate::labels::{LabelContext, check_labels, worth_storing};
+use crate::later::{self, Outlived};
 use crate::regions;
 use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, Type, TypeDef};
+use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, TermLabels, Type, TypeDef};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -365,6 +366,15 @@ struct Ruled {
     at: Option<Arc<NodeSpan>>,
 }
 
+/// A use of something that keeps a function it is given and runs it once the call has ended.
+struct Later {
+    /// What keeps it: a built-in function, or a definition that passes it on to one.
+    name: String,
+    /// A function type with the effects that are performed then.
+    kept: Type,
+    at: Option<Arc<NodeSpan>>,
+}
+
 /// What an occurs check looks for.
 #[derive(Clone, Copy)]
 enum Sought<'a> {
@@ -420,6 +430,8 @@ pub struct Checker<'e> {
     handlers: Vec<Handles>,
     /// The uses of built-in functions in the body that `check_ruled` looks at.
     ruled: Vec<Ruled>,
+    /// The uses of functions that run what they are given once the call has ended.
+    later: Vec<Later>,
     /// The built-in function that is being called: any other is used as a value.
     called: Option<usize>,
     clauses: Vec<ClauseCx>,
@@ -508,6 +520,12 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     c.name_each_once().map_err(diag)?;
     c.reach_handlers().map_err(diag)?;
     c.check_ruled(sig_eff.iter().any(|e| e == "Durable")).map_err(diag)?;
+    let later = c.check_later().map_err(diag)?;
+    // In a test nothing runs later: `Router.handle` runs a streamed body right away.
+    let (under, outlived) = if !is_test && later::has_handlers(d, &|e| env.term_def(e)) { later::follow(d, env) } else { Default::default() };
+    if let Some(o) = outlived {
+        return Err(diag(c.outlived(&o)));
+    }
     let performed = c.expand_effects(lam_eff);
     // Tests run under the fake test handler set, so they may use any granted effect.
     // A local effect must be handled, in a test too.
@@ -578,7 +596,8 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
             type_of: &|e: &Expr| types.get(&key(e)).map(|t| subst_view.zonk_ro(t)),
             show: &|t: &Type| subst_view.show_ro(t),
         };
-        check_labels(d, is_test, &cx)?
+        let (later, under) = ((!later.is_empty()).then(|| later.into_iter().collect()), (!under.is_empty()).then_some(under));
+        check_labels(d, is_test, &cx)?.and_then(|l| worth_storing(TermLabels { later, under, ..l }))
     };
     let body = c.elaborate(&d.body).map_err(diag)?;
     let mut def = d.clone();
@@ -629,6 +648,7 @@ impl<'e> Checker<'e> {
             sets: vec![],
             handlers: vec![],
             ruled: vec![],
+            later: vec![],
             called: None,
             clauses: vec![],
             current: None,
@@ -1113,6 +1133,63 @@ impl<'e> Checker<'e> {
             ));
         }
         Ok(())
+    }
+
+    /// Refuse a local effect in a function that runs once the call it is given to has ended
+    /// (S0337): no handler is around it then. Gives the effect parameters of this definition that
+    /// are performed by one, which its callers are held to in turn.
+    fn check_later(&mut self) -> CR<BTreeSet<u32>> {
+        let mut params = BTreeSet::new();
+        for l in std::mem::take(&mut self.later) {
+            let Type::Fn { eff, .. } = self.resolve(&l.kept) else { continue };
+            let eff = self.expand_effects(&eff);
+            if let Some(e) = eff.iter().find(|e| is_local_eff(e)) {
+                return Err(self.too_late(&l, e));
+            }
+            params.extend(eff.iter().filter(|e| is_eff_param(e)).map(|e| eff_param_index(e) as u32));
+        }
+        Ok(params)
+    }
+
+    fn too_late(&mut self, l: &Later, e: &str) -> CErr {
+        let (name, shown) = (tick(&l.name), tick(&self.show_effect(e)));
+        let at = l.at.as_deref().map(span_of_node);
+        let from = self.effect_origins().into_iter().find(|(x, _)| x == e).map(|(_, (span, _))| span);
+        let labels = from.filter(|s| Some(*s) != at).map(|span| Label { span, message: format!("this performs {shown}") });
+        let fail = eff_head(e) == "Fail";
+        self.fail(
+            "S0337",
+            format!("{name} runs a function that performs {shown} when nothing can handle it any more"),
+            DiagParts { span: at, ..Default::default() }
+                .label("what this is given runs after this call has ended")
+                .labels(labels.into_iter().collect())
+                .note(format!("{}, and by then a `catch` or `handle` around this call has ended", later::when(&l.name)))
+                .help(vec![Help::msg(format!(
+                    "handle {shown} inside the function that runs later, as in {}",
+                    tick(if fail { "fn() => match catch(fn() => ...) { ... }" } else { "fn() => handle ... with ..." })
+                ))]),
+            &[],
+        )
+    }
+
+    /// The error for a handler of a built-in effect around something that runs after it has ended
+    /// (see `later`).
+    fn outlived(&self, o: &Outlived) -> CErr {
+        let (by, op, eff) = (tick(&o.by.name), tick(&o.op), effect_of_op(&o.op));
+        let (whose, example) = match &o.whose {
+            Some(f) => (format!("{} runs this under its handler of {}", tick(f), tick(&eff)), format!("fn() => {f}(...)")),
+            None => (format!("the handler of {}", tick(&eff)), format!("fn() => handle ... with {eff} {{ ... }}")),
+        };
+        self.fail(
+            "S0337",
+            format!("{by} runs a function that can perform {op} when the handler around it has ended"),
+            DiagParts { span: o.by.at, ..Default::default() }
+                .label("a function that this leaves behind runs later")
+                .labels(o.at.map(|span| Label { span, message: whose }).into_iter().collect())
+                .note(format!("{}. By then {op} would go to the environment, as if there had been no handler", later::when(&o.by.name)))
+                .help(vec![Help::msg(format!("put the handler inside the function that runs later, as in {}", tick(&example)))]),
+            &[],
+        )
     }
 
     /// The error for a built-in function that can only be called and is used as a value: what it
@@ -1897,15 +1974,20 @@ impl<'e> Checker<'e> {
                 None => Err(self.fail("S0201", "this code uses a variable that is not in scope", DiagParts::default(), &[])),
             },
             ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
-                let mut m = HashMap::new();
+                let (mut m, mut em) = (HashMap::new(), HashMap::new());
                 let sig = self.env.term_sig(e)?;
-                let t = self.inst(&sig, &mut m);
+                let t = self.instantiate(&sig, &mut m, &mut em);
                 let td = self.env.term_def(e);
                 let bs = flat_bounds(td.as_ref().and_then(|d| d.tparams.as_deref()));
                 if !bs.is_empty() {
                     let items = bs.iter().map(|(i, tr)| WantItem { trait_: tr.clone(), ty: self.param_var(&mut m, &format!("p:{i}")), given: None }).collect();
                     let via = self.callee_name(e);
                     self.want(e, items, via);
+                }
+                if let Some(later) = td.as_ref().and_then(|d| d.labels.as_ref()?.later.as_ref()) {
+                    let eff = later.iter().filter_map(|&i| em.get(&eff_param(i as usize)).cloned()).collect();
+                    let kept = Type::Fn { params: vec![], ret: Box::new(Type::Unit), eff };
+                    self.later.push(Later { name: self.callee_name(e), kept, at: self.at.clone() });
                 }
                 self.note_sets(&t, Some(e));
                 Ok(t)
@@ -1916,6 +1998,10 @@ impl<'e> Checker<'e> {
                 };
                 let mut m = HashMap::new();
                 let t = self.inst(&b.sig, &mut m);
+                if let Type::Fn { params, .. } = &t {
+                    let kept = later_args(name).iter().filter_map(|&i| params.get(i));
+                    self.later.extend(kept.map(|kept| Later { name: name.clone(), kept: kept.clone(), at: self.at.clone() }));
+                }
                 if let Some(bounds) = b.bounds.as_ref().filter(|b| !b.is_empty()) {
                     let items =
                         bounds.iter().map(|(g, tr)| WantItem { trait_: tr.clone(), ty: self.param_var(&mut m, &format!("g:{g}")), given: None }).collect();
@@ -2983,6 +3069,9 @@ impl<'e> Checker<'e> {
     }
 
     fn want(&mut self, node: &Expr, items: Vec<WantItem>, via: String) {
+        // A route's handler or guard runs when a request comes in.
+        let handlers = items.iter().filter(|it| it.trait_ == "Handler");
+        self.later.extend(handlers.map(|it| Later { name: via.clone(), kept: it.ty.clone(), at: self.at.clone() }));
         self.wants.insert(key(node), Want { items, at: self.at.clone(), via, around: None });
     }
 

@@ -96,8 +96,7 @@ pub struct LabelContext<'a> {
     pub show: &'a dyn Fn(&Type) -> String,
 }
 
-/// Check a definition's labels and return what its signature says about them, or None
-/// when there is nothing worth storing (so unlabelled code keeps its hash).
+/// Check a definition's labels, and give its label facts. None for a test, which has none.
 pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Option<TermLabels>> {
     if is_test {
         return Ok(None);
@@ -125,7 +124,7 @@ pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Op
                 }
             }
         }
-        return Ok(worth_storing(strip(&declared)));
+        return Ok(Some(strip(&declared)));
     }
     let r = a.of(body, &param_labels(&declared, params.len()))?;
     let allowed = declared.ret.unwrap_or(Label::Public);
@@ -148,13 +147,14 @@ pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Op
             vec![Help::msg(format!("label the result, as in {}", tick(&format!(": {ret_t} @{}", name(r.level)))))],
         ));
     }
-    Ok(worth_storing(a.facts(&declared, &r)))
+    Ok(Some(a.facts(&declared, &r)))
 }
 
-/// Label facts as a definition stores them. What flows is only stored alongside other facts: when
-/// there are none, callers work it out from the code.
+/// Label facts as a definition stores them: none when there is nothing worth storing, so
+/// unlabelled code keeps its hash. What flows is only stored alongside other facts: when there are
+/// none, callers work it out from the code.
 pub fn worth_storing(l: TermLabels) -> Option<TermLabels> {
-    (l.params.is_some() || l.ret.is_some() || l.sinks.is_some()).then_some(l)
+    (l.params.is_some() || l.ret.is_some() || l.sinks.is_some() || l.later.is_some() || l.under.is_some()).then_some(l)
 }
 
 /// Functions whose label facts are worked out together, because they may call each other.
@@ -214,7 +214,7 @@ fn param_labels(declared: &TermLabels, n: usize) -> Vec<L> {
 }
 
 fn strip(l: &TermLabels) -> TermLabels {
-    TermLabels { params: l.params.clone(), ret: l.ret, flows: None, sinks: None }
+    TermLabels { params: l.params.clone(), ret: l.ret, ..Default::default() }
 }
 
 fn result_of(mut e: &Expr) -> &Expr {

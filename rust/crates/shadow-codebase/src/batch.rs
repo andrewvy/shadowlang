@@ -11,7 +11,7 @@ use crate::env::{Env, EnvBase, Pending, PendingTables, impl_key};
 use crate::{Codebase, NsMap, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
+use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
 use shadow_lang::core::{DerivedDict, children, walk_expr};
 use shadow_lang::labels::{facts_of, worth_storing};
@@ -180,7 +180,10 @@ impl Batch {
     fn check_together(&mut self, cx: &Around, names: &[String], todo: &mut HashSet<String>) {
         let names: Vec<&String> = names.iter().filter(|n| self.pending.contains_key(*n)).collect();
         self.set_facts(cx, &names);
-        let results: Vec<_> = names.iter().map(|n| self.check_one(cx, n)).collect();
+        let mut results: Vec<_> = names.iter().map(|n| self.check_one(cx, n)).collect();
+        while self.learn(&names, &results) {
+            results = names.iter().map(|n| self.check_one(cx, n)).collect();
+        }
         let reverted = self.reverted.len();
         for (n, r) in names.iter().zip(results) {
             self.settle(cx, n, r, todo);
@@ -215,6 +218,23 @@ impl Batch {
                 Arc::make_mut(&mut p.d).labels = labels;
             }
         }
+    }
+
+    /// Take from the checks what each of these does with functions it is given: those it runs
+    /// after its call has ended, and those under handlers of its own. Whether that is news to one
+    /// of them: then they are checked again, until there is none.
+    fn learn(&mut self, names: &[&String], results: &[TResult<CheckResult>]) -> bool {
+        let given = |l: &Option<TermLabels>| l.as_ref().map(|l| (l.later.clone(), l.under.clone())).unwrap_or_default();
+        let mut news = false;
+        for (n, r) in names.iter().zip(results) {
+            let Ok(r) = r else { continue };
+            let p = &mut self.pending[*n];
+            if given(&p.d.labels) != given(&r.def.labels) {
+                Arc::make_mut(&mut p.d).labels = r.def.labels.clone();
+                news = true;
+            }
+        }
+        news && names.iter().any(|n| names.iter().any(|m| uses(&self.pending[*n].d, m)))
     }
 
     fn env<'b>(&'b self, cx: &'b Around) -> Env<'b> {
@@ -368,7 +388,7 @@ fn uses(d: &TermDef, n: &str) -> bool {
     hit
 }
 
-/// The errors that depend on what a callee does with its parameters (S0340 to S0343).
+/// The errors that depend on what a callee does with its parameters (S0337, S0340 to S0343).
 fn about_labels(e: &ShadowError) -> bool {
-    e.id.as_ref().is_some_and(|id| id.starts_with("S034"))
+    e.id.as_ref().is_some_and(|id| id == "S0337" || id.starts_with("S034"))
 }

@@ -1228,7 +1228,7 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
 - **It only touches tables.** Nothing else can be taken back, so `Http.send`, `Db.put` or saving a file inside `f` is an error. Queue a job there instead (section 9, "Work outside requests"): it is queued only if the transaction goes in.
 - **Keep it short.** With SQLite, everyone else who writes to the tables or runs a `Table.atomic` waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
 
-A `Table.atomic` inside another is part of it. If the inner one fails and the outer one catches that, only the inner one's changes are taken back. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
+A `Table.atomic` inside another is part of it. If the inner one fails and the outer one catches that, only the inner one's changes are taken back. What a function writes that runs later, such as the body of `Response.stream`, is not part of the transaction. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
 
 Serve it and try it:
 
@@ -2156,7 +2156,7 @@ The functions that a `Task` call runs at once handle their effects inside: a han
 
 An effect has one type at a time: a function can't perform both `Fail<Int>` and `Fail<Text>` (`S0333`). Use one type for both, such as a variant with a constructor for each, or `catch` one before the other joins it.
 
-A route can't leave one of your effects unhandled.
+A function that runs later handles its effects inside as well. The body of `Response.stream`, what a socket or a live view runs, the work of `Sub.task`, a job, and a route's handlers, guards and layers all run once the call that they are given to has ended, and with it any `catch` or `handle` around it. So `catch(fn() => Response.stream(200, "text/csv", writeRows))` is an error (`S0337`), and `Response.stream(200, "text/csv", fn() => match catch(writeRows) { .. })` works.
 
 A handler can also **wrap** a built-in effect that can be undone, such as `Db`. Its clauses see each operation first, and inside a clause the same operation goes on outwards, in the end to the environment. Operations it has no clause for pass straight through. Here reads are counted on their way to the database:
 
@@ -2170,6 +2170,8 @@ fn countingReads<a, e>(f: fn() -> a / {Db, e}): a / {Db, Log, e} {
 ```
 
 Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through. A handler that wraps also sees what a function it is given performs, whether or not that function's type names the effect.
+
+A handler sees what runs while it is there. A function that runs later would go past it, to the environment, so a handler can't be around a call that is given one which performs what it answers (`S0337`). Put it inside, as in `Response.stream(200, "text/csv", fn() => forCustomer(id, writeRows))`. The same goes for a layer that wraps the requests it passes on: a promote refuses a route behind it whose streamed body, socket or live view performs such an operation. Jobs and workflows run on their own, and a handler around the call that starts one is not meant for it.
 
 [`examples/tutorial/16-effects.shd`](../examples/tutorial/16-effects.shd) goes further, from basic to advanced: swapping a table-backed handler for a fake in tests (dependency injection), fakes that record the emails they would have sent, handlers that stop early, a cache stacked on top of another handler, generic effects, and picking a handler from the server's settings.
 

@@ -6,6 +6,7 @@ mod atomic;
 mod compiled;
 mod durable;
 mod fields;
+mod later;
 mod live_js;
 mod net;
 mod postgres;
