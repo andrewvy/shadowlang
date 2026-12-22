@@ -25,7 +25,7 @@ use shadow_core::{StoredObject, check_object};
 use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
 use shadow_deploy::records::{Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, record_hash, record_hash_is, request_id_matches};
-use shadow_deploy::requests::{self, Comment, Request};
+use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, change_ids, parse_trust_key};
 use shadow_deploy::util::now_ms;
 use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, pub_key_path, verify_hub};
@@ -1071,7 +1071,9 @@ fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_on
         && r.source == old.source
         && r.target == old.target
         && r.created == old.created;
-    if !same || r.revisions.len() < old.revisions.len() || r.revisions[..old.revisions.len()] != old.revisions[..] {
+    // An older client leaves the patch out when it writes a record back.
+    let kept = |r: &Revision, old: &Revision| r == old || *r == Revision { patch: None, ..old.clone() };
+    if !same || r.revisions.len() < old.revisions.len() || !r.revisions.iter().zip(&old.revisions).all(|(r, old)| kept(r, old)) {
         return Err(guard(format!("request #{n}: who opened it, its branches and its revisions don't change")));
     }
     let moves = matches!(
