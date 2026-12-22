@@ -4,7 +4,8 @@ Libraries written in Shadowlang that most apps want and std shouldn't carry, pub
 `shadowlang/*` from the Hub as public projects. Each folder is one
 library's source. All are pure except assets (`Derive`), the providers of mail
 and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
-`Clock`), accounts and token, the ones with tables of their own.
+`Clock`), oauth (`Clock` and `Random`) with google and github (`Net` for theirs),
+accounts and token, the ones with tables of their own.
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
