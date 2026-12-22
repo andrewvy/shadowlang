@@ -679,7 +679,7 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
 /// their target, which links to the table's or origin's own page when the namespace has it.
 /// An effect parameter (`e`) links nowhere.
 fn effect_refs(envs: &Environments, ns: &NsMap, hash: &str) -> Vec<Value> {
-    use shadow_lang::core::{eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff};
+    use shadow_lang::core::{eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff, table_eff};
     let Some(d) = envs.cb.try_def(hash) else { return vec![] };
     let atoms = match &*d {
         shadow_core::ast::Def::Fn(t) | shadow_core::ast::Def::Test(t) => match &t.sig {
@@ -706,8 +706,12 @@ fn effect_refs(envs: &Environments, ns: &NsMap, hash: &str) -> Vec<Value> {
             json!({ "text": text, "effect": text, "builtin": false, "page": page })
         } else {
             let base = eff_base(a);
-            // An origin is named by its hash: show its declaration's name.
-            let target = eff_index(a).map(|t| if shadow_core::hash::is_hash_like(t) { names.type_(t).unwrap_or_else(|| short_hash(t)) } else { t.to_string() });
+            // An origin is named by its hash, a table by the name it was made with: show what each is called.
+            let target = eff_index(a).map(|t| match table_eff(a).and_then(|made| names.table(made)) {
+                Some(n) => n,
+                None if shadow_core::hash::is_hash_like(t) => names.type_(t).unwrap_or_else(|| short_hash(t)),
+                None => t.to_string(),
+            });
             let target_page = target.as_ref().filter(|t| ns.contains_key(t.as_str())).cloned();
             json!({ "text": text, "effect": base, "builtin": effect_info(base).is_some(), "page": if effect_info(base).is_some() { Some(base) } else { None },
                     "target": target, "targetPage": target_page })

@@ -75,4 +75,22 @@ async fn an_environment_documents_its_routes_schedules_and_tables() {
     assert_eq!(oa["paths"]["/notes/{id}"]["put"]["requestBody"]["content"]["text/plain"]["schema"]["type"], "string");
     assert!(oa["paths"]["/notes/{id}"]["put"]["responses"]["204"].is_object());
     assert!(oa["paths"]["/"]["get"]["responses"]["200"]["content"]["text/html"].is_object());
+
+    // A renamed table goes by its new name throughout, whatever the environment's grants call it.
+    let narrowed = "fn api.note(id: Text): Option<Note> / {Db<notes>} { Table.get(notes, id) }";
+    let req = |source: Option<&str>, renames| EditRequest {
+        source: source.map(str::to_string),
+        renames,
+        author: "human:a".into(),
+        intent: "app".into(),
+        ..Default::default()
+    };
+    envs.cb.edit("main", &req(Some(narrowed), vec![])).await.unwrap();
+    envs.cb.edit("main", &req(None, vec![("notes".into(), "memos".into())])).await.unwrap();
+    envs.configure("prod", None, Some(vec!["Db".into(), "Db<notes>".into(), "Log".into()]), None, "human:a", None).await.unwrap();
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("prod", &h, "human:a", PromoteOptions::default()).await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    assert_eq!((app.tables[0].name.as_str(), app.routes[1].effects.as_slice()), ("memos", &["Db<memos>".to_string()][..]));
+    assert_eq!(app.grants, ["Db", "Db<memos>", "Log"]);
 }

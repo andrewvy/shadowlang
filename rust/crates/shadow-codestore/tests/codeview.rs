@@ -359,6 +359,12 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     assert_eq!(r["builtin"], false);
     assert_eq!(r["page"], "Counter");
 
+    // A renamed table is linked by the name it has now.
+    edit(&mut w, EditRequest { renames: vec![("notes".into(), "memos".into())], intent: "rename".into(), ..Default::default() }).await;
+    let s = ok(&w, &t, "/v1/code/def?name=save").await;
+    let r = &s["effectRefs"][0];
+    assert_eq!((&r["text"], &r["target"], &r["targetPage"]), (&"Db<memos>".into(), &"memos".into(), &"memos".into()), "{s}");
+
     // Every built-in, then one of each kind.
     let all = ok(&w, &t, "/v1/code/builtins").await;
     assert!(names_of(&all["effects"]).contains(&"Db"));

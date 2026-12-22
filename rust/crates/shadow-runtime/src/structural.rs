@@ -5,7 +5,7 @@ use crate::cost::{STEP, written};
 use crate::eval::{MAX_TEXT, R, Runtime, Shape, deeper, fail, sized, text_too_long, type_tag};
 use crate::html::html;
 use crate::value::*;
-use shadow_core::ast::Type;
+use shadow_core::ast::{Type, plain_name};
 use shadow_core::hash::utf16_cmp;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -133,7 +133,7 @@ impl<'a> S<'a> {
             Type::Named { h, args } => {
                 let sh = self.seen.shape(t, h, args)?;
                 if let Some(rec) = &sh.fields.record {
-                    out.push_str(&sh.td.name);
+                    out.push_str(plain_name(&sh.td.name));
                     out.push_str(" { ");
                     for (i, (n, x)) in rec.iter().enumerate() {
                         if i > 0 {
@@ -692,7 +692,7 @@ impl S<'_> {
             Type::Named { h, args } => {
                 let sh = self.seen.shape(t, h, args)?;
                 if let Some(rec) = &sh.fields.record {
-                    let J::Object(o) = j else { return expected(&format!("an object ({})", sh.td.name)) };
+                    let J::Object(o) = j else { return expected(&format!("an object ({})", plain_name(&sh.td.name))) };
                     let mut f = Fields::with_capacity(rec.len());
                     for (n, x) in rec {
                         let p = At::Field(&at, n);

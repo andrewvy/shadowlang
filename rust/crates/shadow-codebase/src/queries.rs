@@ -165,7 +165,7 @@ impl Codebase {
                 Def::Fn(t) | Def::Test(t) => {
                     let is_test = matches!(&*d, Def::Test(_));
                     let performed = check_term(name, t, is_test, &env).ok().map(|r| r.performed);
-                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed: performed.as_deref() };
+                    let lenv = LintEnv { effects_of: &effects_of, source: None, performed: performed.as_deref(), names: &env };
                     for f in lint_term(name, t, is_test, &lenv) {
                         findings.push((name.clone(), f));
                     }

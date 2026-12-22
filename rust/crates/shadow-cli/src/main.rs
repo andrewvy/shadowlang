@@ -2592,13 +2592,14 @@ async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
     };
     let mut out = String::new();
     for t in changed {
-        let (name, row) = (text(t, "name").unwrap_or_default(), text(t, "row").unwrap_or_default());
+        let (made, row) = (text(t, "name").unwrap_or_default(), text(t, "row").unwrap_or_default());
+        let name = text(t, "called").unwrap_or_else(|| made.clone());
         let shape = |tag: &str| match text(t, "rowName").filter(|_| tag == row) {
             Some(n) => format!("{n} ({})", short_hash(tag)),
             None => short_hash(tag),
         };
         let drops = list(t, "drops").join(", ");
-        let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == name).collect();
+        let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == made).collect();
         for m in &steps {
             out +=
                 &format!("\n  table {name}: {} row{} {} {}", m.rows, if m.rows == 1 { "" } else { "s" }, if back { "back to" } else { "on to" }, shape(&m.to));

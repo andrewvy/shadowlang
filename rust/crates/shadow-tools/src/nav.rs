@@ -15,7 +15,7 @@ use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::core::{granted_effects, tables, walk_expr};
+use shadow_lang::core::{grant_covers, granted_effects, table_eff, tables, walk_expr};
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::suggest;
@@ -322,7 +322,7 @@ impl<'a> Navigator<'a> {
         let fits = |sig: &Type| -> Option<(f64, String)> {
             let Type::Fn { eff, .. } = sig else { return None };
             if let Some(qe) = &query.effects
-                && !granted_effects(eff).iter().all(|e| qe.contains(e))
+                && !granted_effects(eff).iter().all(|e| grant_covers(qe, e))
             {
                 return None;
             }
@@ -645,7 +645,12 @@ fn parse_type_query(text: &str, ns: &NsMap, cb: &Codebase) -> Result<TypeQuery> 
     if let Some(m) = re.captures(&s.clone()) {
         let at = m.get(0).map(|x| x.start()).unwrap_or(0);
         if split_arrow(&s[..at]).is_some() {
-            effects = Some(m[1].split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>());
+            // Effects name a table as it was made; the query, as it is called.
+            let made = |e: &str| match table_eff(e).and_then(|n| ns.get(n)).map(|h| cb.def(h)).as_deref() {
+                Some(Def::Table(t)) => format!("Db<{}>", t.name),
+                _ => e.to_string(),
+            };
+            effects = Some(m[1].split(',').map(str::trim).filter(|x| !x.is_empty()).map(made).collect::<Vec<_>>());
             s = s[..at].trim().to_string();
         }
     }

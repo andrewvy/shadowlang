@@ -43,6 +43,10 @@ pub trait NameCtx {
     fn type_def(&self, _h: &str) -> Option<TypeDef> {
         None
     }
+    /// The table with this name, as the name it was made with (which is how effects name it).
+    fn table(&self, _name: &str) -> Option<String> {
+        None
+    }
     /// The full names a name could mean when the file's imports make it ambiguous (a builtin is
     /// listed as `builtin.<name>`), or None when it means one thing or nothing.
     fn ambiguous(&self, _name: &str) -> Option<Vec<String>> {
@@ -467,7 +471,7 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
         if let Some((base, arg)) = indexed(e)
             && is_effect_name(base)
         {
-            out.push(indexed_effect(base, arg, pos, at, ctx)?);
+            out.push(indexed_effect(base, arg, pos, set.or(at.map(st_span)), ctx)?);
             continue;
         }
         let local_named = ctx.is_some_and(|c| crate::core::effect_info(e).is_none() && !starts_lower(e) && effect_key_of(c, e).is_some());
@@ -528,9 +532,9 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
 }
 
 /// A granted effect narrowed to one target: `Db<links>` names a table, `Http<stripe>` an origin.
-fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<&SType>, ctx: Option<&dyn NameCtx>) -> RResult<String> {
+fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option<&dyn NameCtx>) -> RResult<String> {
     let fail = |msg: String, label: &str, notes: Vec<String>| -> Box<ShadowError> {
-        rerr(msg, pos, DiagParts { span: at.map(st_span), ..Default::default() }.id("S0405").label(label).notes(notes))
+        rerr(msg, pos, DiagParts { span: at, ..Default::default() }.id("S0405").label(label).notes(notes))
     };
     if base == "Db" {
         let ok = arg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
@@ -538,7 +542,18 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<&SType>, ctx: Opti
         if !ok {
             return Err(fail(format!("`Db<{arg}>` does not name a table"), "write `Db<tableName>`", vec![]));
         }
-        return Ok(format!("Db<{arg}>"));
+        let Some(ctx) = ctx else { return Ok(format!("Db<{arg}>")) };
+        let Some(made) = ctx.table(arg) else {
+            let tables: Vec<(String, String)> = ctx.all_names().into_iter().filter_map(|n| Some((ctx.table(&n)?, n))).collect();
+            let help = match tables.iter().find(|(made, _)| made == arg) {
+                Some((_, now)) => Some(format!("the table that was made as `{arg}` is called `{now}` now: write `Db<{now}>`")),
+                None => suggest(arg, &tables.into_iter().map(|(_, n)| n).collect::<Vec<_>>()).first().map(|n| format!("did you mean `Db<{n}>`?")),
+            };
+            let mut e = fail(format!("`Db<{arg}>` names no table"), &format!("`{arg}` is not a table"), vec![]);
+            e.help = help.map(Help::msg).into_iter().collect();
+            return Err(e);
+        };
+        return Ok(format!("Db<{made}>"));
     }
     if (base == "Http" || base == "Net") && arg == crate::core::PUBLIC {
         // Any address on the public internet: what a call on an origin made as the program runs performs.

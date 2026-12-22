@@ -7,7 +7,7 @@
 //! again. The order of a file, or how code is split into edits, makes no difference.
 
 use crate::edit::{Hole, tarjan};
-use crate::env::{Env, EnvBase, Pending, impl_key};
+use crate::env::{Env, EnvBase, Pending, PendingTables, impl_key};
 use crate::{Codebase, NsMap, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
@@ -26,8 +26,8 @@ pub(crate) struct Around<'a> {
     /// The namespace, with the edit's types and before its terms: what a name stands for that is
     /// not in the batch, such as a dependent that keeps its old version.
     pub ns: &'a NsMap,
-    /// The types of the tables in the batch.
-    pub tables: &'a IndexMap<String, Type>,
+    /// The tables in the batch.
+    pub tables: &'a PendingTables,
     pub base: &'a EnvBase,
     /// The terms the edit writes. The others in the batch are their dependents.
     pub edited: &'a IndexSet<String>,
@@ -258,7 +258,7 @@ impl Batch {
             Type::Fn { eff, .. } => Some(eff.clone()),
             _ => None,
         };
-        let lints = LintEnv { effects_of: &effects_of, source: cx.source, performed: Some(&r.performed) };
+        let lints = LintEnv { effects_of: &effects_of, source: cx.source, performed: Some(&r.performed), names: &env };
         (holes, lint_term(n, &p.d, p.test, &lints))
     }
 

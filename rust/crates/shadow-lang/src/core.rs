@@ -258,6 +258,11 @@ pub fn normalize_origin(u: &str) -> Option<String> {
     Some(x.origin().ascii_serialization())
 }
 
+/// An effect narrowed to a table, `Db<notes>`: the name the table was made with.
+pub fn table_eff(e: &str) -> Option<&str> {
+    e.strip_prefix("Db<").and_then(|r| r.strip_suffix('>'))
+}
+
 /// An effect narrowed to a declared origin, `Http<o>` or `Net<o>`: its base and the origin (a hash or a URL).
 pub fn origin_eff(e: &str) -> Option<(&'static str, &str)> {
     ["Http", "Net"].into_iter().find_map(|b| e.strip_prefix(b).and_then(|r| r.strip_prefix('<')).and_then(|r| r.strip_suffix('>')).map(|h| (b, h)))

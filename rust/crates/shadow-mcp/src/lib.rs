@@ -7,7 +7,7 @@
 mod format;
 mod libtool;
 
-pub use format::{format_edit, format_evidence};
+pub use format::format_edit;
 pub use libtool::open_registry;
 
 use regex::Regex;
@@ -18,6 +18,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::review::format_evidence;
 use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::LintConfig;
 use shadow_store::http::HttpStore;

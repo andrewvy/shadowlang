@@ -4,7 +4,7 @@
 //! same operation the CLI performs, signed as the editor's identity.
 
 use crate::LspWorkspace;
-use crate::format::{format_edit, format_evidence};
+use crate::format::format_edit;
 use serde_json::{Map, Value, json};
 use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
@@ -12,7 +12,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{Entries, Evidence};
-use shadow_deploy::review::format_review;
+use shadow_deploy::review::{format_evidence, format_review};
 use std::sync::Arc;
 
 type Error = Box<ShadowError>;

@@ -5,6 +5,7 @@
 //! pedantic lints are off until turned on.
 
 use crate::core::{builtin, eff_base};
+use crate::print::{Names, print_effect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, NodeSpan, Pat, TermDef};
@@ -196,6 +197,8 @@ pub struct LintEnv<'a> {
     pub source: Option<&'a str>,
     /// Effects the body actually performs, from the typechecker.
     pub performed: Option<&'a [String]>,
+    /// How the code being linted names types and tables, to print effects as it writes them.
+    pub names: &'a dyn Names,
 }
 
 fn tick(s: &str) -> String {
@@ -850,19 +853,18 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
         if !unused.is_empty() {
             let keep: Vec<&String> = eff.iter().filter(|e| used(e)).collect();
             let span = ds.as_ref().and_then(|s| s.eff);
-            // Only offer the edit when every kept effect prints as written.
-            let plain = keep.iter().all(|e| !e.starts_with('#') && !e.starts_with('$') && crate::core::origin_eff(e).is_none());
-            let keep_s: Vec<&str> = keep.iter().map(|s| s.as_str()).collect();
-            let edits = match (span, plain) {
-                (Some(sp), true) => Some(if !keep.is_empty() {
-                    vec![Edit { span: sp, text: format!("/ {{{}}}", keep_s.join(", ")) }]
+            let tparams: Vec<String> = d.tparams.iter().flatten().map(|p| p.n.clone()).collect();
+            let written = |es: &[&String]| es.iter().map(|e| print_effect(e, &tparams, Some(env.names))).collect::<Vec<_>>();
+            let declared = format!("/ {{{}}}", written(&keep).join(", "));
+            let edits = span.map(|sp| {
+                if !keep.is_empty() {
+                    vec![Edit { span: sp, text: declared.clone() }]
                 } else {
                     let start = ds.as_ref().and_then(|d| d.ret.end).unwrap_or(sp.start);
                     vec![Edit { span: Span { start, end: sp.end }, text: String::new() }]
-                }),
-                _ => None,
-            };
-            let ticks: Vec<String> = unused.iter().map(|e| tick(e)).collect();
+                }
+            });
+            let ticks: Vec<String> = written(&unused).iter().map(|e| tick(e)).collect();
             let many = unused.len() > 1;
             let mut f = Finding::new(
                 "unused_effect",
@@ -874,7 +876,7 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
             let msg = if keep.is_empty() {
                 "remove the effects from the signature".to_string()
             } else {
-                format!("declare only what the body performs: {}", tick(&format!("/ {{{}}}", keep_s.join(", "))))
+                format!("declare only what the body performs: {}", tick(&declared))
             };
             l.out.push(f.help(fix(msg, edits, Applicability::Maybe)));
         }
