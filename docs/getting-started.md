@@ -1869,7 +1869,7 @@ Type the code your terminal shows, never one from a message or a link: the code 
 - **Your organizations** (`/<org>`): its projects, a form for a new one, and members with their roles, join dates and invite links.
 - **A project** (`/<org>/<project>`): an overview with its environments and a summary of its code. **Environments** lists each version an environment ran and who approved it, with a **Roll back to this** button. **Promotions** shows each change waiting for approval with the same evidence `shadow approve` prints, rebuilt when you open it, and an **Approve with passkey** button. **Tokens** lists the tokens agents, CI and app servers use, and revokes them. **Trust** is the signed log of who can approve.
 - **Code** (`/<org>/<project>/code`): every name by kind, and for one definition its source, versions, history, the environments that serve it, what it uses and what uses it, its tests and its routes. Add `?at=` with a branch, `env:prod` or a hash to see another state.
-- **Search** (`/search`, once signed in) looks through your projects' code the way `shadow find` does: by name, by type (`: Text -> Int`), by effect (`!Net`) or by route (`GET /notes`).
+- **Search** (the field at the top of every page, or the `/` key) finds while you type, in the project or library you are looking at or in everything you may see: names, words from docs, types (`: Text -> Int`), effects (`!Net`) and routes (`GET /notes`), as `shadow find` does.
 
 Most pages also print the command that does the same thing from a terminal. Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
 

@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_runtime::router::ROUTER;
 use shadow_store::{MemoryStore, ObjectStore};
 use shadow_tools::nav::Navigator;
 use shadow_tools::workbench::{SaveOptions, SaveResult, WorkbenchEntry, render_workbench, save_workbench};
@@ -93,10 +94,13 @@ async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
         assert!(found(by_words).contains(&"notes.add".to_string()), "the beginnings of its words: {by_words}");
     }
     assert_eq!(found("agu"), ["api.getUser"]);
+    assert_eq!(found("add notes"), ["notes.add"], "each word somewhere in it");
     // The letters in order, as `greet` has those of `get`, only when nothing matches better.
     assert!(found("ntsadd").contains(&"notes.add".to_string()));
     let get = found("get");
     assert!(get.contains(&"notes.get".to_string()) && get.contains(&"api.getUser".to_string()) && !get.contains(&"greet".to_string()), "{get:?}");
+    let put = found("put");
+    assert!(put.contains(&"Table.put".to_string()) && !put.contains(&"shop.checkout".to_string()), "nor when something built in does: {put:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -116,6 +120,26 @@ async fn find_by_type_shape_matches_regardless_of_names_order_or_extra_parameter
     assert!(Navigator::find_by_type(cb, &ns, "List<a>, fn(a) -> b -> List<b>", 50).unwrap().iter().any(|h| h.name == "List.map"));
     let e = Navigator::find_by_type(cb, &ns, "Text -> Notee", 50).unwrap_err();
     assert!(e.message().contains("unknown type 'Notee'"), "{}", e.message());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_type_knows_the_built_in_types_and_what_a_type_is_of() {
+    let (mut envs, _d) = setup().await;
+    let src = "fn page.of(title: Text): Html { <h1>{title}</h1> }
+fn page.parsed(t: Text): Result<Int, Text> { match Text.toInt(t) { Some(n) => Ok(n), None => Err(\"no\") } }
+fn page.named(t: Text): Result<Text, Text> { Ok(t) }";
+    edit(&mut envs.cb, src, "agent:a", "a page").await;
+    let ns = ns(&mut envs).await;
+    let found =
+        |q: &str| Navigator::find_by_type(&envs.cb, &ns, q, 50).unwrap().into_iter().map(|h| h.name).filter(|n| n.starts_with("page.")).collect::<Vec<_>>();
+    assert_eq!(found("Text -> Html"), ["page.of"]);
+    assert_eq!(found("Text -> Result<Int, Text>"), ["page.parsed"]);
+    assert_eq!(found("Text -> Result<a, Text>"), ["page.named", "page.parsed"], "a small letter stands for any type");
+    assert_eq!(found("Text -> Result"), ["page.named", "page.parsed"], "of anything, where it isn't said");
+    let e = Navigator::find_by_type(&envs.cb, &ns, "Text -> Htlm", 50).unwrap_err();
+    assert!(e.message().contains("did you mean Html?"), "{}", e.message());
+    let near = |q: &str| Navigator::find_by_type(&envs.cb, &ns, q, 50).unwrap_err().detail["suggestions"].clone();
+    assert_eq!((near("Htlm"), near("Resu")), (serde_json::json!(["Html"]), serde_json::json!(["Result"])), "and half a name what it may become");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -141,6 +165,29 @@ async fn find_by_effect_direct_and_through_whom() {
     let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, "net").unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
     assert_eq!(hits, [("billing.charge".to_string(), "calls Http.send".to_string()), ("shop.checkout".to_string(), "via billing.charge".to_string())]);
     assert!(Navigator::find_by_effect(&envs.cb, &ns, "Paymnts").unwrap_err().message().contains("unknown effect"));
+    // Half a name is told what it may become.
+    let near = |e: &str| Navigator::find_by_effect(&envs.cb, &ns, e).unwrap_err().detail["suggestions"].clone();
+    assert_eq!((near("ra"), near("Randon")), (serde_json::json!(["Random", "RateLimit"]), serde_json::json!(["Random"])));
+}
+
+/// An effect that the code declares is found as a built-in one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_an_effect_of_ones_own() {
+    let (mut envs, _d) = setup().await;
+    let src = r#"
+effect mail.Post { fn send(to: Text): Bool }
+fn mail.welcome(who: Text): Bool / {mail.Post} { mail.Post.send(who) }
+fn mail.again(who: Text): Bool / {mail.Post, Log} { Log.info(who); mail.welcome(who) }
+fn mail.quiet(who: Text): Bool / {Log} { handle mail.again(who) with mail.Post { send(_) => resume(true) } }
+"#;
+    edit(&mut envs.cb, src, "human:morgan", "mail").await;
+    let ns = ns(&mut envs).await;
+    for named in ["mail.Post", "post"] {
+        let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, named).unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
+        assert_eq!(hits, [("mail.welcome".to_string(), "calls mail.Post.send".to_string()), ("mail.again".to_string(), "via mail.welcome".to_string())]);
+    }
+    let unknown = Navigator::find_by_effect(&envs.cb, &ns, "mail.Pots").unwrap_err();
+    assert!(unknown.message().contains("mail.Post"), "{}", unknown.message());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -156,6 +203,37 @@ async fn find_by_route_live_handler_and_what_it_reaches() {
     let pending = Navigator::new(&mut envs).find_route(None, "/checkout/ada", None, "main").await.unwrap().remove(0);
     assert_eq!((pending.env.as_str(), pending.live), ("staging", false));
     assert_eq!(pending.reaches, ["billing.charge", "shop.checkout"]);
+}
+
+/// A part of a path finds the routes it is in, where nothing answers it. A handler that a router
+/// has goes by its own name, not by what promote made to call it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_a_part_of_a_route() {
+    let (mut envs, _d) = setup().await;
+    let src = r#"
+type At = { id: Text }
+fn shop.order(at: Path<At>): Text { at.value.id }
+fn shop.orders(_r: Request): Text { "none" }
+fn shop.router(): Router {
+  Router.routes([Route.get("/api/orders", shop.orders), Route.get("/api/orders/:id", shop.order), Route.post("/api/orders/:id/lines", shop.orders)])
+}
+"#;
+    edit(&mut envs.cb, src, "agent:a", "orders").await;
+    let routes: IndexMap<String, String> = [(ROUTER.to_string(), "shop.router".to_string())].into_iter().collect();
+    envs.create("shop", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("shop", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let mut found = async |m: Option<&str>, p: &str| {
+        let hits = Navigator::new(&mut envs).find_route(m, p, None, "main").await.unwrap();
+        hits.into_iter().map(|h| format!("{} {}{}", h.route, h.name, if h.near { " near" } else { "" })).collect::<Vec<_>>()
+    };
+    assert_eq!(found(None, "/api/orders/7").await, ["GET /api/orders/:id shop.order"]);
+    let all = ["GET /api/orders shop.orders near", "GET /api/orders/:id shop.order near", "POST /api/orders/:id/lines shop.orders near"];
+    assert_eq!(found(None, "/ord").await, all);
+    assert_eq!(found(None, "/api").await, all);
+    assert_eq!(found(Some("GET"), "/API/or").await, all[..2]);
+    assert_eq!(found(None, "/orders/7/li").await, all[2..]);
+    assert!(found(None, "/rders").await.is_empty() && found(Some("PUT"), "/api").await.is_empty());
 }
 
 /// Two names for one body: search, routes and workbench files say the one the code was written with.
