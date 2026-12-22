@@ -12,6 +12,7 @@ use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A definition of the patch being computed, not hashed yet.
@@ -454,6 +455,39 @@ pub struct Env<'a> {
     /// The namespace's trait impls (name, hash), in namespace order.
     impls: Arc<Vec<(String, String)>>,
     index: OnceCell<HashMap<String, ImplEntry>>,
+    done: Option<&'a Done>,
+}
+
+/// The definitions of a patch that have been checked and stay as they are.
+pub(crate) struct Done {
+    names: HashSet<String>,
+    /// See [`TypeEnv::done`].
+    state: u64,
+}
+
+impl Default for Done {
+    fn default() -> Done {
+        Done::new(HashSet::new())
+    }
+}
+
+impl Done {
+    pub(crate) fn new(names: HashSet<String>) -> Done {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Done { names, state: NEXT.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    pub(crate) fn add<'n>(&mut self, names: impl IntoIterator<Item = &'n String>) {
+        self.names.extend(names.into_iter().cloned());
+    }
+
+    /// These may change. If one was done, what is known of those that use it doesn't hold any more.
+    pub(crate) fn reopen(&mut self, names: &[&String]) {
+        let again = names.iter().filter(|n| self.names.remove(**n)).count();
+        if again > 0 {
+            *self = Done::new(std::mem::take(&mut self.names));
+        }
+    }
 }
 
 /// What an [`Env`] works out from the whole namespace (names by hash, sealed types), worked
@@ -494,7 +528,13 @@ impl<'a> Env<'a> {
             sealed: base.sealed.clone(),
             impls: base.impls.clone(),
             index: OnceCell::new(),
+            done: None,
         }
+    }
+
+    /// While `pending` is being checked: these of it are done.
+    pub(crate) fn with_done(self, done: &'a Done) -> Env<'a> {
+        Env { done: Some(done), ..self }
     }
 
     /// Also seal these opaque types (hash -> owning library), as a dependency's are.
@@ -644,6 +684,9 @@ impl TypeEnv for Env<'_> {
             (ExprKind::BRef { name, .. }, None) => self.pending.get(name).is_some_and(|p| p.test),
             _ => false,
         }
+    }
+    fn done(&self, name: &str) -> Option<u64> {
+        self.done.filter(|d| d.names.contains(name)).map(|d| d.state)
     }
 }
 

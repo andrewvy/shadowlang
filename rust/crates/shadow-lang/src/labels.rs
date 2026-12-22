@@ -530,6 +530,9 @@ impl TypeEnv for Accepted<'_> {
     fn flows(&self, e: &Expr) -> Option<Vec<u32>> {
         self.env.flows(e)
     }
+    fn done(&self, name: &str) -> Option<u64> {
+        self.env.done(name)
+    }
     fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
         self.env.impl_for(trait_, head)
     }
@@ -788,7 +791,7 @@ impl Known {
 const KEPT_MAX: usize = 100_000;
 
 thread_local! {
-    static KNOWN: RefCell<HashMap<String, Known>> = RefCell::new(HashMap::new());
+    static KNOWN: RefCell<reach::Memo<Known>> = RefCell::default();
     /// Whether each stored type has a label, itself or in a type inside it, by hash.
     static LABELLED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }

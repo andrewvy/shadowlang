@@ -66,6 +66,12 @@ pub trait TypeEnv {
     fn flows(&self, _e: &Expr) -> Option<Vec<u32>> {
         None
     }
+    /// Whether this definition of the patch being checked is done, so that it stays as it is.
+    /// The number says which state the patch is in: there is a new one, that no patch had before,
+    /// whenever a definition that was done may change after all.
+    fn done(&self, _name: &str) -> Option<u64> {
+        None
+    }
     /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None
