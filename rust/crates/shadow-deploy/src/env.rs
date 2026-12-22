@@ -13,6 +13,7 @@ use crate::data;
 use crate::hub::verify_hub;
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
+use crate::review::{data_lines, lowered_line};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
 use crate::util::{iso, iso_now, now_ms};
 use crate::{Result, err, store_err};
@@ -33,7 +34,7 @@ use shadow_lang::typecheck::{TResult, TypeEnv};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
-use shadow_runtime::tablecheck::{CheckKind, check_tables, one_way_tables};
+use shadow_runtime::tablecheck::{CheckKind, check_tables, moved_tables};
 use shadow_runtime::value::Value as RtValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -2000,10 +2001,12 @@ impl Environments {
             None => NsMap::new(),
         };
         let uses = data::changes(&mut self.cb, (&now, &old_entries), (&ns, &entries)).await?;
+        let lowered = data::lowered(&mut self.cb, (&now, &old_entries), (&ns, &entries)).await?;
         ph.done("data");
 
         let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
         evidence.data = data::told(&self.cb, &now, &ns, &uses);
+        evidence.lowered = lowered;
         evidence.tests = tests;
         evidence.effect_delta = effect_delta;
         evidence.irreversible = irreversible;
@@ -2723,6 +2726,10 @@ impl Environments {
         }
         evidence.left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         evidence.inside = self.let_inside(cur.ns.as_deref(), &tns, &after).await?;
+        if let Some(now) = &cur.ns {
+            let now = self.cb.get_ns(now).await?;
+            evidence.lowered = data::lowered(&mut self.cb, (&now, &cur.entries), (&tns, entries)).await?;
+        }
         Ok(evidence)
     }
 
@@ -3177,6 +3184,10 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             Some(n) => cb.get_ns(n).await?,
             None => NsMap::new(),
         };
+        let next_ns = match next.ns {
+            Some(n) => cb.get_ns(n).await?,
+            None => NsMap::new(),
+        };
         let was = |route: &str| next.config.routes.get(route).and_then(|n| old_ns.get(n));
         let repointed: Vec<&String> =
             next.entries.keys().filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && was(r) != Some(o))).collect();
@@ -3201,12 +3212,33 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         if !widened.is_empty() {
             reasons.push(format!("effects widen: {}", widened.join("; ")));
         }
-        if !is_rollback {
-            let before: Vec<String> = old.entries.values().cloned().collect();
-            let after: Vec<String> = next.entries.values().cloned().collect();
-            let one_way = one_way_tables(cb, &before, &after).await?;
-            if !one_way.is_empty() {
-                reasons.push(format!("one-way table change: {} (the version served now could not read the new rows)", one_way.join(", ")));
+        // The same effects let a route read a table and delete its rows.
+        let changes = data::changes(cb, (&old_ns, &old.entries), (&next_ns, next.entries)).await?;
+        let wider = data::wider(&data::told(cb, &old_ns, &next_ns, &changes));
+        reasons.extend(data_lines(&wider).into_iter().map(|line| format!("now {line}")));
+        // Nothing says any more where data goes that has lost its label, so this is when to ask.
+        reasons.extend(data::lowered(cb, (&old_ns, &old.entries), (&next_ns, next.entries)).await?.iter().map(lowered_line));
+        let before: Vec<String> = old.entries.values().cloned().collect();
+        let after: Vec<String> = next.entries.values().cloned().collect();
+        let moved = moved_tables(cb, &before, &after).await?;
+        let one_way: Vec<&str> = moved.iter().filter(|(_, one_way)| *one_way).map(|(table, _)| table.as_str()).collect();
+        if !is_rollback && !one_way.is_empty() {
+            reasons.push(format!("one-way table change: {} (the version served now could not read the new rows)", one_way.join(", ")));
+        }
+        if rule.approve == "widening" && !rule.writes.is_empty() {
+            let gone = data::gone(cb, (&old_ns, &old.entries), next.entries).await?;
+            let names = TableNames::new(cb, &next_ns);
+            for table in &rule.writes {
+                let writers =
+                    changes.iter().filter(|c| data::writes(&c.now, table) || c.was.as_ref().is_some_and(|w| data::writes(w, table))).map(|c| &c.route);
+                let writers: Vec<&str> = writers.chain(gone.iter().filter(|(_, did)| data::writes(did, table)).map(|(r, _)| r)).map(String::as_str).collect();
+                if !writers.is_empty() {
+                    reasons.push(format!("the code that writes {} changes: {}", names.called(table), writers.join(", ")));
+                }
+                let rows: Vec<String> = moved.iter().map(|(t, _)| t).filter(|t| data::is_table(t, table)).map(|t| names.called(t)).collect();
+                if !rows.is_empty() {
+                    reasons.push(format!("the rows of {} change", rows.join(", ")));
+                }
             }
         }
         // Code from a publisher this environment has never served is a new party to trust.
@@ -3217,7 +3249,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
                 fresh.iter().map(|l| format!("{} {} signed by {}", l.name, l.after.clone().unwrap_or_else(|| "null".into()), l.publisher)).collect();
             reasons.push(format!("code from a new publisher: {}", list.join(", ")));
         }
-        if rule.approve == "always" && reasons.is_empty() {
+        if rule.approve != "widening" && reasons.is_empty() {
             reasons.push(format!("{} approves every change to what it serves", old.env));
         }
     }
