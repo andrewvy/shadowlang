@@ -44,7 +44,7 @@ impl Server {
 
     /// Why it goes on without this record. None: it doesn't, or not for long, or it hasn't read it yet.
     fn stays(&self, r: &EnvRecord) -> Option<String> {
-        let why = match self.stays.as_deref().filter(|_| self.newest.is_none_or(|n| n >= r.seq))? {
+        let why = match self.stays.as_deref().filter(|_| self.newest.is_some_and(|n| n >= r.seq))? {
             "update" => "its shadow is too old for it".into(),
             "tables" => "its tables couldn't be changed, its log says why".into(),
             _ => format!("it can't open the secrets of {}, its log says why", r.env),
