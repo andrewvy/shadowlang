@@ -21,14 +21,14 @@
 //! others.
 
 use crate::core::{
-    FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_local_eff, parse_local_eff, subst_params,
-    walk_expr, walk_term_types, walk_type,
+    FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff,
+    subst_params, walk_expr, walk_term_types, walk_type,
 };
 use crate::reach::{self, def_of, name_of};
 use crate::regions::too_large;
-use crate::typecheck::{TResult, TypeEnv, check_term, tick, unself};
+use crate::typecheck::{TResult, TypeEnv, check_term, impl_head, impl_key, tick, unself};
 use serde_json::{Map, json};
-use shadow_core::ast::{Expr, ExprKind, HandleClause, Label, Param, Pat, TermDef, Type, TypeDef};
+use shadow_core::ast::{Expr, ExprKind, HandleClause, Label, Param, Pat, TParam, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, ShadowError, Span};
 use shadow_core::nested;
 use std::cell::RefCell;
@@ -36,11 +36,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Builtins that turn a whole value into text or JSON: they carry the labels of every field inside.
-fn serialize_arg(name: &str) -> Option<usize> {
+/// Builtins that turn all of this argument into something else, and the trait that its type has to
+/// have for it: what they give carries the labels of every field inside.
+fn serialize_arg(name: &str) -> Option<(usize, Option<&'static str>)> {
     match name {
-        "Json.encode" | "Json.from" => Some(0),
-        "Response.json" | "Request.withJson" => Some(1),
+        "Json.encode" | "Json.from" => Some((0, Some("Encode"))),
+        "Response.json" | "Request.withJson" => Some((1, Some("Encode"))),
+        "Field.cell" => Some((1, Some("Column"))),
+        // A recipe's name is a hash of its input.
+        "Derived.of" => Some((1, None)),
         _ => None,
     }
 }
@@ -147,7 +151,7 @@ fn calls_with_news(name: &str) -> bool {
 /// Traits whose methods turn all of a value into something else: that carries the labels of every
 /// field inside.
 fn takes_all(trait_: &str) -> bool {
-    matches!(trait_, "Encode" | "Hash" | "Respond")
+    matches!(trait_, "Encode" | "Hash" | "Respond" | "Column")
 }
 
 /// Trait methods that compare: their answers are Public.
@@ -184,15 +188,21 @@ enum Sym {
     Open { of: u32, n: u32 },
     /// All that is in some value of a type that is a type parameter of the definition: only a
     /// caller sees the labels inside it. It counts where a value is turned into text or JSON.
-    Typed,
+    /// `asked`: by something that the definition has to ask for, as in `<a: Encode>`. It can't do
+    /// that with a value of a type parameter that it asks nothing of.
+    Typed { asked: bool },
 }
 
 impl Sym {
+    fn is_typed(self) -> bool {
+        matches!(self, Sym::Typed { .. })
+    }
+
     /// The function that it is part of.
     fn of(self) -> u32 {
         match self {
             Sym::Param { of, .. } | Sym::Open { of, .. } => of,
-            Sym::Typed => 0,
+            Sym::Typed { .. } => 0,
         }
     }
 }
@@ -447,46 +457,93 @@ pub fn add_labelled(found: &mut Labelled, more: impl IntoIterator<Item = (Source
     news
 }
 
+/// What is in a value that has a label, where all of it is turned into something else.
 struct Inside<'e> {
     env: &'e dyn TypeEnv,
-    /// The trait that turns it. Where the program has an impl of its own, what that gives out
-    /// counts instead of what is in the value.
-    by: Option<&'e str>,
+    /// The types that were gone through.
     seen: HashSet<String>,
+    /// The types whose dictionary of a trait was, by that trait and with their arguments.
+    turned: HashSet<String>,
     found: Labelled,
 }
 
 impl<'e> Inside<'e> {
-    fn new(by: Option<&'e str>, env: &'e dyn TypeEnv) -> Inside<'e> {
-        Inside { env, by, seen: HashSet::new(), found: Labelled::new() }
+    fn new(env: &'e dyn TypeEnv) -> Inside<'e> {
+        Inside { env, seen: HashSet::new(), turned: HashSet::new(), found: Labelled::new() }
     }
 
     /// Add what is in a value of type `t`. For a function, that is what is in what it gives back.
-    fn add(&mut self, t: &Type) {
+    fn all(&mut self, t: &Type) {
         match t {
-            Type::List { a } | Type::Option { a } => self.add(a),
-            Type::Fn { ret, .. } => self.add(ret),
+            Type::List { a } | Type::Option { a } => self.all(a),
+            Type::Fn { ret, .. } => self.all(ret),
             // The messages of a page stay on the server.
             Type::Named { h, .. } if h == "Html" => {}
             Type::Named { h, args } => {
-                args.iter().flatten().for_each(|a| self.add(a));
-                if builtin_typedef(h).is_some() || !self.seen.insert(h.clone()) || !labelled(t, self.env) {
-                    return;
-                }
-                let hash: Arc<str> = h.as_str().into();
-                if let Some(l) = self.by.and_then(|trait_| given_by(trait_, h, self.env)) {
-                    if l > Label::Public {
-                        self.found.insert(Source::Impl(hash), l);
-                    }
+                args.iter().flatten().for_each(|a| self.all(a));
+                if !labelled(t, self.env) || !self.seen.insert(h.clone()) {
                     return;
                 }
                 let Some(td) = self.env.type_def(h) else { return };
-                self.found.extend(td.labels.iter().flatten().map(|(at, l)| (Source::Field(hash.clone(), at.as_str().into()), *l)));
+                self.fields(h, &td);
                 let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
-                parts.for_each(|t| self.add(&unself(t, h)));
+                parts.for_each(|t| self.all(&unself(t, h)));
             }
             _ => {}
         }
+    }
+
+    /// Add what comes out of a value of type `t` when `trait_` turns it into something else. An
+    /// impl that the program has of its own may leave some of it out, and gets at what its type
+    /// parameters stand for through the traits that it asks for.
+    fn through(&mut self, trait_: &str, t: &Type) {
+        const MOST: usize = 1000;
+        // An impl of this one only says that a query may compare what is inside.
+        if trait_ == "Column" {
+            return self.all(t);
+        }
+        // Only the type of what is answered has an impl of `Respond`. All else is written as JSON.
+        let inside = if trait_ == "Respond" { "Encode" } else { trait_ };
+        let (h, args) = match t {
+            Type::List { a } | Type::Option { a } => return self.through(inside, a),
+            Type::Fn { ret, .. } => return self.through(inside, ret),
+            Type::Named { h, args } if h != "Html" => (h, args.as_deref().unwrap_or_default()),
+            _ => return,
+        };
+        if !names_labels(t, self.env) || !self.turned.insert(format!("{trait_} {h}{args:?}")) {
+            return;
+        }
+        // A type that has itself inside for larger arguments has no end.
+        if self.turned.len() > MOST || too_large(t) {
+            return self.all(t);
+        }
+        if builtin_typedef(h).is_some() {
+            return args.iter().for_each(|a| self.through(inside, a));
+        }
+        if let Some((e, def)) = self.env.impl_for(trait_, h) {
+            // One with an error may give out anything.
+            let (Some(l), Some(head)) = (gives_out(&e, &def, trait_, h, self.env), impl_head(&def)) else { return self.all(t) };
+            if l > Label::Public {
+                add_labelled(&mut self.found, [(Source::Impl(h.as_str().into()), l)]);
+            }
+            stands_for(head, t, &mut |i, t| {
+                let bounds = def.tparams.iter().flatten().nth(i as usize).and_then(|p| p.bounds.as_ref());
+                bounds.into_iter().flatten().filter(|b| takes_all(b)).for_each(|b| self.through(b, t));
+            });
+            if for_every_use(head) {
+                return;
+            }
+        } else if trait_ != inside {
+            return self.through(inside, t);
+        }
+        let Some(td) = self.env.type_def(h) else { return };
+        self.fields(h, &td);
+        FieldTypes::of(&td, h, args).all().for_each(|t| self.through(inside, t));
+    }
+
+    fn fields(&mut self, h: &str, td: &TypeDef) {
+        let h: Arc<str> = h.into();
+        self.found.extend(td.labels.iter().flatten().map(|(at, l)| (Source::Field(h.clone(), at.as_str().into()), *l)));
     }
 }
 
@@ -495,9 +552,8 @@ impl<'e> Inside<'e> {
 pub fn answered(ret: &Type, guard: bool, env: &dyn TypeEnv) -> Labelled {
     let mut found = Labelled::new();
     let mut part = |t: &Type| {
-        let own = matches!(t, Type::Named { h, .. } if builtin_typedef(h).is_none() && env.impl_for("Respond", h).is_some());
-        let mut inside = Inside::new(Some(if own { "Respond" } else { "Encode" }), env);
-        inside.add(t);
+        let mut inside = Inside::new(env);
+        inside.through("Respond", t);
         add_labelled(&mut found, inside.found);
     };
     match ret {
@@ -514,8 +570,9 @@ thread_local! {
     static LOOKING: RefCell<Looking> = RefCell::default();
 }
 
-/// The impls that are being looked at because one of them is, by trait and type. They may use each
-/// other. Then each starts out giving nothing, and all are gone through until there is nothing new.
+/// The impls that are being looked at because one of them is, by hash, or by trait and type if they
+/// are being edited. They may use each other. Then each starts out giving nothing, and all are gone
+/// through until there is nothing new.
 #[derive(Default)]
 struct Looking {
     /// None: it has an error.
@@ -533,8 +590,26 @@ const DEEPEST_IMPL: usize = 32;
 /// What the definition `name` sees, which was accepted before: it may look inside the opaque types
 /// that it needs. Whose they are is not asked again, as it can't be here for those of a library.
 pub(crate) struct Accepted<'e> {
-    pub env: &'e dyn TypeEnv,
-    pub name: &'e str,
+    env: &'e dyn TypeEnv,
+    name: &'e str,
+    /// The impls that stored code names, by trait and type. It runs with these, whatever impls
+    /// there are around it by now.
+    impls: Option<HashMap<String, (Expr, Arc<TermDef>)>>,
+}
+
+impl<'e> Accepted<'e> {
+    /// For `d`, as it is stored under the hash `name`, with the others in its cycle by their hashes.
+    pub fn stored(name: &'e str, d: &TermDef, env: &'e dyn TypeEnv) -> Accepted<'e> {
+        let mut impls = HashMap::new();
+        walk_expr(&d.body, &mut |e| {
+            let ExprKind::Ref { h, .. } = &e.k else { return };
+            let Some(def) = env.term_def(e) else { return };
+            if let Some(key) = impl_key(&def) {
+                impls.insert(key, (Expr::new(ExprKind::Ref { h: h.clone(), d: None }), def));
+            }
+        });
+        Accepted { env, name, impls: Some(impls) }
+    }
 }
 
 impl TypeEnv for Accepted<'_> {
@@ -573,7 +648,10 @@ impl TypeEnv for Accepted<'_> {
         self.env.done(name)
     }
     fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
-        self.env.impl_for(trait_, head)
+        match &self.impls {
+            Some(named) => named.get(&format!("{trait_}|{head}")).cloned(),
+            None => self.env.impl_for(trait_, head),
+        }
     }
     fn table_name(&self, e: &Expr) -> Option<String> {
         self.env.table_name(e)
@@ -586,29 +664,24 @@ impl TypeEnv for Accepted<'_> {
     }
 }
 
-/// How sensitive what the program's own impl of `trait_` for the type `head` gives out is. None if
-/// there is none, or one with an error, or one for some uses of a generic type only.
-fn given_by(trait_: &str, head: &str, env: &dyn TypeEnv) -> Option<Label> {
-    let (e, def) = env.impl_for(trait_, head)?;
+/// Whether an impl for the type `head` is for every use of it, not for some arguments alone.
+fn for_every_use(head: &Type) -> bool {
+    let Type::Named { args, .. } = head else { return true };
     let mut params = HashSet::new();
-    let for_all = match &def.sig {
-        Type::Fn { ret, .. } => match &**ret {
-            Type::Named { args: Some(a), .. } => match a.first() {
-                Some(Type::Named { args, .. }) => args.iter().flatten().all(|a| matches!(a, Type::Param { i } if params.insert(*i))),
-                _ => false,
-            },
-            _ => false,
-        },
-        _ => false,
-    };
-    if !for_all {
-        return None;
-    }
-    let stored = env.stored_hash(&e);
+    args.iter().flatten().all(|a| match a {
+        Type::Param { i } => params.insert(*i),
+        a => matches!(a.as_effects(), Some([e]) if is_eff_param(e)),
+    })
+}
+
+/// How sensitive what an impl of `trait_` for the type `head` gives out is, apart from what is in
+/// the types that its type parameters stand for. None if it has an error.
+fn gives_out(e: &Expr, def: &TermDef, trait_: &str, head: &str, env: &dyn TypeEnv) -> Option<Label> {
+    let stored = env.stored_hash(e);
     if let Some(l) = stored.as_ref().and_then(|h| GIVEN.with_borrow(|g| g.get(h).copied())) {
         return Some(l);
     }
-    let key = format!("{trait_}|{head}");
+    let key = stored.clone().unwrap_or_else(|| format!("{trait_}|{head}"));
     let known = LOOKING.with_borrow_mut(|k| {
         if k.going.contains(&key) {
             k.early = true;
@@ -624,14 +697,18 @@ fn given_by(trait_: &str, head: &str, env: &dyn TypeEnv) -> Option<Label> {
         k.going.len()
     });
     let first = depth == 1;
-    let name = env.term_name(&e).unwrap_or_else(|| trait_.to_string());
-    let def = stored.as_ref().map_or_else(|| (*def).clone(), |h| by_hash(h, &def));
+    let name = env.term_name(e).unwrap_or_else(|| trait_.to_string());
+    let by_hash = stored.as_ref().map(|h| by_hash(h, def));
+    let (def, env) = match &by_hash {
+        Some(d) => (d, Accepted::stored(&name, d, env)),
+        None => (def, Accepted { env, name: &name, impls: None }),
+    };
     let gives = loop {
         let gives = if depth > DEEPEST_IMPL {
             None
         } else {
             // Its code may nest as deep as the code that is being checked.
-            nested::on_stack(nested::MAX_NESTING, || check_term(&name, &def, false, &Accepted { env, name: &name })).ok().map(|r| r.gives)
+            nested::on_stack(nested::MAX_NESTING, || check_term(&name, def, false, &env)).ok().map(|r| r.gives)
         };
         let again = LOOKING.with_borrow_mut(|k| {
             k.done.insert(key.clone(), gives);
@@ -731,6 +808,15 @@ impl<'a> Site<'a> {
     }
 }
 
+/// Which values that a function takes `Walk::content` looks into.
+#[derive(Clone, Copy)]
+enum Inner {
+    /// What it takes as this argument.
+    Arg(usize),
+    /// Those of its type parameters, as `Sym::Typed` says.
+    Params { asked: bool },
+}
+
 /// Why data may only be so sensitive somewhere.
 #[derive(Clone, Copy)]
 struct Why<'a> {
@@ -824,10 +910,10 @@ struct Known {
 }
 
 impl Known {
-    /// Whether the labels inside values of its type parameters count anywhere.
-    fn typed(&self) -> bool {
-        let typed = |d: &Data| d.from.contains_key(&Sym::Typed);
-        typed(&self.gives) || self.limits.keys().any(|(s, _)| *s == Sym::Typed) || self.calls.values().any(|(args, _)| args.iter().any(typed))
+    /// Whether `s` counts anywhere: the labels inside values of its type parameters.
+    fn has(&self, s: Sym) -> bool {
+        let has = |d: &Data| d.from.contains_key(&s);
+        has(&self.gives) || self.limits.keys().any(|(of, _)| *of == s) || self.calls.values().any(|(args, _)| args.iter().any(has))
     }
 }
 
@@ -868,11 +954,7 @@ pub type StandsFor = Vec<(String, Vec<String>)>;
 /// code that `d` reaches.
 pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     let signed = |d: &TermDef| d.labels.as_ref().is_some_and(|l| l.params.is_some() || l.ret.is_some() || l.inside.is_some());
-    let typed = |t: &Type| {
-        let mut any = false;
-        walk_type(t, &mut |t| any = any || labelled(t, env));
-        any
-    };
+    let typed = |t: &Type| names_labels(t, env);
     let (mut matter, mut serializes) = (signed(d), false);
     walk_expr(&d.body, &mut |e| match &e.k {
         ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some(),
@@ -892,6 +974,13 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
         walk_term_types(d, &mut |t| matter = matter || labelled(t, env));
     }
     matter
+}
+
+/// Whether a type has a label that `t` names, or a type inside one of these.
+fn names_labels(t: &Type, env: &dyn TypeEnv) -> bool {
+    let mut any = false;
+    walk_type(t, &mut |t| any = any || labelled(t, env));
+    any
 }
 
 /// Whether the named type `t` has a label, or a type inside it. Its arguments are looked at on
@@ -1192,8 +1281,8 @@ impl<'a> Walk<'a> {
             let f = self.frames.pop().expect("the method's");
             let level = r.data.level.max(f.early.level);
             most = most.max(level);
-            let mut inside = Inside::new(None, self.env);
-            params.iter().take(usize::from(shows_all)).for_each(|p| inside.add(&p.t));
+            let mut inside = Inside::new(self.env);
+            params.iter().take(usize::from(shows_all)).for_each(|p| inside.all(&p.t));
             if level > highest(&inside.found) {
                 return Err(self.fail(
                     "S0341",
@@ -1205,9 +1294,9 @@ impl<'a> Walk<'a> {
                 ));
             }
             // For every type that this impl is for, with the labels of its fields.
-            let typed = |d: &Data| d.from.contains_key(&Sym::Typed);
+            let typed = |d: &Data| d.from.keys().any(|s| s.is_typed());
             let returns = !shows_all && (typed(&r.data) || typed(&f.early));
-            let passes_on = f.limits.keys().any(|(s, _)| *s == Sym::Typed) || f.calls.values().any(|c| c.args.iter().any(typed));
+            let passes_on = f.limits.keys().any(|(s, _)| s.is_typed()) || f.calls.values().any(|c| c.args.iter().any(typed));
             if returns || passes_on {
                 let (id, does) = if returns { ("S0341", "returns") } else { ("S0340", "passes on") };
                 return Err(self.fail(
@@ -1404,8 +1493,8 @@ impl<'a> Walk<'a> {
     /// The name of a function, where it is not called.
     fn name(&mut self, e: &'a Expr) -> TResult<Value<'a>> {
         let data = match &e.k {
-            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |i| self.content(e, Some(i), Site::of(e))),
-            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Some(0), Site::of(e)),
+            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |(i, _)| self.content(e, Inner::Arg(i), Site::of(e))),
+            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Inner::Arg(0), Site::of(e)),
             ExprKind::Method { .. } => Data::default(),
             ExprKind::FieldPath { .. } => self.path_data(e).0,
             ExprKind::Op { eff, op } => self.op_result(eff, op).data,
@@ -1413,12 +1502,12 @@ impl<'a> Walk<'a> {
                 let Some(def) = self.def_of(e) else { return Ok(Value::other(Data::default())) };
                 // Nobody gives it anything here. But whoever does gives it something of its type.
                 let known = self.known_of(e);
-                let typed = if known.typed() { self.content(e, None, Site::of(e)) } else { Data::default() };
-                let mut data = self.result(e, &def).data;
-                data.join(&known.gives.put(&|s| Some(if s == Sym::Typed { typed.clone() } else { Data::default() })));
-                for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| *s == Sym::Typed) {
+                let typed = self.typed(e, &known, Site::of(e));
+                let mut data = self.result(e, &def, Site::of(e)).data;
+                data.join(&known.gives.put(&|s| Some(typed(s))));
+                for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| s.is_typed()) {
                     let why = Why { what: What::Passed { f: e, what, how, allowed }, at: span_of(e), arg: None };
-                    self.keep(&typed, allowed, why)?;
+                    self.keep(&typed(what), allowed, why)?;
                 }
                 data
             }
@@ -1426,11 +1515,23 @@ impl<'a> Walk<'a> {
         Ok(Value { data, funs: vec![Fun::Named(e)] })
     }
 
-    /// The result of the definition that `e` names, as its signature says it.
-    fn result(&self, e: &Expr, def: &TermDef) -> Value<'a> {
+    /// The result of the definition that `e` names, as its signature says it. No signature says
+    /// what the methods of an impl show, which code can call itself: `Encode.User().encode(u)`.
+    fn result(&self, e: &Expr, def: &TermDef, site: Site<'a>) -> Value<'a> {
         let (label, says) = result_says(def);
         let of = || Source::Of(name_of(e, self.cycle, self.env).unwrap_or_default().into());
-        Value::said(self.data(label.max(gives(&says)).unwrap_or(Label::Public), of), says)
+        let mut r = Value::said(self.data(label.max(gives(&says)).unwrap_or(Label::Public), of), says);
+        if let Some(i) = def.impl_.as_ref().filter(|i| takes_all(&i.trait_))
+            && let Some(Type::Named { h, .. }) = impl_head(def)
+        {
+            // Without types only what depends on the caller counts.
+            if self.cx.is_some() {
+                let shows = gives_out(e, def, &i.trait_, h, self.env).unwrap_or(Label::Secret);
+                r.data.join(&self.data(shows, || Source::Impl(h.as_str().into())));
+            }
+            r.data.join(&self.content(e, Inner::Params { asked: true }, site));
+        }
+        r
     }
 
     fn resume(&mut self, v: &'a Expr, s: Option<&'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
@@ -1596,7 +1697,7 @@ impl<'a> Walk<'a> {
             } else {
                 self.keep(&from_outside, Label::Public, why)?;
             }
-            told.push(a.data.only(|s| s == Sym::Typed || !is_outside(s)));
+            told.push(a.data.only(|s| s.is_typed() || !is_outside(s)));
         }
         self.call(Called { on, args: told, site });
         Ok(Value::other(gives))
@@ -1666,7 +1767,7 @@ impl<'a> Walk<'a> {
                     all.join(&a.data);
                 }
                 if takes_all(trait_) {
-                    all.join(&self.content(e, Some(0), site));
+                    all.join(&self.content(e, Inner::Arg(0), site));
                 }
                 Ok(Value::other(all))
             }
@@ -1707,11 +1808,11 @@ impl<'a> Walk<'a> {
         }
         // For a function that it is given, what that gives back when it is called with what it gets.
         let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
-        let typed = if known.typed() { self.content(e, None, site) } else { Data::default() };
+        let typed = self.typed(e, &known, site);
         let put = |given: &[Data], d: &Data| {
             d.put(&|s| match s {
                 Sym::Param { n, .. } => given.get(n as usize).cloned(),
-                _ => Some(typed.clone()),
+                s => Some(typed(s)),
             })
         };
         loop {
@@ -1731,7 +1832,7 @@ impl<'a> Walk<'a> {
             let n = if let Sym::Param { n, .. } = what { n as usize } else { usize::MAX };
             self.keep(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
         }
-        let mut r = self.result(e, def);
+        let mut r = self.result(e, def, site);
         r.data.join(&put(&given, &known.gives));
         Ok(r)
     }
@@ -1797,6 +1898,10 @@ impl<'a> Walk<'a> {
                 if !routes {
                     flow.all.join(&a.data);
                 }
+            } else if matches!(t, Type::Named { h, .. } if h == "Table") {
+                // This only says which table: its rows have the labels of their own fields, not
+                // those of what a query that holds both looks for.
+                flow.put(t, &Value::default());
             } else if !(routes && matches!(t, Type::Gen { .. })) {
                 flow.put(t, a);
                 flow.given.join(&a.data);
@@ -1805,8 +1910,8 @@ impl<'a> Walk<'a> {
         for s in &shapes {
             flow.put(s.ret, &Value::default());
         }
-        if serialize_arg(name).is_some() {
-            flow.all.join(&self.content(e, serialize_arg(name), site));
+        if let Some((i, _)) = serialize_arg(name) {
+            flow.all.join(&self.content(e, Inner::Arg(i), site));
         }
         let news = if calls_with_news(name) { Some(Data::default()) } else { None };
         loop {
@@ -1891,7 +1996,7 @@ impl<'a> Walk<'a> {
             }
         }
         // What is in a type parameter only a caller sees.
-        let open = Data { from: self.content(e, Some(n), site).from, ..Data::default() };
+        let open = Data { from: self.content(e, Inner::Arg(n), site).from, ..Data::default() };
         self.keep(given, Label::Personal, why)?;
         self.keep(&open, Label::Personal, why)
     }
@@ -1899,8 +2004,8 @@ impl<'a> Walk<'a> {
     /// Data that is kept. In what a generic function keeps of a value of any type, personal data
     /// is fine: the type that this is read back into has the labels.
     fn stored(&mut self, d: &Data, kept: Kept, why: Why<'a>) -> TResult<()> {
-        self.keep(&d.without(|s| s == Sym::Typed), kept.allows(), why)?;
-        self.keep(&d.only(|s| s == Sym::Typed), Label::Personal, why)
+        self.keep(&d.without(Sym::is_typed), kept.allows(), why)?;
+        self.keep(&d.only(Sym::is_typed), Label::Personal, why)
     }
 
     // ---- what is recorded ----
@@ -2138,45 +2243,76 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// What is inside a value that parameter `n` of `f` takes here, or that is of one of its type
-    /// parameters: the labels of all that its impls of the traits give out that `f` turns it into
-    /// something else with. For where the types aren't known, the site says which arguments hold
-    /// nothing of a type parameter.
-    fn content(&self, f: &Expr, n: Option<usize>, site: Site<'a>) -> Data {
+    /// What stands for `Sym::Typed` of the definition that `e` names, where it is used.
+    fn typed(&self, e: &Expr, known: &Known, site: Site<'a>) -> impl Fn(Sym) -> Data + use<'a> {
+        let [any, asked] =
+            [false, true].map(|asked| if known.has(Sym::Typed { asked }) { self.content(e, Inner::Params { asked }, site) } else { Data::default() });
+        move |s| match s {
+            Sym::Typed { asked: true } => asked.clone(),
+            Sym::Typed { asked: false } => any.clone(),
+            _ => Data::default(),
+        }
+    }
+
+    /// What is inside a value that `f` takes here: the labels of all that its impls of the traits
+    /// give out that `f` turns it into something else with. For where the types aren't known, the
+    /// site says which arguments hold nothing of a type parameter.
+    fn content(&self, f: &Expr, of: Inner, site: Site<'a>) -> Data {
         let (def, t) = (self.def_of(f), self.cx.and_then(|cx| (cx.type_of)(f)));
         let is_closed = |n: usize| n < 64 && site.closed_args & (1 << n) != 0;
         let (mut held, mut open) = (Labelled::new(), false);
         let inside = |t: &Type, by: Option<&str>| {
-            let mut inside = Inside::new(by.filter(|_| !site.using), self.env);
-            inside.add(t);
+            let mut inside = Inside::new(self.env);
+            match by.filter(|_| !site.using) {
+                Some(trait_) => inside.through(trait_, t),
+                None => inside.all(t),
+            }
             inside.found
         };
-        match (n, &t, &def) {
-            (Some(n), Some(Type::Fn { params, .. }), _) if n < params.len() => {
+        let asks = |p: &TParam| p.bounds.iter().flatten().any(|b| takes_all(b) || b == "Handler");
+        let asked = match (of, &f.k) {
+            (Inner::Params { asked }, _) => asked,
+            (_, ExprKind::Builtin { name, .. }) => !matches!(serialize_arg(name), Some((_, None))),
+            _ => true,
+        };
+        match (of, &t, &def) {
+            (Inner::Arg(n), Some(Type::Fn { params, .. }), _) if n < params.len() => {
                 let by = match &f.k {
-                    ExprKind::Builtin { .. } => Some("Encode"),
+                    ExprKind::Builtin { name, .. } => serialize_arg(name).and_then(|(_, by)| by),
                     ExprKind::Method { trait_, .. } => Some(&**trait_),
                     _ => None,
                 };
                 (held, open) = (inside(&params[n], by), is_open(&params[n]));
             }
-            (None, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
-                let bounds = def.tparams.iter().flatten().nth(i as usize).and_then(|p| p.bounds.as_deref()).unwrap_or_default();
-                match t {
-                    Type::Fn { ret, .. } if bounds.iter().any(|b| b == "Handler") => {
-                        if self.noted.is_none() {
-                            add_labelled(&mut held, answered(ret, false, self.env));
+            (Inner::Params { asked: false }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |_, t| {
+                add_labelled(&mut held, inside(t, None));
+                open |= is_open(t);
+            }),
+            (Inner::Params { asked: true }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
+                let Some(p) = def.tparams.iter().flatten().nth(i as usize) else {
+                    // It may be any of them.
+                    add_labelled(&mut held, inside(t, None));
+                    open |= is_open(t);
+                    return;
+                };
+                if !asks(p) {
+                    return;
+                }
+                for b in p.bounds.iter().flatten() {
+                    match t {
+                        Type::Fn { ret, .. } if b == "Handler" => {
+                            if self.noted.is_none() {
+                                add_labelled(&mut held, answered(ret, false, self.env));
+                            }
                         }
+                        t if takes_all(b) => _ = add_labelled(&mut held, inside(t, Some(b))),
+                        _ => {}
                     }
-                    t if bounds.iter().any(|b| takes_all(b)) => {
-                        bounds.iter().filter(|b| takes_all(b)).for_each(|b| _ = add_labelled(&mut held, inside(t, Some(b))));
-                    }
-                    t => _ = add_labelled(&mut held, inside(t, None)),
                 }
                 open |= is_open(t);
             }),
-            (Some(n), None, _) => open = !is_closed(n),
-            (None, None, Some(def)) => {
+            (Inner::Arg(n), None, _) => open = !is_closed(n),
+            (Inner::Params { .. }, None, Some(def)) => {
                 // Those of its type parameters that such an argument is for stand for nothing open.
                 let mut settled = HashSet::new();
                 if let Type::Fn { params, .. } = &def.sig {
@@ -2188,14 +2324,15 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                open = def.tparams.iter().flatten().enumerate().any(|(i, p)| !p.eff && !settled.contains(&(i as u32)));
+                let counts = |p: &TParam| !p.eff && (!asked || asks(p));
+                open = def.tparams.iter().flatten().enumerate().any(|(i, p)| counts(p) && !settled.contains(&(i as u32)));
             }
             _ => open = true,
         }
         Data {
             level: highest(&held),
             names: if self.noted.is_some() { held } else { Labelled::new() },
-            from: if open && self.generic { Data::of(Sym::Typed).from } else { BTreeMap::new() },
+            from: if open && self.generic { Data::of(Sym::Typed { asked }).from } else { BTreeMap::new() },
         }
     }
 

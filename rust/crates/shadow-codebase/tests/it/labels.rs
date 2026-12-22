@@ -52,3 +52,32 @@ async fn labels_keep_nothing_else_out() {
         assert_eq!(all_of(&mut again).await.0, hashes, "{name}: what it prints is something else\n{text}");
     }
 }
+
+/// An impl that stays on its old version runs with the impls that this names. What it gives out
+/// doesn't change with the ones around it.
+#[tokio::test]
+async fn an_impl_is_judged_by_the_impls_that_it_runs_with() {
+    let base = "type Address = { street: Text @Secret, city: Text }
+type Member = { id: Text, address: Address }
+fn plain(t: Text): Text { t }";
+    let hides = "impl Encode<Address> { fn encode(a: Address): Json { Json.from(a.city) } }";
+    let shows = "impl Encode<Address> { fn encode(a: Address): Json { Json.from([a.city, a.street]) } }";
+    let member = "impl Encode<Member> { fn encode(m: Member): Json { Json.from([Json.from(plain(m.id)), Json.from(m.address)]) } }";
+    // After this, the impl for a member doesn't check any more.
+    let moved = "fn plain(n: Int): Text { Int.toText(n) }";
+    let answers = "fn show(r: Request): Member { Member { id: \"m1\", address: Address { street: \"s\", city: \"c\" } } }
+fn app(): Router { Router.routes([Route.get(\"/me\", show)]) }";
+    let logs = "fn note(m: Member): Unit / {Log} { Log.info(Json.encode(m)) }";
+    for (before, after, leaks) in [("", hides, true), (shows, hides, true), (hides, shows, false)] {
+        let mut cb = codebase().await;
+        edit(&mut cb, &[base, before, member].join("\n")).await.unwrap();
+        let r = edit(&mut cb, &[after, moved].join("\n")).await.unwrap();
+        assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encode.Member"]);
+        for (src, code) in [(answers, "S0346"), (logs, "S0340")] {
+            match edit(&mut cb, src).await {
+                Err(e) => assert!(leaks && e.contains(&format!("\"{code}\"")), "{before}\n{after}\n{src}\n{e}"),
+                Ok(_) => assert!(!leaks, "{before}\n{after}\n{src}"),
+            }
+        }
+    }
+}

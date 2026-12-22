@@ -109,6 +109,25 @@ pub fn head_key(t: &Type) -> Option<String> {
     })
 }
 
+/// What a canonical impl is for, `trait|head`. None for a named impl, which only `using` picks,
+/// and for anything else.
+pub fn impl_key(d: &TermDef) -> Option<String> {
+    let im = d.impl_.as_ref().filter(|im| !im.named)?;
+    key_for(&im.trait_, impl_head(d)?)
+}
+
+/// The type that an impl is for.
+pub fn impl_head(d: &TermDef) -> Option<&Type> {
+    let Type::Fn { ret, .. } = &d.sig else { return None };
+    let Type::Named { args: Some(args), .. } = &**ret else { return None };
+    args.first()
+}
+
+/// The key of a canonical impl of `trait_` for `head`.
+pub fn key_for(trait_: &str, head: &Type) -> Option<String> {
+    Some(format!("{trait_}|{}", head_key(head)?))
+}
+
 /// A use of a trait that comes from the structure of a type alone: the trait, the type and where.
 pub type Plain = (&'static str, Type, Option<Span>);
 
@@ -3775,19 +3794,13 @@ impl<'e> Checker<'e> {
     fn own_impl(&self, trait_: &str, t: &Type, w: &Want) -> CR<Option<(Expr, Needs)>> {
         let Some(k) = head_key(t) else { return Ok(None) };
         let Some((r, def)) = self.env.impl_for(trait_, &k) else { return Ok(None) };
-        let head = match &def.sig {
-            Type::Fn { ret, .. } => match &**ret {
-                Type::Named { args: Some(a), .. } if !a.is_empty() => a[0].clone(),
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
-        };
+        let Some(head) = impl_head(&def) else { return Ok(None) };
         let mut sub: HashMap<u32, Type> = HashMap::new();
         let gives = self.trait_def(trait_).map(|d| gives_itself(&d))?;
-        match self.match_head(&head, t, gives, &mut sub) {
+        match self.match_head(head, t, gives, &mut sub) {
             Fit::Yes => {}
             Fit::No => return Ok(None),
-            Fit::Depends => return Err(self.depends(trait_, &r, &head, t, w)),
+            Fit::Depends => return Err(self.depends(trait_, &r, head, t, w)),
         }
         let of = |i: usize| sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
         let bounds = flat_bounds(def.tparams.as_deref()).into_iter().map(|(i, tr)| (tr, of(i))).collect();

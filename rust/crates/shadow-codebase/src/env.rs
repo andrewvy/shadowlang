@@ -9,7 +9,8 @@ use shadow_core::short_hash;
 use shadow_lang::core::{is_builtin_typedef, library_table, map_expr, plain_encode, table_of};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
-use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
+use shadow_lang::typecheck::{TResult, TypeEnv, dictionary};
+pub(crate) use shadow_lang::typecheck::{impl_key, key_for};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -383,20 +384,6 @@ pub type ImplEntry = (Expr, Arc<TermDef>, String);
 /// namespace's. With `strict`, two impls of one trait for one type are an error (S0322).
 pub fn impl_index(cb: &Codebase, ns: &NsMap, pending: &Pending, strict: bool) -> TResult<HashMap<String, ImplEntry>> {
     impl_index_of(cb, ns.iter(), pending, strict)
-}
-
-/// What a canonical impl is for, `trait|head`. None for a named impl, which only `using` picks,
-/// and for anything else.
-pub(crate) fn impl_key(d: &TermDef) -> Option<String> {
-    let im = d.impl_.as_ref().filter(|im| !im.named)?;
-    let Type::Fn { ret, .. } = &d.sig else { return None };
-    let Type::Named { args: Some(args), .. } = &**ret else { return None };
-    key_for(&im.trait_, args.first()?)
-}
-
-/// The key of a canonical impl of `trait_` for `head`.
-pub(crate) fn key_for(trait_: &str, head: &Type) -> Option<String> {
-    Some(format!("{trait_}|{}", head_key(head)?))
 }
 
 /// [`impl_index`] over the namespace entries that may be impls (`ns_impls`, in namespace order).
