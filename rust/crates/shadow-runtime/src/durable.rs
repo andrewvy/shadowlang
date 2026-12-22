@@ -16,14 +16,20 @@
 //! takes the same path again. After an attempt fails (the run is retried), failures recorded
 //! by earlier attempts are tried again instead of replayed.
 //!
+//! A secret that an effect gives is never written down in the clear. An effect that only opens
+//! one kept elsewhere runs again each time ([`OPENS`]); any other result that holds one is sealed
+//! with the server's master key.
+//!
 //! `Durable.sleep` and `Durable.wait` end the run with a SUSPENDED error that `catch` doesn't
 //! see; its detail says until when, and which signals would wake it.
 
-use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error_with, writable};
+use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error, rt_error_with, writable};
 use crate::value::*;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use shadow_core::nested;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The error code of a run that stopped to sleep or wait (never a failure).
 pub const SUSPENDED: &str = "suspended";
@@ -41,14 +47,17 @@ pub const MAX_SLEEP_MS: i64 = 366 * 24 * 3_600_000;
 pub struct Entry {
     pub op: String,
     /// The result, as JSON (`to_json`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub ok: Option<serde_json::Value>,
+    /// The same for a result that holds a secret: its JSON, sealed (`Seal.seal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
     /// A failure: its code and message, and the attempt it happened on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<(String, String)>,
     #[serde(default)]
     pub attempt: u32,
-    /// The result holds something a journal doesn't keep (a secret, a closure): perform it again.
+    /// It gave a secret that is kept elsewhere: perform it again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub again: bool,
     /// Sleep and wait: until when.
@@ -62,6 +71,11 @@ pub struct Entry {
     /// A transaction that is in (atomic.rs): the answers of its effects, by their positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inside: Option<BTreeMap<String, Entry>>,
+}
+
+/// A field that is there, also when it is `null`: that is Unit's JSON, a result like any other.
+pub(crate) fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// Where a run's journal and signals are kept. The runtime calls it from the run's coroutine,
@@ -136,25 +150,13 @@ pub fn merge(all: &[Suspended]) -> Suspended {
     out
 }
 
-/// Whether a value can be kept in a journal and read back as it was.
-fn keepable(j: &serde_json::Value) -> bool {
-    match j {
-        serde_json::Value::Array(xs) => xs.iter().all(keepable),
-        serde_json::Value::Object(m) => !matches!(m.get("$").and_then(|t| t.as_str()), Some("secret" | "clo" | "resume")) && m.values().all(keepable),
-        _ => true,
-    }
-}
+/// Effects that open a secret or hand back one the program holds, and change nothing. They give
+/// it again when a workflow runs again, so its journal keeps no copy.
+const OPENS: [&str; 4] = ["Secrets.get", "Seal.open", "declassify", "asPublic"];
 
-fn entry_result(e: &Entry, attempt: u32) -> Option<R<Value>> {
-    if let Some(ok) = &e.ok {
-        return Some(from_json(ok).map_err(|m| Ctl::Err(crate::eval::rt_error(REPLAY, format!("a journaled result does not read back: {m}")))));
-    }
-    if let Some((code, msg)) = &e.err
-        && e.attempt >= attempt
-    {
-        return Some(Err(Ctl::Err(crate::eval::rt_error(code, msg.clone()))));
-    }
-    None
+/// What the result at a position is sealed for (the context of `Seal`).
+fn sealed_for(j: &dyn Journal, pos: &str) -> Value {
+    Value::text(format!("shadowlang-workflow\n{}\n{pos}", j.run()))
 }
 
 fn signal_name(v: &Value) -> R<String> {
@@ -193,40 +195,78 @@ impl Runtime {
     pub(crate) fn perform_journaled(&self, j: &dyn Journal, op: &str, args: Vec<Value>, live: impl FnOnce(Vec<Value>, Option<&str>) -> R<Value>) -> R<Value> {
         let pos = self.next_position();
         let had = self.journaled(j, &pos, op)?;
-        if let Some(e) = had.as_ref().filter(|e| !e.again)
-            && let Some(r) = entry_result(e, j.attempt())
-        {
+        if let Some(r) = had.as_ref().and_then(|e| self.answer(j, &pos, e)) {
             return r;
         }
         let key = format!("{}:{pos}", j.run());
         let keyed = (op == "Http.send").then_some(key.as_str());
         let r = live(args, keyed);
-        let e = match &r {
+        let mut e = Entry { op: op.into(), attempt: j.attempt(), ..Default::default() };
+        match &r {
+            Ok(_) if OPENS.contains(&op) => e.again = true,
             Ok(v) => {
                 writable(v, "an effect's result")?;
                 let js = to_json(v);
-                if !keepable(&js) {
-                    Entry { op: op.into(), again: true, attempt: j.attempt(), ..Default::default() }
-                } else if js.to_string().len() > MAX_RESULT {
+                if js.to_string().len() > MAX_RESULT {
                     return fail(
                         "runtime",
                         format!("{op} gave a result larger than {MAX_RESULT} bytes, more than a workflow's journal keeps; keep it in a table and pass its key"),
                     );
+                }
+                if v.holds_secret() {
+                    e.sealed = Some(self.seal(j, &pos, op, &js)?);
                 } else {
-                    Entry { op: op.into(), ok: Some(js), attempt: j.attempt(), ..Default::default() }
+                    e.ok = Some(js);
                 }
             }
             // A stop or a suspension of a branch is not the effect's answer.
             Err(Ctl::Err(err)) if err.code == crate::task::STOPPED || err.code == SUSPENDED => return r,
-            Err(Ctl::Err(err)) => Entry { op: op.into(), err: Some((err.code.clone(), err.message())), attempt: j.attempt(), ..Default::default() },
+            Err(Ctl::Err(err)) => e.err = Some((err.code.clone(), err.message())),
             Err(_) => return r,
-        };
+        }
+        if had.as_ref() == Some(&e) {
+            return r;
+        }
         let stood = j.put(&pos, e.clone(), had.is_some()).map_err(Ctl::Err)?;
-        if stood == e || stood.again {
+        if stood == e {
             return r;
         }
         // Another server ran this position first: its answer stands.
-        entry_result(&stood, j.attempt()).unwrap_or(r)
+        self.answer(j, &pos, &stood).unwrap_or(r)
+    }
+
+    /// What an entry says its effect gave. None if the effect has to be performed (again).
+    fn answer(&self, j: &dyn Journal, pos: &str, e: &Entry) -> Option<R<Value>> {
+        let read = |js: &serde_json::Value| from_json(js).map_err(|m| Ctl::Err(rt_error(REPLAY, format!("a journaled result does not read back: {m}"))));
+        match e {
+            Entry { again: true, .. } => None,
+            Entry { ok: Some(js), .. } => Some(read(js)),
+            Entry { sealed: Some(text), .. } => Some(self.unseal(j, pos, text).and_then(|js| read(&js))),
+            Entry { err: Some((code, msg)), attempt, .. } if *attempt >= j.attempt() => Some(Err(Ctl::Err(rt_error(code, msg.clone())))),
+            _ => None,
+        }
+    }
+
+    /// The JSON of a result that holds a secret, as a journal keeps it: only this run opens it, at
+    /// this position.
+    fn seal(&self, j: &dyn Journal, pos: &str, op: &str, js: &serde_json::Value) -> R<String> {
+        let secret = Value::Secret(Arc::new(Value::text(js.to_string())));
+        match self.handler().perform("Seal.seal", &[sealed_for(j, pos), secret]) {
+            Ok(v) => Ok(v.as_str().unwrap_or_default().to_string()),
+            Err(e) => fail(&e.code, format!("{op} gave a secret, which a workflow's journal keeps only sealed. {}", e.message())),
+        }
+    }
+
+    fn unseal(&self, j: &dyn Journal, pos: &str, text: &str) -> R<serde_json::Value> {
+        let opened = self.handler().perform("Seal.open", &[sealed_for(j, pos), Value::text(text)])?;
+        let js = match &opened {
+            Value::Ctor(c) => match c.a.first() {
+                Some(Value::Secret(v)) => v.as_str().and_then(|s| nested::from_str(s).ok()),
+                _ => None,
+            },
+            _ => None,
+        };
+        js.map_or_else(|| fail(REPLAY, format!("the secret this workflow's effect {pos} gave no longer opens: is the server's master key another one?")), Ok)
     }
 
     /// Run a `Durable` builtin.
@@ -286,7 +326,7 @@ impl Runtime {
                     }
                 };
                 if let Some(ok) = &e.ok {
-                    return from_json(ok).map_err(|m| Ctl::Err(crate::eval::rt_error(REPLAY, m)));
+                    return from_json(ok).map_err(|m| Ctl::Err(rt_error(REPLAY, m)));
                 }
                 let index = e.index.unwrap_or(1);
                 let got = j.signal(&signal, index).map_err(Ctl::Err)?;
@@ -299,7 +339,7 @@ impl Runtime {
                     Some(a) => {
                         let done = Entry { ok: Some(a.clone()), ..e };
                         j.put(&pos, done, true).map_err(Ctl::Err)?;
-                        from_json(&a).map_err(|m| Ctl::Err(crate::eval::rt_error(REPLAY, m)))
+                        from_json(&a).map_err(|m| Ctl::Err(rt_error(REPLAY, m)))
                     }
                     None => Err(Ctl::Err(suspend_error(&Suspended { until: e.until, waits: vec![(signal, index)] }))),
                 }
@@ -335,7 +375,21 @@ mod tests {
         let m = merge(&[a, b, Suspended::default()]);
         assert_eq!(m, Suspended { until: Some(20), waits: vec![("approved".into(), 1), ("paid".into(), 2)] });
         assert!(suspended(&crate::eval::rt_error("runtime", "x")).is_none());
-        assert!(!keepable(&json!({"$": "secret", "v": "k"})));
-        assert!(keepable(&json!([1, {"$": "ctor", "c": "Some", "a": ["x"]}])));
+    }
+
+    #[test]
+    fn an_entry_reads_back_as_it_was_written() {
+        let op = String::from("Db.put");
+        let done = Entry { op: op.clone(), ok: Some(json!(null)), attempt: 1, ..Default::default() };
+        for e in [
+            done.clone(),
+            Entry { op: op.clone(), attempt: 1, ..Default::default() },
+            Entry { op: op.clone(), ok: Some(json!({"$": "ctor", "c": "Some", "a": [null]})), ..Default::default() },
+            Entry { op: op.clone(), err: Some(("store".into(), "away".into())), attempt: 2, ..Default::default() },
+            Entry { op, inside: Some([("#1".to_string(), done)].into()), ..Default::default() },
+        ] {
+            let text = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Entry>(&text).unwrap(), e, "{text}");
+        }
     }
 }

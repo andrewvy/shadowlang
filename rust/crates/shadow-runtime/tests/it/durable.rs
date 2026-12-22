@@ -8,7 +8,7 @@ use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
 use shadow_store::MemoryStore;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SRC: &str = r#"
@@ -62,6 +62,16 @@ fn w.counted(): Int / {Db, Durable} {
     return(_) => n,
   }
 }
+
+// A key of its own, and a secret that is kept sealed elsewhere.
+fn w.keys(kept: Text): Bool / {Random, Seal, Declassify, Db, Durable} {
+  let key = Signing.newKey();
+  let other = Seal.open("other", kept);
+  Db.put("first", declassify(key, "a test"));
+  Durable.sleep(100);
+  Db.put("then", declassify(key, "a test"));
+  match other { Ok(o) => Secret.equals(o, "opened"), Err(_) => false }
+}
 "#;
 
 struct Fixture {
@@ -88,7 +98,8 @@ fn fixture() -> Fixture {
     })
 }
 
-/// A journal in memory, with a clock the test moves.
+/// A journal in memory, read as a server reads its own: from the text it was written as. The
+/// test moves its clock.
 #[derive(Default)]
 pub struct Mem {
     entries: Mutex<HashMap<String, Entry>>,
@@ -105,7 +116,7 @@ impl Journal for Mem {
         self.attempt.load(Ordering::SeqCst).max(1)
     }
     fn get(&self, pos: &str) -> Option<Entry> {
-        self.entries.lock().unwrap().get(pos).cloned()
+        self.entries.lock().unwrap().get(pos).map(|e| serde_json::from_str(&serde_json::to_string(e).unwrap()).unwrap())
     }
     fn put(&self, pos: &str, e: Entry, replace: bool) -> Result<Entry, Error> {
         let mut m = self.entries.lock().unwrap();
@@ -130,11 +141,18 @@ impl Journal for Mem {
 }
 
 /// The test handler, counting the effects it really performs and the idempotency keys it is given.
+/// Each signing key it makes is another one.
 struct Counting {
     inner: TestHandler,
     log: Mutex<Vec<String>>,
     keys: Mutex<Vec<String>>,
     fail_flaky: Mutex<bool>,
+    made: AtomicU32,
+    master_key: AtomicBool,
+}
+
+fn secret(text: &str) -> Value {
+    Value::Secret(Arc::new(Value::text(text)))
 }
 
 impl EffectHandler for Counting {
@@ -143,12 +161,20 @@ impl EffectHandler for Counting {
         if op == "Db.get" && a0 == "flaky" && std::mem::replace(&mut *self.fail_flaky.lock().unwrap(), false) {
             return Err(shadow_runtime::eval::rt_error("store", "the store did not answer"));
         }
+        if op.starts_with("Seal.") {
+            let key = self.master_key.load(Ordering::SeqCst);
+            return if key { self.inner.perform(op, args) } else { Err(shadow_runtime::eval::rt_error("config", "Seal needs a master key")) };
+        }
         // A request shows as its path and body.
         let shown = |v: &Value| match v.field("path") {
             Some(p) => format!("{} {}", p.as_str().unwrap_or_default(), v.field("body").and_then(|b| b.as_str()).unwrap_or_default()),
             None => v.as_str().unwrap_or_default().to_string(),
         };
-        self.log.lock().unwrap().push(format!("{op} {}", args.iter().map(shown).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")));
+        let line = format!("{op} {}", args.iter().map(shown).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+        self.log.lock().unwrap().push(line.trim_end().to_string());
+        if op == "Signing.newKey" {
+            return Ok(secret(&format!("key {}", self.made.fetch_add(1, Ordering::SeqCst) + 1)));
+        }
         self.inner.perform(op, args)
     }
     fn perform_keyed(&self, op: &str, args: &[Value], key: &str) -> Result<Value, Error> {
@@ -158,7 +184,14 @@ impl EffectHandler for Counting {
 }
 
 fn counting(f: &Fixture) -> Arc<Counting> {
-    Arc::new(Counting { inner: TestHandler::new(Some(f.defs.clone())), log: Mutex::new(vec![]), keys: Mutex::new(vec![]), fail_flaky: Mutex::new(false) })
+    Arc::new(Counting {
+        inner: TestHandler::new(Some(f.defs.clone())),
+        log: Mutex::new(vec![]),
+        keys: Mutex::new(vec![]),
+        fail_flaky: Mutex::new(false),
+        made: AtomicU32::new(0),
+        master_key: AtomicBool::new(true),
+    })
 }
 
 enum Out {
@@ -172,7 +205,7 @@ fn run(f: &Fixture, h: &Arc<Counting>, j: &Arc<Mem>, name: &str, args: Vec<Value
     let (defs, h, j, hash) = (f.defs.clone(), h.clone(), j.clone(), f.ns[name].clone());
     let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
-    let granted: HashSet<String> = ["Db", "Net"].iter().map(|s| s.to_string()).collect();
+    let granted: HashSet<String> = ["Db", "Net", "Random", "Seal", "Declassify"].iter().map(|s| s.to_string()).collect();
     local
         .block_on(
             &tokio,
@@ -281,6 +314,29 @@ fn a_failed_attempt_tries_its_effect_again() {
     let Out::Done(v) = run(&f, &h, &j, "w.flaky", vec![]) else { panic!("should finish") };
     assert_eq!(v, r#""none""#);
     assert_eq!(j.get("#1").unwrap().ok, Some(serde_json::json!({"$": "ctor", "c": "None", "a": []})));
+}
+
+#[test]
+fn a_secret_is_the_same_after_a_sleep_and_never_in_the_clear() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    let kept = || vec![h.inner.perform("Seal.seal", &[Value::text("other"), secret("opened")]).unwrap()];
+    assert!(matches!(run(&f, &h, &j, "w.keys", kept()), Out::Suspended(_)));
+    assert_eq!(log(&h), ["Signing.newKey", "Db.put first key 1"]);
+    let text = serde_json::to_string(&*j.entries.lock().unwrap()).unwrap();
+    assert!(!text.contains("key 1") && !text.contains("opened"), "{text}");
+    j.now.store(100, Ordering::SeqCst);
+    let Out::Done(v) = run(&f, &h, &j, "w.keys", kept()) else { panic!("should finish") };
+    assert_eq!(v, "true");
+    assert_eq!(log(&h), ["Db.put then key 1"]);
+
+    // A server that can't seal the key says so, before the workflow uses it.
+    h.master_key.store(false, Ordering::SeqCst);
+    let Out::Failed(e) = run(&f, &h, &Arc::new(Mem::default()), "w.keys", vec![Value::text("")]) else { panic!("should fail") };
+    assert_eq!(e, "config: Signing.newKey gave a secret, which a workflow's journal keeps only sealed. Seal needs a master key");
+    assert_eq!(log(&h), ["Signing.newKey"]);
+    let Out::Failed(e) = run(&f, &h, &j, "w.keys", vec![Value::text("")]) else { panic!("should fail") };
+    assert_eq!(e, "config: Seal needs a master key");
 }
 
 #[test]
