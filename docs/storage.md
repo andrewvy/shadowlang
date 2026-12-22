@@ -36,11 +36,12 @@ index    one zstd frame (no dictionary): block count u32, then per block: offset
 trailer  index frame length u32 | index length u32 | sha256 of every byte before it (32 bytes)
 ```
 
-Objects are sorted by key and grouped into blocks of at least 64 KB, and each block is one zstd
-frame at level 9 with the dictionary. Reading one object decompresses at most its block, once
-per process. Writing the same objects gives the same bytes, so the same pack name. A pack that
-is cut short, has a bad trailer, an index that points outside its blocks, keys out of order or
-a body over 64 MB is refused.
+Objects are sorted by key and grouped into blocks of at least 64 KB, one after the other, and
+each block is one zstd frame at level 9 with the dictionary. Reading one object decompresses at
+most its block, and the blocks used last stay in memory (16 MiB for all the packs of a process).
+Writing the same objects gives the same bytes, so the same pack name. A pack that is cut short,
+has a bad trailer, an index that points outside its blocks, keys out of order, objects that
+overlap or a body over 64 MB is refused.
 
 On the Hub codebase (490 objects, 844 KB of JSON), a pack is 103 KB, 8.2 times smaller. One
 zstd frame per object would be 6.1 times smaller with the dictionary and 3.2 times without.
@@ -89,7 +90,8 @@ A single object written on its own (`put_if_absent`) is written loose; it is sti
 The first read of a code object reads `meta/format` and `packs/index` (in parallel with the
 first other read a command makes, such as its branch pointer). After that:
 
-1. a key in the index is read from its pack, fetched whole the first time and kept in memory;
+1. a key in the index is read from its pack, which is fetched whole. The packs used last stay in
+   memory, 64 MiB for all the stores of a process;
 2. any other key is read loose (objects written before the upgrade, or by an older build);
 3. a key found nowhere makes it read the index once more, since another writer may have added a
    pack since, and a long-running server would otherwise miss it.
@@ -243,8 +245,8 @@ The Hub runs these checks, in this order, and writes nothing unless all of them 
 2. **Size before reading.** Read at most `maxBytes` of the body (413 `too_large` past it). The
    default is 900 KiB, under the 1 MB that a proxy's replay to another machine can carry.
 3. **Structure** (`PackHost::accept` from here to step 7). The pack parses: magic, version, the
-   sha256 trailer over every byte, an index whose blocks and objects fall inside the file, keys
-   sorted and unique (400 `usage`). It holds at most `maxObjects` objects, and at most 32 MiB once
+   sha256 trailer over every byte, an index whose blocks and objects fall inside the file, one
+   after the other, keys sorted and unique (400 `usage`). It holds at most `maxObjects` objects, and at most 32 MiB once
    decompressed, read from its index before anything is decompressed (413).
 4. **Keys.** Only `defs/`, `ns/` and `patches/`, each one folder and one file name with nothing
    that climbs out (400 `usage`). Refs, data, trust records, releases, bundles and pending

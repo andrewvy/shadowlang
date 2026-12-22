@@ -10,10 +10,10 @@
 //!              store-wide index `packs/index` by compare-and-swap, retrying on a conflict.
 //!              Both are written before it returns, so a branch pointer moved after a flush
 //!              still never names an object that is not there.
-//!   get        reads the index once per process, fetches a pack whole the first time any of
-//!              its objects is needed and keeps it in memory; a key not in the index is read
-//!              loose, and a key found nowhere makes it read the index again (another writer
-//!              may have added a pack since).
+//!   get        reads the index once per process and fetches a pack whole when one of its
+//!              objects is needed. The packs used last stay in memory. A key not in the index is
+//!              read loose, and a key found nowhere makes it read the index again (another
+//!              writer may have added a pack since).
 //!   list       the keys of the index and the loose keys together.
 //!
 //! The store's two write rules hold: objects are created once (a pack, a loose object, a
@@ -25,13 +25,14 @@
 use crate::cache::content_named;
 use crate::nsdelta::{self, Names, Stored};
 use crate::pack::{self, Dictionary, Pack, builtin_dictionary, content_name, has_content_name};
+use crate::recent::{Recent, number};
 use crate::{ObjectStore, PackSupport, Result, StoreError, StoreInfo};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use shadow_core::{StoredObject, etag_of};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 /// The store's format: absent means 1 (loose objects only).
 pub const FORMAT_KEY: &str = "meta/format";
@@ -52,6 +53,19 @@ const KNOWN_NAMESPACES: usize = 8;
 /// The links to a whole namespace of one read whole from a store that may keep it as a change
 /// (a Hub's loose read): as many as allowed, so it is never a base (nsdelta::encode).
 const UNKNOWN_DEPTH: usize = nsdelta::MAX_CHAIN;
+/// Packs that this process keeps in memory, in bytes: those of all its stores together. One
+/// that is bigger than the half of it stays as well, but not many others beside it.
+const PACKS_BYTES: usize = 64 * 1024 * 1024;
+/// Namespaces that this process keeps in memory, in bytes, in the same way.
+pub(crate) const NAMES_BYTES: usize = 16 * 1024 * 1024;
+
+/// By the store's number and the pack's name.
+type Packs = Recent<(u64, String), Arc<Pack>>;
+static PACKS: LazyLock<Mutex<Packs>> = LazyLock::new(|| Mutex::new(Recent::new(PACKS_BYTES)));
+/// By the number of the store's [`Known`] and the namespace's hash: its names, and the links to a
+/// whole one.
+type Namespaces = Recent<(u64, String), (Arc<Names>, usize)>;
+static NAMES: LazyLock<Mutex<Namespaces>> = LazyLock::new(|| Mutex::new(Recent::new(NAMES_BYTES)));
 
 pub fn is_packed_key(key: &str) -> bool {
     PACKED.iter().any(|p| key.starts_with(p))
@@ -110,32 +124,81 @@ struct Loaded {
     format: u32,
     index: PackIndex,
     etag: Option<String>,
-    by_key: HashMap<String, String>,
+    /// The packs' names and sizes, by name, and every key with the place of its pack in them, by
+    /// key. `index` has none of it: a store keeps this for as long as it is open, and the keys
+    /// are most of what it holds.
+    packs: Vec<(String, u64)>,
+    keys: Vec<(Box<str>, usize)>,
 }
 
 impl Loaded {
-    fn new(format: u32, index: PackIndex, etag: Option<String>) -> Loaded {
-        let mut by_key = HashMap::new();
-        for (id, p) in &index.packs {
-            for k in &p.keys {
-                by_key.entry(k.clone()).or_insert_with(|| id.clone());
-            }
+    fn new(format: u32, mut index: PackIndex, etag: Option<String>) -> Loaded {
+        let mut packs = Vec::with_capacity(index.packs.len());
+        let mut keys = Vec::with_capacity(index.packs.values().map(|p| p.keys.len()).sum());
+        for (id, p) in std::mem::take(&mut index.packs) {
+            keys.extend(p.keys.into_iter().map(|k| (k.into_boxed_str(), packs.len())));
+            packs.push((id, p.size));
         }
-        Loaded { format, index, etag, by_key }
+        keys.sort();
+        Loaded { format, index, etag, packs, keys }
+    }
+
+    /// The pack that has this object.
+    fn pack_of(&self, key: &str) -> Option<&str> {
+        let (k, pack) = self.keys.get(self.keys.partition_point(|(k, _)| **k < *key))?;
+        (**k == *key).then(|| self.packs[*pack].0.as_str())
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.pack_of(key).is_some()
+    }
+
+    fn has_pack(&self, id: &str) -> bool {
+        self.packs.binary_search_by(|(p, _)| p.as_str().cmp(id)).is_ok()
+    }
+
+    /// The index in full, as it is stored.
+    fn index(&self) -> PackIndex {
+        let mut packs: Vec<(String, PackEntry)> = self.packs.iter().map(|(id, size)| (id.clone(), PackEntry { size: *size, keys: vec![] })).collect();
+        for (k, pack) in &self.keys {
+            packs[*pack].1.keys.push(k.to_string());
+        }
+        PackIndex { packs: packs.into_iter().collect(), ..self.index.clone() }
     }
 }
 
-type PackCell = Arc<tokio::sync::OnceCell<Arc<Pack>>>;
+/// The namespaces a store read or wrote lately, newest first. Their names are in NAMES.
+struct Known {
+    number: u64,
+    hashes: VecDeque<String>,
+}
+
+impl Default for Known {
+    fn default() -> Known {
+        Known { number: number(), hashes: VecDeque::new() }
+    }
+}
 
 pub struct PackedStore {
     pub inner: Arc<dyn ObjectStore>,
+    /// Tells its packs from other stores' in PACKS.
+    number: u64,
     state: tokio::sync::Mutex<Option<Arc<Loaded>>>,
     /// One writer at a time from this process (others are kept apart by compare-and-swap).
     writing: tokio::sync::Mutex<()>,
-    packs: Mutex<HashMap<String, PackCell>>,
+    /// The packs read so far, while something keeps them in memory (PACKS, or a reader). Whoever
+    /// reads one holds its lock, so others who need it wait for that read.
+    packs: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Weak<Pack>>>>>,
     dicts: Mutex<HashMap<String, Arc<Dictionary>>>,
-    /// Namespaces read or written lately: (hash, names, links to a whole one).
-    known: Mutex<std::collections::VecDeque<(String, Arc<Names>, usize)>>,
+    known: Mutex<Known>,
+}
+
+/// Nothing can ask for what this store had in memory any more.
+impl Drop for PackedStore {
+    fn drop(&mut self) {
+        PACKS.lock().unwrap().retain(|(store, _)| *store != self.number);
+        self.forget_namespaces();
+    }
 }
 
 /// Read the store's format: 1 if it has no marker.
@@ -158,6 +221,7 @@ impl PackedStore {
     pub fn new(inner: Arc<dyn ObjectStore>) -> PackedStore {
         PackedStore {
             inner,
+            number: number(),
             state: tokio::sync::Mutex::new(None),
             writing: tokio::sync::Mutex::new(()),
             packs: Mutex::default(),
@@ -184,9 +248,15 @@ impl PackedStore {
         if let Some(l) = &*s {
             return Ok(l.clone());
         }
-        let l = Arc::new(self.read_state().await?);
-        *s = Some(l.clone());
-        Ok(l)
+        Ok(self.set(&mut s, self.read_state().await?))
+    }
+
+    /// This is the index now. Packs that it no longer has (another took their objects in) need
+    /// no memory.
+    fn set(&self, state: &mut Option<Arc<Loaded>>, l: Loaded) -> Arc<Loaded> {
+        self.packs.lock().unwrap().retain(|id, _| l.has_pack(id));
+        PACKS.lock().unwrap().retain(|(store, id)| *store != self.number || l.has_pack(id));
+        state.insert(Arc::new(l)).clone()
     }
 
     /// Run `f`, reading the format and index alongside it if this process has not yet: the
@@ -208,9 +278,7 @@ impl PackedStore {
         {
             return Ok(l.clone());
         }
-        let l = Arc::new(self.read_state().await?);
-        *s = Some(l.clone());
-        Ok(l)
+        Ok(self.set(&mut s, self.read_state().await?))
     }
 
     /// The store's format, as this process read it.
@@ -220,12 +288,17 @@ impl PackedStore {
 
     /// The index, as this process read it.
     pub async fn index(&self) -> Result<PackIndex> {
-        Ok(self.state().await?.index.clone())
+        Ok(self.state().await?.index())
+    }
+
+    /// The dictionaries that the index lists.
+    pub(crate) async fn dicts(&self) -> Result<Vec<String>> {
+        Ok(self.state().await?.index.dicts.iter().cloned().collect())
     }
 
     /// Does the index, as this process read it, list this key?
     pub(crate) async fn lists(&self, key: &str) -> Result<bool> {
-        Ok(self.state().await?.by_key.contains_key(key))
+        Ok(self.state().await?.has(key))
     }
 
     /// The tag of the index as this process last read or wrote it.
@@ -257,29 +330,33 @@ impl PackedStore {
         Ok(d)
     }
 
-    /// A pack, read and checked the first time it is needed. None if the store no longer has it.
+    /// A pack, read and checked unless it is in memory. None if the store no longer has it.
     async fn pack(&self, id: &str) -> Result<Option<Arc<Pack>>> {
-        let cell = self.packs.lock().unwrap().entry(id.to_string()).or_default().clone();
-        let r = cell
-            .get_or_try_init(|| async {
-                let Some(bytes) = self.inner.get_bytes(&pack_key(id)).await? else { return Err(None) };
+        let place = self.packs.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let mut place = place.lock().await;
+        let p = match place.upgrade() {
+            Some(p) => p,
+            None => {
+                let Some(bytes) = self.inner.get_bytes(&pack_key(id)).await? else { return Ok(None) };
                 if !has_content_name(id, &bytes) {
-                    return Err(Some(StoreError::Store(format!("pack {id} in the store does not hash to its name; refusing it"))));
+                    return Err(StoreError::Store(format!("pack {id} in the store does not hash to its name; refusing it")));
                 }
-                let p = tokio::task::spawn_blocking(move || Pack::parse(bytes))
-                    .await
-                    .map_err(|e| Some(StoreError::Store(e.to_string())))?
-                    .map_err(|e| Some(perr(e)))?;
-                Ok(Arc::new(p))
-            })
-            .await;
-        match r {
-            Ok(p) => Ok(Some(p.clone())),
-            Err(None) => {
-                self.packs.lock().unwrap().remove(id);
-                Ok(None)
+                let p = tokio::task::spawn_blocking(move || Pack::parse(bytes)).await.map_err(|e| StoreError::Store(e.to_string()))?;
+                let p = Arc::new(p.map_err(perr)?);
+                *place = Arc::downgrade(&p);
+                p
             }
-            Err(Some(e)) => Err(e),
+        };
+        self.keep_pack(id, &p);
+        Ok(Some(p))
+    }
+
+    /// This pack is used now.
+    fn keep_pack(&self, id: &str, p: &Arc<Pack>) {
+        let id = (self.number, id.to_string());
+        let mut packs = PACKS.lock().unwrap();
+        if packs.get(&id).is_none() {
+            packs.put(id, p.clone(), p.in_memory().min(PACKS_BYTES / 2));
         }
     }
 
@@ -293,15 +370,33 @@ impl PackedStore {
     }
 
     fn remember_ns(&self, h: &str, names: Arc<Names>, depth: usize) {
-        let mut k = self.known.lock().unwrap();
-        k.retain(|(x, _, _)| x != h);
-        k.push_front((h.to_string(), names, depth));
-        k.truncate(KNOWN_NAMESPACES);
+        let mut known = self.known.lock().unwrap();
+        known.hashes.retain(|x| x != h);
+        known.hashes.push_front(h.to_string());
+        known.hashes.truncate(KNOWN_NAMESPACES);
+        let size = nsdelta::in_memory(&names).min(NAMES_BYTES / 2);
+        NAMES.lock().unwrap().put((known.number, h.to_string()), (names, depth), size);
+    }
+
+    /// The namespaces that a new one may be stored as a change from, unless it is one of them:
+    /// (hash, names, links to a whole one).
+    fn bases(&self, h: &str) -> Vec<(String, Arc<Names>, usize)> {
+        let known = self.known.lock().unwrap();
+        let mut names = NAMES.lock().unwrap();
+        let of = |x: &String| names.get(&(known.number, x.clone())).map(|(n, d)| (x.clone(), n.clone(), *d));
+        known.hashes.iter().filter(|x| *x != h).filter_map(of).collect()
+    }
+
+    /// Namespaces remembered from a write that failed may not have landed: never a base.
+    fn forget_namespaces(&self) {
+        let old = std::mem::take(&mut *self.known.lock().unwrap());
+        NAMES.lock().unwrap().retain(|(known, _)| *known != old.number);
     }
 
     /// A namespace's names, following the chain of changes it is stored as. None if absent.
     pub(crate) async fn read_ns(&self, h: &str) -> Result<Option<(Arc<Names>, usize)>> {
-        if let Some((_, n, d)) = self.known.lock().unwrap().iter().find(|(x, _, _)| x == h) {
+        let id = (self.known.lock().unwrap().number, h.to_string());
+        if let Some((n, d)) = NAMES.lock().unwrap().get(&id) {
             return Ok(Some((n.clone(), *d)));
         }
         let mut changes = vec![];
@@ -357,8 +452,7 @@ impl PackedStore {
         // Only if the reader gives back these very bytes.
         // Never as a change from itself: written again after a read (an edit that leaves the
         // names as they were), that would be a loop no store can rebuild.
-        let bases: Vec<(String, Arc<Names>, usize)> = self.known.lock().unwrap().iter().filter(|(x, _, _)| x != h).cloned().collect();
-        let change = (nsdelta::render_full(&names, &parts) == body).then(|| nsdelta::encode(&names, &parts, &bases)).flatten();
+        let change = (nsdelta::render_full(&names, &parts) == body).then(|| nsdelta::encode(&names, &parts, &self.bases(h))).flatten();
         match change {
             Some((change, depth)) => {
                 self.remember_ns(h, names, depth);
@@ -378,8 +472,8 @@ impl PackedStore {
     async fn get_packed(&self, key: &str) -> Result<Option<(String, bool)>> {
         let mut st = self.state().await?;
         for attempt in 0..2 {
-            if let Some(id) = st.by_key.get(key).cloned()
-                && let Some(b) = self.read_in_pack(&id, key).await?
+            if let Some(id) = st.pack_of(key)
+                && let Some(b) = self.read_in_pack(id, key).await?
             {
                 return String::from_utf8(b).map(|b| Some((b, true))).map_err(|_| StoreError::Store(format!("{key} in pack {id} is not text")));
             }
@@ -423,10 +517,7 @@ impl PackedStore {
         });
         p?;
         d?;
-        // Keep it: this process reads what it just wrote without asking the store again.
         let parsed = Arc::new(Pack::parse(bytes).map_err(perr)?);
-        let cell: PackCell = Arc::new(tokio::sync::OnceCell::new_with(Some(parsed)));
-        self.packs.lock().unwrap().insert(id.clone(), cell);
         let entry = PackEntry { size, keys };
         let at = now_ms();
         self.update_index(|ix| {
@@ -438,6 +529,10 @@ impl PackedStore {
             }
         })
         .await?;
+        // This process reads what it just wrote without asking the store again.
+        let place = Arc::new(tokio::sync::Mutex::new(Arc::downgrade(&parsed)));
+        self.packs.lock().unwrap().insert(id.clone(), place);
+        self.keep_pack(&id, &parsed);
         Ok(id)
     }
 
@@ -445,11 +540,11 @@ impl PackedStore {
     async fn update_index(&self, f: impl Fn(&mut PackIndex)) -> Result<()> {
         let mut st = self.state().await?;
         for _ in 0..50 {
-            let mut ix = st.index.clone();
+            let mut ix = st.index();
             f(&mut ix);
             let body = serde_json::to_string(&ix).map_err(|e| StoreError::Store(e.to_string()))?;
             if let Some(etag) = self.inner.put_if_match(INDEX_KEY, &body, st.etag.as_deref()).await? {
-                *self.state.lock().await = Some(Arc::new(Loaded::new(st.format, ix, Some(etag))));
+                self.set(&mut *self.state.lock().await, Loaded::new(st.format, ix, Some(etag)));
                 return Ok(());
             }
             st = self.reload(&st).await?;
@@ -460,7 +555,7 @@ impl PackedStore {
     /// Write objects as a pack, folding in the small packs once there are enough of them.
     /// The caller holds `writing`.
     async fn pack_objects(&self, st: &Loaded, mut objects: Vec<(String, Vec<u8>)>) -> Result<String> {
-        let fold = Self::small_packs(&st.index);
+        let fold = Self::small_packs(st);
         if !fold.is_empty() {
             let mut have: HashSet<String> = objects.iter().map(|(k, _)| k.clone()).collect();
             for (k, b) in self.unpack(&fold).await? {
@@ -478,7 +573,7 @@ impl PackedStore {
         let _w = self.writing.lock().await;
         let st = self.state().await?;
         let mut seen = HashSet::new();
-        let objects: Vec<(String, Vec<u8>)> = objects.into_iter().filter(|(k, _)| !st.by_key.contains_key(k) && seen.insert(k.clone())).collect();
+        let objects: Vec<(String, Vec<u8>)> = objects.into_iter().filter(|(k, _)| !st.has(k) && seen.insert(k.clone())).collect();
         if objects.is_empty() {
             return Ok((None, 0));
         }
@@ -551,7 +646,7 @@ impl PackedStore {
             let k = &item.0;
             if !is_packed_key(k) {
                 others.push((i, item.clone()));
-            } else if listed.as_ref().is_some_and(|st| st.by_key.contains_key(k)) {
+            } else if listed.as_ref().is_some_and(|st| st.has(k)) {
                 continue;
             } else if batch.insert(k) {
                 if k.starts_with("ns/") {
@@ -582,7 +677,7 @@ impl PackedStore {
                     // did (an older Hub refuses one past nsdelta::MAX_CHAIN; a newer one keeps it
                     // whole), or lacks a base: send every namespace whole instead.
                     Err(e) if changes && refused_change(&e) => {
-                        self.known.lock().unwrap().clear();
+                        self.forget_namespaces();
                         self.send_packs(whole, s).await
                     }
                     r => r,
@@ -591,7 +686,7 @@ impl PackedStore {
             async { if rest.is_empty() { Ok(vec![]) } else { self.inner.put_many(&rest).await } }
         );
         if let Err(e) = sent {
-            self.known.lock().unwrap().clear();
+            self.forget_namespaces();
             return Err(e);
         }
         // The objects went inside packs, past any local copy the store below keeps: keep them there.
@@ -604,8 +699,8 @@ impl PackedStore {
     }
 
     /// Small packs to fold into the next one, once there are MERGE_AT of them.
-    fn small_packs(ix: &PackIndex) -> Vec<String> {
-        let small: Vec<String> = ix.packs.iter().filter(|(_, p)| p.size < SMALL_PACK).map(|(id, _)| id.clone()).collect();
+    fn small_packs(st: &Loaded) -> Vec<String> {
+        let small: Vec<String> = st.packs.iter().filter(|(_, size)| *size < SMALL_PACK).map(|(id, _)| id.clone()).collect();
         if small.len() >= MERGE_AT { small } else { vec![] }
     }
 
@@ -640,9 +735,9 @@ impl PackedStore {
         // Loose objects not packed yet (the ones already packed wait in `retired`).
         let mut loose: Vec<String> = vec![];
         for p in PACKED {
-            loose.extend(self.inner.list(p).await?.into_iter().filter(|k| is_packed_key(k) && !st.by_key.contains_key(k)));
+            loose.extend(self.inner.list(p).await?.into_iter().filter(|k| is_packed_key(k) && !st.has(k)));
         }
-        let packs: Vec<String> = st.index.packs.keys().cloned().collect();
+        let packs: Vec<String> = st.packs.iter().map(|(id, _)| id.clone()).collect();
         if packs.len() > 1 || !loose.is_empty() {
             let mut objects = self.unpack(&packs).await?;
             let have: HashSet<String> = objects.iter().map(|(k, _)| k.clone()).collect();
@@ -666,14 +761,13 @@ impl PackedStore {
         let st = self.state().await?;
         let due: Vec<Retired> = st.index.retired.iter().filter(|r| r.at <= cutoff).cloned().collect();
         if !due.is_empty() {
-            let live: HashSet<&String> = st.index.packs.keys().collect();
             for r in &due {
-                for p in r.packs.iter().filter(|p| !live.contains(p)) {
+                for p in r.packs.iter().filter(|p| !st.has_pack(p)) {
                     if self.inner.delete(&pack_key(p)).await? {
                         report.packs_deleted += 1;
                     }
                 }
-                for k in r.loose.iter().filter(|k| st.by_key.contains_key(*k)) {
+                for k in r.loose.iter().filter(|k| st.has(k)) {
                     if self.inner.delete(k).await? {
                         report.loose_deleted += 1;
                     }
@@ -747,24 +841,45 @@ impl ObjectStore for PackedStore {
     }
 
     /// Objects not in a pack are read from the store below in one batch (a folder spreads them
-    /// over threads, a bucket overlaps them). A loose namespace or patch, and a definition the
-    /// store below lacks (packed since), as `get_body` finds it.
+    /// over threads, a bucket overlaps them). Packs are read at the same time too, and each one's
+    /// objects in the order they have in it, so a block is decompressed once. A loose namespace,
+    /// and what the store below lacks (packed since), as `get_body` finds it.
     async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
-        let packed: HashSet<String> = match self.state().await {
-            Ok(st) => keys.iter().filter(|k| st.by_key.contains_key(*k)).cloned().collect(),
-            Err(_) => keys.iter().filter(|k| is_packed_key(k)).cloned().collect(),
-        };
-        let loose: Vec<String> = keys.iter().filter(|k| (k.starts_with("defs/") || !is_packed_key(k)) && !packed.contains(*k)).cloned().collect();
-        let mut read: HashMap<String, Result<Option<String>>> = loose.iter().cloned().zip(self.inner.get_bodies(&loose).await).collect();
-        let mut out = Vec::with_capacity(keys.len());
-        for k in keys {
-            match read.remove(k) {
-                Some(Ok(None)) if is_packed_key(k) => out.push(self.get_body(k).await),
-                Some(r) => out.push(r),
-                None => out.push(self.get_body(k).await),
+        let st = self.state().await.ok();
+        let pack = |k: &str| st.as_ref().and_then(|st| st.pack_of(k));
+        let loose: Vec<usize> = (0..keys.len()).filter(|i| st.is_some() && !keys[*i].starts_with("ns/") && pack(&keys[*i]).is_none()).collect();
+        let mut out: Vec<Option<Result<Option<String>>>> = keys.iter().map(|_| None).collect();
+        let ask: Vec<String> = loose.iter().map(|i| keys[*i].clone()).collect();
+        for (i, r) in loose.into_iter().zip(self.inner.get_bodies(&ask).await) {
+            if !(matches!(r, Ok(None)) && is_packed_key(&keys[i])) {
+                out[i] = Some(r);
             }
         }
-        out
+        let mut rest: Vec<(Option<&str>, &String, usize)> = (0..keys.len()).filter(|i| out[*i].is_none()).map(|i| (pack(&keys[i]), &keys[i], i)).collect();
+        rest.sort();
+        let mut reads = vec![];
+        for together in rest.chunk_by(|a, b| a.0.is_some() && a.0 == b.0) {
+            reads.push(async move {
+                // Held until they are all read.
+                let _pack = match together[0].0 {
+                    Some(id) => match self.pack(id).await {
+                        Ok(p) => p,
+                        Err(e) => return together.iter().map(|(_, _, i)| (*i, Err(e.clone()))).collect(),
+                    },
+                    None => None,
+                };
+                let mut got = Vec::with_capacity(together.len());
+                for (_, k, i) in together {
+                    got.push((*i, self.get_body(k).await));
+                }
+                got
+            });
+        }
+        let read: Vec<Vec<(usize, Result<Option<String>>)>> = futures::stream::iter(reads).buffer_unordered(PARALLEL_READS).collect().await;
+        for (i, r) in read.into_iter().flatten() {
+            out[i] = Some(r);
+        }
+        out.into_iter().map(|r| r.expect("read above")).collect()
     }
 
     async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -777,7 +892,7 @@ impl ObjectStore for PackedStore {
     /// A single object is written loose (a pack of one saves nothing); create-only still means
     /// once: a key already packed is not written again.
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool> {
-        if is_packed_key(key) && self.state().await?.by_key.contains_key(key) {
+        if is_packed_key(key) && self.state().await?.has(key) {
             return Ok(false);
         }
         self.inner.put_if_absent(key, body).await
@@ -794,10 +909,13 @@ impl ObjectStore for PackedStore {
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
         let mut keys = self.inner.list(prefix).await?;
         let st = self.state().await?;
-        if !st.by_key.is_empty() {
-            let seen: HashSet<String> = keys.iter().cloned().collect();
-            keys.extend(st.by_key.keys().filter(|k| k.starts_with(prefix) && !seen.contains(*k)).cloned());
+        let packed = st.keys.partition_point(|(k, _)| **k < *prefix);
+        let packed = st.keys[packed..].iter().map(|(k, _)| &**k).take_while(|k| k.starts_with(prefix));
+        let loose = keys.len();
+        keys.extend(packed.map(str::to_string));
+        if keys.len() > loose {
             keys.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+            keys.dedup();
         }
         Ok(keys)
     }
@@ -824,7 +942,7 @@ impl ObjectStore for PackedStore {
         for (i, (k, b)) in items.iter().enumerate() {
             if !is_packed_key(k) {
                 others.push((i, (k.clone(), b.clone())));
-            } else if !st.by_key.contains_key(k) && batch.insert(k) {
+            } else if !st.has(k) && batch.insert(k) {
                 objects.push((k.clone(), self.encode_ns(k, b.clone()).into_bytes()));
                 out[i] = true;
             }
@@ -832,8 +950,7 @@ impl ObjectStore for PackedStore {
         if !objects.is_empty()
             && let Err(e) = self.pack_objects(&st, objects).await
         {
-            // Namespaces remembered from this write may not have landed: never a base.
-            self.known.lock().unwrap().clear();
+            self.forget_namespaces();
             return Err(e);
         }
         if !others.is_empty() {
@@ -873,4 +990,59 @@ pub fn packed(store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
 /// Is this a pack or a dictionary key (`packs/<name>`, `dicts/<name>`)?
 pub fn is_pack_object(key: &str) -> bool {
     content_named(key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+
+    fn objects(tag: &str) -> Vec<(String, String)> {
+        (0..3).map(|i| (format!("defs/{tag}{i}"), format!("the definition {tag}{i}"))).collect()
+    }
+
+    /// The packs of a store that are in memory now.
+    fn in_memory(s: &PackedStore) -> Vec<Weak<Pack>> {
+        let places: Vec<_> = s.packs.lock().unwrap().values().cloned().collect();
+        places.iter().map(|p| p.try_lock().unwrap().clone()).filter(|p| p.upgrade().is_some()).collect()
+    }
+
+    #[tokio::test]
+    async fn packs_leave_memory_when_another_took_their_objects_in_and_with_their_store() {
+        let mem = Arc::new(MemoryStore::new());
+        upgrade(mem.clone()).await.unwrap();
+        let (writer, reader) = (PackedStore::new(mem.clone()), PackedStore::new(mem.clone()));
+        for i in 0..MERGE_AT {
+            writer.put_many(&objects(&format!("a{i}-"))).await.unwrap();
+        }
+        assert_eq!(reader.get_body("defs/a0-1").await.unwrap().unwrap(), "the definition a0-1");
+        let (written, read) = (in_memory(&writer), in_memory(&reader));
+        assert_eq!((written.len(), read.len()), (MERGE_AT, 1));
+        writer.put_many(&objects("b")).await.unwrap();
+        assert!(written.iter().all(|p| p.upgrade().is_none()));
+        assert_eq!(in_memory(&writer).len(), 1, "all of them are in this one");
+        // Another process finds out when it misses something.
+        assert!(read[0].upgrade().is_some());
+        assert_eq!(reader.get_body("defs/b1").await.unwrap().unwrap(), "the definition b1");
+        assert!(read[0].upgrade().is_none());
+        let last = in_memory(&reader);
+        assert_eq!(last.len(), 1);
+        drop(reader);
+        assert!(last[0].upgrade().is_none());
+        assert_eq!(in_memory(&writer).len(), 1, "another store's stay");
+    }
+
+    #[test]
+    fn an_index_is_the_same_once_read() {
+        let entry = |size, keys: &[&str]| PackEntry { size, keys: keys.iter().map(|k| k.to_string()).collect() };
+        // Two processes that wrote the same definition each have it in their pack.
+        let packs = BTreeMap::from([("p1".into(), entry(10, &["defs/a", "defs/c", "ns/x"])), ("p2".into(), entry(20, &["defs/b", "defs/c"]))]);
+        let retired = vec![Retired { at: 7, packs: vec!["p0".into()], loose: vec!["defs/a".into()] }];
+        let ix = PackIndex { v: 1, dicts: BTreeSet::from(["d".into()]), packs, retired };
+        let l = Loaded::new(2, ix.clone(), None);
+        assert_eq!(l.index(), ix);
+        let packs = ["defs/a", "defs/b", "defs/c", "ns/x", "defs/", "defs/bb", "patches/a"].map(|k| l.pack_of(k));
+        assert_eq!(packs, [Some("p1"), Some("p2"), Some("p1"), Some("p1"), None, None, None]);
+        assert!(l.has_pack("p2") && !l.has_pack("p0"));
+    }
 }

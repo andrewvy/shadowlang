@@ -223,7 +223,6 @@ pub struct ServeStoreOptions {
     pub objects: Option<Arc<dyn ObjectStore>>,
     /// Remember the bucket in memory while holding its lease (default true).
     pub no_memory: bool,
-    pub memory_limits: Option<(usize, usize)>,
     /// Run shadow gc on every environment this often.
     pub gc_every_ms: Option<u64>,
     /// Buckets of their own for some environments.
@@ -335,12 +334,7 @@ impl ProjectService {
             if o.no_memory {
                 return b;
             }
-            let mut co = CoherentOptions { id: o.lease_id.clone(), log: Some(log.clone()), ..Default::default() };
-            if let Some((e, b)) = o.memory_limits {
-                co.max_entries = e;
-                co.max_bytes = b;
-            }
-            let c = CoherentStore::new(b, co);
+            let c = CoherentStore::new(b, CoherentOptions { id: o.lease_id.clone(), log: Some(log.clone()), ..Default::default() });
             leases.push(c.clone());
             c
         };

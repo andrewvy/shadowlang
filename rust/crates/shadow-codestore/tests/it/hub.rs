@@ -450,6 +450,122 @@ async fn the_hubs_memory_forgets_a_write_whose_answer_was_lost() {
     a.stop().await;
 }
 
+/// A bucket whose writes, once `held` is set, wait until they may land, and again until they are
+/// answered.
+#[derive(Default)]
+struct Staged {
+    inner: MemoryStore,
+    held: AtomicBool,
+    put: Stage,
+    delete: Stage,
+}
+
+struct Stage {
+    waiting: AtomicUsize,
+    land: tokio::sync::Semaphore,
+    answer: tokio::sync::Semaphore,
+}
+
+impl Default for Stage {
+    fn default() -> Self {
+        Stage { waiting: AtomicUsize::new(0), land: tokio::sync::Semaphore::new(0), answer: tokio::sync::Semaphore::new(0) }
+    }
+}
+
+impl Stage {
+    async fn run<T>(&self, held: bool, write: impl Future<Output = T>) -> T {
+        if !held {
+            return write.await;
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.land.acquire().await.unwrap().forget();
+        let r = write.await;
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        self.answer.acquire().await.unwrap().forget();
+        r
+    }
+    /// Until a write has come to its first wait (1), or its second (2).
+    async fn at(&self, n: usize) {
+        while self.waiting.load(Ordering::SeqCst) < n {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Staged {
+    async fn get(&self, k: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        self.inner.get(k).await
+    }
+    async fn put_if_absent(&self, k: &str, b: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.put.run(self.held.load(Ordering::SeqCst), self.inner.put_if_match(k, b, e)).await
+    }
+    async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(p).await
+    }
+    async fn delete(&self, k: &str) -> shadow_store::Result<bool> {
+        self.delete.run(self.held.load(Ordering::SeqCst), self.inner.delete(k)).await
+    }
+}
+
+/// What a key holds while it is written is not what it holds after that.
+#[tokio::test]
+async fn the_hubs_memory_never_keeps_a_value_from_before_a_write() {
+    let key = "tables/t/k";
+    let bucket = Arc::new(Staged::default());
+    let a = CoherentStore::new(bucket.clone(), CoherentOptions::default());
+    assert!(a.start().await);
+    let tag = a.put_if_match(key, "1", None).await.unwrap().unwrap();
+    bucket.held.store(true, Ordering::SeqCst);
+    // Read after a write started and before it lands. Then nobody waits for its answer.
+    let write = tokio::spawn({
+        let (a, tag) = (a.clone(), tag.clone());
+        async move { a.put_if_match(key, "2", Some(&tag)).await }
+    });
+    bucket.put.at(1).await;
+    assert_eq!(a.get(key).await.unwrap().unwrap().body, "1");
+    bucket.put.land.add_permits(1);
+    bucket.put.at(2).await;
+    write.abort();
+    assert!(write.await.unwrap_err().is_cancelled());
+    assert_eq!(a.get(key).await.unwrap().unwrap().body, "2");
+    bucket.held.store(false, Ordering::SeqCst);
+    a.stop().await;
+
+    // A delete lands, then a create, and the answers come the other way around.
+    let bucket = Arc::new(Staged::default());
+    let a = CoherentStore::new(bucket.clone(), CoherentOptions::default());
+    assert!(a.start().await);
+    assert!(a.put_if_absent(key, "1").await.unwrap());
+    bucket.held.store(true, Ordering::SeqCst);
+    let delete = tokio::spawn({
+        let a = a.clone();
+        async move { a.delete(key).await }
+    });
+    bucket.delete.at(1).await;
+    let create = tokio::spawn({
+        let a = a.clone();
+        async move { a.put_if_absent(key, "2").await }
+    });
+    bucket.put.at(1).await;
+    bucket.delete.land.add_permits(1);
+    bucket.delete.at(2).await;
+    bucket.put.land.add_permits(1);
+    bucket.put.at(2).await;
+    bucket.put.answer.add_permits(1);
+    assert!(create.await.unwrap().unwrap());
+    assert_eq!(a.get(key).await.unwrap().unwrap().body, "2");
+    bucket.delete.answer.add_permits(1);
+    assert!(delete.await.unwrap().unwrap());
+    assert_eq!(a.get(key).await.unwrap().unwrap().body, "2");
+    assert_eq!(a.list("tables/t/").await.unwrap(), vec![key]);
+    bucket.held.store(false, Ordering::SeqCst);
+    a.stop().await;
+}
+
 fn clock(n: &Arc<AtomicI64>) -> Arc<dyn Fn() -> i64 + Send + Sync> {
     let n = n.clone();
     Arc::new(move || n.load(Ordering::SeqCst))

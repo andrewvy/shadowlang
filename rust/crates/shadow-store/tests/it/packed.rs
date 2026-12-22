@@ -6,6 +6,7 @@ use shadow_store::pack::content_name;
 use shadow_store::packed::{FORMAT_KEY, INDEX_KEY, MERGE_AT, PackIndex, PackedStore, read_format, upgrade};
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 fn objects(tag: &str, n: usize) -> Vec<(String, String)> {
@@ -115,6 +116,15 @@ async fn writers_racing_on_the_index_both_land_and_a_stale_reader_catches_up() {
     for (k, body) in objects("c", 5).into_iter().chain(objects("d", 5)) {
         assert_eq!(reader.get(&k).await.unwrap().unwrap().body, body, "{k}");
     }
+    // Both had these, and neither knew: they are in two packs, and loose as well.
+    let both = objects("e", 2);
+    let (ra, rb) = tokio::join!(a.put_many(&both), b.put_many(&both));
+    assert_eq!((ra.unwrap(), rb.unwrap()), (vec![true; 2], vec![true; 2]));
+    mem.put_many(&both).await.unwrap();
+    let fresh = PackedStore::new(mem.clone());
+    assert_eq!(fresh.list("defs/e").await.unwrap(), ["defs/e0000", "defs/e0001"]);
+    assert_eq!(fresh.list("defs/").await.unwrap().len(), 12);
+    assert!(fresh.list("refs/").await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -243,4 +253,75 @@ async fn many_objects_are_read_in_order_wherever_they_are() {
     let want = [Some("another"), Some(items[2].1.as_str()), None, Some("a definition"), Some(items[0].1.as_str()), Some("a doc")];
     assert_eq!(read, want.map(|w| w.map(String::from)));
     assert_eq!(net.counts().gets, 5, "the pack, and each loose object once");
+}
+
+/// A store whose packs take a while to come, or don't come at all.
+#[derive(Default)]
+struct SlowPacks {
+    inner: MemoryStore,
+    broken: AtomicBool,
+    asked: AtomicUsize,
+    now: AtomicUsize,
+    /// The most that were asked for at the same time.
+    most: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowPacks {
+    async fn get(&self, key: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(key, body).await
+    }
+    async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.inner.put_if_match(key, body, etag).await
+    }
+    async fn get_bytes(&self, key: &str) -> shadow_store::Result<Option<Vec<u8>>> {
+        self.asked.fetch_add(1, SeqCst);
+        self.most.fetch_max(self.now.fetch_add(1, SeqCst) + 1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.now.fetch_sub(1, SeqCst);
+        if self.broken.load(SeqCst) {
+            return Err(shadow_store::StoreError::Store("the packs are gone".into()));
+        }
+        self.inner.get_bytes(key).await
+    }
+    async fn put_bytes_if_absent(&self, key: &str, body: &[u8]) -> shadow_store::Result<bool> {
+        self.inner.put_bytes_if_absent(key, body).await
+    }
+    async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn the_packs_of_a_batch_are_read_at_the_same_time() {
+    let slow = Arc::new(SlowPacks::default());
+    upgrade(slow.clone()).await.unwrap();
+    let writer = PackedStore::new(slow.clone());
+    let mut items = vec![];
+    for i in 0..5 {
+        let some = objects(&format!("n{i}-"), 3);
+        writer.put_many(&some).await.unwrap();
+        items.extend(some);
+    }
+    items.reverse();
+    let keys: Vec<String> = items.iter().map(|(k, _)| k.clone()).collect();
+    slow.asked.store(0, SeqCst);
+    let s = PackedStore::new(slow.clone());
+    let read: Vec<String> = s.get_bodies(&keys).await.into_iter().map(|r| r.unwrap().unwrap()).collect();
+    assert!(read.iter().eq(items.iter().map(|(_, b)| b)));
+    assert_eq!((slow.asked.load(SeqCst), slow.most.load(SeqCst)), (5, 5));
+    // The same when several readers want one pack: they wait for one read of it.
+    let (s, k) = (PackedStore::new(slow.clone()), &keys[0]);
+    let (a, b, c) = tokio::join!(s.get_body(k), s.get_body(k), s.get_bodies(&keys[1..2]));
+    assert!(a.unwrap().is_some() && b.unwrap().is_some() && c[0].as_ref().unwrap().is_some());
+    assert_eq!(slow.asked.load(SeqCst), 6);
+    // One that can't be read is asked for once, and each of its objects says why.
+    slow.broken.store(true, SeqCst);
+    let s = PackedStore::new(slow.clone());
+    let read = s.get_bodies(&keys).await;
+    assert!(read.iter().all(|r| r.as_ref().unwrap_err().to_string() == "the packs are gone"));
+    assert_eq!(slow.asked.load(SeqCst), 11);
 }
