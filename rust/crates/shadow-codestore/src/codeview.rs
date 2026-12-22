@@ -492,6 +492,9 @@ async fn names(envs: &mut Environments, ns: &NsMap, map: &DocMap, all: bool) -> 
     let mut rows: Vec<_> = if all { rows } else { rows.into_iter().filter(|r| !aliases.iter().any(|al| r.name.starts_with(al.as_str()))).collect() };
     let total = rows.len();
     rows.truncate(MAX_NAMES);
+    let mut docs = envs.cb.docs_of(ns, map, rows.iter().map(|r| r.name.clone()).collect()).await;
+    docs.extend(map.front().cloned());
+    envs.cb.preload_docs(docs).await;
     let mut out = vec![];
     for r in rows {
         let mut v = serde_json::to_value(&r).unwrap_or_default();
@@ -873,19 +876,29 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
     let total = rows.len();
     let _ = docview::use_toolchain_docs(&mut envs.cb).await;
     let chain = shadow_libs::release_chain(envs.cb.store.as_ref(), &pin.release, MAX_VERSIONS).await;
+    let mut records = vec![];
+    for (_, h, _) in &chain.releases {
+        records.push(shadow_libs::load_release(envs.cb.store.as_ref(), h).await.ok().map(|v| shadow_libs::Release(v["release"].clone())));
+    }
+    // What the rows below show and compare, read together.
+    envs.cb.preload_docs(records.iter().flatten().filter_map(|r| r.notes()).map(str::to_string).collect()).await;
+    let edited = chain.releases.windows(2).flat_map(|w| {
+        let before = &w[1].2;
+        w[0].2.iter().filter_map(|(n, x)| Some([x.as_str()?, before.get(n)?.as_str()?])).filter(|[x, y]| x != y).flatten().map(str::to_string)
+    });
+    let edited: Vec<String> = edited.collect();
+    let _ = envs.cb.load_defs(edited).await;
     let mut versions: Vec<Value> = vec![];
-    for (i, (v, h, names)) in chain.releases.iter().enumerate() {
+    for (i, ((v, h, names), record)) in chain.releases.iter().zip(&records).enumerate() {
         let mut row = json!({ "version": v, "release": h });
         // What its publisher said about it.
-        if let Ok(rec) = shadow_libs::load_release(envs.cb.store.as_ref(), h).await {
-            let r = shadow_libs::Release(rec["release"].clone());
-            if let Some(n) = r.notes()
-                && let Ok(o) = envs.cb.get_doc(n).await
-            {
-                let shown_ns = envs.cb.docs_ns_of(ns, &DocMap { lib: Some(r.name().to_string()), ..Default::default() });
-                let shown = docview::show_part(&envs.cb, &shown_ns, alias, &o.part).under_alias(alias);
-                row["notes"] = shown.flat();
-            }
+        if let Some(r) = record
+            && let Some(n) = r.notes()
+            && let Ok(o) = envs.cb.get_doc(n).await
+        {
+            let shown_ns = envs.cb.docs_ns_of(ns, &DocMap { lib: Some(r.name().to_string()), ..Default::default() });
+            let shown = docview::show_part(&envs.cb, &shown_ns, alias, &o.part).under_alias(alias);
+            row["notes"] = shown.flat();
         }
         // What changed since the release before it, and the version step that needs.
         if let Some((_, _, before)) = chain.releases.get(i + 1) {
@@ -925,6 +938,10 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
             return Err(err("missing", format!("no earlier release {} of {alias} in this store", short_hash(want))));
         };
         let old = envs.cb.lib_doc_map(h).await.ok().flatten();
+        if let Some(m) = &old {
+            let docs = names.keys().take(MAX_NAMES).filter_map(|n| m.names.get(n)).map(|e| &e.doc);
+            envs.cb.preload_docs(docs.chain(m.front()).cloned().collect()).await;
+        }
         let mut exports = vec![];
         for (export, hash) in names.iter().take(MAX_NAMES) {
             let mut row = json!({ "export": export, "name": format!("{alias}.{export}"), "hash": hash });
@@ -950,6 +967,10 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
         }
         return Ok(v);
     }
+    let lib_map = envs.cb.lib_doc_map(&pin.release).await.ok().flatten();
+    let mut docs = envs.cb.docs_of(ns, map, rows.iter().take(MAX_NAMES).map(|r| r.name.clone()).collect()).await;
+    docs.extend(lib_map.iter().flat_map(|m| m.front()).cloned());
+    envs.cb.preload_docs(docs).await;
     let mut exports: Vec<Value> = vec![];
     let mut documented = 0;
     for r in rows.into_iter().take(MAX_NAMES) {
@@ -957,7 +978,6 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
         documented += add_brief(envs, ns, map, &r.name, &mut row).await as usize;
         exports.push(row);
     }
-    let lib_map = envs.cb.lib_doc_map(&pin.release).await.ok().flatten();
     let page = match &lib_map {
         Some(m) => m.pages.keys().cloned().collect::<Vec<_>>(),
         None => vec![],
@@ -997,6 +1017,10 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
     // that match, with the words in their place.
     if let Some(words) = words.filter(|w| w.trim().chars().count() >= 3) {
         let want = words.trim().to_lowercase();
+        if hits.len() < MAX_FIND {
+            let named = map.names.iter().filter(|(n, _)| ns.contains_key(*n)).map(|(_, e)| &e.doc);
+            envs.cb.preload_docs(named.chain(map.guides.values()).cloned().collect()).await;
+        }
         for name in map.names.keys() {
             if hits.len() >= MAX_FIND {
                 break;
@@ -1029,6 +1053,8 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
     if hits.iter().any(|h| h.name.split_once('.').is_some_and(|(alias, _)| pins.contains_key(alias))) {
         let _ = docview::use_toolchain_docs(&mut envs.cb).await;
     }
+    let docs = envs.cb.docs_of(ns, map, hits.iter().filter(|h| h.hash.is_some()).map(|h| h.name.clone()).collect()).await;
+    envs.cb.preload_docs(docs).await;
     let mut out = vec![];
     for h in &hits {
         let mut v = h.to_json();

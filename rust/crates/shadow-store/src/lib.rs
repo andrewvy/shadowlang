@@ -17,14 +17,17 @@ pub mod packhost;
 pub mod sigv4;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use shadow_core::{FsStore, StoredObject, etag_of};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Mutex;
 
-/// How many reads a store makes at once for [`ObjectStore::get_bodies`].
-pub const PARALLEL_READS: usize = 16;
+/// How many reads a store makes at once for [`ObjectStore::get_bodies`]. A bucket answers one
+/// in tens of milliseconds and many in about the same time, so the few hundred definitions
+/// behind a page take a handful of waits.
+pub const PARALLEL_READS: usize = 64;
 
 /// How many threads a folder store spreads a batch of reads or writes over: each file costs a
 /// few system calls (and, on Windows, a virus scanner's look), which other threads can overlap.
@@ -114,17 +117,15 @@ pub trait ObjectStore: Send + Sync {
     async fn get_body(&self, key: &str) -> Result<Option<String>> {
         Ok(self.get(key).await?.map(|o| o.body))
     }
-    /// [`ObjectStore::get_body`] of many keys, results in order, a few reads at a time.
+    /// [`ObjectStore::get_body`] of many keys, results in order, [`PARALLEL_READS`] at a time.
     async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
-        let mut out = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(PARALLEL_READS) {
-            let mut reads = Vec::with_capacity(chunk.len());
-            for k in chunk {
-                reads.push(self.get_body(k));
-            }
-            out.extend(futures::future::join_all(reads).await);
+        // Made up front (a future does nothing until polled): a lazy map here is not `Send` for
+        // every lifetime, which `async_trait` needs.
+        let mut reads = Vec::with_capacity(keys.len());
+        for k in keys {
+            reads.push(self.get_body(k));
         }
-        out
+        futures::stream::iter(reads).buffered(PARALLEL_READS).collect().await
     }
     /// Create-only write. Returns false if the key already exists.
     async fn put_if_absent(&self, key: &str, body: &str) -> Result<bool>;

@@ -3,7 +3,7 @@
 //! deletes, propagation, forks and merges.
 
 use shadow_codebase::{Codebase, EditRequest, EditResult, LinkTo, NsMap};
-use shadow_store::MemoryStore;
+use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
 
 async fn fresh() -> Codebase {
@@ -332,4 +332,26 @@ async fn a_functions_parameters_take_their_own_docs() {
     let m = cb.doc_map("main").await.unwrap();
     let v = cb.view_with_docs(&n, &m, "pad").await.unwrap();
     assert!(v.starts_with("/// Pads `t` on the left.\npub fn pad(\n  /// The text to pad.\n  t: Text,"), "{v}");
+}
+
+#[tokio::test]
+async fn docs_read_together_are_checked_like_any() {
+    let store = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    edit(&mut cb, "/// One.\nfn one(): Int { 1 }\n\n/// Two.\nfn two(): Int { 2 }\n\n/// Three.\nfn three(): Int { 3 }").await;
+    let m = cb.doc_map("main").await.unwrap();
+    let doc = |n: &str| m.names[n].doc.clone();
+    // Someone changes one doc in the store, and one is gone.
+    let key = format!("docs/{}", doc("two"));
+    let o = store.get(&key).await.unwrap().unwrap();
+    store.put_if_match(&key, &o.body.replace("Two", "Too"), Some(&o.etag)).await.unwrap().unwrap();
+    assert!(store.delete(&format!("docs/{}", doc("three"))).await.unwrap());
+
+    let mut cb = Codebase::new(store.clone());
+    cb.preload_docs(m.docs().cloned().collect()).await;
+    assert!(store.delete(&format!("docs/{}", doc("one"))).await.unwrap());
+    assert_eq!(cb.get_doc(&doc("one")).await.unwrap().part.md, "One.", "in memory");
+    assert_eq!(cb.get_doc(&doc("two")).await.unwrap_err().code, "integrity");
+    assert_eq!(cb.get_doc(&doc("three")).await.unwrap_err().code, "missing");
 }

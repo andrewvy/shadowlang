@@ -20,5 +20,6 @@ mod secrets;
 mod support;
 mod tenancy;
 mod tls;
+mod together;
 mod trustapproval;
 mod versions;

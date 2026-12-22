@@ -224,3 +224,23 @@ async fn a_directory_store_at_format_2_passes_the_store_check() {
         assert!(st.ok, "{}: {:?}", st.step, st.detail);
     }
 }
+
+#[tokio::test]
+async fn many_objects_are_read_in_order_wherever_they_are() {
+    let mem = Arc::new(MemoryStore::new());
+    upgrade(mem.clone()).await.unwrap();
+    let items = objects("m", 3);
+    PackedStore::new(mem.clone()).put_many(&items).await.unwrap();
+    for (k, b) in [("defs/loose", "a definition"), ("docs/a", "a doc"), ("docs/b", "another")] {
+        mem.put_if_absent(k, b).await.unwrap();
+    }
+    let net = Arc::new(LatencyStore::new(mem, Duration::ZERO));
+    let s = PackedStore::new(net.clone());
+    s.format().await.unwrap();
+    net.reset();
+    let keys = ["docs/b", "defs/m0002", "docs/none", "defs/loose", "defs/m0000", "docs/a"].map(String::from);
+    let read: Vec<Option<String>> = s.get_bodies(&keys).await.into_iter().map(|r| r.unwrap()).collect();
+    let want = [Some("another"), Some(items[2].1.as_str()), None, Some("a definition"), Some(items[0].1.as_str()), Some("a doc")];
+    assert_eq!(read, want.map(|w| w.map(String::from)));
+    assert_eq!(net.counts().gets, 5, "the pack, and each loose object once");
+}

@@ -163,11 +163,17 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     let mut schedules = vec![];
     let called = TableNames::new(&envs.cb, &ns);
     let effects_as_called = |effects: &[String]| effects.iter().map(|e| called.effect(e)).collect::<Vec<_>>();
-    for (route, hash) in &rec.entries {
-        if route == router::ROUTER {
-            continue;
-        }
+    let mut handlers = vec![];
+    for (route, hash) in rec.entries.iter().filter(|(route, _)| *route != router::ROUTER) {
         let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
+        handlers.push((route, hash, name));
+    }
+    let table_names: Vec<(String, String)> =
+        ns.iter().filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Table(_)))).map(|(n, h)| (n.clone(), h.clone())).collect();
+    let documented = handlers.iter().map(|(_, _, n)| n).chain(table_names.iter().map(|(n, _)| n)).cloned().collect();
+    let docs = envs.cb.docs_of(&ns, map, documented).await;
+    envs.cb.preload_docs(docs).await;
+    for (route, hash, name) in handlers {
         let effects = effects_as_called(&envs.effects_of(hash));
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         let d = envs.cb.get_def(hash).await?;
@@ -212,8 +218,6 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     }
     routes.sort_by(|a, b| (&a.path, &a.method).cmp(&(&b.path, &b.method)));
     let mut tables = vec![];
-    let table_names: Vec<(String, String)> =
-        ns.iter().filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Table(_)))).map(|(n, h)| (n.clone(), h.clone())).collect();
     for (name, hash) in table_names {
         let d = envs.cb.get_def(&hash).await?;
         let Def::Table(t) = &*d else { continue };

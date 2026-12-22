@@ -105,6 +105,7 @@ pub struct GuideItem {
 /// A branch's (or a library release's) guides, in reading order: as the README first links
 /// them, then the rest by name. `prefix` goes before each name (`ui.` for a library's).
 pub async fn guides_in(cb: &mut Codebase, ns: &NsMap, map: &DocMap, prefix: &str) -> Vec<GuideItem> {
+    cb.preload_docs(map.front().cloned().collect()).await;
     let readme = match &map.readme {
         Some(h) => cb.get_doc(h).await.ok(),
         None => None,
@@ -267,8 +268,10 @@ async fn items_under(cb: &mut Codebase, ns: &NsMap, map: &DocMap, prefix: &str) 
     let p = format!("{prefix}.");
     let mut items = vec![];
     let names: Vec<(String, String)> = ns.iter().filter(|(n, _)| n.starts_with(&p)).map(|(n, h)| (n.clone(), h.clone())).collect();
+    cb.preload(names.iter().map(|(_, h)| h)).await?;
+    let docs = cb.docs_of(ns, map, names.iter().map(|(n, _)| n.clone()).collect()).await;
+    cb.preload_docs(docs).await;
     for (n, h) in names {
-        cb.preload([h.as_str()]).await?;
         let d = cb.def(&h);
         let sig = cb.signature(ns, &n).await.unwrap_or_default();
         let sig = sig.split_once(" : ").map(|x| x.1.to_string()).unwrap_or(sig);
@@ -664,6 +667,7 @@ pub struct DocProblem {
 /// Stale docs and links whose target is gone, for `shadow doc --check`.
 pub async fn check_docs(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<Vec<DocProblem>> {
     let mut out = vec![];
+    cb.preload_docs(map.docs().cloned().collect()).await;
     // Each doc as it is listed, and what its links are looked up beside.
     let targets: Vec<(String, String, String)> = map
         .names

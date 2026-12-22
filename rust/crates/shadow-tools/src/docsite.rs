@@ -24,6 +24,7 @@ pub struct Entry {
 /// then definitions by name. Tests and the names a pinned library brings are left out.
 pub async fn entries(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, map: &DocMap) -> Result<Vec<(Entry, DocView)>> {
     let mut out = vec![];
+    envs.cb.preload_docs(map.docs().cloned().collect()).await;
     if map.readme.is_some() {
         let v = doc_view(envs, ns, map, shadow_codebase::docs::README).await?;
         out.push((entry(&v, "readme"), v));

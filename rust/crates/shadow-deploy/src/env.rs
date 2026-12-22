@@ -1541,6 +1541,7 @@ impl Environments {
     /// `doc List.take #2` for a second one.
     pub async fn doc_tests(&mut self, map: &shadow_codebase::DocMap) -> Result<Vec<(String, String)>> {
         let mut out = vec![];
+        self.cb.preload_docs(map.docs().cloned().collect()).await;
         let docs: Vec<(String, String)> = map
             .names
             .iter()
@@ -1575,9 +1576,15 @@ impl Environments {
     /// once (pure, with a step budget) and kept in the store by hash.
     pub async fn doc_results(&mut self, hashes: &[String]) -> HashMap<String, std::result::Result<String, String>> {
         let mut out = HashMap::new();
-        for h in hashes {
-            let key = format!("docresults/{h}");
-            if let Ok(Some((v, _))) = get_json::<Value>(&self.cb, &key).await {
+        let keys: Vec<String> = hashes.iter().map(|h| format!("docresults/{h}")).collect();
+        let kept = self.cb.store.get_bodies(&keys).await;
+        for ((h, key), kept) in hashes.iter().zip(keys).zip(kept) {
+            if out.contains_key(h) {
+                continue;
+            }
+            if let Ok(Some(body)) = kept
+                && let Ok(v) = nested::from_str::<Value>(&body)
+            {
                 let r = match (v.get("ok").and_then(Value::as_str), v.get("error").and_then(Value::as_str)) {
                     (Some(t), _) => Ok(t.to_string()),
                     (_, Some(e)) => Err(e.to_string()),
