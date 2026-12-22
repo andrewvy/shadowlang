@@ -452,7 +452,7 @@ const MAIN_STACK: usize = nested::STACK;
 
 /// mimalloc instead of the system allocator: about 1.6 times faster on record-heavy programs,
 /// keeps a free list per thread so evaluation threads don't contend, and builds on Windows,
-/// Linux and macOS alike (see docs/compiling.md, "Memory allocation").
+/// Linux and macOS alike.
 /// It counts what each thread holds, so a server can stop a request that holds too much.
 #[global_allocator]
 static ALLOC: shadow_runtime::memory::Counting<mimalloc::MiMalloc> = shadow_runtime::memory::Counting(mimalloc::MiMalloc);
@@ -475,6 +475,21 @@ fn give_memory_back() {
     };
     // Without the thread, all works as well: it only takes more memory.
     let _ = std::thread::Builder::new().name("memory".into()).stack_size(128 * 1024).spawn(watch);
+}
+
+/// Take memory from Linux in small pages from now on. mimalloc asks for huge ones, of 2 MiB: a
+/// program gets much memory sooner that way, but it gets all of one for the first byte in it, and
+/// Linux fills the holes up again where a part was given back. Servers held a third more memory
+/// with them, and answered no faster once they ran.
+#[cfg(target_os = "linux")]
+fn take_small_pages() {
+    unsafe extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    const PR_SET_THP_DISABLE: std::ffi::c_int = 41;
+    let (yes, unused): (std::ffi::c_ulong, std::ffi::c_ulong) = (1, 0);
+    // SAFETY: it only sets a flag of this process. Where Linux doesn't know it, nothing changes.
+    unsafe { prctl(PR_SET_THP_DISABLE, yes, unused, unused, unused) };
 }
 
 /// Where `shadow` keeps what it can rebuild, shared by every workspace of this user (today the
@@ -599,6 +614,10 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     let a = parse_args(argv);
     let json = a.on("json");
     let cmd = a.pos.first().cloned().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    if cmd == "serve" || matches!(cmd.as_str(), "store" | "hub") && a.pos.get(1).is_some_and(|sub| sub == "serve") {
+        take_small_pages();
+    }
     if cmd == "version" || (cmd != "lib" && a.on("version")) {
         println!("shadow {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);

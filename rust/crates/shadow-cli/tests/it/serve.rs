@@ -445,7 +445,7 @@ fn up.router(): Router {
 }
 
 /// What a request took goes back to the system soon after it, also when nobody asks for anything
-/// more.
+/// more. And a server takes no huge pages, of which it would seldom use all.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_quiet_server_gives_its_memory_back() {
@@ -495,8 +495,10 @@ fn hold(id: Text): Text { "${List.length(List.map(List.range(0, Option.withDefau
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         after = mb("VmRSS:");
     }
+    let process = std::fs::read_to_string(&status).unwrap();
     let _ = child.kill();
     let _ = child.wait();
+    assert!(process.contains("THP_enabled:\t0"), "{process}");
     assert!(most > before + 60, "the request took no memory: {before} MB before it, at most {most}");
     assert!(after < before + 20, "{before} MB before the request, {after} MB ten seconds after it");
 }
