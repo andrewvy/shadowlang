@@ -44,7 +44,9 @@ async fn change_of(cb: &mut Codebase, r: &EditResult) -> String {
 
 async fn heads(cb: &mut Codebase, branch: &str) -> Vec<String> {
     let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
-    cb.branch_set(&ptr).await.unwrap().heads
+    let heads = cb.branch_heads(&ptr).await.unwrap();
+    assert_eq!(heads, cb.branch_set(&ptr).await.unwrap().heads);
+    heads
 }
 
 /// The hashes a definition refers to directly.
@@ -563,6 +565,7 @@ async fn a_store_from_before_change_sets_reads_as_chained_changes() {
     let (ptr, _) = cb.get_branch("main").await.unwrap().unwrap();
     let set = cb.branch_set(&ptr).await.unwrap();
     assert_eq!(set.heads, vec![ptr.head.clone().unwrap()]);
+    assert_eq!(set.heads, heads(&mut cb, "main").await);
     let g = cb.explore(&set.heads).await.unwrap();
     assert_eq!(g.nodes.len(), 16);
     let order = g.order(&g.closure(&set.heads));
@@ -607,6 +610,7 @@ async fn a_legacy_patch_written_over_a_set_joins_it() {
     cb.store.put_if_match("refs/ns/main", &next.to_string(), Some(&etag)).await.unwrap().unwrap();
 
     let first = change_of(&mut cb, &r1).await;
+    assert_eq!(heads(&mut cb, "main").await, vec![ph.clone()]);
     let c = cb.get_change(&ph).await.unwrap();
     assert!(c.legacy);
     assert_eq!(c.deps, vec![first.clone()]);

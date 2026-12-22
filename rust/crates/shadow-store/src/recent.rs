@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Values by key, each with a weight. The ones used last stay, `max` in all and never less than
@@ -81,9 +82,46 @@ pub fn number() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A memory with one limit for all that use it, however many projects a server has. Each uses it
+/// through a [`Share`] of its own.
+pub struct Shared<V>(Mutex<Recent<(u64, String), V>>);
+
+impl<V> Shared<V> {
+    pub fn new(max: usize) -> Shared<V> {
+        Shared(Mutex::new(Recent::new(max)))
+    }
+}
+
+/// What one of them has there. The others don't see it, and it goes with this.
+pub struct Share<V: 'static> {
+    all: &'static Shared<V>,
+    number: u64,
+}
+
+impl<V: Clone> Share<V> {
+    pub fn of(all: &'static Shared<V>) -> Share<V> {
+        Share { all, number: number() }
+    }
+
+    pub fn get(&self, k: &str) -> Option<V> {
+        self.all.0.lock().unwrap().get(&(self.number, k.to_string())).cloned()
+    }
+
+    pub fn put(&self, k: &str, v: V, weight: usize) {
+        self.all.0.lock().unwrap().put((self.number, k.to_string()), v, weight);
+    }
+}
+
+impl<V> Drop for Share<V> {
+    fn drop(&mut self) {
+        self.all.0.lock().unwrap().retain(|(number, _)| *number != self.number);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
 
     fn kept(r: &Recent<u32, u32>) -> Vec<u32> {
         let mut ks: Vec<u32> = r.young.keys().chain(r.old.keys()).copied().collect();
@@ -132,6 +170,28 @@ mod tests {
         assert_eq!((r.young.len(), r.old.len()), (2, 4));
         r.retain(|k| k % 2 == 0);
         assert_eq!((kept(&r), r.weight), (vec![0, 2, 4], 1));
+    }
+
+    #[test]
+    fn those_who_share_have_one_limit_and_see_only_their_own() {
+        static ALL: LazyLock<Shared<u32>> = LazyLock::new(|| Shared::new(4));
+        let count = || {
+            let all = ALL.0.lock().unwrap();
+            all.young.len() + all.old.len()
+        };
+        let (a, b) = (Share::of(&ALL), Share::of(&ALL));
+        a.put("k", 1, 1);
+        assert_eq!((a.get("k"), b.get("k")), (Some(1), None));
+        b.put("k", 2, 1);
+        assert_eq!((a.get("k"), b.get("k"), count()), (Some(1), Some(2), 2));
+        drop(a);
+        assert_eq!((b.get("k"), count()), (Some(2), 1), "it left nothing behind");
+        let c = Share::of(&ALL);
+        for k in 0..10 {
+            c.put(&k.to_string(), k, 1);
+        }
+        assert_eq!((b.get("k"), c.get("9")), (None, Some(9)), "the others need the room");
+        assert!(count() <= 4);
     }
 
     /// What was there under a key goes even where the new value is not kept: it is out of date.
