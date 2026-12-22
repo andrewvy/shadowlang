@@ -630,6 +630,10 @@ impl ExprRef {
     pub fn owner(&self) -> &Arc<Def> {
         &self.owner
     }
+    /// Whether both are the same place in the same loaded definition.
+    pub fn is(&self, other: &ExprRef) -> bool {
+        std::ptr::eq(self.ptr, other.ptr)
+    }
 }
 
 /// Locals, innermost first (de Bruijn index 0 is the head).
@@ -651,6 +655,10 @@ impl Env {
             n = n.next.0.as_deref()?;
         }
         Some(&n.v)
+    }
+    /// The locals, innermost first.
+    pub fn iter(&self) -> impl Iterator<Item = &Value> {
+        std::iter::successors(self.0.as_deref(), |n| n.next.0.as_deref()).map(|n| &n.v)
     }
 }
 
@@ -1322,16 +1330,14 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
 /// The answer is None once `left` is used up. What it takes depends on what the values hold, never
 /// on whether they share memory.
 pub fn equals_within(a: &Value, b: &Value, left: &mut usize) -> Option<bool> {
-    let mut eq = Equality { left, later: Vec::new() };
-    if !eq.pair(a, b, false, 0)? {
-        return Some(false);
-    }
-    while let Some((a, b, json)) = eq.later.pop() {
-        if !eq.pair(a, b, json, 0)? {
-            return Some(false);
-        }
-    }
-    Some(true)
+    Equality { left, later: Vec::new(), code: false }.run(a, b, false)
+}
+
+/// Whether two functions are the same code and hold the same values, so that whatever one of
+/// them takes the other takes too. (`==` says so of a lambda only when it is one value.)
+pub fn same_function(a: &Value, b: &Value) -> bool {
+    let mut left = usize::MAX;
+    Equality { left: &mut left, later: Vec::new(), code: true }.run(a, b, true) == Some(true)
 }
 
 /// The levels of two values compared by recursion before the rest waits on a list.
@@ -1341,9 +1347,22 @@ struct Equality<'a, 'l> {
     left: &'l mut usize,
     /// Pairs found too deep to compare where they are.
     later: Vec<(&'a Value, &'a Value, bool)>,
+    /// Compare lambdas by their code and what they captured.
+    code: bool,
 }
 
 impl<'a> Equality<'a, '_> {
+    fn run(mut self, a: &'a Value, b: &'a Value, json: bool) -> Option<bool> {
+        let mut next = Some((a, b, json));
+        while let Some((a, b, json)) = next {
+            if !self.pair(a, b, json, 0)? {
+                return Some(false);
+            }
+            next = self.later.pop();
+        }
+        Some(true)
+    }
+
     fn all(&mut self, pairs: impl Iterator<Item = (&'a Value, &'a Value)>, json: bool, depth: u32) -> Option<bool> {
         for (a, b) in pairs {
             if !self.pair(a, b, json, depth)? {
@@ -1403,6 +1422,13 @@ impl<'a> Equality<'a, '_> {
                     }
                 }
                 x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), true, d)?
+            }
+            (V::Clo(x), V::Clo(y)) if self.code => {
+                let caps = |c: &'a Closure| c.vm.iter().flat_map(|f| &f.caps).chain(c.env.iter());
+                x.lam.is(&y.lam)
+                    && x.vm.is_some() == y.vm.is_some()
+                    && self.all(x.dicts.iter().zip(y.dicts.iter()), json, d)?
+                    && self.all(caps(x).zip(caps(y)), json, d)?
             }
             (V::Clo(x), V::Clo(y)) => json || Arc::ptr_eq(x, y),
             (V::Sd(x), V::Sd(y)) if json => {

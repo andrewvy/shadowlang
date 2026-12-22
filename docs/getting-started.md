@@ -1574,7 +1574,7 @@ fn shop.page(): Response / {Events} {
 
 **Events are capabilities.** The page never holds a message. An event is sent as a number naming a handler of a recent render, and the server looks the message up in its own table, so a browser can only trigger what the view offered it, with the values the view chose. Numbers from a render too old to remember get the current page back instead. Text from the browser (a field, a form) is checked, size-limited and decoded on the server.
 
-**Deploys.** Open pages follow promotes. If the new version's `update` takes the same model and message types (same hashes), the model carries over and the page changes in place. If they changed, the page reloads and starts from `init`.
+**Deploys.** Open pages follow promotes. If the new version's `update` takes the same model and message types (same hashes), the model carries over and the page changes in place. If they changed, the page reloads and starts from `init`. A page made by a helper that takes any model type (`fn page<m>(init: fn() -> m, ...)`) keeps its model only while its functions stay the same.
 
 **Testing.** `update` and `view` are plain functions: call them in tests, and use `Html.render(view(m))` to look at the page as text.
 

@@ -36,6 +36,7 @@ use shadow_core::nested;
 use shadow_db::{Database, SqlTables};
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
+use shadow_lang::core::walk_type;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
@@ -1833,18 +1834,33 @@ impl LiveIo for ServerIo {
 }
 
 /// The types a live view keeps between versions: update's model and message.
-fn live_types(defs: &ServerDefs, update: &Value) -> Option<String> {
+fn live_types(defs: &ServerDefs, update: &Value) -> Option<Vec<Type>> {
     match update.bare() {
-        Value::Fn(f) => {
-            let d = defs.get(&f.h).ok()?;
-            sig_params(&d).map(|p| serde_json::to_string(p).unwrap_or_default())
-        }
+        Value::Fn(f) => sig_params(&*defs.get(&f.h).ok()?).map(<[Type]>::to_vec),
         Value::Clo(c) => match &c.lam.get().k {
-            ExprKind::Lam { params, .. } => Some(serde_json::to_string(&params.iter().map(|p| &p.t).collect::<Vec<_>>()).unwrap_or_default()),
+            ExprKind::Lam { params, .. } => Some(params.iter().map(|p| p.t.clone()).collect()),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// Whether a new version's page can go on with the model of the version before, and with the
+/// messages still on their way: `update` takes the same types. A helper that takes any model
+/// (`fn page<m>(init: fn() -> m, ...)`) doesn't say which types those are. There the model stays
+/// only when the new page is made of the same functions.
+fn keeps_model(defs: &ServerDefs, was: &LiveSpec, now: &LiveSpec) -> bool {
+    let (Some(before), Some(after)) = (live_types(defs, &was.update), live_types(defs, &now.update)) else { return false };
+    let mut open = false;
+    for t in &after {
+        walk_type(t, &mut |t| open |= matches!(t, Type::Param { .. }));
+    }
+    let same = |a: &Value, b: &Value| shadow_runtime::value::same_function(a, b);
+    let subs = || match (&was.subs, &now.subs) {
+        (Some(a), Some(b)) => same(a, b),
+        (_, now) => now.is_none(),
+    };
+    before == after && (!open || same(&was.update, &now.update) && same(&was.view, &now.view) && subs())
 }
 
 async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>, route: String, again: Req) {
@@ -1972,14 +1988,10 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                         let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
                         continue;
                     };
-                    let before = session.as_ref().map(|s| s.spec.update.clone()).unwrap_or_default();
-                    let after = spec2.update.clone();
-                    let defs = st.defs.clone();
-                    let same = st.pool.run(move || {
-                        let b = live_types(&defs, &before);
-                        b.is_some() && b == live_types(&defs, &after)
-                    }).await.unwrap_or(false);
-                    if !same {
+                    let before = session.as_ref().map(|s| s.spec.clone());
+                    let (after, defs) = (spec2.clone(), st.defs.clone());
+                    let keep = st.pool.run(move || before.is_some_and(|b| keeps_model(&defs, &b, &after))).await.unwrap_or(false);
+                    if !keep {
                         let _ = out.send(Message::Text(r#"{"t":"reload"}"#.into()));
                         continue;
                     }
