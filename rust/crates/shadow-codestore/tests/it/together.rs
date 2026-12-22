@@ -8,6 +8,7 @@ use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
 use shadow_core::StoredObject;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::requests::{self, Opening};
 use shadow_store::http::HttpStore;
 use shadow_store::packed::packed;
 use shadow_store::{MemoryStore, ObjectStore, Result};
@@ -130,6 +131,35 @@ async fn a_page_about_environments_reads_the_branches_together() {
         assert!(said.contains("live") && !said.contains("error"), "{page}: {said}");
         assert!((3..=most).contains(&waits), "{page} waited for the bucket {waits} times");
     }
+}
+
+/// A request that brings a change for each of many functions, as an agent writes them.
+#[tokio::test]
+async fn a_request_reads_its_changes_together() {
+    let bucket = Arc::new(Waits { slow: &["patches/"], ..Default::default() });
+    let mut cb = Codebase::new(bucket.inner.clone());
+    cb.init().await.unwrap();
+    edit(&mut cb, "main", "fn base(): Int { 0 }").await;
+    cb.fork("main", "more").await.unwrap();
+    for i in 0..60 {
+        edit(&mut cb, "more", &format!("fn step{i}(): Int {{ {i} }}")).await;
+    }
+    let more = Opening { source: "more".into(), target: "main".into(), title: "More".into(), description: String::new() };
+    requests::open(&mut cb, &more, "agent:a", None).await.unwrap();
+    let before = cb.ns_hash_of("main").await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let shows = async |page: &str| {
+        let (said, waits) = first_view(&bucket, dir.path(), page).await;
+        assert!((0..60).all(|i| said.contains(&format!("\"step{i}\""))), "{page}: {said}");
+        // One wait for the changes, and one for the patch that has them.
+        assert!((1..=3).contains(&waits), "{page} waited for the bucket {waits} times");
+    };
+    shows("requests/1?outline=0").await;
+    requests::merge(&mut cb, None, 1, "agent:a").await.unwrap();
+    let after = cb.ns_hash_of("main").await.unwrap();
+    shows("requests/1?outline=0").await;
+    shows(&format!("compare?from={before}&to={after}&outline=0")).await;
 }
 
 async fn edit(cb: &mut Codebase, branch: &str, source: &str) {

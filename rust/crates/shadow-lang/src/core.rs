@@ -831,66 +831,55 @@ pub fn map_expr(e: Expr, f: &mut dyn FnMut(Expr) -> Expr) -> Expr {
     f(inner)
 }
 
-/// The direct sub-expressions of `e`, in the order map_children visits them.
-pub fn children(e: &Expr) -> Vec<&Expr> {
-    let mut out: Vec<&Expr> = Vec::new();
+/// Hand the direct sub-expressions of `e` to `f`, in the order map_children visits them.
+fn each_child<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match &e.k {
-        ExprKind::Call { f, args, using, .. } => {
-            out.push(f);
-            out.extend(args);
-            if let Some(u) = using {
-                out.extend(u);
-            }
+        ExprKind::Call { f: called, args, using, .. } => {
+            f(called);
+            args.iter().chain(using.iter().flatten()).for_each(f);
         }
         ExprKind::Ref { d: Some(d), .. } | ExprKind::CRef { d: Some(d), .. } | ExprKind::BRef { d: Some(d), .. } | ExprKind::Builtin { d: Some(d), .. } => {
-            out.extend(d)
+            d.iter().for_each(f)
         }
-        ExprKind::Method { d: Some(d), .. } => out.push(d),
-        ExprKind::Derive { d, .. } => out.extend(d),
-        ExprKind::Lam { body, .. } => out.push(body),
+        ExprKind::Method { d: Some(d), .. } => f(d),
+        ExprKind::Derive { d, .. } => d.iter().for_each(f),
+        ExprKind::Lam { body, .. } => f(body),
         ExprKind::Let { value, body, .. } => {
-            out.push(value);
-            out.push(body);
+            f(value);
+            f(body);
         }
-        ExprKind::If { c, t, e } => {
-            out.push(c);
-            out.push(t);
-            out.push(e);
-        }
+        ExprKind::If { c, t, e } => [c, t, e].into_iter().for_each(|x| f(x)),
         ExprKind::Match { scrut, cases, .. } => {
-            out.push(scrut);
-            out.extend(cases.iter().map(|c| &c.body));
+            f(scrut);
+            cases.iter().for_each(|c| f(&c.body));
         }
-        ExprKind::Record { fields, .. } => out.extend(fields.iter().map(|(_, x)| x)),
-        ExprKind::Field { e, .. } | ExprKind::Try { e } => out.push(e),
-        ExprKind::Ctor { args, .. } => out.extend(args),
-        ExprKind::List { items } => out.extend(items),
+        ExprKind::Record { fields, .. } => fields.iter().for_each(|(_, x)| f(x)),
+        ExprKind::Field { e, .. } | ExprKind::Try { e } => f(e),
+        ExprKind::Ctor { args, .. } => args.iter().for_each(f),
+        ExprKind::List { items } => items.iter().for_each(f),
         ExprKind::Handle { state, body, ops, ret, .. } => {
-            if let Some(s) = state {
-                out.push(&s.init);
-            }
-            out.push(body);
-            out.extend(ops.iter().map(|c| &c.body));
-            if let Some(r) = ret {
-                out.push(&r.body);
-            }
+            state.iter().for_each(|s| f(&s.init));
+            f(body);
+            ops.iter().chain(ret.as_deref()).for_each(|c| f(&c.body));
         }
         ExprKind::Resume { v, s } => {
-            out.push(v);
-            if let Some(s) = s {
-                out.push(s);
-            }
+            f(v);
+            s.iter().for_each(|s| f(s));
         }
         _ => {}
     }
+}
+
+/// The direct sub-expressions of `e`, in the order map_children visits them.
+pub fn children(e: &Expr) -> Vec<&Expr> {
+    let mut out = Vec::new();
+    each_child(e, &mut |c| out.push(c));
     out
 }
 
 /// Visit every sub-expression (post-order, as walkExpr does).
 pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
-    for c in children(e) {
-        walk_expr(c, f);
-    }
+    each_child(e, &mut |c| walk_expr(c, f));
     f(e);
 }
 
@@ -1092,10 +1081,30 @@ pub fn spread_again(d: &TermDef, fields_now: &dyn Fn(&str) -> Option<Vec<String>
     d
 }
 
+/// Visit the hash of each function and table that a definition refers to directly, as often as it
+/// does. Code in a cycle refers to the others in there by their place in it, not by a hash.
+pub fn each_term<'a>(d: &'a Def, f: &mut dyn FnMut(&'a str)) {
+    match d {
+        Def::Type(_) => {}
+        Def::Lib(l) => l.exports.values().for_each(|h| f(h)),
+        Def::Table(t) => t.from.iter().flatten().flat_map(|m| std::iter::once(&m.up).chain(&m.down)).for_each(|h| f(h)),
+        Def::Fn(t) | Def::Test(t) => walk_expr(&t.body, &mut |e| {
+            if let ExprKind::Ref { h, .. } = &e.k {
+                f(h);
+            }
+        }),
+    }
+}
+
 /// Hashes a definition refers to directly (terms and types).
 pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut terms = BTreeSet::new();
     let mut types = BTreeSet::new();
+    each_term(d, &mut |h| {
+        if !terms.contains(h) {
+            terms.insert(h.to_string());
+        }
+    });
     let add_type = |t: &Type, types: &mut BTreeSet<String>| {
         walk_type(t, &mut |x| {
             if let Type::Named { h, .. } = x
@@ -1119,17 +1128,13 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
                 add_type(t, &mut types);
             }
         }
-        Def::Lib(l) => terms.extend(l.exports.values().cloned()),
+        Def::Lib(_) => {}
         Def::Table(t) => {
             add_type(&t.key, &mut types);
             add_type(&t.row, &mut types);
             for m in t.from.iter().flatten() {
                 add_type(&m.from, &mut types);
                 add_type(&m.to, &mut types);
-                terms.insert(m.up.clone());
-                if let Some(d) = &m.down {
-                    terms.insert(d.clone());
-                }
             }
         }
         Def::Fn(t) | Def::Test(t) => {
@@ -1154,11 +1159,6 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
                 });
                 debug_assert_eq!(slow, types, "walk_term_types must visit what map_term_types maps");
             }
-            walk_expr(&t.body, &mut |e| {
-                if let ExprKind::Ref { h, .. } = &e.k {
-                    terms.insert(h.clone());
-                }
-            });
         }
     }
     (terms, types)

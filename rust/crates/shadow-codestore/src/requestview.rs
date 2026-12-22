@@ -227,7 +227,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         [n, "names"] => Ok(json!({ "names": requests::entries(&mut envs.cb, trust, number(n)?, since, &names_of(query)?).await? })),
         [n, "comments"] => Ok(json!({ "comments": requests::comments_of(&mut envs.cb, trust, number(n)?, &names_of(query)?).await? })),
         [n, "checks"] => {
-            let (v, _) = requests::outline(&mut envs.cb, trust, number(n)?, None, 0, None).await?;
+            let v = requests::state(&mut envs.cb, trust, number(n)?).await?;
             Ok(json!({ "checks": checks(envs, &v).await? }))
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),

@@ -952,7 +952,7 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
             if !n.derived && !n.for_tests && n.kind == "fn" && n.after.is_some() {
                 t.push(match n.tested_by.len() {
                     0 => format!("{more}no test reaches it"),
-                    1..=3 => format!("{more}tested by {}", n.tested_by.join(", ")),
+                    1..=3 => format!("{more}tested by {}", n.tested_by.names().collect::<Vec<_>>().join(", ")),
                     k => format!("{more}tested by {k} tests"),
                 });
             }
@@ -1008,9 +1008,14 @@ pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Op
     })
 }
 
+/// Where a request stands: all about it but the names it changes.
+pub async fn state(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<View> {
+    Ok(compared(cb, trust, n, None).await?.0)
+}
+
 /// These comments, whole.
 pub async fn comments_of(cb: &mut Codebase, trust: Option<&Trust>, n: u64, ids: &[&str]) -> Result<Vec<Comment>> {
-    let (v, _) = compared(cb, trust, n, None).await?;
+    let v = state(cb, trust, n).await?;
     Ok(v.comments.into_iter().filter(|c| ids.contains(&c.id.as_str())).collect())
 }
 
@@ -1051,9 +1056,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         result: None,
     };
     if let Some(m) = &v.request.merged {
-        for id in &m.changes {
-            v.changes.push(cb.get_change(id).await?);
-        }
+        v.changes = cb.get_changes(&m.changes).await?;
         let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
         let wrote: Vec<Wrote> = v.changes.iter().map(Wrote::change).collect();
         let diff = Comparison::new(cb, before, after, &wrote).await;
