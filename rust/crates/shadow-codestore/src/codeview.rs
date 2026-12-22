@@ -826,7 +826,7 @@ fn builtin_sig(t: &shadow_core::ast::Type) -> String {
     match t {
         shadow_core::ast::Type::Fn { params, ret, eff } => {
             let ps: Vec<String> = params.iter().map(|p| print_type(p, &NoNames, None, &[])).collect();
-            format!("({}): {}{}", ps.join(", "), print_type(ret, &NoNames, None, &[]), effs(eff, &[], Some(&NoNames)))
+            format!("({}): {}{}", ps.join(", "), print_type(ret, &NoNames, None, &[]), effs(ret, eff, &[], Some(&NoNames)))
         }
         other => print_type(other, &NoNames, None, &[]),
     }

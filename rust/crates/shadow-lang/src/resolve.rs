@@ -7,8 +7,8 @@
 //! for the typechecker's diagnostics.
 
 use crate::core::{
-    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_eff_param, local_eff, normalize_origin,
-    table_of, tables, wrappable_ops, written_as_json,
+    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
+    local_eff, normalize_origin, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::parse_type;
@@ -217,7 +217,20 @@ fn sort_by_name<T>(v: &mut [(String, T)]) {
     v.sort_by(|a, b| js_cmp(&a.0, &b.0));
 }
 
-// ---------- traits and effects ----------
+// ---------- types, traits and effects ----------
+
+/// What `builtin.Result` names: `Result`, also where the program has a `Result` of its own.
+fn builtin_named(name: &str) -> Option<&str> {
+    name.strip_prefix("builtin.").filter(|b| *b == "Never" || is_builtin_type(b) || is_builtin_typedef(b))
+}
+
+/// The type, trait or effect that a name stands for: its hash, or a builtin's name.
+pub fn type_named(ctx: &dyn NameCtx, name: &str) -> Option<String> {
+    match builtin_named(name) {
+        Some(b) => is_builtin_typedef(b).then(|| b.to_string()),
+        None => ctx.type_(name).or_else(|| is_builtin_typedef(name).then(|| name.to_string())),
+    }
+}
 
 /// A trait's declaration by key: a user trait's hash or a builtin name.
 fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<TypeDef> {
@@ -229,10 +242,7 @@ fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<TypeDef> {
 
 /// The key of the trait with this name, or None if the name is not a trait.
 fn trait_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
-    if let Some(h) = ctx.type_(name) {
-        return trait_def_of(ctx, &h).filter(|t| t.trait_).map(|_| h);
-    }
-    builtin_typedef(name).filter(|t| t.trait_).map(|_| name.to_string())
+    type_named(ctx, name).filter(|h| trait_def_of(ctx, h).is_some_and(|t| t.trait_))
 }
 
 /// What an impl is for: its trait, and the type as written. None where a name is unknown.
@@ -251,7 +261,7 @@ fn trait_key(ctx: &dyn NameCtx, name: &str, pos: Pos) -> RResult<String> {
     let mut traits: Vec<String> = ctx.all_names().into_iter().filter(|n| trait_key_of(ctx, n).is_some()).collect();
     traits.extend(tables().typedefs.iter().filter(|(_, t)| t.trait_).map(|(n, _)| n.clone()));
     let s = suggest(name, &traits);
-    let is_type = ctx.type_(name).is_some() || builtin_typedef(name).is_some() || is_builtin_type(name);
+    let is_type = type_named(ctx, name).is_some() || is_builtin_type(name);
     let span = name_span(Some(pos), name).expect("span");
     Err(err(
         "resolve",
@@ -282,8 +292,7 @@ pub fn effect_def_of(ctx: &dyn NameCtx, h: &str) -> Option<TypeDef> {
 
 /// The key of the local effect with this name, or None.
 fn effect_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
-    let h = ctx.type_(name).or_else(|| builtin_typedef(name).map(|_| name.to_string()))?;
-    effect_def_of(ctx, &h).map(|_| h)
+    type_named(ctx, name).filter(|h| effect_def_of(ctx, h).is_some())
 }
 
 /// Canonical order of an effect set: granted effects by name, then parameters by position.
@@ -301,6 +310,28 @@ pub fn sort_effects(eff: &mut [String]) {
 fn dedup_keep_order(v: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     v.into_iter().filter(|x| seen.insert(x.clone())).collect()
+}
+
+/// The function of the language with this name, by the name of its latest version.
+fn builtin_function(name: &str) -> Option<ExprKind> {
+    let name = if builtin(name).is_some() { name.to_string() } else { versioned_builtin(name)? };
+    Some(ExprKind::Builtin { name, d: None })
+}
+
+/// The function or constructor of the language with this name.
+fn builtin_value(name: &str) -> Option<ExprKind> {
+    builtin_function(name).or_else(|| {
+        let (type_, ctor) = if name == "Some" || name == "None" { ("Option".to_string(), name.to_string()) } else { builtin_ctor(name)? };
+        Some(ExprKind::Ctor { type_, ctor, args: vec![], as_fn: false })
+    })
+}
+
+/// What `name` stands for as a value here, with no locals around. None for a name of nothing, and
+/// for one of something with a field.
+pub(crate) fn value_named(ctx: &dyn NameCtx, name: &str) -> Option<ExprKind> {
+    let parts: Vec<String> = name.split('.').map(str::to_string).collect();
+    let (e, used) = Resolver::new(ctx).head(&parts, &[], Pos::new(0, 0), None).ok()??;
+    (used == parts.len()).then_some(e.k)
 }
 
 /// The resolver for one declaration: the context, and the type parameters in scope.
@@ -343,6 +374,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
         }
         return Ok(Type::Param { i: pi as u32 });
     }
+    // Written `builtin.Html`, a name is never the program's own.
+    let (name, builtin) = builtin_named(name).map_or((name, false), |b| (b, true));
+    let own = || if builtin { None } else { ctx.type_(name) };
     let arity = |n: usize| -> RResult<()> {
         if args.len() != n {
             return Err(rerr(
@@ -362,15 +396,15 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
         };
         args.iter().enumerate().map(one).collect::<RResult<Vec<_>>>()
     };
-    if name == "Never" && args.is_empty() && ctx.type_("Never").is_none() {
+    if name == "Never" && args.is_empty() && own().is_none() {
         return Ok(Type::Never);
     }
     // Bare `Html` / `Attribute` outside a function's signature: markup with no events.
-    if MSG_TYPES.contains(&name) && args.is_empty() && ctx.type_(name).is_none() {
+    if MSG_TYPES.contains(&name) && args.is_empty() && own().is_none() {
         return Ok(Type::Named { h: name.to_string(), args: Some(vec![Type::Never]) });
     }
     // Bare `Router` / `Route`: routes that need no guard's value, `Router<Unit>`.
-    if CTX_TYPES.contains(&name) && args.is_empty() && ctx.type_(name).is_none() {
+    if CTX_TYPES.contains(&name) && args.is_empty() && own().is_none() {
         return Ok(Type::Named { h: name.to_string(), args: Some(vec![Type::Unit]) });
     }
     if is_builtin_type(name) {
@@ -392,15 +426,16 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     }
     if let Some((self_name, self_params)) = self_ty
         && name == self_name
+        && !builtin
     {
         arity(self_params.len())?;
         let effects: Vec<bool> = self_params.iter().map(|p| p.eff).collect();
         return Ok(if args.is_empty() { Type::SelfRef { args: None } } else { Type::SelfRef { args: Some(resolve_args(&effects)?) } });
     }
-    if let Some(e) = ambiguous_err(ctx, name, pos) {
+    if !builtin && let Some(e) = ambiguous_err(ctx, name, pos) {
         return Err(e);
     }
-    let h = ctx.type_(name).or_else(|| builtin_typedef(name).map(|_| name.to_string()));
+    let h = own().or_else(|| builtin_typedef(name).map(|_| name.to_string()));
     if let Some(h) = &h {
         if effect_def_of(ctx, h).is_some() {
             return Err(err(
@@ -1277,9 +1312,9 @@ fn implicit_msg(
     pos: Pos,
     ctx: &dyn NameCtx,
 ) -> Option<(Vec<SType>, SType, Vec<STParam>)> {
-    if MSG_TYPES.iter().any(|n| ctx.type_(n).is_some()) {
-        return None;
-    }
+    // Those that are the builtins: not a type of the program's own with that name.
+    let msg_types: Vec<String> =
+        MSG_TYPES.iter().flat_map(|n| ctx.type_(n).is_none().then(|| n.to_string()).into_iter().chain([format!("builtin.{n}")])).collect();
     let taken: HashSet<&str> = tparams.iter().flatten().map(|t| t.name.as_str()).collect();
     let mut name = "msg".to_string();
     let mut i = 2;
@@ -1288,17 +1323,17 @@ fn implicit_msg(
         i += 1;
     }
     let mut used = false;
-    fn fix(t: &SType, name: &str, used: &mut bool) -> SType {
+    fn fix(t: &SType, bare: &[String], name: &str, used: &mut bool) -> SType {
         match t {
             SType::Fn { params, ret, effects, pos, end } => SType::Fn {
-                params: params.iter().map(|p| fix(p, name, used)).collect(),
-                ret: Box::new(fix(ret, name, used)),
+                params: params.iter().map(|p| fix(p, bare, name, used)).collect(),
+                ret: Box::new(fix(ret, bare, name, used)),
                 effects: effects.clone(),
                 pos: *pos,
                 end: *end,
             },
             SType::Name { name: n, args, pos, end, label } => {
-                if MSG_TYPES.contains(&n.as_str()) && args.is_empty() {
+                if bare.contains(n) && args.is_empty() {
                     *used = true;
                     return SType::Name {
                         name: n.clone(),
@@ -1311,16 +1346,16 @@ fn implicit_msg(
                 if args.is_empty() {
                     return t.clone();
                 }
-                SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, name, used)).collect(), pos: *pos, end: *end, label: label.clone() }
+                SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, bare, name, used)).collect(), pos: *pos, end: *end, label: label.clone() }
             }
             SType::Effects { .. } => t.clone(),
         }
     }
-    let r = fix(ret, &name, &mut used);
+    let r = fix(ret, &msg_types, &name, &mut used);
     if !used {
         return None;
     }
-    let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &name, &mut used)).collect();
+    let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &msg_types, &name, &mut used)).collect();
     let mut tps = tparams.clone().unwrap_or_default();
     tps.push(STParam { name, bounds: vec![], pos });
     Some((ps, r, tps))
@@ -1456,86 +1491,90 @@ impl<'a> Resolver<'a> {
         Ok(cs.into_iter().next().expect("one constructor"))
     }
 
-    /// Resolve a dotted path: local + fields, or the longest known top-level prefix + fields.
-    fn path(&self, parts: &[String], scope: &[String], pos: Pos, whole: Option<Span>) -> RResult<Expr> {
-        let mut base: Option<Expr> = None;
-        let mut used = 0;
-        if let Some(li) = Self::local(scope, &parts[0]) {
-            base = Some(Expr::new(ExprKind::Local { i: li }));
-            used = 1;
-        } else {
-            let mut n = parts.len();
-            while n >= 1 && base.is_none() {
-                let name = parts[..n].join(".");
-                if let Some(e) = ambiguous_err(self.ctx, &name, pos) {
-                    return Err(e);
+    /// What a dotted path starts with, and how many of its parts that takes: a local, or the longest
+    /// name that stands for a value here.
+    fn head(&self, parts: &[String], scope: &[String], pos: Pos, whole: Option<Span>) -> RResult<Option<(Expr, usize)>> {
+        if let Some(i) = Self::local(scope, &parts[0]) {
+            return Ok(Some((Expr::new(ExprKind::Local { i }), 1)));
+        }
+        for n in (1..=parts.len()).rev() {
+            let name = parts[..n].join(".");
+            let found = |k: ExprKind| Ok(Some((Expr::new(k), n)));
+            // `builtin.Text.chars`: the language's own, whatever else has the short name here.
+            if let Some(k) = name.strip_prefix("builtin.").and_then(builtin_value) {
+                return found(k);
+            }
+            if let Some(e) = ambiguous_err(self.ctx, &name, pos) {
+                return Err(e);
+            }
+            if n < parts.len() && self.ctx.is_library(&name) {
+                // `std.Text.chars` that std doesn't export: fall through to "unknown name".
+                break;
+            }
+            if let Some(t) = self.ctx.term(&name) {
+                return Ok(Some((t, n)));
+            }
+            if let Some(k) = builtin_function(&name) {
+                return found(k);
+            }
+            if let Some(h) = self.ctx.type_(&name)
+                && let Some(t) = self.ctx.type_def(&h)
+            {
+                if t.origin.is_some() {
+                    return found(ExprKind::Origin { h });
                 }
-                if n < parts.len() && self.ctx.is_library(&name) {
-                    // `std.Text.chars` that std doesn't export: fall through to "unknown name".
-                    break;
-                } else if let Some(t) = self.ctx.term(&name) {
-                    base = Some(t);
-                } else if builtin(&name).is_some() {
-                    base = Some(Expr::new(ExprKind::Builtin { name: name.clone(), d: None }));
-                } else if let Some(b) = name.strip_prefix("builtin.").filter(|b| builtin(b).is_some()) {
-                    // `builtin.Text.chars`: a builtin by its full name, when an import makes the short one ambiguous.
-                    base = Some(Expr::new(ExprKind::Builtin { name: b.to_string(), d: None }));
-                } else if let Some(full) = crate::core::versioned_builtin(&name) {
-                    base = Some(Expr::new(ExprKind::Builtin { name: full, d: None }));
-                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.origin.is_some())) {
-                    base = Some(Expr::new(ExprKind::Origin { h }));
-                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.asset.is_some())) {
-                    base = Some(Expr::new(ExprKind::Asset { h }));
-                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.signal.is_some())) {
-                    base = Some(Expr::new(ExprKind::Signal { h }));
-                } else if name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some() {
-                    let (ty, ctor) = self.ctor_of(&name, pos)?;
-                    base = Some(Expr::new(ExprKind::Ctor { type_: ty, ctor, args: vec![], as_fn: false }));
-                } else if n >= 2 {
-                    // `Show.show`: a trait's method. The checker picks the impl from the argument types.
-                    let prefix = parts[..n - 1].join(".");
-                    let tk = trait_key_of(self.ctx, &prefix);
-                    let m = &parts[n - 1];
-                    if let Some(tk) = &tk {
-                        let td = trait_def_of(self.ctx, tk).expect("trait");
-                        let rec = td.record.unwrap_or_default();
-                        if !rec.iter().any(|(x, _)| x == m) {
-                            return Err(rerr(
-                                format!("trait `{prefix}` has no method `{m}`"),
-                                pos,
-                                DiagParts { span: whole, ..Default::default() }
-                                    .id("S0201")
-                                    .label("not a method of the trait")
-                                    .note(format!("its methods are {}", tick_list(rec.iter().map(|(x, _)| x)))),
-                            ));
-                        }
-                        base = Some(Expr::new(ExprKind::Method { trait_: tk.clone(), m: m.clone(), d: None }));
+                if t.asset.is_some() {
+                    return found(ExprKind::Asset { h });
+                }
+                if t.signal.is_some() {
+                    return found(ExprKind::Signal { h });
+                }
+            }
+            if name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some() {
+                let (type_, ctor) = self.ctor_of(&name, pos)?;
+                return found(ExprKind::Ctor { type_, ctor, args: vec![], as_fn: false });
+            }
+            if n >= 2 {
+                // `Show.show`: a trait's method. The checker picks the impl from the argument types.
+                let prefix = parts[..n - 1].join(".");
+                let m = &parts[n - 1];
+                if let Some(tk) = trait_key_of(self.ctx, &prefix) {
+                    let rec = trait_def_of(self.ctx, &tk).expect("trait").record.unwrap_or_default();
+                    if !rec.iter().any(|(x, _)| x == m) {
+                        return Err(rerr(
+                            format!("trait `{prefix}` has no method `{m}`"),
+                            pos,
+                            DiagParts { span: whole, ..Default::default() }
+                                .id("S0201")
+                                .label("not a method of the trait")
+                                .note(format!("its methods are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                        ));
                     }
-                    // `Fail.fail`: an operation of a local effect.
-                    let ek = if tk.is_some() { None } else { effect_key_of(self.ctx, &prefix) };
-                    if let Some(ek) = ek {
-                        let td = effect_def_of(self.ctx, &ek).expect("effect");
-                        let rec = td.record.unwrap_or_default();
-                        if !rec.iter().any(|(x, _)| x == m) {
-                            return Err(rerr(
-                                format!("effect `{prefix}` has no operation `{m}`"),
-                                pos,
-                                DiagParts { span: whole, ..Default::default() }
-                                    .id("S0201")
-                                    .label("not an operation of the effect")
-                                    .note(format!("its operations are {}", tick_list(rec.iter().map(|(x, _)| x)))),
-                            ));
-                        }
-                        base = Some(Expr::new(ExprKind::Op { eff: ek, op: m.clone() }));
+                    return found(ExprKind::Method { trait_: tk, m: m.clone(), d: None });
+                }
+                // `Fail.fail`: an operation of a local effect.
+                if let Some(ek) = effect_key_of(self.ctx, &prefix) {
+                    let rec = effect_def_of(self.ctx, &ek).expect("effect").record.unwrap_or_default();
+                    if !rec.iter().any(|(x, _)| x == m) {
+                        return Err(rerr(
+                            format!("effect `{prefix}` has no operation `{m}`"),
+                            pos,
+                            DiagParts { span: whole, ..Default::default() }
+                                .id("S0201")
+                                .label("not an operation of the effect")
+                                .note(format!("its operations are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                        ));
                     }
+                    return found(ExprKind::Op { eff: ek, op: m.clone() });
                 }
-                if base.is_some() {
-                    used = n;
-                }
-                n -= 1;
             }
         }
-        let Some(mut base) = base else {
+        Ok(None)
+    }
+
+    /// Resolve a dotted path: local + fields, or the longest known top-level prefix + fields.
+    fn path(&self, parts: &[String], scope: &[String], pos: Pos, whole: Option<Span>) -> RResult<Expr> {
+        let Some((mut base, used)) = self.head(parts, scope, pos, whole)? else {
             let name = parts.join(".");
             let mut cands: Vec<String> = self.ctx.all_names();
             cands.extend(
@@ -1780,10 +1819,8 @@ impl<'a> Resolver<'a> {
             }
             SExprKind::Record { type_name, fields, base, short } => {
                 // A builtin record anyone may build (Passkey, CookieOptions), unless a type of the program has its name.
-                let builtin_record = || {
-                    builtin_typedef(type_name).filter(|td| td.record.is_some() && td.opaque.is_none() && !td.trait_ && !td.effect).map(|_| type_name.clone())
-                };
-                let Some(h) = self.ctx.type_(type_name).or_else(builtin_record) else {
+                let may_build = |h: &String| builtin_typedef(h).is_none_or(|td| td.record.is_some() && td.opaque.is_none() && !td.trait_ && !td.effect);
+                let Some(h) = type_named(self.ctx, type_name).filter(may_build) else {
                     let cands: Vec<String> = self.ctx.all_names().into_iter().filter(|n| self.ctx.type_(n).is_some()).collect();
                     let s = suggest(type_name, &cands);
                     let span = Span::new(e.pos, Pos::new(e.pos.line, e.pos.col + jlen(type_name)));
