@@ -213,7 +213,11 @@ async fn others_go_on_after_one_lands() {
     assert_eq!(approve(&first).await.unwrap()["done"], json!(true));
 
     let done = get(&format!("/{first}")).await;
-    assert_eq!((&done["outcome"], &done["signedBy"], &done["summary"]), (&json!("done"), &json!(["human:morgan"]), &json!("Make live strict")), "{done}");
+    assert_eq!(
+        (&done["outcome"], &done["signedBy"], &done["summary"]),
+        (&json!("done"), &json!(["human:morgan"]), &json!("Require approvals for live")),
+        "{done}"
+    );
     assert_eq!((&done["done"]["author"], &done["renewed"], &done["overtaken"]), (&json!("human:morgan"), &Value::Null, &Value::Null), "{done}");
     for (id, why) in [
         (&same, "Something else did the same first."),
@@ -233,7 +237,7 @@ async fn others_go_on_after_one_lands() {
     let p = &pending[0];
     assert_eq!(
         (&p["id"], &p["seq"], &p["by"], &p["summary"]),
-        (&json!(next), &json!(2), &json!("agent:laptop"), &json!("Stop protecting the branch main")),
+        (&json!(next), &json!(2), &json!("agent:laptop"), &json!("Stop requiring approvals for the branch main")),
         "{p}"
     );
     assert_eq!((&p["comments"][0]["author"], &p["comments"][0]["text"]), (&json!("human:ada"), &json!("Is this safe?")), "{p}");
@@ -272,7 +276,7 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let (id, _) = propose(agent.as_ref(), op, "agent:laptop").await;
     let k = key_of(link(&svc, &agent_token, &id).await.1["url"].as_str().unwrap());
     let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
-    assert_eq!(review["summary"], json!("Make live strict"));
+    assert_eq!(review["summary"], json!("Require approvals for live"));
     assert!(review["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("can't be its only approver")), "{review}");
 
     // Two changes are proposed for the same place in the log; the second is stale once one lands.
@@ -283,7 +287,7 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let (stale, _) = propose(agent.as_ref(), op, "agent:laptop").await;
     let stale_k = key_of(link(&svc, &agent_token, &stale).await.1["url"].as_str().unwrap());
     let stale_review = post(&svc.url, &format!("/ui/review-trust/{stale}"), &stale_k, json!({})).await.unwrap();
-    assert_eq!(stale_review["summary"], json!("Stop protecting the branch main"));
+    assert_eq!(stale_review["summary"], json!("Stop requiring approvals for the branch main"));
 
     let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert_eq!(done["done"], json!(true), "{done}");

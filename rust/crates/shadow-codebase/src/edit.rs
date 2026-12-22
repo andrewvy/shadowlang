@@ -139,6 +139,7 @@ pub struct EditRequest {
     pub renames: Vec<(String, String)>,
     pub deletes: Vec<String>,
     pub author: String,
+    /// Why, in the author's words. Empty: what it does (`Add hello`).
     pub intent: String,
     /// The namespace hash the author built this edit against. Defaults to the branch head.
     pub base: Option<String>,
@@ -163,6 +164,36 @@ fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<Sh
 }
 
 impl Codebase {
+    /// What an edit does, as the title of a change: `Add hello`, `Change hello and 2 more`,
+    /// `Add dice, change routes`. Its tests are left out unless it has nothing else.
+    fn what(&self, ops: &[PatchOp]) -> String {
+        let is_test = |h: &str| self.try_def(h).is_some_and(|d| matches!(&*d, Def::Test(_)));
+        let done = ops.iter().filter_map(|op| {
+            Some(match op {
+                PatchOp::Add { name, hash } => ("add", name.clone(), is_test(hash)),
+                PatchOp::Replace { name, to, .. } => ("change", name.clone(), is_test(to)),
+                PatchOp::Open { ty, .. } | PatchOp::Close { ty, .. } => ("change", ty.clone(), false),
+                PatchOp::Rename { from, to, hash } => ("rename", format!("{from} to {to}"), is_test(hash)),
+                PatchOp::Delete { name, hash } => ("remove", name.clone(), is_test(hash)),
+                PatchOp::Propagate { .. } => return None,
+            })
+        });
+        let done: Vec<(&str, String, bool)> = done.collect();
+        let only_tests = done.iter().all(|(_, _, test)| *test);
+        let part = |verb: &str| {
+            let names: IndexSet<&String> = done.iter().filter(|(v, _, test)| *v == verb && (only_tests || !test)).map(|(_, name, _)| name).collect();
+            let first = names.first()?;
+            Some(match names.len() {
+                1 => format!("{verb} {first}"),
+                2 => format!("{verb} {first} and {}", names[1]),
+                n => format!("{verb} {first} and {} more", n - 1),
+            })
+        };
+        let said = ["add", "change", "rename", "remove"].into_iter().filter_map(part).collect::<Vec<_>>().join(", ");
+        let mut rest = said.chars();
+        rest.next().map_or("Edit".into(), |c| c.to_uppercase().collect::<String>() + rest.as_str())
+    }
+
     /// `asset name = "path"`: sniff the file the edit carries, keep its bytes in the code store
     /// by sha256, and make the declaration. `"sha256:<hex>"` names an asset already stored
     /// (that is how a printed asset declaration reads back).
@@ -2087,9 +2118,10 @@ impl Codebase {
                 });
             }
             let time = (self.clock)();
+            let intent = if req.intent.trim().is_empty() { self.what(&r.ops) } else { req.intent.clone() };
             // What the author wrote, as a change in the branch's set (callers are left out: they
             // are derived again wherever the change is applied).
-            let set = match self.record_change(set, &cur_ns, &r, &req.author, &req.intent, &time).await {
+            let set = match self.record_change(set, &cur_ns, &r, &req.author, &intent, &time).await {
                 Ok(s) => s,
                 Err(e) => {
                     self.unsent.clear();
@@ -2102,7 +2134,7 @@ impl Codebase {
                 result: ns_hash.clone(),
                 parent: cur.head.clone(),
                 author: req.author.clone(),
-                intent: req.intent.clone(),
+                intent,
                 time,
                 ops: r.ops.clone(),
                 todos: r.todos.clone(),

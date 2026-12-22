@@ -1056,7 +1056,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     source: if guide.is_some() { None } else { Some(source.clone()) },
                     guides: guide.iter().map(|g| (g.clone(), source.clone())).collect(),
                     author: ws.identity.clone(),
-                    intent: a.flag("intent").map(str::to_string).unwrap_or_else(|| format!("edit {file}")),
+                    intent: a.flag("intent").unwrap_or_default().to_string(),
                     base: a.flag("base").map(str::to_string),
                     lints: Some(lints.clone()),
                     assets: asset_files(&source, file),
@@ -1096,7 +1096,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let req = EditRequest {
                 renames: vec![(p(1).into(), p(2).into())],
                 author: ws.identity.clone(),
-                intent: a.flag("intent").map(str::to_string).unwrap_or_else(|| format!("rename {} to {}", p(1), p(2))),
+                intent: a.flag("intent").unwrap_or_default().to_string(),
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;
@@ -1104,11 +1104,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         "delete" => {
-            let names: Vec<String> = pos[1..].to_vec();
             let req = EditRequest {
-                deletes: names.clone(),
+                deletes: pos[1..].to_vec(),
                 author: ws.identity.clone(),
-                intent: a.flag("intent").map(str::to_string).unwrap_or_else(|| format!("delete {}", names.join(", "))),
+                intent: a.flag("intent").unwrap_or_default().to_string(),
                 ..Default::default()
             };
             let r = ws.envs.cb.edit(&branch, &req).await?;

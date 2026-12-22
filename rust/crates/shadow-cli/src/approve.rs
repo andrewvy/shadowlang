@@ -16,7 +16,6 @@ use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
-use shadow_runtime::router::ROUTER;
 use shadow_store::StoreError;
 use std::cell::RefCell;
 use std::io::IsTerminal;
@@ -339,7 +338,7 @@ pub fn reasons(all: &[String]) -> Vec<String> {
     let short = |r: &String| {
         let Some((what, items)) = r.split_once(": ") else { return r.clone() };
         let between = if items.contains("; ") { "; " } else { ", " };
-        let items: Vec<&str> = items.split(between).filter(|i| *i != ROUTER).collect();
+        let items: Vec<&str> = items.split(between).collect();
         let fits = |n: &usize| what.len() + items[..*n].iter().map(|i| i.len() + 2).sum::<usize>() <= WIDE;
         let n = (1..=items.len()).rev().find(fits).unwrap_or(1).min(items.len());
         let more = if n < items.len() { format!(" and {} more", items.len() - n) } else { String::new() };

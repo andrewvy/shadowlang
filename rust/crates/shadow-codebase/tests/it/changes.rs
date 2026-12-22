@@ -638,3 +638,60 @@ async fn an_edit_answers_every_change_that_left_the_name_as_it_is() {
     assert!(matches!(&r.ops[..], [PatchOp::Add { name, .. }] if name == "more"), "{:?}", r.ops);
     assert!(cb.held("main").await.unwrap().is_empty());
 }
+
+/// What the newest change of a branch is called.
+async fn title(cb: &mut Codebase, branch: &str) -> String {
+    cb.log(branch, 1).await.unwrap()[0].patch.intent.clone()
+}
+
+/// An edit without a message is called what it does. Its tests are named only when it has
+/// nothing else, and callers that only follow along never are.
+#[tokio::test]
+async fn an_edit_without_a_message_says_what_it_does() {
+    let mut cb = fresh().await;
+    let mut titles = vec![];
+    for src in [
+        "fn price(): Int { 1 }",
+        "fn total(): Int { price() * 2 }\nfn bill(): Int { total() }\ntest bill.adds { bill() == 2 }",
+        "fn price(): Int { 3 }\nfn fee(): Int { 5 }",
+        "test fee.is_five { fee() == 5 }",
+    ] {
+        edit(&mut cb, "main", src, "").await;
+        titles.push(title(&mut cb, "main").await);
+    }
+    assert_eq!(titles, ["Add price", "Add total and bill", "Add fee, change price", "Add fee.is_five"]);
+
+    let req =
+        EditRequest { renames: vec![("fee".into(), "surcharge".into())], deletes: vec!["fee.is_five".into()], author: "agent:a".into(), ..Default::default() };
+    cb.edit("main", &req).await.unwrap();
+    assert_eq!(title(&mut cb, "main").await, "Rename fee to surcharge");
+    // A message is kept as it was written.
+    edit(&mut cb, "main", "fn price(): Int { 4 }", "raise it").await;
+    assert_eq!(title(&mut cb, "main").await, "raise it");
+}
+
+/// So are a merge, a change picked from another branch, and one taken back.
+#[tokio::test]
+async fn a_merge_a_pick_and_a_back_out_name_the_change_they_are_about() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    for branch in ["one", "two"] {
+        cb.fork("main", branch).await.unwrap();
+    }
+    edit(&mut cb, "one", "fn f(): Int { 10 }", "Ten").await;
+    cb.merge("one", "main", "human:me").await.unwrap();
+    assert_eq!(title(&mut cb, "main").await, "Merge one: Ten");
+
+    edit(&mut cb, "two", "fn x(): Int { 1 }", "An x").await;
+    let y = edit(&mut cb, "two", "fn y(): Int { x() }", "A y").await;
+    edit(&mut cb, "two", "fn g(): Int { 20 }", "Twenty").await;
+    cb.fork("main", "three").await.unwrap();
+    cb.merge("two", "three", "human:me").await.unwrap();
+    assert_eq!(title(&mut cb, "three").await, "Merge two: An x and 2 more");
+
+    let y = change_of(&mut cb, &y).await;
+    cb.pick(&y, "main", "human:me").await.unwrap();
+    assert_eq!(title(&mut cb, "main").await, "Pick \"A y\" and 1 that it needs");
+    cb.back_out(&y, "main", false, "human:me").await.unwrap();
+    assert_eq!(title(&mut cb, "main").await, "Back out \"A y\"");
+}

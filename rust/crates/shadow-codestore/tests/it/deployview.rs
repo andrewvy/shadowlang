@@ -856,7 +856,7 @@ async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
     // dev serves code already: the rule vouches for it, and nothing changes until someone approves.
     let id = asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap();
     let v = says(&id).await;
-    assert_eq!((&v["by"], &v["summary"]), (&json!("human:ada"), &json!("Make dev strict")), "{v}");
+    assert_eq!((&v["by"], &v["summary"]), (&json!("human:ada"), &json!("Require approvals for dev")), "{v}");
     assert!(v["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().starts_with("It also approves what dev serves now")), "{v}");
     assert_eq!(asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap(), id, "it waits already");
     approve(&id).await;
@@ -864,7 +864,7 @@ async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
 
     // What isn't named stays.
     let id = asks(&ada, json!({ "env": "dev", "rule": { "approve": "widening", "writes": ["payments"] } })).await.unwrap();
-    assert_eq!(says(&id).await["summary"], json!("Change the rules of dev"));
+    assert_eq!(says(&id).await["summary"], json!("Change the approvals for dev"));
     approve(&id).await;
     approve(&asks(&ada, json!({ "env": "dev", "rule": { "rollback": "human" } })).await.unwrap()).await;
     assert_eq!(rule("dev").await, json!({ "approve": "widening", "writes": ["payments"], "min": 1, "rollback": "human" }));

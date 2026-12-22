@@ -1110,7 +1110,7 @@ impl Trust {
                 let env = text("env");
                 match e.get("rule").filter(|r| !r.is_null()).and_then(|r| serde_json::from_value::<EnvRule>(r.clone()).ok()) {
                     Some(r) => {
-                        out.push(if self.rule(&env).is_some() { format!("Change the rules of {env}") } else { format!("Make {env} strict") });
+                        out.push(if self.rule(&env).is_some() { format!("Change the approvals for {env}") } else { format!("Require approvals for {env}") });
                         out.push(if r.approve == "widening" {
                             format!("A change to {env} that widens effects, routes or grants, or what a route writes or sends, needs {}.", approvals(r.min))
                         } else {
@@ -1136,7 +1136,7 @@ impl Trust {
                         }
                     }
                     None => {
-                        out.push(format!("Make {env} relaxed"));
+                        out.push(format!("Stop requiring approvals for {env}"));
                         out.push(format!("Changes to {env} land without anyone approving them."));
                     }
                 }
@@ -1145,7 +1145,8 @@ impl Trust {
                 let b = text("branch");
                 match e.get("rule").filter(|r| !r.is_null()).and_then(|r| serde_json::from_value::<BranchRule>(r.clone()).ok()) {
                     Some(r) => {
-                        out.push(format!("Protect the branch {b}"));
+                        let does = if self.branch_rule(&b).is_some() { "Change the" } else { "Require" };
+                        out.push(format!("{does} approvals for the branch {b}"));
                         out.push(if r.when == "always" {
                             format!("Every change gets into {b} through a merge request with {}.", approvals(r.min))
                         } else {
@@ -1156,7 +1157,7 @@ impl Trust {
                         }
                     }
                     None => {
-                        out.push(format!("Stop protecting the branch {b}"));
+                        out.push(format!("Stop requiring approvals for the branch {b}"));
                         out.push(format!("Anyone who can write here, agents too, can move {b} without an approved request."));
                     }
                 }
