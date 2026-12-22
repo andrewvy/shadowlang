@@ -58,6 +58,12 @@ fn foreign_hint(w: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `w` is a word of other languages that has no meaning in code here. `from` can be a
+/// name: they have it only at the top of a file.
+fn foreign_in_code(w: &str) -> bool {
+    w != "from" && foreign_hint(w).is_some()
+}
+
 /// Words from other languages that have an exact Shadowlang replacement.
 fn foreign_word(w: &str) -> Option<&'static str> {
     Some(match w {
@@ -1308,7 +1314,7 @@ impl Parser {
         let mut result: Option<Box<SExpr>> = None;
         while !self.is_sym("}") {
             let t = self.p().clone();
-            if t.t == T::Ident && foreign_hint(&t.v).is_some() {
+            if t.t == T::Ident && foreign_in_code(&t.v) {
                 return self.foreign(&t);
             }
             if self.is_kw("let") {
@@ -1884,7 +1890,7 @@ impl Parser {
                 let body = self.expr(1)?;
                 return Ok(SExpr::new(SExprKind::Lam { params, body: Box::new(body) }, pos));
             }
-            if foreign_hint(&t.v).is_some() {
+            if foreign_in_code(&t.v) {
                 return self.foreign(&t);
             }
             // Record literal: TypeName { field: expr, ... }, or a qualified one: std.Pair { ... }

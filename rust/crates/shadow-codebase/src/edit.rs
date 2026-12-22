@@ -2410,6 +2410,8 @@ fn check_imports(cb: &Codebase, ns: &NsMap, decls: &[Decl], imports: &[Import]) 
                 parts = parts.help(vec![Help::msg(format!("did you mean `{n}`?"))]);
             } else if let Some(lib) = private {
                 parts = parts.help(vec![Help::msg(format!("`shadow lib show {}` lists what it exports", lib_alias_of(ns, &i.full, cb).unwrap_or(lib)))]);
+            } else if let Some(add) = shadow_lang::resolve::from_library(&i.full, cands.iter()) {
+                parts = parts.help(vec![add]);
             }
             return Err(Box::new(ShadowError::new("resolve", msg, Some(i.pos), Map::new(), parts)));
         }

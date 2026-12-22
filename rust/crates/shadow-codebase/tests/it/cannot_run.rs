@@ -244,3 +244,35 @@ async fn keys_are_text_or_bytes_and_reasons_are_written() {
     ])
     .await;
 }
+
+#[tokio::test]
+async fn an_unknown_name_may_be_a_librarys_that_is_not_there() {
+    let add = "if it is from the library shadowlang/db, add that first: `shadow lib add shadowlang/db`";
+    all_refused(&[
+        ("fn f(): Int { db.count(1) }", &["S0201", "unknown name `db.count`", add]),
+        ("fn f(q: db.Query<Int, One>): Int { 1 }", &["S0202", "unknown type `db.Query`", add]),
+        ("use db.{from}\nfn f(): Int { from(1) }", &["S0911", "cannot import `db.from`", add]),
+        // A name of the language is close too.
+        ("fn f(k: Text): Option<Text> / {Db} { db.get(k) }", &["S0201", "`Db.get`", add]),
+    ])
+    .await;
+
+    // `cache` is no library, and `db` has names of this codebase.
+    let mut cb = codebase().await;
+    edit(&mut cb, "fn db.open(): Int { 1 }").await.unwrap();
+    for src in ["fn f(): Int { cache.lookup(1) }", "fn f(): Int { db.somethingElse(1) }"] {
+        let e = edit(&mut cb, src).await.unwrap_err();
+        assert!(e.contains("S0201") && !e.contains("lib add"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_type_is_unknown_with_type_arguments_too() {
+    all_refused(&[
+        ("fn f(xs: Lis<Int>): Int { 1 }", &["S0202", "unknown type `Lis`", "a type with a similar name exists: `List`"]),
+        ("fn f(x: Nothing<Text, Int>): Int { 1 }", &["S0202", "unknown type `Nothing`", "`type Nothing<a, b> = { field: Text }`"]),
+        ("fn f(x: Int<Int>): Int { 1 }", &["S0302", "`Int` takes 0 type arguments, found 1"]),
+        ("fn f(x: One<Int>): Int { 1 }", &["S0302", "`One` takes 0 type arguments, found 1"]),
+    ])
+    .await;
+}

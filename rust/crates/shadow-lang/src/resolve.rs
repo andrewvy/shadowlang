@@ -168,6 +168,36 @@ fn foreign_value(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// The libraries of the Shadowlang project that are released, by the name `shadow lib add` gives them.
+const LIBRARIES: [&str; 17] = [
+    "accounts",
+    "ai",
+    "anthropic",
+    "assets",
+    "css",
+    "db",
+    "email",
+    "format",
+    "highlight",
+    "markdown",
+    "parts",
+    "passkeys",
+    "postmark",
+    "resend",
+    "stripe",
+    "tzdata",
+    "ui",
+];
+
+/// How to get `db.where`, where `here` has no name that starts with `db.`.
+pub fn from_library<'n>(name: &str, mut here: impl Iterator<Item = &'n String>) -> Option<Help> {
+    let (alias, _) = name.split_once('.')?;
+    if !LIBRARIES.contains(&alias) || here.any(|n| n.split('.').next() == Some(alias)) {
+        return None;
+    }
+    Some(Help::msg(format!("if it is from the library shadowlang/{alias}, add that first: `shadow lib add shadowlang/{alias}`")))
+}
+
 fn edit_distance(a: &[u16], b: &[u16]) -> usize {
     let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for (i, row) in d.iter_mut().enumerate() {
@@ -493,27 +523,31 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
                 .note("lowercase type names are type parameters; declare them after the function name, as in `fn first<a>(xs: List<a>): Option<a>`"),
         ));
     }
-    arity(0)?;
     let s = close;
+    // Of `Nope<Text>`, only `Nope` is unknown.
+    let span = if args.is_empty() { st_span(st) } else { Span::new(pos, Pos::new(pos.line, pos.col + jlen(name))) };
+    let library = from_library(name, ctx.all_names().iter());
+    let mut help = if !s.is_empty() {
+        let edit = Edit { span, text: s[0].clone() };
+        vec![Help::fix(format!("a type with a similar name exists: `{}`", s[0]), vec![edit], Applicability::Maybe)]
+    } else if library.is_some() {
+        vec![]
+    } else {
+        let params: Vec<String> = ('a'..='z').take(args.len()).map(String::from).collect();
+        let params = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+        vec![Help::msg(format!("declare it in the same patch: `type {name}{params} = {{ field: Text }}`"))]
+    };
+    help.extend(library);
     Err(err(
         "resolve",
         format!("unknown type `{name}`"),
         Some(pos),
         detail(&[("name", json!(name)), ("suggestions", json!(s))]),
-        DiagParts::default()
-            .id("S0202")
-            .span(st_span(st))
-            .label("not found on this branch")
-            .help(if !s.is_empty() {
-                vec![Help::fix(
-                    format!("a type with a similar name exists: `{}`", s[0]),
-                    vec![Edit { span: st_span(st), text: s[0].clone() }],
-                    Applicability::Maybe,
-                )]
-            } else {
-                vec![Help::msg(format!("declare it in the same patch: `type {name} = {{ field: Text }}`"))]
-            })
-            .notes(if s.len() > 1 { vec![format!("other close matches: {}", s[1..].join(", "))] } else { vec![] }),
+        DiagParts::default().id("S0202").span(span).label("not found on this branch").help(help).notes(if s.len() > 1 {
+            vec![format!("other close matches: {}", s[1..].join(", "))]
+        } else {
+            vec![]
+        }),
     ))
 }
 
@@ -1701,6 +1735,7 @@ impl<'a> Resolver<'a> {
             let cands = dedup_keep_order(cands);
             let s = suggest(&name, &cands);
             let span = whole.unwrap_or(Span::new(pos, Pos::new(pos.line, pos.col + jlen(&name))));
+            let library = from_library(&name, cands.iter());
             let help = if let Some((use_, why)) = foreign_value(&name) {
                 if use_.is_empty() {
                     vec![Help::msg(why)]
@@ -1716,11 +1751,14 @@ impl<'a> Resolver<'a> {
                     "a definition"
                 };
                 vec![Help::fix(format!("{what} with a similar name exists: `{}`", s[0]), vec![Edit { span, text: s[0].clone() }], Applicability::Maybe)]
+            } else if library.is_some() {
+                vec![]
             } else {
                 vec![Help::msg("define it in the same patch, or find it by type with `shadow find \": Text -> Int\"`")]
             };
-            // `page` when a library mounts `ui.page`: write it in full, or import it.
             let mut help = help;
+            help.extend(library);
+            // `page` when a library mounts `ui.page`: write it in full, or import it.
             let tail = format!(".{name}");
             let mut fulls: Vec<&String> = cands.iter().filter(|c| c.ends_with(&tail) && !scope.contains(c)).collect();
             fulls.sort_by_key(|c| c.len());
