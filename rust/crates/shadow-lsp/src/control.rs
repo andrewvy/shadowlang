@@ -124,7 +124,7 @@ async fn pending_result(ws: &LspWorkspace, e: &ShadowError) -> Value {
     }
     out.insert("link".into(), json!(link));
     out.insert("message".into(), json!(e.message()));
-    out.insert("command".into(), json!(format!("shadow approve {request} --env {env}")));
+    out.insert("command".into(), json!(format!("shadow approve {request}")));
     Value::Object(out)
 }
 
@@ -371,7 +371,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
                 "matches": review.matches,
                 "request": to_v(&review.request),
                 "link": link,
-                "command": format!("shadow approve {id} --env {env}"),
+                "command": format!("shadow approve {id}"),
             }))
         }
 

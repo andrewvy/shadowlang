@@ -169,7 +169,7 @@ async fn json_rpc_framing() {
     let list = handle_line(ws, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).await.unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, tools().iter().map(|t| t.name).collect::<Vec<_>>());
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 17);
     let keys: Vec<&String> = list["result"]["tools"][0].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["name", "description", "inputSchema"]);
     assert_eq!(

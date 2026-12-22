@@ -168,7 +168,7 @@ fn setup(work: &Path) {
 
 /// Run steps in order. "{req}" in an argument is the request id the last pending answer named.
 fn run_steps(work: &Path, bin: &[String], steps: &[Vec<&str>], env: &[(&str, String)]) -> Vec<Step> {
-    let req_re = Regex::new(r"shadow approve (\S+) --env").unwrap();
+    let req_re = Regex::new(r"shadow approve (req_\w+)").unwrap();
     let mut req = String::new();
     let mut out = vec![];
     for args in steps {

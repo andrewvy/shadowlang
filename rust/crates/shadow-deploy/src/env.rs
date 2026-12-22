@@ -587,7 +587,7 @@ fn answered_through(ret: &Type, found: &[(&'static str, &RespondImpl)], encode: 
     Ok(out)
 }
 
-async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
+pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
     let Some(o) = cb.store.get(key).await.map_err(store_err)? else { return Ok(None) };
     let v = nested::from_str(&o.body).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))?;
     Ok(Some((v, o.etag)))
@@ -2528,31 +2528,6 @@ impl Environments {
     pub async fn pending(&self, env: &str, id: &str) -> Result<Option<PendingRequest>> {
         let stored = get_json::<Value>(&self.cb, &format!("pending/{env}/{id}")).await?;
         stored.map(|(r, _)| known_request(r)).transpose()
-    }
-
-    /// The requests that wait: not the ones someone rejected.
-    pub async fn pending_requests(&self, env: Option<&str>) -> Result<Vec<PendingRequest>> {
-        let said = comments::overview(self.store().as_ref(), true).await?;
-        let prefix = match env {
-            Some(e) => format!("pending/{e}/"),
-            None => "pending/".into(),
-        };
-        let mut out = vec![];
-        for k in self.store().list(&prefix).await.map_err(store_err)? {
-            let Ok(Some((stored, _))) = get_json::<Value>(&self.cb, &k).await else { continue };
-            let r = match known_request(stored) {
-                Ok(r) => r,
-                Err(e) if e.code == "newer" => return Err(e),
-                Err(_) => continue,
-            };
-            let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
-            let rejected = said.get(&format!("{}/{}", r.env, r.id)).is_some_and(|s| s.rejected.is_some());
-            // requests for an older state can never be used
-            if !rejected && cur.is_some_and(|(c, _)| record_hash_is(&r.prev, &c)) {
-                out.push(r);
-            }
-        }
-        Ok(out)
     }
 
     pub async fn approvals_for(&self, env: &str, id: &str) -> Result<Vec<Approval>> {

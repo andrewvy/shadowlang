@@ -1028,6 +1028,7 @@ shadow request --about
 shadow request --all
 shadow request --by
 shadow request --description
+shadow request --env
 shadow request --into
 shadow request --key
 shadow request --state
@@ -1045,6 +1046,7 @@ shadow request reopen
 shadow request revise
 shadow request show
 shadow requests
+shadow requests --env
 shadow rollback
 shadow rollback --data
 shadow rollback --db

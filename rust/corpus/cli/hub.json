@@ -46,22 +46,22 @@
   },
   {
     "code": 3,
-    "stdout": "prod needs 1 human approval for this change (grants widen: +Email). Request req_31f3331921319efa is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_31f3331921319efa#k=33Qh2xxdfVslH5HTQWhMyokyQNKtbEz6\nor with a security key:\n  shadow approve req_31f3331921319efa --env prod\nOnce it is approved: shadow env finish prod req_31f3331921319efa\n",
+    "stdout": "prod needs 1 human approval for this change (grants widen: +Email). Request req_31f3331921319efa is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_31f3331921319efa#k=33Qh2xxdfVslH5HTQWhMyokyQNKtbEz6\nor with a security key:\n  shadow approve req_31f3331921319efa\nOnce it is approved: shadow env finish prod req_31f3331921319efa\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1\n    grants widen: +Email\n",
+    "stdout": "req_31f3331921319efa  Let prod use Email\n    by agent:bot: needs 1 approval\n    grants widen: +Email\n\nread one: shadow request show <id>   approve one: shadow approve <id>\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: shadow env finish prod req_31f3331921319efa\n",
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: shadow env finish prod req_31f3331921319efa\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "req_31f3331921319efa  configure prod  #7390cde14a -> #7390cde14a  by agent:bot  needs 1, approved by human:morgan\n    grants widen: +Email\n",
+    "stdout": "req_31f3331921319efa  Let prod use Email\n    by agent:bot: approved by human:morgan\n    grants widen: +Email\n    go on: shadow env finish prod req_31f3331921319efa\n\nread one: shadow request show <id>   approve one: shadow approve <id>\n",
     "stderr": ""
   },
   {
@@ -76,7 +76,7 @@
   },
   {
     "code": 3,
-    "stdout": "prod needs 1 human approval for this change (effects widen: POST /users/:id +{Email}). Request req_fc91b90de09dbb92 is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_fc91b90de09dbb92#k=M7zWzmIUNOwHpnVxBaj9mmEtwAZWxgLR\nor with a security key:\n  shadow approve req_fc91b90de09dbb92 --env prod\nOnce it is approved: shadow env finish prod req_fc91b90de09dbb92\n",
+    "stdout": "prod needs 1 human approval for this change (effects widen: POST /users/:id +{Email}). Request req_fc91b90de09dbb92 is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_fc91b90de09dbb92#k=M7zWzmIUNOwHpnVxBaj9mmEtwAZWxgLR\nor with a security key:\n  shadow approve req_fc91b90de09dbb92\nOnce it is approved: shadow env finish prod req_fc91b90de09dbb92\n",
     "stderr": ""
   },
   {

@@ -544,9 +544,9 @@ async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Opt
     Ok((now != lacking(cb, &r.target, &last.heads).await?).then_some(now))
 }
 
-/// Open a request to merge `o.source` into `o.target`.
+/// Open a request to merge `o.source` into `o.target`. Without a title it has the message of the
+/// only change it brings.
 pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Option<&str>) -> Result<Request> {
-    let title = check_title(&o.title)?;
     if o.description.chars().count() > MAX_TEXT {
         return Err(err("usage", format!("a description is at most {MAX_TEXT} characters")));
     }
@@ -563,6 +563,14 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     if heads.is_empty() {
         return Err(nothing_new(&o.source, &o.target));
     }
+    let before = offered_before(cb.store.as_ref(), o, &heads).await?;
+    if let Some(e) = before {
+        return Err(e);
+    }
+    let title = match o.title.trim() {
+        "" => title_from(&o.source, &cb.incoming(&o.target, &heads).await?)?,
+        t => check_title(t)?,
+    };
     let n = next_number(cb.store.as_ref()).await?;
     let at = iso_now();
     let r = Request {
@@ -590,8 +598,51 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     Ok(r)
 }
 
+/// Why these changes can't be offered once more: a request offers the branch already, or a person
+/// rejected exactly this. Looks at the newest requests alone.
+async fn offered_before(store: &dyn ObjectStore, o: &Opening, heads: &[String]) -> Result<Option<crate::Error>> {
+    let mut ns: Vec<u64> = store.list("requests/").await.map_err(store_err)?.iter().filter_map(|k| number_of_key(k)).collect();
+    ns.sort_unstable_by(|a, b| b.cmp(a));
+    ns.truncate(PARALLEL_READS);
+    for r in join_all(ns.iter().map(|n| get(store, *n))).await {
+        let Some((r, _)) = r? else { continue };
+        if r.source != o.source || r.target != o.target {
+            continue;
+        }
+        let same = r.revisions.last().is_some_and(|l| l.heads == heads);
+        if r.state == "open" {
+            let next = if same { "offers all that it has".into() } else { format!("shadow request revise {} offers what it has now", r.n) };
+            return Ok(Some(err("usage", format!("'{}' is offered for {} already, as request #{}: {next}", r.source, r.target, r.n))));
+        }
+        if let Some(by) = rejected_by_person(&r).filter(|_| same) {
+            let why = comments::rejection(store, &About::Request(r.n)).await?.map(|c| comments::why(&c)).unwrap_or_default();
+            return Ok(Some(comments::rejected(&About::Request(r.n), by, &why)));
+        }
+    }
+    Ok(None)
+}
+
+/// What the only change says that it does. Of several someone has to say what they are for.
+fn title_from(source: &str, changes: &[Change]) -> Result<String> {
+    let first_line = |c: &Change| begin(c.intent.lines().next().unwrap_or_default().trim(), MAX_TITLE);
+    if let [one] = changes {
+        return check_title(&first_line(one));
+    }
+    let some: Vec<String> = changes.iter().rev().take(5).map(|c| format!("\n  {}", first_line(c))).collect();
+    let more = if changes.len() > some.len() { format!("\n  and {} more", changes.len() - some.len()) } else { String::new() };
+    Err(err("usage", format!("a request needs a title that says what the {} changes on '{source}' are for:{}{more}", changes.len(), some.concat())))
+}
+
 fn nothing_new(source: &str, target: &str) -> crate::Error {
     err("usage", format!("'{target}' already has every change on '{source}'"))
+}
+
+/// Whether its last revision offers everything that its branch has for the target.
+pub async fn offers_all(cb: &mut Codebase, r: &Request) -> Result<bool> {
+    match cb.get_branch(&r.source).await? {
+        Some((source, _)) => Ok(newer(cb, r, &source).await?.is_none()),
+        None => Ok(true),
+    }
 }
 
 /// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
@@ -599,8 +650,8 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     check_open(&r)?;
     let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
-    let offers_all = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
-    let heads = newer(cb, &r, &source).await?.ok_or_else(|| offers_all(&r))?;
+    let nothing_more = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
+    let heads = newer(cb, &r, &source).await?.ok_or_else(|| nothing_more(&r))?;
     if heads.is_empty() {
         return Err(nothing_new(&r.source, &r.target));
     }
@@ -608,7 +659,7 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     update(cb.store.as_ref(), n, &move |r: &mut Request| {
         check_open(r)?;
         if r.revisions.last().is_some_and(|l| l.heads == next.heads) {
-            return Err(offers_all(r));
+            return Err(nothing_more(r));
         }
         r.revisions.push(next.clone());
         // A mark was for what people saw.
@@ -798,6 +849,28 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     Ok((req, res))
 }
 
+/// Merge request `n` wherever the store is, and what came of it. A Hub checks the approvals and
+/// moves the branch itself: an agent signed in as the person whose computer it is on says who it is.
+pub async fn land(envs: &mut crate::env::Environments, n: u64, who: &str) -> Result<(Request, Value)> {
+    let done = match envs.remote() {
+        Some(hub) => hub.call(&format!("/v1/requests/{n}/merge"), json!({ "as": who })).await,
+        None => {
+            let trust = envs.trust().await?;
+            merge(&mut envs.cb, trust.as_deref(), n, who).await.map(|(r, e)| json!({ "request": r, "merge": e }))
+        }
+    };
+    let v = match done {
+        Ok(v) => v,
+        // Whoever approved it may have merged it as well.
+        Err(e) => match get(envs.cb.store.as_ref(), n).await? {
+            Some((r, _)) if r.state == "merged" => json!({ "request": r, "note": e.message() }),
+            _ => return Err(e),
+        },
+    };
+    let r = serde_json::from_value(v["request"].clone()).map_err(|e| err("store", format!("the Hub's answer is unreadable: {e}")))?;
+    Ok((r, v))
+}
+
 /// What a person reads before approving a merge request: who brings what, from where, into
 /// where, and every name it writes.
 pub fn review_text(v: &View) -> String {
@@ -887,7 +960,7 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
     }
     let what = if a.when == "always" { "every change" } else { "an agent's changes" };
     let approval = if a.needed == 1 { "a person's approval".to_string() } else { format!("the approval of {} people ({have} so far)", a.needed) };
-    format!("{} takes {what} with {approval}: shadow request approve {}", r.target, r.n)
+    format!("{} takes {what} with {approval}", r.target)
 }
 
 /// Everything a request's page shows, with the first MAX_NAMES names' whole sources.

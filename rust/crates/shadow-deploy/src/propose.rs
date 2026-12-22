@@ -98,7 +98,7 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
         return Ok(Landed {
             landed: false,
             id: id.clone(),
-            message: format!("{msg}. Saved as pending trust change {id}; another enrolled human signs it with: shadow trust sign {id}"),
+            message: format!("{msg}. Saved as pending trust change {id}; another enrolled human signs it with: shadow approve {id}"),
             link: None,
         });
     }

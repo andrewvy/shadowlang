@@ -296,6 +296,30 @@ async fn a_name_changed_two_ways_blocks_the_merge_until_it_is_settled() {
 }
 
 #[tokio::test]
+async fn a_request_without_a_title_says_what_its_only_change_does() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base", "human:ada").await;
+    cb.fork("main", "b").await.unwrap();
+    edit(&mut cb, "b", "fn f(): Int { 10 }", "Make f ten", "agent:claude").await;
+    let r = requests::open(&mut cb, &opening("b", "  "), "agent:claude", None).await.unwrap();
+    assert_eq!(r.title, "Make f ten");
+
+    // A branch is offered once. What a person rejected isn't offered again as it was.
+    let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();
+    assert_eq!(e.message(), "'b' is offered for main already, as request #1: offers all that it has");
+    requests::reject(cb.store.as_ref(), 1, say("human:ada", "Nine is enough")).await.unwrap();
+    let e = requests::open(&mut cb, &opening("b", "Once more"), "agent:claude", None).await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.message()), ("rejected", "human:ada rejected request #1: Nine is enough".to_string()));
+
+    // Several changes need a title of their own, and the refusal says what they are.
+    edit(&mut cb, "b", "fn g(): Int { 20 }", "Make g twenty", "agent:claude").await;
+    let e = requests::open(&mut cb, &opening("b", ""), "agent:claude", None).await.unwrap_err();
+    assert_eq!(e.message(), "a request needs a title that says what the 2 changes on 'b' are for:\n  Make g twenty\n  Make f ten");
+    assert_eq!(requests::list(cb.store.as_ref(), None).await.unwrap().len(), 1, "it wasn't opened");
+    requests::open(&mut cb, &opening("b", "Larger numbers"), "agent:claude", None).await.unwrap();
+}
+
+#[tokio::test]
 async fn closing_and_reopening_and_what_a_request_refuses() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base", "human:ada").await;
@@ -309,7 +333,6 @@ async fn closing_and_reopening_and_what_a_request_refuses() {
             .is_err()
     );
     edit(&mut cb, "same", "fn f(): Int { 10 }", "ten", "human:ada").await;
-    assert!(requests::open(&mut cb, &opening("same", "  "), "human:ada", None).await.is_err(), "a title is needed");
     requests::open(&mut cb, &opening("same", "Ten"), "human:ada", None).await.unwrap();
     let r = requests::close(cb.store.as_ref(), 1, "human:ada").await.unwrap();
     assert_eq!(r.state, "closed");
@@ -509,7 +532,8 @@ async fn main_takes_an_agents_changes_only_once_a_person_approves_what_was_offer
     let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
     let a = v.approval.clone().expect("main's rule asks for an approval");
     assert_eq!((a.needed, a.covered, a.approved_by.len()), (1, false, 0));
-    assert!(!v.mergeable && v.blocked.as_deref().is_some_and(|b| b.contains("shadow request approve 1")), "{:?}", v.blocked);
+    assert!(!v.mergeable);
+    assert_eq!(v.blocked.as_deref(), Some("main takes an agent's changes with a person's approval"));
     let e = requests::merge(&mut cb, Some(&trust), 1, "human:ada").await.unwrap_err();
     assert_eq!(e.code, "pending");
 

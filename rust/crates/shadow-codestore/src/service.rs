@@ -1422,7 +1422,7 @@ impl ProjectService {
                         if humans.is_empty() {
                             return Ok(Some(json_res(
                                 200,
-                                &json!({ "done": false, "pending": id, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow trust sign {id}") }),
+                                &json!({ "done": false, "pending": id, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow approve {id}") }),
                             )));
                         }
                         let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry }));
@@ -1501,7 +1501,7 @@ impl ProjectService {
                         "needs": needs,
                         "request": get_options(&self.rp_id(), &challenge, &creds),
                         "canPasskey": !creds.is_empty(),
-                        "cli": format!("shadow trust sign {id}"),
+                        "cli": format!("shadow approve {id}"),
                     }),
                 )));
             }
@@ -1568,7 +1568,7 @@ impl ProjectService {
                     let more = (needs - now_signed.len() as i64).max(0);
                     let message = if more > 0 {
                         format!(
-                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow trust sign {signs}",
+                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow approve {signs}",
                             if more == 1 { "" } else { "s" }
                         )
                     } else {
@@ -1652,7 +1652,7 @@ impl ProjectService {
                 let challenge = self.issue(payload, NS_APPROVE, json!({ "env": env, "id": id }));
                 return Ok(Some(json_res(
                     200,
-                    &json!({ "screen": format_review(&review), "matches": review.matches, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow approve {id} --env {env}") }),
+                    &json!({ "screen": format_review(&review), "matches": review.matches, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow approve {id}") }),
                 )));
             }
             let a: Assertion = serde_json::from_value(b["assertion"].clone()).map_err(|e| err("usage", format!("bad assertion: {e}")))?;

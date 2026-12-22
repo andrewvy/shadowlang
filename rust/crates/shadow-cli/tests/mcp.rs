@@ -404,7 +404,10 @@ fn same_replies_as_the_reference() {
     assert!(text.contains(" needs their approval at http://localhost:"), "{text}");
     assert!(!Regex::new(r"approve-as|--as human").unwrap().is_match(text), "{text}");
     let listed: Value = serde_json::from_str(&rs2[2]).unwrap();
-    assert!(listed.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains(" promote prod by agent:t: needs 1 ("), "{listed}");
+    assert!(
+        listed.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("  Promote prod: bye\n    by agent:t: needs 1 approval\n"),
+        "{listed}"
+    );
 }
 
 /// A Hub, serving a workspace's own store. Killed on drop.
