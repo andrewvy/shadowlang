@@ -15,7 +15,7 @@ use crate::prefixed::PrefixedStore;
 use crate::releaseview::RegistryOf;
 use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, full, json_res, page};
 use bytes::Bytes;
-use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::future::{BoxFuture, FutureExt, Shared, join_all};
 use http_body_util::BodyExt;
 use hyper::body::Frame;
 use hyper::{Request, Response, StatusCode};
@@ -30,7 +30,7 @@ use shadow_store::{DirStore, ObjectStore};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -353,21 +353,69 @@ pub struct HubOptions {
     /// This machine's name in leases, which fly-replay routes to. Default: FLY_MACHINE_ID, else random.
     pub machine_id: Option<String>,
     pub poll_ms: Option<u64>,
-    /// Stop serving a project after this long without requests (default 10 minutes).
+    /// Stop serving a project that no request has used for this long (default 10 minutes).
     pub idle_ms: Option<i64>,
+    /// How many projects may stay loaded. Past that, those that no request uses are stopped, the
+    /// one used longest ago first (default: one for each 8 MiB of the machine's memory).
+    pub max_loaded: Option<usize>,
     pub log: Option<Log>,
+}
+
+/// The memory to reckon with for each project that stays loaded. A small one takes less than 1 MiB,
+/// one with thousands of definitions 10 to 20.
+const LOADED_BYTES: u64 = 8 << 20;
+
+/// How many projects stay loaded on a machine that doesn't say how much memory it has.
+const LOADED: usize = 1024;
+
+/// How much memory this machine has, or its container may use, where the system says (Linux).
+fn machine_memory() -> Option<u64> {
+    let read = |f: &str| std::fs::read_to_string(f).ok();
+    let kib = read("/proc/meminfo")?.lines().find_map(|l| l.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())?;
+    let limit = read("/sys/fs/cgroup/memory.max").or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"));
+    let limit = limit.and_then(|l| l.trim().parse::<u64>().ok()).unwrap_or(u64::MAX);
+    Some(limit.min(kib << 10))
 }
 
 /// One project or registry served on this machine while it holds its lease.
 struct Running {
+    sid: String,
     sig: String,
     dir: PathBuf,
     files_key: String,
     last_used: AtomicI64,
+    /// How many requests use it ([InUse]).
+    users: AtomicUsize,
     svc: Shared<BoxFuture<'static, Result<Arc<ProjectService>, ShadowError>>>,
     state: tokio::sync::Mutex<FilesState>,
-    started: OnceLock<Arc<ProjectService>>,
-    timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Set once it is stopping; ready when it has stopped.
+    stopped: OnceLock<Shared<BoxFuture<'static, ()>>>,
+}
+
+impl Running {
+    fn used(&self) {
+        self.last_used.store(now_ms(), Ordering::SeqCst);
+    }
+}
+
+/// A project that a request uses, until its answer is sent: a watch stream's is for as long as
+/// somebody listens. It isn't stopped meanwhile to make room for others.
+struct InUse(Arc<Running>);
+
+impl InUse {
+    /// Called under the lock of [Hub::running], as is the question whether a project has users.
+    fn new(r: &Arc<Running>) -> InUse {
+        r.users.fetch_add(1, Ordering::SeqCst);
+        r.used();
+        InUse(r.clone())
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0.used();
+        self.0.users.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -375,10 +423,12 @@ struct FilesState {
     etag: String,
     last: String,
     setup_token: Option<String>,
+    /// It has stopped: the folder is for whoever starts next, who may be writing in it.
+    closed: bool,
 }
 
 enum Route {
-    Svc(Arc<ProjectService>),
+    Svc(Arc<ProjectService>, InUse),
     Replay(String),
     /// No machine serves it right now, and another is about to: the client asks again.
     Moving,
@@ -393,7 +443,9 @@ pub struct Hub {
     multi: bool,
     pub machine_id: String,
     public_url: Arc<Mutex<String>>,
+    /// What is stopping stays here until it has stopped.
     running: Mutex<HashMap<String, Arc<Running>>>,
+    max_loaded: usize,
     /// Set, under `running`'s lock, once this machine is stopping: nothing starts here again.
     closing: AtomicBool,
     lease_cache: Mutex<HashMap<String, (Option<String>, i64)>>,
@@ -770,6 +822,7 @@ async fn open_hub(o: &HubOptions) -> R<(Arc<Hub>, Arc<Control>, Log)> {
         machine_id: machine_id.clone(),
         public_url: public_url.clone(),
         running: Mutex::new(HashMap::new()),
+        max_loaded: o.max_loaded.unwrap_or_else(|| machine_memory().map_or(LOADED, |m| (m / LOADED_BYTES) as usize)),
         closing: AtomicBool::new(false),
         lease_cache: Mutex::new(HashMap::new()),
         meter,
@@ -828,8 +881,7 @@ impl Hub {
     fn start_timers(self: &Arc<Self>) {
         let mut timers = self.timers.lock().unwrap();
         // Projects nobody has asked for in a while are let go, so their leases are free for whichever machine is asked next.
-        let idle = self.o.idle_ms.unwrap_or(600_000);
-        let every = (idle / 4).clamp(1_000, 30_000) as u64;
+        let every = (self.idle_ms() / 4).clamp(1_000, 30_000) as u64;
         let me = Arc::downgrade(self);
         timers.push(tokio::spawn(async move {
             let mut t = tokio::time::interval(Duration::from_millis(every));
@@ -837,12 +889,7 @@ impl Hub {
             loop {
                 t.tick().await;
                 let Some(h) = me.upgrade() else { break };
-                let cutoff = now_ms() - idle;
-                let idle_ones: Vec<String> =
-                    h.running.lock().unwrap().iter().filter(|(_, r)| r.last_used.load(Ordering::SeqCst) < cutoff).map(|(k, _)| k.clone()).collect();
-                for sid in idle_ones {
-                    h.stop_running(&sid).await;
-                }
+                h.make_room();
             }
         }));
         let me = Arc::downgrade(self);
@@ -860,7 +907,7 @@ impl Hub {
         }));
     }
 
-    async fn close(&self) {
+    async fn close(self: &Arc<Self>) {
         for t in self.timers.lock().unwrap().drain(..) {
             t.abort();
         }
@@ -869,14 +916,12 @@ impl Hub {
         }
         // A request still open here must not start a store again once it has stopped: that would take
         // its lease back, and no other machine could serve it until the lease ran out.
-        let sids: Vec<String> = {
+        let all: Vec<_> = {
             let map = self.running.lock().unwrap();
             self.closing.store(true, Ordering::SeqCst);
-            map.keys().cloned().collect()
+            map.values().map(|r| self.stop(r)).collect()
         };
-        for sid in sids {
-            self.stop_running(&sid).await;
-        }
+        join_all(all).await;
         self.ctl.stop();
     }
 
@@ -931,57 +976,65 @@ impl Hub {
         .boxed()
         .shared();
         let r = Arc::new(Running {
+            sid: sid.to_string(),
             sig,
             dir,
             files_key,
             last_used: AtomicI64::new(now_ms()),
+            users: AtomicUsize::new(0),
             svc: svc.clone(),
             state: tokio::sync::Mutex::new(FilesState::default()),
-            started: OnceLock::new(),
-            timer: Mutex::new(None),
+            stopped: OnceLock::new(),
         });
         let _ = cell.set(r.clone());
         // Once started: write this machine's changes back every 2 s, only while it serves the project.
         let me = Arc::downgrade(self);
         let rw: Weak<Running> = Arc::downgrade(&r);
-        let sid = sid.to_string();
-        let t = tokio::spawn(async move {
-            let Ok(s) = svc.await else { return };
-            let Some(r) = rw.upgrade() else { return };
-            let _ = r.started.set(s);
-            drop(r);
+        tokio::spawn(async move {
+            let mut serves = svc.await.is_ok();
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             tick.tick().await;
-            loop {
+            while serves {
                 tick.tick().await;
-                let (Some(h), Some(r)) = (me.upgrade(), rw.upgrade()) else { break };
-                match h.push(&sid, &r, false).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let current = h.running.lock().unwrap().get(&sid).is_some_and(|x| Arc::ptr_eq(x, &r));
-                        if current {
-                            let h2 = h.clone();
-                            let sid2 = sid.clone();
-                            tokio::spawn(async move { h2.stop_running(&sid2).await });
-                        }
-                        break;
-                    }
-                    Err(e) => (h.log)(&format!("{sid}: could not save its files: {}", e.message())),
-                }
+                let (Some(h), Some(r)) = (me.upgrade(), rw.upgrade()) else { return };
+                serves = h.save(&r).await;
+            }
+            if let (Some(h), Some(r)) = (me.upgrade(), rw.upgrade()) {
+                h.stop(&r).await;
             }
         });
-        *r.timer.lock().unwrap() = Some(t);
         r
+    }
+
+    /// The service of a project once it has started. One that can't start is gone by the time this
+    /// answers, and the next request tries again.
+    async fn started(self: &Arc<Self>, r: &Arc<Running>) -> R<Arc<ProjectService>> {
+        let svc = r.svc.clone().await;
+        if svc.is_err() {
+            self.stop(r).await;
+        }
+        Ok(svc?)
+    }
+
+    /// [Hub::push] what has changed. Whether this machine still serves the project.
+    async fn save(&self, r: &Running) -> bool {
+        self.push(r, false).await.unwrap_or_else(|e| {
+            (self.log)(&format!("{}: could not save its files: {}", r.sid, e.message()));
+            true
+        })
     }
 
     /// Write this machine's changes back, only while it serves the project. A failed
     /// compare-and-swap means another machine took it over.
-    async fn push(&self, sid: &str, r: &Running, force: bool) -> R<bool> {
-        let Some(svc) = r.started.get() else { return Ok(false) };
+    async fn push(&self, r: &Running, force: bool) -> R<bool> {
+        let svc = r.svc.clone().await?;
         if self.multi && !svc.leader() {
             return Ok(false);
         }
         let mut st = r.state.lock().await;
+        if st.closed {
+            return Ok(false);
+        }
         let now = read_tree(&r.dir);
         let snap = snapshot(&now);
         if snap == st.last && !force {
@@ -994,7 +1047,7 @@ impl Hub {
         let body = serde_json::to_string(&sealed_files(&self.ctl, &r.files_key, &all)?).unwrap_or_default();
         let tag = self.ctl.store.put_if_match(&r.files_key, &body, Some(&st.etag)).await.map_err(store_fail)?;
         let Some(tag) = tag else {
-            (self.log)(&format!("{sid}: another machine has taken this over"));
+            (self.log)(&format!("{}: another machine has taken this over", r.sid));
             return Ok(false);
         };
         st.etag = tag;
@@ -1002,15 +1055,60 @@ impl Hub {
         Ok(true)
     }
 
-    async fn stop_running(&self, sid: &str) {
-        let Some(r) = self.running.lock().unwrap().remove(sid) else { return };
-        if let Some(t) = r.timer.lock().unwrap().take() {
-            t.abort();
+    /// Stop serving a project: write its files back and give its lease up. Ready when that is done;
+    /// it goes on whether or not somebody waits, and only once however many ask.
+    fn stop(self: &Arc<Self>, r: &Arc<Running>) -> Shared<BoxFuture<'static, ()>> {
+        let start = || {
+            let (h, r) = (self.clone(), r.clone());
+            let stopping = tokio::spawn({
+                let (h, r) = (h.clone(), r.clone());
+                async move {
+                    // One that is starting still takes its lease.
+                    let Ok(svc) = r.svc.clone().await else { return };
+                    h.save(&r).await;
+                    r.state.lock().await.closed = true;
+                    svc.close().await;
+                }
+            });
+            let stopped = async move {
+                // However that ended, the project can start again.
+                let _ = stopping.await;
+                h.running.lock().unwrap().remove(&r.sid);
+            };
+            let stopped = stopped.boxed().shared();
+            tokio::spawn(stopped.clone());
+            stopped
+        };
+        r.stopped.get_or_init(start).clone()
+    }
+
+    /// Stop a project if it runs here.
+    async fn stop_running(self: &Arc<Self>, sid: &str) {
+        let stopped = self.running.lock().unwrap().get(sid).map(|r| self.stop(r));
+        if let Some(stopped) = stopped {
+            stopped.await;
         }
-        let Ok(svc) = r.svc.clone().await else { return };
-        let _ = r.started.set(svc.clone());
-        let _ = self.push(sid, &r, false).await;
-        svc.close().await;
+    }
+
+    /// Stop projects that no request uses: those nobody has asked for in a while and, when more
+    /// than the limit are loaded, the ones used longest ago.
+    fn make_room(self: &Arc<Self>) {
+        let map = self.running.lock().unwrap();
+        let loaded: Vec<_> = map.values().filter(|r| r.stopped.get().is_none()).collect();
+        let over = loaded.len().saturating_sub(self.max_loaded);
+        let last_used = |r: &&Arc<Running>| r.last_used.load(Ordering::SeqCst);
+        let mut unused: Vec<_> = loaded.into_iter().filter(|r| r.users.load(Ordering::SeqCst) == 0).collect();
+        unused.sort_by_key(last_used);
+        let idle_since = now_ms() - self.idle_ms();
+        for (i, r) in unused.iter().enumerate() {
+            if i < over || last_used(r) < idle_since {
+                drop(self.stop(r));
+            }
+        }
+    }
+
+    fn idle_ms(&self) -> i64 {
+        self.o.idle_ms.unwrap_or(600_000)
     }
 
     /// Another machine's live lease on a store, by its machine id.
@@ -1038,71 +1136,53 @@ impl Hub {
         sid: &str,
         sig: &str,
         start: impl FnOnce() -> Arc<Running>,
-        lease_store: impl FnOnce() -> R<Arc<dyn ObjectStore>>,
+        lease_store: impl Fn() -> R<Arc<dyn ObjectStore>>,
     ) -> R<Route> {
-        let existing = self.running.lock().unwrap().get(sid).cloned();
-        let mut r = existing;
-        if let Some(x) = &r
-            && x.sig != sig
-        {
-            self.stop_running(sid).await;
-            r = None;
-        }
-        if let Some(x) = r {
-            if let Ok(svc) = x.svc.clone().await
-                && (!self.multi || svc.leader())
-            {
-                x.last_used.store(now_ms(), Ordering::SeqCst);
-                return Ok(Route::Svc(svc));
-            }
-            self.stop_running(sid).await;
-        }
-        let lease_store = if self.multi { Some(lease_store()?) } else { None };
-        if let Some(ls) = &lease_store
-            && let Some(h) = self.holder_of(sid, ls.as_ref()).await
-        {
-            return Ok(Route::Replay(h));
-        }
-        // Two requests may race here: the first one in starts the service, the other waits for it.
-        let r = {
-            let mut map = self.running.lock().unwrap();
-            match map.get(sid) {
-                Some(x) if x.sig == sig => x.clone(),
-                _ if self.closing.load(Ordering::SeqCst) => return Ok(Route::Moving),
-                _ => {
-                    let r = start();
-                    map.insert(sid.to_string(), r.clone());
-                    r
+        let used = loop {
+            let found = self.running.lock().unwrap().get(sid).map(InUse::new);
+            if let Some(used) = found {
+                if used.0.stopped.get().is_none() && used.0.sig == sig {
+                    let svc = self.started(&used.0).await?;
+                    if !self.multi || svc.leader() {
+                        return Ok(Route::Svc(svc, used));
+                    }
                 }
+                // It starts again only once it has stopped: both would write in its folder.
+                self.stop(&used.0).await;
+                continue;
             }
-        };
-        let svc = match r.svc.clone().await {
-            Ok(s) => s,
-            Err(e) => {
-                let mut map = self.running.lock().unwrap();
-                if map.get(sid).is_some_and(|x| Arc::ptr_eq(x, &r)) {
-                    map.remove(sid);
-                }
-                return Err(Box::new(e));
-            }
-        };
-        let _ = r.started.set(svc.clone());
-        if self.multi && !svc.leader() {
-            // Another machine won the race for the lease.
-            self.stop_running(sid).await;
-            self.lease_cache.lock().unwrap().remove(sid);
-            if let Some(ls) = &lease_store
-                && let Some(h) = self.holder_of(sid, ls.as_ref()).await
+            if self.multi
+                && let Some(h) = self.holder_of(sid, lease_store()?.as_ref()).await
             {
                 return Ok(Route::Replay(h));
             }
-            return Ok(Route::Moving);
-        }
+            // Two requests may race here: the first one in starts the service, the other waits for it.
+            let mut map = self.running.lock().unwrap();
+            if map.contains_key(sid) {
+                continue;
+            }
+            if self.closing.load(Ordering::SeqCst) {
+                return Ok(Route::Moving);
+            }
+            let r = start();
+            let used = InUse::new(&r);
+            map.insert(sid.to_string(), r);
+            break used;
+        };
+        let svc = self.started(&used.0).await?;
         if self.multi {
+            if !svc.leader() {
+                // Another machine won the race for the lease.
+                self.stop(&used.0).await;
+                self.lease_cache.lock().unwrap().remove(sid);
+                let holder = self.holder_of(sid, lease_store()?.as_ref()).await;
+                return Ok(holder.map_or(Route::Moving, Route::Replay));
+            }
             // A machine that has just taken a project over rewrites its files, so the previous holder's next write fails and it stops.
-            self.push(sid, &r, true).await?;
+            self.push(&used.0, true).await?;
         }
-        Ok(Route::Svc(svc))
+        self.make_room();
+        Ok(Route::Svc(svc, used))
     }
 
     fn own_store(&self, p: &ProjectRecord) -> R<Arc<dyn ObjectStore>> {
@@ -1243,7 +1323,7 @@ impl Hub {
             &sid,
             "",
             move || me.start_service(&sid2, dir, files_key, String::new(), make, base),
-            move || objects.map(|o| Arc::new(PrefixedStore::new(o, &prefix)) as Arc<dyn ObjectStore>).ok_or_else(|| err("internal", "no bucket")),
+            move || objects.clone().map(|o| Arc::new(PrefixedStore::new(o, &prefix)) as Arc<dyn ObjectStore>).ok_or_else(|| err("internal", "no bucket")),
         )
         .await
     }
@@ -1295,12 +1375,12 @@ impl Hub {
             return Ok(match r {
                 Route::Replay(h) => self.replay(req.headers(), &h),
                 Route::Moving => moving(),
-                Route::Svc(svc) => {
+                Route::Svc(svc, used) => {
                     let mut res = svc.handle(req, &inner, as_).await;
                     if self.multi {
                         set_header(&mut res, "shadow-machine", &self.machine_id);
                     }
-                    res
+                    sending(res, used, None)
                 }
             });
         }
@@ -1311,10 +1391,10 @@ impl Hub {
         // Storage in an org's own bucket is theirs to pay for; only the Hub's bucket counts toward the plan.
         let own = project.bucket.is_some();
         let r = self.route_project(&project, &url).await?;
-        let svc = match r {
+        let (svc, used) = match r {
             Route::Replay(h) => return Ok(self.replay(req.headers(), &h)),
             Route::Moving => return Ok(moving()),
-            Route::Svc(s) => s,
+            Route::Svc(s, used) => (s, used),
         };
         self.meter.add(&org, if write { "writes" } else { "reads" }, 1);
         let in_bytes: i64 = req.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1339,10 +1419,8 @@ impl Hub {
         }
         // Count what goes back out, once the body is sent (or dropped).
         let ok = res.status() == StatusCode::OK;
-        let done = Counted { hub: Arc::downgrade(self), org, out: 0, stored: (write && !own && ok).then_some(in_bytes), slot: stream_slot };
-        let (parts, body) = res.into_parts();
-        let counted = CountingBody { inner: body, done: Some(done) };
-        Ok(Response::from_parts(parts, BodyExt::boxed(counted)))
+        let count = Counted { hub: Arc::downgrade(self), org, out: 0, stored: (write && !own && ok).then_some(in_bytes), slot: stream_slot };
+        Ok(sending(res, used, Some(count)))
     }
 
     /// Check a bucket for a project to keep its objects in, or a new key for the bucket it is
@@ -1412,17 +1490,17 @@ impl Hub {
         as_: TokenRecord,
     ) -> R<Response<Body>> {
         let read = req.method() == hyper::Method::GET || req.method() == hyper::Method::HEAD;
-        let svc = match self.route_registry(org.clone(), at).await? {
+        let (svc, used) = match self.route_registry(org.clone(), at).await? {
             Route::Replay(h) => return Ok(self.replay(req.headers(), &h)),
             Route::Moving => return Ok(moving()),
-            Route::Svc(s) => s,
+            Route::Svc(s, used) => (s, used),
         };
         self.meter.add(org.as_deref().unwrap_or("_public"), if read { "reads" } else { "writes" }, 1);
         let mut res = svc.handle(req, sub, Some(as_)).await;
         if self.multi {
             set_header(&mut res, "shadow-machine", &self.machine_id);
         }
-        Ok(res)
+        Ok(sending(res, used, None))
     }
 }
 
@@ -1505,19 +1583,25 @@ impl Drop for Counted {
     }
 }
 
-struct CountingBody {
+/// An answer on its way out. Its project is in use, and its bytes are counted, until it is sent
+/// (or dropped).
+struct Sending {
     inner: Body,
-    done: Option<Counted>,
+    done: Option<(InUse, Option<Counted>)>,
 }
 
-impl hyper::body::Body for CountingBody {
+fn sending(res: Response<Body>, used: InUse, count: Option<Counted>) -> Response<Body> {
+    res.map(|inner| BodyExt::boxed(Sending { inner, done: Some((used, count)) }))
+}
+
+impl hyper::body::Body for Sending {
     type Data = Bytes;
     type Error = Infallible;
     fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let p = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
         if let std::task::Poll::Ready(Some(Ok(f))) = &p
             && let Some(d) = f.data_ref()
-            && let Some(c) = self.done.as_mut()
+            && let Some((_, Some(c))) = self.done.as_mut()
         {
             c.out += d.len() as i64;
         }
