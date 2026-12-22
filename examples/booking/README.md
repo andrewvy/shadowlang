@@ -11,7 +11,7 @@ Most of it is libraries:
 | [form](../../libs/form/README.md) | The owner's forms: adding a service, and the opening hours, one row for each day |
 | [access](../../libs/access/README.md) | Who may see and cancel a booking, asked by the pages and the routes |
 | [db](../../libs/db/README.md) | Which bookings touch a stretch of time |
-| [tzdata](../../libs/tzdata/README.md), [format](../../libs/format/README.md) | The shop's own clock, dates and prices |
+| [tzdata](../../libs/tzdata/README.md), format (`shadow doc format` once pinned) | The shop's own clock, dates and prices |
 | [stripe](../../libs/stripe/README.md) | The page where people pay, and refunds |
 | [email](../../libs/email/README.md), [resend](../../libs/resend/README.md) | Mail |
 
@@ -29,6 +29,7 @@ In an empty folder:
 
 ```sh
 shadow init
+export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public
 for lib in ui form access format parts db tzdata; do shadow lib add shadowlang/$lib; done
 shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'
 shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'
