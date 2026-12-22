@@ -6,7 +6,7 @@ use serde_json::json;
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
-use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode};
+use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode, table_of};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
@@ -38,10 +38,15 @@ pub fn table_type(key: &Type, row: &Type) -> Type {
     Type::Named { h: "Table".into(), args: Some(vec![key.clone(), row.clone()]) }
 }
 
+/// The type a table has in code: `Table<Key, Row, {Db<made>}>`, with the effect of working on it.
+pub fn table_value_type(key: &Type, row: &Type, made: &str) -> Type {
+    table_of(key.clone(), row.clone(), vec![format!("Db<{made}>")])
+}
+
 /// A table of the patch being computed, not hashed yet.
 #[derive(Debug, Clone)]
 pub struct PendTable {
-    /// `Table<Key, Row>`.
+    /// Its type in code (see `table_value_type`).
     pub ty: Type,
     /// The name it is made with (`TableDef::name`).
     pub made: String,
@@ -528,7 +533,7 @@ impl TypeEnv for Env<'_> {
         match self.stored(e) {
             Some(h) => match &*self.cb.def(h) {
                 Def::Type(_) => Err(err("type", format!("{} is a type, not a value", short_hash(h)))),
-                Def::Table(t) => Ok(table_type(&t.key, &t.row)),
+                Def::Table(t) => Ok(table_value_type(&t.key, &t.row, &t.name)),
                 Def::Lib(l) => Err(err(
                     "type",
                     format!(

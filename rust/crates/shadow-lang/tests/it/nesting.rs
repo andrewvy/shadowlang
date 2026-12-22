@@ -17,7 +17,7 @@ fn around(n: usize, open: &str, middle: &str, close: &str) -> String {
     format!("{}{middle}{}", open.repeat(n), close.repeat(n))
 }
 
-const SHAPES: [Shape; 26] = [
+const SHAPES: [Shape; 27] = [
     ("operators", |n| body(vec!["x"; n].join(" + "))),
     ("text joined", |n| body(vec!["\"a\""; n].join(" ++ "))),
     ("pipes", |n| body(format!("x{}", " |> g()".repeat(n)))),
@@ -46,6 +46,7 @@ const SHAPES: [Shape; 26] = [
     ("elements", |n| body(around(n / 2, "<b>", "", "</b>"))),
     ("patterns", |n| body(format!("match x {{ {} => 1, _ => 2 }}", around(n, "Some(", "y", ")")))),
     ("types", |n| format!("fn f(x: {}): Int {{ 1 }}", around(n, "List<", "Int", ">"))),
+    ("effects of a type", |n| format!("fn f(x: S<{{{}}}>): Int {{ 1 }}", around(n, "E<{", "Db", "}>"))),
 ];
 
 /// Run with the stack that the `shadow` command has.

@@ -774,7 +774,7 @@ impl Parser {
             self.expect_sym("}", None)?;
             let head_name = match &head {
                 SType::Name { name, .. } => name.clone(),
-                SType::Fn { .. } => "fn".into(),
+                SType::Fn { .. } | SType::Effects { .. } => "fn".into(),
             };
             let named = given.is_some();
             return Ok(Decl::Impl {
@@ -975,7 +975,12 @@ impl Parser {
                 )]),
             );
         }
-        self.expect_sym("{", Some("after `/`"))?;
+        self.effect_set(Some("after `/`"))
+    }
+
+    /// `{Db, Fail<Text>, e}`.
+    fn effect_set(&mut self, where_: Option<&str>) -> PResult<Vec<String>> {
+        self.expect_sym("{", where_)?;
         let mut es = Vec::new();
         while !self.is_sym("}") {
             let mut name = self.dotted_name("an effect name")?;
@@ -989,7 +994,7 @@ impl Parser {
                 self.next();
                 let mut args = Vec::new();
                 while !self.is_sym(">") {
-                    args.push(self.ty()?);
+                    args.push(self.type_arg()?);
                     if !self.is_sym(">") {
                         self.expect_sym(",", Some("between type arguments"))?;
                     }
@@ -1005,6 +1010,16 @@ impl Parser {
         }
         self.expect_sym("}", None)?;
         Ok(es)
+    }
+
+    /// A type's argument: a type, or a set of effects (`Setup<{Db, e}>`).
+    fn type_arg(&mut self) -> PResult<SType> {
+        if !self.is_sym("{") {
+            return self.ty();
+        }
+        let pos = self.p().pos;
+        let effects = self.inside(|p| p.effect_set(None))?;
+        Ok(SType::Effects { effects, pos, end: Some(self.last_end()) })
     }
 
     pub fn ty(&mut self) -> PResult<SType> {
@@ -1034,7 +1049,7 @@ impl Parser {
         if self.is_sym("<") {
             self.next();
             while !self.is_sym(">") {
-                args.push(self.ty()?);
+                args.push(self.type_arg()?);
                 if !self.is_sym(">") {
                     self.expect_sym(",", None)?;
                 }

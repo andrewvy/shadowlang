@@ -4,7 +4,7 @@
 //! effects).
 
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_core::ast::ExprKind;
+use shadow_core::ast::{Expr, ExprKind};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value, value_equals};
 use shadow_store::MemoryStore;
@@ -88,10 +88,11 @@ async fn jets_answer_as_their_definitions_do() {
     for (hash, name) in shadow_runtime::jets::JETS.iter().filter(|(h, _)| h.starts_with(&current)) {
         assert_eq!(ns.get(*name).map(String::as_str), Some(*hash), "{name}");
         // Its callbacks' effects go where the definition would send them: straight on.
-        let edge = shadow_lang::regions::edge(defs.get(hash).unwrap().as_term().unwrap(), &mut |e| match &e.k {
-            ExprKind::Ref { h, .. } => defs.get(h).ok()?.as_term().map(|t| t.sig.clone()),
+        let sig_of = &mut |e: &Expr| match &e.k {
+            ExprKind::Ref { h, .. } => defs.get(h.as_str()).ok()?.as_term().map(|t| t.sig.clone()),
             _ => None,
-        });
+        };
+        let edge = shadow_lang::regions::edge(defs.get(hash).unwrap().as_term().unwrap(), sig_of, &mut |_| None);
         assert_eq!(edge, None, "{name} has handlers to keep from its callbacks, which a jet doesn't do");
         names.push(name);
     }

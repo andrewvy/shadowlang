@@ -7,8 +7,8 @@
 //! for the typechecker's diagnostics.
 
 use crate::core::{
-    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, is_builtin_type, is_eff_param, local_eff, normalize_origin, tables,
-    wrappable_ops, written_as_json,
+    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_eff_param, local_eff, normalize_origin,
+    table_of, tables, wrappable_ops, written_as_json,
 };
 use crate::parser::parse_type;
 use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl};
@@ -305,8 +305,8 @@ pub struct Resolver<'a> {
     in_clause: bool,
 }
 
-/// The type being declared, for self-references: its name and arity.
-type SelfTy<'s> = Option<(&'s str, usize)>;
+/// The type being declared, for self-references: its name and parameters.
+type SelfTy<'s> = Option<(&'s str, &'s [TParam])>;
 
 /// Resolve a written type. `params` are the type parameters in scope; they become
 /// `param` types by position, and lowercase names in effect sets become effect parameters.
@@ -319,6 +319,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
                 eff: resolve_effects(effects, params, *pos, Some(st), None, Some(ctx))?,
             });
         }
+        SType::Effects { pos, .. } => return Err(effects_not_type(st, *pos)),
         SType::Name { name, args, pos, .. } => (name.as_str(), args, *pos),
     };
     if let Some(pi) = params.iter().position(|p| p == name) {
@@ -345,7 +346,15 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
         }
         Ok(())
     };
-    let resolve_args = || args.iter().map(|a| resolve_type(a, ctx, self_ty, params)).collect::<RResult<Vec<_>>>();
+    // `effects`: which of the type's parameters stand for effects.
+    let resolve_args = |effects: &[bool]| {
+        let one = |(i, a): (usize, &SType)| match (a, effects.get(i)) {
+            (SType::Effects { effects, pos, .. }, Some(true)) => Ok(Type::of_effects(resolve_effects(effects, params, *pos, Some(a), None, Some(ctx))?)),
+            (_, Some(true)) => Err(type_not_effects(a, name, params)),
+            _ => resolve_type(a, ctx, self_ty, params),
+        };
+        args.iter().enumerate().map(one).collect::<RResult<Vec<_>>>()
+    };
     if name == "Never" && args.is_empty() && ctx.type_("Never").is_none() {
         return Ok(Type::Never);
     }
@@ -377,8 +386,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     if let Some((self_name, self_params)) = self_ty
         && name == self_name
     {
-        arity(self_params)?;
-        return Ok(if args.is_empty() { Type::SelfRef { args: None } } else { Type::SelfRef { args: Some(resolve_args()?) } });
+        arity(self_params.len())?;
+        let effects: Vec<bool> = self_params.iter().map(|p| p.eff).collect();
+        return Ok(if args.is_empty() { Type::SelfRef { args: None } } else { Type::SelfRef { args: Some(resolve_args(&effects)?) } });
     }
     if let Some(e) = ambiguous_err(ctx, name, pos) {
         return Err(e);
@@ -398,12 +408,22 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
                     .note("a function that may perform it says so after its return type, as in `fn parse(t: Text): Int / {Fail<Text>}`"),
             ));
         }
-        let n = match builtin_typedef(h) {
-            Some(td) => td.params.as_ref().map_or(0, |p| p.len()),
-            None => ctx.type_arity(h).unwrap_or(0),
+        // `Table<k, r, {e}>`: the effects of the functions that work on it, `{Db}` if not written.
+        if h == "Table" && args.len() == 3 {
+            let mut all = resolve_args(&[false, false, true])?;
+            let eff = all.pop().and_then(|t| t.as_effects().map(<[String]>::to_vec)).unwrap_or_default();
+            let row = all.pop().unwrap_or(Type::Unit);
+            return Ok(table_of(all.pop().unwrap_or(Type::Unit), row, eff));
+        }
+        let effects = match builtin_typedef(h) {
+            Some(td) => effect_params(td),
+            None => match ctx.type_def(h) {
+                Some(td) => effect_params(&td),
+                None => vec![false; ctx.type_arity(h).unwrap_or(0)],
+            },
         };
-        arity(n)?;
-        return Ok(if args.is_empty() { Type::Named { h: h.clone(), args: None } } else { Type::Named { h: h.clone(), args: Some(resolve_args()?) } });
+        arity(effects.len())?;
+        return Ok(if args.is_empty() { Type::Named { h: h.clone(), args: None } } else { Type::Named { h: h.clone(), args: Some(resolve_args(&effects)?) } });
     }
     let mut cands: Vec<String> = ctx.all_names().into_iter().filter(|n| ctx.type_(n).is_some()).collect();
     cands.extend(tables().builtin_types.iter().cloned());
@@ -443,6 +463,36 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
             })
             .notes(if s.len() > 1 { vec![format!("other close matches: {}", s[1..].join(", "))] } else { vec![] }),
     ))
+}
+
+/// `List<{Db}>`, `Fail<{e}>`: effects where a type belongs.
+fn effects_not_type(st: &SType, pos: Pos) -> Box<ShadowError> {
+    rerr(
+        format!("`{}` is a set of effects, not a type", crate::surface::s_type_text(st)),
+        pos,
+        DiagParts { span: Some(st_span(st)), ..Default::default() }.id("S0311").label("a type belongs here").note(
+            "a type takes effects where its declaration uses the parameter in an effect set, as in `type Setup<e> = { deliver: fn(Text) -> Unit / {e} }`",
+        ),
+    )
+}
+
+/// `Setup<e>` for `Setup<{e}>`: a type where effects belong.
+fn type_not_effects(st: &SType, name: &str, params: &[String]) -> Box<ShadowError> {
+    let written = crate::surface::s_type_text(st);
+    let is_effect = params.contains(&written) || crate::core::effect_info(crate::core::eff_base(&written)).is_some();
+    rerr(
+        format!("`{name}` takes a set of effects here, not a type"),
+        st.pos(),
+        DiagParts { span: Some(st_span(st)), ..Default::default() }
+            .id("S0311")
+            .label("effects are written in braces")
+            .note(format!("`{name}` holds functions, and this parameter stands for the effects they perform"))
+            .help(vec![if is_effect {
+                Help::fix(format!("write `{{{written}}}`"), vec![Edit { span: st_span(st), text: format!("{{{written}}}") }], Applicability::Maybe)
+            } else {
+                Help::msg(format!("name them, as in `{name}<{{Db}}>`, or none: `{name}<{{}}>`"))
+            }]),
+    )
 }
 
 /// Why an effect set may not hold `Fail<Int>` and `Fail<Text>` (S0333).
@@ -589,6 +639,24 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
     ))
 }
 
+/// The plain names that types in `t` have as arguments: `a` in `Pair<a, List<Int>>`.
+fn names_in_args(t: &SType, out: &mut HashSet<String>) {
+    match t {
+        SType::Fn { params, ret, .. } => params.iter().chain([&**ret]).for_each(|t| names_in_args(t, out)),
+        SType::Name { args, .. } => {
+            for a in args {
+                if let SType::Name { name, args, .. } = a
+                    && args.is_empty()
+                {
+                    out.insert(name.clone());
+                }
+                names_in_args(a, out);
+            }
+        }
+        SType::Effects { .. } => {}
+    }
+}
+
 /// Which declared parameters are effect parameters: those written inside an effect set. Bounds become trait keys.
 fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Option<&dyn NameCtx>) -> RResult<Vec<TParam>> {
     let mut eff_names: HashSet<String> = HashSet::new();
@@ -627,6 +695,7 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
                 }
                 Ok(())
             }
+            SType::Effects { effects, .. } => effects.iter().try_for_each(|e| add_eff(e, eff_names, type_names)),
         }
     }
     for t in types {
@@ -635,6 +704,9 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
     for e in effects {
         add_eff(e, &mut eff_names, &mut type_names)?;
     }
+    // Those written as a type's argument, where effects could have been meant.
+    let mut arg_names: HashSet<String> = HashSet::new();
+    types.iter().for_each(|t| names_in_args(t, &mut arg_names));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for tp in tps {
@@ -648,7 +720,12 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
                 DiagParts::default()
                     .id("S0311")
                     .label("declared here")
-                    .note("a parameter used inside `/ {..}` stands for a set of effects; one used elsewhere stands for a type. Use two names."),
+                    .note("a parameter used inside `/ {..}` stands for a set of effects; one used elsewhere stands for a type. Use two names.")
+                    .help(if arg_names.contains(&tp.name) {
+                        vec![Help::msg(format!("a type that takes effects has them in braces, as in `Setup<{{{}}}>`", tp.name))]
+                    } else {
+                        vec![]
+                    }),
             ));
         }
         if eff_names.contains(&tp.name) {
@@ -672,11 +749,10 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
     Ok(out)
 }
 
-/// Resolve a type, trait or effect declaration.
-/// A type inside a declaration that takes `params`. Those stand for types: with one for effects,
-/// nothing that uses what is declared could say which effects its functions perform.
-fn resolve_declared(t: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[String]) -> RResult<Type> {
-    let out = resolve_type(t, ctx, self_ty, params)?;
+/// A type inside an effect or a trait that takes `params`. Those stand for types: with one for
+/// effects, a handler or an impl could not say which effects the functions it is given perform.
+fn resolve_declared(t: &SType, ctx: &dyn NameCtx, params: &[String]) -> RResult<Type> {
+    let out = resolve_type(t, ctx, None, params)?;
     let mut open = None;
     each_set(&out, &mut |set| open = open.or_else(|| set.iter().find(|e| is_eff_param(e)).map(|e| eff_param_index(e))));
     let Some(e) = open.and_then(|i| params.get(i)) else { return Ok(out) };
@@ -686,11 +762,18 @@ fn resolve_declared(t: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[Str
         DiagParts { span: Some(st_span(t)), ..Default::default() }
             .id("S0311")
             .label(format!("`{e}` is the effects of a function in this type"))
-            .note("the parameters of a type, an effect or a trait are types: code that uses it could not say which effects its functions perform")
+            .note("the parameters of an effect or a trait are types: a handler or an impl could not say which effects the functions it is given perform")
             .help(vec![Help::msg("name the effects, as in `fn() -> Int / {Db}`, or pass the function to the one that calls it, as in `fn run<e>(f: fn() -> Int / {e}): Int / {e}`")]),
     ))
 }
 
+/// The parameters of the type declaration `d` whose parts are these types, each with what it stands for.
+fn type_params(names: &Option<Vec<String>>, parts: &[&SType], pos: Pos) -> RResult<Vec<TParam>> {
+    let names: Vec<STParam> = names.iter().flatten().map(|n| STParam { name: n.clone(), bounds: vec![], pos }).collect();
+    tparam_kinds(&names, parts, &[], None)
+}
+
+/// Resolve a type, trait or effect declaration.
 pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
     let blank = |name: &str| TypeDef {
         name: name.to_string(),
@@ -732,9 +815,9 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 }
                 let ret = match &m.ret {
                     SType::Name { name, args, .. } if name == "Never" && args.is_empty() => Type::Never,
-                    r => resolve_declared(r, ctx, None, &tnames)?,
+                    r => resolve_declared(r, ctx, &tnames)?,
                 };
-                let ps = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, None, &tnames)).collect::<RResult<Vec<_>>>()?;
+                let ps = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, &tnames)).collect::<RResult<Vec<_>>>()?;
                 record.push((m.name.clone(), Type::Fn { params: ps, ret: Box::new(ret), eff: vec![] }));
             }
             sort_by_name(&mut record);
@@ -760,8 +843,9 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 }
             }
             let ps = params.clone().unwrap_or_default();
-            let self_ty = Some((name.as_str(), ps.len()));
-            let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_declared(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
+            let kinds = type_params(params, &fields.iter().map(|(_, t)| t).collect::<Vec<_>>(), *pos)?;
+            let self_ty = Some((name.as_str(), &kinds[..]));
+            let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_type(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
             sort_by_name(&mut record);
             Ok(TypeDef {
                 params: params.clone().filter(|p| !p.is_empty()),
@@ -781,11 +865,12 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 ));
             }
             let ps = params.clone().unwrap_or_default();
-            let self_ty = Some((name.as_str(), ps.len()));
+            let kinds = type_params(params, &variants.iter().flatten().flat_map(|(_, ts)| ts).collect::<Vec<_>>(), *pos)?;
+            let self_ty = Some((name.as_str(), &kinds[..]));
             let variants = variants
                 .iter()
                 .flatten()
-                .map(|(c, ts)| Ok((c.clone(), ts.iter().map(|t| resolve_declared(t, ctx, self_ty, &ps)).collect::<RResult<Vec<_>>>()?)))
+                .map(|(c, ts)| Ok((c.clone(), ts.iter().map(|t| resolve_type(t, ctx, self_ty, &ps)).collect::<RResult<Vec<_>>>()?)))
                 .collect::<RResult<Vec<_>>>()?;
             Ok(TypeDef { params: params.clone().filter(|p| !p.is_empty()), variants: Some(variants), opaque: opaque_of(opaque), ..blank(name) })
         }
@@ -819,6 +904,7 @@ pub fn written_label(st: &SType) -> Option<Label> {
                     walk(a, out);
                 }
             }
+            SType::Effects { .. } => {}
         }
     }
     let mut out = None;
@@ -852,8 +938,8 @@ fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RRe
             ));
         }
     }
-    let params = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, None, tnames)).collect::<RResult<Vec<_>>>()?;
-    let ret = resolve_declared(&m.ret, ctx, None, tnames)?;
+    let params = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, tnames)).collect::<RResult<Vec<_>>>()?;
+    let ret = resolve_declared(&m.ret, ctx, tnames)?;
     let mut eff = dedup_keep_order(m.effects.clone());
     sort_effects(&mut eff);
     Ok(Type::Fn { params, ret: Box::new(ret), eff })
@@ -909,6 +995,12 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
             Type::List { a } | Type::Option { a } => walk(a, used),
             Type::Named { args, .. } => {
                 for a in args.iter().flatten() {
+                    // `Setup<{e}>`, whatever its functions perform.
+                    if let Some([e]) = a.as_effects()
+                        && is_eff_param(e)
+                    {
+                        used.insert(eff_param_index(e) as u32);
+                    }
                     walk(a, used);
                 }
             }
@@ -1134,6 +1226,7 @@ fn implicit_msg(
                 }
                 SType::Name { name: n.clone(), args: args.iter().map(|a| fix(a, name, used)).collect(), pos: *pos, end: *end, label: label.clone() }
             }
+            SType::Effects { .. } => t.clone(),
         }
     }
     let r = fix(ret, &name, &mut used);

@@ -66,6 +66,13 @@ fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     let (ok, out) = run(w, &["promote", "live"]);
     assert!(!ok && out.contains("`std.Date` is opaque") && out.contains("run `shadow lib upgrade std`"), "{out}");
 
+    // The docs of its std were in the toolchain that saved it. Today's are shown for it, marked
+    // where the code they were written for is not its own.
+    let parse = shadow(w, &["doc", "std.Date.parse"]);
+    assert!(parse.contains("back into a date") && parse.contains("doc written for another version"), "{parse}");
+    let iso = shadow(w, &["doc", "std.Date.iso"]);
+    assert!(iso.contains("2026-12-20") && !iso.contains("another version"), "{iso}");
+
     let up = shadow(w, &["lib", "upgrade", "std"]);
     assert!(up.contains("shadowlang/std 0.3.0 -> 0.4.0") && up.contains("+ Encode.Date"), "{up}");
     assert!(up.contains("↻ shop.json") && up.contains("todo items.json"), "{up}");

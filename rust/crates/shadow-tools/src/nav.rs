@@ -692,6 +692,7 @@ fn parse_type_query(text: &str, ns: &NsMap, cb: &Codebase) -> Result<TypeQuery> 
             SType::Fn { params, ret, .. } => {
                 Ok(QType::Fn { params: params.iter().map(|p| conv(p, type_names)).collect::<Result<_>>()?, ret: Box::new(conv(ret, type_names)?) })
             }
+            SType::Effects { .. } => Err(usage("effects in a type's arguments can't be searched for".to_string())),
             SType::Name { name: n, args, .. } => {
                 if n == "List" || n == "Option" {
                     if args.len() != 1 {

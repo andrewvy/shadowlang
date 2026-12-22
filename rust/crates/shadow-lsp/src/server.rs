@@ -786,7 +786,7 @@ impl Server {
                             }
                         }
                         if f.stale {
-                            md.push("\n⚠ doc written for an earlier version".into());
+                            md.push("\n⚠ doc written for another version".into());
                         }
                     }
                 }
