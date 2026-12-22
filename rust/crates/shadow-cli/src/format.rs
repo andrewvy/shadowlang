@@ -30,6 +30,7 @@ pub fn format_edit(r: &EditResult) -> String {
     for o in &r.ops {
         lines.push(match o {
             PatchOp::Add { name, hash } => format!("  + {name}  {}", short_hash(hash)),
+            PatchOp::Replace { name, from, to } if from == to => format!("  ~ {name}  calls things by other names  (hash unchanged)"),
             PatchOp::Replace { name, from, to } => format!("  ~ {name}  {} -> {}", short_hash(from), short_hash(to)),
             PatchOp::Propagate { name, from, to } => format!("  ↻ {name}  {} -> {}  (dependency changed)", short_hash(from), short_hash(to)),
             PatchOp::Rename { from, to, .. } => format!("  → {from} renamed to {to}  (hash unchanged)"),

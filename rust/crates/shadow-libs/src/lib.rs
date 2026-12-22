@@ -455,7 +455,8 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
     for (file, text) in &sources {
         cb.edit("main", &EditRequest { source: Some(text.clone()), author: "toolchain".into(), intent: file.clone(), ..Default::default() }).await?;
     }
-    if cb.ns_hash_of("main").await? != ns {
+    let built = cb.get_ns(&cb.ns_hash_of("main").await?).await?;
+    if cb.put_ns(&built.names_only()) != ns {
         return Err(lib_error("S0902", "std's docs were built from other code than std", &[], &[]));
     }
     let map = cb.docs_ptr("main").await?.map(|(p, _)| p.map).unwrap_or_else(|| cb.put_doc_map(&Default::default()));
@@ -488,8 +489,9 @@ pub async fn build_std(sources: &[(&str, &str)], version: &str) -> Result<Arc<St
         )
         .await?;
     }
-    let ns_hash = cb.ns_hash_of("main").await?;
-    let ns = cb.get_ns(&ns_hash).await?;
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await?).await?.names_only();
+    let ns_hash = cb.put_ns(&ns);
+    cb.flush().await?;
     cb.load_ns(&ns).await?;
     // std's own source marks its exports with `pub`; the sources of older releases predate it.
     let public = cb.doc_map("main").await?.public;
@@ -917,18 +919,23 @@ pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMa
                     ));
                 }
             };
-            if let Some(c) = &comp {
-                let prefix = format!("{c}.");
-                again.body = map_expr(again.body, &mut |mut e| {
-                    if let ExprKind::Ref { h, d } = &e.k
-                        && let Some(rest) = h.strip_prefix(&prefix)
-                        && let Ok(i) = rest.parse::<i64>()
-                    {
-                        e.k = ExprKind::CRef { i, d: d.clone() };
-                    }
-                    e
-                });
-            }
+            // Stored code refers to everything by hash, what the checker looked up by name
+            // (the `impl`s it chose) included, and to its own cycle by position.
+            let prefix = comp.map(|c| format!("{c}."));
+            again.body = map_expr(again.body, &mut |mut e| {
+                if let ExprKind::BRef { name, d } = &e.k
+                    && let Some(h) = ns.get(name)
+                {
+                    e.k = ExprKind::Ref { h: h.clone(), d: d.clone() };
+                }
+                if let ExprKind::Ref { h, d } = &e.k
+                    && let Some(rest) = prefix.as_ref().and_then(|p| h.strip_prefix(p.as_str()))
+                    && let Ok(i) = rest.parse::<i64>()
+                {
+                    e.k = ExprKind::CRef { i, d: d.clone() };
+                }
+                e
+            });
             let wrap =
                 |t: &shadow_core::ast::TermDef| serde_json::to_value(if is_test { Def::Test(t.clone()) } else { Def::Fn(t.clone()) }).unwrap_or_default();
             if canonical(&strip_names(&wrap(&again))) != canonical(&strip_names(&wrap(t))) {

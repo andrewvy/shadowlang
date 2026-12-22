@@ -299,7 +299,7 @@ impl PackedStore {
         k.truncate(KNOWN_NAMESPACES);
     }
 
-    /// A namespace in full, following the chain of changes it is stored as. None if absent.
+    /// A namespace's names, following the chain of changes it is stored as. None if absent.
     pub(crate) async fn read_ns(&self, h: &str) -> Result<Option<(Arc<Names>, usize)>> {
         if let Some((_, n, d)) = self.known.lock().unwrap().iter().find(|(x, _, _)| x == h) {
             return Ok(Some((n.clone(), *d)));
@@ -314,8 +314,8 @@ impl PackedStore {
                 return Err(StoreError::Store(format!("namespace {h} is stored as a change from {cur}, which is not in the store")));
             };
             match nsdelta::parse(&raw) {
-                Some(Stored::Full(n)) => break (n, if as_stored { 0 } else { UNKNOWN_DEPTH }),
-                Some(Stored::Change { base, add, remove }) => {
+                Some(Stored::Full { names, .. }) => break (names, if as_stored { 0 } else { UNKNOWN_DEPTH }),
+                Some(Stored::Change { base, add, remove, .. }) => {
                     changes.push((add, remove));
                     if changes.len() > 2 * nsdelta::MAX_CHAIN {
                         return Err(StoreError::Store(format!("namespace {h}: its chain of changes is too long")));
@@ -337,11 +337,11 @@ impl PackedStore {
         let Some((raw, as_stored)) = self.get_packed(key).await? else { return Ok(None) };
         let Some(h) = key.strip_prefix("ns/") else { return Ok(Some(raw)) };
         match nsdelta::parse(&raw) {
-            Some(Stored::Change { .. }) => {
+            Some(Stored::Change { written, .. }) => {
                 let (names, _) = self.read_ns(h).await?.expect("read just now");
-                Ok(Some(nsdelta::render_full(&names)))
+                Ok(Some(nsdelta::render_full(&names, written.as_ref())))
             }
-            Some(Stored::Full(names)) => {
+            Some(Stored::Full { names, .. }) => {
                 self.remember_ns(h, Arc::new(names), if as_stored { 0 } else { UNKNOWN_DEPTH });
                 Ok(Some(raw))
             }
@@ -352,13 +352,14 @@ impl PackedStore {
     /// How a namespace written in a pack is stored: as a change when that is worth it.
     fn encode_ns(&self, key: &str, body: String) -> String {
         let Some(h) = key.strip_prefix("ns/") else { return body };
-        let Some(Stored::Full(names)) = nsdelta::parse(&body) else { return body };
+        let Some(Stored::Full { names, written }) = nsdelta::parse(&body) else { return body };
+        let written = written.as_ref();
         let names = Arc::new(names);
         // Only if the reader gives back these very bytes.
         // Never as a change from itself: written again after a read (an edit that leaves the
         // names as they were), that would be a loop no store can rebuild.
         let bases: Vec<(String, Arc<Names>, usize)> = self.known.lock().unwrap().iter().filter(|(x, _, _)| x != h).cloned().collect();
-        let change = (nsdelta::render_full(&names) == body).then(|| nsdelta::encode(&names, &bases)).flatten();
+        let change = (nsdelta::render_full(&names, written) == body).then(|| nsdelta::encode(&names, written, &bases)).flatten();
         match change {
             Some((change, depth)) => {
                 self.remember_ns(h, names, depth);

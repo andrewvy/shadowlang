@@ -227,6 +227,34 @@ async fn a_job_queued_by_an_old_version_runs_under_its_name_now() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
+    let mut fx = setup(1).await;
+    // `farewell` starts out as a copy of `welcome`, and both change after a job is queued.
+    let both = |w: &str, f: &str| {
+        let job = |name: &str, says: &str| format!("fn {name}(id: Text): Unit / {{Db}} {{ Db.put(\"told-\" ++ id, \"{says}\") }}\n");
+        job("greet", w) + &job("farewell", f)
+    };
+    let h = edit(&mut fx.envs, &both("tbd", "tbd")).await;
+    fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let queued = fx.envs.cb.get_ns(&h).await.unwrap()["farewell"].clone();
+    let queue = |arg: &str, at: i64| bg::JobEntry { f: queued.clone(), arg: serde_json::json!(arg), at, key: None, enqueued: at, hole: None };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    bg::enqueue(fx.store.as_ref(), "prod", &queue("ada", now + 2000)).await.unwrap();
+    let h = edit(&mut fx.envs, &both("hello", "goodbye")).await;
+    fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    // Which of the two it was queued as isn't known: it runs the code it was queued with.
+    assert_eq!(until(|| async { kv(&fx.store, "told-ada").await }).await, "tbd");
+    // Where both names have the same code still, it is that.
+    let h = edit(&mut fx.envs, &both("hi", "hi")).await;
+    fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    bg::enqueue(fx.store.as_ref(), "prod", &queue("bob", now)).await.unwrap();
+    assert_eq!(until(|| async { kv(&fx.store, "told-bob").await }).await, "hi");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enqueue_once_and_failures() {
     let fx = setup(1).await;
     assert_eq!(post(&fx.servers[0], "/once/eve").await, (201, "queued".into()));

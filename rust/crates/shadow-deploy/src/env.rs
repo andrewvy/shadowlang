@@ -1801,10 +1801,10 @@ impl Environments {
                 nss.push(m);
             }
         }
-        let mut by_name: IndexMap<String, (String, usize)> = IndexMap::new();
+        let mut by_name: IndexMap<Vec<&String>, (String, usize)> = IndexMap::new();
         for p in &pending {
-            let Some(name) = nss.iter().find_map(|m| m.iter().find(|(_, h)| **h == p.entry.f).map(|(n, _)| n.clone())) else { continue };
-            by_name.entry(name).or_insert((p.entry.f.clone(), 0)).1 += 1;
+            let Some(names) = nss.iter().map(|m| m.names_of(&p.entry.f)).find(|names| !names.is_empty()) else { continue };
+            by_name.entry(names).or_insert((p.entry.f.clone(), 0)).1 += 1;
         }
         let params = |cb: &Codebase, h: &str| -> Option<Value> {
             match cb.try_def(h).as_deref() {
@@ -1816,8 +1816,14 @@ impl Environments {
             }
         };
         let mut out = vec![];
-        for (name, (old, n)) in by_name {
-            if opts.drop_pending.iter().any(|d| d == &name || d == "*") {
+        for (names, (old, n)) in by_name {
+            if opts.drop_pending.iter().any(|d| names.contains(&d) || d == "*") {
+                continue;
+            }
+            // Names that share its code now and part in this version: it can't tell which of them
+            // it is, and runs the code it was queued with.
+            let name = names[0];
+            if names.iter().any(|x| next.get(*x) != next.get(name)) {
                 continue;
             }
             let jobs = format!("{n} queued job{} call{} {name}", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" });
@@ -1826,7 +1832,7 @@ impl Environments {
                 if n == 1 { "it" } else { "them" },
                 if n == 1 { "it" } else { "them" }
             );
-            match next.get(&name) {
+            match next.get(name) {
                 None => out.push(format!("{jobs}, which this version does not have: {fix}")),
                 Some(h) if *h != old => {
                     self.cb.preload([old.clone(), h.clone()].iter()).await?;
@@ -2871,17 +2877,14 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             reasons.push("first promotion".into());
         }
         let new_routes: Vec<&String> = next.entries.keys().filter(|r| !old.entries.contains_key(*r)).collect();
-        // A route is repointed when the name it serves differs from the name that served it before.
+        // A route is repointed when what it serves went by another name before.
         let old_ns = match &old.ns {
             Some(n) => cb.get_ns(n).await?,
             None => NsMap::new(),
         };
-        let served_name = |h: &str| old_ns.iter().find(|(_, x)| *x == h).map(|(n, _)| n.clone());
-        let repointed: Vec<&String> = next
-            .entries
-            .keys()
-            .filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && served_name(o).as_ref() != next.config.routes.get(*r)))
-            .collect();
+        let was = |route: &str| next.config.routes.get(route).and_then(|n| old_ns.get(n));
+        let repointed: Vec<&String> =
+            next.entries.keys().filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && was(r) != Some(o))).collect();
         if !new_routes.is_empty() {
             reasons.push(format!("new routes: {}", new_routes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
         }

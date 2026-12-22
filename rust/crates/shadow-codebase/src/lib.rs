@@ -12,6 +12,7 @@ mod edit;
 mod env;
 pub mod fix;
 pub mod index;
+mod names;
 mod queries;
 pub mod rehash;
 
@@ -20,6 +21,7 @@ pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, Do
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, Pending, table_type};
 pub use index::Kind;
+pub use names::{Called, Naming, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
 
 use indexmap::{IndexMap, IndexSet};
@@ -35,8 +37,97 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Names to hashes, in insertion order (stored namespaces are sorted).
-pub type NsMap = IndexMap<String, String>;
+/// A namespace: names to hashes, in insertion order (stored namespaces are sorted), and what
+/// its code calls the hashes it refers to where the names leave that open (see [`names`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NsMap {
+    names: IndexMap<String, String>,
+    written: Written,
+    /// Where a library's docs are read against its namespace ([`docs::docs_ns`]): the alias
+    /// its own names are there under as well.
+    alias: Option<String>,
+}
+
+impl NsMap {
+    pub fn new() -> NsMap {
+        NsMap::default()
+    }
+
+    /// What its code calls the hashes it refers to, where the names leave that open. Nearly
+    /// every namespace has none.
+    pub fn written(&self) -> &Written {
+        &self.written
+    }
+
+    pub(crate) fn set_written(&mut self, written: Written) {
+        self.written = written;
+    }
+
+    /// The names alone, as a library release has them: what its code calls things matters to
+    /// whoever edits it, and nobody edits a release.
+    pub fn names_only(&self) -> NsMap {
+        self.names.clone().into()
+    }
+
+    /// Every name that holds `hash`: definitions with the same body share one.
+    pub fn names_of<'a>(&'a self, hash: &str) -> Vec<&'a String> {
+        self.names.iter().filter(|(_, h)| *h == hash).map(|(n, _)| n).collect()
+    }
+
+    /// The name `name` is shown by: under the library's alias where this is what its docs are
+    /// read against, else itself.
+    pub(crate) fn shown<'a>(&'a self, name: &'a str) -> &'a str {
+        let under = self.alias.as_ref().and_then(|a| self.names.get_key_value(&format!("{a}.{name}")));
+        under.map_or(name, |(n, _)| n)
+    }
+}
+
+impl std::ops::Deref for NsMap {
+    type Target = IndexMap<String, String>;
+    fn deref(&self) -> &IndexMap<String, String> {
+        &self.names
+    }
+}
+
+impl std::ops::DerefMut for NsMap {
+    fn deref_mut(&mut self) -> &mut IndexMap<String, String> {
+        &mut self.names
+    }
+}
+
+impl From<IndexMap<String, String>> for NsMap {
+    fn from(names: IndexMap<String, String>) -> NsMap {
+        NsMap { names, ..NsMap::default() }
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for NsMap {
+    fn from(names: [(String, String); N]) -> NsMap {
+        IndexMap::from(names).into()
+    }
+}
+
+impl FromIterator<(String, String)> for NsMap {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(names: I) -> NsMap {
+        IndexMap::from_iter(names).into()
+    }
+}
+
+impl IntoIterator for NsMap {
+    type Item = (String, String);
+    type IntoIter = indexmap::map::IntoIter<String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.names.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a NsMap {
+    type Item = (&'a String, &'a String);
+    type IntoIter = indexmap::map::Iter<'a, String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.names.iter()
+    }
+}
 
 pub type CbResult<T> = Result<T, Box<ShadowError>>;
 
@@ -51,7 +142,16 @@ pub struct BranchPtr {
 #[derive(Serialize, Deserialize)]
 struct StoredNs {
     v: u32,
-    names: NsMap,
+    names: IndexMap<String, String>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    written: Written,
+}
+
+impl StoredNs {
+    /// What the namespace's key is the hash of.
+    fn hashed(&self) -> Value {
+        shadow_core::verify::namespace_value(json!(self.names), Some(json!(self.written)))
+    }
 }
 
 pub(crate) fn err(code: &str, message: impl Into<String>) -> Box<ShadowError> {
@@ -511,22 +611,25 @@ impl Codebase {
         let Some(o) = o else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
         let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
         let s: StoredNs = serde_json::from_str(&o.body).map_err(|_| bad())?;
-        if !shadow_core::hash::hashes_to(h, &json!({ "ns": &s.names })) {
+        if !shadow_core::hash::hashes_to(h, &s.hashed()) {
             return Err(bad());
         }
-        self.ns_cache.insert(h.to_string(), s.names.clone());
-        Ok(s.names)
+        let ns = NsMap { names: s.names, written: s.written, alias: None };
+        self.ns_cache.insert(h.to_string(), ns.clone());
+        Ok(ns)
     }
 
     /// Store a namespace (sorted by name). Returns its hash.
-    pub fn put_ns(&mut self, names: &NsMap) -> String {
-        let mut sorted = names.clone();
-        sorted.sort_by(|a, _, b, _| utf16_cmp(a, b));
+    pub fn put_ns(&mut self, ns: &NsMap) -> String {
+        let NsMap { mut names, mut written, .. } = ns.clone();
+        names.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        written.sort_by(|a, _, b, _| utf16_cmp(a, b));
         // A namespace takes its definitions' hash version (see `version_for`).
-        let v = shadow_core::hash::version_for(sorted.values().map(String::as_str));
-        let h = shadow_core::hash::try_hash_with(v, &json!({ "ns": &sorted })).expect("names always hash");
-        self.put_object(format!("ns/{h}"), serde_json::to_string(&StoredNs { v: 1, names: sorted.clone() }).unwrap());
-        self.ns_cache.insert(h.clone(), sorted);
+        let v = shadow_core::hash::version_for(names.values().map(String::as_str));
+        let s = StoredNs { v: 1, names, written };
+        let h = shadow_core::hash::try_hash_with(v, &s.hashed()).expect("names always hash");
+        self.put_object(format!("ns/{h}"), serde_json::to_string(&s).unwrap());
+        self.ns_cache.insert(h.clone(), NsMap { names: s.names, written: s.written, alias: None });
         h
     }
 
@@ -607,14 +710,17 @@ impl Codebase {
         Ok(())
     }
 
-    /// Load what these definitions call directly (and the types those use), to check them.
-    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef>>(&mut self, defs: I) -> CbResult<()> {
+    /// Load what these definitions call directly, by hash or by a name in `ns` (and the types
+    /// those use), to check them.
+    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef>>(&mut self, ns: &NsMap, defs: I) -> CbResult<()> {
         let mut want: IndexSet<String> = IndexSet::new();
         for d in defs {
-            walk_expr(&d.body, &mut |e| {
-                if let ExprKind::Ref { h, .. } = &e.k {
+            walk_expr(&d.body, &mut |e| match &e.k {
+                ExprKind::Ref { h, .. } => {
                     want.insert(h.clone());
                 }
+                ExprKind::BRef { name, .. } => want.extend(ns.get(name).cloned()),
+                _ => {}
             });
             shadow_lang::core::walk_term_types(d, &mut |t| {
                 if let shadow_core::ast::Type::Named { h, .. } = t

@@ -135,6 +135,44 @@ async fn find_by_route_live_handler_and_what_it_reaches() {
     assert_eq!(pending.reaches, ["billing.charge", "shop.checkout"]);
 }
 
+/// Two names for one body: search, routes and workbench files say the one the code was written with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn names_with_the_same_code_are_told_apart() {
+    shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
+    let (mut envs, _d) = setup().await;
+    let src = r#"
+fn a.tell(t: Text): Unit / {Log} { Log.info(t) }
+fn b.tell(t: Text): Unit / {Log} { Log.info(t) }
+fn a.run(): Unit / {Log} { a.tell("a") }
+fn b.run(): Unit / {Log} { b.tell("b") }
+"#;
+    edit(&mut envs.cb, src, "human:morgan", "two of a kind").await;
+    let ns = ns(&mut envs).await;
+    assert_eq!(ns["a.tell"], ns["b.tell"]);
+    let hits = Navigator::find_by_effect(&envs.cb, &ns, "log").unwrap();
+    let via = |n: &str| hits.iter().find(|h| h.name == n).unwrap().why.clone().unwrap();
+    assert_eq!((via("a.run"), via("b.run")), ("via a.tell".to_string(), "via b.tell".to_string()));
+    let h = envs.cb.ns_hash_of("main").await.unwrap();
+    let callers = Navigator::new(&mut envs).callers_index(&h).await.unwrap();
+    assert_eq!(callers.of(&ns, "a.tell", &ns["a.tell"]), ["a.run"]);
+    assert_eq!(callers.of(&ns, "b.tell", &ns["b.tell"]), ["b.run"]);
+    // A route to one of them is served under its name, and reaches what that one calls.
+    let routes: IndexMap<String, String> = [("GET /b".to_string(), "b.run".to_string())].into_iter().collect();
+    envs.create("staging", Some(routes), Some(vec!["Log".into()]), None, "human:morgan").await.unwrap();
+    let hit = Navigator::new(&mut envs).find_route(None, "/b", None, "main").await.unwrap().remove(0);
+    assert_eq!((hit.name.as_str(), hit.reaches), ("b.run", vec!["b.run".to_string(), "b.tell".to_string()]));
+    // A workbench file shows the name, and saving it as it is changes nothing.
+    let cb = &mut envs.cb;
+    let text = render_workbench(cb, "main", &[WorkbenchEntry::new("b.run")], None).await.unwrap();
+    assert!(text.contains("b.tell(\"b\")"), "{text}");
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    assert_eq!(save_workbench(cb, &text, &human).await.unwrap().status(), "noop");
+    // Calling the other one is a change, though the code hashes the same.
+    assert_eq!(save_workbench(cb, &text.replace("b.tell(", "a.tell("), &human).await.unwrap().status(), "saved");
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_eq!(cb.callers(&ns, "a.tell").await.unwrap(), ["a.run", "b.run"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workbench_saves_only_what_changed_and_refuses_what_moved_under_you() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes

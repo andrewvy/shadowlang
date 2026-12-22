@@ -1,0 +1,518 @@
+//! Edits follow the names code was written with. Names whose definitions have the same body
+//! share one hash, so a hash can't say which of them a caller means: only the code written with
+//! a name moves with it, and it reads back as it was written.
+
+use shadow_codebase::{Called, Codebase, EditRequest, EditResult, NsMap, PatchOp};
+use shadow_core::ast::{Expr, ExprKind};
+use shadow_lang::core::walk_expr;
+use shadow_store::MemoryStore;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+async fn fresh() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    cb
+}
+
+fn request() -> EditRequest {
+    EditRequest { author: "agent:a".into(), intent: "x".into(), ..Default::default() }
+}
+
+fn source(src: &str) -> EditRequest {
+    EditRequest { source: Some(src.into()), ..request() }
+}
+
+fn rename(from: &str, to: &str) -> EditRequest {
+    EditRequest { renames: vec![(from.into(), to.into())], ..request() }
+}
+
+async fn edit(cb: &mut Codebase, src: &str) -> EditResult {
+    cb.edit("main", &source(src)).await.unwrap()
+}
+
+async fn ns_of(cb: &mut Codebase, branch: &str) -> NsMap {
+    let h = cb.ns_hash_of(branch).await.unwrap();
+    cb.get_ns(&h).await.unwrap()
+}
+
+async fn ns(cb: &mut Codebase) -> NsMap {
+    ns_of(cb, "main").await
+}
+
+async fn view(cb: &mut Codebase, name: &str) -> String {
+    let n = ns(cb).await;
+    cb.view(&n, name).await.unwrap()
+}
+
+async fn callers(cb: &mut Codebase, name: &str) -> Vec<String> {
+    let n = ns(cb).await;
+    cb.callers(&n, name).await.unwrap()
+}
+
+/// The names a definition's code calls, in order (every function here takes nothing).
+fn calls(text: &str) -> Vec<String> {
+    let body = &text[text.find('{').unwrap()..];
+    let mut out = vec![];
+    for (i, _) in body.match_indices("()") {
+        let name = body[..i].rsplit(|c: char| !(c.is_alphanumeric() || c == '.' || c == '#')).next().unwrap();
+        out.push(name.to_string());
+    }
+    out
+}
+
+/// What a function built from whole numbers, `+` and calls works out to.
+fn value(cb: &Codebase, h: &str) -> i64 {
+    let d = cb.def(h);
+    let mut sum = 0;
+    walk_expr(&d.as_term().unwrap().body, &mut |e: &Expr| match &e.k {
+        ExprKind::Lit { v, .. } => sum += v.as_i64().unwrap(),
+        ExprKind::Ref { h, .. } => sum += value(cb, h),
+        _ => {}
+    });
+    sum
+}
+
+/// Each name an edit changed, with how.
+fn ops(r: &EditResult) -> BTreeSet<String> {
+    let one = |o: &PatchOp| match o {
+        PatchOp::Add { name, .. } => format!("+ {name}"),
+        PatchOp::Replace { name, .. } => format!("~ {name}"),
+        PatchOp::Propagate { name, .. } => format!("> {name}"),
+        PatchOp::Rename { from, to, .. } => format!("{from} -> {to}"),
+        PatchOp::Delete { name, .. } => format!("- {name}"),
+    };
+    r.ops.iter().map(one).collect()
+}
+
+fn set<const N: usize>(xs: [&str; N]) -> BTreeSet<String> {
+    xs.map(str::to_string).into()
+}
+
+const LIMITS: &str = "fn pageSize(): Int { 20 }\nfn maxTags(): Int { 20 }\nfn links(): Int { 1 + pageSize() }\nfn tags(): Int { 2 + maxTags() }\n";
+
+#[tokio::test]
+async fn an_edit_moves_only_the_code_written_with_its_name() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    let n0 = ns(&mut cb).await;
+    assert_eq!(n0["pageSize"], n0["maxTags"], "the same body is the same hash");
+    assert_eq!(calls(&view(&mut cb, "links").await), ["pageSize"]);
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["maxTags"]);
+    assert_eq!(callers(&mut cb, "pageSize").await, ["links"]);
+    assert_eq!(callers(&mut cb, "maxTags").await, ["tags"]);
+    // Asked for the hash itself: everyone who refers to it.
+    let h = n0["maxTags"].clone();
+    assert_eq!(callers(&mut cb, &h).await, ["links", "tags"]);
+    assert_eq!(cb.deps(&n0, "tags").await.unwrap(), ["maxTags"]);
+
+    let r = edit(&mut cb, "fn pageSize(): Int { 50 }").await;
+    assert_eq!(ops(&r), set(["~ pageSize", "> links"]));
+    let n1 = ns(&mut cb).await;
+    assert_eq!(n1["tags"], n0["tags"]);
+    assert_eq!((value(&cb, &n1["links"]), value(&cb, &n1["tags"])), (51, 22));
+
+    let r = edit(&mut cb, "fn maxTags(): Int { 5 }").await;
+    assert_eq!(ops(&r), set(["~ maxTags", "> tags"]));
+    let n2 = ns(&mut cb).await;
+    assert_eq!((value(&cb, &n2["links"]), value(&cb, &n2["tags"])), (51, 7));
+
+    // The two come to the same body again, and part again.
+    edit(&mut cb, "fn maxTags(): Int { 50 }").await;
+    let r = edit(&mut cb, "fn pageSize(): Int { 9 }").await;
+    assert_eq!(ops(&r), set(["~ pageSize", "> links"]));
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["maxTags"]);
+}
+
+#[tokio::test]
+async fn code_that_calls_both_names_follows_each() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    edit(&mut cb, "fn both(): Int { maxTags() + pageSize() + maxTags() }").await;
+    let n = ns(&mut cb).await;
+    let kept = n.written().get("both").and_then(|w| w.get(&n["maxTags"])).cloned();
+    assert_eq!(kept, Some(Called::Each(["maxTags", "pageSize", "maxTags"].map(str::to_string).into())));
+    assert_eq!(calls(&view(&mut cb, "both").await), ["maxTags", "pageSize", "maxTags"]);
+    assert_eq!(cb.deps(&n, "both").await.unwrap(), ["maxTags", "pageSize"]);
+    assert_eq!(callers(&mut cb, "pageSize").await, ["both", "links"]);
+    let r = edit(&mut cb, "fn maxTags(): Int { 5 }").await;
+    assert_eq!(ops(&r), set(["~ maxTags", "> both", "> tags"]));
+    let n = ns(&mut cb).await;
+    assert_eq!(value(&cb, &n["both"]), 30);
+    assert_eq!(calls(&view(&mut cb, "both").await), ["maxTags", "pageSize", "maxTags"]);
+    assert!(n.written().is_empty(), "every name holds other code now: nothing is left to keep");
+}
+
+#[tokio::test]
+async fn a_rename_takes_along_the_code_written_with_the_name() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    let r = cb.edit("main", &rename("maxTags", "tagLimit")).await.unwrap();
+    assert_eq!(ops(&r), set(["maxTags -> tagLimit"]));
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["tagLimit"]);
+    assert_eq!(calls(&view(&mut cb, "links").await), ["pageSize"]);
+    // Sorted before the other name now, it is still only itself.
+    cb.edit("main", &rename("tagLimit", "aLimit")).await.unwrap();
+    assert_eq!(calls(&view(&mut cb, "links").await), ["pageSize"]);
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["aLimit"]);
+    let r = edit(&mut cb, "fn aLimit(): Int { 5 }").await;
+    assert_eq!(ops(&r), set(["~ aLimit", "> tags"]));
+    // A name taken over in the edit that renames it: the old code goes along, the new is new.
+    let req = EditRequest { renames: vec![("aLimit".into(), "oldLimit".into())], ..source("fn aLimit(): Int { 5 }\nfn news(): Int { aLimit() }") };
+    let r = cb.edit("main", &req).await.unwrap();
+    assert_eq!(ops(&r), set(["aLimit -> oldLimit", "+ aLimit", "+ news"]));
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["oldLimit"]);
+    let r = edit(&mut cb, "fn aLimit(): Int { 6 }").await;
+    assert_eq!(ops(&r), set(["~ aLimit", "> news"]));
+}
+
+#[tokio::test]
+async fn a_name_in_use_is_not_deleted_for_another_with_its_body() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    let delete = |name: &str| EditRequest { deletes: vec![name.into()], ..request() };
+    for name in ["maxTags", "pageSize"] {
+        let e = cb.edit("main", &delete(name)).await.unwrap_err();
+        assert!(e.message().contains("still referenced"), "{}", e.message());
+    }
+    // Code that calls the other name now: the change is to its text alone, and its hash stays.
+    let before = ns(&mut cb).await;
+    let r = edit(&mut cb, "fn tags(): Int { 2 + pageSize() }").await;
+    assert!(!r.noop);
+    assert_eq!(ops(&r), set(["~ tags"]));
+    let after = ns(&mut cb).await;
+    assert_eq!(after["tags"], before["tags"]);
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["pageSize"]);
+    assert!(edit(&mut cb, "fn tags(): Int { 2 + pageSize() }").await.noop);
+    let r = cb.edit("main", &delete("maxTags")).await.unwrap();
+    assert_eq!(ops(&r), set(["- maxTags"]));
+    let r = edit(&mut cb, "fn pageSize(): Int { 50 }").await;
+    assert_eq!(ops(&r), set(["~ pageSize", "> links", "> tags"]));
+}
+
+#[tokio::test]
+async fn code_left_on_an_old_version_follows_no_other_name_that_holds_it() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    // `tags` can't take the new type of `maxTags`: it stays on the old version, as a to-do.
+    let r = edit(&mut cb, "fn maxTags(): Text { \"five\" }").await;
+    assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["tags"]);
+    let old = ns(&mut cb).await["pageSize"].clone();
+    // `pageSize` holds that version too, and is not what `tags` was written with.
+    let shown = calls(&view(&mut cb, "tags").await);
+    assert!(shown.len() == 1 && shown[0].starts_with('#'), "{shown:?}");
+    assert_eq!(callers(&mut cb, "pageSize").await, ["links"]);
+    let r = edit(&mut cb, "fn pageSize(): Int { 50 }").await;
+    assert_eq!(ops(&r), set(["~ pageSize", "> links"]));
+    let n = ns(&mut cb).await;
+    assert_eq!(value(&cb, &n["tags"]), 22);
+    assert!(cb.def(&old).as_term().is_some());
+    // Back to a number: the to-do follows its name again.
+    let r = edit(&mut cb, "fn maxTags(): Int { 7 }").await;
+    assert_eq!(ops(&r), set(["~ maxTags"]), "{:?}", r.todos);
+    edit(&mut cb, "fn tags(): Int { 2 + maxTags() }").await;
+    let r = edit(&mut cb, "fn maxTags(): Int { 8 }").await;
+    assert_eq!(ops(&r), set(["~ maxTags", "> tags"]));
+}
+
+#[tokio::test]
+async fn functions_that_call_each_other_keep_their_own_names() {
+    let mut cb = fresh().await;
+    let pair = |a: &str, b: &str| {
+        let f = |x: &str, y: &str, end: &str| format!("fn {x}(n: Int): Bool {{ if n < 1 {{ {end} }} else {{ {y}(n - 1) }} }}\n");
+        f(a, b, "true") + &f(b, a, "false")
+    };
+    let src = pair("isEven", "isOdd") + &pair("even", "odd") + "fn six(): Bool { even(6) }\nfn seven(): Bool { isOdd(7) }\n";
+    edit(&mut cb, &src).await;
+    let n0 = ns(&mut cb).await;
+    assert_eq!((&n0["isEven"], &n0["isOdd"]), (&n0["even"], &n0["odd"]));
+    assert!(view(&mut cb, "even").await.contains("odd(n - 1)"));
+    assert!(view(&mut cb, "isEven").await.contains("isOdd(n - 1)"));
+    assert!(view(&mut cb, "six").await.contains("even(6)"));
+    assert_eq!(callers(&mut cb, "isOdd").await, ["isEven", "seven"]);
+    let r = edit(&mut cb, "fn odd(n: Int): Bool { if n < 1 { false } else { !odd(n - 1) } }").await;
+    assert_eq!(ops(&r), set(["~ odd", "> even", "> six"]));
+    let n1 = ns(&mut cb).await;
+    assert_eq!((&n1["isEven"], &n1["isOdd"], &n1["seven"]), (&n0["isEven"], &n0["isOdd"], &n0["seven"]));
+    assert!(view(&mut cb, "isOdd").await.contains("isEven(n - 1)"));
+    // A function that calls itself, under two names.
+    edit(&mut cb, "fn up(n: Int): Int { if n > 9 { n } else { up(n + 1) } }\nfn climb(n: Int): Int { if n > 9 { n } else { climb(n + 1) } }").await;
+    assert!(view(&mut cb, "climb").await.contains("climb(n + 1)"));
+    assert!(view(&mut cb, "up").await.contains("up(n + 1)"));
+    let r = edit(&mut cb, "fn climb(n: Int): Int { if n > 99 { n } else { climb(n + 1) } }").await;
+    assert_eq!(ops(&r), set(["~ climb"]));
+}
+
+#[tokio::test]
+async fn a_type_under_two_names_moves_only_what_was_written_with_the_one_edited() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "type Link = { url: Text }\nfn first(l: Link): Text { l.url }\n").await;
+    // The old shape under a new name, and the name for a new shape: how a type is versioned.
+    let req = EditRequest {
+        renames: vec![("Link".into(), "LinkV1".into())],
+        ..source("type Link = { url: Text, hits: Int }\nfn upgrade(old: LinkV1): Link { Link { url: old.url, hits: 0 } }")
+    };
+    cb.edit("main", &req).await.unwrap();
+    assert!(view(&mut cb, "first").await.starts_with("fn first(l: LinkV1): Text"));
+    assert!(view(&mut cb, "upgrade").await.starts_with("fn upgrade(old: LinkV1): Link"));
+    let r = edit(&mut cb, "type Link = { url: Text, hits: Int, title: Text }").await;
+    assert!(ops(&r).contains("~ Link") && !ops(&r).contains("> first"), "{:?}", ops(&r));
+    assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["upgrade"], "it builds a Link without a title");
+    // A type that holds an edited type moves with it, and so does what is written with either.
+    let mut cb = fresh().await;
+    edit(&mut cb, "type Price = { cents: Int }\ntype Item = { name: Text, price: Price }\ntype Cart = { items: List<Item> }\nfn size(c: Cart): Int { List.length(c.items) }").await;
+    let r = edit(&mut cb, "type Price = { cents: Int, currency: Text }").await;
+    assert_eq!(ops(&r), set(["~ Price", "> Item", "> Cart", "> size"]));
+    let n = ns(&mut cb).await;
+    assert!(cb.view(&n, "size").await.unwrap().starts_with("fn size(c: Cart): Int"));
+    // Edited together with one that doesn't change itself.
+    let r = edit(&mut cb, "type Price = { cents: Int }\ntype Cart = { items: List<Item>, note: Text }").await;
+    assert_eq!(ops(&r), set(["~ Price", "> Item", "~ Cart", "> size"]));
+}
+
+#[tokio::test]
+async fn merges_follow_names_in_every_order() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    for (branch, src) in [("page", "fn pageSize(): Int { 50 }"), ("tag", "fn maxTags(): Int { 5 }"), ("more", "fn more(): Int { 3 + maxTags() }")] {
+        cb.fork("main", branch).await.unwrap();
+        cb.edit(branch, &source(src)).await.unwrap();
+    }
+    let mut seen = BTreeSet::new();
+    for (i, order) in [["page", "tag", "more"], ["more", "page", "tag"], ["tag", "more", "page"], ["more", "tag", "page"]].iter().enumerate() {
+        let into = format!("into{i}");
+        cb.fork("main", &into).await.unwrap();
+        for from in order {
+            cb.merge(from, &into, "human:me").await.unwrap();
+        }
+        let n = ns_of(&mut cb, &into).await;
+        assert_eq!(["links", "tags", "more"].map(|x| value(&cb, &n[x])), [51, 7, 8], "{order:?}");
+        assert_eq!(calls(&cb.view(&n, "more").await.unwrap()), ["maxTags"]);
+        seen.insert(cb.ns_hash_of(&into).await.unwrap());
+        // Worked out from the changes alone, it is the same.
+        let (ptr, _) = cb.get_branch(&into).await.unwrap().unwrap();
+        let heads = cb.branch_set(&ptr).await.unwrap().heads;
+        let m = cb.materialize(&heads).await.unwrap();
+        assert_eq!(cb.put_ns(&m), ptr.ns);
+    }
+    assert_eq!(seen.len(), 1);
+}
+
+#[tokio::test]
+async fn backing_out_an_edit_gives_its_callers_back_and_no_others() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    let base = cb.ns_hash_of("main").await.unwrap();
+    let r = edit(&mut cb, "fn maxTags(): Int { 5 }").await;
+    let id = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
+    edit(&mut cb, "fn pageSize(): Int { 50 }").await;
+    cb.back_out(&id, "main", false, "human:me").await.unwrap();
+    let n = ns(&mut cb).await;
+    assert_eq!((value(&cb, &n["links"]), value(&cb, &n["tags"])), (51, 22));
+    assert_eq!(calls(&view(&mut cb, "tags").await), ["maxTags"]);
+    edit(&mut cb, "fn pageSize(): Int { 20 }").await;
+    assert_eq!(cb.ns_hash_of("main").await.unwrap(), base);
+}
+
+#[tokio::test]
+async fn a_conflict_between_names_with_one_body_is_only_about_the_name_written() {
+    let mut cb = fresh().await;
+    edit(&mut cb, LIMITS).await;
+    cb.fork("main", "other").await.unwrap();
+    edit(&mut cb, "fn maxTags(): Int { 5 }").await;
+    cb.edit("other", &source("fn maxTags(): Int { 6 }")).await.unwrap();
+    cb.merge("other", "main", "human:me").await.unwrap();
+    assert_eq!(cb.held("main").await.unwrap().iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["maxTags"]);
+    edit(&mut cb, "fn pageSize(): Int { 50 }").await;
+    edit(&mut cb, "fn maxTags(): Int { 7 }").await;
+    let n = ns(&mut cb).await;
+    assert_eq!((value(&cb, &n["links"]), value(&cb, &n["tags"])), (51, 9));
+}
+
+#[tokio::test]
+async fn doc_links_keep_the_name_they_were_written_with() {
+    let mut cb = fresh().await;
+    edit(&mut cb, &format!("{LIMITS}\n/// See [maxTags], not [pageSize].\nfn about(): Int {{ 1 }}\n\n/// Beside it, [trim].\nfn b.about(): Int {{ 1 }}\nfn a.trim(): Int {{ 3 }}\nfn b.trim(): Int {{ 3 }}\n")).await;
+    let doc = async |cb: &mut Codebase, name: &str| {
+        let (n, m) = (ns(cb).await, cb.doc_map("main").await.unwrap());
+        cb.doc_source(&n, &m, name).await.unwrap().unwrap().0
+    };
+    assert_eq!(doc(&mut cb, "about").await.trim(), "See [maxTags], not [pageSize].");
+    assert_eq!(doc(&mut cb, "b.about").await.trim(), "Beside it, [b.trim].");
+    // Edited or renamed, a target is still the one that was written.
+    edit(&mut cb, "fn maxTags(): Int { 5 }\nfn b.trim(): Int { 4 }").await;
+    assert_eq!(doc(&mut cb, "about").await.trim(), "See [maxTags], not [pageSize].");
+    assert_eq!(doc(&mut cb, "b.about").await.trim(), "Beside it, [b.trim].");
+    cb.edit("main", &rename("pageSize", "perPage")).await.unwrap();
+    assert_eq!(doc(&mut cb, "about").await.trim(), "See [maxTags], not [perPage].");
+}
+
+// ---------- any edits, against a model that knows only names ----------
+
+/// A function: how deep it may sit (it calls only shallower ones), a number and what it calls.
+#[derive(Clone, Debug)]
+struct F {
+    depth: usize,
+    n: i64,
+    calls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Model(BTreeMap<String, F>);
+
+impl Model {
+    fn source(&self, name: &str) -> String {
+        let f = &self.0[name];
+        format!("fn {name}(): Int {{ {}{} }}\n", f.n, f.calls.iter().map(|c| format!(" + {c}()")).collect::<String>())
+    }
+    fn value(&self, name: &str) -> i64 {
+        let f = &self.0[name];
+        f.n + f.calls.iter().map(|c| self.value(c)).sum::<i64>()
+    }
+    fn callers(&self, name: &str) -> Vec<String> {
+        self.0.iter().filter(|(_, f)| f.calls.iter().any(|c| c == name)).map(|(n, _)| n.clone()).collect()
+    }
+    fn rename(&mut self, from: &str, to: &str) {
+        let f = self.0.remove(from).unwrap();
+        self.0.insert(to.into(), f);
+        for c in self.0.values_mut().flat_map(|f| &mut f.calls).filter(|c| *c == from) {
+            *c = to.into();
+        }
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n.max(1) as u64) as usize
+    }
+    fn pick<'a>(&mut self, xs: &'a [String]) -> &'a String {
+        &xs[self.below(xs.len())]
+    }
+    /// A body: few numbers and few calls, so that names often share one.
+    fn body(&mut self, m: &Model, depth: usize) -> F {
+        let below: Vec<String> = m.0.iter().filter(|(_, f)| f.depth < depth).map(|(n, _)| n.clone()).collect();
+        let calls = if below.is_empty() { vec![] } else { (0..self.below(4)).map(|_| self.pick(&below).clone()).collect() };
+        F { depth, n: 1 + self.below(2) as i64, calls }
+    }
+}
+
+/// The branch is what the model says: every name's value, text and callers, however many share
+/// a body; its text saves to itself, and its changes alone give the same namespace.
+async fn agrees(cb: &mut Codebase, branch: &str, m: &Model, after: &str) {
+    let n = ns_of(cb, branch).await;
+    assert_eq!(n.keys().cloned().collect::<BTreeSet<_>>(), m.0.keys().cloned().collect(), "{after}");
+    let mut all = String::new();
+    for (name, f) in &m.0 {
+        assert_eq!(value(cb, &n[name]), m.value(name), "{after}: {name}");
+        let text = cb.view(&n, name).await.unwrap();
+        assert_eq!(calls(&text), f.calls, "{after}: {name}");
+        assert_eq!(cb.callers(&n, name).await.unwrap(), m.callers(name), "{after}: {name}");
+        all += &(text + "\n");
+    }
+    let r = cb.edit(branch, &source(&all)).await.unwrap();
+    assert!(r.noop, "{after}: {:?}", r.ops);
+    let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
+    let heads = cb.branch_set(&ptr).await.unwrap().heads;
+    let made = cb.materialize(&heads).await.unwrap();
+    assert_eq!(cb.put_ns(&made), ptr.ns, "{after}");
+}
+
+#[tokio::test]
+async fn any_edits_follow_names() {
+    for seed in 1..=6u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut cb = fresh().await;
+        let mut m = Model::default();
+        for i in 0..9 {
+            let f = rng.body(&m, i / 3);
+            m.0.insert(format!("f{}", (i * 5) % 9), f);
+        }
+        let all: String = m.0.keys().map(|n| m.source(n)).collect();
+        edit(&mut cb, &all).await;
+        agrees(&mut cb, "main", &m, "the first edit").await;
+        for step in 0..25 {
+            let names: Vec<String> = m.0.keys().cloned().collect();
+            let mut req = request();
+            match rng.below(10) {
+                // New bodies for one to three names, one of them perhaps new.
+                0..=5 => {
+                    let mut src = String::new();
+                    for _ in 0..=rng.below(3) {
+                        let name = if rng.below(6) == 0 { format!("g{step}") } else { rng.pick(&names).clone() };
+                        let depth = m.0.get(&name).map_or(2, |f| f.depth);
+                        let f = rng.body(&m, depth);
+                        m.0.insert(name.clone(), f);
+                        src += &format!("//{name}\n");
+                    }
+                    let written: BTreeSet<&str> = src.lines().map(|l| &l[2..]).collect();
+                    req.source = Some(written.into_iter().map(|n| m.source(n)).collect());
+                }
+                // A new name, before or after the others that share its body.
+                6 | 7 => {
+                    let (from, to) = (rng.pick(&names).clone(), format!("{}{step}", ["a", "z"][rng.below(2)]));
+                    m.rename(&from, &to);
+                    if rng.below(2) == 0 {
+                        // And the old name for something else, in the same edit.
+                        let f = rng.body(&m, m.0[&to].depth);
+                        m.0.insert(from.clone(), f);
+                        req.source = Some(m.source(&from));
+                    }
+                    req.renames = vec![(from, to)];
+                }
+                // Gone, if nothing calls it.
+                _ => {
+                    let name = rng.pick(&names).clone();
+                    req.deletes = vec![name.clone()];
+                    if !m.callers(&name).is_empty() {
+                        assert!(cb.edit("main", &req).await.is_err(), "seed {seed}, step {step}: {name} is in use");
+                        continue;
+                    }
+                    m.0.remove(&name);
+                }
+            }
+            let after = format!("seed {seed}, step {step}: {:?} {:?} {:?}", req.renames, req.deletes, req.source);
+            cb.edit("main", &req).await.unwrap_or_else(|e| panic!("{after}: {}", e.message()));
+            agrees(&mut cb, "main", &m, &after).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn any_merges_follow_names() {
+    for seed in 1..=6u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03));
+        let mut cb = fresh().await;
+        let mut m = Model::default();
+        for i in 0..9 {
+            let f = rng.body(&m, i / 3);
+            m.0.insert(format!("f{}", (i * 5) % 9), f);
+        }
+        let all: String = m.0.keys().map(|n| m.source(n)).collect();
+        edit(&mut cb, &all).await;
+        for round in 0..5 {
+            let side = format!("side{round}");
+            cb.fork("main", &side).await.unwrap();
+            // Each side writes names of its own, against the code both started from.
+            let start = m.clone();
+            let names: Vec<String> = m.0.keys().cloned().collect();
+            for (at, branch) in ["main", side.as_str()].into_iter().enumerate() {
+                for step in 0..1 + rng.below(3) {
+                    let mine: Vec<String> = names.iter().enumerate().filter(|(i, _)| i % 2 == at).map(|(_, n)| n.clone()).collect();
+                    let name = if rng.below(5) == 0 { format!("g{round}{at}{step}") } else { rng.pick(&mine).clone() };
+                    let f = rng.body(&start, start.0.get(&name).map_or(2, |f| f.depth));
+                    m.0.insert(name.clone(), f);
+                    cb.edit(branch, &source(&m.source(&name))).await.unwrap();
+                }
+            }
+            cb.merge(&side, "main", "human:me").await.unwrap();
+            cb.merge("main", &side, "human:me").await.unwrap();
+            assert_eq!(cb.ns_hash_of("main").await.unwrap(), cb.ns_hash_of(&side).await.unwrap(), "seed {seed}, round {round}");
+            agrees(&mut cb, "main", &m, &format!("seed {seed}, round {round}")).await;
+        }
+    }
+}

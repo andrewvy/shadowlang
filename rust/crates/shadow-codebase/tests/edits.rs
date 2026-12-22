@@ -438,6 +438,18 @@ fn open(dir: &Path) -> Codebase {
     Codebase::new(Arc::new(DirStore::open(dir).unwrap()))
 }
 
+/// What the namespace of these steps now also holds, beside the names the corpus knew: what a
+/// definition calls code that two names hold (the tutorial's `Pair` is std's, letter for letter).
+fn kept_names(step: &str) -> Value {
+    match step {
+        "examples/tutorial/09-types.shd" => json!({ "genericsWork": { "sh1_10b4ccc1b35a8eb266925be0aa9cd044": "swap" } }),
+        "examples/tutorial/10-libraries.shd" => {
+            json!({ "librariesWork": { "sh1_142e388ce10e520ac98108b5b7288588": "std.Pair" }, "topWords": { "sh1_142e388ce10e520ac98108b5b7288588": "std.Pair" } })
+        }
+        _ => json!({}),
+    }
+}
+
 #[test]
 fn edits_match_the_corpus() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
@@ -460,7 +472,10 @@ fn edits_match_the_corpus() {
                 let r = cb
                     .compute_edit(&base, &EditRequest { source: Some(source), author: "corpus".into(), intent: "corpus".into(), ..Default::default() })
                     .await?;
-                Ok::<String, Box<shadow_core::error::ShadowError>>(cb.put_ns(&r.ns))
+                let kept = json!(r.ns.written());
+                assert_eq!(kept, kept_names(step["file"].as_str().unwrap()), "{}", step["file"]);
+                let names: NsMap = r.ns.into_iter().collect();
+                Ok::<String, Box<shadow_core::error::ShadowError>>(cb.put_ns(&names))
             });
             match got {
                 Ok(h) if h == step["result"].as_str().unwrap() => {}

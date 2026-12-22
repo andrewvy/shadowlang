@@ -13,6 +13,10 @@ use std::collections::HashMap;
 pub trait Names {
     fn term(&self, h: &str) -> Option<String>;
     fn type_(&self, h: &str) -> Option<String>;
+    /// How code that refers to a definition by name (rather than by hash) shows that name.
+    fn written(&self, name: &str) -> String {
+        name.to_string()
+    }
 }
 
 /// Names as a file with these `use` lines writes them: `ui.page` prints `page` under
@@ -46,6 +50,9 @@ impl Names for Imported<'_> {
     }
     fn type_(&self, h: &str) -> Option<String> {
         self.names.type_(h).map(|n| shorten(&n, self.imports))
+    }
+    fn written(&self, name: &str) -> String {
+        shorten(&self.names.written(name), self.imports)
     }
 }
 
@@ -922,7 +929,7 @@ impl<'a> Printer<'a> {
             ExprKind::Ref { h, .. } => self.ref_name(h),
             ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
             ExprKind::CRef { i, .. } => self.ref_name(&format!("{}.{i}", self.comp)),
-            ExprKind::BRef { name, .. } => name.clone(),
+            ExprKind::BRef { name, .. } => self.names.written(name),
             ExprKind::Builtin { name, .. } => crate::core::unversioned(name).to_string(),
             ExprKind::Call { f, args, using, pipe } => {
                 if *pipe && let Some(t) = self.pipe(e, scope, depth) {

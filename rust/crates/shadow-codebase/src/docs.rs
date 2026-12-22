@@ -215,15 +215,22 @@ impl DocMap {
 pub fn docs_ns(ns: &NsMap, alias: Option<&str>, skip: &dyn Fn(&str, &str) -> bool) -> NsMap {
     let Some(a) = alias.filter(|a| !a.is_empty() && !ns.contains_key(*a)) else { return ns.clone() };
     let mut out = NsMap::new();
+    let mut written = ns.written().clone();
     for (n, h) in ns {
-        if skip(n, h) || ns.contains_key(&format!("{a}.{n}")) {
+        let under = format!("{a}.{n}");
+        if skip(n, h) || ns.contains_key(&under) {
             continue;
         }
-        out.insert(format!("{a}.{n}"), h.clone());
+        if let Some(w) = ns.written().get(n) {
+            written.insert(under.clone(), w.clone());
+        }
+        out.insert(under, h.clone());
     }
     for (n, h) in ns {
         out.entry(n.clone()).or_insert_with(|| h.clone());
     }
+    out.set_written(written);
+    out.alias = Some(a.to_string());
     out
 }
 
@@ -231,11 +238,13 @@ impl Codebase {
     /// Names a library's docs don't write under its alias: what it pins (`css.px` stays
     /// `css.px`), and trait impls, which have no name to write and must stay one impl.
     fn skip_in_docs_ns(&self, ns: &NsMap, n: &str, h: &str) -> bool {
-        let head = n.split('.').next().unwrap_or(n);
-        if ns.get(head).and_then(|h| self.try_def(h)).is_some_and(|d| matches!(*d, Def::Lib(_))) {
-            return true;
-        }
-        self.try_def(h).is_some_and(|d| matches!(&*d, Def::Fn(t) if t.impl_.is_some()))
+        self.in_library(ns, n) || self.try_def(h).is_some_and(|d| matches!(&*d, Def::Fn(t) if t.impl_.is_some()))
+    }
+
+    /// Is this name a pinned library's (its alias, or a name under it)?
+    fn in_library(&self, ns: &NsMap, name: &str) -> bool {
+        let head = name.split('.').next().unwrap_or(name);
+        ns.get(head).is_some_and(|h| self.is_lib_hash(h))
     }
 
     /// The namespace a branch's docs are read against: for a library (its doc map names it),
@@ -655,19 +664,47 @@ impl Codebase {
         ns.iter().filter(|(_, h)| self.try_def(h).is_some_and(|d| matches!(*d, Def::Lib(_)))).map(|(a, _)| format!("{a}.{name}")).find(|q| ns.contains_key(q))
     }
 
-    /// The name a link shows today: a definition's current name (found by hash, then by the
-    /// name it was written with), or the built-in's name. None when the target is gone.
-    pub fn link_name(&self, ns: &NsMap, rev: &HashMap<&str, &str>, l: &DocLink) -> Option<String> {
-        match &l.to {
-            LinkTo::Def { h } => rev.get(h.as_str()).map(|n| n.to_string()).or_else(|| ns.contains_key(&l.name).then(|| l.name.clone())),
-            LinkTo::Member { h, member } => rev.get(h.as_str()).map(|n| format!("{n}.{member}")).or_else(|| {
-                let (parent, _) = l.name.rsplit_once('.')?;
-                ns.contains_key(parent).then(|| l.name.clone())
-            }),
-            LinkTo::Builtin { name } | LinkTo::Type { name } | LinkTo::Effect { name } | LinkTo::Lint { name } => Some(name.clone()),
-            LinkTo::Error { code } => Some(code.clone()),
-            LinkTo::Guide { name } => Some(format!("{}{name}", shadow_docs::GUIDE)),
+    /// The name a link in `owner`'s doc shows today, None when its target is gone. Several names
+    /// can hold the code it was written for, so it is the name it was written with where that
+    /// still holds it, or was changed since; a definition that was renamed is found by its hash.
+    /// A pinned library's docs only ever mean a library's code, whatever this branch has under
+    /// the same names.
+    pub fn link_name(&self, ns: &NsMap, rev: &HashMap<&str, &str>, owner: &str, l: &DocLink) -> Option<String> {
+        let (h, member) = match &l.to {
+            LinkTo::Def { h } => (h, None),
+            LinkTo::Member { h, member } => (h, Some(member.as_str())),
+            LinkTo::Builtin { name } | LinkTo::Type { name } | LinkTo::Effect { name } | LinkTo::Lint { name } => return Some(name.clone()),
+            LinkTo::Error { code } => return Some(code.clone()),
+            LinkTo::Guide { name } => return Some(format!("{}{name}", shadow_docs::GUIDE)),
+        };
+        let mut tries = self.link_tries(ns, owner, &l.name);
+        let alias = self.in_library(ns, owner).then(|| owner.split('.').next().unwrap_or(owner));
+        if let Some(a) = alias {
+            // Its docs write its own names under the alias it suggests (`text.x` in acme/text).
+            if let Some(Def::Lib(lib)) = ns.get(a).and_then(|h| self.try_def(h)).as_deref()
+                && let Some(own) = lib.name.rsplit('/').next().and_then(|suggested| l.name.strip_prefix(suggested)?.strip_prefix('.'))
+            {
+                tries.insert(0, format!("{a}.{own}"));
+            }
+            tries.retain(|t| self.in_library(ns, t));
         }
+        let defs = || {
+            tries.iter().filter_map(|t| match member {
+                Some(m) => t.strip_suffix(m)?.strip_suffix('.'),
+                None => Some(t.as_str()),
+            })
+        };
+        let changed = || defs().find(|n| ns.contains_key(*n));
+        let found = defs().find(|n| ns.get(*n) == Some(h)).or_else(|| match alias {
+            Some(a) => {
+                let named = |of: &dyn Fn(&str) -> bool| ns.iter().find(|(n, x)| *x == h && of(n)).map(|(n, _)| n.as_str());
+                let own = |n: &str| n.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
+                named(&own).or_else(|| named(&|n| self.in_library(ns, n))).or_else(changed)
+            }
+            None => changed().or_else(|| rev.get(h.as_str()).copied()),
+        })?;
+        let n = ns.shown(found);
+        Some(member.map_or_else(|| n.to_string(), |m| format!("{n}.{m}")))
     }
 
     /// Build the stored form of one `///` block, checking every link and example.
@@ -1000,11 +1037,11 @@ impl Codebase {
     pub async fn doc_source(&mut self, ns: &NsMap, map: &DocMap, name: &str) -> CbResult<Option<(String, IndexMap<String, String>)>> {
         let Some(f) = self.find_doc(ns, map, name).await? else { return Ok(None) };
         let rev = reverse(ns);
-        let text = |p: &DocPart| {
-            shadow_docs::decode(&p.md, &|i| p.links.get(i).map(|l| self.link_name(ns, &rev, l).unwrap_or_else(|| l.name.clone())).unwrap_or_default())
+        let text = |owner: &str, p: &DocPart| {
+            shadow_docs::decode(&p.md, &|i| p.links.get(i).map(|l| self.link_name(ns, &rev, owner, l).unwrap_or_else(|| l.name.clone())).unwrap_or_default())
         };
-        let members = f.obj.members.iter().map(|(k, p)| (k.clone(), text(p))).collect();
-        Ok(Some((text(&f.obj.part), members)))
+        let members = f.obj.members.iter().map(|(k, p)| (k.clone(), text(&format!("{name}.{k}"), p))).collect();
+        Ok(Some((text(name, &f.obj.part), members)))
     }
 
     /// A definition's printed source with its docs above it and above its members.

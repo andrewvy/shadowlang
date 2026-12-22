@@ -430,9 +430,14 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             // Queued by an older version: run what its name is now.
             for old in rec.history.iter().rev() {
                 let Ok(m) = envs.cb.get_ns(old).await else { continue };
-                if let Some((name, _)) = m.iter().find(|(_, h)| *h == f) {
-                    return cur.get(name).cloned().ok_or_else(|| format!("{name}, the job's function, is not in the version served"));
+                let names = m.names_of(f);
+                let Some(name) = names.first() else { continue };
+                // Names that shared this code and have parted since: the job doesn't say which
+                // of them it is, so it runs the code it was queued with.
+                if names.iter().any(|n| cur.get(*n) != cur.get(*name)) {
+                    return Ok(f.clone());
                 }
+                return cur.get(*name).cloned().ok_or_else(|| format!("{name}, the job's function, is not in the version served"));
             }
             // A function with no name in any version kept (a library's, say): run it as queued.
             Ok(f.clone())

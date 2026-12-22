@@ -40,6 +40,14 @@ pub trait TypeEnv {
     fn term_def(&self, _e: &Expr) -> Option<Arc<TermDef>> {
         None
     }
+    /// The hash of the stored definition a ref / bref stands for. None for one of the patch
+    /// being checked, which has no hash yet.
+    fn stored_hash(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::Ref { h, .. } => Some(h.clone()),
+            _ => None,
+        }
+    }
     /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None
