@@ -573,6 +573,49 @@ fn markup(): Unit / {Jobs} { queue(bold()) }
     check(SRC, &[("named", "()")]);
 }
 
+#[test]
+fn a_secret_is_changed_by_the_programs_own_function() {
+    check(
+        r#"
+fn upper(s: Secret<Text>): Secret<Text> / {Declassify} { Secret.map(s, Text.upper) }
+fn mapped(): List<Bool> / {Declassify} { [Secret.equals(upper(Secret.wrap("abc")), "ABC"), Secret.equals(upper(Secret.wrap("abc")), "abc")] }
+fn twice(): Bool / {Declassify} { Secret.equals(Secret.map(upper(Secret.wrap("abc")), fn(t: Text) => t ++ "d"), "ABCd") }
+fn ofItsLength(): Bool / {Declassify} { Secret.equals(Secret.map(Secret.map(Secret.wrap("abc"), Text.length), Int.toText), "3") }
+"#,
+        &[("mapped", "[true, false]"), ("twice", "true"), ("ofItsLength", "true")],
+    );
+    // One of the environment stays with the server.
+    check_stops(
+        r#"fn sealed(): Secret<Text> / {Declassify, Secrets} { Secret.map(Secrets.get("stripe"), Text.upper) }"#,
+        &[("sealed", "secret stripe is sealed to the environment, so it can't be mapped: send it with Request.withAuth or sign with Secrets.hmacSha256")],
+    );
+}
+
+#[test]
+fn events_and_uploads_are_values_like_any_other() {
+    check(
+        r#"
+fn read(t: Text): DecodedEvents { EventDecoder.feed(EventDecoder.new(), Bytes.fromText(t)) }
+fn events(): List<ServerEvent> { read("data: hi\n\nevent: end\nid: 7\ndata: bye\n\n").events }
+fn again(): List<ServerEvent> { [ServerEvent { event: "", data: "hi", id: "" }, ServerEvent { event: "end", data: "bye", id: "7" }] }
+fn compared(): List<Bool> { [events() == again(), Json.encode(events()) == Json.encode(again())] }
+fn changed(): List<Text> { List.map(events(), fn(e: ServerEvent) => (ServerEvent { ..e, event: "x" }).event ++ e.data) }
+
+fn files(): List<Upload> { Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")) }
+fn copies(): List<Upload> {
+  List.map(files(), fn(u: Upload) => Upload { field: "photo", filename: "a.txt", contentType: "text/plain", size: 2, sha256: u.sha256 })
+}
+fn uploads(): List<Bool> { [files() == copies(), Json.encode(files()) == Json.encode(copies())] }
+"#,
+        &[
+            ("events", r#"[{ data: "hi", event: "", id: "" }, { data: "bye", event: "end", id: "7" }]"#),
+            ("compared", "[true, true]"),
+            ("changed", r#"["xhi", "xbye"]"#),
+            ("uploads", "[true, true]"),
+        ],
+    );
+}
+
 /// Tables whose rows and keys a handler of `Db` passes on.
 const ROWS: &str = r#"
 type State = Open | Held(Text, Int)

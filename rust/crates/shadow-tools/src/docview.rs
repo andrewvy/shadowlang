@@ -247,7 +247,7 @@ fn builtin_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(String, Vec<(St
     let b = builtin(name)?;
     let names = cb.names(ns);
     let eff = match &b.sig {
-        Type::Fn { eff, .. } => eff.iter().map(|e| (e.clone(), effect_info(e).is_some_and(|i| i.reversible))).collect(),
+        Type::Fn { eff, .. } => named_effects(eff),
         _ => vec![],
     };
     Some((format!("{name} : {}", print_type(&b.sig, &names, None, &[])), eff))
@@ -256,11 +256,14 @@ fn builtin_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(String, Vec<(St
 fn effects_of(d: &Def) -> Vec<(String, bool)> {
     let Def::Fn(f) = d else { return vec![] };
     match &f.sig {
-        Type::Fn { eff, .. } => {
-            eff.iter().filter(|e| !e.starts_with('$') && effect_info(e).is_some()).map(|e| (e.clone(), effect_info(e).is_some_and(|i| i.reversible))).collect()
-        }
+        Type::Fn { eff, .. } => named_effects(eff),
         _ => vec![],
     }
+}
+
+/// The effects among these that have a name, not variables, and whether each can be undone.
+fn named_effects(eff: &[String]) -> Vec<(String, bool)> {
+    eff.iter().filter(|e| !e.starts_with('$')).filter_map(|e| Some((e.clone(), effect_info(e)?.reversible))).collect()
 }
 
 /// The items under a namespace prefix: the branch's names, then built-ins.

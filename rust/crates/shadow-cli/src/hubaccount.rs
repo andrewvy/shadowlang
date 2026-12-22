@@ -328,6 +328,7 @@ pub async fn hub_join(a: &Args) -> R<u8> {
         }
         eprintln!("{} Serving {env} (systemctl status shadow).", green("✓"));
     } else {
+        eprintln!("  Start it with:");
         println!("SHADOW_HOME={} {serve}", dir.display());
     }
     Ok(0)

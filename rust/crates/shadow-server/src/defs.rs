@@ -4,6 +4,8 @@
 
 use shadow_codebase::Codebase;
 use shadow_core::ast::Def;
+use shadow_deploy::env::behind;
+use shadow_lang::print::Names;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, Error};
 use std::collections::HashMap;
@@ -65,6 +67,15 @@ impl ServerDefs {
     pub fn compile_loaded(&self) -> usize {
         let loaded = self.0.loaded.read().unwrap();
         loaded.iter().filter(|(h, d)| shadow_runtime::compile::compile_def(h, d).is_some()).count()
+    }
+
+    /// The name in version `ns` of the function behind a route that is served by `h`.
+    pub async fn name(&self, ns: &str, h: &str) -> Option<String> {
+        let mut cb = self.0.cb.lock().await;
+        let names = cb.get_ns(ns).await.ok()?;
+        let d = cb.get_def(h).await.ok()?;
+        let handler = behind(&cb, &d).map_or(h, |b| b.handler);
+        cb.names(&names).term(handler)
     }
 
     /// Whether the loaded code declares the asset whose bytes hash to `sha`.

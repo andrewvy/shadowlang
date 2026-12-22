@@ -1192,7 +1192,9 @@ impl Runtime {
         if name.starts_with("Durable.") {
             return self.durable(name, args);
         }
-        if is_effect_op(name) {
+        // Secret.map runs the program's own function on the value: no handler can do that, so the
+        // runtime does, and checks its grant (builtins.rs).
+        if is_effect_op(name) && name != "Secret.map" {
             return self.perform(name, args);
         }
         if name == "catch" {

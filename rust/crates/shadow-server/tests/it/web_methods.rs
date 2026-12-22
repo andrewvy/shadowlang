@@ -133,10 +133,11 @@ async fn the_table_answers_wrong_methods_head_options_and_unmatched_requests() {
     assert_eq!(r.text().await.unwrap(), "");
     // OPTIONS without a route or CORS policy: 204 with Allow.
     assert_eq!(parts(send(M::OPTIONS, "/notes/n1").await.unwrap()).await, (204, Some("GET, HEAD, DELETE, OPTIONS".into()), json!("")));
-    // No route: JSON for an API client, the old plain text for a browser.
+    // No route: JSON for an API client, a page for a browser.
     assert_eq!(parts(send(M::GET, "/nope").await.unwrap()).await, (404, None, err("not_found", "no route for GET /nope")));
     let r = c.get(format!("{base}/nope")).header("accept", "text/html").send().await.unwrap();
-    assert_eq!((r.status().as_u16(), r.text().await.unwrap()), (404, "no route\n".to_string()));
+    let (status, body) = (r.status().as_u16(), r.text().await.unwrap());
+    assert!(status == 404 && body.contains("There is nothing at /nope."), "{body}");
     // The Respond impl answers over HTTP as it does in Router.handle.
     let r = send(M::GET, "/teapot").await.unwrap();
     assert_eq!(r.headers().get("x-refused").unwrap(), "yes");

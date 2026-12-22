@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/in
 irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 ```
 
-Check with `shadow version`, in a new terminal if the script added a folder to your PATH. Run the same command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
+If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
 
 **Building from source.** On any other platform, or to run a version you changed, you need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition):
 
@@ -574,6 +574,8 @@ patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
   ↻ report  #ac41be9dfa -> #26be6c409d  (dependency changed)
 ```
 
+Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
+
 `~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
 
 Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
@@ -985,7 +987,7 @@ The server keeps you safe from a few classic mistakes:
 
 - A request body over 1 MiB (or the route's `Router.limit`, below) gets `413` before any code runs.
 - Header values with line breaks are refused (no header injection), and code can't set the headers the server owns, such as `content-length` or `x-shadow-*`, `content-security-policy` or `x-content-type-options` (every response is sent with `nosniff`). A `Content-Type` that a browser would run, such as HTML, SVG, XML or JavaScript, is refused too: make pages with markup and `Response.html`, which escapes what goes in, and send files with `Response.file`.
-- If your code fails, the client sees only `500 internal error (error <id>)`. The real error goes to the server log under the same id, so you can find it.
+- If your code fails, the client sees only `500 internal error (error <id>)`; a browser gets a page with that id. The real error goes to the server log under the same id, so you can find it. On `dev`, opened on your own machine, the page also says what went wrong and in which function.
 
 `Response`, `Request` and `Json` are ordinary values, so tests can check them. `shadow run` takes a request as text, like `shadow run notes.search "GET /search?q=1"`, or as JSON with `method`, `path`, `headers` and `body`:
 
@@ -1142,7 +1144,7 @@ shadow promote dev
 - `Route.with(guard, r)`: a guard is `fn(req: Request): Result<c, HttpError>` (or `Result<c, Response>`). Its `Ok` value is the first argument of each handler under it, followed by the handler's extractors. A guard inside another takes the outer one's value first: `fn(outer: C, req: Request): Result<d, HttpError>`.
   A guard is also how an app hands its own functions and tables to routes it didn't write. A library's handlers take a value with an effect variable, `fn auth.ask<e>(s: auth.Setup<{e}>, req: Request): Response / {e}`, its routes are a `Router<auth.Setup<{e}>>`, and the app mounts them under a guard that returns, say, an `auth.Setup<{Net<Mail>, Secrets}>`. Each route then performs exactly what that type names.
 - `Router.layer(r, layer)`: a layer is `fn(req: Request, next: fn(Request) -> Response / {e}): Response / {..., e}`. It wraps every route of `r` (the fallback too, if `r` has it). The last layer added is the outermost.
-- `Router.fallback(r, handler)` answers what no route matches. Only the outermost router has one. Without one, an unmatched request gets a JSON `404` (`{"error":{"code":"not_found","message":"no route for GET /nope"}}`), or plain text if the client asks for HTML.
+- `Router.fallback(r, handler)` answers what no route matches. Only the outermost router has one. Without one, an unmatched request gets a JSON `404` (`{"error":{"code":"not_found","message":"no route for GET /nope"}}`); a browser gets a page. On `dev`, opened on your own machine, that page lists the routes there are.
 - **Methods.** A path that matches with the wrong method gets `405` with an `Allow` header, before the fallback. A `GET` route also answers `HEAD` (with no body), and `OPTIONS` gets `204` with `Allow` unless a route or a CORS policy answers it.
 - Handlers, guards, layers and extractor impls in a router must be named functions, not lambdas, so the evidence can name them. A router function takes nothing and performs no effects (`fn notes.router(): Router`). Routes from a router and `--route`s can be mixed, but not for the same route. `--no-router` stops using it, and `--unroute "GET /x"` drops one `--route`.
 - Builtin layers:
@@ -2928,12 +2930,13 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 
 | Task | Command |
 | --- | --- |
+| Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
-| Add or change code | `shadow edit file.shd [--intent "why"]` |
+| Add or change code | `shadow edit file.shd [--intent "why"]`; without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
-| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
+| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test` |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |

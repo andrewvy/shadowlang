@@ -21,7 +21,7 @@ pub fn format_edit(r: &EditResult) -> String {
         return format!("no change: {what}. Nothing to redeploy.");
     }
     if r.patch.is_none() {
-        return format!("docs saved: {}. No code changed, so there is nothing to promote.", r.docs.join(", "));
+        return format!("docs saved: {}. No code changed, so there is nothing to promote.", some_of(&r.docs));
     }
     let rebased = r.rebased_from.as_deref().map(|h| format!("  (auto-rebased from {})", short_hash(h))).unwrap_or_default();
     let mut lines = vec![format!("patch {}  {} -> {}{rebased}", short_hash(r.patch.as_deref().unwrap_or("")), short_hash(&r.base), short_hash(&r.result))];
@@ -39,9 +39,18 @@ pub fn format_edit(r: &EditResult) -> String {
         lines.push(format!("  ? hole ?{} in {} has type {}", h.name, h.def, h.ty));
     }
     if !r.docs.is_empty() {
-        lines.push(format!("  docs: {}", r.docs.join(", ")));
+        lines.push(format!("  docs: {}", some_of(&r.docs)));
     }
     lines.join("\n")
+}
+
+/// The first names of a long list, and how many more there are.
+fn some_of(names: &[String]) -> String {
+    const SHOWN: usize = 8;
+    match names.len() {
+        n if n > SHOWN + 1 => format!("{} and {} more", names[..SHOWN].join(", "), n - SHOWN),
+        _ => names.join(", "),
+    }
 }
 
 /// Conflicts a branch holds, one line per name.

@@ -700,15 +700,15 @@
    "S0801",
    {
     "title": "missing or invalid argument",
-    "text": "The command needs an argument it did not get, or got one it cannot use. `shadow help` lists every command with its arguments.",
-    "next": "run the command with the arguments in the usage line"
+    "text": "The command needs an argument it did not get, or got one it cannot use. `shadow help <command>` says what a command takes.",
+    "next": "correct the argument the message names"
    }
   ],
   [
    "S0802",
    {
     "title": "unknown command",
-    "text": "`shadow help` lists the commands.",
+    "text": "`shadow help all` lists the commands.",
     "next": "use the suggested command"
    }
   ],

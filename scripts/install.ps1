@@ -76,19 +76,21 @@
     $got = (Get-FileHash -Algorithm SHA256 $exeFile).Hash.ToLower()
     if ($want -ne $got) { throw "$found/$asset does not match its published SHA-256, so it was not installed" }
 
+    $version = & $exeFile version
+    if (-not $version) { throw "the build for Windows doesn't run on this machine, so it was not installed" }
     New-Item -ItemType Directory -Force $dir | Out-Null
-    Move-Item -Force $exeFile (Join-Path $dir "shadow.exe")
+    $first = -not (Test-Path (Join-Path $dir "shadow.exe"))
+    Copy-Item -Force $exeFile (Join-Path $dir "shadow.exe")
   } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
   }
-  $version = "shadow"
-  try { $version = & (Join-Path $dir "shadow.exe") version } catch {}
   Say "installed $version ($found) to $(Join-Path $dir 'shadow.exe')"
 
   $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if (-not (($userPath -split ';') -contains $dir)) {
     [Environment]::SetEnvironmentVariable("Path", ((@($userPath, $dir) | Where-Object { $_ }) -join ';'), "User")
-    Say "added $dir to your user PATH; open a new terminal to use shadow"
+    Say "added $dir to your user PATH, for terminals you open from now on"
   }
   if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = "$env:Path;$dir" }
+  if ($first) { Write-Host "`nStart a project:`n  mkdir hello; cd hello; shadow init" }
 }

@@ -6,7 +6,7 @@
   },
   {
     "code": 0,
-    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  shadow edit app.shd                                   add definitions to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   map a route (live at the next promote)\n  shadow promote                                        promote main to dev\n  shadow serve                                          serve dev on http://localhost:8080\n",
+    "stdout": "initialized <work>\\.shadow (branch main, identity human:local)\npinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`\ncreated environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events}, no approvals needed\n\nnext:\n  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }\n  shadow edit app.shd                                   add it to main\n  shadow env set dev --route \"GET /hello/:name=hello\"   let it answer an address\n  shadow promote                                        put main on dev\n  shadow serve                                          and open http://localhost:8080/hello/you\n",
     "stderr": ""
   },
   {
@@ -77,7 +77,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0801]: greet takes 1 argument(s), got 0\n\nFor more information about this error, try `shadow explain S0801`.\n"
+    "stderr": "error: greet takes 1 argument(s), got 0\n"
   },
   {
     "code": 0,
@@ -277,12 +277,12 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0802]: unknown command `frobnicate`\nhelp: `shadow help` lists the commands\n\nFor more information about this error, try `shadow explain S0802`.\n"
+    "stderr": "error: unknown command `frobnicate`\nhelp: `shadow help all` lists the commands\n"
   },
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0801]: `shadow view` needs `<name>..`\n  = note: usage: shadow view <name>..\nhelp: `shadow help` lists every command with its arguments\n\nFor more information about this error, try `shadow explain S0801`.\n"
+    "stderr": "error: `shadow view` needs `<name>..`\n  = note: usage: shadow view <name>..\nhelp: `shadow help view` says what it does\n"
   },
   {
     "code": 1,
@@ -322,7 +322,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0801]: this store has no trust root yet: shadow trust init\n\nFor more information about this error, try `shadow explain S0801`.\n"
+    "stderr": "error: this store has no trust root yet: shadow trust init\n"
   },
   {
     "code": 0,
@@ -397,6 +397,6 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0801]: not a duration: soon (use 7d, 12h, 30m, 0)\n\nFor more information about this error, try `shadow explain S0801`.\n"
+    "stderr": "error: not a duration: soon (use 7d, 12h, 30m, 0)\n"
   }
 ]

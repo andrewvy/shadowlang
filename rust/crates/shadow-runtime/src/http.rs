@@ -583,7 +583,8 @@ fn files_of(r: &Value) -> &crate::items::Items {
 /// An uploaded file as the program sees it: an `Upload`, without its contents.
 fn upload_value(u: &Value) -> Value {
     let mut f = Fields::new();
-    for k in ["field", "filename", "contentType", "size", "sha256"] {
+    // By name, the order a record made by the program has: equal values are the same JSON.
+    for k in ["contentType", "field", "filename", "sha256", "size"] {
         f.insert(k.into(), u.field(k).cloned().unwrap_or_default());
     }
     Value::rec(f)
@@ -853,7 +854,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             let mut f = Fields::new();
             f.insert("decoder".into(), d.to_value());
             f.insert("events".into(), Value::list(events.into_iter().map(|e| e.to_value()).collect()));
-            Ok(Value::obj(f))
+            Ok(Value::rec(f))
         })(),
         "Auth.bearer" => auth("bearer", "", arg(0)),
         "Auth.basic" => auth("basic", &txt(0), arg(1)),

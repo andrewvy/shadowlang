@@ -2,7 +2,7 @@
 //! Every subcommand takes --json.
 
 use crate::format::format_edit;
-use crate::workspace::{R, Workspace};
+use crate::workspace::{R, Workspace, err_help};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
@@ -286,7 +286,10 @@ async fn ready_to_release(ws: &mut Workspace, a: &Args, branch: &str, name: &str
         return Err(Box::new(e));
     }
     Ok(match a.flag("notes") {
-        Some(f) => Some(std::fs::read_to_string(expand_home(f)).map_err(|e| usage(&format!("can't read the release notes {f}: {e}")))?),
+        Some(f) => Some(
+            std::fs::read_to_string(expand_home(f))
+                .map_err(|e| err_help("usage", format!("--notes takes the file that holds the release notes; can't read {f}: {e}"), "S0801", &[]))?,
+        ),
         None => None,
     })
 }
