@@ -84,6 +84,22 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0306: the arms of a match are looked at together, also inside of what they name.
+        if e[0] == "S0306" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0306: non-exhaustive match\n\n") || !got.contains("`Ok(true)`, `Ok(false)` and `Err(e)` take every") {
+                bad.push(format!("explain S0306: got {got:?}"));
+            }
+            continue;
+        }
+        // For the same reason more arms are never reached.
+        if e[0] == "unreachable_pattern" {
+            let got = got.unwrap_or_default();
+            if !got.contains("Low is unreachable") || !got.contains("Nor does one that the earlier arms together leave nothing for") {
+                bad.push(format!("explain unreachable_pattern: got {got:?}"));
+            }
+            continue;
+        }
         // S0311: a type can take effects, which only a function could then.
         if e[0] == "S0311" {
             let got = got.unwrap_or_default();

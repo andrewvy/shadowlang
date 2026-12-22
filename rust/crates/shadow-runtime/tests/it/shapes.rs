@@ -78,6 +78,28 @@ fn answers(): List<Bool> {
     );
 }
 
+#[test]
+fn a_match_that_is_complete_only_inside_its_patterns_finds_the_arm() {
+    const SRC: &str = r#"
+type Light = Red | Amber | Green
+type Two<a, b> = Two(a, b)
+fn turn(x: Two<Light, Result<Bool, Text>>): Text {
+  match x {
+    Two(Red, Ok(true)) => "go",
+    Two(Red, Ok(false)) => "stay",
+    Two(_, Err("")) => "ask",
+    Two(_, Err(why)) => why,
+    Two(Amber, _) => "slow",
+    Two(Green, Ok(run)) => if run { "run" } else { "walk" },
+  }
+}
+fn all(): List<List<Text>> {
+  let answers = [Ok(true), Ok(false), Err(""), Err("closed")];
+  List.map([Red, Amber, Green], fn(l: Light) => List.map(answers, fn(a: Result<Bool, Text>) => turn(Two(l, a))))
+}"#;
+    check(SRC, &[("all", r#"[["go", "stay", "ask", "closed"], ["slow", "slow", "ask", "closed"], ["run", "walk", "ask", "closed"]]"#)]);
+}
+
 /// A price is the same however many places it is written with; a day comes as text.
 const PRICE_AND_DAY: &str = r#"
 opaque type Price = { units: Int, places: Int } for price.of, price.cents, Eq.Price
