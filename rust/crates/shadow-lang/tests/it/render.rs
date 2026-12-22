@@ -104,13 +104,13 @@ fn render_matches_the_corpus() {
     // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
     // missing_docs, deprecated) came after the reference, and so did imports and `pub` (S0911-S0916),
-    // an opaque type with two owners (S0917), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0336),
+    // an opaque type with two owners (S0917), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
     // and new code that uses an old version (S0507).
     let index: String = explain_index()
         .lines()
         .filter(|l| {
             !l.contains("S0406")
-                && !["S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0507", "S0911", "S0912", "S0913", "S0914", "S0915", "S0916", "S0917"]
+                && !["S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0337", "S0507", "S0911", "S0912", "S0913", "S0914", "S0915", "S0916", "S0917"]
                     .iter()
                     .any(|c| l.starts_with(c))
                 && !l.contains("S0108")

@@ -153,7 +153,7 @@ fn group(rt: &Runtime, g: u8, name: &str, args: &[Value], dicts: &[Value]) -> Op
     match g {
         0 => bounded(rt, name, args, dicts),
         1 => pure(name, args),
-        2 => crate::http::call(name, args),
+        2 => crate::http::call(name, &rt.kept_args(name, args)),
         3 => crate::html::call(name, args),
         4 => crate::bytes::call(name, args),
         // 5 was the Passkey builtins (now the shadowlang/passkeys library).

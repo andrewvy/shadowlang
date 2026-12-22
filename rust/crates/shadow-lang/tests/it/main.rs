@@ -2,6 +2,7 @@
 //! 3. Tests that change process-wide state (the hash version written, environment
 //! variables) stay in binaries of their own next to this folder.
 
+mod later;
 mod lint_spans;
 mod mark;
 mod nesting;

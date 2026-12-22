@@ -13,11 +13,19 @@
 //! A handler around a granted effect (`with Db`) is not held back. It changes how an effect is
 //! performed, never whether a type holds, and it must see all of it: a transaction that let some
 //! writes past would be no transaction.
+//!
+//! So a function must not get past one by running late either. `Response.stream` keeps the
+//! function it is given, and that runs once the handlers around the call have ended. It is
+//! wrapped then too, and fails if it performs what one of those answers. The checker refuses
+//! nearly all such code before it runs (`shadow_lang::later`); this is for what it can't follow.
 
-use crate::eval::{Handler, R, Runtime, deeper};
+use crate::eval::{Ctl, Handler, R, Runtime, deeper, rt_error_with};
 use crate::value::{CtorVal, Value};
 use shadow_core::ast::{ExprKind, TermDef, Type};
+use shadow_lang::core::{effect_info, later_args};
+use shadow_lang::later;
 use shadow_lang::regions::{Cross, Edge, FnCross, edge};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -25,13 +33,34 @@ use std::sync::{Arc, LazyLock, RwLock};
 /// One call of a definition with an edge: known by its address.
 pub struct Region(());
 
-/// A function that crossed the edge of a region.
+/// A function that doesn't just run with the handlers it is called under.
 pub struct Scoped {
     pub(crate) f: Value,
-    ty: Arc<FnCross>,
-    region: Arc<Region>,
-    /// It came in from the callers, and didn't go out to them.
-    inward: bool,
+    how: How,
+}
+
+enum How {
+    /// It crossed the edge of a region.
+    Crossed {
+        ty: Arc<FnCross>,
+        region: Arc<Region>,
+        /// It came in from the callers, and didn't go out to them.
+        inward: bool,
+    },
+    /// A built-in function keeps it, and was called with these handlers around it.
+    Kept(Vec<Around>),
+}
+
+/// A handler of a built-in effect that is around a call, or was.
+#[derive(Clone)]
+pub(crate) struct Around {
+    /// The handler's id.
+    id: u64,
+    eff: String,
+    /// The operations it has clauses for (`put`).
+    ops: Vec<String>,
+    /// The built-in function that is called.
+    by: String,
 }
 
 /// The handlers in force, innermost first, and where calls crossed an edge in between.
@@ -52,14 +81,16 @@ pub(crate) enum Mark {
     /// From here on, a function runs that was given to the region entered at `entry`.
     Leave {
         entry: Rc<HNode>,
-        by: Arc<Scoped>,
+        by: Arc<FnCross>,
     },
+    /// From here on, a function runs that a built-in function kept, and this handler has ended.
+    Ended(Around),
 }
 
 impl HNode {
     pub(crate) fn push(what: Mark, next: &Handlers) -> Handlers {
         let at = match &what {
-            Mark::Handler(_) => entered(next),
+            Mark::Handler(_) | Mark::Ended(_) => entered(next),
             Mark::Enter(_) => None,
             // It runs as the callers of the region do.
             Mark::Leave { entry, .. } => entered(&entry.next),
@@ -72,6 +103,42 @@ impl HNode {
             Mark::Handler(h) => Some(h),
             _ => None,
         }
+    }
+
+    /// Whether this is a handler of the built-in effect `eff` with a clause for `op`, or was one.
+    pub(crate) fn answers(&self, eff: &str, op: &str) -> bool {
+        match &self.what {
+            Mark::Handler(h) => h.eff == eff && h.ops().any(|o| o == op),
+            Mark::Ended(a) => a.eff == eff && a.ops.iter().any(|o| o == op),
+            _ => false,
+        }
+    }
+
+    /// The error for `op` if the handler that would answer it has ended.
+    pub(crate) fn ended(&self, op: &str) -> R<()> {
+        let Mark::Ended(Around { eff, by, .. }) = &self.what else { return Ok(()) };
+        Err(Ctl::Err(rt_error_with(
+            "runtime",
+            format!(
+                "{op} ran when the handler of {eff} around {by} had ended: {}. Put the handler inside the function that {by} is given, not around the call",
+                later::when(by)
+            ),
+            &[("effect", eff), ("op", op)],
+        )))
+    }
+
+    /// This handler, for a function that `by` keeps and is called with here.
+    fn around(&self, by: &str) -> Option<Around> {
+        match &self.what {
+            Mark::Handler(h) if effect_info(&h.eff).is_some() => Some(Around { id: h.id, eff: h.eff.clone(), ops: h.ops().cloned().collect(), by: by.into() }),
+            Mark::Ended(a) => Some(Around { by: by.into(), ..a.clone() }),
+            _ => None,
+        }
+    }
+
+    /// The nodes from `n` on, innermost first.
+    pub(crate) fn chain(n: Handlers) -> impl Iterator<Item = Rc<HNode>> {
+        std::iter::successors(n, |n| n.next.clone())
     }
 
     /// The region entered here, if one is.
@@ -126,21 +193,16 @@ pub(crate) fn edge_of(rt: &Runtime, h: &str, t: &TermDef) -> Option<Arc<Edge>> {
 impl Scoped {
     fn wrap(v: Value, ty: &Arc<FnCross>, region: &Arc<Region>, inward: bool) -> Value {
         if let Value::Scoped(s) = &v
-            && s.inward != inward
-            && Arc::ptr_eq(&s.region, region)
+            && let How::Crossed { ty: before, region: r, inward: i } = &s.how
+            && *i != inward
+            && Arc::ptr_eq(r, region)
             // Out and in again is the same function only as the same type: as another one, it may
             // perform an effect that the region sees no more.
-            && (!inward || same(&s.ty, ty))
+            && (!inward || same(before, ty))
         {
             return s.f.clone();
         }
-        Value::Scoped(Arc::new(Scoped { f: v, ty: ty.clone(), region: region.clone(), inward }))
-    }
-
-    /// Whether the function's type names this local effect, so that the region's handlers may
-    /// answer it.
-    pub(crate) fn names(&self, eff: &str) -> bool {
-        self.ty.names.iter().any(|n| n == eff)
+        Value::Scoped(Arc::new(Scoped { f: v, how: How::Crossed { ty: ty.clone(), region: region.clone(), inward } }))
     }
 }
 
@@ -177,7 +239,9 @@ impl Runtime {
             Ok(None)
         };
         match (c, v) {
-            (Cross::Fn(ty), Value::Scoped(s)) => return Ok(s.inward && Arc::ptr_eq(&s.region, region) && same(&s.ty, ty)),
+            (Cross::Fn(ty), Value::Scoped(s)) => {
+                return Ok(matches!(&s.how, How::Crossed { ty: t, region: r, inward: true } if Arc::ptr_eq(r, region) && same(t, ty)));
+            }
             (Cross::List(c), Value::List(xs)) => xs.iter().try_for_each(|x| each(x, c).map(|_| ()))?,
             (Cross::Option(c), Value::Ctor(o)) => o.a.iter().try_for_each(|x| each(x, c).map(|_| ()))?,
             (Cross::Named(t), _) => {
@@ -196,17 +260,48 @@ impl Runtime {
         self.cross_opt(v, edge.ret.as_ref(), &region, false)
     }
 
-    /// Call a function that crossed an edge.
-    pub(crate) fn call_scoped(&self, s: &Arc<Scoped>, args: Vec<Value>) -> R<Value> {
-        let args = self.cross_args(args, &s.ty.params, &s.region, !s.inward)?;
-        let mark = if s.inward {
-            // Kept past the call it was given to (a stream's body), it has no handlers to skip.
-            self.entry_of(&s.region).map(|entry| Mark::Leave { entry, by: s.clone() })
-        } else {
-            Some(Mark::Enter(s.region.clone()))
+    /// Call a function that crossed an edge, or that a built-in function kept.
+    pub(crate) fn call_scoped(&self, s: &Scoped, args: Vec<Value>) -> R<Value> {
+        let run = |args| deeper(|| self.apply(&s.f, args));
+        let (ty, region, inward) = match &s.how {
+            How::Crossed { ty, region, inward } => (ty, region, *inward),
+            How::Kept(around) => return self.marked(self.ended(around), || run(args)),
         };
-        let v = self.marked(mark, || deeper(|| self.apply(&s.f, args)))?;
-        self.cross_opt(v, s.ty.ret.as_ref(), &s.region, s.inward)
+        let args = self.cross_args(args, &ty.params, region, !inward)?;
+        let mark = if inward {
+            // Kept past the call it was given to (a stream's body), it has no handlers to skip.
+            self.entry_of(region).map(|entry| Mark::Leave { entry, by: ty.clone() })
+        } else {
+            Some(Mark::Enter(region.clone()))
+        };
+        let v = self.marked(mark, || run(args))?;
+        self.cross_opt(v, ty.ret.as_ref(), region, inward)
+    }
+
+    /// The arguments of the built-in function `name`. The functions among them that it keeps, to
+    /// run once the call has ended, are wrapped if there are handlers around it that they would
+    /// get past.
+    pub(crate) fn kept_args<'a>(&self, name: &str, args: &'a [Value]) -> Cow<'a, [Value]> {
+        let around: Vec<Around> = match (self.handlers(), later_args(name)) {
+            (None, _) | (_, []) => return Cow::Borrowed(args),
+            (all, _) => HNode::chain(all).filter_map(|n| n.around(name)).collect(),
+        };
+        if around.is_empty() {
+            return Cow::Borrowed(args);
+        }
+        let mut args = args.to_vec();
+        for &i in later_args(name) {
+            if let Some(f) = args.get_mut(i) {
+                *f = Value::Scoped(Arc::new(Scoped { f: std::mem::take(f), how: How::Kept(around.clone()) }));
+            }
+        }
+        Cow::Owned(args)
+    }
+
+    /// Marks for those of `around` that have ended, outermost first.
+    fn ended(&self, around: &[Around]) -> Vec<Mark> {
+        let still = |a: &Around| HNode::chain(self.handlers()).any(|n| n.handler().is_some_and(|h| h.id == a.id));
+        around.iter().rev().filter(|a| !still(a)).map(|a| Mark::Ended(a.clone())).collect()
     }
 
     /// The innermost place this region was entered that the running code is inside.
@@ -221,10 +316,9 @@ impl Runtime {
         None
     }
 
-    fn marked(&self, mark: Option<Mark>, run: impl FnOnce() -> R<Value>) -> R<Value> {
-        let Some(mark) = mark else { return run() };
+    fn marked(&self, marks: impl IntoIterator<Item = Mark>, run: impl FnOnce() -> R<Value>) -> R<Value> {
         let before = self.handlers();
-        self.set_handlers(HNode::push(mark, &before));
+        self.set_handlers(marks.into_iter().fold(before.clone(), |next, m| HNode::push(m, &next)));
         let r = run();
         self.set_handlers(before);
         r

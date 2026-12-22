@@ -377,6 +377,14 @@
    }
   ],
   [
+   "S0337",
+   {
+    "title": "a handler that has ended too soon",
+    "text": "Some functions run after the call that they are given to has ended: the body of `Response.stream`, what a socket or a live view runs, the work of `Sub.task`, and a route's handlers, guards and layers. A `catch` or a `handle` around that call has ended by then too, so it answers nothing that they perform. Put it inside the function:\n\n    catch(fn() => Response.stream(200, \"text/csv\", writeRows))          // S0337\n    Response.stream(200, \"text/csv\", fn() => match catch(writeRows) {\n      Ok(_) => (),\n      Err(problem) => Stream.write(problem),\n    })\n\nThe same goes for a handler that wraps a built-in effect such as `Db`. A function that runs later would go past it, straight to the environment, and a handler may be there to keep each customer's rows apart:\n\n    forCustomer(id, fn() => Response.stream(200, \"text/csv\", writeRows))          // S0337\n    Response.stream(200, \"text/csv\", fn() => forCustomer(id, writeRows))\n\nNor does a layer with a handler of its own (`forCustomer(id, fn() => next(req))`) cover what its routes run later. Leave such a route out of the layer, and put the handler inside its function.\n\nA job or a workflow is a run of its own. A handler of `Db` around the call that starts one is not meant for it, so that is no error.",
+    "next": "put the `catch` or the `handle` inside the function that runs later"
+   }
+  ],
+  [
    "S0340",
    {
     "title": "labelled data reaches a log or a topic",

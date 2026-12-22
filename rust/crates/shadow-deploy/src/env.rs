@@ -1201,6 +1201,9 @@ impl Environments {
                 }
                 effects.extend(eff.iter().cloned());
             }
+            let named = chain.iter().filter_map(|(_, step)| if let Step::Named(Some(h)) = step { Some(h) } else { None });
+            let named: Vec<&String> = named.chain([&handler]).collect();
+            problems.extend(self.past_layers(ns, &named).into_iter().map(|m| format!("{key} in {name}: {m}")));
             if !problems.is_empty() {
                 blocked.extend(problems);
                 continue;
@@ -1221,6 +1224,35 @@ impl Environments {
         }
         self.cb.flush().await?;
         Ok(routed)
+    }
+
+    /// The layers of a route with a handler of their own around something that runs once the route
+    /// has answered, such as the body of a streamed answer: that would go past the handler.
+    /// `steps` are the route's layers and guards, outermost first, and its handler.
+    fn past_layers(&self, ns: &NsMap, steps: &[&String]) -> Vec<String> {
+        let term = |h: &str| self.cb.try_def(h).and_then(|d| d.as_term().cloned());
+        let layers: Vec<_> =
+            steps.iter().enumerate().filter_map(|(i, h)| Some((i, term(h).filter(|t| t.labels.as_ref().is_some_and(|l| l.under.is_some()))?))).collect();
+        if layers.is_empty() {
+            return vec![];
+        }
+        let (pending, tables) = Default::default();
+        let env = shadow_codebase::Env::new(&self.cb, ns, &pending, &tables);
+        let names = self.cb.names(ns);
+        let name = |h: &str| shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
+        let mut problems = vec![];
+        for (i, layer) in &layers {
+            let past = steps[i + 1..].iter().find_map(|h| Some((h, shadow_lang::later::past_layer(layer, h, &env)?)));
+            if let Some((h, op)) = past {
+                problems.push(format!(
+                    "{} leaves a function to run once it has answered, which can perform {op}, and the handler of {} in the layer {} has ended by then; put a handler inside that function, and this route outside the layer",
+                    name(h),
+                    shadow_lang::core::effect_of_op(&op),
+                    name(steps[*i])
+                ));
+            }
+        }
+        problems
     }
 
     /// The dictionaries `Router.serve` fills a handler's parameters with, one per parameter, and

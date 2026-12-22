@@ -407,6 +407,14 @@ pub struct TermLabels {
     pub flows: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<Vec<u32>>,
+    /// The effect parameters whose effects may be performed after a call has ended, by functions
+    /// that it was given and keeps (as `Response.stream` does): callers can't handle those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub later: Option<Vec<u32>>,
+    /// The parameters that run under the definition's own handlers of built-in effects, each with
+    /// the operations that those answer (`Db.put`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<Vec<(u32, Vec<String>)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

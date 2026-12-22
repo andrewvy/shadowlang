@@ -310,6 +310,30 @@ pub fn wrappable_ops(eff: &str) -> Vec<(String, Type)> {
         .collect()
 }
 
+/// The arguments of a built-in function that it keeps and runs once the call has ended, when the
+/// handlers around it are gone. (What takes a route's handler or guard does so too: that is the
+/// bound `Handler`.)
+pub fn later_args(name: &str) -> &'static [usize] {
+    match name {
+        "Response.stream" => &[2],
+        "Response.socket" | "Response.binarySocket" | "Router.layer" => &[1],
+        "Response.socketWith" | "Response.binarySocketWith" | "Sub.task" => &[1, 2],
+        "Live.app" => &[1, 2, 3],
+        "Live.appWith" => &[1, 2, 3, 4],
+        "Jobs.enqueue" | "Workflows.start" => &[0],
+        "Jobs.enqueueAt" | "Jobs.enqueueOnce" => &[1],
+        _ => &[],
+    }
+}
+
+/// The operation of the Db core that a table operation is to a handler of `Db` in the program.
+pub fn table_core(op: &str) -> Option<&'static str> {
+    match op {
+        "Table.get" | "Table.getMany" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => Some("Db.read"),
+        _ => op.starts_with("Table.").then_some("Db.write"),
+    }
+}
+
 pub fn is_effect_op(name: &str) -> bool {
     // A builtin whose effect no environment grants (Router.handle's Test) is not an operation
     // of an effect handler: the runtime runs it, and checks the effect itself.
