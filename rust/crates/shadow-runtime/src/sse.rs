@@ -37,10 +37,11 @@ pub struct Event {
 impl Event {
     pub fn to_value(&self) -> Value {
         let mut f = Fields::new();
-        f.insert("event".into(), Value::text(&self.event));
+        // By name, the order a record made by the program has: equal values are the same JSON.
         f.insert("data".into(), Value::text(&self.data));
+        f.insert("event".into(), Value::text(&self.event));
         f.insert("id".into(), Value::text(&self.id));
-        Value::obj(f)
+        Value::rec(f)
     }
 }
 
