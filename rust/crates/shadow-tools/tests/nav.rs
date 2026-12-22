@@ -136,6 +136,8 @@ fn page.named(t: Text): Result<Text, Text> { Ok(t) }";
     assert_eq!(found("Text -> Result"), ["page.named", "page.parsed"], "of anything, where it isn't said");
     let e = Navigator::find_by_type(&envs.cb, &ns, "Text -> Htlm", 50).unwrap_err();
     assert!(e.message().contains("did you mean Html?"), "{}", e.message());
+    let near = |q: &str| Navigator::find_by_type(&envs.cb, &ns, q, 50).unwrap_err().detail["suggestions"].clone();
+    assert_eq!((near("Htlm"), near("Resu")), (serde_json::json!(["Html"]), serde_json::json!(["Result"])), "and half a name what it may become");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -31,6 +31,20 @@ fn usage(message: impl Into<String>) -> Error {
     Box::new(ShadowError::simple("usage", message))
 }
 
+/// A question about a name that nothing has, and what it may stand for.
+fn unknown(message: String, meant: &[String]) -> Error {
+    let mut detail = Map::new();
+    detail.insert("suggestions".into(), json!(meant));
+    Box::new(ShadowError::new("usage", message, None, detail, DiagParts::default()))
+}
+
+/// What a name that nothing has may stand for: the names it is the beginning of, or else the nearest.
+fn meant(text: &str, known: &[String]) -> Vec<String> {
+    let starts = |n: &String| n.rsplit('.').next().unwrap_or(n).to_lowercase().starts_with(&text.to_lowercase());
+    let begun: Vec<String> = known.iter().filter(|n| starts(n)).take(5).cloned().collect();
+    if begun.is_empty() { suggest(text, known) } else { begun }
+}
+
 /// A number as JavaScript prints it: whole numbers without a fraction.
 pub fn js_number(f: f64) -> Value {
     if f.fract() == 0.0 && f.abs() < 9.007_199_254_740_992e15 { json!(f as i64) } else { json!(f) }
@@ -437,17 +451,7 @@ impl<'a> Navigator<'a> {
         });
         let Some((eff, called)) = found else {
             let known: Vec<String> = built_in.chain(declared.iter().map(|(n, _)| *n)).map(str::to_string).collect();
-            let starts = |n: &str| n.rsplit('.').next().unwrap_or(n).to_lowercase().starts_with(&effect.to_lowercase());
-            let begun: Vec<&String> = known.iter().filter(|n| starts(n)).take(5).collect();
-            let mut detail = Map::new();
-            detail.insert("suggestions".into(), if begun.is_empty() { json!(suggest(effect, &known)) } else { json!(begun) });
-            return Err(Box::new(ShadowError::new(
-                "usage",
-                format!("unknown effect '{effect}'. Known effects: {}", known.join(", ")),
-                None,
-                detail,
-                DiagParts::default(),
-            )));
+            return Err(unknown(format!("unknown effect '{effect}'. Known effects: {}", known.join(", ")), &meant(effect, &known)));
         };
         let naming = cb.naming(ns);
         let mut out = vec![];
@@ -822,11 +826,9 @@ fn parse_type_query(text: &str, ns: &NsMap, cb: &Codebase) -> Result<TypeQuery> 
                 let loose: Vec<&(String, String)> = if exact.is_empty() { type_names.iter().filter(|(tn, _)| last(tn) == last(n)).collect() } else { exact };
                 if loose.is_empty() {
                     let built_in = tables().builtin_types.iter().chain(tables().typedefs.iter().map(|(tn, _)| tn));
-                    let s2 = suggest(n, &type_names.iter().map(|(tn, _)| tn).chain(built_in).cloned().collect::<Vec<_>>());
-                    return Err(usage(format!(
-                        "unknown type '{n}' in the query{}",
-                        if s2.is_empty() { String::new() } else { format!("; did you mean {}?", s2.join(", ")) }
-                    )));
+                    let near = meant(n, &built_in.chain(type_names.iter().map(|(tn, _)| tn)).cloned().collect::<Vec<_>>());
+                    let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };
+                    return Err(unknown(format!("unknown type '{n}' in the query{hint}"), &near));
                 }
                 Ok(QType::OneOf { hs: loose.iter().map(|(_, h)| h.clone()).collect(), args })
             }
