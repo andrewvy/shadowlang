@@ -25,7 +25,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_core::ast::{Def, Type, TypeDef};
-use shadow_runtime::eval::{Defs, Error, check_encodable, rt_error};
+use shadow_runtime::eval::{Defs, Error, check_data, rt_error};
 use shadow_runtime::value::{CtorVal, Fields, Value, json_int, stringify};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -474,7 +474,7 @@ fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
 
 /// The column values for a row, in layout order.
 pub fn encode_row(env: &TypeEnv, l: &Layout, v: &Value) -> Result<Vec<SqlValue>, Error> {
-    check_encodable(v, "a table row")?;
+    check_data(v, "a table row")?;
     if let Some(c) = l.single() {
         return Ok(vec![cell(env, c, v)?]);
     }

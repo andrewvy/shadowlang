@@ -7,6 +7,7 @@ mod common;
 mod compile_bench;
 mod constants;
 mod crypto_builtins;
+mod deep_values;
 mod imports;
 mod interpolation_and_pipes;
 mod jets;

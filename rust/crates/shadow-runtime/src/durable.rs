@@ -19,7 +19,7 @@
 //! `Durable.sleep` and `Durable.wait` end the run with a SUSPENDED error that `catch` doesn't
 //! see; its detail says until when, and which signals would wake it.
 
-use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error_with};
+use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error_with, writable};
 use crate::value::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -189,6 +189,7 @@ impl Runtime {
         let r = live(args, keyed);
         let e = match &r {
             Ok(v) => {
+                writable(v, "an effect's result")?;
                 let js = to_json(v);
                 if !keepable(&js) {
                     Entry { op: op.into(), again: true, attempt: j.attempt(), ..Default::default() }

@@ -2,7 +2,7 @@
 //! shadow-db, migrates along on swap), and the in-memory tables `shadow test` and
 //! `shadow run` use. A server keeps its tables in a SQL database (shadow-db).
 
-use crate::eval::{Defs, Error, check_encodable, rt_error};
+use crate::eval::{Defs, Error, check_data, rt_error};
 use crate::value::*;
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::hash::{hash_of, sha256_hex, short_hash};
@@ -253,7 +253,7 @@ impl MemTables {
     /// Put (Some) or delete (None) one row.
     fn set(&self, d: &TableDef, k: &Value, v: Option<&Value>) -> Result<(), Error> {
         if let Some(v) = v {
-            check_encodable(v, "a row")?;
+            check_data(v, "a row")?;
             storable(v, &format!("table {}", d.name))?;
         }
         let mut rows = self.rows.lock().unwrap();

@@ -308,8 +308,8 @@ impl<'a> IntoIterator for &'a Fields {
 impl IntoIterator for Fields {
     type Item = (Text, Value);
     type IntoIter = Box<dyn Iterator<Item = (Text, Value)>>;
-    fn into_iter(self) -> Self::IntoIter {
-        match self.0 {
+    fn into_iter(mut self) -> Self::IntoIter {
+        match std::mem::take(&mut self.0) {
             FieldsRepr::Small(v) => Box::new(v.into_iter()),
             FieldsRepr::Big(m) => Box::new(m.into_iter()),
         }
@@ -448,7 +448,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Text(Text),
-    List(Arc<Vec<Value>>),
+    List(Arc<Items>),
     Rec(Arc<Record>),
     Ctor(Arc<CtorVal>),
     Clo(Arc<Closure>),
@@ -497,6 +497,32 @@ pub struct BuiltinVal {
     pub dicts: Option<Vec<Value>>,
 }
 
+/// A List's items.
+#[derive(Clone, Default)]
+pub struct Items(Vec<Value>);
+
+impl Items {
+    /// The items as a Vec of their own, leaving none here.
+    pub fn take(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for Items {
+    type Target = Vec<Value>;
+    #[inline]
+    fn deref(&self) -> &Vec<Value> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Items {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<Value> {
+        &mut self.0
+    }
+}
+
 pub struct Structural {
     pub trait_: String,
     pub m: String,
@@ -543,8 +569,8 @@ impl DerivedVal {
 
     /// A recipe for `work(input)`. Fails if the input holds anything but data.
     pub fn new(work: String, input: Value) -> Result<DerivedVal, String> {
-        if larger_than(&input, crate::eval::MAX_ENCODED) {
-            return Err("a recipe's input is larger than 64 MiB".into());
+        if excess(&input, crate::eval::MAX_ENCODED, MAX_NESTING).is_some() {
+            return Err("a recipe's input is larger than 64 MiB or nested too deeply".into());
         }
         let form = serde_json::json!({ "derive": work, "input": recipe_json(&input)? });
         let key = shadow_core::hash::try_hash_of(&form).map_err(|e| e.to_string())?;
@@ -653,10 +679,163 @@ impl Drop for EnvNode {
     fn drop(&mut self) {
         let mut next = self.next.0.take();
         while let Some(n) = next {
-            match Arc::try_unwrap(n) {
-                Ok(mut node) => next = node.next.0.take(),
-                Err(_) => break,
+            match Arc::into_inner(n) {
+                Some(mut node) => next = node.next.0.take(),
+                None => break,
             }
+        }
+    }
+}
+
+// ---------- teardown ----------
+
+// A value can be nested far deeper than the stack: a list built by recursion is one constructor
+// inside the next. Dropping it the compiler's way recurses once per level and overflows, so each
+// container that holds others hands them to `take_apart`, which keeps them on a list instead.
+
+impl Value {
+    /// Whether it holds other values, so that dropping it may drop them.
+    #[inline]
+    fn nests(&self) -> bool {
+        matches!(
+            self,
+            Value::List(_) | Value::Rec(_) | Value::Ctor(_) | Value::Obj(_) | Value::Clo(_) | Value::Secret(_) | Value::Derived(_) | Value::Resume(_)
+        )
+    }
+}
+
+/// Drop the values in `todo`. A container this held the last reference to gives up its values
+/// (which join `todo`) before it is dropped, so no depth of nesting uses any stack.
+fn take_apart(mut todo: Vec<Value>) {
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::List(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.append(&mut x.0);
+                }
+            }
+            Value::Ctor(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.append(&mut x.a);
+                }
+            }
+            Value::Rec(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.extend(x.vals.drain(..));
+                }
+            }
+            Value::Obj(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    x.drain_into(&mut todo);
+                }
+            }
+            Value::Clo(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    x.drain_into(&mut todo);
+                }
+            }
+            Value::Secret(x) => todo.extend(Arc::into_inner(x)),
+            Value::Derived(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.push(std::mem::take(&mut x.input));
+                }
+            }
+            Value::Resume(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.push(std::mem::take(&mut x.v));
+                    todo.extend(x.s.take());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for Items {
+    fn drop(&mut self) {
+        if self.0.iter().any(Value::nests) {
+            take_apart(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+impl Drop for CtorVal {
+    fn drop(&mut self) {
+        if self.a.iter().any(Value::nests) {
+            take_apart(std::mem::take(&mut self.a));
+        }
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if self.vals.iter().any(Value::nests) {
+            take_apart(self.vals.drain(..).collect());
+        }
+    }
+}
+
+impl Fields {
+    /// Move every value into `todo`, leaving no fields.
+    fn drain_into(&mut self, todo: &mut Vec<Value>) {
+        match std::mem::take(&mut self.0) {
+            FieldsRepr::Small(v) => todo.extend(v.into_iter().map(|(_, x)| x)),
+            FieldsRepr::Big(m) => todo.extend(m.into_values()),
+        }
+    }
+}
+
+impl Drop for Fields {
+    fn drop(&mut self) {
+        if self.values().any(Value::nests) {
+            let mut todo = Vec::new();
+            self.drain_into(&mut todo);
+            take_apart(todo);
+        }
+    }
+}
+
+impl Closure {
+    /// Move the captured values that hold others into `todo`.
+    fn drain_into(&mut self, todo: &mut Vec<Value>) {
+        let mut env = self.env.0.take();
+        // A frame that others still hold stays whole, and so does all it links to.
+        while let Some(mut node) = env.and_then(Arc::into_inner) {
+            if node.v.nests() {
+                todo.push(std::mem::take(&mut node.v));
+            }
+            env = node.next.0.take();
+        }
+        if let Some(vm) = &mut self.vm {
+            todo.extend(vm.caps.iter_mut().filter(|c| c.nests()).map(std::mem::take));
+        }
+    }
+}
+
+impl Drop for Closure {
+    fn drop(&mut self) {
+        let mut todo = Vec::new();
+        self.drain_into(&mut todo);
+        if !todo.is_empty() {
+            take_apart(todo);
+        }
+    }
+}
+
+impl Drop for DerivedVal {
+    fn drop(&mut self) {
+        if self.input.nests() {
+            take_apart(vec![std::mem::take(&mut self.input)]);
+        }
+    }
+}
+
+impl Drop for ResumeVal {
+    fn drop(&mut self) {
+        if self.v.nests() || self.s.as_ref().is_some_and(Value::nests) {
+            let mut todo = vec![std::mem::take(&mut self.v)];
+            todo.extend(self.s.take());
+            take_apart(todo);
         }
     }
 }
@@ -668,7 +847,7 @@ impl Value {
         Value::Text(Text::new(s.as_ref()))
     }
     pub fn list(xs: Vec<Value>) -> Value {
-        Value::List(Arc::new(xs))
+        Value::List(Arc::new(Items(xs)))
     }
     pub fn ctor(c: &str, a: Vec<Value>) -> Value {
         Value::Ctor(Arc::new(CtorVal { c: Arc::from(c), a }))
@@ -771,9 +950,23 @@ pub enum CloForm {
     Tag,
 }
 
-/// The value as plain JSON.
+/// The deepest a value nests where it is written out by recursion, and read back the same
+/// way: a stored row, a job's argument, a recipe's input. JSON documents nest their readers
+/// and writers as deep as they are.
+pub const MAX_NESTING: usize = 1000;
+
+/// The value as plain JSON. Callers that keep it check its size and depth first
+/// (`eval::check_data`); past [MAX_NESTING] a value reads "..." rather than nest further.
 pub fn to_json(v: &Value) -> serde_json::Value {
+    to_json_at(v, 0)
+}
+
+fn to_json_at(v: &Value, depth: usize) -> serde_json::Value {
     use serde_json::{Map, Value as J, json};
+    if depth > MAX_NESTING && v.nests() {
+        return J::String("...".into());
+    }
+    let to_json = |x: &Value| to_json_at(x, depth + 1);
     let list = |xs: &[Value]| J::Array(xs.iter().map(to_json).collect());
     let fields = |f: &Fields| {
         let mut m = Map::new();
@@ -1003,11 +1196,24 @@ pub fn js_key_order(j: serde_json::Value) -> serde_json::Value {
 
 // ---------- size ----------
 
-/// Whether writing `v` out (as JSON, HTML or a stored row) would take more than about `limit`
-/// bytes, counting a value every time it appears. Sharing makes a value cheap to build and huge
-/// to write, so encoders ask this first. It stops as soon as the answer is yes, and keeps its
-/// own list of what is left to look at, so a deeply nested value costs no stack.
+/// Which limit writing a value out would pass.
+#[derive(Debug, PartialEq)]
+pub enum Excess {
+    Size,
+    Depth,
+}
+
+/// Whether writing `v` out would take more than about `limit` bytes; see [excess].
 pub fn larger_than(v: &Value, limit: usize) -> bool {
+    excess(v, limit, usize::MAX).is_some()
+}
+
+/// Whether writing `v` out (as JSON, HTML or a stored row) would take more than about `limit`
+/// bytes, counting a value every time it appears, or nest more than `max_depth` values inside
+/// each other. Sharing makes a value cheap to build and huge to write, so encoders ask this
+/// first. It stops as soon as the answer is yes, and keeps its own list of what is left to look
+/// at, so a deeply nested value costs no stack.
+pub fn excess(v: &Value, limit: usize, max_depth: usize) -> Option<Excess> {
     enum Part<'a> {
         V(&'a Value),
         J(&'a serde_json::Value),
@@ -1015,8 +1221,11 @@ pub fn larger_than(v: &Value, limit: usize) -> bool {
     // What one value takes besides its own text: brackets, commas, quotes.
     const EACH: usize = 8;
     let mut left = limit;
-    let mut todo = vec![Part::V(v)];
-    while let Some(part) = todo.pop() {
+    let mut todo = vec![(Part::V(v), 0usize)];
+    while let Some((part, depth)) = todo.pop() {
+        if depth > max_depth {
+            return Some(Excess::Depth);
+        }
         // The text of this value or of its names, and how many values are inside it.
         let (own, inside) = match part {
             Part::V(Value::Text(s)) => (s.len(), 0),
@@ -1036,79 +1245,227 @@ pub fn larger_than(v: &Value, limit: usize) -> bool {
         // Paid for before they are queued, so the list of what is left stays within the limit.
         match left.checked_sub(own.saturating_add(inside.saturating_mul(EACH))) {
             Some(l) => left = l,
-            None => return true,
+            None => return Some(Excess::Size),
         }
+        let d = depth + 1;
+        let value = |x| (Part::V(x), d);
+        let json = |x| (Part::J(x), d);
         match part {
-            Part::V(Value::List(xs)) => todo.extend(xs.iter().map(Part::V)),
-            Part::V(Value::Rec(f)) => todo.extend(f.values().map(Part::V)),
-            Part::V(Value::Ctor(c)) => todo.extend(c.a.iter().map(Part::V)),
-            Part::V(Value::Obj(f)) => todo.extend(f.values().map(Part::V)),
-            Part::V(Value::Secret(x)) => todo.push(Part::V(x)),
-            Part::V(Value::Derived(d)) => todo.push(Part::V(&d.input)),
-            Part::V(Value::Resume(r)) => todo.extend(std::iter::once(&r.v).chain(r.s.as_ref()).map(Part::V)),
-            Part::V(Value::Json(j)) => todo.push(Part::J(j)),
-            Part::J(serde_json::Value::Array(xs)) => todo.extend(xs.iter().map(Part::J)),
-            Part::J(serde_json::Value::Object(m)) => todo.extend(m.values().map(Part::J)),
+            Part::V(Value::List(xs)) => todo.extend(xs.iter().map(value)),
+            Part::V(Value::Rec(f)) => todo.extend(f.values().map(value)),
+            Part::V(Value::Ctor(c)) => todo.extend(c.a.iter().map(value)),
+            Part::V(Value::Obj(f)) => todo.extend(f.values().map(value)),
+            Part::V(Value::Secret(x)) => todo.push(value(x)),
+            Part::V(Value::Derived(x)) => todo.push(value(&x.input)),
+            Part::V(Value::Resume(r)) => todo.extend(std::iter::once(&r.v).chain(r.s.as_ref()).map(value)),
+            Part::V(Value::Json(j)) => todo.push(json(j)),
+            Part::J(serde_json::Value::Array(xs)) => todo.extend(xs.iter().map(json)),
+            Part::J(serde_json::Value::Object(m)) => todo.extend(m.values().map(json)),
             _ => {}
         }
     }
-    false
+    None
 }
 
 // ---------- equality and display ----------
 
 /// Structural equality, as `==` sees it (`valueEquals`).
 pub fn value_equals(a: &Value, b: &Value) -> bool {
-    use Value as V;
-    match (a, b) {
-        (V::Unit, V::Unit) => true,
-        (V::Bool(x), V::Bool(y)) => x == y,
-        (V::Int(x), V::Int(y)) => x == y,
-        (V::Text(x), V::Text(y)) => x == y,
-        (V::List(x), V::List(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| value_equals(p, q)),
-        (V::Rec(x), V::Rec(y)) => x.len() == y.len() && x.iter().all(|(k, p)| y.get(k).is_some_and(|q| value_equals(p, q))),
-        (V::Ctor(x), V::Ctor(y)) => x.c == y.c && x.a.len() == y.a.len() && x.a.iter().zip(y.a.iter()).all(|(p, q)| value_equals(p, q)),
-        (V::Fn(x), V::Fn(y)) => x.h == y.h,
-        (V::Secret(x), V::Secret(y)) => value_equals(x, y),
-        (V::Bytes(x), V::Bytes(y)) => x == y,
-        (V::Builtin(x), V::Builtin(y)) => x.name == y.name,
-        (V::Json(x), V::Json(y)) => stringify(x) == stringify(y),
-        (V::Obj(x), V::Obj(y)) => {
-            let t = x.get("$").and_then(|t| t.as_str());
-            if Arc::ptr_eq(x, y) {
-                return true;
-            }
-            t.is_some() && t == y.get("$").and_then(|t| t.as_str()) && stringify(&to_json(a)) == stringify(&to_json(b))
+    let mut left = usize::MAX;
+    equals_within(a, b, &mut left) == Some(true)
+}
+
+/// [value_equals] for a caller that pays as it goes: each pair of values takes 1 from `left`, a
+/// Text, Bytes or Json its length / 32 more, and the answer is None once `left` is used up.
+pub fn equals_within(a: &Value, b: &Value, left: &mut usize) -> Option<bool> {
+    let mut eq = Equality { left, later: Vec::new() };
+    if !eq.pair(a, b, false, 0)? {
+        return Some(false);
+    }
+    while let Some((a, b, json)) = eq.later.pop() {
+        if !eq.pair(a, b, json, 0)? {
+            return Some(false);
         }
-        (V::Clo(x), V::Clo(y)) => Arc::ptr_eq(x, y),
-        (V::Sd(x), V::Sd(y)) => Arc::ptr_eq(x, y),
-        (V::Op(x), V::Op(y)) => Arc::ptr_eq(x, y),
-        (V::Origin(x), V::Origin(y)) => x.url == y.url,
-        (V::Asset(x), V::Asset(y)) => x.meta.sha256 == y.meta.sha256,
-        (V::Derived(x), V::Derived(y)) => x.key == y.key,
-        (V::Pixels(x), V::Pixels(y)) => Arc::ptr_eq(x, y),
-        (V::Mk(x), V::Mk(y)) => Arc::ptr_eq(x, y),
-        _ => false,
+    }
+    Some(true)
+}
+
+/// The levels of two values compared by recursion before the rest waits on a list.
+const COMPARE_ON_STACK: u32 = 64;
+
+struct Equality<'a, 'l> {
+    left: &'l mut usize,
+    /// Pairs found too deep to compare where they are.
+    later: Vec<(&'a Value, &'a Value, bool)>,
+}
+
+impl<'a> Equality<'a, '_> {
+    fn pay(&mut self, bytes: usize) -> Option<()> {
+        *self.left = self.left.checked_sub(1 + bytes / 32)?;
+        Some(())
+    }
+
+    fn all(&mut self, pairs: impl Iterator<Item = (&'a Value, &'a Value)>, json: bool, depth: u32) -> Option<bool> {
+        for (a, b) in pairs {
+            if !self.pair(a, b, json, depth)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    fn dicts(&mut self, a: &'a Option<Vec<Value>>, b: &'a Option<Vec<Value>>, depth: u32) -> Option<bool> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.len() == b.len() && self.all(a.iter().zip(b), true, depth)?),
+            (a, b) => Some(a.is_none() && b.is_none()),
+        }
+    }
+
+    /// `json`: inside a request, response or Html, two values are equal when they write the
+    /// same JSON (so any two closures are, and a record's field order counts).
+    fn pair(&mut self, a: &'a Value, b: &'a Value, json: bool, depth: u32) -> Option<bool> {
+        use Value as V;
+        if depth >= COMPARE_ON_STACK {
+            self.later.push((a, b, json));
+            return Some(true);
+        }
+        self.pay(match a {
+            V::Text(s) => s.len(),
+            V::Bytes(x) => x.len(),
+            _ => 0,
+        })?;
+        let d = depth + 1;
+        Some(match (a, b) {
+            (V::Unit, V::Unit) => true,
+            (V::Bool(x), V::Bool(y)) => x == y,
+            (V::Int(x), V::Int(y)) => x == y,
+            (V::Text(x), V::Text(y)) => x == y,
+            (V::List(x), V::List(y)) => x.len() == y.len() && self.all(x.iter().zip(y.iter()), json, d)?,
+            (V::Rec(x), V::Rec(y)) if json => x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), json, d)?,
+            (V::Rec(x), V::Rec(y)) => {
+                if x.len() != y.len() {
+                    return Some(false);
+                }
+                for (k, p) in x.iter() {
+                    let Some(q) = y.get(k) else { return Some(false) };
+                    if !self.pair(p, q, json, d)? {
+                        return Some(false);
+                    }
+                }
+                true
+            }
+            (V::Ctor(x), V::Ctor(y)) => x.c == y.c && x.a.len() == y.a.len() && self.all(x.a.iter().zip(y.a.iter()), json, d)?,
+            (V::Fn(x), V::Fn(y)) => x.h == y.h && (!json || self.dicts(&x.dicts, &y.dicts, d)?),
+            (V::Secret(x), V::Secret(y)) => self.pair(x, y, json, d)?,
+            (V::Bytes(x), V::Bytes(y)) => x == y,
+            (V::Builtin(x), V::Builtin(y)) => x.name == y.name && (!json || self.dicts(&x.dicts, &y.dicts, d)?),
+            (V::Json(x), V::Json(y)) => {
+                let x = stringify(x);
+                self.pay(x.len())?;
+                x == stringify(y)
+            }
+            (V::Obj(x), V::Obj(y)) => {
+                if !json {
+                    if Arc::ptr_eq(x, y) {
+                        return Some(true);
+                    }
+                    let tag = x.get("$").and_then(|t| t.as_str());
+                    if tag.is_none() || tag != y.get("$").and_then(|t| t.as_str()) {
+                        return Some(false);
+                    }
+                }
+                x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), true, d)?
+            }
+            (V::Clo(x), V::Clo(y)) => json || Arc::ptr_eq(x, y),
+            (V::Sd(x), V::Sd(y)) if json => {
+                x.trait_ == y.trait_ && x.m == y.m && x.ty == y.ty && x.dicts.len() == y.dicts.len() && self.all(x.dicts.iter().zip(&y.dicts), json, d)?
+            }
+            (V::Sd(x), V::Sd(y)) => Arc::ptr_eq(x, y),
+            (V::Op(x), V::Op(y)) => Arc::ptr_eq(x, y) || (json && x.eff == y.eff && x.op == y.op),
+            (V::Origin(x), V::Origin(y)) => x.url == y.url && (!json || x.h == y.h),
+            (V::Asset(x), V::Asset(y)) => x.meta.sha256 == y.meta.sha256 && (!json || (x.h == y.h && x.meta == y.meta)),
+            (V::Derived(x), V::Derived(y)) => x.key == y.key,
+            (V::Pixels(x), V::Pixels(y)) => Arc::ptr_eq(x, y) || (json && x.dimensions() == y.dimensions()),
+            (V::Mk(x), V::Mk(y)) => Arc::ptr_eq(x, y) || (json && x == y),
+            (V::Resume(x), V::Resume(y)) if json => match (&x.s, &y.s) {
+                (Some(s), Some(t)) => self.pair(&x.v, &y.v, json, d)? && self.pair(s, t, json, d)?,
+                (None, None) => self.pair(&x.v, &y.v, json, d)?,
+                _ => false,
+            },
+            _ => false,
+        })
     }
 }
 
-/// How a value reads in messages (`showValue`).
+/// The longest a value reads in a message: one shared in many places is written once per use.
+const MAX_SHOWN: usize = 64 * 1024 * 1024;
+
+/// How a value reads in messages (`showValue`). What is still to write waits on a list, so a
+/// deeply nested value costs no stack.
 pub fn show_value(v: &Value) -> String {
-    let join = |xs: &[Value]| xs.iter().map(show_value).collect::<Vec<_>>().join(", ");
+    enum Next<'a> {
+        Value(&'a Value),
+        Name(&'a str),
+        Text(&'static str),
+    }
+    /// The items with commas between, last first, as the list is read from its end.
+    fn separated<'a>(next: &mut Vec<Next<'a>>, items: &'a [Value]) {
+        for (i, x) in items.iter().enumerate().rev() {
+            next.push(Next::Value(x));
+            if i > 0 {
+                next.push(Next::Text(", "));
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut next = vec![Next::Value(v)];
+    while let Some(n) = next.pop() {
+        if out.len() > MAX_SHOWN {
+            out.push_str("...");
+            break;
+        }
+        match n {
+            Next::Text(s) => out.push_str(s),
+            Next::Name(s) => out.push_str(s),
+            Next::Value(Value::List(xs)) => {
+                out.push('[');
+                next.push(Next::Text("]"));
+                separated(&mut next, xs);
+            }
+            Next::Value(Value::Rec(f)) => {
+                out.push_str("{ ");
+                next.push(Next::Text(" }"));
+                let fields: Vec<_> = f.iter().collect();
+                for (i, (k, x)) in fields.into_iter().enumerate().rev() {
+                    next.extend([Next::Value(x), Next::Text(": "), Next::Name(k)]);
+                    if i > 0 {
+                        next.push(Next::Text(", "));
+                    }
+                }
+            }
+            Next::Value(Value::Ctor(c)) => {
+                out.push_str(&c.c);
+                if !c.a.is_empty() {
+                    out.push('(');
+                    next.push(Next::Text(")"));
+                    separated(&mut next, &c.a);
+                }
+            }
+            Next::Value(other) => out.push_str(&show_flat(other)),
+        }
+    }
+    out
+}
+
+/// [show_value] for a value that is not a list, record or variant.
+fn show_flat(v: &Value) -> String {
     match v {
+        // Written by show_value itself.
+        Value::List(_) | Value::Rec(_) | Value::Ctor(_) => String::new(),
         Value::Unit => "()".into(),
         Value::Text(s) => quote(s),
         Value::Bool(b) => b.to_string(),
         Value::Int(n) => n.to_string(),
-        Value::List(xs) => format!("[{}]", join(xs)),
-        Value::Rec(f) => format!("{{ {} }}", f.iter().map(|(k, x)| format!("{k}: {}", show_value(x))).collect::<Vec<_>>().join(", ")),
-        Value::Ctor(c) => {
-            if c.a.is_empty() {
-                c.c.to_string()
-            } else {
-                format!("{}({})", c.c, join(&c.a))
-            }
-        }
         Value::Fn(f) => format!("<fn {}>", short_hash(&f.h)),
         Value::Builtin(b) => format!("<builtin {}>", b.name),
         Value::Mk(c) => format!("<constructor {c}>"),
@@ -1130,8 +1487,11 @@ pub fn show_value(v: &Value) -> String {
             let s = |k: &str| f.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
             match v.tag() {
                 Some("html") => {
-                    let r = crate::html::render_html(f.get("n").unwrap_or(&Value::Unit));
-                    format!("Html({})", utf16_prefix_ellipsis(&r, 200))
+                    let n = f.get("n").unwrap_or(&Value::Unit);
+                    if larger_than(n, MAX_SHOWN) {
+                        return "Html(...)".into();
+                    }
+                    format!("Html({})", utf16_prefix_ellipsis(&crate::html::render_html(n), 200))
                 }
                 Some("attr") => match f.get("v") {
                     Some(Value::Text(x)) => format!("Attribute({}={})", s("n"), quote(x)),

@@ -1,7 +1,7 @@
 //! Structural (derived) Show, Eq, Order, Hash, Render, AttributeValue and Form
 //! dictionaries: they walk a value by its type.
 
-use crate::eval::{FieldTypes, R, Runtime, fail, field_types, type_tag};
+use crate::eval::{FieldTypes, MAX_TEXT, R, Runtime, deeper, fail, field_types, sized, type_tag};
 use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::Type;
@@ -25,62 +25,91 @@ impl S<'_> {
         Ok((td, ft))
     }
 
-    fn show(&self, v: &Value, t: &Type) -> R<String> {
-        Ok(match t {
-            Type::Param { i } => self.slot(*i, "show", vec![v.clone()])?.as_str().unwrap_or_default().to_string(),
-            Type::Text => quote(v.as_str().unwrap_or_default()),
-            Type::Unit => "()".into(),
-            Type::Json => match v {
-                Value::Json(j) => stringify(j),
-                _ => String::new(),
-            },
-            Type::List { a } => {
-                let mut parts = Vec::new();
-                for x in v.as_list().unwrap_or_default() {
-                    parts.push(self.show(x, a)?);
+    // A derived method walks a value as deep as it nests, so each level goes through `deeper`.
+
+    /// Write `v` onto `out`, which holds the whole text: each level appends its own part, so the
+    /// time is linear in the result.
+    fn show(&self, v: &Value, t: &Type, out: &mut String) -> R<()> {
+        deeper(|| self.show_at(v, t, out))
+    }
+
+    fn show_at(&self, v: &Value, t: &Type, out: &mut String) -> R<()> {
+        // Past this no result is a Text of at most MAX_TEXT units.
+        if out.len() > 3 * MAX_TEXT {
+            return fail("limit", format!("a Text grew past {MAX_TEXT} characters"));
+        }
+        match t {
+            Type::Param { i } => out.push_str(self.slot(*i, "show", vec![v.clone()])?.as_str().unwrap_or_default()),
+            Type::Text => out.push_str(&quote(v.as_str().unwrap_or_default())),
+            Type::Unit => out.push_str("()"),
+            Type::Json => {
+                if let Value::Json(j) = v {
+                    out.push_str(&stringify(j));
                 }
-                format!("[{}]", parts.join(", "))
+            }
+            Type::List { a } => {
+                out.push('[');
+                for (i, x) in v.as_list().unwrap_or_default().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.show(x, a, out)?;
+                }
+                out.push(']');
             }
             Type::Option { a } => match v {
-                Value::Ctor(c) if &*c.c == "Some" => format!("Some({})", self.show(&c.a[0], a)?),
-                _ => "None".into(),
+                Value::Ctor(c) if &*c.c == "Some" => {
+                    out.push_str("Some(");
+                    self.show(&c.a[0], a, out)?;
+                    out.push(')');
+                }
+                _ => out.push_str("None"),
             },
             Type::Named { h, args } => {
                 let (td, ft) = self.fields(h, args)?;
                 if let Some(rec) = &ft.record {
-                    let mut parts = Vec::new();
-                    // A labelled field never reaches text through a derived Show.
-                    for (n, x) in rec {
+                    out.push_str(&td.name);
+                    out.push_str(" { ");
+                    for (i, (n, x)) in rec.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(n);
+                        out.push_str(": ");
+                        // A labelled field never reaches text through a derived Show.
                         if td.labels.as_ref().is_some_and(|l| l.contains_key(n)) {
-                            parts.push(format!("{n}: <masked>"));
+                            out.push_str("<masked>");
                         } else {
-                            parts.push(format!("{n}: {}", self.show(v.field(n).unwrap_or(&Value::Unit), x)?));
+                            self.show(v.field(n).unwrap_or(&Value::Unit), x, out)?;
                         }
                     }
-                    return Ok(format!("{} {{ {} }}", td.name, parts.join(", ")));
+                    out.push_str(" }");
+                    return Ok(());
                 }
                 let Value::Ctor(c) = v else { return fail("runtime", "expected a variant") };
                 let ts = variant_types(&ft, &c.c)?;
-                if ts.is_empty() {
-                    return Ok(c.c.to_string());
+                out.push_str(&c.c);
+                if !ts.is_empty() {
+                    out.push('(');
+                    for (i, x) in ts.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.show(&c.a[i], x, out)?;
+                    }
+                    out.push(')');
                 }
-                let mut parts = Vec::new();
-                for (i, x) in ts.iter().enumerate() {
-                    parts.push(self.show(&c.a[i], x)?);
-                }
-                format!("{}({})", c.c, parts.join(", "))
             }
-            _ => match v {
-                Value::Int(n) => n.to_string(),
-                Value::Bool(b) => b.to_string(),
-                Value::Text(s) => s.to_string(),
-                Value::Unit => "null".into(),
-                _ => "[object Object]".into(),
-            },
-        })
+            _ => out.push_str(&js_string(v)),
+        }
+        Ok(())
     }
 
     fn cmp(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
+        deeper(|| self.cmp_at(a, b, t))
+    }
+
+    fn cmp_at(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
         Ok(match t {
             Type::Param { i } => {
                 let o = self.slot(*i, "compare", vec![a.clone(), b.clone()])?;
@@ -147,6 +176,10 @@ impl S<'_> {
     }
 
     fn hash(&self, v: &Value, t: &Type) -> R<i32> {
+        deeper(|| self.hash_at(v, t))
+    }
+
+    fn hash_at(&self, v: &Value, t: &Type) -> R<i32> {
         Ok(match t {
             Type::Param { i } => self.slot(*i, "hash", vec![v.clone()])?.as_int().unwrap_or(0) as i32,
             Type::Int | Type::Text | Type::Bool => fnv(&format!("{}:{}", type_tag(t), js_string(v))),
@@ -193,6 +226,10 @@ impl S<'_> {
 
     // Equality walks like compare, but uses the slots' own `eq`.
     fn cmp_eq(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
+        deeper(|| self.cmp_eq_at(a, b, t))
+    }
+
+    fn cmp_eq_at(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
         Ok(match t {
             Type::Param { i } => {
                 if self.slot(*i, "eq", vec![a.clone(), b.clone()])?.truthy() {
@@ -276,6 +313,10 @@ impl S<'_> {
 
     // Render and AttributeValue: only leaf types, lists and options (the checker made sure).
     fn render(&self, v: &Value, t: &Type) -> R<Value> {
+        deeper(|| self.render_at(v, t))
+    }
+
+    fn render_at(&self, v: &Value, t: &Type) -> R<Value> {
         Ok(match t {
             Type::Param { i } => self.slot(*i, "render", vec![v.clone()])?.field("n").cloned().unwrap_or_default(),
             Type::Text => v.clone(),
@@ -576,7 +617,11 @@ pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
         ("Render", "render") => Ok(html(s.render(&a0, t)?)),
         ("ToText", "toText") => s.to_text(&a0, t),
         ("AttributeValue", "attributeValue") => Ok(Value::opt(s.attr_value(&a0, t)?.map(Value::text))),
-        ("Show", "show") => Ok(Value::text(s.show(&a0, t)?)),
+        ("Show", "show") => {
+            let mut out = String::new();
+            s.show(&a0, t, &mut out)?;
+            sized(Value::text(out))
+        }
         ("Eq", "eq") => Ok(Value::Bool(s.eq(&a0, &a1, t)?)),
         ("Order", "compare") => {
             let c = s.cmp(&a0, &a1, t)?;
