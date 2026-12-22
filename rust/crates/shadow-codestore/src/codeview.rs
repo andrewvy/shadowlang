@@ -12,8 +12,12 @@
 //! `names` lists every name; `tree` (codeview/tree.rs) the modules and one part of the names at a
 //! time, for a page about a project of any size.
 //!
+//! `release` says what a library's release performs and uses, and what each version up to it changed.
+//!
 //! Every answer is JSON. `at` picks the code: a branch (`main`, the default), `env:<name>` (what
-//! that environment serves) or a namespace hash (`sh1_..`). Nothing here writes.
+//! that environment serves), a namespace hash (`sh1_..`), or a library's release that the store
+//! holds (`release:<hash>`). `release:std` is the standard library this very program was built
+//! with, which no store needs to hold. Nothing here writes.
 //!
 //! Who sees what: any token that may read. A token limited to some environments reads code
 //! and branches (as `/v1/list` shows them) but only its own environments' records: `at=env:..`
@@ -89,7 +93,7 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
     let what = p.strip_prefix("/v1/code/").unwrap_or_default().to_string();
     if !matches!(
         what.as_str(),
-        "refs" | "names" | "tree" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "find" | "builtins" | "builtin"
+        "refs" | "names" | "tree" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "release" | "find" | "builtins" | "builtin"
     ) {
         return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
     }
@@ -165,7 +169,7 @@ impl Keep {
             return Keep::Never;
         }
         match what {
-            "names" | "tree" | "doc" | "md" | "llms" | "lib" => Keep::Always,
+            "names" | "tree" | "doc" | "md" | "llms" | "lib" | "release" => Keep::Always,
             "def" | "find" => Keep::WithoutEnvs,
             _ => Keep::Never,
         }
@@ -271,11 +275,12 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
     // are the ones it was published with.
     let map = match &at.release {
         Some(r) => {
-            let mut m = match &r.docs {
-                Some(d) => envs.cb.get_doc_map(d).await?,
-                None => DocMap::default(),
-            };
-            m.lib = Some(r.name.clone());
+            // std's own are this program's.
+            if r.record.is_toolchain() {
+                docview::use_toolchain_docs(&mut envs.cb).await?;
+            }
+            let mut m = envs.cb.lib_doc_map(&r.hash).await?.unwrap_or_default();
+            m.lib = Some(r.record.name().to_string());
             m
         }
         None => envs.cb.doc_map(at.branch.as_deref().unwrap_or("main")).await?,
@@ -301,8 +306,8 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
                 v["total"] = json!(rows.len());
             }
             if let Some(r) = &at.release {
-                v["lib"] = json!(r.name);
-                if let Some(n) = &r.notes
+                v["lib"] = json!(r.record.name());
+                if let Some(n) = r.record.notes()
                     && let Ok(o) = envs.cb.get_doc(n).await
                 {
                     let shown_ns = envs.cb.docs_ns_of(&ns, &map);
@@ -369,6 +374,10 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
         }
         "history" => history(envs, &at, &ns, &need_name()?, q.get("limit")).await?,
         "lib" => lib(envs, &ns, &map, need("alias")?, q.get("release").map(String::as_str).filter(|s| !s.is_empty())).await?,
+        "release" => match &at.release {
+            Some(r) => release(envs, &ns, r).await?,
+            None => return Err(err("usage", "release needs ?at=release:<hash>")),
+        },
         "find" => find(envs, tok, &at, &ns, &map, need("q")?).await?,
         _ => return Err(err("missing", format!("no such endpoint /v1/code/{what}"))),
     };
@@ -396,10 +405,17 @@ struct At {
 }
 
 struct AtRelease {
-    docs: Option<String>,
-    notes: Option<String>,
-    name: String,
+    hash: String,
+    record: shadow_libs::Release,
     exports: Vec<String>,
+}
+
+impl At {
+    fn release(at: &str, hash: &str, record: shadow_libs::Release) -> At {
+        let ns = record.ns().to_string();
+        let exports = record.exports().into_keys().collect();
+        At { at: at.into(), ns, branch: None, release: Some(AtRelease { hash: hash.into(), record, exports }) }
+    }
 }
 
 fn env_name_ok(e: &str) -> bool {
@@ -432,6 +448,10 @@ async fn resolve_at(envs: &mut Environments, tok: &TokenRecord, at: &str) -> R<A
     // A library release, as a registry holds it: the namespace it was published from, its
     // signed doc map, and only its exports listed.
     if let Some(h) = at.strip_prefix("release:") {
+        if h == "std" {
+            let std = shadow_libs::use_toolchain_std(&mut envs.cb).await?;
+            return Ok(At::release(at, &std.hash, std.release.clone()));
+        }
         if !shadow_core::hash::is_hash(h) {
             return Err(err("usage", "at=release:<hash> needs a full release hash"));
         }
@@ -440,13 +460,7 @@ async fn resolve_at(envs: &mut Environments, tok: &TokenRecord, at: &str) -> R<A
         if !shadow_core::hash::hashes_to(h, &r.0) {
             return Err(err("integrity", format!("release {} does not hash to its key", short_hash(h))));
         }
-        let release = AtRelease {
-            docs: r.0["docs"].as_str().map(str::to_string),
-            notes: r.notes().map(str::to_string),
-            name: r.name().to_string(),
-            exports: r.exports().into_keys().collect(),
-        };
-        return Ok(At { at: at.into(), ns: r.ns().to_string(), branch: None, release: Some(release) });
+        return Ok(At::release(at, h, r));
     }
     if shadow_core::hash::has_hash_prefix(at) {
         if !shadow_core::hash::is_hash(at) {
@@ -920,21 +934,9 @@ async fn history(envs: &mut Environments, at: &At, ns: &NsMap, asked: &str, limi
 
 // ---------- lib ----------
 
-async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_release: Option<&str>) -> R<Value> {
-    let pins = libs_of(ns, &envs.cb);
-    let Some(pin) = pins.get(alias) else {
-        let known: Vec<&String> = pins.keys().collect();
-        let mut detail = Map::new();
-        detail.insert("pinned".into(), json!(known));
-        return Err(Box::new(ShadowError::new("missing", format!("no library pinned as '{alias}'"), None, detail, Default::default())));
-    };
-    let hash = ns.get(alias).cloned().unwrap_or_default();
-    let record = shadow_libs::load_release(envs.cb.store.as_ref(), &pin.release).await.ok();
-    let prefix = format!("{alias}.");
-    let rows: Vec<_> = envs.cb.ls(ns).await?.into_iter().filter(|r| r.name.starts_with(&prefix)).collect();
-    let total = rows.len();
-    let _ = docview::use_toolchain_docs(&mut envs.cb).await;
-    let chain = shadow_libs::release_chain(envs.cb.store.as_ref(), &pin.release, MAX_VERSIONS).await;
+/// A library's versions, newest first, each with when it came, what its publisher wrote about it and
+/// what it changed of the one before it. `alias`: what the names in the notes are written under.
+async fn versions(envs: &mut Environments, ns: &NsMap, chain: &shadow_libs::Chain, alias: Option<&str>) -> Vec<Value> {
     let mut records = vec![];
     for (_, h, _) in &chain.releases {
         records.push(shadow_libs::load_release(envs.cb.store.as_ref(), h).await.ok().map(|v| shadow_libs::Release(v["release"].clone())));
@@ -947,17 +949,23 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
     });
     let edited: Vec<String> = edited.collect();
     let _ = envs.cb.load_defs(edited).await;
-    let mut versions: Vec<Value> = vec![];
+    let mut out = vec![];
     for (i, ((v, h, names), record)) in chain.releases.iter().zip(&records).enumerate() {
         let mut row = json!({ "version": v, "release": h });
-        // What its publisher said about it.
+        if let Some(t) = record.as_ref().and_then(|r| r.0["time"].as_str()) {
+            row["time"] = json!(t);
+        }
         if let Some(r) = record
             && let Some(n) = r.notes()
             && let Ok(o) = envs.cb.get_doc(n).await
         {
             let shown_ns = envs.cb.docs_ns_of(ns, &DocMap { lib: Some(r.name().to_string()), ..Default::default() });
-            let shown = docview::show_part(&envs.cb, &shown_ns, alias, &o.part).under_alias(alias);
-            row["notes"] = shown.flat();
+            let shown = docview::show_part(&envs.cb, &shown_ns, alias.unwrap_or("notes"), &o.part);
+            row["notes"] = match alias {
+                Some(a) => shown.under_alias(a),
+                None => shown,
+            }
+            .flat();
         }
         // What changed since the release before it, and the version step that needs.
         if let Some((_, _, before)) = chain.releases.get(i + 1) {
@@ -988,8 +996,44 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
             row["changed"] = json!(changed);
             row["bump"] = json!(bump);
         }
-        versions.push(row);
+        out.push(row);
     }
+    out
+}
+
+/// One release of a library, as the registry that holds it shows it.
+async fn release(envs: &mut Environments, ns: &NsMap, r: &AtRelease) -> R<Value> {
+    let chain = shadow_libs::release_chain(envs.cb.store.as_ref(), &r.hash, MAX_VERSIONS).await;
+    let performs = shadow_libs::performs(&mut envs.cb, &r.record).await?;
+    let versions = versions(envs, ns, &chain, None).await;
+    let uses: Vec<Value> = r
+        .record
+        .deps()
+        .into_iter()
+        .map(|(alias, (name, version, release))| json!({ "alias": alias, "name": name, "version": version, "release": release }))
+        .collect();
+    Ok(json!({
+        "name": r.record.name(), "version": r.record.version(), "release": r.hash, "publisher": r.record.publisher(), "time": r.record.0["time"],
+        "summary": r.record.summary(), "total": r.exports.len(), "performs": performs, "uses": uses, "versions": versions,
+    }))
+}
+
+async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_release: Option<&str>) -> R<Value> {
+    let pins = libs_of(ns, &envs.cb);
+    let Some(pin) = pins.get(alias) else {
+        let known: Vec<&String> = pins.keys().collect();
+        let mut detail = Map::new();
+        detail.insert("pinned".into(), json!(known));
+        return Err(Box::new(ShadowError::new("missing", format!("no library pinned as '{alias}'"), None, detail, Default::default())));
+    };
+    let hash = ns.get(alias).cloned().unwrap_or_default();
+    let record = shadow_libs::load_release(envs.cb.store.as_ref(), &pin.release).await.ok();
+    let prefix = format!("{alias}.");
+    let rows: Vec<_> = envs.cb.ls(ns).await?.into_iter().filter(|r| r.name.starts_with(&prefix)).collect();
+    let total = rows.len();
+    let _ = docview::use_toolchain_docs(&mut envs.cb).await;
+    let chain = shadow_libs::release_chain(envs.cb.store.as_ref(), &pin.release, MAX_VERSIONS).await;
+    let versions = versions(envs, ns, &chain, Some(alias)).await;
     // An earlier version, read from its release record: its exports, and its docs when the
     // store has them.
     if let Some(want) = at_release.filter(|r| *r != pin.release) {

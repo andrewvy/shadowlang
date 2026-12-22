@@ -277,6 +277,68 @@ async fn std_library() {
     assert_eq!(e["error"]["detail"]["pinned"], serde_json::json!(["std"]));
 }
 
+/// A registry is a store that holds releases: one says what it performs and what each version up to
+/// it changed, and std is there though nobody put it there.
+#[tokio::test]
+async fn a_release_says_what_it_performs_and_what_its_versions_changed() {
+    let w = world().await;
+    let t = w.writer.clone();
+    let mut lib = Codebase::new(Arc::new(MemoryStore::new()));
+    lib.init().await.unwrap();
+    let signer = Keyring::new(tmp(), Arc::new(MemoryStore::new())).unwrap().ensure("agent:acme").await.unwrap();
+    let registry = shadow_libs::manage::Registry::new(w.envs.cb.store.clone(), w.svc.url.clone());
+    let mut releases = vec![];
+    for (version, source, notes) in [
+        ("1.0.0", "pub fn loud(t: Text): Text { Text.upper(t) }\npub fn quiet(t: Text): Text { Text.lower(t) }", None),
+        (
+            "2.0.0",
+            "/// Says it, and writes it down.\npub fn say(t: Text): Text / {Log} { Log.info(t); loud(t) }\npub fn quiet(t: Text, n: Int): Text { Text.substring(t, 0, n) }",
+            Some("Now [say] writes it down.".to_string()),
+        ),
+    ] {
+        lib.edit("main", &EditRequest { source: Some(source.into()), author: "agent:acme".into(), intent: version.into(), ..Default::default() })
+            .await
+            .unwrap();
+        let o = shadow_libs::manage::PublishOptions {
+            branch: "main",
+            name: "acme/voice",
+            version,
+            registry: &registry,
+            signer: &signer,
+            handoff: None,
+            time: None,
+            notes,
+        };
+        releases.push(shadow_libs::manage::publish_library(&mut lib, o).await.unwrap().hash);
+    }
+
+    let r = ok(&w, &t, &format!("/v1/code/release?at=release:{}", releases[1])).await;
+    assert_eq!((r["name"].as_str(), r["version"].as_str(), r["release"].as_str()), (Some("acme/voice"), Some("2.0.0"), Some(releases[1].as_str())));
+    assert_eq!((r["performs"].to_string(), r["uses"].to_string(), r["total"].as_u64()), (r#"["Log"]"#.into(), "[]".into(), Some(3)));
+    let versions = r["versions"].as_array().unwrap();
+    assert_eq!(versions.iter().map(|v| v["version"].as_str().unwrap()).collect::<Vec<_>>(), ["2.0.0", "1.0.0"]);
+    assert_eq!((versions[0]["added"].to_string(), versions[0]["retyped"].to_string()), (r#"["say"]"#.into(), r#"["quiet"]"#.into()));
+    assert_eq!((versions[0]["removed"].to_string(), versions[0]["bump"].as_str()), ("[]".into(), Some("major")));
+    assert!(versions[0]["notes"].to_string().contains("writes it down") && versions[0]["time"].is_string(), "{}", versions[0]);
+    assert!(versions[1]["notes"].is_null() && versions[1]["bump"].is_null(), "{}", versions[1]);
+    // The one before it performed nothing, and knows of no later one.
+    let r = ok(&w, &t, &format!("/v1/code/release?at=release:{}", releases[0])).await;
+    assert_eq!((r["performs"].to_string(), r["versions"].as_array().unwrap().len()), ("[]".into(), 1));
+    assert_eq!(get(&w, &t, "/v1/code/release?at=main").await.0, 400);
+
+    // std, with its docs, by a short name and by the hash that answers give.
+    let std = ok(&w, &t, "/v1/code/release?at=release:std").await;
+    assert_eq!((std["name"].as_str(), std["version"].as_str()), (Some(shadow_libs::STD_NAME), Some(shadow_libs::STD_VERSION)));
+    assert!(std["release"].as_str().unwrap().starts_with("sh"), "{}", std["release"]);
+    let lists = ok(&w, &t, "/v1/code/tree?at=release:std&of=List").await;
+    let take = lists["names"].as_array().unwrap().iter().find(|n| n["name"] == "List.take").expect("List.take");
+    assert!(take["summary"].as_str().is_some_and(|s| s.starts_with("The first n items")), "{take}");
+    let d = ok(&w, &t, "/v1/code/def?at=release:std&name=List.take&marked=1").await;
+    assert!(d["code"].is_array() && d["doc"].is_array(), "{d}");
+    // Reading it left nothing in the store.
+    assert!(w.envs.cb.store.get(&format!("releases/{}", std["release"].as_str().unwrap())).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn find_by_name_type_effect_and_route() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
@@ -448,13 +510,19 @@ async fn names_a_part_at_a_time() {
         |v: &Value| v["modules"].as_array().unwrap().iter().map(|m| (m["name"].as_str().unwrap().to_string(), m["n"].as_u64().unwrap())).collect::<Vec<_>>();
     let list = |v: &Value| (names_of(&v["names"]).join(" "), v["total"].as_u64().unwrap(), v["from"].as_u64().unwrap());
 
-    // Everything, when it is little: tests and libraries are only counted.
+    // Everything, when it is little: impls, tests and libraries are only counted.
     let v = ok(&w, &t, "/v1/code/tree").await;
     assert_eq!(v["all"], true);
-    assert_eq!(v["kinds"], json(r#"[{"kind":"type","n":2},{"kind":"table","n":1},{"kind":"fn","n":5},{"kind":"test","n":2},{"kind":"lib","n":1}]"#));
-    assert_eq!(modules(&v), [("Respond".to_string(), 1), ("shop".into(), 2), ("shop.cart".into(), 2), ("shop.cart.tax".into(), 1)]);
-    assert_eq!(v["modules"][2]["summary"], "What someone is about to buy, and what it costs.");
-    assert_eq!(list(&v).1, 8);
+    assert_eq!(
+        v["kinds"],
+        json(r#"[{"kind":"type","n":2},{"kind":"table","n":1},{"kind":"fn","n":4},{"kind":"impl","n":1},{"kind":"test","n":2},{"kind":"lib","n":1}]"#)
+    );
+    assert_eq!(modules(&v), [("shop".to_string(), 2), ("shop.cart".into(), 2), ("shop.cart.tax".into(), 1)]);
+    // What a module is for, or else what is in it.
+    let cart = &v["modules"][1];
+    assert_eq!((cart["summary"].as_str(), cart["names"].is_null()), (Some("What someone is about to buy, and what it costs."), true));
+    assert_eq!(v["modules"][0]["names"].to_string(), r#"["Item","Refusal"]"#);
+    assert_eq!(list(&v).1, 7);
     let refusal = v["names"].as_array().unwrap().iter().find(|n| n["name"] == "shop.Refusal").unwrap();
     assert_eq!((&refusal["kind"], &refusal["summary"]), (&Value::from("type"), &Value::from("Why a sale didn't happen.")));
     // A type says what it holds, unless that is its module's own business.
@@ -464,7 +532,7 @@ async fn names_a_part_at_a_time() {
     assert_eq!(sig(&ok(&w, &t, "/v1/code/tree?of=std").await, "std.Date").unwrap_or_default(), "");
 
     // No room for all of it: only what is in no module.
-    let v = ok(&w, &t, "/v1/code/tree?room=7").await;
+    let v = ok(&w, &t, "/v1/code/tree?room=6").await;
     assert_eq!((v["all"].as_bool(), list(&v)), (Some(false), ("home orders".to_string(), 2, 0)));
     assert_eq!(v["names"][0]["sig"], "(): Text");
 
@@ -475,9 +543,13 @@ async fn names_a_part_at_a_time() {
     assert_eq!(modules(&v), [("shop.cart.tax".to_string(), 1)]);
     assert!(v["page"].to_string().contains("about to buy"), "{v}");
     assert_eq!(modules(&ok(&w, &t, "/v1/code/tree?of=shop").await), [("shop.cart".to_string(), 2), ("shop.cart.tax".into(), 1)]);
-    let all = json(r#"[{"name":"Respond","n":1},{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
+    let all = json(r#"[{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
     assert_eq!((&v["beside"], v["lib"].is_null()), (&all, true));
-    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?of=Respond").await).0, "Respond.shop.Refusal");
+    let v = ok(&w, &t, "/v1/code/tree?of=Respond").await;
+    assert_eq!(
+        (list(&v).0.as_str(), &v["names"][0]["kind"], &v["names"][0]["sig"]),
+        ("Respond.shop.Refusal", &json("\"impl\""), &json("\"impl Respond<shop.Refusal>\""))
+    );
     let v = ok(&w, &t, "/v1/code/tree?of=std.List&room=3&from=2").await;
     assert_eq!((v["names"].as_array().unwrap().len(), v["from"].as_u64()), (3, Some(2)));
     assert!(v["total"].as_u64().unwrap() > 9 && names_of(&v["names"]).iter().all(|n| n.starts_with("std.List.")), "{v}");
@@ -496,6 +568,7 @@ async fn names_a_part_at_a_time() {
     // A kind.
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=test").await).0, "anEmptyCartCostsNothing homeSaysHi");
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=lib").await).0, "std");
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=impl").await).0, "Respond.shop.Refusal");
     assert_eq!(get(&w, &t, "/v1/code/tree?kind=word").await.0, 400);
 
     // The names around one, names alone.
