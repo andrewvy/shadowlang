@@ -420,7 +420,7 @@ impl AlgPolicy {
 
 impl TrustPolicy {
     /// `{ ...this, ...partial }`.
-    fn merged(&self, partial: &Value) -> Result<TrustPolicy> {
+    pub(crate) fn merged(&self, partial: &Value) -> Result<TrustPolicy> {
         let mut base = match serde_json::to_value(self) {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
@@ -1054,7 +1054,7 @@ impl Trust {
                 let env = text("env");
                 match e.get("rule").filter(|r| !r.is_null()).and_then(|r| serde_json::from_value::<EnvRule>(r.clone()).ok()) {
                     Some(r) => {
-                        out.push(format!("Make {env} strict"));
+                        out.push(if self.rule(&env).is_some() { format!("Change the rules of {env}") } else { format!("Make {env} strict") });
                         out.push(if r.approve == "widening" {
                             format!("A change to {env} that widens effects, routes or grants, or what a route writes or sends, needs {}.", approvals(r.min))
                         } else {
@@ -1203,10 +1203,10 @@ pub fn change_ids(entry: &Value) -> Vec<String> {
     read.filter_map(|v| try_hash_with(v, entry).ok()).map(|h| h[4..28].to_string()).collect()
 }
 
-/// Err when someone rejected this entry while it waited.
-pub async fn refuse_rejected(store: &dyn ObjectStore, entry: &Value) -> Result<()> {
+/// Err when someone rejected this entry while it waited, or it goes on as another one.
+pub async fn refuse_over(store: &dyn ObjectStore, entry: &Value) -> Result<()> {
     for id in change_ids(entry) {
-        comments::refuse_rejected(store, &About::Trust(id)).await?;
+        comments::refuse_over(store, &About::Trust(id)).await?;
     }
     Ok(())
 }
@@ -1216,7 +1216,7 @@ pub async fn refuse_rejected(store: &dyn ObjectStore, entry: &Value) -> Result<(
 pub async fn append_trust(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> Result<()> {
     let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or(-1);
     let text = entry_text(&se);
-    refuse_rejected(store, &se.entry).await?;
+    refuse_over(store, &se.entry).await?;
     trust.apply(se)?;
     if !store.put_if_absent(&trust_seq_key(seq), &text).await.map_err(store_err)? {
         return Err(err("raced", format!("trust entry {seq} was written by someone else first; reload and retry")));

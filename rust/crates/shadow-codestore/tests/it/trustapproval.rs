@@ -184,6 +184,76 @@ async fn a_rejected_change_doesnt_land_until_a_person_reopens_it() {
     svc.close().await;
 }
 
+/// When one change lands, the others that wait go on after it, or are over and say why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn others_go_on_after_one_lands() {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let agent = store(&svc, &agent_token);
+    let propose = async |op: Value, by: &str| propose(agent.as_ref(), op.as_object().unwrap().clone(), by).await.0;
+    let live = |min: u64| json!({ "op": "env", "env": "live", "rule": { "approve": "always", "min": min } });
+    let first = propose(live(1), "agent:laptop").await;
+    let same = propose(live(1), "human:ada").await;
+    let other = propose(live(2), "agent:laptop").await;
+    let key = propose(json!({ "op": "enroll", "key": { "keyId": "webauthn:x", "principal": "human:ada" } }), "human:ada").await;
+    let branch = propose(json!({ "op": "branch", "branch": "main", "rule": null }), "agent:laptop").await;
+    let get = async |p: &str| common::api(&svc.url, &ada, "GET", &format!("/v1/deploy/trust{p}"), None).await.1;
+    let (st, v) = common::api(&svc.url, &ada, "POST", &format!("/v1/deploy/trust/{branch}/comment"), Some(json!({ "text": "Is this safe?" }))).await;
+    assert_eq!(st, 200, "{v}");
+
+    let mut approve = async |id: &str| {
+        let k = key_of(link(&svc, &agent_token, id).await.1["url"].as_str().unwrap());
+        let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await?;
+        post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await
+    };
+    assert_eq!(approve(&first).await.unwrap()["done"], json!(true));
+
+    let done = get(&format!("/{first}")).await;
+    assert_eq!((&done["outcome"], &done["signedBy"], &done["summary"]), (&json!("done"), &json!(["human:morgan"]), &json!("Make live strict")), "{done}");
+    assert_eq!((&done["done"]["author"], &done["renewed"], &done["overtaken"]), (&json!("human:morgan"), &Value::Null, &Value::Null), "{done}");
+    for (id, why) in [
+        (&same, "Something else did the same first."),
+        (&other, "Something else changed the rules of live first."),
+        (&key, "A new key signs for its place in the trust log, so it has to be asked for again."),
+    ] {
+        let v = get(&format!("/{id}")).await;
+        assert_eq!((&v["outcome"], &v["overtaken"]["author"], &v["overtaken"]["text"]), (&json!("closed"), &json!("human:morgan"), &json!(why)), "{v}");
+        assert!(approve(id).await.unwrap_err().ends_with(why));
+    }
+
+    // It waits with what was said about it, and lands like any other.
+    let v = get(&format!("/{branch}/comments")).await;
+    let next = v["renewed"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let pending = get("").await["trust"]["pending"].clone();
+    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+    let p = &pending[0];
+    assert_eq!(
+        (&p["id"], &p["seq"], &p["by"], &p["summary"]),
+        (&json!(next), &json!(2), &json!("agent:laptop"), &json!("Stop protecting the branch main")),
+        "{p}"
+    );
+    assert_eq!((&p["comments"][0]["author"], &p["comments"][0]["text"]), (&json!("human:ada"), &json!("Is this safe?")), "{p}");
+    let r = &p["renews"];
+    assert_eq!((&r["id"], &r["by"], &r["env"], &r["approvedBy"]), (&json!(branch), &json!("human:morgan"), &Value::Null, &json!([])), "{p}");
+    // Its first link is good for it, but not to a page that still shows it as it was.
+    let k = key_of(link(&svc, &agent_token, &branch).await.1["url"].as_str().unwrap());
+    let e = post(&svc.url, &format!("/ui/review-trust/{branch}"), &k, json!({ "signs": branch })).await.unwrap_err();
+    assert_eq!(e, format!("Something else landed since trust change {branch} was made. It goes on as {next}"));
+    assert_eq!(approve(&branch).await.unwrap()["done"], json!(true));
+    assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().branches.is_empty());
+
+    // What is over is listed, the last one asked for first, without what goes on as another.
+    let v = get("/closed").await;
+    let closed: Vec<_> = v["changes"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap(), c["outcome"].as_str().unwrap())).collect();
+    assert_eq!(closed, [(next, "done"), (&key, "closed"), (&other, "closed"), (&same, "closed"), (&first, "done")], "{v}");
+    assert_eq!(common::api(&svc.url, &ada, "GET", "/v1/deploy/trust/0123456789abcdef01234567", None).await.0, 404);
+    svc.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_dont_land() {
     let dir = tmp();
@@ -191,6 +261,7 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let mut morgan = FakePasskey::new(&svc.url);
     setup(&svc, &mut morgan).await;
     let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
+    let morgan_token = add_token(&dir, "human:morgan", &["write".into()], None).unwrap();
     let agent = store(&svc, &agent_token);
 
     // A strict environment, proposed by the agent, approved by Morgan.
@@ -219,8 +290,12 @@ async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_don
     let trust = Trust::load(agent.as_ref(), None).await.unwrap().unwrap();
     assert!(trust.envs.get("live").is_some_and(|r| r.not_initiator == Some(true)));
     let e = post(&svc.url, &format!("/ui/approve-trust/{stale}"), &stale_k, json!({ "assertion": morgan.assert(&stale_review["request"]) })).await.unwrap_err();
-    assert!(e.contains("no longer follows"), "{e}");
+    assert_eq!(e, "something else landed while the page was open; reload it");
+    let v = common::api(&svc.url, &morgan_token, "GET", &format!("/v1/deploy/trust/{stale}"), None).await.1;
+    let now = v["renewed"].as_str().unwrap_or_else(|| panic!("{v}"));
     assert!(Trust::load(agent.as_ref(), None).await.unwrap().unwrap().branches.contains_key("main"), "the stale change didn't land");
+    let (st, v) = common::api(&svc.url, &morgan_token, "POST", &format!("/v1/deploy/trust/{now}/reject"), Some(json!({ "text": "Keep it" }))).await;
+    assert_eq!(st, 200, "{v}");
 
     // Enroll Ada, then ask for two signatures on every trust entry.
     let link_ada = store(&svc, &agent_token).enroll_link("human:ada", false).await.unwrap();

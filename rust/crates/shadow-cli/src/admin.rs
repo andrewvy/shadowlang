@@ -6,6 +6,7 @@ use crate::workspace::{R, err};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
+use shadow_deploy::renew;
 use shadow_deploy::sigs::parse_public;
 use shadow_deploy::trust::{self, Trust, change_id};
 use shadow_deploy::util::{iso_now, parse_iso};
@@ -78,17 +79,8 @@ pub struct Pending {
 }
 
 pub async fn list_pending_trust(store: &dyn ObjectStore, trust: &Trust) -> R<Vec<Pending>> {
-    let mut out = vec![];
-    for k in store.list("pendingtrust/").await.map_err(|e| err("store", e.to_string()))? {
-        let id = k["pendingtrust/".len()..].to_string();
-        if let Some((se, _)) = load_pending_trust(store, &id).await?
-            && se.entry.get("seq").and_then(Value::as_i64) == Some(trust.seq + 1)
-            && se.entry.get("prev").and_then(Value::as_str) == Some(trust.head.as_str())
-        {
-            out.push(Pending { id, se });
-        }
-    }
-    Ok(out)
+    let Some(last) = trust.log.last() else { return Ok(vec![]) };
+    Ok(renew::waiting(store, &last.entry).await?.into_iter().map(|(id, se)| Pending { id, se }).collect())
 }
 
 #[derive(Serialize)]
@@ -107,9 +99,13 @@ async fn asked_before(store: &dyn ObjectStore, log: &Trust, entry: &Value) -> R<
     Ok(list_pending_trust(store, log).await?.into_iter().map(|p| p.se.entry).find(|e| timeless(e) == what))
 }
 
-/// An entry without when it was made. An agent's key counts for as long, not until the same moment.
+/// An entry without when it was made, and what the environment served then. An agent's key counts for
+/// as long, not until the same moment.
 fn timeless(entry: &Value) -> Value {
     let mut e = entry.clone();
+    if let Some(r) = e.get_mut("rule").and_then(Value::as_object_mut) {
+        r.remove("adopt");
+    }
     let made = e.get("time").and_then(Value::as_str).and_then(parse_iso);
     if let Some(m) = e.as_object_mut() {
         m.remove("time");
@@ -123,8 +119,11 @@ fn timeless(entry: &Value) -> Value {
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> R<Landed> {
-    let entry = asked_before(store, log, &entry).await?.unwrap_or(entry);
-    trust::refuse_rejected(store, &entry).await?;
+    let mut entry = asked_before(store, log, &entry).await?.unwrap_or(entry);
+    trust::refuse_over(store, &entry).await?;
+    if !signers.is_empty() {
+        entry = renew::as_of_now(store, &entry).await?;
+    }
     let id = change_id(&entry);
     let existing = load_pending_trust(store, &id).await?;
     let etag = existing.as_ref().map(|(_, e)| e.clone());

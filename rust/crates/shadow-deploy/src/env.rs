@@ -141,6 +141,17 @@ pub struct Need {
     pub carry: Option<Vec<Approval>>,
 }
 
+impl Need {
+    /// What a request for it waits for.
+    pub(crate) fn needs(&self) -> Needs {
+        if self.needed {
+            Needs { min: self.min, not_initiator: self.not_initiator, reasons: self.reasons.clone() }
+        } else {
+            Needs { min: 0, not_initiator: false, reasons: vec![] }
+        }
+    }
+}
+
 type Listener = Box<dyn Fn(&str) + Send + Sync>;
 
 pub struct Environments {
@@ -957,13 +968,13 @@ impl Environments {
             return record_of(&r);
         }
         let req = self.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
-        comments::refuse_rejected(self.store().as_ref(), &About::promotion(env, id)).await?;
+        comments::refuse_over(self.store().as_ref(), &About::promotion(env, id)).await?;
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         if req.kind != "configure" {
             return Err(err("usage", format!("request {id} is a {}: finish it with shadow {} {env}", req.kind, req.kind)));
         }
         if !record_hash_is(&req.prev, &cur) {
-            return Err(err("stale", format!("{env} changed since request {id} was made; make the change again")));
+            return Err(comments::outdated(self.store().as_ref(), &About::promotion(env, id)).await);
         }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
@@ -2274,9 +2285,15 @@ impl Environments {
         Ok(made)
     }
 
-    async fn put_evidence(&self, h: &str, e: &Evidence) -> Result<()> {
+    pub(crate) async fn put_evidence(&self, h: &str, e: &Evidence) -> Result<()> {
         let body = serde_json::to_string(e).map_err(|x| err("internal", x.to_string()))?;
         self.store().put_if_absent(&format!("evidence/{h}"), &body).await.map_err(store_err)?;
+        Ok(())
+    }
+
+    pub(crate) async fn put_pending(&self, r: &PendingRequest) -> Result<()> {
+        let body = serde_json::to_string(r).map_err(|e| err("internal", e.to_string()))?;
+        self.store().put_if_absent(&format!("pending/{}/{}", r.env, r.id), &body).await.map_err(store_err)?;
         Ok(())
     }
 
@@ -2318,9 +2335,16 @@ impl Environments {
         }
         let prev = record_hash(cur);
         let id = request_id_of(&env, &prev, next.ns.as_deref(), &next.entries, &next.config);
+        let waiting = self.pending(&env, &id).await?;
+        // The same permissions in another order are the same request, in the order that people see.
+        if let Some(r) = waiting.as_ref().filter(|r| r.config.grants != next.config.grants) {
+            next.config.grants = r.config.grants.clone();
+            evidence = config_evidence(cur, &next.config);
+            evidence_hash = evidence.hash();
+        }
         let core = evidence_core_hash(&evidence);
         let signer_key = self.keys.ensure(signer).await?;
-        if self.pending(&env, &id).await?.is_none() {
+        if waiting.is_none() {
             self.put_evidence(&evidence_hash, &evidence).await?;
             let req = PendingRequest {
                 v: 1,
@@ -2339,15 +2363,14 @@ impl Environments {
                 initiator_key: signer_key.key_id.clone(),
                 responsible: responsible.map(str::to_string),
                 created: iso_now(),
-                needs: Needs { min: need.min, not_initiator: need.not_initiator, reasons: need.reasons.clone() },
+                needs: need.needs(),
                 extra: Map::new(),
             };
-            let body = serde_json::to_string(&req).map_err(|e| err("internal", e.to_string()))?;
-            self.store().put_if_absent(&format!("pending/{env}/{id}"), &body).await.map_err(store_err)?;
+            self.put_pending(&req).await?;
         }
         let req = self.pending(&env, &id).await?.ok_or_else(|| err("missing", format!("pending request {id} vanished")))?;
         // Asking again doesn't reopen it: whoever asks reads why it was rejected first.
-        comments::refuse_rejected(self.store().as_ref(), &About::promotion(&env, &id)).await?;
+        comments::refuse_over(self.store().as_ref(), &About::promotion(&env, &id)).await?;
         let approvals = self.approvals_for(&env, &id).await?;
         let usable: Vec<Approval> =
             approvals.iter().filter(|a| a.field("evidence") == Some(core.as_str()) && a.field("prev") == Some(prev.as_str())).cloned().collect();
@@ -2481,9 +2504,9 @@ impl Environments {
         }
         let Some((cur, _)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         if !record_hash_is(&req.prev, &cur) {
-            return Err(err("stale", format!("{env} has changed since request {id} was made; ask for a new one")));
+            return Err(comments::outdated(self.store().as_ref(), &About::promotion(env, id)).await);
         }
-        comments::refuse_rejected(self.store().as_ref(), &About::promotion(env, id)).await?;
+        comments::refuse_over(self.store().as_ref(), &About::promotion(env, id)).await?;
         let evidence = self.evidence_of(&cur, &req, true).await?;
         let core = evidence_core_hash(&evidence);
         let intents = match (&req.kind[..], &req.ns) {
@@ -2719,7 +2742,7 @@ impl Environments {
 
     /// Evidence of a rollback to `target`, serving `entries`: what it does to the tables, whose
     /// rows, those written since included, the version restored must be able to read.
-    async fn rollback_evidence(&mut self, cur: &EnvRecord, target: &str, entries: &Entries) -> Result<Evidence> {
+    pub(crate) async fn rollback_evidence(&mut self, cur: &EnvRecord, target: &str, entries: &Entries) -> Result<Evidence> {
         let mut evidence = Evidence::new(&cur.env, cur.ns.clone(), target.to_string(), "rollback", Some(entries.clone()));
         let tns = self.cb.get_ns(target).await?;
         self.cb.load_ns(&tns).await?;

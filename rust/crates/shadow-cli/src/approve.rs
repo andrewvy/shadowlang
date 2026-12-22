@@ -9,13 +9,16 @@ use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
-use shadow_deploy::comments::{self, About, is_person};
+use shadow_deploy::NS_TRUST;
+use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
 use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is};
+use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
-use shadow_deploy::trust::{SignedEntry, Trust, change_ids, trust_seq_key};
+use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
 use shadow_runtime::router::ROUTER;
 use shadow_store::StoreError;
+use std::cell::RefCell;
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -29,6 +32,8 @@ pub const ONCE: &str = "It counts once it is approved.";
 const PATIENCE: Duration = Duration::from_secs(60 * 60);
 /// A Shadow Hub's page carries a change out right after the approval. It gets this long to.
 const PAGE_FINISHES: Duration = Duration::from_secs(5);
+/// A store asks again for what waits for an environment right after it changed. It gets this long to.
+const STORE_ASKS_AGAIN: Duration = Duration::from_secs(20);
 
 /// How long this command waits for people; None when it only says what waits.
 fn patience(ws: &Workspace, a: &Args, json: bool) -> R<Option<Duration>> {
@@ -189,9 +194,11 @@ async fn wait_for_people<T>(
         match again(ws).await {
             Ok(x) => return Ok(Settled::Done(x)),
             Err(e) if e.code == "pending" => eprintln!("{}", still(&e)),
-            // Both did it at once: whoever was second reads what the first one made.
+            // Both did it at once: whoever was second reads what the first one made. Or something
+            // else came first, and this may go on.
             Err(e) => match look(ws, &seen).await {
                 Ok(Some(Found::Done(x, _))) => return Ok(Settled::Done(x)),
+                Ok(_) if e.code == "stale" => {}
                 _ => return Err(e),
             },
         }
@@ -301,8 +308,13 @@ pub async fn change(
     let asked = [req.initiator.as_str(), req.responsible.as_deref().unwrap_or_default()];
     point(ws, a, &trust, if req.needs.not_initiator { &asked } else { &[] }, link.as_deref(), &format!("shadow approve {id} --env {env}"));
     let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
-    let look = async |ws: &mut Workspace, seen: &[String]| change_now(ws, &req, seen).await;
-    match settle(ws, patience, seen, look, async |ws| again(ws, id).await).await? {
+    let on = Asked::new(req);
+    let look = async |ws: &mut Workspace, seen: &[String]| change_now(ws, &on, seen).await;
+    let again = async |ws: &mut Workspace| {
+        let id = on.borrow().what.id.clone();
+        again(ws, &id).await
+    };
+    match settle(ws, patience, seen, look, again).await? {
         Settled::Done(r) => Ok(Change::Done(Box::new(r))),
         Settled::Rejected(e) => Ok(Change::Waits(refused(*e, json)?)),
         Settled::Stopped => Ok(Change::Waits(unsettled(true, later))),
@@ -332,20 +344,65 @@ pub fn reasons(all: &[String]) -> Vec<String> {
     all.iter().map(short).collect()
 }
 
-/// How a change to an environment stands: carried out, approved by more people, or neither.
-async fn change_now(ws: &mut Workspace, req: &PendingRequest, seen: &[String]) -> R<Option<Found<EnvRecord>>> {
-    let env = &req.env;
-    let (cur, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("{env} was deleted while this waited")))?;
-    if !record_hash_is(&req.prev, &cur) {
-        if cur.ns != req.ns || cur.entries != req.entries || to_v(&cur.config) != to_v(&req.config) {
-            let by = handle(&cur.signer);
-            return Err(err("stale", format!("{by} changed {env} while this waited, so it has to be asked for again: run the command again")));
+/// What a command waits for: a request to an environment, or a trust change by its id.
+#[derive(Clone)]
+struct Asked<T> {
+    what: T,
+    /// Since when something else came first.
+    moved: Option<Instant>,
+}
+
+impl<T> Asked<T> {
+    fn new(what: T) -> RefCell<Self> {
+        RefCell::new(Asked { what, moved: None })
+    }
+
+    /// Something else came first, as `changed` tells. The id of what this goes on as, by what the
+    /// store noted in `said`; None while it has yet to. Err: it is over.
+    fn goes_on<'a>(&mut self, said: &'a [Comment], changed: &str) -> R<Option<&'a str>> {
+        if let Some(over) = comments::overtaken(said) {
+            return Err(err("stale", format!("{changed} while this waited. {}", over.text)));
         }
+        let next = comments::renewed(said);
+        if next.is_none() && self.moved.get_or_insert_with(Instant::now).elapsed() >= STORE_ASKS_AGAIN {
+            return Err(err("stale", format!("{changed} while this waited, so it has to be asked for again: run the command again")));
+        }
+        Ok(next)
+    }
+}
+
+/// How a change to an environment stands: carried out, approved by more people, or neither. When
+/// something else changes the environment first, `on` is what it goes on as from then on.
+async fn change_now(ws: &mut Workspace, on: &RefCell<Asked<PendingRequest>>, seen: &[String]) -> R<Option<Found<EnvRecord>>> {
+    let req = on.borrow().what.clone();
+    let (env, about) = (&req.env, About::promotion(&req.env, &req.id));
+    let (cur, _) = ws.envs.get(env).await?.ok_or_else(|| err("missing", format!("{env} was deleted while this waited")))?;
+    if record_hash_is(&req.prev, &cur) {
+        comments::refuse_over(ws.store.as_ref(), &about).await?;
+        return Ok(more(votes(&ws.envs.approvals_for(env, &req.id).await?), seen));
+    }
+    let said = comments::read(ws.store.as_ref(), &about).await?;
+    let has_it = cur.ns == req.ns && cur.entries == req.entries && to_v(&cur.config) == to_v(&req.config);
+    if has_it || comments::done(&said).is_some() {
         let who = cur.approvals.iter().flatten().filter(|a| a.field("request") == Some(req.id.as_str())).map(|a| a.principal.clone()).collect();
         return Ok(Some(Found::Done(cur, who)));
     }
-    comments::refuse_rejected(ws.store.as_ref(), &About::promotion(env, &req.id)).await?;
-    Ok(more(votes(&ws.envs.approvals_for(env, &req.id).await?), seen))
+    let changed = format!("{} changed {env}", handle(&cur.signer));
+    let Some(next) = on.borrow_mut().goes_on(&said, &changed)? else { return Ok(None) };
+    let next = ws.envs.pending(env, next).await?.ok_or_else(|| err("missing", format!("{env} has no request {next}")))?;
+    let free = next.needs.min == 0;
+    if free {
+        eprintln!("{changed} meanwhile, and this needs no approval any more.");
+    } else {
+        let link = match &ws.hub {
+            Some(h) => h.approval_link(env, &next.id).await.ok(),
+            None => None,
+        };
+        let there = link.unwrap_or_else(|| format!("shadow approve {} --env {env}", next.id));
+        eprintln!("{changed} meanwhile. This goes on, to be approved as {env} is now:\n  {there}");
+    }
+    *on.borrow_mut() = Asked { what: next, moved: None };
+    Ok(free.then(|| Found::Approved(vec![])))
 }
 
 fn more<T>(given: Vec<Vote>, seen: &[String]) -> Option<Found<T>> {
@@ -435,7 +492,7 @@ async fn merge_now(ws: &mut Workspace, n: u64, seen: &[String]) -> R<Option<Foun
         return Ok(Some(Found::Done(r, who)));
     }
     if r.state != "open" {
-        comments::refuse_rejected(store, &About::Request(n)).await?;
+        comments::refuse_over(store, &About::Request(n)).await?;
         return Err(err("stale", format!("request #{n} was closed while this waited")));
     }
     Ok(more(votes(&requests::approvals(store, n).await?), seen))
@@ -479,9 +536,10 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             };
             say(ws, &[vec![what], reasons(&req.needs.reasons)].concat());
             let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
-            let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &req, seen).await?.map(done_there));
-            let next = finish_with(&req);
-            settle(ws, patience, seen, look, approved).await?.said(now, next)
+            let on = Asked::new(req);
+            let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
+            let settled = settle(ws, patience, seen, look, approved).await?;
+            settled.said(now, finish_with(&on.borrow().what))
         }
         About::Request(n) => {
             say(ws, &[]);
@@ -491,10 +549,13 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
         }
         About::Trust(id) => {
             let (se, _) = load_pending_trust(ws.store.as_ref(), id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
-            say(ws, &trust.describe_change(&se.entry));
-            let seen = seen_of(ws, id).await?;
-            let look = async |ws: &mut Workspace, seen: &[String]| Ok(trust_now(ws, id, seen).await?.map(done_there));
-            settle(ws, patience, seen, look, approved).await?.said("It is in the trust log.".into(), format!("shadow trust sign {id}"))
+            let now = renew::as_of_now(ws.store.as_ref(), &se.entry).await?;
+            say(ws, &trust.describe_change(&now));
+            let seen = seen_of(&se);
+            let on = Asked::new(id.clone());
+            let look = async |ws: &mut Workspace, seen: &[String]| Ok(trust_now(ws, &on, seen).await?.map(done_there));
+            let settled = settle(ws, patience, seen, look, approved).await?;
+            settled.said("It is in the trust log.".into(), format!("shadow trust sign {}", on.borrow().what))
         }
     };
     match done {
@@ -550,7 +611,7 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     };
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     let (se, _) = load_pending_trust(ws.store.as_ref(), &r.id).await?.ok_or_else(|| err("missing", format!("no pending trust change {}", r.id)))?;
-    let what = trust.describe_change(&se.entry);
+    let what = trust.describe_change(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?);
     let (first, rest) = what.split_first().map(|(f, r)| (f.as_str(), r)).unwrap_or_default();
     let needs = approvals(trust.policy.threshold);
     let key = format!("shadow trust sign {}", r.id);
@@ -566,17 +627,21 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     }
     eprintln!();
     point(ws, a, &trust, &[], r.link.as_deref(), &key);
-    let id = r.id.clone();
-    let look = async |ws: &mut Workspace, seen: &[String]| trust_now(ws, &id, seen).await;
+    let seen = seen_of(&se);
+    let on = Asked::new(r.id.clone());
+    let look = async |ws: &mut Workspace, seen: &[String]| trust_now(ws, &on, seen).await;
     let again = async |ws: &mut Workspace| {
+        let id = on.borrow().what.clone();
+        let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
+        let (se, _) = load_pending_trust(ws.store.as_ref(), &id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
         let done = sign_and_land(ws.store.as_ref(), &trust, se.entry.clone(), &[]).await?;
-        if done.landed { Ok(se.clone()) } else { Err(err("pending", done.message)) }
+        if done.landed { Ok(se) } else { Err(err("pending", done.message)) }
     };
-    let seen = seen_of(ws, &id).await?;
     Ok(match settle(ws, patience, seen, look, again).await? {
         Settled::Done(se) => {
             let text = |k: &str| se.entry.get(k).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
-            Ok(Landed { landed: true, message: format!("trust entry {} ({}) is in the log", text("seq"), text("op")), ..r })
+            let message = format!("trust entry {} ({}) is in the log", text("seq"), text("op"));
+            Ok(Landed { landed: true, id: on.into_inner().what, message, link: r.link })
         }
         Settled::Rejected(e) => Err(refused(*e, json)?),
         Settled::Stopped => Err(unsettled(true, later)),
@@ -596,9 +661,9 @@ fn how(link: Option<&str>, key: &str) -> String {
     }
 }
 
-/// Who signed a trust change that needs more people: ", approved by ada".
-pub fn so_far(trust: &Trust, se: &SignedEntry) -> String {
-    let who: Vec<String> = signers(trust, se).into_iter().map(|v| v.who).collect();
+/// Who signed a trust change that needs more people: ", approved by ada". `now`: what they sign.
+pub fn so_far(trust: &Trust, now: &Value, se: &SignedEntry) -> String {
+    let (who, _) = trust.humans_who_signed(now, NS_TRUST, &se.sigs, None);
     if who.is_empty() { String::new() } else { format!(", approved by {}", names(&who)) }
 }
 
@@ -608,26 +673,46 @@ fn signers(trust: &Trust, se: &SignedEntry) -> Vec<Vote> {
     se.sigs.iter().filter_map(|s| Some(Vote { who: who(s).filter(|w| is_person(w))?, mark: s.to_string() })).collect()
 }
 
-async fn seen_of(ws: &Workspace, id: &str) -> R<Vec<String>> {
-    Ok(load_pending_trust(ws.store.as_ref(), id).await?.map(|(se, _)| se.sigs.iter().map(|s| s.to_string()).collect()).unwrap_or_default())
+fn seen_of(se: &SignedEntry) -> Vec<String> {
+    se.sigs.iter().map(|s| s.to_string()).collect()
 }
 
-/// How a trust change stands.
-async fn trust_now(ws: &mut Workspace, id: &str, seen: &[String]) -> R<Option<Found<SignedEntry>>> {
-    let store = ws.store.clone();
-    let Some((waiting, _)) = load_pending_trust(store.as_ref(), id).await? else { return Err(err("missing", format!("no pending trust change {id}"))) };
+/// How a trust change stands, as `change_now` tells it of a change to an environment.
+async fn trust_now(ws: &mut Workspace, on: &RefCell<Asked<String>>, seen: &[String]) -> R<Option<Found<SignedEntry>>> {
+    let (store, id) = (ws.store.clone(), on.borrow().what.clone());
+    let Some((waiting, _)) = load_pending_trust(store.as_ref(), &id).await? else { return Err(err("missing", format!("no pending trust change {id}"))) };
     let seq = waiting.entry.get("seq").and_then(Value::as_i64).unwrap_or_default();
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-    if let Some(o) = store.get(&trust_seq_key(seq)).await.map_err(|e| err("store", e.to_string()))? {
-        let landed: SignedEntry = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("trust entry {seq} is not readable: {e}")))?;
-        if !change_ids(&landed.entry).iter().any(|x| x == id) {
-            return Err(err("stale", "another trust change landed while this one waited, so it has to be asked for again: run the command again"));
+    let about = About::Trust(id);
+    let said = comments::read(store.as_ref(), &about).await?;
+    let Some(o) = store.get(&trust_seq_key(seq)).await.map_err(|e| err("store", e.to_string()))? else {
+        // Someone signed it with what its environment serves by now, and it waits for more people so.
+        if let Some(next) = comments::renewed(&said) {
+            let before: Vec<String> = signers(&trust, &waiting).into_iter().map(|v| v.who).collect();
+            if !before.is_empty() {
+                eprintln!("{} changed after {} approved this, so it needs that again.", waiting.entry["env"].as_str().unwrap_or("It"), names(&before));
+            }
+            *on.borrow_mut() = Asked { what: next.into(), moved: None };
+            return Ok(None);
         }
-        let who = signers(&trust, &landed).into_iter().map(|v| v.who).collect();
+        comments::refuse_over(store.as_ref(), &about).await?;
+        return Ok(more(signers(&trust, &waiting), seen));
+    };
+    let landed: SignedEntry = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("trust entry {seq} is not readable: {e}")))?;
+    let who: Vec<String> = signers(&trust, &landed).into_iter().map(|v| v.who).collect();
+    if renew::same_change(&landed.entry, &waiting.entry) {
         return Ok(Some(Found::Done(landed, who)));
     }
-    comments::refuse_rejected(store.as_ref(), &About::Trust(id.into())).await?;
-    Ok(more(signers(&trust, &waiting), seen))
+    let by = who.last().map(String::as_str).or_else(|| landed.entry.get("by")?.as_str()).unwrap_or("someone");
+    let changed = format!("{} changed the trust log", handle(by));
+    let Some(next) = on.borrow_mut().goes_on(&said, &changed)?.map(str::to_string) else { return Ok(None) };
+    let link = match &ws.hub {
+        Some(h) => h.trust_approval_link(&next).await.ok(),
+        None => None,
+    };
+    eprintln!("{changed} meanwhile. This goes on, to be approved here:\n  {}", link.unwrap_or_else(|| format!("shadow trust sign {next}")));
+    *on.borrow_mut() = Asked { what: next, moved: None };
+    Ok(None)
 }
 
 /// This project's trust log. When nobody can approve here yet, says where `who` sets that up, and

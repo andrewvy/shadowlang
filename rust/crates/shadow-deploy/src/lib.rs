@@ -12,6 +12,7 @@ pub mod keys;
 pub mod lineage;
 pub mod platform;
 pub mod records;
+pub mod renew;
 pub mod requests;
 pub mod review;
 pub mod secrets;

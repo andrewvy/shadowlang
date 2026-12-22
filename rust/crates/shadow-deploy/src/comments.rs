@@ -9,13 +9,15 @@
 //! A promotion and a trust change are named by what they hold, so nothing in them can change.
 //! That one is rejected is said here instead: the last comment with a verdict decides, and while
 //! that is `rejected` nobody can approve it or carry it out. A merge request also says it itself.
+//! The store notes here what became of one: that it was carried out, or what something else that
+//! came first made of it.
 
 use crate::records::{EnvRecord, PendingRequest, record_hash_is};
 use crate::trust::{SignedEntry, trust_seq_key};
 use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, NsMap};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::nested;
@@ -39,8 +41,27 @@ pub enum Verdict {
     Changes,
     Rejected,
     Reopened,
-    /// An environment got what this asked for: who carried it out, and when. Only the store says so.
+    /// It was carried out: by whom, and when. Only the store says so, like the ones below.
     Done,
+    /// Something else came first, and it goes on as the one that the text names: who came first,
+    /// and when.
+    Renewed,
+    /// The other side of that: it is what the one that the text names goes on as.
+    Renews,
+    /// Something else came first, and that ended it: who came first, when, and why it is over.
+    Overtaken,
+}
+
+impl Verdict {
+    /// The store notes it, nobody says it.
+    pub fn is_note(self) -> bool {
+        self.ends() || self == Verdict::Renews
+    }
+
+    /// Nobody can approve it or carry it out any more.
+    fn ends(self) -> bool {
+        matches!(self, Verdict::Done | Verdict::Renewed | Verdict::Overtaken)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +153,32 @@ impl About {
             About::Request(n) => format!("comments/{n}/"),
             About::Promotion { env, id } => format!("comments/env/{env}/{id}/"),
             About::Trust(id) => format!("comments/trust/{id}/"),
+        }
+    }
+
+    /// Its number or its id.
+    pub fn id(&self) -> String {
+        match self {
+            About::Request(n) => n.to_string(),
+            About::Promotion { id, .. } | About::Trust(id) => id.clone(),
+        }
+    }
+
+    /// Which one it is, in the detail of an error.
+    fn detail(&self) -> Map<String, Value> {
+        let v = match self {
+            About::Request(n) => json!({ "request": n }),
+            About::Promotion { env, id } => json!({ "env": env, "request": id }),
+            About::Trust(id) => json!({ "trust": id }),
+        };
+        v.as_object().cloned().unwrap_or_default()
+    }
+
+    /// Another one of the same kind, for the same environment when it is for one.
+    pub fn another(&self, id: &str) -> About {
+        match self {
+            About::Promotion { env, .. } => About::promotion(env, id),
+            _ => About::Trust(id.into()),
         }
     }
 
@@ -250,29 +297,113 @@ pub fn done(comments: &[Comment]) -> Option<&Comment> {
     comments.iter().rev().find(|c| c.verdict == Some(Verdict::Done))
 }
 
+/// The one it goes on as, since something else came first.
+pub fn renewed(comments: &[Comment]) -> Option<&str> {
+    comments.iter().rev().find(|c| c.verdict == Some(Verdict::Renewed)).map(|c| c.text.as_str())
+}
+
+/// What says which one it was before something else came first.
+pub fn renews(comments: &[Comment]) -> Option<&Comment> {
+    comments.iter().rev().find(|c| c.verdict == Some(Verdict::Renews))
+}
+
+/// What says that something else ended it, and why.
+pub fn overtaken(comments: &[Comment]) -> Option<&Comment> {
+    comments.iter().rev().find(|c| c.verdict == Some(Verdict::Overtaken))
+}
+
+/// What it goes on as now: itself, unless something else came first.
+pub async fn newest(store: &dyn ObjectStore, about: &About) -> Result<About> {
+    let mut seen = vec![about.clone()];
+    loop {
+        let on = seen.last().expect("it starts with one");
+        let said = read(store, on).await?;
+        let Some(next) = renewed(&said).map(|id| on.another(id)) else { return Ok(on.clone()) };
+        if seen.contains(&next) {
+            return Ok(next);
+        }
+        seen.push(next);
+    }
+}
+
+/// `from` goes on as `to`, since `by` came first with something else: each says so of the other,
+/// and what people said about it is said about that one as well.
+pub async fn go_on(store: &dyn ObjectStore, from: &About, to: &About, by: &str) -> Result<()> {
+    for c in read(store, from).await?.into_iter().filter(|c| !c.verdict.is_some_and(Verdict::is_note)) {
+        add(store, to, c).await?;
+    }
+    note(store, to, Verdict::Renews, by, &from.id()).await?;
+    note(store, from, Verdict::Renewed, by, &to.id()).await
+}
+
+/// What became of it, as the store notes it: `by` whom, and in `text` what the verdict says there.
+pub async fn note(store: &dyn ObjectStore, about: &About, verdict: Verdict, by: &str, text: &str) -> Result<()> {
+    add(store, about, Comment { verdict: Some(verdict), ..Comment::by(by, None, text) }).await.map(|_| ())
+}
+
+/// The environment whose change came before it. None when another change to the trust log did.
+async fn env_first(store: &dyn ObjectStore, about: &About) -> Option<String> {
+    match about {
+        About::Request(_) => None,
+        About::Promotion { env, .. } => Some(env.clone()),
+        // Its place in the log is free still, so only what its environment serves can have changed.
+        About::Trust(id) => {
+            let se: SignedEntry = json_at(store, &format!("pendingtrust/{id}")).await.ok()??;
+            let free = store.get(&trust_seq_key(se.entry.get("seq")?.as_i64()?)).await.ok()?.is_none();
+            se.entry.get("env").and_then(Value::as_str).filter(|_| free).map(str::to_string)
+        }
+    }
+}
+
+/// That something else came before it, as a sentence begins.
+pub async fn after_what(store: &dyn ObjectStore, about: &About) -> String {
+    let first = env_first(store, about).await.map_or("Something else landed".into(), |env| format!("{env} changed"));
+    let it = match about {
+        About::Promotion { id, .. } => format!("request {id}"),
+        _ => about.said(),
+    };
+    format!("{first} since {it} was made")
+}
+
+/// Why nobody can approve, reject or carry out what was asked for before something else changed its
+/// environment or the trust log.
+pub async fn outdated(store: &dyn ObjectStore, about: &About) -> Box<ShadowError> {
+    let said = read(store, about).await.unwrap_or_default();
+    let changed = after_what(store, about).await;
+    let mut detail = about.detail();
+    let what = if done(&said).is_some() {
+        format!("{} was carried out already", about.said())
+    } else if renewed(&said).is_some() {
+        let now = newest(store, about).await.unwrap_or_else(|_| about.clone()).id();
+        detail.insert("renewed".into(), json!(now));
+        format!("{changed}. It goes on as {now}")
+    } else if let Some(c) = overtaken(&said) {
+        format!("{changed}. {}", c.text)
+    } else {
+        format!("{changed}: ask for it again")
+    };
+    Box::new(ShadowError::new("stale", what, None, detail, DiagParts::default()))
+}
+
 /// Who rejected a promotion or a trust change, and why, unless it was reopened since.
 pub async fn rejection(store: &dyn ObjectStore, about: &About) -> Result<Option<Comment>> {
     Ok(last_word(&read(store, about).await?).cloned())
 }
 
-/// Err when it is rejected: nobody approves it or carries it out before someone reopens it.
-pub async fn refuse_rejected(store: &dyn ObjectStore, about: &About) -> Result<()> {
-    match rejection(store, about).await? {
-        Some(c) => Err(rejected(about, &c.author, &why(&c))),
-        None => Ok(()),
+/// Err when nobody may approve it or carry it out: it is over, or rejected and nobody reopened it.
+pub async fn refuse_over(store: &dyn ObjectStore, about: &About) -> Result<()> {
+    let said = read(store, about).await?;
+    if let Some(c) = last_word(&said) {
+        return Err(rejected(about, &c.author, &why(c)));
     }
+    if said.iter().any(|c| c.verdict.is_some_and(Verdict::ends)) { Err(outdated(store, about).await) } else { Ok(()) }
 }
 
 /// The error that says so, and in its detail what was rejected.
 pub(crate) fn rejected(about: &About, by: &str, why: &str) -> Box<ShadowError> {
-    let mut detail = match about {
-        About::Request(n) => json!({ "request": n }),
-        About::Promotion { env, id } => json!({ "env": env, "request": id }),
-        About::Trust(id) => json!({ "trust": id }),
-    };
-    detail["by"] = json!(by);
-    detail["why"] = json!(why.trim_start_matches(": "));
-    let detail = detail.as_object().cloned().unwrap_or_default();
+    let mut detail = about.detail();
+    detail.insert("by".into(), json!(by));
+    detail.insert("why".into(), json!(why.trim_start_matches(": ")));
     Box::new(ShadowError::new("rejected", format!("{by} rejected {}{why}", about.said()), None, detail, DiagParts::default()))
 }
 
@@ -295,10 +426,10 @@ async fn need_waiting(store: &dyn ObjectStore, about: &About) -> Result<()> {
         About::Trust(id) => {
             let se: SignedEntry = json_at(store, &format!("pendingtrust/{id}")).await?.ok_or_else(missing)?;
             let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or_default();
-            store.get(&trust_seq_key(seq)).await.map_err(store_err)?.is_none()
+            store.get(&trust_seq_key(seq)).await.map_err(store_err)?.is_none() && renewed(&read(store, about).await?).is_none()
         }
     };
-    if waits { Ok(()) } else { Err(err("stale", format!("{} is closed: something else landed since", about.said()))) }
+    if waits { Ok(()) } else { Err(outdated(store, about).await) }
 }
 
 async fn json_at<T: serde::de::DeserializeOwned>(store: &dyn ObjectStore, key: &str) -> Result<Option<T>> {
@@ -357,6 +488,9 @@ pub struct Said {
     pub comments: usize,
     pub rejected: Option<Comment>,
     pub done: Option<Comment>,
+    /// The request it goes on as.
+    pub renewed: Option<String>,
+    pub overtaken: Option<Comment>,
 }
 
 /// What was said about each promotion (`env` true) or trust change, by key (`<env>/<id>` or `<id>`).
@@ -375,9 +509,11 @@ pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<Stri
     for some in on.chunks(PARALLEL_READS) {
         for ((key, _), all) in some.iter().zip(join_all(some.iter().map(|(_, about)| read(store, about))).await) {
             let all = all?;
+            let notes = all.iter().filter(|c| c.verdict.is_some_and(Verdict::is_note)).count();
+            let comments = count.get(key).copied().unwrap_or_default() - notes;
             let (rejected, done) = (last_word(&all).cloned(), done(&all).cloned());
-            let comments = count.get(key).copied().unwrap_or_default() - usize::from(done.is_some());
-            out.insert(key.clone(), Said { comments, rejected, done });
+            let (renewed, overtaken) = (renewed(&all).map(str::to_string), overtaken(&all).cloned());
+            out.insert(key.clone(), Said { comments, rejected, done, renewed, overtaken });
         }
     }
     Ok(out)
@@ -394,7 +530,7 @@ pub async fn comment(store: &dyn ObjectStore, about: &About, c: Comment) -> Resu
 /// Reject a promotion or a trust change that waits.
 pub async fn reject(store: &dyn ObjectStore, about: &About, c: Comment) -> Result<Comment> {
     need_waiting(store, about).await?;
-    refuse_rejected(store, about).await?;
+    refuse_over(store, about).await?;
     add(store, about, Comment { verdict: Some(Verdict::Rejected), ..c }).await
 }
 

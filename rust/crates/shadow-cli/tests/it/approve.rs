@@ -241,16 +241,75 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
         assert!(w.ok(&["requests"]).starts_with(&id));
     }
 
-    // The environment changes meanwhile, so it would be about something else.
+    // A newer version lands first.
     let promote = w.waits(&["promote", "prod", "--wait=60s"]);
-    w.ok(&["env", "set", "prod", "--route", "GET /again=home"]);
+    std::fs::write(w.work.join("app.shd"), APP.replace("hi", "hello")).unwrap();
+    w.ok(&["edit", "app.shd", "--intent", "a longer greeting"]);
+    let newer = w.waits(&["promote", "prod", "--wait=60s"]);
+    w.approve(&newer.link).await;
+    newer.end().with(0);
     let e = promote.end().with(1);
-    assert!(e.err.contains("error[S0501]: morgan changed prod while this waited"), "{}", e.err);
+    assert!(e.err.contains("error[S0501]: morgan changed prod while this waited. It would take back changes that prod runs now."), "{}", e.err);
     w.svc.close().await;
 }
 
-/// Making an environment strict vouches for what it serves, its secrets too. A rule that vouches for
-/// something else would stop its servers, so it doesn't land.
+/// Something else changes the environment or the trust log first: a wait goes on with what it is then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_goes_on_after_another_change() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    w.set_up(&create.link).await;
+    create.next_link();
+    w.approve(&create.link).await;
+    create.end().with(0);
+
+    let mut promote = w.waits(&["promote", "prod", "--wait=60s"]);
+    let first = promote.id();
+    w.ok(&["env", "set", "prod", "--route", "GET /again=home"]);
+    promote.next_link();
+    assert!(promote.err.contains("morgan changed prod meanwhile. This goes on, to be approved as prod is now:\n"), "{}", promote.err);
+    assert_ne!(promote.id(), first);
+    w.approve(&promote.link).await;
+    let e = promote.end().with(0);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("GET /again"), "{}{}", e.err, e.out);
+
+    // What someone does with its first id is done with what it goes on as.
+    let v: Value = serde_json::from_str(&w.run("agent:claude", &["env", "set", "prod", "--grant", "+Clock", "--json"]).with(3).out).unwrap();
+    let id = v["request"].as_str().unwrap();
+    w.ok(&["env", "set", "prod", "--route", "GET /more=home"]);
+    let approve = w.waits(&["approve", id, "--wait=60s"]);
+    let now = approve.id();
+    assert!(approve.err.starts_with(&format!("prod changed since request {id} was made. It goes on as {now}.\n")), "{}", approve.err);
+    w.approve(&approve.link).await;
+    let e = approve.end().with(0);
+    assert!(e.out.contains(&format!("Finish with: shadow env finish prod {now}")), "{}", e.out);
+    let e = w.run("human:morgan", &["env", "finish", "prod", id]).with(0);
+    assert!(e.err.contains(&format!("It goes on as {now}")), "{}", e.err);
+    assert!(w.ok(&["env", "show", "prod"]).contains("Clock"));
+
+    let mut rule = w.waits(&["trust", "env", "prod", "--strict", "--approve", "widening", "--wait=60s"]);
+    let first = rule.id();
+    let branch = w.waits(&["trust", "branch", "main", "--approvals", "2", "--wait=60s"]);
+    w.approve(&branch.link).await;
+    branch.end().with(0);
+    rule.next_link();
+    assert!(rule.err.contains("morgan changed the trust log meanwhile. This goes on, to be approved here:\n"), "{}", rule.err);
+    let now = rule.id();
+    let approve = w.waits(&["approve", &first, "--wait=60s"]);
+    assert_eq!(approve.id(), now);
+    let said = format!("Something else landed since trust change {first} was made. It goes on as {now}.\n");
+    assert!(approve.err.starts_with(&said), "{}", approve.err);
+    w.approve(&rule.link).await;
+    assert!(rule.end().with(0).out.contains("(env) is in the log"));
+    assert!(approve.end().with(0).out.contains("It is in the trust log."));
+    w.svc.close().await;
+}
+
+/// Making an environment strict vouches for what it serves by the time that is approved, its secrets
+/// too: its servers would refuse anything else. Who can approve is set up on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_environment_becomes_strict_with_what_it_serves() {
     let mut w = World::new().await;
@@ -260,28 +319,28 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     w.ok(&["env", "set", "dev", "--route", "GET /=home"]);
     w.ok(&["promote", "dev"]);
     w.ok(&["secret", "keygen", "dev"]);
-    let init = w.waits(&["trust", "init", "--wait=60s"]);
-    w.set_up(&init.link).await;
-    init.end().with(0);
 
-    let early = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    let mut rule = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    assert!(rule.err.starts_with("Nobody can approve changes here yet\n"), "{}", rule.err);
+    w.set_up(&rule.link).await;
+    rule.next_link();
+    assert!(rule.err.contains(" as it is, with its secrets and settings."), "{}", rule.err);
     std::fs::write(w.work.join("app.shd"), APP.replace("hi", "hello")).unwrap();
     w.ok(&["edit", "app.shd", "--intent", "a longer greeting"]);
     w.ok(&["promote", "dev"]);
-    let (page, k) = early.link.split_once("#k=").unwrap();
-    let id = page.rsplit('/').next().unwrap();
-    let shown = w.post(&format!("/ui/review-trust/{id}"), json!({ "k": k })).await;
-    let signed = json!({ "k": k, "assertion": w.passkey.assert(&shown["request"]) });
-    let r = client().post(format!("{}/ui/approve-trust/{id}", w.svc.url)).header("content-type", "application/json").body(signed.to_string());
-    let e = r.send().await.unwrap().text().await.unwrap();
-    assert!(e.contains("dev serves something else now than what this rule approves"), "{e}");
-
-    let rule = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
-    assert!(rule.err.contains(" as it is, with its secrets and settings."), "{}", rule.err);
+    // Asking for it again adds nothing, and says what it covers by now.
+    let again = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    assert_eq!(again.id(), rule.id());
+    let covers = |e: &str| e.split("dev serves now (").nth(1).unwrap().split(')').next().unwrap().to_string();
+    assert_ne!(covers(&again.err), covers(&rule.err));
     w.approve(&rule.link).await;
     rule.end().with(0);
+    again.end().with(0);
     assert!(w.ok(&["env", "show", "dev"]).contains("GET /"));
     w.run("human:morgan", &["env", "set", "dev", "--grant", "+Net<https://api.example.com>"]).with(3);
+
+    let e = w.run("human:morgan", &["trust", "env", "dev", "--strict", "--approve", "widening", "--no-wait"]).with(3);
+    assert!(e.out.starts_with("Change the rules of dev: it needs an approval.\n"), "{}", e.out);
     w.svc.close().await;
 }
 
