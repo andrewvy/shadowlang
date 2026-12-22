@@ -13,9 +13,11 @@ use shadow_core::ast::{Def, ExprKind, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
-use shadow_deploy::env::Environments;
+use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::core::{grant_covers, granted_effects, library_table, signal_type, table_eff, tables, walk_expr};
+use shadow_lang::core::{
+    eff_base, eff_head, grant_covers, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
+};
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::suggest;
@@ -27,6 +29,20 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 fn usage(message: impl Into<String>) -> Error {
     Box::new(ShadowError::simple("usage", message))
+}
+
+/// A question about a name that nothing has, and what it may stand for.
+fn unknown(message: String, meant: &[String]) -> Error {
+    let mut detail = Map::new();
+    detail.insert("suggestions".into(), json!(meant));
+    Box::new(ShadowError::new("usage", message, None, detail, DiagParts::default()))
+}
+
+/// What a name that nothing has may stand for: the names it is the beginning of, or else the nearest.
+fn meant(text: &str, known: &[String]) -> Vec<String> {
+    let starts = |n: &String| n.rsplit('.').next().unwrap_or(n).to_lowercase().starts_with(&text.to_lowercase());
+    let begun: Vec<String> = known.iter().filter(|n| starts(n)).take(5).cloned().collect();
+    if begun.is_empty() { suggest(text, known) } else { begun }
 }
 
 /// A number as JavaScript prints it: whole numbers without a fraction.
@@ -80,15 +96,25 @@ pub struct RouteHit {
     pub hash: Option<String>,
     /// true: pinned by the last promote and serving now. false: configured, not promoted yet (resolved on the branch).
     pub live: bool,
-    /// Definitions reachable from the handler, by name.
+    /// Definitions reachable from the handler, by name. Not worked out for a route that is only `near`.
     pub reaches: Vec<String>,
     /// A route change configured but not promoted yet: added, removed or changed.
     pub staged: Option<String>,
     /// For a staged change: the definition the route will point at.
     pub staged_name: Option<String>,
+    /// It doesn't answer the path asked for, which is only a part of this route's.
+    pub near: bool,
 }
 
 impl RouteHit {
+    /// What answers the path or, when nothing does, the routes it is a part of.
+    pub fn nearest(mut hits: Vec<RouteHit>) -> Vec<RouteHit> {
+        if hits.iter().any(|h| !h.near) {
+            hits.retain(|h| !h.near);
+        }
+        hits
+    }
+
     pub fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("env".into(), json!(self.env));
@@ -171,6 +197,9 @@ fn has_letter(s: &str) -> bool {
 
 /// The score of a name that only has the letters asked for somewhere, in order.
 const LOOSE: f64 = 5.0;
+/// What is added to the score of a library's name, and of a built-in one: the project's own come first.
+const IN_LIBRARY: f64 = 0.25;
+const BUILT_IN: f64 = 0.75;
 
 /// Whether `q` is put together from the beginnings of some of a name's words, in order: `chro`
 /// and `crr` find `chat.roomRow`.
@@ -191,6 +220,49 @@ fn begins(name: &str, q: &[char]) -> bool {
         }
     }
     made[q.len()]
+}
+
+/// How well a name matches a search, less being better: 0 it is the name, 1 its last part, 2 the name
+/// or its last part starts so, 3 it is somewhere in it. From 4 on by the beginnings of its words or,
+/// for several words, with each of them somewhere in it, and from `LOOSE` on by letters.
+pub fn by_name(text: &str) -> impl Fn(&str) -> Option<f64> {
+    let q = text.to_lowercase();
+    let units: Vec<u16> = q.encode_utf16().collect();
+    let letters: Vec<char> = q.chars().filter(|c| c.is_alphanumeric()).collect();
+    let words: Vec<String> = q.split_whitespace().map(str::to_string).collect();
+    move |name: &str| {
+        let n = name.to_lowercase();
+        let last = n.rsplit('.').next().unwrap_or("");
+        if n == q {
+            return Some(0.0);
+        }
+        if last == q {
+            return Some(1.0);
+        }
+        if n.starts_with(&q) || last.starts_with(&q) {
+            return Some(2.0);
+        }
+        if n.contains(&q) {
+            return Some(3.0);
+        }
+        let longer = ((n.encode_utf16().count() as f64 - units.len() as f64) / 100.0).min(0.99);
+        if begins(name, &letters) {
+            return Some(4.0 + longer);
+        }
+        if words.len() > 1 && words.iter().all(|w| n.contains(w.as_str())) {
+            return Some(4.5 + longer.clamp(0.0, 0.4));
+        }
+        let mut i = 0;
+        for ch in n.chars() {
+            let mut buf = [0u16; 2];
+            let ch = ch.encode_utf16(&mut buf);
+            // q[i] is one code unit: they only match for BMP characters.
+            if ch.len() == 1 && i < units.len() && ch[0] == units[i] {
+                i += 1;
+            }
+        }
+        if i == units.len() { Some(LOOSE + longer) } else { None }
+    }
 }
 
 fn by_score(a: &Hit, b: &Hit) -> std::cmp::Ordering {
@@ -246,9 +318,11 @@ impl<'a> Navigator<'a> {
         }
     }
 
-    /// A hit for one name, as the searches make them.
+    /// A definition that matches, `score` being how well. Code comes first: a test ranks after code
+    /// that matches as well or one step worse. A library's names come after the project's own.
     pub fn hit(cb: &Codebase, naming: &Naming, name: &str, hash: &str, score: f64, why: Option<String>) -> Hit {
         let d = cb.def(hash);
+        let score = score + if matches!(*d, Def::Test(_)) { 1.5 } else { 0.0 } + if naming.is_library(name) { IN_LIBRARY } else { 0.0 };
         Hit { name: name.into(), hash: Some(hash.into()), kind: kind_of(&d).into(), sig: Self::sig_of(cb, naming, &d, name), score, why }
     }
 
@@ -282,62 +356,24 @@ impl<'a> Navigator<'a> {
     // ---------- by name ----------
 
     pub fn find_by_name(cb: &Codebase, ns: &NsMap, text: &str, limit: usize) -> Vec<Hit> {
-        let q: Vec<u16> = text.to_lowercase().encode_utf16().collect();
-        let letters: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-        let score = |name: &str| -> Option<f64> {
-            let n = name.to_lowercase();
-            let nu: Vec<u16> = n.encode_utf16().collect();
-            let last: Vec<u16> = n.rsplit('.').next().unwrap_or("").encode_utf16().collect();
-            if nu == q {
-                return Some(0.0);
-            }
-            if last == q {
-                return Some(1.0);
-            }
-            if nu.starts_with(&q) || last.starts_with(&q) {
-                return Some(2.0);
-            }
-            if nu.windows(q.len().max(1)).any(|w| w == q.as_slice()) || q.is_empty() {
-                return Some(3.0);
-            }
-            let longer = ((nu.len() as f64 - q.len() as f64) / 100.0).min(0.99);
-            if begins(name, &letters) {
-                return Some(4.0 + longer);
-            }
-            let mut i = 0;
-            for ch in n.chars() {
-                let mut buf = [0u16; 2];
-                let units = ch.encode_utf16(&mut buf);
-                // for..of walks code points; q[i] is one code unit: they only match for BMP characters.
-                if units.len() == 1 && i < q.len() && units[0] == q[i] {
-                    i += 1;
-                }
-            }
-            if i == q.len() { Some(LOOSE + longer) } else { None }
-        };
+        let score = by_name(text);
         let mut out = vec![];
         let names = cb.names(ns);
         let naming = cb.naming(ns);
         let mut found: Vec<(&String, &String, f64)> =
-            ns.iter().filter_map(|(name, hash)| Some((name, hash, if q.is_empty() { LOOSE } else { score(name)? }))).collect();
+            ns.iter().filter_map(|(name, hash)| Some((name, hash, if text.is_empty() { LOOSE } else { score(name)? }))).collect();
+        let built_in = tables().builtins.iter().filter(|(name, _)| has_letter(name) && !text.is_empty());
+        let built_in: Vec<_> = built_in.filter_map(|(name, b)| Some((name, b, score(name).filter(|s| *s <= 2.0)?))).collect();
         // The letters somewhere in a name say little: only when nothing matches better.
-        if found.iter().any(|(_, _, s)| *s < LOOSE) {
+        if !built_in.is_empty() || found.iter().any(|(_, _, s)| *s < LOOSE) {
             found.retain(|(_, _, s)| *s < LOOSE);
         }
         for (name, hash, s) in found {
-            // Code first: a test ranks after code whose name matches as well or one step worse.
-            let test = matches!(*cb.def(hash), Def::Test(_));
-            out.push(Self::hit(cb, &naming, name, hash, if test { s + 1.5 } else { s }, None));
+            out.push(Self::hit(cb, &naming, name, hash, s, None));
         }
-        for (name, b) in &tables().builtins {
-            if !has_letter(name) || q.is_empty() {
-                continue;
-            }
-            if let Some(s) = score(name)
-                && s <= 2.0
-            {
-                out.push(Hit { name: name.clone(), hash: None, kind: "builtin".into(), sig: print_type(&b.sig, &names, None, &[]), score: s + 0.5, why: None });
-            }
+        for (name, b, s) in built_in {
+            let sig = print_type(&b.sig, &names, None, &[]);
+            out.push(Hit { name: name.clone(), hash: None, kind: "builtin".into(), sig, score: s + BUILT_IN, why: None });
         }
         out.sort_by(by_score);
         out.truncate(limit);
@@ -377,7 +413,7 @@ impl<'a> Navigator<'a> {
                     hash: None,
                     kind: "builtin".into(),
                     sig: print_type(&b.sig, &names, None, &[]),
-                    score: score + 0.5,
+                    score: score + BUILT_IN,
                     why: Some(why),
                 });
             }
@@ -389,18 +425,22 @@ impl<'a> Navigator<'a> {
 
     // ---------- by effect ----------
 
+    /// Who performs an effect: a built-in one, or one that the code or a library declares, by its
+    /// name or the last part of it. Each with what it calls for that.
     pub fn find_by_effect(cb: &Codebase, ns: &NsMap, effect: &str) -> Result<Vec<Hit>> {
-        let known: Vec<String> = tables().effects.iter().map(|(k, _)| k.clone()).collect();
-        let Some(eff) = known.iter().find(|k| k.to_lowercase() == effect.to_lowercase()).cloned() else {
-            let mut detail = Map::new();
-            detail.insert("suggestions".into(), json!(suggest(effect, &known)));
-            return Err(Box::new(ShadowError::new(
-                "usage",
-                format!("unknown effect '{effect}'. Known effects: {}", known.join(", ")),
-                None,
-                detail,
-                DiagParts::default(),
-            )));
+        let declared = ns.iter().filter(|(_, h)| matches!(cb.try_def(h).as_deref(), Some(Def::Type(TypeDef { effect: true, .. }))));
+        let mut declared: Vec<(&str, &str)> = declared.map(|(n, h)| (n.as_str(), h.as_str())).collect();
+        declared.sort_by_key(|(n, _)| (n.split('.').count(), *n));
+        let same = |n: &str| n.to_lowercase() == effect.to_lowercase();
+        let built_in = tables().effects.iter().map(|(k, _)| k.as_str());
+        // What signatures call it (a declared one by its type's hash), and what people do.
+        let found = built_in.clone().find(|k| same(k)).map(|k| (k, k)).or_else(|| {
+            let whole = declared.iter().find(|(n, _)| same(n));
+            whole.or_else(|| declared.iter().find(|(n, _)| n.rsplit('.').next().is_some_and(same))).map(|(n, h)| (*h, *n))
+        });
+        let Some((eff, called)) = found else {
+            let known: Vec<String> = built_in.chain(declared.iter().map(|(n, _)| *n)).map(str::to_string).collect();
+            return Err(unknown(format!("unknown effect '{effect}'. Known effects: {}", known.join(", ")), &meant(effect, &known)));
         };
         let naming = cb.naming(ns);
         let mut out = vec![];
@@ -409,18 +449,23 @@ impl<'a> Navigator<'a> {
             let Def::Fn(t) = &*d else { continue };
             let Type::Fn { eff: effs, .. } = &t.sig else { continue };
             // `Net<stripe>` is `Net` narrowed to one origin: it counts.
-            let has = |es: &[String]| es.iter().any(|e| shadow_lang::core::eff_base(e) == eff);
+            let is = |e: &str| eff_base(&eff_head(e)) == eff;
+            let has = |es: &[String]| es.iter().any(|e| is(e));
             if !has(effs) {
                 continue;
             }
             let mut ops = BTreeSet::new();
             let prefix = format!("{eff}.");
-            walk_expr(&t.body, &mut |e| {
-                if let ExprKind::Builtin { name, .. } = &e.k
-                    && (name.starts_with(&prefix) || shadow_lang::core::builtin(name).is_some_and(|b| matches!(&b.sig, Type::Fn { eff: es, .. } if has(es))))
+            walk_expr(&t.body, &mut |e| match &e.k {
+                ExprKind::Builtin { name, .. }
+                    if name.starts_with(&prefix) || shadow_lang::core::builtin(name).is_some_and(|b| matches!(&b.sig, Type::Fn { eff: es, .. } if has(es))) =>
                 {
                     ops.insert(name.clone());
                 }
+                ExprKind::Op { eff: e, op } if is(e) => {
+                    ops.insert(format!("{called}.{op}"));
+                }
+                _ => {}
             });
             let mut via: Vec<String> = cb
                 .refers(&naming, name, hash)
@@ -462,7 +507,7 @@ impl<'a> Navigator<'a> {
                 None => NsMap::new(),
             };
             self.cb().load_ns(&env_ns).await?;
-            let matches = |route: &str| -> bool {
+            let answers = |route: &str| -> bool {
                 let (m, pattern) = route.split_once(' ').unwrap_or((route, ""));
                 if let Some(want) = method
                     && m != want
@@ -479,7 +524,10 @@ impl<'a> Navigator<'a> {
             // Like the server: for a concrete path, the route with the most literal segments wins.
             let literal =
                 |route: &str| -> i64 { route.split(' ').nth(1).unwrap_or("").split('/').filter(|p| !p.is_empty() && !p.starts_with(':')).count() as i64 };
-            let rows: Vec<RouteRow> = self.route_rows(&rec).await?.into_iter().filter(|r| matches(&r.route)).collect();
+            let (mut rows, others): (Vec<RouteRow>, Vec<RouteRow>) = self.route_rows(&rec).await?.into_iter().partition(|r| answers(&r.route));
+            if rows.is_empty() {
+                rows = others.into_iter().filter(|r| part_of(method, path, &r.route)).collect();
+            }
             let mut best: HashMap<String, i64> = HashMap::new();
             for r in &rows {
                 let m = r.route.split(' ').next().unwrap_or("").to_string();
@@ -490,23 +538,39 @@ impl<'a> Navigator<'a> {
             }
             for r in rows {
                 let m = r.route.split(' ').next().unwrap_or("");
-                if r.route.split(' ').nth(1) != Some(path) && literal(&r.route) < *best.get(m).unwrap_or(&-1) {
+                if answers(&r.route) && r.route.split(' ').nth(1) != Some(path) && literal(&r.route) < *best.get(m).unwrap_or(&-1) {
                     continue;
                 }
-                let hash = r.pinned.clone().or_else(|| branch_ns.get(&r.name).cloned());
-                let shown = match &r.pinned {
-                    Some(p) => served_name(&self.envs.cb, &env_ns, &r.name, p),
-                    None => r.name.clone(),
+                let served = r.pinned.clone().or_else(|| branch_ns.get(&r.name).cloned());
+                let (shown, hash) = match &r.pinned {
+                    Some(p) => {
+                        // What promote made for a route calls the handler, which is what it goes by.
+                        let made = self.cb().get_def(p).await?;
+                        let handler = behind(&self.envs.cb, &made).map_or(p.as_str(), |b| b.handler);
+                        (served_name(&self.envs.cb, &env_ns, &r.name, handler), Some(handler.to_string()))
+                    }
+                    None => (r.name.clone(), served.clone()),
                 };
-                let reaches = match &hash {
-                    Some(h) => self.reach_names(if r.pinned.is_some() { &env_ns } else { &branch_ns }, &shown, h).await?,
-                    None => vec![],
+                let near = !answers(&r.route);
+                let reaches = match &served {
+                    Some(h) if !near => self.reach_names(if r.pinned.is_some() { &env_ns } else { &branch_ns }, &shown, h).await?,
+                    _ => vec![],
                 };
                 let staged_name = if r.staged.as_deref() == Some("changed") { Some(r.name.clone()) } else { None };
-                out.push(RouteHit { env: env.clone(), route: r.route, name: shown, hash, live: r.pinned.is_some(), reaches, staged: r.staged, staged_name });
+                out.push(RouteHit {
+                    env: env.clone(),
+                    route: r.route,
+                    name: shown,
+                    hash,
+                    live: r.pinned.is_some(),
+                    reaches,
+                    staged: r.staged,
+                    staged_name,
+                    near,
+                });
             }
         }
-        Ok(out)
+        Ok(RouteHit::nearest(out))
     }
 
     /// Live and configured routes together, each with the change waiting for the next promote.
@@ -549,6 +613,20 @@ impl<'a> Navigator<'a> {
         out.dedup();
         Ok(out)
     }
+}
+
+/// Whether `path` is how a route's path starts, or goes on somewhere in it: `/orders` and `/api/or`
+/// are parts of `/api/orders/:id`. Its last step may be half typed; one before it may be what stands
+/// for a parameter.
+fn part_of(method: Option<&str>, path: &str, route: &str) -> bool {
+    let Some((m, pattern)) = route.split_once(' ') else { return false };
+    if method.is_some_and(|want| want != m) || !pattern.starts_with('/') || path.len() < 2 {
+        return false;
+    }
+    let steps = |p: &str| p.trim_start_matches('/').split('/').map(str::to_lowercase).collect::<Vec<_>>();
+    let (asked, has) = (steps(path), steps(pattern));
+    let (last, before) = asked.split_last().expect("a split has a part");
+    has.windows(asked.len()).any(|w| before.iter().zip(w).all(|(a, h)| a == h || h.starts_with(':')) && w[before.len()].starts_with(last.as_str()))
 }
 
 /// The name of the function a route serves at `hash`: the one it was configured with where the
@@ -604,9 +682,11 @@ enum QType {
     },
     /// A type variable in the query: matches any one type, the same each time.
     Var(String),
-    /// One of the codebase's types with this name.
+    /// One of the types with this name, the codebase's (by hash) or a built-in one. What it is of
+    /// counts where the query says it: `Result` is any, `Result<Int, Text>` that one.
     OneOf {
         hs: Vec<String>,
+        args: Vec<QType>,
     },
 }
 
@@ -726,17 +806,20 @@ fn parse_type_query(text: &str, ns: &NsMap, cb: &Codebase) -> Result<TypeQuery> 
                 if (n.len() == 1 && lower_first) || (lower_first && !type_names.iter().any(|(tn, _)| tn == n)) {
                     return Ok(QType::Var(n.clone()));
                 }
+                let args = args.iter().map(|a| conv(a, type_names)).collect::<Result<Vec<_>>>()?;
                 let exact: Vec<&(String, String)> = type_names.iter().filter(|(tn, _)| tn == n).collect();
+                if exact.is_empty() && (is_builtin_type(n) || is_builtin_typedef(n)) {
+                    return Ok(QType::OneOf { hs: vec![n.clone()], args });
+                }
                 let last = |x: &str| x.rsplit('.').next().unwrap_or("").to_string();
                 let loose: Vec<&(String, String)> = if exact.is_empty() { type_names.iter().filter(|(tn, _)| last(tn) == last(n)).collect() } else { exact };
                 if loose.is_empty() {
-                    let s2 = suggest(n, &type_names.iter().map(|(tn, _)| tn.clone()).collect::<Vec<_>>());
-                    return Err(usage(format!(
-                        "unknown type '{n}' in the query{}",
-                        if s2.is_empty() { String::new() } else { format!("; did you mean {}?", s2.join(", ")) }
-                    )));
+                    let built_in = tables().builtin_types.iter().chain(tables().typedefs.iter().map(|(tn, _)| tn));
+                    let near = meant(n, &built_in.chain(type_names.iter().map(|(tn, _)| tn)).cloned().collect::<Vec<_>>());
+                    let hint = if near.is_empty() { String::new() } else { format!("; did you mean {}?", near.join(", ")) };
+                    return Err(unknown(format!("unknown type '{n}' in the query{hint}"), &near));
                 }
-                Ok(QType::OneOf { hs: loose.iter().map(|(_, h)| h.clone()).collect() })
+                Ok(QType::OneOf { hs: loose.iter().map(|(_, h)| h.clone()).collect(), args })
             }
         }
     }
@@ -776,7 +859,11 @@ fn unify(q: &QType, s: &Type, sub: &mut HashMap<String, String>) -> bool {
             sub.insert(key, v);
             true
         }
-        QType::OneOf { hs } => matches!(s, Type::Named { h, .. } if hs.contains(h)),
+        QType::OneOf { hs, args } => {
+            let Type::Named { h, args: of } = s else { return false };
+            let of = of.as_deref().unwrap_or_default();
+            hs.contains(h) && (args.is_empty() || (args.len() == of.len() && args.iter().zip(of).all(|(q, x)| unify(q, x, sub))))
+        }
         QType::List(a) => matches!(s, Type::List { a: sa } if unify(a, sa, sub)),
         QType::Option(a) => matches!(s, Type::Option { a: sa } if unify(a, sa, sub)),
         QType::Fn { params, ret } => match s {

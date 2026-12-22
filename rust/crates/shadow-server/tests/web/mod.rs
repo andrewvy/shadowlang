@@ -19,6 +19,14 @@ pub async fn serve_app(app: &str, routes: &[(&str, &str)], opts: ServeOptions) -
     serve_app_granting(app, routes, &["Events"], opts).await
 }
 
+/// A port that refuses connections for as long as the socket is kept: it is taken, so no other
+/// test's server gets it, and nothing listens on it.
+pub fn refusing_port() -> (u16, tokio::net::TcpSocket) {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    (s.local_addr().unwrap().port(), s)
+}
+
 /// The same, granting these effects.
 #[allow(dead_code)]
 pub async fn serve_app_granting(app: &str, routes: &[(&str, &str)], grants: &[&str], opts: ServeOptions) -> (Server, tempfile::TempDir) {

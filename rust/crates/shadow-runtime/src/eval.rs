@@ -122,6 +122,9 @@ pub trait EffectHandler: Send + Sync {
     fn jobs_with_tables(&self) -> bool {
         false
     }
+    /// Jobs went into the tables' database with the writes of a transaction that is in now
+    /// (only where `jobs_with_tables`), so what runs jobs may look for them at once.
+    fn jobs_went_in(&self) {}
     /// Start a transaction on the tables, for `Table.atomic` or `Table.update` (atomic.rs).
     /// `tries` is how often it ran before and another transaction got in its way. `row` (table
     /// and key) says that all it does is read that row and then write it, so those that change
@@ -160,7 +163,7 @@ pub struct RuntimeOptions {
 }
 
 /// Default fuel for a run.
-pub const DEFAULT_FUEL: i64 = 5_000_000;
+pub const DEFAULT_FUEL: i64 = 20_000_000;
 /// The largest Text (in UTF-16 units) and List a program can build.
 pub const MAX_TEXT: usize = 16 * 1024 * 1024;
 pub const MAX_LIST: usize = 2_000_000;
@@ -285,6 +288,12 @@ pub(crate) enum Wait {
 /// Whether a branch stopped waiting on this effect could be dropped with nothing cut off halfway.
 pub(crate) fn changes_nothing(op: &str) -> bool {
     READ_OPS.contains(&op) || op == "Http.read" || op == "Http.readStream"
+}
+
+/// The same for one call: a GET of a code store reads it, any other request may write.
+fn only_reads(op: &str, args: &[Value]) -> bool {
+    let method = || args.first().and_then(|req| req.field("method")).and_then(|m| m.as_str());
+    changes_nothing(op) || (op == "CodeStore.serve" && method() == Some("GET"))
 }
 
 /// A branch's stop flag; a branch is stopped when its own or any enclosing branch's is set.
@@ -1195,7 +1204,7 @@ impl Runtime {
         self.allowed_here(op)?;
         let transaction = self.transaction();
         // A read in a transaction is a use of its connection, which can't be cut off halfway.
-        let w = self.wait.replace(if changes_nothing(op) && transaction.is_none() { Wait::Read } else { Wait::Write });
+        let w = self.wait.replace(if only_reads(op, &args) && transaction.is_none() { Wait::Read } else { Wait::Write });
         let journal = match &transaction {
             Some(a) => a.journal(),
             None => self.journal.clone(),
@@ -1344,6 +1353,7 @@ impl Runtime {
                             let r = self.handler.perform(&jop, &jargs)?;
                             self.record(&jop, jargs, r);
                         } else {
+                            self.handler.jobs_went_in();
                             self.record(&jop, jargs, Value::Unit);
                         }
                     }

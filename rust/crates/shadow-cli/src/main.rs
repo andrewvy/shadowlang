@@ -105,7 +105,7 @@ Environments
                [--data-lease]               this server alone writes the --data bucket: it holds a lease there
                                             and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
-               [--no-background] [--jobs 4]  run no schedules or jobs here | at most N at once (default 4)
+               [--no-background] [--jobs 16]  run no schedules or jobs here | at most N at once (default 16)
                [--request-memory 256]       MiB the code of one request or job may hold (default 256; 0: no limit)
                [--db sqlite:app.db]         where typed tables live (or SHADOW_DB; also postgres://..); by default
                                             SQLite in the data folder (<--data folder>/sqlite/<env>.db, else
@@ -2109,7 +2109,10 @@ async fn find_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) ->
         let hits = nav.find_route(method.as_deref(), &path, a.flag("env"), branch).await?;
         let text = hits
             .iter()
-            .map(|h| format!("{} {} -> {}  {}\n{}reaches: {}", pad_end(&h.env, 10), h.route, h.name, route_status(h), " ".repeat(11), h.reaches.join(", ")))
+            .map(|h| {
+                let reaches = if h.near { String::new() } else { format!("\n{}reaches: {}", " ".repeat(11), h.reaches.join(", ")) };
+                format!("{} {} -> {}  {}{reaches}", pad_end(&h.env, 10), h.route, h.name, route_status(h))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         out(json, if text.is_empty() { "(no route matches)" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));

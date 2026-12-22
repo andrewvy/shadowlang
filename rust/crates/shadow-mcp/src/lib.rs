@@ -512,7 +512,10 @@ async fn shadow_find(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
         let hits = nav.find_route(method.as_deref(), path, opt(a, "env").as_deref(), &branch).await?;
         let text = hits
             .iter()
-            .map(|h| format!("{} {} -> {} ({}); reaches {}", h.env, h.route, h.name, route_status(h), h.reaches.join(", ")))
+            .map(|h| {
+                let reaches = if h.near { String::new() } else { format!("; reaches {}", h.reaches.join(", ")) };
+                format!("{} {} -> {} ({}){reaches}", h.env, h.route, h.name, route_status(h))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         return Ok(if text.is_empty() { "(no route matches)".into() } else { text });

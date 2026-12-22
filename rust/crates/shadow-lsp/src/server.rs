@@ -1189,7 +1189,8 @@ impl Server {
                     let uri = h.hash.as_ref().map(|hash| if ns.get(&h.name) == Some(hash) { def_uri(branch, &h.name) } else { version_uri(hash, &h.name) });
                     let mut m = Map::new();
                     m.insert("label".into(), json!(format!("{} → {}", h.route, h.name)));
-                    m.insert("description".into(), json!(format!("{} · {} · reaches {} definition(s)", h.env, route_status(h), h.reaches.len())));
+                    let reaches = if h.near { String::new() } else { format!(" · reaches {} definition(s)", h.reaches.len()) };
+                    m.insert("description".into(), json!(format!("{} · {}{reaches}", h.env, route_status(h))));
                     m.insert("kind".into(), json!(SYM_EVENT));
                     m.insert("name".into(), json!(h.name));
                     m.insert("hash".into(), json!(h.hash));

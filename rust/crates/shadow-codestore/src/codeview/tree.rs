@@ -25,10 +25,11 @@
 
 use super::{R, add_brief, add_readme, err, guides_of};
 use serde_json::{Value, json};
-use shadow_codebase::{DocMap, NsMap};
+use shadow_codebase::{Codebase, DocMap, Naming, NsMap};
 use shadow_core::ast::Def;
 use shadow_deploy::env::Environments;
 use shadow_tools::docview;
+use shadow_tools::nav::by_name;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const ROOM: usize = 200;
@@ -203,16 +204,8 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
         for (row, n) in envs.cb.ls_of(ns, some.iter().map(|n| n.name)).into_iter().zip(&some) {
             let mut r = serde_json::to_value(&row).unwrap_or_default();
             r["kind"] = json!(n.kind);
-            if let Some(head) = envs.cb.head(&naming, n.name, &row.hash) {
-                r["sig"] = json!(head.trim_start_matches("fn ").strip_prefix(n.name).unwrap_or(&head));
-            } else if n.kind == "impl"
-                && let Some(source) = envs.cb.print(&naming, n.name, &row.hash, &[])
-            {
-                r["sig"] = json!(source.lines().next().unwrap_or_default().trim_end_matches([' ', '{']));
-            } else if n.kind == "type"
-                && let Some(holds) = envs.cb.print(&naming, n.name, &row.hash, &[]).as_deref().and_then(holds)
-            {
-                r["sig"] = json!(holds);
+            if let Some(sig) = sig(&envs.cb, &naming, n.name, &row.hash) {
+                r["sig"] = json!(sig);
             }
             if !n.module.is_empty() {
                 r["module"] = json!(n.module);
@@ -225,6 +218,17 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
     }
     v["names"] = json!(rows);
     v
+}
+
+/// What a list says beside a name: the head of a function's source, `(n: Int): Text`, what a type
+/// holds, what an impl is of. None for anything else, and for a definition that is not loaded.
+pub(super) fn sig(cb: &Codebase, naming: &Naming, name: &str, hash: &str) -> Option<String> {
+    match &*cb.try_def(hash)? {
+        Def::Fn(t) if t.impl_.is_some() => Some(cb.print(naming, name, hash, &[])?.lines().next()?.trim_end_matches([' ', '{']).to_string()),
+        Def::Fn(_) => cb.head(naming, name, hash).map(|head| head.trim_start_matches("fn ").strip_prefix(name).unwrap_or(&head).to_string()),
+        Def::Type(_) => holds(&cb.print(naming, name, hash, &[])?),
+        _ => None,
+    }
 }
 
 /// What a type holds, from its source: `{ name: Text, price: Int }`, `Sent(Draft) | Beat`. None for
@@ -252,8 +256,8 @@ fn beside(v: &mut Value, names: &[Name<'_>], lib: Option<&str>) {
     }
 }
 
-/// The modules below one ("" for all of the project's), with how many names each has and how its page
-/// starts, or the doc of what is named like it, or else the first names in it.
+/// The modules below one ("" for all of the project's), with how many names each has and what it is
+/// for.
 async fn modules(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'_>], under: &str) -> Vec<Value> {
     let start = if under.is_empty() { 0 } else { under.len() + 1 };
     let below: Vec<&str> = names
@@ -276,20 +280,57 @@ async fn modules(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Nam
     let mut out = vec![];
     for (m, n) in counted {
         let mut v = json!({ "name": m, "n": n });
-        let page = match envs.cb.find_page(ns, map, m).await {
-            Ok(Some(h)) => envs.cb.get_doc(&h).await.ok(),
-            _ => None,
-        };
-        match page.map(|o| docview::show_part(&envs.cb, ns, m, &o.part).summary()).filter(|s| !s.is_empty()) {
-            Some(s) => v["summary"] = json!(s),
-            None if ns.contains_key(m) => {
-                add_brief(envs, ns, map, m, &mut v).await;
-            }
-            None => {}
+        describe(envs, ns, map, names, m, &mut v).await;
+        out.push(v);
+    }
+    out
+}
+
+/// What a module is for: how its page starts, or the doc of what is named like it, or else the first
+/// names in it.
+async fn describe(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'_>], module: &str, v: &mut Value) {
+    let page = match envs.cb.find_page(ns, map, module).await {
+        Ok(Some(h)) => envs.cb.get_doc(&h).await.ok(),
+        _ => None,
+    };
+    match page.map(|o| docview::show_part(&envs.cb, ns, module, &o.part).summary()).filter(|s| !s.is_empty()) {
+        Some(s) => v["summary"] = json!(s),
+        None if ns.contains_key(module) => {
+            add_brief(envs, ns, map, module, v).await;
         }
-        if v.get("summary").is_none() {
-            v["names"] = json!(first_in(names, m));
+        None => {}
+    }
+    if v.get("summary").is_none() {
+        v["names"] = json!(first_in(names, module));
+    }
+}
+
+/// The modules that a search by name finds, best first: by their whole name, its last part, or how
+/// either starts. Each with how many names are in it and below it. One that is a name too, a library
+/// or a type with functions named after it, is found as that.
+pub(super) async fn modules_by_name(envs: &mut Environments, ns: &NsMap, map: &DocMap, exports: Option<&[String]>, text: &str) -> Vec<Value> {
+    const MOST: usize = 5;
+    let score = by_name(text.trim());
+    let names = read(envs, ns, exports);
+    let mut counted: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
+    for n in names.iter().filter(|n| n.kind != "impl") {
+        let mut m = n.module;
+        while !m.is_empty() {
+            counted.entry(m).or_insert((0, n.pinned)).0 += 1;
+            m = m.rsplit_once('.').map_or("", |(above, _)| above);
         }
+    }
+    let mut found: Vec<(f64, &str, usize)> = counted
+        .into_iter()
+        .filter(|(m, _)| !text.trim().is_empty() && !ns.contains_key(*m))
+        .filter_map(|(m, (n, pinned))| Some((score(m).filter(|s| *s <= 2.0)? + if pinned { 0.25 } else { 0.0 }, m, n)))
+        .collect();
+    found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    found.truncate(MOST);
+    let mut out = vec![];
+    for (score, m, n) in found {
+        let mut v = json!({ "name": m, "kind": "module", "n": n, "score": score });
+        describe(envs, ns, map, &names, m, &mut v).await;
         out.push(v);
     }
     out
