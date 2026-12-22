@@ -1260,7 +1260,7 @@ impl State {
         let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
         let mut sent = match self.load_body(req.body, &req.headers, &m, &held.rec).await {
             Ok(s) => s,
-            Err(o) => return Ok(o),
+            Err(o) => return Ok(*o),
         };
         for attempt in 0.. {
             let job = Job {
@@ -1315,7 +1315,7 @@ impl State {
                             // other way round. None of it was read by a program yet.
                             sent = match self.reload_body(sent, &req.headers, &m, &held.rec).await {
                                 Ok(s) => s,
-                                Err(o) => return Ok(o),
+                                Err(o) => return Ok(*o),
                             };
                         }
                         _ => {
@@ -1347,22 +1347,22 @@ impl State {
 
     /// Read a request's body for its route, or leave it to the route if that reads it itself. Err
     /// is the answer to a body no route sees.
-    async fn load_body(self: &Arc<Self>, body: Option<Incoming>, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Outcome> {
+    async fn load_body(self: &Arc<Self>, body: Option<Incoming>, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Box<Outcome>> {
         let env = || vec![h("x-shadow-env", self.env.clone())];
         let multipart = multipart::is_form(header(headers, "content-type").unwrap_or_default());
         let limit = self.body_limit(m, rec, multipart);
-        let too_large = || plain(413, &format!("request body larger than {limit} bytes\n"), env());
+        let too_large = || Box::new(plain(413, &format!("request body larger than {limit} bytes\n"), env()));
         // A definition that can't be loaded fails when it is run.
         if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) {
             let raw = read_body(body, headers, limit).await.ok_or_else(too_large)?;
-            return self.hold_body(raw, headers, rec).ok_or_else(|| plain(400, "malformed multipart form\n", env()));
+            return self.hold_body(raw, headers, rec).ok_or_else(|| Box::new(plain(400, "malformed multipart form\n", env())));
         }
         let declared: f64 = header(headers, "content-length").and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
         if declared > limit as f64 {
             let _ = read_body(body, headers, limit).await;
             return Err(too_large());
         }
-        let Some(open) = open_one(self) else { return Err(plain(503, "too many open streams\n", env())) };
+        let Some(open) = open_one(self) else { return Err(Box::new(plain(503, "too many open streams\n", env()))) };
         let arriving = Arc::new(Arriving {
             rest: tokio::sync::Mutex::new(body.map(|b| (b, 0))),
             begun: AtomicBool::new(false),
@@ -1375,7 +1375,7 @@ impl State {
 
     /// The same for the version a request starts again on. A body that is here already serves
     /// either kind of route; one that was left to the route may have to be read first now.
-    async fn reload_body(self: &Arc<Self>, sent: Sent, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Outcome> {
+    async fn reload_body(self: &Arc<Self>, sent: Sent, headers: &[(String, String)], m: &Match, rec: &EnvRecord) -> Result<Sent, Box<Outcome>> {
         match &sent.incoming {
             Some(a) if !self.defs.fetch(&m.hash).await.is_ok_and(|d| reads_body(&d)) => {
                 let body = a.rest.lock().await.take().map(|(b, _)| b);
