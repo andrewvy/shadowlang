@@ -9,6 +9,7 @@ mod changes;
 mod docs;
 mod effects;
 mod history;
+mod impls;
 mod language;
 mod made;
 mod names;

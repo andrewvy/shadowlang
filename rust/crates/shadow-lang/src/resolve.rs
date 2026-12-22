@@ -228,6 +228,14 @@ fn trait_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
     builtin_typedef(name).filter(|t| t.trait_).map(|_| name.to_string())
 }
 
+/// What an impl is for: its trait, and the type as written. None where a name is unknown.
+pub fn impl_for(d: &Decl, ctx: &dyn NameCtx) -> Option<(String, Type)> {
+    let Decl::Impl { trait_, head, tparams, .. } = d else { return None };
+    let tparams = tparam_kinds(tparams.as_deref().unwrap_or_default(), &[head], &[], Some(ctx)).ok()?;
+    let names: Vec<String> = tparams.into_iter().map(|p| p.n).collect();
+    Some((trait_key_of(ctx, trait_)?, resolve_type(head, ctx, None, &names).ok()?))
+}
+
 /// Resolve a trait name, or fail with S0320.
 fn trait_key(ctx: &dyn NameCtx, name: &str, pos: Pos) -> RResult<String> {
     if let Some(k) = trait_key_of(ctx, name) {
