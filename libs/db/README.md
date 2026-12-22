@@ -23,8 +23,8 @@ db.from(todos)
   |> db.all
 ```
 
-- Compare with [db.eq], [db.ne], [db.lt], [db.le], [db.gt], [db.ge], [db.isIn], [db.contains] and [db.startsWith], and put conditions together with [db.and], [db.or] and [db.not]. Several [db.where]s must all hold.
-- [db.all] gives the rows, [db.rows] the rows with their keys, [db.first] one of them, and [db.count] only how many.
+- Compare with [db.eq], [db.ne], [db.lt], [db.le], [db.gt], [db.ge], [db.isIn], [db.contains], [db.containsIgnoreCase] and [db.startsWith], and put conditions together with [db.and], [db.or] and [db.not]. Several [db.where]s must all hold.
+- [db.all] gives the rows, [db.rows] the rows with their keys, [db.first] one of them, [db.count] only how many, and [db.exists] whether there is any.
 
 None comes before every Some, false before true, and text is ordered by code point. A type whose constructors take no arguments goes by the order it names them in, or by its own `Eq` and `Order`: with `type Priority = Low | Normal | High`, `db.ge(.priority, Normal)` keeps the normal and the high ones, and `db.desc(.priority)` puts the high ones first. The key breaks the last tie, so the order is always the same.
 
@@ -39,6 +39,36 @@ A list, a whole record or a constructor with arguments is JSON in a table, which
 ```text
 fn newest<k, r, a: Order + Column, e>(t: Table<k, r, {e}>, f: Field<r, a>): Option<r> / {e} { db.first(db.from(t) |> db.orderBy(db.desc(f))) }
 ```
+
+## Filters and search
+
+What a visitor fills in may be missing. [db.whereSome] keeps the rows whose field equals the value, and every row if there is none. [db.containsIgnoreCase] takes capitals and small letters as the same, and an empty text is in every one:
+
+```text
+fn list(req: Request): List<Todo> / {Db} {
+  db.from(todos)
+    |> db.whereSome(.tag, Request.query(req, "tag"))
+    |> db.where(db.containsIgnoreCase(.title, Option.withDefault(Request.query(req, "q"), "")))
+    |> db.orderBy(db.asc(.due))
+    |> db.limit(50)
+    |> db.all
+}
+```
+
+To see whether something is taken, ask with [db.exists]: `db.exists(db.from(users) |> db.where(db.eq(.email, email)))`.
+
+A search goes by code points, as a database does it. So `db.contains(.title, "👍")` finds "👍🏽", which `Text.contains` doesn't.
+
+## Rows and what they point to
+
+When a field holds the key of a row in another table, [db.with] gets those rows too, all at once:
+
+```text
+let page = db.from(orders) |> db.where(db.eq(.open, true)) |> db.limit(50) |> db.all |> db.with(.customer, customers);
+List.map(page, fn(x) => match x.other { Some(c) => c.name, None => "(gone)" })
+```
+
+Each `x.row` is an order, and `x.other` its customer, or None if no row has that key. With the keys of the orders too, the field is one of `.value`: `db.rows(q) |> db.with(.value.customer, customers)`.
 
 ## Pages
 

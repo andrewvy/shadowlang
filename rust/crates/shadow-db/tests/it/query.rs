@@ -62,6 +62,52 @@ fn seed(): Unit / {Db} {
 
 fn base(): List<TableRow<Text, Todo>> / {Db} { db.rows(db.from(todos)) }
 
+// Texts to look through: one in a column of its own, and once more inside a record.
+type Within = { text: Text }
+type Word = { text: Text, within: Within }
+table words: Table<Int, Word>
+
+fn seedWords(texts: List<Text>): Unit / {Db} {
+  let _ = List.map(std.List.indexed(texts), fn(p) => Table.put(words, p.first, Word { text: p.second, within: Within { text: p.second } }));
+  ()
+}
+
+fn looking(op: Text, part: Text): List<db.Cond<Word>> {
+  match op {
+    "contains" => [db.contains(.text, part), db.contains(.within.text, part)],
+    "startsWith" => [db.startsWith(.text, part), db.startsWith(.within.text, part)],
+    _ => [db.containsIgnoreCase(.text, part), db.containsIgnoreCase(.within.text, part)],
+  }
+}
+
+fn found(op: Text, part: Text): List<List<Int>> / {Db} {
+  List.map(looking(op, part), fn(c) => List.map(db.rows(db.from(words) |> db.where(c)), fn(w) => w.key))
+}
+
+fn meant(op: Text, part: Text): List<List<Int>> / {Db} {
+  let all = db.rows(db.from(words));
+  List.map(looking(op, part), fn(c) => List.map(db.eval(db.from(words) |> db.where(c), all), fn(w) => w.key))
+}
+
+// Whether there is any row, whatever else the query says of how many and which.
+fn anyThere(): List<Bool> / {Db} {
+  let tagged = fn(tag: Text) => db.from(todos) |> db.where(db.eq(.tag, tag));
+  [db.exists(db.from(todos)), db.exists(tagged("a") |> db.orderBy(db.desc(.title)) |> db.offset(100) |> db.limit(0)), db.exists(tagged("z"))]
+}
+
+// Rows and what they point to: by a field, and by one inside a row with its key.
+table tags: Table<Text, Text>
+fn tagged(): List<Text> / {Db} {
+  Table.put(tags, "a", "first");
+  Table.put(tags, "é", "accent");
+  let called = fn(t: Option<Text>) => Option.withDefault(t, "-");
+  let some = db.from(todos) |> db.orderBy(db.asc(.title)) |> db.limit(5);
+  List.concat(
+    List.map(db.all(some) |> db.with(.tag, tags), fn(x) => "${x.row.title}=${called(x.other)}"),
+    List.map(db.rows(some) |> db.with(.value.at.city, tags), fn(x) => "${x.row.key}=${called(x.other)}"),
+  )
+}
+
 // Types that stand for one value: std's, and opaque ones that say a query may go by what is in them.
 opaque type Email = { raw: Text } for email, byRaw, Eq.Email, Order.Email, Column.Email
 fn email(raw: Text): Email { Email { raw: raw } }
@@ -143,6 +189,11 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.where(db.startsWith(.title, \"Ab\"))",
     "db.from(todos) |> db.where(db.startsWith(.title, \"é\"))",
     "db.from(todos) |> db.where(db.not(db.contains(.title, \"b\")))",
+    "db.from(todos) |> db.where(db.containsIgnoreCase(.title, \"AB\"))",
+    "db.from(todos) |> db.where(db.not(db.containsIgnoreCase(.title, \"É\")))",
+    "db.from(todos) |> db.where(db.containsIgnoreCase(.title, \"\\u{0}\"))",
+    "db.from(todos) |> db.whereSome(.tag, None)",
+    "db.from(todos) |> db.whereSome(.tag, Some(\"a\")) |> db.whereSome(.due, Some(None))",
     "db.from(todos) |> db.where(db.or(db.eq(.done, true), db.contains(.title, \"😀\")))",
     "db.from(todos) |> db.where(db.and(db.eq(.done, false), db.lt(.due, Some(5))))",
     "db.from(todos) |> db.where(db.eq(.done, false)) |> db.where(db.ne(.tag, \"a\"))",
@@ -344,6 +395,8 @@ fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &N
         ("db.from(todos) |> db.orderBy(db.desc(.due))", "[g, c, d, a, f, b, e, h]"),
         ("db.from(todos) |> db.where(db.startsWith(.title, \"Ab\"))", "[a, g]"),
         ("db.from(todos) |> db.where(db.contains(.title, \"%\"))", "[h]"),
+        ("db.from(todos) |> db.where(db.containsIgnoreCase(.title, \"AB\"))", "[a, b, g]"),
+        ("db.from(todos) |> db.whereSome(.tag, Some(\"a\")) |> db.whereSome(.due, Some(None))", "[h]"),
         ("db.from(todos) |> db.orderBy(db.asc(.due)) |> db.orderBy(db.desc(.prio)) |> db.limit(3) |> db.offset(1)", "[b, h, f]"),
         ("db.from(todos) |> db.where(db.lt(.size, Large))", "[b, c, e, f, h]"),
         ("db.from(todos) |> db.orderBy(db.asc(.size))", "[b, e, c, f, h, a, d, g]"),
@@ -377,7 +430,87 @@ fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &N
     }
     let first = call(defs, handler.clone(), ns, "firstOpen");
     assert!(first.to_string().contains("\"\""), "{what}: first open todo by title is the empty title: {first}");
+    assert_eq!(call(defs, handler.clone(), ns, "anyThere"), serde_json::json!([true, true, false]), "{what}");
+    let tagged = ["=-", "Ab=-", "Abc=first", "abc=accent", "x%_y=first", "c=-", "g=-", "a=-", "b=-", "h=-"];
+    assert_eq!(call(defs, handler.clone(), ns, "tagged"), serde_json::json!(tagged), "{what}");
+    bad.extend(words(defs, &handler, ns, what));
     assert!(bad.is_empty(), "{} of {} queries differ on {what}:\n{}", bad.len(), QUERIES.len(), bad.join("\n"));
+}
+
+/// Every text looked for in every other: where a store finds it, and where `db.eval` does.
+///
+/// A small letter without a capital of its own is left out, such as "ǰ". `Text.lower` makes it of
+/// "J̌", and a database leaves that as a "j" and an accent. So the database finds a "j" there.
+const WORDS: &[&str] = &[
+    "",
+    "a",
+    "ABC abc",
+    "%_\\",
+    "Éclair",
+    "éCLAIR",
+    "ΟΔΟΣ ΣΟΦΟΥ",
+    "οδός",
+    "σ",
+    "ς",
+    "Straße",
+    "STRASSE",
+    "STRAẞE",
+    "İstanbul",
+    "istanbul",
+    "ISTANBUL",
+    "ıi",
+    "👍🏽 ok",
+    "👍",
+    "OK",
+    "🇳🇴🇸🇪",
+    "🇴🇸",
+    "कि",
+    "क",
+    "X\u{331}y",
+    "x",
+    "\u{331}",
+    "ǅ",
+    "Ǆ",
+    "Å",
+    "Ⅷ ⓐ",
+    "ⅷ Ⓐ",
+    "𐐀",
+    "𐐨",
+];
+
+fn words(defs: &Arc<CodebaseDefs>, handler: &Arc<dyn EffectHandler>, ns: &NsMap, what: &str) -> Vec<String> {
+    let ask = |name: &str, args: Vec<Value>| {
+        let rt =
+            Runtime::new(defs.clone(), RuntimeOptions { handler: handler.clone(), granted: Some(HashSet::from(["Db".to_string()])), fuel: Some(50_000_000) });
+        to_json(&rt.call(&ns[name], args).unwrap_or_else(|e| panic!("{name}: {}", e.message())))
+    };
+    ask("seedWords", vec![Value::list(WORDS.iter().map(Value::text).collect())]);
+    let mut bad = vec![];
+    for op in ["contains", "startsWith", "containsIgnoreCase"] {
+        for part in WORDS {
+            let [found, meant] = ["found", "meant"].map(|f| ask(f, vec![Value::text(op), Value::text(part)]));
+            if found != meant {
+                bad.push(format!("{op} {part:?}: {what} {found}, db.eval {meant}"));
+            }
+        }
+    }
+    // A few spelled out.
+    let at = |xs: &[&str]| -> serde_json::Value {
+        let keys: Vec<usize> = xs.iter().map(|x| WORDS.iter().position(|w| w == x).unwrap()).collect();
+        serde_json::json!([keys, keys])
+    };
+    for (op, part, want) in [
+        ("contains", "👍", at(&["👍🏽 ok", "👍"])),
+        ("startsWith", "क", at(&["कि", "क"])),
+        ("containsIgnoreCase", "éCLAIR", at(&["Éclair", "éCLAIR"])),
+        ("containsIgnoreCase", "STRAẞE", at(&["Straße", "STRAẞE"])),
+        ("containsIgnoreCase", "ISTANBUL", at(&["istanbul", "ISTANBUL"])),
+        ("containsIgnoreCase", "ς", at(&["ΟΔΟΣ ΣΟΦΟΥ", "οδός", "ς"])),
+        ("containsIgnoreCase", "𐐨", at(&["𐐀", "𐐨"])),
+    ] {
+        assert_eq!(ask("found", vec![Value::text(op), Value::text(part)]), want, "{what}: {op} {part}");
+    }
+    bad
 }
 
 /// The keys of a list of TableRow records, for readable failures.
@@ -448,6 +581,18 @@ fn a_database_compares_what_its_columns_hold() {
     // A part of a date isn't in any column by itself. Only std's own code could ask for one.
     assert_eq!(by("bookings", &["day", "year"]), None);
     assert_eq!(by("bookings", &["stay", "from", "year"]), None);
+    // A search in any letter case has the database make the small letters of both.
+    let def = defs.get(&ns["todos"]).unwrap();
+    let Def::Table(t) = &*def else { panic!("todos is a table") };
+    types.load(&t.row).unwrap();
+    let layout = layout_of(&types, &t.key, &t.row).unwrap();
+    let asked = serde_json::json!({ "cond": { "op": "containsIgnoreCase", "path": ["at", "city"], "value": "Os" } });
+    let read = select(&layout, "todos", layout.names(), &plan::check(&asked, &*defs, t).unwrap(), true).unwrap();
+    let sqlite = shadow_db::sql::render(&shadow_db_sqlite::DIALECT, &read).remove(0);
+    let postgres = shadow_db_postgres::render(&read).unwrap().remove(0);
+    let wher = |sql: &str| sql.split_once(" WHERE ").unwrap().1.to_string();
+    assert_eq!(wher(&sqlite.0), r#"instr(shadow_lower(("at" ->> '$."city"')), shadow_lower(?)) > 0"#);
+    assert_eq!(wher(&postgres.0), r#"strpos(lower(("at" #>> '{"city"}') COLLATE "und-x-icu"), lower($1 COLLATE "und-x-icu")) > 0"#);
 }
 
 #[test]
@@ -462,6 +607,11 @@ fn a_plan_that_does_not_fit_the_table_is_refused() {
         (serde_json::json!({"cond": {"op": "eq", "path": ["prio"], "value": null}}), "is not a value of the field"),
         (serde_json::json!({"cond": {"op": "contains", "path": ["due"], "value": "1"}}), "reads a Text field"),
         (serde_json::json!({"cond": {"op": "contains", "path": ["size"], "value": "S"}}), "reads a Text field"),
+        (serde_json::json!({"cond": {"op": "containsIgnoreCase", "path": ["size"], "value": "S"}}), "`containsIgnoreCase` reads a Text field"),
+        (
+            serde_json::json!({"cond": {"op": "soundsLike", "path": ["title"], "value": "S"}}),
+            "unknown condition `soundsLike`, which a newer shadowlang/db may ask for",
+        ),
         (serde_json::json!({"cond": {"op": "eq", "path": ["size"], "value": "Huge"}}), "is not a value of the field"),
         // Which constructor comes first is for the type to say.
         (serde_json::json!({"cond": {"op": "lt", "path": ["size"], "value": "Large"}}), "name those to look for, with `in`"),

@@ -1,14 +1,19 @@
 // Queries over an app's own tables with shadowlang/db.
 
-type demo.Task = { title: Text, done: Bool, due: Option<Int> }
+type demo.Task = { title: Text, done: Bool, due: Option<Int>, who: Text }
+
+type demo.Person = { name: Text }
 
 table demo.tasks: Table<Text, demo.Task>
 
+table demo.people: Table<Text, demo.Person>
+
 fn demo.seed(): Unit / {Db} {
-  Table.put(demo.tasks, "a", demo.Task { title: "Milk", done: false, due: Some(3) });
-  Table.put(demo.tasks, "b", demo.Task { title: "bread", done: true, due: None });
-  Table.put(demo.tasks, "c", demo.Task { title: "Rent", done: false, due: Some(1) });
-  Table.put(demo.tasks, "d", demo.Task { title: "Post", done: false, due: None })
+  Table.put(demo.people, "ada", demo.Person { name: "Ada" });
+  Table.put(demo.tasks, "a", demo.Task { title: "Milk", done: false, due: Some(3), who: "ada" });
+  Table.put(demo.tasks, "b", demo.Task { title: "bread", done: true, due: None, who: "bo" });
+  Table.put(demo.tasks, "c", demo.Task { title: "Rent", done: false, due: Some(1), who: "ada" });
+  Table.put(demo.tasks, "d", demo.Task { title: "Post", done: false, due: None, who: "bo" })
 }
 
 // Any query over tasks: it performs what the query's table does.
@@ -25,6 +30,31 @@ test demo.keepsSortsAndCuts {
   let open = db.from(demo.tasks) |> db.where(db.eq(.done, false));
   demo.open(2) == ["Milk", "Rent"] && titles(open |> db.orderBy(db.desc(.due))) == ["Milk", "Rent", "Post"] && titles(open |> db.orderBy(db.asc(.title)) |> db.limit(1)) == ["Milk"] && db.count(open) == 3
     && titles(db.from(demo.tasks) |> db.where(db.or(db.contains(.title, "read"), db.gt(.due, Some(2))))) == ["Milk", "bread"]
+}
+
+// What a list page asks: a filter that may be left empty, and a search box.
+fn demo.list(person: Option<Text>, search: Text): List<Text> / {Db<demo.tasks>} {
+  demo.titles(db.from(demo.tasks) |> db.whereSome(.who, person) |> db.where(db.containsIgnoreCase(.title, search)) |> db.orderBy(db.asc(.title)))
+}
+
+test demo.filtersMayBeEmpty {
+  demo.seed();
+  demo.list(None, "") == ["Milk", "Post", "Rent", "bread"] && demo.list(Some("ada"), "") == ["Milk", "Rent"] && demo.list(None, "R") == ["Rent", "bread"] && demo.list(Some("bo"), "milk") == []
+}
+
+test demo.taken {
+  demo.seed();
+  let called = fn(title: Text) => db.exists(db.from(demo.tasks) |> db.where(db.eq(.title, title)));
+  called("Rent") && !called("rent")
+}
+
+test demo.eachTaskWithItsPerson {
+  demo.seed();
+  let tasks = db.from(demo.tasks) |> db.orderBy(db.asc(.title));
+  let whose = fn(x: Option<demo.Person>) => match x { Some(p) => p.name, None => "?" };
+  let named = List.map(db.all(tasks) |> db.with(.who, demo.people), fn(x) => "${x.row.title}: ${whose(x.other)}");
+  let keyed = List.map(db.rows(tasks) |> db.with(.value.who, demo.people), fn(x) => "${x.row.key}: ${whose(x.other)}");
+  named == ["Milk: Ada", "Post: ?", "Rent: Ada", "bread: ?"] && keyed == ["a: Ada", "d: ?", "c: Ada", "b: ?"]
 }
 
 test demo.pagesMeetAtTheirCursors {

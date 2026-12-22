@@ -27,7 +27,7 @@ use shadow_runtime::{Defs, EffectHandler, Value, rt_error};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 /// The driver's Shadowlang source: the wire protocol, then the SQL.
 pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/postgres.shd"), include_str!("../../shadow-libs/libs/postgres/sql.shd")];
@@ -39,7 +39,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 7, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 8, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -275,6 +275,7 @@ fn expr(e: &Expr) -> Value {
         Expr::In { col, kind: k, values } => Value::ctor("EIn", vec![place(col), kind(*k), Value::list(values.iter().map(val).collect())]),
         Expr::Contains { col, text } => Value::ctor("EContains", vec![place(col), Value::text(text)]),
         Expr::StartsWith { col, text } => Value::ctor("EStartsWith", vec![place(col), Value::text(text)]),
+        Expr::ContainsIgnoreCase { col, text } => Value::ctor("EContainsIgnoreCase", vec![place(col), Value::text(text)]),
         Expr::And(xs) => Value::ctor("EAnd", vec![list(xs)]),
         Expr::Or(xs) => Value::ctor("EOr", vec![list(xs)]),
         Expr::Not(x) => Value::ctor("ENot", vec![list(std::slice::from_ref(x))]),

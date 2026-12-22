@@ -13,7 +13,7 @@ pub type pg.Op = OpEq | OpNe | OpLt | OpLe | OpGt | OpGe
 pub type pg.Place = { col: Text, path: List<Text> }
 
 // A condition, true or false and never NULL: the engine says where a column may be NULL.
-pub type pg.Expr = ETrue | EFalse | ECmp(pg.Place, pg.Kind, pg.Op, pg.V) | EIsNull(pg.Place) | ENotNull(pg.Place) | EIn(pg.Place, pg.Kind, List<pg.V>) | EContains(pg.Place, Text) | EStartsWith(pg.Place, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
+pub type pg.Expr = ETrue | EFalse | ECmp(pg.Place, pg.Kind, pg.Op, pg.V) | EIsNull(pg.Place) | ENotNull(pg.Place) | EIn(pg.Place, pg.Kind, List<pg.V>) | EContains(pg.Place, Text) | EStartsWith(pg.Place, Text) | EContainsIgnoreCase(pg.Place, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
 
 pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
 
@@ -147,6 +147,9 @@ pub fn pg.sym(op: pg.Op): Text {
   }
 }
 
+// A text in small letters, by Unicode's full lower case, whatever the database's collation.
+pub fn pg.small(t: Text): Text { "lower(" ++ t ++ " COLLATE \"und-x-icu\")" }
+
 // Several conditions joined by AND or OR, in parentheses.
 pub fn pg.joined(xs: List<pg.Expr>, sep: Text, none: Text, ps: List<Option<Text>>): pg.Part {
   if List.isEmpty(xs) {
@@ -188,6 +191,10 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
     EStartsWith(c, t) => {
       let p = pg.param(VText(t), ps);
       pg.Part { params: p.params, text: "strpos(" ++ pg.at(c, KText) ++ ", " ++ p.text ++ ") = 1" }
+    },
+    EContainsIgnoreCase(c, t) => {
+      let p = pg.param(VText(t), ps);
+      pg.Part { params: p.params, text: "strpos(" ++ pg.small(pg.at(c, KText)) ++ ", " ++ pg.small(p.text) ++ ") > 0" }
     },
     EAnd(xs) => pg.joined(xs, " AND ", "TRUE", ps),
     EOr(xs) => pg.joined(xs, " OR ", "FALSE", ps),

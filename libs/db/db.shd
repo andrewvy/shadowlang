@@ -11,8 +11,8 @@
 // that is the answer every driver must give (the conformance suite compares them).
 //
 // The rules, the same on every database: fields compare by the `Eq` and `Order` of their type.
-// None comes before every Some, false before true, text is ordered by Unicode code point, and
-// contains/startsWith are case-sensitive.
+// None comes before every Some, false before true, and text is ordered, and looked through, by
+// Unicode code point.
 //
 // A database knows nothing of an `impl Order`. So for a type whose constructors take no arguments
 // the plan names the ones a condition holds for, and says where each one goes in a sort. An opaque
@@ -39,7 +39,7 @@ fn internal.node(op: Text, path: List<Text>, value: Json, values: List<Json>, ar
 
 /// A condition on a row: a comparison ([db.eq], [db.lt], ...), or others put together with [db.and],
 /// [db.or] and [db.not].
-pub opaque type Cond<r> = { node: internal.Node, test: fn(r) -> Bool } for internal.compareWith, isIn, contains, startsWith, and, or, not, always, internal.holds, internal.condNode
+pub opaque type Cond<r> = { node: internal.Node, test: fn(r) -> Bool } for internal.compareWith, isIn, internal.search, and, or, not, always, internal.holds, internal.condNode
 
 fn internal.oneOf<r, a: Column>(f: Field<r, a>, vs: List<a>): internal.Node {
   internal.node("in", Field.path(f), Json.from(()), List.map(vs, fn(v) => Field.cell(f, v)), [])
@@ -81,15 +81,25 @@ pub fn isIn<r, a: Eq + Column>(f: Field<r, a>, vs: List<a>): Cond<r> {
   Cond { node: internal.oneOf(f, named), test: fn(x: r) => one(Field.get(f, x)) }
 }
 
-/// The text field contains the text, letter case and all.
-pub fn contains<r>(f: Field<r, Text>, t: Text): Cond<r> {
-  Cond { node: internal.node("contains", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.contains(Field.get(f, x), t) }
+fn internal.search<r>(op: Text, f: Field<r, Text>, t: Text, found: fn(Text) -> Bool): Cond<r> {
+  Cond { node: internal.node(op, Field.path(f), Json.from(t), [], []), test: fn(x: r) => found(Field.get(f, x)) }
+}
+
+// Where the code points of `part` are in a text, as a database finds them.
+fn internal.find(t: Text, part: Text): Option<Int> { Bytes.find(Bytes.fromText(t), Bytes.fromText(part), 0) }
+
+/// The text field contains the text, letter case and all. Any part counts, also of what a person
+/// sees as one character: "👍" is found in "👍🏽".
+pub fn contains<r>(f: Field<r, Text>, t: Text): Cond<r> { internal.search("contains", f, t, fn(x) => internal.find(x, t) != None) }
+
+/// The text field contains the text, with capitals and small letters taken as the same. For a search
+/// box: an empty text is in every one, so it keeps every row.
+pub fn containsIgnoreCase<r>(f: Field<r, Text>, t: Text): Cond<r> {
+  internal.search("containsIgnoreCase", f, t, fn(x) => internal.find(Text.lower(x), Text.lower(t)) != None)
 }
 
 /// The text field begins with the text, letter case and all.
-pub fn startsWith<r>(f: Field<r, Text>, t: Text): Cond<r> {
-  Cond { node: internal.node("startsWith", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.startsWith(Field.get(f, x), t) }
-}
+pub fn startsWith<r>(f: Field<r, Text>, t: Text): Cond<r> { internal.search("startsWith", f, t, fn(x) => internal.find(x, t) == Some(0)) }
 
 /// Both conditions hold.
 pub fn and<r>(a: Cond<r>, b: Cond<r>): Cond<r> {
@@ -155,9 +165,9 @@ fn internal.compareBy<r>(s: Sort<r>, x: r, y: r): Ordering { s.compare(x, y) }
 // ---------- queries ----------
 
 /// A query over one table: what to keep, in which order, and how much of it. It reads nothing until
-/// one of [db.all], [db.rows], [db.first], [db.count] or [db.page] runs it. `e` is what reading the
-/// table performs: `Db<todos>` for the table `todos`.
-pub opaque type Query<k, r, e> = { table: Table<k, r, {e}>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, page, eval
+/// one of [db.all], [db.rows], [db.first], [db.count], [db.exists] or [db.page] runs it. `e` is what
+/// reading the table performs: `Db<todos>` for the table `todos`.
+pub opaque type Query<k, r, e> = { table: Table<k, r, {e}>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, exists, page, eval
 
 /// Every query starts from one table, and keeps every row until told otherwise.
 pub fn from<k, r, e>(t: Table<k, r, {e}>): Query<k, r, {e}> {
@@ -167,6 +177,15 @@ pub fn from<k, r, e>(t: Table<k, r, {e}>): Query<k, r, {e}> {
 /// Keep the rows the condition holds for. Several `where`s must all hold.
 pub fn where<k, r, e>(q: Query<k, r, {e}>, c: Cond<r>): Query<k, r, {e}> {
   Query { conds: List.append(q.conds, c), ..q }
+}
+
+/// Keep the rows whose field equals the value, or every row if there is no value. For a filter that
+/// may be left empty: `db.whereSome(.status, Request.query(req, "status"))`.
+pub fn whereSome<k, r, a: Eq + Column, e>(q: Query<k, r, {e}>, f: Field<r, a>, v: Option<a>): Query<k, r, {e}> {
+  match v {
+    Some(v) => where(q, eq(f, v)),
+    None => q,
+  }
 }
 
 /// Sort by a field; call again to break ties by another. The key always breaks the last tie.
@@ -203,6 +222,31 @@ pub fn first<k, r, e>(q: Query<k, r, {e}>): Option<r> / {e} { List.get(all(limit
 
 /// How many rows the conditions keep (order, limit and offset don't count).
 pub fn count<k, r, e>(q: Query<k, r, {e}>): Int / {e} { Table.queryCount(q.table, plan(q)) }
+
+/// Whether the conditions keep any row (order, limit and offset don't count). It looks no further
+/// than the first one.
+pub fn exists<k, r, e>(q: Query<k, r, {e}>): Bool / {e} {
+  let one = Query { sorts: [], limit: Some(1), offset: 0, after: None, ..q };
+  !List.isEmpty(Table.query(q.table, plan(one)))
+}
+
+// ---------- rows and what they point to ----------
+
+/// A row, and the one in another table that a field of it is the key of (None if there is no such
+/// row). See [db.with].
+pub type With<r, o> = { row: r, other: Option<o> }
+
+/// Each row together with the one in another table that a field of it is the key of:
+///
+/// ```text
+/// db.all(db.from(orders)) |> db.with(.customer, customers)
+/// ```
+///
+/// All of the others are read at once, however many rows there are.
+pub fn with<r, k, o, e>(rows: List<r>, f: Field<r, k>, t: Table<k, o, {e}>): List<With<r, o>> / {e} {
+  let others = Table.getMany(t, List.map(rows, fn(x) => Field.get(f, x)));
+  List.map(std.List.zip(rows, others), fn(p) => With { row: p.first, other: p.second })
+}
 
 // ---------- paging ----------
 
@@ -311,6 +355,19 @@ test otherFieldsAreComparedByValue {
   let worn: Cond<internal.Shirt> = gt(.worn, None);
   let byName: Sort<internal.Shirt> = asc(.name);
   internal.condNode(worn).op == "gt" && internal.sortBy(byName).ranks == None
+}
+
+test aSearchGoesByCodePoints {
+  let has = fn(c: Cond<internal.Shirt>, name: Text) => internal.holds(c, internal.Shirt { size: Small, worn: None, name });
+  has(contains(.name, "👍"), "a 👍🏽") && has(startsWith(.name, "👍"), "👍🏽") && !has(startsWith(.name, "👍"), "a 👍🏽") && !has(contains(.name, "A"), "a 👍🏽") && has(contains(.name, ""), "")
+}
+
+test aSearchMayLeaveOutLetterCase {
+  let has = fn(part: Text, name: Text) => {
+    let c: Cond<internal.Shirt> = containsIgnoreCase(.name, part);
+    internal.holds(c, internal.Shirt { size: Small, worn: None, name })
+  };
+  has("éCL", "Éclair") && has("ΣΑΣ", "σας") && has("", "") && !has("eclair", "Éclair")
 }
 
 test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) => cursorFrom(t) == None) }

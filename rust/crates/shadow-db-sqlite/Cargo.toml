@@ -9,6 +9,6 @@ rust-version.workspace = true
 [dependencies]
 shadow-db.workspace = true
 # bundled: its own SQLite build (STRICT tables need 3.37+), the same on every platform.
-rusqlite = { version = "0.37", features = ["bundled", "collation"] }
+rusqlite = { version = "0.37", features = ["bundled", "collation", "functions"] }
 shadow-runtime.workspace = true
 tokio.workspace = true
