@@ -364,9 +364,15 @@ impl ObjectStore for Counted {
 
 /// A bucket whose writes land but whose answers get lost while `lose` is set, like a request that
 /// timed out after the bucket took it.
+#[derive(Default)]
 struct Lossy {
     inner: MemoryStore,
     lose: AtomicBool,
+    /// Say that the condition of the next compare-and-swap failed: after it landed (true), or
+    /// without trying.
+    refuse: Mutex<Option<bool>>,
+    /// Another hub's lease that gets in just before the next write of the lease.
+    first: Mutex<Option<String>>,
 }
 
 impl Lossy {
@@ -385,7 +391,16 @@ impl ObjectStore for Lossy {
         self.answer(self.inner.put_if_absent(k, b).await)
     }
     async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
-        self.answer(self.inner.put_if_match(k, b, e).await)
+        let refuse = self.refuse.lock().unwrap().take();
+        if refuse == Some(false) {
+            return Ok(None);
+        }
+        let first = self.first.lock().unwrap().take();
+        if let Some(lease) = first {
+            self.inner.put_if_match(k, &lease, e).await?;
+        }
+        let r = self.answer(self.inner.put_if_match(k, b, e).await);
+        if refuse.is_some() { Ok(None) } else { r }
     }
     async fn put_bytes_if_absent(&self, k: &str, b: &[u8]) -> shadow_store::Result<bool> {
         self.answer(self.inner.put_bytes_if_absent(k, b).await)
@@ -400,7 +415,7 @@ impl ObjectStore for Lossy {
 
 #[tokio::test]
 async fn the_hubs_memory_forgets_a_write_whose_answer_was_lost() {
-    let bucket = Arc::new(Lossy { inner: MemoryStore::new(), lose: AtomicBool::new(false) });
+    let bucket = Arc::new(Lossy::default());
     let a = CoherentStore::new(bucket.clone(), CoherentOptions::default());
     assert!(a.start().await);
     let t1 = a.put_if_match("tables/t/k", "1", None).await.unwrap().unwrap();
@@ -420,13 +435,55 @@ async fn the_hubs_memory_forgets_a_write_whose_answer_was_lost() {
     a.stop().await;
 }
 
+fn clock(n: &Arc<AtomicI64>) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+    let n = n.clone();
+    Arc::new(move || n.load(Ordering::SeqCst))
+}
+
+/// A bucket can refuse to renew the lease though nobody else has it, and take a lease without
+/// saying so. The hub looks who has it before it gives it up, with all that it remembers.
+#[tokio::test]
+async fn the_lease_is_lost_only_to_another_hub() {
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let bucket = Arc::new(Lossy::default());
+    let logged = Arc::new(Mutex::new(vec![]));
+    let l2 = logged.clone();
+    let log: shadow_codestore::service::Log = Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()));
+    let a = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), log: Some(log), ..Default::default() });
+    assert!(a.claim().await);
+    let mut tag = a.put_if_match("refs/env/prod", "0", None).await.unwrap().unwrap();
+    for (i, refused) in [Some(true), Some(false), None, Some(true), Some(true), Some(false), Some(false), None, None].into_iter().enumerate() {
+        now.fetch_add(4_000, Ordering::SeqCst);
+        *bucket.refuse.lock().unwrap() = refused;
+        // None: the lease lands, and the answer gets lost.
+        bucket.lose.store(refused.is_none(), Ordering::SeqCst);
+        assert!(a.claim().await, "{i}");
+        bucket.lose.store(false, Ordering::SeqCst);
+        tag = a.put_if_match("refs/env/prod", &i.to_string(), Some(&tag)).await.unwrap().unwrap();
+    }
+    // It renewed it all the while: two in a row that failed are not enough to lose it.
+    assert!(logged.lock().unwrap().iter().all(|m| !m.contains("gave up")), "{logged:?}");
+    // The bucket refuses it for longer than the lease runs: it doesn't write on what it can't renew.
+    for _ in 0..3 {
+        now.fetch_add(5_000, Ordering::SeqCst);
+        *bucket.refuse.lock().unwrap() = Some(false);
+        a.claim().await;
+    }
+    assert!(!a.leader());
+    assert!(msg(a.put_if_absent("refs/env/dev", "1").await).contains("standing by"));
+    assert!(a.claim().await, "the bucket takes it again");
+    // Another hub got it, between this one's look at it and its write.
+    let theirs = json!({ "holder": "other", "until": now.load(Ordering::SeqCst) + 15_000 }).to_string();
+    *bucket.first.lock().unwrap() = Some(theirs.clone());
+    assert!(!a.claim().await);
+    assert!(!a.leader());
+    assert_eq!(bucket.get(LEASE_KEY).await.unwrap().unwrap().body, theirs);
+    assert_eq!(logged.lock().unwrap().last().unwrap(), "gave up the bucket lease: lost the race for the lease");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_hubs_memory_and_its_lease() {
     let now = Arc::new(AtomicI64::new(1_000_000));
-    let clock = |n: &Arc<AtomicI64>| -> Arc<dyn Fn() -> i64 + Send + Sync> {
-        let n = n.clone();
-        Arc::new(move || n.load(Ordering::SeqCst))
-    };
     let bucket = Arc::new(Counted { inner: MemoryStore::new(), gets: AtomicUsize::new(0), lists: AtomicUsize::new(0) });
     let a = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), ..Default::default() });
     let b = CoherentStore::new(bucket.clone(), CoherentOptions { now: Some(clock(&now)), ..Default::default() });
@@ -464,6 +521,20 @@ async fn the_hubs_memory_and_its_lease() {
     assert!(!b.leader());
     c.stop().await;
     b.stop().await;
+}
+
+/// A hub without the bucket's lease refuses writes, and says when to try again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_is_told_to_wait_for_the_lease() {
+    let bucket = Arc::new(MemoryStore::new());
+    assert!(bucket.put_if_absent(LEASE_KEY, &json!({ "holder": "other", "until": i64::MAX / 4 }).to_string()).await.unwrap());
+    let dir = tmp();
+    let svc = start(bucket, dir.clone()).await;
+    let token = add_token(&dir, "agent:a", &["write".into()], None).unwrap();
+    let r = reqwest::Client::new().put(format!("{}/v1/o/refs/ns/main", svc.url)).bearer_auth(token).header("if-none-match", "*").body("{}");
+    let r = r.send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers().get("retry-after").and_then(|v| v.to_str().ok())), (503, Some("1")));
+    svc.close().await;
 }
 
 /// Lists are remembered while the lease holds, until a key under the prefix is written or deleted.

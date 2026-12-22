@@ -36,11 +36,13 @@ pub struct FakeOptions {
 }
 
 /// Faults to inject: answer the next `fail.1` requests with status `fail.0`; apply the next
-/// `lose` writes but drop the connection instead of answering.
+/// `lose` writes but drop the connection instead of answering, and answer the request after
+/// that with status `then`.
 #[derive(Default)]
 struct Faults {
     fail: Option<(u16, u32)>,
     lose: u32,
+    then: Option<u16>,
     /// Wait this long before answering each request, like a bucket across a network.
     latency_ms: u64,
     /// Requests being answered now, and the most there have been at once.
@@ -79,6 +81,12 @@ impl FakeBucket {
     /// Apply the next `n` writes, then drop the connection instead of answering.
     pub fn lose_next_response(&self, n: u32) {
         self.faults.lock().unwrap().lose = n;
+    }
+
+    /// The same for one write, and answer the next request with this status.
+    pub fn lose_next_response_then(&self, status: u16) {
+        self.lose_next_response(1);
+        self.faults.lock().unwrap().then = Some(status);
     }
 
     /// Wait `ms` before answering every request from now on.
@@ -362,6 +370,7 @@ async fn handle(req: Request<Incoming>, sh: Shared) -> Result<Response<Body>, Lo
                 let mut f = sh.faults.lock().unwrap();
                 if f.lose > 0 {
                     f.lose -= 1;
+                    f.fail = f.then.take().map(|status| (status, 1));
                     return Err(Lost);
                 }
             }

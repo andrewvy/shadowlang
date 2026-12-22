@@ -266,8 +266,10 @@ impl BucketStore {
         let url = self.object_url(Some(key));
         let cond = self.condition(etag);
         let mut attempt = 0u32;
+        let mut retried = false;
         loop {
-            let (r, retried) = self.request("PUT", &url, Some(body), &cond).await?;
+            let (r, again) = self.request("PUT", &url, Some(body), &cond).await?;
+            retried |= again;
             if r.ok() {
                 let tag = self.tag_of(&r);
                 if !tag.is_empty() {
@@ -275,7 +277,8 @@ impl BucketStore {
                 }
                 return Ok(Some(self.fetch(key).await?.map(|(_, tag)| tag).unwrap_or_default()));
             }
-            // 409: another conditional write to this key was in flight (S3). Try again.
+            // 409: another conditional write to this key was in flight (S3), which may be our own
+            // first attempt. Try again.
             if r.status == 409 && attempt < 8 {
                 let ms = 10.0 * f64::from(1u32 << attempt) * (jitter() - 0.5);
                 tokio::time::sleep(Duration::from_millis(ms as u64)).await;
