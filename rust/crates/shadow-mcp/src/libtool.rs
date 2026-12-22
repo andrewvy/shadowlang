@@ -3,7 +3,7 @@
 //! prints to stdout and so cannot be used while stdout carries JSON-RPC.
 
 use crate::format::format_edit;
-use crate::{R, Workspace};
+use crate::{HubToken, R, Workspace};
 use serde_json::Value;
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
 use shadow_core::ast::Def;
@@ -104,42 +104,32 @@ fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> 
 pub fn open_registry(ws: &Workspace) -> R<Option<Registry>> {
     let w = std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()).or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string));
     let Some(w) = w else { return Ok(None) };
-    open_registry_at(ws, w).map(Some)
+    registry_at(ws.hub_token, w).map(Some)
 }
 
 /// A registry by its address: a folder, a bucket, or a Shadow Hub's `/r/<name>`.
-pub fn open_registry_at(ws: &Workspace, w: String) -> R<Registry> {
+fn registry_at(hub_token: Option<HubToken>, w: String) -> R<Registry> {
     let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
         let vars: HashMap<String, String> = std::env::vars().collect();
         shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, read private registries as you.
-        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| !v.is_empty()).or_else(|| ws.hub_token.and_then(|f| f(&w, "r")));
+        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| !v.is_empty()).or_else(|| hub_token.and_then(|f| f(&w, "r")));
         shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
         shadow_store::packed::packed(Arc::new(DirStore::open(dir).map_err(|e| err("store", e.to_string()))?))
     };
-    Ok(Registry::new(store, w))
+    Ok(Registry::new(store, w).opening(move |other| registry_at(hub_token, other.to_string()).ok()))
 }
 
-/// On a Hub, the first of a library's owner's registry, the public one and the configured one
-/// that has it; an upgrade goes back to the registry its pin came from.
+/// A library that is added is looked up in its owner's registry first; an upgrade goes back to
+/// the registry its pin came from.
 async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: Option<&str>, arg: Option<&str>, branch: &str) -> R<Option<Registry>> {
     match (action, arg) {
         (Some("add" | "show"), Some(name)) if name.contains('/') => {
             let Some(c) = configured else { return Ok(None) };
-            for url in shadow_libs::registry_candidates(&c.r#where, name) {
-                if url == c.r#where.trim_end_matches('/') {
-                    break;
-                }
-                if let Ok(reg) = open_registry_at(ws, url)
-                    && reg.versions(name).await.is_ok_and(|v| !v.is_empty())
-                {
-                    return Ok(Some(reg));
-                }
-            }
-            Ok(Some(c))
+            Ok(Some(c.home_of(name).await))
         }
         (Some("diff" | "upgrade"), Some(alias)) => {
             let cb = &mut ws.envs.cb;
@@ -150,7 +140,7 @@ async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: 
             }
             .await;
             match source {
-                Some(s) => open_registry_at(ws, s).map(Some),
+                Some(s) => registry_at(ws.hub_token, s).map(Some),
                 None => Ok(configured),
             }
         }
@@ -245,21 +235,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                     publisher_text(&v.publisher, v.release.version(), v.human)
                 ),
                 format!("  {} names under {}.*, every definition re-checked here; performs {{{}}}", v.release.exports().len(), r.alias, v.footprint.join(", ")),
-                r.also
-                    .iter()
-                    .map(|a| {
-                        format!(
-                            "also pinned {}: {} {} ({}), because {}'s API uses `{}`\n",
-                            a.alias,
-                            a.name,
-                            a.version,
-                            short_hash(&a.release),
-                            a.for_,
-                            a.because
-                        )
-                    })
-                    .collect::<String>()
-                    + &format_edit_short(&r.edit),
+                r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit),
             ]
             .join("\n"))
         }

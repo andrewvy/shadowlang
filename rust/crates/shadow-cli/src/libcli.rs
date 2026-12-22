@@ -4,7 +4,7 @@
 use crate::format::format_edit;
 use crate::workspace::{R, Workspace};
 use crate::{Args, out, to_v};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
 use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
@@ -20,6 +20,7 @@ use shadow_libs::{
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const LIB_HELP: &str = r#"Libraries (shadow lib)
@@ -106,12 +107,18 @@ pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> 
         .or_else(|| std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()))
         .or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string));
     let Some(w) = w else { return Ok(None) };
+    registry_at(&Arc::new((ws.root.clone(), ws.config.clone())), w).map(Some)
+}
+
+/// A registry by its address, for a workspace's folder and config.
+fn registry_at(here: &Arc<(PathBuf, Map<String, Value>)>, w: String) -> R<Registry> {
+    let (root, config) = &**here;
     let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
         let vars: HashMap<String, String> = std::env::vars().collect();
         shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, publish and read private registries as you.
-        let token = registry_token(ws, &w);
+        let token = registry_token(root, config, &w);
         shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
@@ -122,48 +129,32 @@ pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> 
     // definition once, and the next install of the same code reads none.
     let remote = shadow_store::bucket::is_bucket_url(&w) || w.starts_with("http://") || w.starts_with("https://");
     let store: Arc<dyn ObjectStore> = if remote && std::env::var("SHADOW_NO_CACHE").as_deref() != Ok("1") {
-        Arc::new(shadow_store::cache::CachedStore::new(store, shadow_store::cache::cache_dir_for(&ws.root, &w)))
+        Arc::new(shadow_store::cache::CachedStore::new(store, shadow_store::cache::cache_dir_for(root, &w)))
     } else {
         store
     };
-    Ok(Some(Registry::new(store, w)))
+    let here = here.clone();
+    Ok(Registry::new(store, w).opening(move |other| registry_at(&here, other.to_string()).ok()))
 }
 
-fn registry_token(ws: &Workspace, registry: &str) -> Option<String> {
+fn registry_token(root: &Path, config: &Map<String, Value>, registry: &str) -> Option<String> {
     std::env::var("SHADOW_REGISTRY_TOKEN")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| crate::hubaccount::hub_token_for(registry, "r"))
-        .or_else(|| project_token_for(ws, registry))
+        .or_else(|| project_token_for(root, config, registry))
 }
 
 /// The token of this folder's project, for a registry of the Hub that the project is on: an agent
 /// has no other sign-in, and proposes releases with it.
-fn project_token_for(ws: &Workspace, registry: &str) -> Option<String> {
+fn project_token_for(root: &Path, config: &Map<String, Value>, registry: &str) -> Option<String> {
     let (hub, _) = shadow_libs::hub_registry(registry)?;
     // SHADOW_STORE wins over the folder's own project, as it does for the code itself.
-    let store = std::env::var("SHADOW_STORE").ok().filter(|u| !u.is_empty()).or_else(|| ws.config.get("store").and_then(Value::as_str).map(str::to_string))?;
+    let store = std::env::var("SHADOW_STORE").ok().filter(|u| !u.is_empty()).or_else(|| config.get("store").and_then(Value::as_str).map(str::to_string))?;
     if !store.starts_with(&format!("{hub}/p/")) {
         return None;
     }
-    crate::workspace::store_token(&ws.root, &store)
-}
-
-/// The registry to find `name` in: on a Hub, the first of its owner's registry, the public one
-/// and the configured one that has it (see shadow_libs::registry_candidates).
-async fn find_registry(ws: &Workspace, configured: Option<Registry>, name: &str) -> R<Option<Registry>> {
-    let Some(c) = configured else { return Ok(None) };
-    for url in shadow_libs::registry_candidates(&c.r#where, name) {
-        if url == c.r#where.trim_end_matches('/') {
-            break;
-        }
-        if let Ok(Some(reg)) = open_registry(ws, Some(&url))
-            && reg.versions(name).await.is_ok_and(|v| !v.is_empty())
-        {
-            return Ok(Some(reg));
-        }
-    }
-    Ok(Some(c))
+    crate::workspace::store_token(root, &store)
 }
 
 /// The registry a pinned library came from, if its pin recorded one.
@@ -191,7 +182,7 @@ fn on_hub(ws: &Workspace, reg: &Registry) -> R<HubRegistry> {
         )));
     };
     let url = reg.r#where.trim_end_matches('/').to_string();
-    Ok(HubRegistry { address, name, token: registry_token(ws, &url), url })
+    Ok(HubRegistry { address, name, token: registry_token(&ws.root, &ws.config, &url), url })
 }
 
 impl HubRegistry {
@@ -311,7 +302,10 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     // Without --registry: a Hub library is looked up in its owner's registry first, and an
     // upgrade goes back to the registry its pin came from.
     let registry = match (sub, arg, a.flag("registry")) {
-        (Some("add" | "show"), Some(name), None) if name.contains('/') => find_registry(ws, registry, name).await?,
+        (Some("add" | "show"), Some(name), None) if name.contains('/') => match registry {
+            Some(r) => Some(r.home_of(name).await),
+            None => None,
+        },
         (Some("diff" | "upgrade"), Some(alias), None) => match pin_source(&mut ws.envs.cb, branch, alias).await {
             Some(source) => open_registry(ws, Some(&source))?,
             None => registry,
@@ -394,23 +388,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             if v.release.0["docs"].is_string() {
                 lines.push(format!("  read its docs: shadow doc {}", r.alias));
             }
-            lines.push(
-                r.also
-                    .iter()
-                    .map(|a| {
-                        format!(
-                            "also pinned {}: {} {} ({}), because {}'s API uses `{}`\n",
-                            a.alias,
-                            a.name,
-                            a.version,
-                            short_hash(&a.release),
-                            a.for_,
-                            a.because
-                        )
-                    })
-                    .collect::<String>()
-                    + &format_edit_short(&r.edit),
-            );
+            lines.push(r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit));
             let text = lines.join("\n");
             out(
                 json,

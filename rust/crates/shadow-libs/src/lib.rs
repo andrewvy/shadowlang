@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 pub mod blessed;
 pub mod manage;
+mod names;
 pub mod propose;
 pub mod publishers;
 pub mod shared;
@@ -854,8 +855,7 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
         }
         let signed = load_release(cb.store.as_ref(), h).await?;
         let r = Release(signed["release"].clone());
-        let human = check_release_signature(&signed)
-            .map_err(|e| lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &["do not install it; ask the publisher where it came from"], &[]))?;
+        let human = check_signed(&signed)?;
         read_record(cb, h, r, human, memo, recheck).await
     })
 }
@@ -913,6 +913,10 @@ fn read_record<'a>(
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
             let v = read_release(cb, drel, memo, recheck).await?;
+            if (v.release.name(), v.release.version()) != (dname, dver) {
+                let is = format!("{who}: its pin `{alias}` says {dname} {dver}, but is {} {}", v.release.name(), v.release.version());
+                return Err(lib_error("S0903", is, &["do not install it"], &[]));
+            }
             if recheck && pin.sealed.clone().unwrap_or_default() != v.sealed {
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not name the opaque types of {dname}"), &[], &[]));
             }

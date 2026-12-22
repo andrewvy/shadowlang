@@ -2812,6 +2812,8 @@ also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.
 
 Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
 
+Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
+
 The project keeps a few **blessed libraries** under `shadowlang/*`, published from the Hub's public registry (`export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public`): `shadowlang/css` (styles as values with hashed class names), `shadowlang/ui` (Shadow Hub's design system), `shadowlang/highlight` and `shadowlang/markdown`. Most have their source and docs in the repository's `libs/` folder; the others, such as `shadowlang/format`, are written and released in their own public projects on the Hub.
 
 ### Libraries and environments

@@ -76,6 +76,14 @@ pub fn check_release_signature(signed: &Value) -> std::result::Result<bool, Stri
     Ok(human)
 }
 
+/// [check_release_signature] for a release that is to be installed.
+pub(crate) fn check_signed(signed: &Value) -> Result<bool> {
+    check_release_signature(signed).map_err(|e| {
+        let r = Release(signed["release"].clone());
+        lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &["do not install it; ask the publisher where it came from"], &[])
+    })
+}
+
 /// A passkey's signature over a release counts when the release names the passkey and the
 /// person unlocked it (a touch alone is not enough: anyone holding a security key can touch it).
 fn check_passkey_signature(r: &Value, sig: &Signature) -> std::result::Result<(), String> {

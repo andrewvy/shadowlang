@@ -1,6 +1,7 @@
 //! Registries, publishing, and adding, upgrading, removing and verifying pinned
 //! libraries, for `shadow lib`.
 
+use crate::names::text_at;
 use crate::*;
 use shadow_deploy::keys::Sign;
 
@@ -50,11 +51,15 @@ pub fn compare_versions(a: &str, b: &str) -> Result<std::cmp::Ordering> {
     Ok(parse_version(a)?.cmp(&parse_version(b)?))
 }
 
+/// Opens the registry at an address, if it can.
+type Open = dyn Fn(&str) -> Option<Registry> + Send + Sync;
+
 /// A library registry: releases and the objects they need, under `pkgs/<owner>/<name>/`.
 #[derive(Clone)]
 pub struct Registry {
     pub store: Arc<dyn ObjectStore>,
     pub r#where: String,
+    open: Option<Arc<Open>>,
 }
 
 pub(crate) async fn get_json(store: &dyn ObjectStore, key: &str) -> Result<Option<Value>> {
@@ -63,7 +68,32 @@ pub(crate) async fn get_json(store: &dyn ObjectStore, key: &str) -> Result<Optio
 
 impl Registry {
     pub fn new(store: Arc<dyn ObjectStore>, r#where: impl Into<String>) -> Registry {
-        Registry { store, r#where: r#where.into() }
+        Registry { store, r#where: r#where.into(), open: None }
+    }
+
+    /// With a way to open the other registries of its Hub, where a library or what it needs may be.
+    pub fn opening(self, open: impl Fn(&str) -> Option<Registry> + Send + Sync + 'static) -> Registry {
+        Registry { open: Some(Arc::new(open)), ..self }
+    }
+
+    /// The registries to look for `name` in, best first: this one, and the others of its Hub.
+    pub(crate) fn homes(&self, name: &str) -> Vec<Registry> {
+        let this = self.r#where.trim_end_matches('/');
+        let at = |url: &String| if url == this { Some(self.clone()) } else { self.open.as_ref()?(url) };
+        registry_candidates(this, name).iter().filter_map(at).collect()
+    }
+
+    /// The registry to install `name` from: on a Hub, the first of its owner's registry, the public
+    /// one and this one that has it.
+    pub async fn home_of(&self, name: &str) -> Registry {
+        let mut homes = self.homes(name);
+        let last = homes.pop();
+        for reg in homes {
+            if reg.versions(name).await.is_ok_and(|v| !v.is_empty()) {
+                return reg;
+            }
+        }
+        last.unwrap_or_else(|| self.clone())
     }
 
     pub async fn versions(&self, name: &str) -> Result<Vec<String>> {
@@ -120,7 +150,7 @@ impl Registry {
     }
 
     pub async fn owner(&self, name: &str) -> Result<Option<String>> {
-        Ok(get_json(self.store.as_ref(), &format!("pkgs/{name}/owner")).await?.and_then(|v| v.as_str().map(str::to_string)))
+        text_at(self.store.as_ref(), &format!("pkgs/{name}/owner")).await.map_err(store_err)
     }
 }
 
@@ -498,9 +528,19 @@ pub(crate) async fn draft_release(cb: &mut Codebase, o: &DraftOptions<'_>) -> Re
         }
     }
     let mut deps = serde_json::Map::new();
+    let mut needs = vec![];
     for (alias, pin) in shadow_codebase::libs_of(&ns, cb) {
+        needs.push((pin.release.clone(), Some(format!("{} {}", o.name, o.version))));
         deps.insert(alias, json!({ "name": pin.name, "version": pin.version, "release": pin.release }));
     }
+    reg.check_names(cb.store.as_ref(), needs, &IndexMap::new()).await.map_err(|mut e| {
+        let help = match e.id.as_deref() {
+            Some("S0906") => "nobody could add it from this registry: publish that version there first",
+            _ => "nobody could add it from this registry: pin the library that the name's owner published there",
+        };
+        e.help = vec![shadow_core::error::Help::msg(help)];
+        e
+    })?;
     let prev_versions = reg.versions(o.name).await?;
     let mut previous = None;
     let mut before = None;
@@ -672,25 +712,18 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
         let Some(reg) = o.registry else { return Err(no_registry(&format!("install {name} from"))) };
         let (_, hash) = reg.release_of(name, o.version).await?;
         fetch_release(reg.store.clone(), cb.store.as_ref(), &hash).await?;
-        let owner = reg.owner(name).await?;
-        let signed = load_release(cb.store.as_ref(), &hash).await?;
-        let r = Release(signed["release"].clone());
-        let publisher = r.publisher();
-        if let Some(ow) = owner
-            && ow != publisher
-            && !handed_over(reg.store.as_ref(), &signed, &ow).await
-        {
-            return Err(lib_error(
-                "S0902",
-                format!("{name} in this registry belongs to {ow}, but this release was signed by {publisher}"),
-                &["do not install it; a release signed by a stranger is how a stolen name looks"],
-                &[],
-            ));
+        let r = Release(load_release(cb.store.as_ref(), &hash).await?["release"].clone());
+        if r.name() != name {
+            return Err(lib_error("S0902", format!("the registry answered {name} with {}", r.name()), &["do not install it"], &[]));
         }
         hash
     };
     let ns = cb.get_ns(&cb.ns_hash_of(o.branch).await?).await?;
     cb.load_ns(&ns).await?;
+    let unlisted = match o.registry {
+        Some(reg) if !is_std => reg.check_names(cb.store.as_ref(), vec![(hash.clone(), None)], &shadow_codebase::libs_of(&ns, cb)).await?,
+        _ => Default::default(),
+    };
     if let Some(h) = ns.get(&alias) {
         let d = cb.def(h);
         return Err(match &*d {
@@ -711,7 +744,8 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
     let mut pins = shadow_codebase::libs_of(&ns, cb);
     let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
     pins.insert(alias.clone(), l.clone());
-    let (more, also) = pin_public_deps(cb, &ns, &mut pins, &alias, &o.allow, o.require_human).await?;
+    let (more, mut also) = pin_public_deps(cb, &ns, &mut pins, &alias, &o.allow, o.require_human).await?;
+    also.iter_mut().for_each(|a| a.listed = !unlisted.contains(&a.name));
     check_shared(cb, &pins).await?;
     let mut libs = vec![LibChange { alias: alias.clone(), def: Some(def) }];
     libs.extend(more);
@@ -762,7 +796,7 @@ async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -
 
 /// What upgrading a pinned library would change, without changing anything.
 pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<UpgradePlan> {
-    let (_, pin) = pinned(cb, o.branch, o.alias, true).await?;
+    let (ns, pin) = pinned(cb, o.branch, o.alias, true).await?;
     let mut memo = HashMap::new();
     let from = verified_before(cb, &pin.release).await?;
     let hash = if pin.name == STD_NAME {
@@ -773,6 +807,7 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
         let Some(reg) = o.registry else { return Err(no_registry(&format!("upgrade {} from", pin.name))) };
         let (_, h) = reg.release_of(&pin.name, o.version).await?;
         fetch_release(reg.store.clone(), cb.store.as_ref(), &h).await?;
+        reg.check_names(cb.store.as_ref(), vec![(h.clone(), None)], &shadow_codebase::libs_of(&ns, cb)).await?;
         h
     };
     let to = verify_release(cb, &hash, &mut memo).await?;

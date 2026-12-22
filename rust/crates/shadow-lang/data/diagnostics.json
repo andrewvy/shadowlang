@@ -724,7 +724,7 @@
    "S0902",
    {
     "title": "release signature or publisher refused",
-    "text": "A release must be signed by the key that owns its name in the registry, or by a key the owner handed the name to (the old key signs the handoff). The record must hash to its key. A release signed by a stranger is how a stolen name or account looks, so it is refused, and so is a pin that asks for security-key releases when the release was signed with a software key.",
+    "text": "A release must be signed by the key that owns its name in the registry, or by a key the owner handed the name to (the old key signs the handoff). The record must hash to its key. The same holds for every library that a release brings along, which must be the one that the registry has under that name and version. A release signed by a stranger is how a stolen name or account looks, so it is refused, and so is a pin that asks for security-key releases when the release was signed with a software key.",
     "next": "do not install it; ask the publisher, or publish under your own name"
    }
   ],

@@ -29,6 +29,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub type R<T> = Result<T, Box<ShadowError>>;
 
+/// Answers the token that `shadow hub login` keeps for a Hub URL and kind ("r" for a registry).
+pub type HubToken = fn(&str, &str) -> Option<String>;
+
 /// What the server works on: the fields of shadow-cli's `Workspace` it needs.
 pub struct Workspace {
     pub root: PathBuf,
@@ -39,8 +42,7 @@ pub struct Workspace {
     pub hub: Option<Arc<HttpStore>>,
     /// config.json as read when the workspace was opened (for "registry").
     pub config: Map<String, Value>,
-    /// The token `shadow hub login` keeps for a Hub URL and kind ("r" for a registry), if any.
-    pub hub_token: Option<fn(&str, &str) -> Option<String>>,
+    pub hub_token: Option<HubToken>,
 }
 
 fn err(code: &str, message: impl Into<String>) -> Box<ShadowError> {

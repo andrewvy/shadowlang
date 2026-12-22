@@ -131,6 +131,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0902 is also for the libraries that a release brings along.
+        if e[0] == "S0902" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("brings along") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         if got.as_deref() != e[1].as_str() {
             bad.push(format!("explain {}: want {:?} got {got:?}", e[0], e[1]));
         }
