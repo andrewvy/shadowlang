@@ -62,6 +62,9 @@ const PARALLEL_READS: usize = 16;
 /// How far back past a head patch written by a build without change sets to look for the set.
 const LEGACY_LOOKBACK: usize = 8;
 
+/// Previews of merges kept in memory.
+const MAX_PREVIEWS: usize = 8;
+
 /// One authored name move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -931,9 +934,25 @@ impl Codebase {
     /// What adding the changes `incoming` reaches to branch `into` would do, without writing
     /// anything: the changes it would bring (in the order they would apply), the names held as
     /// conflicts on the result that a brought change takes part in, and the namespace after.
+    /// The last few answers are kept: someone reading a review asks for the same one many times.
     pub async fn preview(&mut self, into: &str, incoming: &[String]) -> CbResult<Preview> {
         let Some((dst, _)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
-        let dst_set = self.branch_set(&dst).await?;
+        let of = (dst.ns.clone(), dst.head.clone(), incoming.to_vec());
+        if let Some(i) = self.previews.iter().position(|(k, _)| *k == of) {
+            let kept = self.previews.remove(i);
+            self.previews.push(kept.clone());
+            return Ok(kept.1);
+        }
+        let p = self.preview_onto(&dst, incoming).await?;
+        if self.previews.len() == MAX_PREVIEWS {
+            self.previews.remove(0);
+        }
+        self.previews.push((of, p.clone()));
+        Ok(p)
+    }
+
+    async fn preview_onto(&mut self, dst: &BranchPtr, incoming: &[String]) -> CbResult<Preview> {
+        let dst_set = self.branch_set(dst).await?;
         let roots: Vec<String> = dst_set.heads.iter().chain(incoming.iter()).cloned().collect();
         let g = self.explore(&roots).await?;
         let have = g.closure(&dst_set.heads);
@@ -951,7 +970,7 @@ impl Codebase {
         let (ns, todos) = applied?;
         let held = held.into_iter().filter(|h| h.candidates.iter().any(|c| new.contains(&c.change))).collect();
         let changes = order.iter().map(|id| g.nodes[id].clone()).collect();
-        Ok(Preview { base: dst.ns, changes, held, todos, ns, before: dst_ns })
+        Ok(Preview { base: dst.ns.clone(), changes, held, todos, ns, before: dst_ns })
     }
 
     /// Add one change (and whatever it depends on that the branch lacks) to a branch.

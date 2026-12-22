@@ -385,9 +385,8 @@ impl Codebase {
     /// call (and the other members of a mutually recursive group), by name in order.
     pub async fn tests_reaching(&mut self, ns: &NsMap, hashes: &HashSet<String>) -> CbResult<HashMap<String, Vec<String>>> {
         self.load_ns(ns).await?;
-        let mut out: HashMap<String, Vec<String>> = HashMap::new();
         if hashes.is_empty() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
         let mut comps: HashMap<&str, Vec<&String>> = HashMap::new();
         for h in ns.values() {
@@ -395,26 +394,43 @@ impl Codebase {
                 comps.entry(&h[..i]).or_default().push(h);
             }
         }
-        let mut tests: Vec<(&String, &String)> = ns.iter().filter(|(_, h)| self.kind_of(h) == Some(crate::Kind::Test)).collect();
-        tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(a.0, b.0));
-        for (name, h) in tests {
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut todo = vec![h.clone()];
+        // Down from the tests once, noting who refers to what; then up from each hash asked for.
+        let mut tests: HashMap<String, Vec<&String>> = HashMap::new();
+        for (n, h) in ns.iter().filter(|(_, h)| self.kind_of(h) == Some(crate::Kind::Test)) {
+            tests.entry(h.clone()).or_default().push(n);
+        }
+        let mut used_by: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo: Vec<String> = tests.keys().cloned().collect();
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            let info = self.info(&x);
+            let group = x.rfind('.').and_then(|i| comps.get(&x[..i])).into_iter().flatten().copied();
+            for d in info.iter().flat_map(|i| &i.deps).chain(group).filter(|d| **d != x) {
+                used_by.entry(d.clone()).or_default().push(x.clone());
+                if !seen.contains(d) {
+                    todo.push(d.clone());
+                }
+            }
+        }
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for h in hashes {
+            let mut seen: HashSet<&String> = HashSet::from([h]);
+            let mut todo = vec![h];
+            let mut names: Vec<&String> = vec![];
             while let Some(x) = todo.pop() {
-                if !seen.insert(x.clone()) {
-                    continue;
+                for u in used_by.get(x).into_iter().flatten() {
+                    if seen.insert(u) {
+                        names.extend(tests.get(u).into_iter().flatten());
+                        todo.push(u);
+                    }
                 }
-                if x != *h && hashes.contains(&x) {
-                    out.entry(x.clone()).or_default().push(name.clone());
-                }
-                if let Some(info) = self.info(&x) {
-                    todo.extend(info.deps.iter().filter(|d| !seen.contains(*d)).cloned());
-                }
-                if let Some(i) = x.rfind('.')
-                    && let Some(members) = comps.get(&x[..i])
-                {
-                    todo.extend(members.iter().filter(|m| !seen.contains(**m)).map(|m| (*m).clone()));
-                }
+            }
+            if !names.is_empty() {
+                names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+                out.insert(h.clone(), names.into_iter().cloned().collect());
             }
         }
         Ok(out)

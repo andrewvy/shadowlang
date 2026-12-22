@@ -1,0 +1,226 @@
+//! What a review is given to read: every name in its author's order, code folded and marked,
+//! a few names at a time, what changed since a revision, and what lies between two versions.
+
+use serde_json::{Value, json};
+use shadow_codebase::{Codebase, EditRequest, LibChange};
+use shadow_core::ast::LibDef;
+use shadow_deploy::compare::{Comparison, Entry, Outline, Wrote, between};
+use shadow_deploy::requests::{self, Opening};
+use shadow_store::MemoryStore;
+use std::sync::Arc;
+
+async fn fresh() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    cb
+}
+
+async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str) {
+    let req = EditRequest { source: Some(src.into()), author: "human:ada".into(), intent: intent.into(), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap();
+}
+
+/// Open request 1, bringing `next` into main.
+async fn open(cb: &mut Codebase) {
+    let o = Opening { source: "next".into(), target: "main".into(), title: "Next".into(), description: String::new() };
+    requests::open(cb, &o, "human:ada", None).await.unwrap();
+}
+
+async fn outline(cb: &mut Codebase, since: Option<usize>, room: usize) -> Outline {
+    requests::outline(cb, None, 1, since, room).await.unwrap().1
+}
+
+fn names(o: &Outline) -> Vec<&str> {
+    o.names.iter().map(|n| n.name.as_str()).collect()
+}
+
+fn entry<'a>(o: &'a Outline, name: &str) -> &'a Entry {
+    o.names.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name} in {:?}", names(o)))
+}
+
+const BASE: &str = "fn price(): Int { 5 }\nfn count(): Int { 2 }\nfn total(): Int { price() * count() }\ntest totalIsTen { total() == 10 }\n";
+
+#[tokio::test]
+async fn names_come_in_the_order_their_author_wrote_them_and_followers_apart() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn zebra(): Int { 1 }\nfn price(): Int { 5 + 0 }\nfn apple(): Int { zebra() }\n", "Three").await;
+    edit(&mut cb, "next", "fn count(): Int { 1 + 1 }", "And count").await;
+    open(&mut cb).await;
+    let o = outline(&mut cb, None, 1000).await;
+    assert_eq!(names(&o), ["zebra", "price", "apple", "count"]);
+    // Nobody edited these; what they call moved.
+    assert_eq!(o.follows, ["total", "totalIsTen"]);
+    let price = entry(&o, "price");
+    assert_eq!((price.kind.as_str(), price.added, price.removed, price.rows, price.tests), ("fn", 1, 1, 4, Some(1)));
+    assert_eq!((entry(&o, "zebra").before.is_none(), entry(&o, "zebra").tests), (true, Some(0)));
+    // A small request has all its code; a large one, the first names' only.
+    assert!(o.names.iter().all(|n| n.code.is_some()));
+    let o = outline(&mut cb, None, 6).await;
+    assert_eq!(o.names.iter().map(|n| n.code.is_some()).collect::<Vec<_>>(), [true, false, true, false], "zebra and apple take 3 rows, price and count 4");
+    assert_eq!(names(&o).len(), 4);
+    // The rest, a few at a time; a name it doesn't change is left out. Asked for, a name says which tests reach it.
+    let rest = requests::entries(&mut cb, None, 1, None, &["count", "price", "nope"]).await.unwrap();
+    assert_eq!(rest.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["count", "price"]);
+    assert!(rest.iter().all(|n| n.code.is_some() && n.tested_by == ["totalIsTen"]), "{rest:?}");
+    // Someone who follows a link to a follower sees it too.
+    let total = requests::entries(&mut cb, None, 1, None, &["total"]).await.unwrap();
+    assert_eq!((total[0].added, total[0].removed), (0, 0));
+}
+
+#[tokio::test]
+async fn code_is_numbered_folded_and_marked() {
+    let mut cb = fresh().await;
+    let body = |label: &str| {
+        let lets: String = (1..=12).map(|i| format!("  let v{i} = {i} * 2;\n")).collect();
+        format!(
+            "fn rate(): Int {{ 3 }}\nfn sum(on: Bool): Text / {{Log}} {{\n{lets}  Log.info(\"{label}\");\n  if on {{ Int.toText(v1 + v12 + rate()) }} else {{ \"none\" }}\n}}\n"
+        )
+    };
+    edit(&mut cb, "main", &body("summing now"), "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", &body("adding now"), "Say it better").await;
+    open(&mut cb).await;
+    let o = outline(&mut cb, None, 100).await;
+    assert_eq!(entry(&o, "sum").rows, 12, "11 lines and a fold");
+    let v = json!(entry(&o, "sum").code);
+    let runs = v.as_array().unwrap();
+    assert_eq!(
+        runs.iter().map(|r| (r["folded"] == true, r["lines"].as_array().unwrap().len(), r["more"].as_u64().unwrap())).collect::<Vec<_>>(),
+        [(true, 10, 0), (false, 11, 0)]
+    );
+    let lines: Vec<&Value> = runs.iter().flat_map(|r| r["lines"].as_array().unwrap()).collect();
+    let find = |op: &str, text: &str| -> &Value {
+        lines
+            .iter()
+            .find(|l| l["op"] == op && l["s"].as_array().unwrap().iter().any(|p| p["t"].as_str().unwrap().contains(text)))
+            .unwrap_or_else(|| panic!("no {op}{text} in {v}"))
+    };
+    // Numbered on each side.
+    let (was, is) = (find("-", "summing"), find("+", "adding"));
+    assert_eq!((was["a"].as_u64(), was["b"].as_u64(), is["a"].as_u64(), is["b"].as_u64()), (Some(14), None, None, Some(14)));
+    // What each piece is, and which words changed.
+    let pieces = |l: &Value| {
+        l["s"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["t"].as_str().unwrap().to_string(), p["c"].as_str().unwrap_or("").to_string(), p["x"] == true))
+            .collect::<Vec<_>>()
+    };
+    let p = pieces(is);
+    let has = |t: &str, c: &str, x: bool| p.contains(&(t.to_string(), c.to_string(), x));
+    assert!(has("Log.info", "b", false) && has("adding", "s", true) && has(" now\"", "s", false), "{p:?}");
+    let p: Vec<_> = lines.iter().filter(|l| l["op"] == " ").flat_map(|l| pieces(l)).collect();
+    let has = |t: &str, c: &str| p.contains(&(t.to_string(), c.to_string(), false));
+    assert!(has("if", "k") && has("else", "k") && has("rate", "n") && has("Int.toText", "b") && has("\"none\"", "s"), "{p:?}");
+    // Joined again, the pieces are the line.
+    assert_eq!(pieces(is).iter().map(|p| p.0.as_str()).collect::<String>(), "  Log.info(\"adding now\");");
+}
+
+#[tokio::test]
+async fn the_same_edit_in_many_places_is_said_to_be_the_same() {
+    let mut cb = fresh().await;
+    let each = |of: &str| {
+        let fns: String = ["a", "b", "c"].iter().map(|n| format!("fn use.{n}(x: Int): Int {{ {of}(x) + {} }}\n", n.len() + x_of(n))).collect();
+        format!("fn old(x: Int): Int {{ x }}\nfn new(x: Int): Int {{ x + 1 }}\n{fns}fn other(x: Int): Int {{ x }}\n")
+    };
+    fn x_of(n: &str) -> usize {
+        n.as_bytes()[0] as usize
+    }
+    edit(&mut cb, "main", &each("old"), "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", &each("new").replace("other(x: Int): Int { x }", "other(x: Int): Int { x * 3 }"), "Use new").await;
+    open(&mut cb).await;
+    let o = outline(&mut cb, None, 100).await;
+    let like = |n: &str| entry(&o, n).like.clone();
+    assert!(like("use.a").is_some() && like("use.a") == like("use.b") && like("use.b") == like("use.c"), "{:?}", names(&o));
+    assert_eq!(like("other"), None);
+}
+
+#[tokio::test]
+async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_stays_seen() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn price(): Int { 6 }\nfn count(): Int { 3 }\nfn total(): Int { price() * count() + 1 }\ntest totalIsTen { total() == 19 }", "More")
+        .await;
+    open(&mut cb).await;
+    let first = outline(&mut cb, None, 100).await;
+    edit(&mut cb, "next", "fn count(): Int { 4 }\ntest totalIsTen { total() == 25 }", "Even more").await;
+    requests::revise(&mut cb, 1, "human:ada").await.unwrap();
+    let now = outline(&mut cb, None, 100).await;
+    assert_eq!(names(&now), ["price", "count", "total", "totalIsTen"]);
+    // `total` has another hash by now (it calls count), and still reads the same.
+    let (was, is) = (entry(&first, "total"), entry(&now, "total"));
+    assert!(was.after != is.after && was.seen == is.seen);
+    assert_ne!(entry(&first, "count").seen, entry(&now, "count").seen);
+    let since = outline(&mut cb, Some(1), 100).await;
+    assert_eq!((names(&since), since.follows.clone()), (vec!["count", "totalIsTen"], vec!["total".to_string()]));
+    let code = json!(entry(&since, "count").code);
+    let was: Vec<&Value> = code[0]["lines"].as_array().unwrap().iter().filter(|l| l["op"] == "-").collect();
+    assert!(was.len() == 1 && was[0]["s"].to_string().contains('3'), "{code}");
+    assert!(requests::outline(&mut cb, None, 1, Some(3), 0).await.is_err(), "there is no revision 3");
+    // Merged, there is nothing left to compare a revision with.
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    assert_eq!(names(&outline(&mut cb, None, 100).await), ["price", "count", "total", "totalIsTen"]);
+    assert!(requests::outline(&mut cb, None, 1, Some(1), 0).await.is_err());
+}
+
+#[tokio::test]
+async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", "fn zebra(): Int { 1 }\nfn price(): Int { 5 + 0 }\n", "On a branch").await;
+    open(&mut cb).await;
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    // A library brings many names; it is one line of a review.
+    let f = cb.get_ns(&served).await.unwrap()["price"].clone();
+    let pin = |version: &str| LibDef {
+        name: "acme/geo".into(),
+        version: version.into(),
+        release: String::new(),
+        exports: [("area".to_string(), f.clone()), ("side".to_string(), f.clone())].into(),
+        allow: vec![],
+        publisher: String::new(),
+        human: false,
+        require_human: false,
+        sealed: None,
+        source: None,
+    };
+    let def = cb.put_lib(pin("1.0.0"));
+    let libs = vec![LibChange { alias: "geo".into(), def: Some(def) }];
+    cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Pin geo".into(), libs, ..Default::default() }).await.unwrap();
+    let offered = cb.ns_hash_of("main").await.unwrap();
+
+    let compare = async |cb: &mut Codebase, from: Option<&str>, to: &str| {
+        let patches = between(cb, from, to).await;
+        let mut wrote = vec![];
+        for (id, p) in patches.iter().flatten() {
+            wrote.push(Wrote::patch(cb, id, p).await);
+        }
+        let before = match from {
+            Some(f) => cb.get_ns(f).await.unwrap(),
+            None => Default::default(),
+        };
+        let after = cb.get_ns(to).await.unwrap();
+        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100).await;
+        (patches.map(|ps| ps.iter().map(|(_, p)| p.intent.clone()).collect::<Vec<_>>()), o)
+    };
+    let (intents, o) = compare(&mut cb, Some(&served), &offered).await;
+    assert_eq!(intents.unwrap().len(), 2, "the merge and the library");
+    // In the order the branch wrote them, though a merge brought them.
+    assert_eq!(names(&o), ["zebra", "price", "geo"]);
+    assert_eq!(entry(&o, "geo").kind, "lib");
+    assert_eq!(o.follows, ["total", "totalIsTen"]);
+    // The first version an environment is offered: everything is new.
+    let (_, o) = compare(&mut cb, None, &served).await;
+    assert_eq!((names(&o).len(), o.follows.len()), (4, 0));
+    // Backwards, no patch leads there: the names that read differently, and the ones that follow.
+    let (intents, o) = compare(&mut cb, Some(&offered), &served).await;
+    assert_eq!(intents, None);
+    assert_eq!((names(&o), o.follows.clone()), (vec!["geo", "price", "zebra"], vec!["total".to_string(), "totalIsTen".to_string()]));
+}

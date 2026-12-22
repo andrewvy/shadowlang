@@ -1,6 +1,19 @@
-//! Merge requests below a store: `GET /v1/requests[?state=open|merged|closed][&approvals=1]`,
-//! `GET /v1/requests/<n>` (what the request's page shows), `POST /v1/requests` (open one) and
-//! `POST /v1/requests/<n>/<comment|looks-good|revise|close|reopen|merge>`.
+//! Merge requests below a store, and what lies between two versions of its code.
+//!
+//! | Endpoint | Answer |
+//! | --- | --- |
+//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
+//! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. |
+//! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
+//! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
+//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
+//! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names}` |
+//! | `POST /v1/requests` | opens one |
+//! | `POST /v1/requests/<n>/<comment\|looks-good\|revise\|close\|reopen\|merge>` | |
+//!
+//! `since=<revision>`, on an outline and its names, compares with what that revision of the
+//! request would have given instead of with the target: what changed since someone read it.
 //!
 //! Reading needs read scope; the rest needs write or admin. A request's `author` is the
 //! token's principal and `responsible` the person answerable for it, whatever the body says.
@@ -9,15 +22,14 @@
 //!
 //! A merge into a branch the trust log gives a rule needs the approvals that rule asks for
 //! (`mergeapprovals/<n>/..`, written through the store API, which checks each signature, or
-//! by the store's approval page). `?approvals=1` adds, for each open request, where its
-//! target's rule stands (`approval`), so a list can show who is waiting on whom. Reading one
-//! open request runs its checks on the result of merging it now (`checks`: typecheck and the
-//! tests, through the test cache).
+//! by the store's approval page).
 
 use crate::service::{Body, ProjectService, TokenRecord, json_res};
 use hyper::Response;
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
+use shadow_deploy::compare::{Comparison, Outline, Wrote, between};
+use shadow_deploy::env::Environments;
 use shadow_deploy::requests::{self, Opening};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -33,6 +45,9 @@ fn err(code: &str, m: impl Into<String>) -> Fail {
 const DEADLINE: Duration = Duration::from_secs(30);
 /// The most time a request's tests may take when its page is read.
 const CHECKS_BUDGET_MS: i64 = 10_000;
+/// Lines of code an outline carries at most, and names read at once.
+const MAX_ROOM: usize = 5_000;
+const MAX_AT_ONCE: usize = 100;
 /// Longest body accepted.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -48,7 +63,127 @@ fn text(b: &Value, k: &str) -> String {
     b.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// Answer a `/v1/requests` call; None if `p` isn't one.
+/// A number in the query, when it is there.
+fn count(query: &HashMap<String, String>, k: &str) -> R<Option<usize>> {
+    match query.get(k).filter(|v| !v.is_empty()) {
+        Some(v) => v.parse().map(Some).map_err(|_| err("usage", format!("{k} is a number"))),
+        None => Ok(None),
+    }
+}
+
+/// The names in `of`, separated by commas.
+fn names_of(query: &HashMap<String, String>) -> R<Vec<&str>> {
+    let names: Vec<&str> = query.get("of").map(|v| v.split(',').filter(|n| !n.is_empty()).collect()).unwrap_or_default();
+    match names.len() {
+        0 => Err(err("usage", "of=<name>,<name>.. says which names")),
+        n if n > MAX_AT_ONCE => Err(err("usage", format!("at most {MAX_AT_ONCE} names at once"))),
+        _ => Ok(names),
+    }
+}
+
+/// Who made a change, and why: not what it moved, which the names beside it say.
+fn change_json(id: &str, author: &str, intent: &str, time: &str) -> Value {
+    json!({ "id": id, "author": author, "intent": intent, "time": time })
+}
+
+fn outline_json(mut v: Value, o: Outline, changes: Vec<Value>) -> Value {
+    v["changes"] = json!(changes);
+    v["names"] = json!(o.names);
+    v["follows"] = json!(o.follows);
+    v["moreNames"] = json!(o.more_names);
+    v
+}
+
+/// Answer `GET /v1/requests..`: `parts` is the path after it.
+async fn read(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
+    let trust = envs.trust().await?;
+    let trust = trust.as_deref();
+    let since = count(query, "since")?;
+    match parts {
+        [] => {
+            let state = query.get("state").map(String::as_str).filter(|s| *s != "all");
+            let list = requests::list(envs.cb.store.as_ref(), state).await?;
+            let with = query.get("approvals").is_some_and(|v| v == "1");
+            let mut out = vec![];
+            for r in list {
+                let mut v = json!(r);
+                if with && r.state == "open" && trust.is_some_and(|t| t.branch_rule(&r.target).is_some()) {
+                    let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
+                    if let Ok(p) = envs.cb.preview(&r.target, &heads).await {
+                        let given = requests::approvals(envs.cb.store.as_ref(), r.n).await?;
+                        if let Some(a) = requests::approval_state(trust, &r, &p.changes, &given, shadow_deploy::util::now_ms()) {
+                            v["approval"] = json!(a);
+                        }
+                    }
+                }
+                out.push(v);
+            }
+            Ok(json!({ "requests": out }))
+        }
+        [n] => match count(query, "outline")? {
+            Some(room) => {
+                let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM)).await?;
+                v.checks = requests::kept_checks(envs, &v).await?;
+                let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time)).collect();
+                Ok(outline_json(json!(v), o, changes))
+            }
+            None => {
+                let mut v = requests::view(&mut envs.cb, trust, number(n)?).await?;
+                v.checks = checks(envs, &v).await?;
+                Ok(json!(v))
+            }
+        },
+        [n, "names"] => Ok(json!({ "names": requests::entries(&mut envs.cb, trust, number(n)?, since, &names_of(query)?).await? })),
+        [n, "checks"] => {
+            let (v, _) = requests::outline(&mut envs.cb, trust, number(n)?, None, 0).await?;
+            Ok(json!({ "checks": checks(envs, &v).await? }))
+        }
+        _ => Err(err("missing", format!("no such endpoint {p}"))),
+    }
+}
+
+/// Checks on what a merge would give, within a budget: a slow test fails as out of time.
+async fn checks(envs: &mut Environments, v: &requests::View) -> R<Option<requests::Checks>> {
+    envs.set_test_budget(Some(CHECKS_BUDGET_MS));
+    let checks = requests::checks(envs, v).await;
+    envs.set_test_budget(None);
+    checks
+}
+
+/// Answer `GET /v1/compare..`.
+async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
+    let cb = &mut envs.cb;
+    let from = query.get("from").map(String::as_str).filter(|v| !v.is_empty());
+    let Some(to) = query.get("to").map(String::as_str).filter(|v| !v.is_empty()) else {
+        return Err(err("usage", "compare needs ?to=<version>, and ?from=<version> unless everything is new"));
+    };
+    let before = match from {
+        Some(f) => cb.get_ns(f).await?,
+        None => Default::default(),
+    };
+    let after = cb.get_ns(to).await?;
+    let patches = between(cb, from, to).await.unwrap_or_default();
+    let mut wrote = vec![];
+    for (id, p) in &patches {
+        wrote.push(Wrote::patch(cb, id, p).await);
+    }
+    let diff = Comparison::new(cb, before, after, &wrote).await;
+    match parts {
+        [] => {
+            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM)).await;
+            let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time)).collect();
+            Ok(outline_json(json!({}), o, changes))
+        }
+        ["names"] => Ok(json!({ "names": diff.entries(cb, &names_of(query)?).await })),
+        _ => Err(err("missing", format!("no such endpoint {p}"))),
+    }
+}
+
+fn number(s: &str) -> R<u64> {
+    requests::number_of_key(&format!("requests/{s}")).ok_or_else(|| err("missing", format!("no request {s}")))
+}
+
+/// Answer a `/v1/requests` or `/v1/compare` call; None if `p` isn't one.
 pub(crate) async fn handle(
     svc: &ProjectService,
     tok: &TokenRecord,
@@ -57,9 +192,13 @@ pub(crate) async fn handle(
     query: &HashMap<String, String>,
     body: &str,
 ) -> R<Option<Response<Body>>> {
-    let Some(rest) = p.strip_prefix("/v1/requests") else { return Ok(None) };
+    let rest = |root: &str| p.strip_prefix(root).filter(|r| r.is_empty() || r.starts_with('/'));
+    let (rest, comparing) = match (rest("/v1/requests"), rest("/v1/compare")) {
+        (Some(r), _) => (r, false),
+        (None, Some(r)) if method == "GET" => (r, true),
+        _ => return Ok(None),
+    };
     let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-    let number = |s: &str| requests::number_of_key(&format!("requests/{s}")).ok_or_else(|| err("missing", format!("no request {s}")));
     if method == "GET" {
         if !may_read(tok) {
             return Err(err("guard", format!("token {} may not read requests", tok.principal)));
@@ -70,39 +209,7 @@ pub(crate) async fn handle(
                 *slot = Some(svc.code_reader()?);
             }
             let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
-            let trust = envs.trust().await?;
-            match parts.as_slice() {
-                [] => {
-                    let state = query.get("state").map(String::as_str).filter(|s| *s != "all");
-                    let list = requests::list(envs.cb.store.as_ref(), state).await?;
-                    let with = query.get("approvals").is_some_and(|v| v == "1");
-                    let mut out = vec![];
-                    for r in list {
-                        let mut v = json!(r);
-                        if with && r.state == "open" && trust.as_ref().is_some_and(|t| t.branch_rule(&r.target).is_some()) {
-                            let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-                            if let Ok(p) = envs.cb.preview(&r.target, &heads).await {
-                                let given = requests::approvals(envs.cb.store.as_ref(), r.n).await?;
-                                if let Some(a) = requests::approval_state(trust.as_deref(), &r, &p.changes, &given, shadow_deploy::util::now_ms()) {
-                                    v["approval"] = json!(a);
-                                }
-                            }
-                        }
-                        out.push(v);
-                    }
-                    Ok(json!({ "requests": out }))
-                }
-                [n] => {
-                    let mut v = requests::view(&mut envs.cb, trust.as_deref(), number(n)?).await?;
-                    // Checks on the result, within a budget: a slow test fails as out of time.
-                    envs.set_test_budget(Some(CHECKS_BUDGET_MS));
-                    let checks = requests::checks(envs, &v).await;
-                    envs.set_test_budget(None);
-                    v.checks = checks?;
-                    Ok(serde_json::to_value(v).expect("view json"))
-                }
-                _ => Err(err("missing", format!("no such endpoint {p}"))),
-            }
+            if comparing { compare(envs, p, &parts, query).await } else { read(envs, p, &parts, query).await }
         };
         return match tokio::time::timeout(DEADLINE, work).await {
             Ok(v) => Ok(Some(json_res(200, &v?))),
@@ -110,7 +217,7 @@ pub(crate) async fn handle(
                 if let Ok(mut slot) = svc.code.try_lock() {
                     *slot = None;
                 }
-                Err(err("unavailable", format!("reading the request took longer than {} seconds", DEADLINE.as_secs())))
+                Err(err("unavailable", format!("reading it took longer than {} seconds", DEADLINE.as_secs())))
             }
         };
     }

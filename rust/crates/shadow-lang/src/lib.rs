@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod labels;
 pub mod lexer;
 pub mod lint;
+pub mod mark;
 pub mod parser;
 pub mod print;
 pub mod regions;

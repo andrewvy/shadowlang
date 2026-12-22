@@ -1,0 +1,573 @@
+//! What changed between two versions of a codebase, name by name, as someone reviewing it reads
+//! it: a merge request, a promotion, any two versions.
+//!
+//! A `Comparison` says which names changed without reading any source: the ones the changes
+//! wrote, in the order their authors wrote them, and the ones that only follow (nobody edited
+//! them; what they call moved). `read` gives names with their diffs. An `outline` lists every
+//! written name with what to know about it, and carries the code of the first ones only, so a
+//! review of hundreds of names opens at once and shows the rest a few at a time (`entries`).
+
+use crate::diff::{Line, line_diff};
+use serde::Serialize;
+use serde_json::json;
+use shadow_codebase::{Change, Codebase, Kind, Move, NsMap, PatchObj};
+use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
+use std::collections::{HashMap, HashSet};
+
+/// Names an outline lists at most.
+pub const MAX_OUTLINE: usize = 2_000;
+/// Kept lines shown around a change; a longer stretch of kept lines folds away.
+const CONTEXT: usize = 3;
+/// A folded stretch says how long it is; one longer than this leaves its lines out.
+const MAX_FOLD: usize = 300;
+/// Lines of one definition shown at most.
+const MAX_SHOWN: usize = 1_500;
+/// Tests named for one definition at most.
+const MAX_TESTS: usize = 50;
+/// Names that share an edit are said to when there are at least this many.
+const ALIKE: usize = 3;
+/// Patches read at most to find what lies between two versions.
+const MAX_PATCHES: usize = 300;
+
+/// One name that differs between the two versions, with its whole source.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NameChange {
+    pub name: String,
+    /// The name it had, when it was only renamed (same hash under a new name).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// What it is: "fn", "test", "type", "table" or "lib" (of what it was, once removed).
+    pub kind: String,
+    /// A test, or a definition kept for tests (`for_tests`): shown apart from the code.
+    pub for_tests: bool,
+    /// Moved to follow what a change moved (a caller), not written by a change, or written
+    /// again with the same source: it reads the same and only uses new versions.
+    pub derived: bool,
+    /// The changes that wrote it.
+    pub by: Vec<String>,
+    /// The definition's source, line by line.
+    pub lines: Vec<Line>,
+    /// Its type before and after, as a diff, when a function's type changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sig: Vec<Line>,
+    /// Effects its type allows now that it didn't (all of them for a new function), and
+    /// effects it no longer allows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_removed: Vec<String>,
+    /// The tests that reach it in the later version, by name (empty for tests, types and what is removed).
+    pub tested_by: Vec<String>,
+}
+
+/// One change to a comparison: its id, and the names it wrote and renamed, in order.
+#[derive(Debug, Clone, Default)]
+pub struct Wrote {
+    pub id: String,
+    pub names: Vec<String>,
+    pub renames: Vec<(String, String)>,
+}
+
+impl Wrote {
+    pub fn change(c: &Change) -> Wrote {
+        let renames = c.moves.iter().filter_map(|m| match m {
+            Move::Rename { from, to, .. } => Some((from.clone(), to.clone())),
+            _ => None,
+        });
+        Wrote { id: c.id.clone(), names: c.touches().into_keys().collect(), renames: renames.collect() }
+    }
+
+    /// A patch: the changes it brought in, when it merged some, else its own ops. What it only
+    /// moved to follow them is left out.
+    pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Wrote {
+        let mut w = Wrote { id: id.into(), ..Default::default() };
+        let mut moves: Vec<Move> = vec![];
+        for c in p.set.iter().flat_map(|s| &s.added) {
+            if let Ok(c) = cb.get_change(c).await {
+                moves.extend(c.moves);
+            }
+        }
+        if moves.is_empty() {
+            moves = p.ops.iter().filter_map(Move::from_op).collect();
+        }
+        for m in &moves {
+            w.names.extend(m.names().into_iter().map(str::to_string));
+            if let Move::Rename { from, to, .. } = m {
+                w.renames.push((from.clone(), to.clone()));
+            }
+        }
+        w
+    }
+}
+
+/// The patches that lead from one version to a later one, oldest first, each with its hash:
+/// found on the first branch that holds both (`main` before the others). None when no branch
+/// within reach does. From nothing, they are every patch before it that is within reach.
+pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, PatchObj)>> {
+    let mut branches = cb.branches().await.unwrap_or_default();
+    branches.sort_by_key(|b| b != "main");
+    let mut left = MAX_PATCHES;
+    for b in branches {
+        let mut at = cb.get_branch(&b).await.ok().flatten().and_then(|(ptr, _)| ptr.head);
+        let mut found: Vec<(String, PatchObj)> = vec![];
+        while left > 0 {
+            left -= 1;
+            let Some(h) = at else { break };
+            let Ok(p) = cb.get_patch(&h).await else { break };
+            at = p.parent.clone();
+            if found.is_empty() && p.result != to {
+                continue;
+            }
+            let reached = from == Some(p.base.as_str());
+            found.push((h, p));
+            if reached {
+                found.reverse();
+                return Some(found);
+            }
+        }
+        if from.is_none() && !found.is_empty() {
+            found.reverse();
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Two versions, and which names differ between them.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    before: NsMap,
+    after: NsMap,
+    /// Names the changes wrote, in the order their authors wrote them.
+    pub written: Vec<String>,
+    /// Names no change wrote: what they call moved. By name.
+    pub follows: Vec<String>,
+    /// The name before, for a name that had another one.
+    renamed: HashMap<String, String>,
+    by: HashMap<String, Vec<String>>,
+}
+
+impl Comparison {
+    /// Compare two versions. `wrote` holds the changes between them, oldest first; with none
+    /// known, every name that differs counts as written (`read` still tells the ones that only
+    /// follow, by their source).
+    pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Comparison {
+        let _ = cb.load_ns(&before).await;
+        let _ = cb.load_ns(&after).await;
+        let mut by: HashMap<String, Vec<String>> = HashMap::new();
+        let mut order: HashMap<&String, usize> = HashMap::new();
+        for w in wrote {
+            for n in &w.names {
+                let at = order.len();
+                order.entry(n).or_insert(at);
+                by.entry(n.clone()).or_default().push(w.id.clone());
+            }
+        }
+        // Code that only calls things by other names now keeps its hash: its text changed all the same.
+        let mut calls_by_name: HashSet<String> = HashSet::new();
+        for (n, h) in after.iter().filter(|(n, h)| by.contains_key(*n) && before.get(*n) == Some(h)) {
+            if before.written().get(n) != after.written().get(n)
+                && cb.preload([h]).await.is_ok()
+                && source_of(cb, &before, n).await != source_of(cb, &after, n).await
+            {
+                calls_by_name.insert(n.clone());
+            }
+        }
+        let libs = [cb.naming(&before), cb.naming(&after)];
+        let mut names: Vec<&String> = before
+            .keys()
+            .chain(after.keys())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .filter(|n| before.get(*n) != after.get(*n) || calls_by_name.contains(*n))
+            // A pinned library is one name (its alias): what it brings along changed with it.
+            .filter(|n| !n.contains('.') || !libs.iter().any(|l| l.is_library(n)))
+            .collect();
+        names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+        let renamed = renames(&before, &after, &names, wrote);
+        let old_names: HashSet<&String> = renamed.values().collect();
+        // A name that came or went was written by someone, whether or not a change says so.
+        let kept = |n: &String| before.contains_key(n) && after.contains_key(n);
+        let (mut written, follows): (Vec<&String>, Vec<&String>) =
+            names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| wrote.is_empty() || by.contains_key(*n) || !kept(n));
+        written.sort_by_key(|n| order.get(*n).copied().unwrap_or(usize::MAX));
+        let (written, follows) = (written.into_iter().cloned().collect(), follows.into_iter().cloned().collect());
+        Comparison { before, after, written, follows, renamed, by }
+    }
+
+    /// Does this name differ between the two versions?
+    pub fn has(&self, name: &str) -> bool {
+        self.written.iter().chain(&self.follows).any(|n| n == name)
+    }
+
+    /// These names with their sources compared, and which tests reach each.
+    pub async fn read<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) -> Vec<NameChange> {
+        let (before, after) = (&self.before, &self.after);
+        // Functions only: a type is reached through them.
+        let targets: HashSet<String> =
+            names.iter().filter_map(|n| after.get(n.as_ref())).filter(|h| matches!(cb.kind_of(h), Some(Kind::Fn | Kind::Impl) | None)).cloned().collect();
+        let reaching = cb.tests_reaching(after, &targets).await.unwrap_or_default();
+        let mut out = vec![];
+        for name in names.iter().map(|n| n.as_ref().to_string()) {
+            let from = self.renamed.get(&name).cloned();
+            let old_name = from.as_ref().unwrap_or(&name);
+            let (b, a) = (before.get(old_name).cloned(), after.get(&name).cloned());
+            let old = if b.is_some() { source_of(cb, before, old_name).await } else { String::new() };
+            let new = if a.is_some() { source_of(cb, after, &name).await } else { String::new() };
+            let kind = kind_name(a.as_deref().or(b.as_deref()).and_then(|h| cb.kind_of(h)));
+            let was = if b.is_some() { cb.term_facts(before, old_name).await.ok().flatten() } else { None };
+            let is = if a.is_some() { cb.term_facts(after, &name).await.ok().flatten() } else { None };
+            // Its type, when it changed (both versions are functions).
+            let sig = match (&was, &is) {
+                (Some((x, _)), Some((y, _))) if x != y => line_diff(x, y),
+                _ => vec![],
+            };
+            let effs = |f: &Option<(String, Vec<String>)>| f.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+            let (ew, ei) = (effs(&was), effs(&is));
+            let lines = line_diff(&old, &new);
+            let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && lines.iter().all(|l| l.op == " ");
+            let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
+            let by = self.by.get(&name).cloned().unwrap_or_default();
+            out.push(NameChange {
+                renamed_from: from,
+                kind: kind.into(),
+                for_tests: for_tests(&name, kind),
+                before: b,
+                after: a,
+                derived: same || self.follows.contains(&name),
+                by,
+                lines,
+                sig,
+                effects_added: ei.iter().filter(|e| !ew.contains(e)).cloned().collect(),
+                effects_removed: ew.iter().filter(|e| !ei.contains(e)).cloned().collect(),
+                tested_by,
+                name,
+            });
+        }
+        out
+    }
+
+    /// Every name the changes wrote, in their order, with what to know about each. They carry
+    /// their code as long as it fits in `room` rows; one too long for what is left goes without.
+    pub async fn outline(&self, cb: &mut Codebase, room: usize) -> Outline {
+        let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
+        let (same, changed): (Vec<NameChange>, Vec<NameChange>) = self.read(cb, some).await.into_iter().partition(|n| n.derived);
+        let mut follows: Vec<String> = self.follows.iter().cloned().chain(same.into_iter().map(|n| n.name)).collect();
+        follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+        let edits: Vec<Option<String>> = changed.iter().map(edit_of).collect();
+        let mut count: HashMap<&String, usize> = HashMap::new();
+        for e in edits.iter().flatten() {
+            *count.entry(e).or_default() += 1;
+        }
+        let mut left = room;
+        let mut names = vec![];
+        for (n, e) in changed.iter().zip(&edits) {
+            let mut x = Entry::of(n);
+            x.like = e.clone().filter(|e| count.get(e).is_some_and(|c| *c >= ALIKE));
+            x.tested_by = vec![];
+            if x.rows <= left {
+                left -= x.rows;
+                x.code = Some(self.code(n));
+            }
+            names.push(x);
+        }
+        Outline { names, follows, more_names: self.written.len() - some.len() }
+    }
+
+    /// These names with their code; ones that don't differ are left out.
+    pub async fn entries(&self, cb: &mut Codebase, names: &[&str]) -> Vec<Entry> {
+        let some: Vec<&str> = names.iter().copied().filter(|n| self.has(n)).collect();
+        let read = self.read(cb, &some).await;
+        read.iter().map(|n| Entry { code: Some(self.code(n)), ..Entry::of(n) }).collect()
+    }
+
+    /// A name's lines as shown: numbered, marked, and folded where nothing changed.
+    fn code(&self, n: &NameChange) -> Vec<Stretch> {
+        let side = |keep: &str, ns: &NsMap| {
+            let text: Vec<&str> = n.lines.iter().filter(|l| l.op == " " || l.op == keep).map(|l| l.text.as_str()).collect();
+            let known = |x: &str| if ns.contains_key(x) { Some(Mark::Name) } else { is_builtin(x).then_some(Mark::Builtin) };
+            marked(&text.join("\n"), &known)
+        };
+        stretches(&n.lines, side("-", &self.before), side("+", &self.after))
+    }
+}
+
+/// Every name between two versions, as a review lists them.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outline {
+    /// The names the changes wrote, in the order their authors wrote them.
+    pub names: Vec<Entry>,
+    /// Names that read the same and only use new versions.
+    pub follows: Vec<String>,
+    /// Written names left out past MAX_OUTLINE.
+    pub more_names: usize,
+}
+
+/// One name of an outline: what to know about it, and its code when it was asked for.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub kind: String,
+    pub for_tests: bool,
+    pub by: Vec<String>,
+    /// Lines added and removed, and how many rows its code takes: a line each, and one for each
+    /// stretch folded away. A page can leave room for code it doesn't have yet.
+    pub added: usize,
+    pub removed: usize,
+    pub rows: usize,
+    /// What someone who read this diff has seen: the same as long as both sources read the same.
+    pub seen: String,
+    /// The same on names whose edits are the same (`foo` became `bar` in each), when several are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub like: Option<String>,
+    /// A function whose type changed.
+    pub new_type: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_added: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub effects_removed: Vec<String>,
+    /// How many tests reach it (None: nothing a test could reach by itself, such as a type), and,
+    /// for one name asked for alone, which.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tested_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<Vec<Stretch>>,
+}
+
+impl Entry {
+    fn of(n: &NameChange) -> Entry {
+        let count = |op: &str| n.lines.iter().filter(|l| l.op == op).count();
+        let side = |op: &str| n.lines.iter().filter(|l| l.op == " " || l.op == op).map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let seen = shadow_core::hash_of(&json!([n.before.as_ref().map(|_| side("-")), n.after.as_ref().map(|_| side("+"))]));
+        let code_fn = n.kind == "fn" && !n.for_tests && n.after.is_some();
+        Entry {
+            name: n.name.clone(),
+            renamed_from: n.renamed_from.clone(),
+            before: n.before.clone(),
+            after: n.after.clone(),
+            kind: n.kind.clone(),
+            for_tests: n.for_tests,
+            by: n.by.clone(),
+            added: count("+"),
+            removed: count("-"),
+            rows: rows(&n.lines),
+            seen: digest(&seen),
+            like: None,
+            new_type: !n.sig.is_empty(),
+            effects_added: n.effects_added.clone(),
+            effects_removed: n.effects_removed.clone(),
+            tests: code_fn.then_some(n.tested_by.len()),
+            tested_by: n.tested_by.iter().take(MAX_TESTS).cloned().collect(),
+            code: None,
+        }
+    }
+}
+
+/// A run of lines shown, or folded away because nothing near them changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stretch {
+    pub folded: bool,
+    pub lines: Vec<Shown>,
+    /// Lines left out here (a very long fold, or the end of a very long definition).
+    pub more: usize,
+}
+
+/// A line as shown: `op` " " kept, "-" removed, "+" added; its number before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shown {
+    pub op: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b: Option<usize>,
+    pub s: Vec<Bit>,
+}
+
+/// Some characters of a shown line: what they are (`shadow_lang::mark`), and whether they
+/// changed on a line that rewrites another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Bit {
+    pub t: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c: Option<Mark>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub x: bool,
+}
+
+/// Which lines are near a change.
+fn near(lines: &[Line]) -> Vec<bool> {
+    let mut out = vec![false; lines.len()];
+    for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.op != " ") {
+        for x in &mut out[i.saturating_sub(CONTEXT)..(i + CONTEXT + 1).min(lines.len())] {
+            *x = true;
+        }
+    }
+    out
+}
+
+/// Runs of lines, shown or folded: `(folded, start, end)`. A run too short to be worth folding shows.
+fn runs(lines: &[Line]) -> Vec<(bool, usize, usize)> {
+    let near = near(lines);
+    let mut out: Vec<(bool, usize, usize)> = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let j = (i..lines.len()).find(|j| near[*j] != near[i]).unwrap_or(lines.len());
+        let folded = !near[i] && j - i > CONTEXT;
+        match out.last_mut() {
+            Some(l) if l.0 == folded => l.2 = j,
+            _ => out.push((folded, i, j)),
+        }
+        i = j;
+    }
+    out
+}
+
+/// Rows a definition's code takes: its shown lines, up to MAX_SHOWN, and one for each fold.
+fn rows(lines: &[Line]) -> usize {
+    let runs = runs(lines);
+    let folds = runs.iter().filter(|r| r.0).count();
+    let shown: usize = runs.iter().filter(|r| !r.0).map(|r| r.2 - r.1).sum();
+    folds + if shown > MAX_SHOWN { MAX_SHOWN + 1 } else { shown }
+}
+
+fn stretches(lines: &[Line], old: Vec<Vec<Piece>>, new: Vec<Vec<Piece>>) -> Vec<Stretch> {
+    let (mut a, mut b) = (0, 0);
+    let mut all = Vec::with_capacity(lines.len());
+    for l in lines {
+        let (was, is) = (l.op != "+", l.op != "-");
+        a += was as usize;
+        b += is as usize;
+        let pieces = if is { new.get(b - 1) } else { old.get(a - 1) };
+        all.push(Shown { op: l.op.clone(), a: was.then_some(a), b: is.then_some(b), s: bits(pieces.map(Vec::as_slice).unwrap_or_default(), l) });
+    }
+    let mut room = MAX_SHOWN;
+    let mut out = vec![];
+    for (folded, i, j) in runs(lines) {
+        let keep = if folded { if j - i > MAX_FOLD { 0 } else { j - i } } else { (j - i).min(room) };
+        if !folded {
+            room -= keep;
+        }
+        out.push(Stretch { folded, lines: all[i..i + keep].to_vec(), more: j - i - keep });
+    }
+    out
+}
+
+/// A line's marked pieces cut again at the edges of what changed on it, so both show.
+fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
+    if pieces.iter().map(|p| p.t.len()).sum::<usize>() != l.text.len() {
+        return vec![Bit { t: l.text.clone(), c: None, x: false }];
+    }
+    // The changed stretches of the line, in bytes.
+    let mut changed: Vec<(usize, usize)> = vec![];
+    let mut at = 0;
+    for p in &l.parts {
+        if p.changed {
+            changed.push((at, at + p.text.len()));
+        }
+        at += p.text.len();
+    }
+    let mut out = vec![];
+    let mut at = 0;
+    for p in pieces {
+        let end = at + p.t.len();
+        let mut from = at;
+        while from < end {
+            let inside = changed.iter().find(|(s, e)| *s <= from && from < *e);
+            let to = match inside {
+                Some((_, e)) => (*e).min(end),
+                None => changed.iter().map(|(s, _)| *s).filter(|s| *s > from).min().unwrap_or(end).min(end),
+            };
+            // Only at a character's edge: the words of a diff and the pieces of a mark both end there.
+            let Some(t) = l.text.get(from..to) else { return vec![Bit { t: l.text.clone(), c: None, x: false }] };
+            out.push(Bit { t: t.into(), c: p.c, x: inside.is_some() });
+            from = to;
+        }
+        at = end;
+    }
+    out
+}
+
+/// The first 16 characters of a hash's body: enough to tell two edits of one review apart.
+fn digest(hash: &str) -> String {
+    let body = shadow_core::hash::split_hash(hash).map_or(hash, |(_, h)| h);
+    body.chars().take(16).collect()
+}
+
+/// What an edit did apart from where: the words removed and added, each once. None for a name
+/// that is new, gone or renamed, and for an edit too big to call the same as another.
+fn edit_of(n: &NameChange) -> Option<String> {
+    if n.before.is_none() || n.after.is_none() || n.renamed_from.is_some() {
+        return None;
+    }
+    let mut words: Vec<(&str, String)> = vec![];
+    for l in n.lines.iter().filter(|l| l.op != " ") {
+        if l.parts.is_empty() {
+            words.push((&l.op, l.text.trim().into()));
+        } else {
+            words.extend(l.parts.iter().filter(|p| p.changed).map(|p| (l.op.as_str(), p.text.trim().to_string())));
+        }
+    }
+    words.sort();
+    words.dedup();
+    (!words.is_empty() && words.len() <= 12).then(|| digest(&shadow_core::hash_of(&json!(words))))
+}
+
+/// A name a change renamed (or that went away while another came with the same hash) shows as
+/// one entry, under its new name. Renames chain: a -> b, then b -> c is a -> c.
+fn renames(before: &NsMap, after: &NsMap, names: &[&String], wrote: &[Wrote]) -> HashMap<String, String> {
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    for (from, to) in wrote.iter().flat_map(|w| &w.renames) {
+        let first = renamed.remove(from).unwrap_or_else(|| from.clone());
+        renamed.insert(to.clone(), first);
+    }
+    renamed.retain(|to, from| !before.contains_key(to) && after.contains_key(to) && before.contains_key(from) && !after.contains_key(from));
+    let taken: HashSet<String> = renamed.values().cloned().collect();
+    let mut gone: HashMap<&String, Vec<&String>> = HashMap::new();
+    for n in names.iter().filter(|n| !after.contains_key(**n) && !taken.contains(**n)) {
+        if let Some(h) = before.get(*n) {
+            gone.entry(h).or_default().push(n);
+        }
+    }
+    for n in names.iter().filter(|n| !before.contains_key(**n)) {
+        if !renamed.contains_key(*n)
+            && let Some(old) = after.get(*n).and_then(|h| gone.get_mut(h)).and_then(|v| (!v.is_empty()).then(|| v.remove(0)))
+        {
+            renamed.insert((*n).clone(), old.clone());
+        }
+    }
+    renamed
+}
+
+/// Name segments that mark a definition kept for tests (`board.fixture.issue`, `tests.seed`).
+const TEST_SEGMENTS: [&str; 7] = ["test", "tests", "testing", "fixture", "fixtures", "mock", "mocks"];
+
+/// Is a definition part of the tests rather than the code: a test, or named under a segment
+/// such as `fixture` or `tests` (a review shows these apart, as tests).
+pub fn for_tests(name: &str, kind: &str) -> bool {
+    kind == "test" || name.split('.').any(|s| TEST_SEGMENTS.iter().any(|t| s.eq_ignore_ascii_case(t)))
+}
+
+fn kind_name(k: Option<Kind>) -> &'static str {
+    match k {
+        Some(Kind::Test) => "test",
+        Some(Kind::Type) => "type",
+        Some(Kind::Table) => "table",
+        Some(Kind::Lib) => "lib",
+        Some(Kind::Fn | Kind::Impl) | None => "fn",
+    }
+}
+
+async fn source_of(cb: &mut Codebase, ns: &NsMap, name: &str) -> String {
+    cb.view(ns, name).await.unwrap_or_default()
+}

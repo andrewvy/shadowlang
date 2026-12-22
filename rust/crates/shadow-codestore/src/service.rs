@@ -627,7 +627,7 @@ impl ProjectService {
             if p.starts_with("/v1/deploy/") && method == "GET" {
                 return crate::deployview::handle(&self.guarded, &self.envs, &tok, p, &query).await;
             }
-            if p == "/v1/requests" || p.starts_with("/v1/requests/") {
+            if ["/v1/requests", "/v1/compare"].iter().any(|r| p == *r || p.starts_with(&format!("{r}/"))) {
                 let body = if method == "POST" { read_body(req).await? } else { String::new() };
                 if let Some(r) = crate::requestview::handle(self, &tok, &method, p, &query, &body).await? {
                     return Ok(r);
