@@ -9,6 +9,9 @@
 //! text or a name with a page, for a page to colour and link. One too long for that has its
 //! `source` all the same.
 //!
+//! `names` lists every name; `tree` (codeview/tree.rs) the modules and one part of the names at a
+//! time, for a page about a project of any size.
+//!
 //! Every answer is JSON. `at` picks the code: a branch (`main`, the default), `env:<name>` (what
 //! that environment serves) or a namespace hash (`sh1_..`). Nothing here writes.
 //!
@@ -41,6 +44,8 @@ use shadow_tools::nav::{Navigator, Query, parse_query};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod tree;
 
 type Fail = Box<ShadowError>;
 type R<T> = std::result::Result<T, Fail>;
@@ -79,7 +84,10 @@ const READER_CAP: usize = 200_000;
 /// Answer `GET /v1/code/<what>`. The caller has checked the token may read.
 pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, query: &HashMap<String, String>) -> R<Response<Body>> {
     let what = p.strip_prefix("/v1/code/").unwrap_or_default().to_string();
-    if !matches!(what.as_str(), "refs" | "names" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "find" | "builtins" | "builtin") {
+    if !matches!(
+        what.as_str(),
+        "refs" | "names" | "tree" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "find" | "builtins" | "builtin"
+    ) {
         return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
     }
     if let Some((k, _)) = query.iter().find(|(k, v)| k.len() > 40 || v.len() > MAX_PARAM) {
@@ -154,7 +162,7 @@ impl Keep {
             return Keep::Never;
         }
         match what {
-            "names" | "doc" | "md" | "llms" | "lib" => Keep::Always,
+            "names" | "tree" | "doc" | "md" | "llms" | "lib" => Keep::Always,
             "def" | "find" => Keep::WithoutEnvs,
             _ => Keep::Never,
         }
@@ -298,6 +306,7 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
             }
             v
         }
+        "tree" => tree::tree(envs, &ns, &map, q, at.release.as_ref().map(|r| r.exports.as_slice())).await?,
         "def" => {
             let mut v = def(envs, tok, &ns, &need_name()?).await?;
             if truthy(q.get("marked")) {

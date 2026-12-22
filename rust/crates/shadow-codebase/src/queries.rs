@@ -274,6 +274,12 @@ impl Codebase {
         self.listed_row(&self.naming(ns).of(self, name), name, hash)
     }
 
+    /// The `ls` rows of some of `ns`'s names, whose definitions are loaded.
+    pub fn ls_of<'a>(&self, ns: &NsMap, names: impl IntoIterator<Item = &'a str>) -> Vec<Listed> {
+        let naming = self.naming(ns);
+        names.into_iter().filter_map(|n| ns.get(n).map(|h| self.listed_row(&naming.of(self, n), n, h))).collect()
+    }
+
     fn listed_row(&self, names: &dyn Names, name: &str, hash: &str) -> Listed {
         let d = self.def(hash);
         let sig = match &*d {

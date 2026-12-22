@@ -1,5 +1,6 @@
 // Runs data/live.js against a stub page and checks that a `live-spy` list marks the link of the
-// part being read, and keeps that link in view where the list has a scrollbar of its own.
+// part being read, and keeps that link in view where the list has a scrollbar of its own. A list of
+// pages shows the link of the page it stands on.
 // Usage: node live_spy.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -20,10 +21,11 @@ const link = (id, i) => ({
 // The second link leads to the same part as the first, and one to a part that isn't there.
 const links = [link("a.b", 0), link("a.b", 1), link("c", 2), link("gone", 2.5), link("e", 3)];
 const list = { querySelectorAll: () => links, querySelector: () => links.find(l => l.attrs["aria-current"]) || null };
+let page = null;
 const g = {
   document: {
     readyState: "complete", documentElement: {}, body: {},
-    addEventListener() {}, querySelectorAll: () => [], querySelector: q => (q === "[live-spy]" ? list : null),
+    addEventListener() {}, querySelectorAll: q => (page && q === "[live-spy] [aria-current=page]" ? [page] : []), querySelector: q => (q === "[live-spy]" ? list : null),
     getElementById: id => parts[id] || null,
   },
   getComputedStyle: () => ({ overflowY: "auto" }), innerHeight: 800,
@@ -42,4 +44,11 @@ assert.deepStrictEqual([to(200), box.scrollTop], [["location", "", "", "", ""], 
 assert.deepStrictEqual([to(400), box.scrollTop], [["", "", "location", "", ""], 90], "the list followed");
 assert.deepStrictEqual(to(1500), ["", "", "", "", "location"]);
 assert.deepStrictEqual([to(-900), box.scrollTop > 0], [["", "", "", "", ""], true], "above the first part, nothing is marked");
+
+// As a page opens whose link is low in the list.
+boxTop = 0;
+frame = null;
+page = links[4];
+new Function(...Object.keys(g), src)(...Object.values(g));
+assert.strictEqual(box.scrollTop, 100, "the list shows this page's link");
 console.log("ok");

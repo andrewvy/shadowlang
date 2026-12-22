@@ -13,14 +13,14 @@ function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObse
 // `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
 const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
-// `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself.
+// `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
 let spying=0;
-function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
-for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElementById(decodeURIComponent(a.hash.slice(1)));if(!t||t===last)continue;last=t;if(t.getBoundingClientRect().top<innerHeight/4)on=a}
-const was=list.querySelector("[aria-current]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");
-let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
+function inView(on){let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
 if(!box||box===document.body)return;const a=on.getBoundingClientRect(),b=box.getBoundingClientRect();
 if(a.top<b.top+40)box.scrollTop-=b.top+40-a.top;else if(a.bottom>b.bottom-40)box.scrollTop+=a.bottom-b.bottom+40}
+function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
+for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElementById(decodeURIComponent(a.hash.slice(1)));if(!t||t===last)continue;last=t;if(t.getBoundingClientRect().top<innerHeight/4)on=a}
+const was=list.querySelector("[aria-current=location]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");inView(on)}
 function spySoon(){spying=spying||requestAnimationFrame(spy)}
 addEventListener("scroll",spySoon,{passive:true});
 function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch);spySoon()}
@@ -179,6 +179,7 @@ for(const name of["click","dblclick","focus","blur","mouseenter","mouseleave","i
 while(el&&el!==root){if(el.nodeType===1){const on=" "+(el.getAttribute("live-on")||"")+" ",i=on.indexOf(" "+name+":");if(i>=0){fire(e,el,name,on.slice(i+name.length+2,on.indexOf(" ",i+1)));return}}if(still.has(name))return;el=el.parentNode}},true);
 connect()}
 const scanApps=()=>document.querySelectorAll("[live-app]").forEach(app);
-if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",()=>{scan();scanApps()});else{scan();scanApps()}
+function begin(){scan();scanApps();document.querySelectorAll("[live-spy] [aria-current=page]").forEach(inView)}
+if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",begin);else begin()
 new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});
 })();
