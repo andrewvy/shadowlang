@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap};
+use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap, Shelf};
 use shadow_core::ast::{Def, ExprKind, LibDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
@@ -375,19 +375,10 @@ pub struct StdRelease {
     pub store: Arc<dyn ObjectStore>,
     /// The source it was built from, for building its docs when something reads them.
     sources: Vec<(String, String)>,
-    docs: tokio::sync::OnceCell<Arc<StdDocs>>,
+    docs: tokio::sync::OnceCell<Arc<Shelf>>,
+    code: tokio::sync::OnceCell<Arc<Shelf>>,
     /// The store objects a codebase needs to pin it (what fetch_release copies).
     objects: tokio::sync::OnceCell<Arc<Vec<(String, String)>>>,
-}
-
-/// std's docs, built from the same source as its code. They are not in the release record
-/// (so std's hash stays what stores pin): the toolchain vouches for them, as for the code.
-pub struct StdDocs {
-    /// The doc map's hash.
-    pub map: String,
-    pub objects: Vec<(String, Value)>,
-    /// The definitions the doc examples were stored as, as (key, stored JSON).
-    pub defs: Vec<(String, String)>,
 }
 
 impl StdRelease {
@@ -400,13 +391,28 @@ impl StdRelease {
         self.objects.get_or_try_init(|| async { objects_of_release(&mut Codebase::new(self.store.clone()), &self.hash).await.map(Arc::new) }).await.cloned()
     }
 
-    /// std's docs, built (and their examples checked) the first time they are asked for.
-    pub async fn docs(&self) -> Result<Arc<StdDocs>> {
+    /// std's code, for every codebase of this process.
+    async fn code(&self) -> Result<Arc<Shelf>> {
+        self.code
+            .get_or_try_init(|| async {
+                let mut shelf = Shelf::default();
+                shelf.put_code(&self.objects().await?)?;
+                Ok(Arc::new(shelf))
+            })
+            .await
+            .cloned()
+    }
+
+    /// std's docs, for every codebase of this process: built (and their examples checked) the
+    /// first time they are asked for, from the same source as its code. They are not in the
+    /// release record (so std's hash stays what stores pin): the toolchain vouches for them, as
+    /// for the code. An earlier std is shown with them too: that one's docs were in the
+    /// toolchain that built it, and most of its code is still the same.
+    async fn docs(&self) -> Result<Arc<Shelf>> {
         self.docs
             .get_or_try_init(|| async {
-                let sources = self.sources.clone();
-                let ns = self.release.ns().to_string();
-                on_big_stack("std-docs", move || build_std_docs(sources, ns)).await.map(Arc::new)
+                let (sources, hash, ns) = (self.sources.clone(), self.hash.clone(), self.release.ns().to_string());
+                on_big_stack("std-docs", move || build_std_docs(sources, hash, ns)).await.map(Arc::new)
             })
             .await
             .cloned()
@@ -432,7 +438,7 @@ async fn on_big_stack<T: Send + 'static, F: std::future::Future<Output = Result<
     rx.await.map_err(|_| lib_error("S0906", "building std stopped part way", &[], &[]))?
 }
 
-async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<StdDocs> {
+async fn build_std_docs(sources: Vec<(String, String)>, hash: String, ns: String) -> Result<Shelf> {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     cb.init().await?;
@@ -453,6 +459,10 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
     let map = cb.docs_ptr("main").await?.map(|(p, _)| p.map).unwrap_or_else(|| cb.put_doc_map(&Default::default()));
     cb.flush().await?;
     let (objects, examples) = cb.doc_objects(&map).await?;
+    let releases: Vec<&str> = std::iter::once(hash.as_str()).chain(KNOWN_STD.iter().map(|(_, h)| *h)).collect();
+    let mut shelf = Shelf::default();
+    shelf.put_docs(&releases, &map, objects)?;
+    // What the examples were stored as, so that a page can show their values.
     let mut defs = vec![];
     for x in closure_of(&mut cb, &examples).await? {
         if x == "Result" || x == "Ordering" || shadow_lang::core::is_builtin_typedef(&x) {
@@ -463,7 +473,8 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
             defs.push((k, o.body));
         }
     }
-    Ok(StdDocs { map, objects, defs })
+    shelf.put_code(&defs)?;
+    Ok(shelf)
 }
 
 /// The releases of std so far say who may look inside an opaque type in the type itself. So a type
@@ -501,7 +512,7 @@ pub async fn build_std(sources: &[(&str, &str)], version: &str) -> Result<Arc<St
     let hash = release.hash();
     store.put_if_absent(&format!("releases/{hash}"), &json!({ "release": release.0 }).to_string()).await.map_err(store_err)?;
     let sources = sources.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect();
-    Ok(Arc::new(StdRelease { hash, release, store, sources, docs: Default::default(), objects: Default::default() }))
+    Ok(Arc::new(StdRelease { hash, release, store, sources, docs: Default::default(), code: Default::default(), objects: Default::default() }))
 }
 
 /// Build the standard library from the source shipped with this toolchain. Hashes are
@@ -612,7 +623,7 @@ pub async fn std_from_cache(dir: &std::path::Path) -> Option<Arc<StdRelease>> {
     }
     let sources = STD_SOURCES.iter().map(|(f, t)| (f.to_string(), t.to_string())).collect();
     let objects = tokio::sync::OnceCell::new_with(Some(Arc::new(items)));
-    Some(Arc::new(StdRelease { hash: want.to_string(), release, store, sources, docs: Default::default(), objects }))
+    Some(Arc::new(StdRelease { hash: want.to_string(), release, store, sources, docs: Default::default(), code: Default::default(), objects }))
 }
 
 /// Keep a std built from STD_SOURCES for std_from_cache, if it is the std TOOLCHAIN_STD names
@@ -652,18 +663,9 @@ pub fn is_earlier_std(version: &str) -> bool {
 }
 
 /// Give a codebase the docs of the standard library this toolchain builds, so names under a
-/// std pin (`std.List.take`) show them. A branch that pins an earlier std sees them too: that
-/// one's docs were in the toolchain that built it, and most of its code is still the same.
+/// std pin (`std.List.take`) show them.
 pub async fn use_toolchain_docs(cb: &mut Codebase) -> Result<()> {
-    let std = std_release().await?;
-    if !cb.has_lib_docs(&std.hash) {
-        let d = std.docs().await?;
-        cb.set_lib_docs(&std.hash, &d.map, &d.objects)?;
-        cb.adopt(&d.defs)?;
-        for (_, earlier) in KNOWN_STD {
-            cb.share_lib_docs(&std.hash, earlier);
-        }
-    }
+    cb.use_shelf(&std_release().await?.docs().await?);
     Ok(())
 }
 
@@ -671,10 +673,8 @@ pub async fn use_toolchain_docs(cb: &mut Codebase) -> Result<()> {
 /// pinning it. Nothing is written to its store.
 pub async fn use_toolchain_std(cb: &mut Codebase) -> Result<Arc<StdRelease>> {
     let std = std_release().await?;
-    if !cb.has_ns(std.release.ns()) {
-        cb.adopt(&std.objects().await?)?;
-    }
-    use_toolchain_docs(cb).await?;
+    cb.use_shelf(&std.code().await?);
+    cb.use_shelf(&std.docs().await?);
     Ok(std)
 }
 

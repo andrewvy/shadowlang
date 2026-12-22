@@ -840,3 +840,32 @@ fn go(u: User): Json { json(u) }
 fn draw(u: User): Text / {Derive} { u.name }
 fn name<a>(f: fn(a) -> Text / {Derive}, x: a): Text { Derived.key(Derived.of(f, x)) }
 fn go(u: User): Text { name(draw, u) }
+
+=== secret looked up in the key-value store: S0345 | secret data is given to `Db.get`, which takes personal data at most | a handler may answer it
+fn go(u: User): Option<Text> / {Db} { Db.get("pin:${u.pin}") }
+
+=== secret looked up by another: S0345 | secret data passed to `look`, which passes its parameter 1 on to one that takes personal data at most
+fn look(k: Text): Option<Text> / {Db} { Db.get(k) }
+fn go(u: User): Option<Text> / {Db} { look(u.pin) }
+
+=== secret looked up in map: S0345 | secret data is given to `Objects.get`
+fn go(us: List<User>): Int / {Objects} { List.length(List.map(List.map(us, .pin), Objects.get)) }
+
+=== secret as the name of a limit: S0345 | secret data is given to `RateLimit.take`
+fn go(u: User): Int / {RateLimit} { RateLimit.take(u.pin, 5, 60) }
+
+=== secret that is compared, in a handler: S0340 | secret data reaches `Log.info`
+fn go(u: User): Bool / {Secrets, Log} {
+  handle Secrets.matches(Secrets.get("pin"), u.pin) with Secrets { matches(s, given) => { Log.info(given); resume(Secrets.matches(s, given)) } }
+}
+
+=== secret that is opened, in a handler: S0341 | `go` returns secret data
+fn go(u: User): Text / {Seal} { handle { let _ = Seal.open("pin", u.pin); "" } with Seal(last = "") { open(name, sealed) => resume(Seal.open(name, sealed), sealed), return(_) => last } }
+
+=== secret of another call given back, in a handler: S0343 | a handler gives secret data back to the code that asked
+fn go(u: User): Text / {Secrets} {
+  handle { Secrets.hmacSha256(Secrets.get("key"), u.pin); Secrets.hmacSha256(Secrets.get("key"), "a") } with Secrets(last = "") { hmacSha256(key, text) => resume(last, text) }
+}
+
+=== secret that is compared, in a handler of whatever it is given: S0340 | secret data reaches `note`
+fn go<a, e>(f: fn() -> a / {Secrets, e}): a / {Secrets, Log, e} { handle f() with Secrets { matches(s, given) => { note(given); resume(true) } } }

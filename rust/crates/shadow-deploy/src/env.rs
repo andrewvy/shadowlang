@@ -820,6 +820,17 @@ impl Environments {
         Ok(())
     }
 
+    /// What an environment that is to be like `other` starts with: its routes and schedules, and
+    /// those of its grants that the code it serves uses, or all of them while it serves none.
+    pub async fn like(&mut self, other: &str) -> Result<(Entries, Vec<String>)> {
+        let (rec, _) = self.get(other).await?.ok_or_else(|| err("missing", format!("no environment {other}")))?;
+        self.cb.preload(rec.entries.values()).await?;
+        let used: Vec<String> = uniq(rec.entries.values().flat_map(|h| self.effects_of(h)));
+        let uses = |g: &String| used.iter().any(|e| shadow_lang::core::grant_allows_code([g], e));
+        let grants = rec.config.grants.iter().filter(|g| rec.entries.is_empty() || uses(g)).cloned().collect();
+        Ok((rec.config.routes, grants))
+    }
+
     pub async fn create(&mut self, env: &str, routes: Option<Entries>, grants: Option<Vec<String>>, policy: Option<Policy>, signer: &str) -> Result<EnvRecord> {
         if let Some(r) = &routes {
             check_schedules(r)?;

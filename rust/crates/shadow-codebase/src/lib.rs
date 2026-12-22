@@ -20,6 +20,7 @@ mod names;
 mod queries;
 pub mod rehash;
 mod reread;
+mod shelf;
 mod unnamed;
 
 pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo};
@@ -31,6 +32,7 @@ pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
 pub use reread::{Mismatch, Misread};
+pub use shelf::Shelf;
 
 use checked::{CHECKED, read_from};
 use indexmap::{IndexMap, IndexSet};
@@ -43,6 +45,7 @@ use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, unknown_builtin, walk_expr};
 use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
+use shadow_store::recent::{Share, Shared};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -52,7 +55,8 @@ use std::sync::{Arc, LazyLock};
 /// to where the names leave that open (see [`names`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NsMap {
-    names: IndexMap<String, String>,
+    /// Copies of a namespace share them until one of the copies changes.
+    names: Arc<IndexMap<String, String>>,
     friends: Friends,
     written: Written,
     /// Where a library's docs are read against its namespace ([`docs::docs_ns`]): the alias
@@ -103,13 +107,13 @@ impl std::ops::Deref for NsMap {
 
 impl std::ops::DerefMut for NsMap {
     fn deref_mut(&mut self) -> &mut IndexMap<String, String> {
-        &mut self.names
+        Arc::make_mut(&mut self.names)
     }
 }
 
 impl From<IndexMap<String, String>> for NsMap {
     fn from(names: IndexMap<String, String>) -> NsMap {
-        NsMap { names, ..NsMap::default() }
+        NsMap { names: names.into(), ..NsMap::default() }
     }
 }
 
@@ -129,7 +133,7 @@ impl IntoIterator for NsMap {
     type Item = (String, String);
     type IntoIter = indexmap::map::IntoIter<String, String>;
     fn into_iter(self) -> Self::IntoIter {
-        self.names.into_iter()
+        Arc::unwrap_or_clone(self.names).into_iter()
     }
 }
 
@@ -255,13 +259,13 @@ fn usable(key: &str, checked: Checked) -> CbResult<Arc<StoredDef>> {
     })
 }
 
-fn check_one(key: &str, body: Option<String>) -> Checked {
+fn check_one(key: &str, body: Option<&str>) -> Checked {
     let Some(body) = body else { return Checked::Missing };
-    let from = read_from(&body);
+    let from = read_from(body);
     if let Some(o) = CHECKED.lock().unwrap().get(key, from) {
         return Checked::Ok(o);
     }
-    if let Some(o) = read_def(key, &body) {
+    if let Some(o) = read_def(key, body) {
         if let Some(why) = made_later(&o) {
             return Checked::Newer(why);
         }
@@ -269,15 +273,15 @@ fn check_one(key: &str, body: Option<String>) -> Checked {
         CHECKED.lock().unwrap().put(key, from, &o);
         return Checked::Ok(o);
     }
-    if let Some(why) = nested::too_deep(&body) {
+    if let Some(why) = nested::too_deep(body) {
         return Checked::Deep(why);
     }
     if shadow_core::hash::split_hash(key).is_none() {
         return Checked::Newer("has a kind of hash that".into());
     }
-    let form = nested::read(&body, |v: Value| v["v"].as_u64()).ok().flatten();
+    let form = nested::read(body, |v: Value| v["v"].as_u64()).ok().flatten();
     // Or it is what its key names, but this version left a part out as it read it.
-    if form > Some(DEF_FORM.into()) || shadow_core::verify::check_object(&format!("defs/{key}"), &body).is_ok() {
+    if form > Some(DEF_FORM.into()) || shadow_core::verify::check_object(&format!("defs/{key}"), body).is_ok() {
         return Checked::Newer("is stored in a form that".into());
     }
     Checked::Bad
@@ -300,6 +304,22 @@ fn read_def(key: &str, body: &str) -> Option<StoredDef> {
     nested::read(body, |o: StoredDef| hashes_to_key(key, &o).then_some(o)).ok().flatten()
 }
 
+/// The namespace that `body` holds, if it is the one with this hash.
+fn read_ns(h: &str, body: &str) -> CbResult<NsMap> {
+    if shadow_core::hash::split_hash(h).is_none() {
+        return Err(newer(format!("namespace {} has a kind of hash that", short_hash(h))));
+    }
+    let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
+    let s: StoredNs = serde_json::from_str(body).map_err(|_| bad())?;
+    if !shadow_core::hash::hashes_to(h, &s.hashed()) {
+        return Err(bad());
+    }
+    if let Some(part) = s.newer.keys().next() {
+        return Err(newer(format!("namespace {} keeps `{part}`, which", short_hash(h))));
+    }
+    Ok(NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None })
+}
+
 /// Below this many definitions, checking on other threads costs more than it saves.
 const PARALLEL_CHECK_MIN: usize = 32;
 
@@ -310,7 +330,7 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
         return bodies
             .into_iter()
             .map(|(k, b)| {
-                let c = check_one(&k, b);
+                let c = check_one(&k, b.as_deref());
                 (k, c)
             })
             .collect();
@@ -335,7 +355,7 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
                     .spawn_scoped(s, move || {
                         c.into_iter()
                             .map(|(k, b)| {
-                                let checked = check_one(&k, b);
+                                let checked = check_one(&k, b.as_deref());
                                 (k, checked)
                             })
                             .collect::<Vec<_>>()
@@ -351,12 +371,21 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
 static BUILT_IN_TYPES: LazyLock<Vec<(String, Arc<Def>)>> =
     LazyLock::new(|| shadow_lang::core::tables().typedefs.iter().map(|(name, d)| (name.clone(), Arc::new(Def::Type(d.clone())))).collect());
 
+/// How much of the namespaces that codebases read or made last is held for all of them, in bytes.
+/// Parsed, one takes about twice as much as its text. Each version of a project has its own, with
+/// all of the project's names.
+const NAMESPACES_BYTES: usize = 32 << 20;
+
+static NAMESPACES: LazyLock<Shared<NsMap>> = LazyLock::new(|| Shared::new(NAMESPACES_BYTES));
+
 pub struct Codebase {
     pub store: Arc<dyn ObjectStore>,
+    /// What the process holds for all codebases, to look for things before the store is asked.
+    shelves: Vec<Arc<Shelf>>,
     defs: HashMap<String, Arc<Def>>,
     /// Stored objects by key, as read or written, for bundles.
     stored: HashMap<String, Arc<StoredDef>>,
-    ns_cache: HashMap<String, NsMap>,
+    namespaces: Share<NsMap>,
     /// Content-addressed writes not sent yet.
     unsent: Vec<(String, String)>,
     /// The library that the branch being edited is (`shadow lib name`): its tables are made under
@@ -391,9 +420,10 @@ impl Codebase {
     pub fn new(store: Arc<dyn ObjectStore>) -> Codebase {
         let mut cb = Codebase {
             store,
+            shelves: Vec::new(),
             defs: HashMap::new(),
             stored: HashMap::new(),
-            ns_cache: HashMap::new(),
+            namespaces: Share::of(&NAMESPACES),
             unsent: Vec::new(),
             library: None,
             doc_cache: HashMap::new(),
@@ -451,9 +481,9 @@ impl Codebase {
         self.defs.clone()
     }
 
-    /// How many definitions and namespaces this reader holds in memory.
+    /// How many definitions this codebase holds in memory.
     pub fn cached(&self) -> usize {
-        self.defs.len() + self.ns_cache.len()
+        self.defs.len()
     }
 
     pub fn is_loaded(&self, h: &str) -> bool {
@@ -485,7 +515,14 @@ impl Codebase {
 
     /// Read these storage keys (not loaded yet) from the store, a few at a time, then parse and
     /// check them against their keys on every core (most of loading a large namespace).
-    async fn fetch(&mut self, keys: Vec<String>) -> CbResult<()> {
+    async fn fetch(&mut self, mut keys: Vec<String>) -> CbResult<()> {
+        keys.retain(|k| match self.on_shelf(|s| s.defs.get(k)).cloned() {
+            Some(o) => {
+                self.keep(k, o);
+                false
+            }
+            None => true,
+        });
         let store_keys: Vec<String> = keys.iter().map(|k| format!("defs/{k}")).collect();
         let mut bodies: Vec<(String, Option<String>)> = Vec::with_capacity(keys.len());
         for (k, r) in keys.into_iter().zip(self.store.get_bodies(&store_keys).await) {
@@ -495,30 +532,12 @@ impl Codebase {
             // A local cached copy that fails its check is dropped and read again from the store.
             let key = format!("defs/{k}");
             if matches!(checked, Checked::Bad) && self.store.evict(&key) {
-                checked = match check_one(&k, self.store.get_body(&key).await.map_err(store_err)?) {
+                checked = match check_one(&k, self.store.get_body(&key).await.map_err(store_err)?.as_deref()) {
                     Checked::Missing => Checked::Bad,
                     c => c,
                 };
             }
             self.keep(&k, usable(&k, checked)?);
-        }
-        Ok(())
-    }
-
-    /// Hold definitions and namespaces read elsewhere (a stored object's key and JSON), each checked
-    /// against its hash, without writing them to this store. Objects of other kinds are left out.
-    pub fn adopt(&mut self, objects: &[(String, String)]) -> CbResult<()> {
-        for (key, body) in objects {
-            match key.split_once('/') {
-                Some(("ns", h)) => {
-                    self.accept_ns(h, body)?;
-                }
-                Some(("defs", h)) => {
-                    let o = usable(h, check_one(h, Some(body.clone())))?;
-                    self.keep(h, o);
-                }
-                _ => {}
-            }
         }
         Ok(())
     }
@@ -665,41 +684,25 @@ impl Codebase {
         h
     }
 
-    /// Whether a namespace was read already, or given ([`Codebase::adopt`]).
-    pub fn has_ns(&self, h: &str) -> bool {
-        self.ns_cache.contains_key(h)
-    }
-
     pub async fn get_ns(&mut self, h: &str) -> CbResult<NsMap> {
-        if let Some(c) = self.ns_cache.get(h) {
-            return Ok(c.clone());
+        if let Some(ns) = self.namespaces.get(h).or_else(|| self.on_shelf(|s| s.namespaces.get(h)).cloned()) {
+            return Ok(ns);
         }
-        let o = self.store.get(&format!("ns/{h}")).await.map_err(store_err)?;
-        let Some(o) = o else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
-        self.accept_ns(h, &o.body)
-    }
-
-    /// Keep a namespace read as `body`, checked against its hash.
-    fn accept_ns(&mut self, h: &str, body: &str) -> CbResult<NsMap> {
-        if shadow_core::hash::split_hash(h).is_none() {
-            return Err(newer(format!("namespace {} has a kind of hash that", short_hash(h))));
-        }
-        let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
-        let s: StoredNs = serde_json::from_str(body).map_err(|_| bad())?;
-        if !shadow_core::hash::hashes_to(h, &s.hashed()) {
-            return Err(bad());
-        }
-        if let Some(part) = s.newer.keys().next() {
-            return Err(newer(format!("namespace {} keeps `{part}`, which", short_hash(h))));
-        }
-        let ns = NsMap { names: s.names, friends: s.friends, written: s.written, alias: None };
-        self.ns_cache.insert(h.to_string(), ns.clone());
+        let key = format!("ns/{h}");
+        let body = match self.unsent.iter().find(|(k, _)| *k == key) {
+            Some((_, body)) => Some(body.clone()),
+            None => self.store.get_body(&key).await.map_err(store_err)?,
+        };
+        let Some(body) = body else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
+        let ns = read_ns(h, &body)?;
+        self.namespaces.put(h, ns.clone(), 2 * body.len());
         Ok(ns)
     }
 
     /// Store a namespace (sorted by name). Returns its hash.
     pub fn put_ns(&mut self, ns: &NsMap) -> String {
-        let NsMap { mut names, mut friends, mut written, .. } = ns.clone();
+        let NsMap { names, mut friends, mut written, .. } = ns.clone();
+        let mut names = Arc::unwrap_or_clone(names);
         names.sort_by(|a, _, b, _| utf16_cmp(a, b));
         friends.sort_by(|a, _, b, _| utf16_cmp(a, b));
         written.sort_by(|a, _, b, _| utf16_cmp(a, b));
@@ -707,8 +710,9 @@ impl Codebase {
         let v = shadow_core::hash::version_for(names.values().map(String::as_str));
         let s = StoredNs { v: 1, names, friends, written, newer: IndexMap::new() };
         let h = shadow_core::hash::try_hash_with(v, &s.hashed()).expect("names always hash");
-        self.put_object(format!("ns/{h}"), serde_json::to_string(&s).unwrap());
-        self.ns_cache.insert(h.clone(), NsMap { names: s.names, friends: s.friends, written: s.written, alias: None });
+        let body = serde_json::to_string(&s).unwrap();
+        self.namespaces.put(&h, NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None }, 2 * body.len());
+        self.put_object(format!("ns/{h}"), body);
         h
     }
 

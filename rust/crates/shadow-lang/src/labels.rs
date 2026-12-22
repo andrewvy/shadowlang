@@ -22,7 +22,7 @@
 
 use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_eff_param, is_local_eff, parse_local_eff,
-    subst_params, walk_expr, walk_term_types, walk_type,
+    seen_args, subst_params, walk_expr, walk_term_types, walk_type,
 };
 use crate::reach::{self, def_of, name_of};
 use crate::regions::too_large;
@@ -108,9 +108,15 @@ fn kept_by(name: &str) -> &'static [(usize, Kept)] {
         "Table.update" => &[(1, Bare)],
         "Workflows.signal" => &[(2, Signal)],
         "Db.put" | "Objects.putIfAbsent" | "Objects.putIfMatch" => &[(0, Bare), (1, Bare)],
-        "Db.write" | "Files.save" => &[(0, Bare)],
+        "Files.save" => &[(0, Bare)],
         _ => &[],
     }
+}
+
+/// The argument of an operation of the environment that may be Secret: it is compared, signed or
+/// opened. Of all others, a handler sees no label, so they may be Personal at most.
+fn may_be_secret(name: &str) -> Option<usize> {
+    matches!(name, "Secrets.matches" | "Secrets.hmacSha256" | "Seal.open").then_some(1)
 }
 
 /// How data is kept.
@@ -184,7 +190,8 @@ enum Sym {
     /// function written in it has the next one. For a function: what it gives back.
     Param { of: u32, n: u32 },
     /// Something of a `handle` in the function number `of` that is only known once all its clauses
-    /// are: the state, or what `resume` gives back.
+    /// are: the state, or what `resume` gives back. Or what an operation of the environment is
+    /// given that may be secret, which its result then counts as too.
     Open { of: u32, n: u32 },
     /// All that is in some value of a type that is a type parameter of the definition: only a
     /// caller sees the labels inside it. It counts where a value is turned into text or JSON.
@@ -220,6 +227,8 @@ pub enum Source {
     Result(Arc<str>),
     /// `Mailer.send`: what goes through an operation of the program's own effect.
     Op(Arc<str>, Arc<str>),
+    /// `Secrets`: a secret text that an operation of this built-in effect is given.
+    Effect(Arc<str>),
     /// What a definition gives back, before that is looked up.
     Of(Arc<str>),
     /// What the routes behind a layer answer. That is said of those routes.
@@ -232,6 +241,7 @@ impl Source {
         match self {
             Source::Field(t, part) | Source::Op(t, part) => Some(format!("{}.{part}", called(t)?)),
             Source::Impl(t) => called(t),
+            Source::Effect(name) => Some(name.to_string()),
             // One of a function that a library keeps to itself still says what it is for.
             Source::Param(f, p) => Some(called(f).map_or_else(|| p.to_string(), |f| format!("{f}({p})"))),
             Source::Result(f) | Source::Of(f) => Some(format!("{}()", called(f)?)),
@@ -854,6 +864,8 @@ enum What<'a> {
 enum Untold<'a> {
     Param(Sym),
     Op(&'a str, &'a str),
+    /// An operation of the environment.
+    Env(&'a str),
     Method(&'a str, &'a str),
     /// The handlers of the routes behind a guard.
     Guarded,
@@ -949,9 +961,9 @@ pub struct LabelContext<'a> {
 /// Effect parameters, and the effects that each stands for.
 pub type StandsFor = Vec<(String, Vec<String>)>;
 
-/// Whether labels play a part in checking `d`: its signature has some, or a definition or a type
-/// that it uses. Nothing can carry a label otherwise. Where they do, the check goes through all the
-/// code that `d` reaches.
+/// Whether labels play a part in checking `d`: its signature has some, or a definition, a type or
+/// an operation that it uses. Nothing can carry a label otherwise. Where they do, the check goes
+/// through all the code that `d` reaches.
 pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     let signed = |d: &TermDef| d.labels.as_ref().is_some_and(|l| l.params.is_some() || l.ret.is_some() || l.inside.is_some());
     let typed = |t: &Type| names_labels(t, env);
@@ -959,6 +971,8 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     walk_expr(&d.body, &mut |e| match &e.k {
         ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some(),
         ExprKind::Method { trait_, .. } => serializes |= takes_all(trait_),
+        // Its clause is given what may be a secret elsewhere.
+        ExprKind::Handle { eff, ops, .. } => matter |= ops.iter().any(|c| may_be_secret(&format!("{eff}.{}", c.op)).is_some()),
         ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } if !matter => match env.term_def(e) {
             Some(def) => {
                 matter = signed(&def) || typed(&def.sig);
@@ -1096,6 +1110,8 @@ struct Handler {
     /// What the state is once a clause has resumed with a new one.
     state: Data,
     resumed: Sym,
+    /// What the operation is given that may be secret.
+    secret: Sym,
 }
 
 /// What the code of one function does, as far as it has been gone through.
@@ -1537,9 +1553,9 @@ impl<'a> Walk<'a> {
     fn resume(&mut self, v: &'a Expr, s: Option<&'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         let given = self.of(v, locals)?;
         let Some(h) = self.handlers.last() else { return Ok(Value::default()) };
-        let (allowed, says, resumed) = (h.gives, h.says.clone(), h.resumed);
+        let (allowed, says, resumed, secret) = (h.gives, h.says.clone(), h.resumed, h.secret);
         let why = Why { what: What::Resumed { allowed }, at: span_of(v), arg: Some(v) };
-        self.keep(&given.data, allowed, why)?;
+        self.keep(&given.data.without(|s| s == secret), allowed, why)?;
         self.accepts(&given, &says, Place::Result, self.site_of(v, locals))?;
         if let Some(s) = s {
             let s = self.of(s, locals)?;
@@ -1554,8 +1570,8 @@ impl<'a> Walk<'a> {
     fn handle(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         let ExprKind::Handle { eff, state, body, ops, ret, .. } = &e.k else { return Ok(Value::default()) };
         let of = self.frame().of;
-        let (kept, resumed) = (Sym::Open { of, n: self.opened }, Sym::Open { of, n: self.opened + 1 });
-        self.opened += 2;
+        let [kept, resumed, secret] = [0, 1, 2].map(|n| Sym::Open { of, n: self.opened + n });
+        self.opened += 3;
         let first = match state {
             Some(s) => self.of(&s.init, locals)?.data,
             None => Data::default(),
@@ -1567,9 +1583,9 @@ impl<'a> Walk<'a> {
             Some(r) => self.inside(&r.body, locals, before().into_iter().chain([bound(done)]).collect())?.data,
             None => done.data,
         };
-        self.handlers.push(Handler { gives: Label::Public, says: vec![], state: first, resumed });
+        self.handlers.push(Handler { gives: Label::Public, says: vec![], state: first, resumed, secret });
         for HandleClause { op, names, body } in ops {
-            let given = (0..names.len()).map(|n| bound(self.op_param(eff, op, n)));
+            let given = (0..names.len()).map(|n| bound(self.op_param(eff, op, n, secret)));
             let given: Vec<_> = before().into_iter().chain(given).collect();
             let (gives, says) = self.op_part(eff, op, None);
             if let Some(h) = self.handlers.last_mut() {
@@ -1578,21 +1594,23 @@ impl<'a> Walk<'a> {
             all.join(&self.inside(body, locals, given)?.data);
         }
         let state = self.handlers.pop().map(|h| h.state).unwrap_or_default();
-        self.close(kept, resumed, state, all)
+        let to = self.data(Label::Secret, || Source::Effect(eff.as_str().into()));
+        self.close([(kept, state), (resumed, all), (secret, to)])
     }
 
-    /// The end of the `handle` that `kept` and `resumed` belong to: they are what its clauses make
-    /// of them.
-    fn close(&mut self, kept: Sym, resumed: Sym, state: Data, all: Data) -> TResult<Value<'a>> {
-        let (mut k, mut r) = (Data::default(), Data::default());
+    /// The end of the `handle` that these belong to: they are what its clauses make of them. The
+    /// second one is what the `handle` gives back.
+    fn close(&mut self, open: [(Sym, Data); 3]) -> TResult<Value<'a>> {
+        let mut now = open.clone().map(|(s, _)| (s, Data::default()));
+        let known = |now: &[(Sym, Data)], s: Sym| now.iter().find(|(of, _)| *of == s).map(|(_, d)| d.clone());
         loop {
-            let now = |s: Sym| if s == kept { Some(k.clone()) } else { (s == resumed).then(|| r.clone()) };
-            let (k2, r2) = (state.put(&now), all.put(&now));
-            if !(k.join(&k2) | r.join(&r2)) {
+            let next = open.clone().map(|(_, d)| d.put(&|s| known(&now, s)));
+            let news = now.iter_mut().zip(&next).fold(false, |news, ((_, d), n)| d.join(n) | news);
+            if !news {
                 break;
             }
         }
-        let at_end = |s: Sym| if s == kept { Some(k.clone()) } else { (s == resumed).then(|| r.clone()) };
+        let at_end = |s: Sym| known(&now, s);
         let f = self.frame();
         let (limits, calls) = (std::mem::take(&mut f.limits), std::mem::take(&mut f.calls));
         f.early = f.early.put(&at_end);
@@ -1602,7 +1620,8 @@ impl<'a> Walk<'a> {
         for c in calls.into_values() {
             self.call(Called { args: c.args.iter().map(|d| d.put(&at_end)).collect(), ..c });
         }
-        Ok(Value::other(r))
+        let [_, (_, all), _] = now;
+        Ok(Value::other(all))
     }
 
     // ---- calls ----
@@ -1870,6 +1889,10 @@ impl<'a> Walk<'a> {
         for &(n, kept) in kept_by(name) {
             self.stored(&args[n].data, kept, self.why(What::Kept(name, kept), site, n))?;
         }
+        for &n in seen_args(name).iter().filter(|n| may_be_secret(name) != Some(**n)) {
+            let allowed = Label::Personal;
+            self.keep(&args[n].data, allowed, self.why(What::Untold { f: Untold::Env(name), n, allowed: Some(allowed) }, site, n))?;
+        }
         if let Some(n) = answers_by(name)
             && self.noted.is_none()
         {
@@ -2100,10 +2123,12 @@ impl<'a> Walk<'a> {
     }
 
     /// What a clause is given for parameter `n` of the operation. What an effect of the
-    /// environment is given to keep or to send has no label any more.
-    fn op_param(&self, eff: &str, op: &str, n: usize) -> Value<'a> {
+    /// environment is given has no label there, and may be Personal. What may be `secret` counts
+    /// in the operation's result where it is performed, so a clause can resume with that.
+    fn op_param(&self, eff: &str, op: &str, n: usize, secret: Sym) -> Value<'a> {
         if effect_info(eff).is_some() {
-            return Value::other(Data::default());
+            let may = may_be_secret(&format!("{eff}.{op}")) == Some(n);
+            return Value::other(if may { Data::of(secret) } else { Data::default() });
         }
         let (label, says) = self.op_part(eff, op, Some(n));
         Value::said(self.data(label, || Source::Op(eff.into(), op.into())), says)
@@ -2403,7 +2428,7 @@ impl<'a> Walk<'a> {
             }
             What::Passed { f, what, how, allowed } => {
                 let to = match how {
-                    How::Untold => "a function whose type doesn't say that it takes that".to_string(),
+                    How::Untold if allowed == Label::Public => "a function whose type doesn't say that it takes that".to_string(),
                     _ => format!("one that takes {} data at most", lower(allowed)),
                 };
                 let msg = format!("{data} data passed to {}, which passes {} on to {to}", name(f), self.given_text(f, what));
@@ -2568,6 +2593,7 @@ impl<'a> Walk<'a> {
                 (p.map_or("this function".into(), |p| tick(&p.n)), p.filter(|_| of == 0).map(|p| (&p.n, &p.t)))
             }
             Untold::Op(eff, op) => (tick(&format!("{}.{op}", self.type_name(eff))), None),
+            Untold::Env(name) => (tick(name), None),
             Untold::Method(t, m) => (tick(&format!("{}.{m}", self.type_name(t))), None),
             Untold::Value(Expr { k: ExprKind::Field { name, .. }, .. }) => (tick(name), None),
             Untold::Guarded => ("the routes behind this guard".into(), None),
@@ -2575,6 +2601,7 @@ impl<'a> Walk<'a> {
         };
         let op = matches!(f, Untold::Op(..));
         let msg = match (allowed, f) {
+            (Some(l), Untold::Env(_)) => format!("{data} data is given to {what}, which takes {} data at most", lower(l)),
             (Some(l), _) => format!("{data} data is given to {what}, whose {} {} at most", if op { "declaration says" } else { "type says" }, written(l)),
             (None, Untold::Op(..)) => format!("{data} data is given to {what}, whose parameter {} has no label", n + 1),
             (None, Untold::Guarded) => format!("{data} data is given to {what}"),
@@ -2583,6 +2610,7 @@ impl<'a> Walk<'a> {
         let note = match f {
             Untold::Op("Fail", _) => "whoever catches it may log it, so a failure carries only Public data",
             Untold::Op(..) => "any handler may answer it, and may log what it is given, so its effect has to say what it takes",
+            Untold::Env(_) => "a handler may answer it, and sees what it is given without a label",
             Untold::Method(..) => "a trait's methods have no labels, and this one may log what it is given",
             Untold::Guarded => "a router's type doesn't say what its handlers take, and they may log what the guard lets through",
             _ => "only its type says what a function that comes as a value does, and this one may log what it is given",

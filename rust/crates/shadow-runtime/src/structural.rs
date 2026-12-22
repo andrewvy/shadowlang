@@ -77,89 +77,8 @@ impl<'a> Visits<'a> {
     }
 }
 
-impl Visits<'_> {
-    /// The value of type `t` that JSON from the program stands for, or what is wrong with it. A
-    /// row of `Db.write`, or of a handler's answer to `Db.read`, is one the handler was given
-    /// (as `to_json` writes values) or one it made with `Json.from`.
-    pub(crate) fn typed(&self, j: &serde_json::Value, t: &Type) -> R<Result<Value, String>> {
-        let given = match from_json(j) {
-            Ok(v) => self.fits(&v, t, At::Top)?.map(|_| v),
-            Err(m) => Err(m),
-        };
-        if given.is_ok() {
-            return Ok(given);
-        }
-        let made = S { seen: self, trait_: "Decode", with: &Arc::default() }.decode(j, t, At::Top)?;
-        Ok(if made.is_err() && j.get("$").is_some() { given } else { made })
-    }
-
-    /// Whether `v` is a value of type `t`, as all values of typed code are, or where it isn't.
-    /// Only what a table can hold is one here, so no function is.
-    fn fits(&self, v: &Value, t: &Type, at: At) -> R<Result<(), String>> {
-        level(t, || {
-            self.pay(PAIR)?;
-            let wrong = |expected: &str| Ok(Err(at.says(&format!("expected {expected}, found {}", kind(v)))));
-            match (t, v) {
-                (Type::Int, Value::Int(_)) | (Type::Text, Value::Text(_)) | (Type::Bool, Value::Bool(_)) => {}
-                (Type::Unit, Value::Unit) | (Type::Json, Value::Json(_)) => {}
-                (Type::List { a }, Value::List(xs)) => {
-                    for (i, x) in xs.iter().enumerate() {
-                        if let Err(m) = self.fits(x, a, At::Item(&at, i))? {
-                            return Ok(Err(m));
-                        }
-                    }
-                }
-                (Type::Option { a }, Value::Ctor(c)) => match (&*c.c, c.a.as_slice()) {
-                    ("None", []) => {}
-                    ("Some", [x]) => return self.fits(x, a, at),
-                    _ => return wrong("an Option"),
-                },
-                (Type::Named { h, .. }, Value::Bytes(_)) if h == "Bytes" => {}
-                (Type::Named { h, args: Some(args) }, Value::Secret(x)) if h == "Secret" && args.len() == 1 => return self.fits(x, &args[0], at),
-                (Type::Named { h, args }, _) => {
-                    let sh = self.shape(t, h, args)?;
-                    if let (Some(rec), Value::Rec(r)) = (&sh.fields.record, v) {
-                        if let Some(n) = r.keys().find(|k| !rec.iter().any(|(n, _)| n == *k)) {
-                            return Ok(Err(At::Field(&at, n).says(&format!("{} has no such field", sh.td.name))));
-                        }
-                        for (n, x) in rec {
-                            let at = At::Field(&at, n);
-                            let Some(f) = r.get(n) else { return Ok(Err(at.says("missing"))) };
-                            if let Err(m) = self.fits(f, x, at)? {
-                                return Ok(Err(m));
-                            }
-                        }
-                    } else if let (Some(vs), Value::Ctor(c)) = (&sh.fields.variants, v) {
-                        let Some((_, ts)) = vs.iter().find(|(n, ts)| *n == *c.c && ts.len() == c.a.len()) else { return wrong(&sh.td.name) };
-                        for (i, (x, t)) in c.a.iter().zip(ts).enumerate() {
-                            if let Err(m) = self.fits(x, t, At::Item(&At::Field(&at, &c.c), i))? {
-                                return Ok(Err(m));
-                            }
-                        }
-                    } else {
-                        return wrong(&sh.td.name);
-                    }
-                }
-                _ => return wrong(&type_word(t)),
-            }
-            Ok(Ok(()))
-        })
-    }
-}
-
 /// What `Encode` makes, as a message about its size names it.
 const WHOLE: &str = "a value's JSON";
-
-/// What a value is, for a message about one that has the wrong type.
-fn kind(v: &Value) -> String {
-    match v {
-        Value::Unit | Value::Bool(_) | Value::Int(_) | Value::Text(_) => found(&to_json(v)),
-        Value::List(_) => "a list".into(),
-        Value::Rec(_) => "a record".into(),
-        Value::Ctor(c) => c.c.to_string(),
-        _ => "something else".into(),
-    }
-}
 
 /// Units a pair of values takes to compare.
 const PAIR: usize = 8;

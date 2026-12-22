@@ -842,7 +842,7 @@ shadow promote prod
 ```
 
 ```
-created prod: grants {Db, Log}, 3 route(s)
+created prod: grants {Db, Log}, 3 routes
 note: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a Hub).
 promote prod: (empty) -> #e99a7e9e2d
   tests: 4/4 pass (4 run, 0 cached by hash)
@@ -856,6 +856,8 @@ promoted: prod now serves #e99a7e9e2d (pointer swap in 15 ms incl. evidence)
 ```
 
 Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
+
+The next environment doesn't have to be spelled out. `shadow env create staging --like prod` gives `staging` the routes and schedules of `prod`, and those of its grants that the code it serves uses. `--route` and `--grant +Clock` add to that.
 
 Start the server in a second terminal (same folder, same `SHADOW_HOME`) and send it some traffic:
 
@@ -2345,7 +2347,7 @@ fn countingReads<a, e>(f: fn() -> a / {Db, e}): a / {Db, Log, e} {
 }
 ```
 
-Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through. A handler that wraps also sees what a function it is given performs, whether or not that function's type names the effect.
+Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`. The types of the `Table.*` operations depend on the table, so they all arrive at two clauses of `Db`, `read(table, plan)` and `write(changes)`. The keys, rows and query plans in them come sealed: such a handler can count them, hold them back and pass them on to the same table with `Db.read` and `Db.write`, but it can't look inside or make one. A handler that wraps also sees what a function it is given performs, whether or not that function's type names the effect.
 
 A handler sees what runs while it is there. A function that runs later would go past it, to the environment, so a handler can't be around a call that is given one which performs what it answers (`S0337`). Put it inside, as in `Response.stream(200, "text/csv", fn() => forCustomer(id, writeRows))`. The same goes for a layer that wraps the requests it passes on: a promote refuses a route behind it whose streamed body, socket or live view performs such an operation. Jobs and workflows run on their own, and a handler around the call that starts one is not meant for it.
 
@@ -2515,7 +2517,7 @@ The checker follows labelled data and enforces a few rules:
 - **What is stored keeps its label** (`S0347`). A row that is read back has the labels of its type's fields, and no others. So labelled data goes into a table only in a field with that label. `Table.put(notes, id, Note { by: m.email })` is an error until `Note` says `by: Text @Personal`. The same goes for what a table's migrations give back and for what `Workflows.signal` sends. A key, a text in `Db.put`, an object and a file have no place for a label: they may hold personal data, but no secrets. `Seal.seal` makes a text of a secret that may go anywhere.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
-- **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
+- **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. Those of the environment that a handler may answer, such as `Db.get` and `RateLimit.take`, may be given personal data, but no secrets. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
 
   ```shadow
   fn remind<e>(m: Member, send: fn(Text @Personal) -> Unit / {e}): Unit / {e} { send(m.email) }

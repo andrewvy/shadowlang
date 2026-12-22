@@ -78,6 +78,24 @@ fn w.counted(): Int / {Db, Durable} {
   }
 }
 
+// Rows that such a handler passes on are the same after a sleep.
+type Note = { text: Text, by: Option<Int>, raw: Bytes }
+table notes: Table<Int, Note>
+fn w.reads(): List<Bool> / {Db, Durable} {
+  let first = Note { text: "first", by: Some(1), raw: Bytes.fromText("hi") };
+  let second = Note { text: "second", by: None, raw: Bytes.fromText("") };
+  handle {
+    Table.put(notes, 1, first);
+    let before = Table.rows(notes);
+    Table.put(notes, 1, second);
+    Durable.sleep(100);
+    [before == [first], Table.get(notes, 1) == Some(second), Table.swap(notes, 1, Some(second), None), Table.keys(notes) == []]
+  } with Db {
+    read(t, plan) => resume(Db.read(t, plan)),
+    write(changes) => resume(Db.write(changes)),
+  }
+}
+
 // A key of its own, and a secret that is kept sealed elsewhere.
 fn w.keys(kept: Text): Bool / {Random, Seal, Declassify, Db, Durable} {
   let key = Signing.newKey();
@@ -413,4 +431,18 @@ fn a_workflows_own_handler_runs_again_and_only_what_it_passes_on_is_journaled() 
         Out::Suspended(s) => panic!("{s:?}"),
     }
     assert_eq!(log(&h), ["Db.get a", "Db.put b 2"], "what ran before the sleep comes from the journal");
+}
+
+#[test]
+fn rows_that_a_workflows_handler_passes_on_come_back_from_the_journal() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    assert!(matches!(run(&f, &h, &j, "w.reads", vec![]), Out::Suspended(_)));
+    j.now.store(100, Ordering::SeqCst);
+    match run(&f, &h, &j, "w.reads", vec![]) {
+        Out::Done(v) => assert_eq!(v, "[true,true,true,true]"),
+        Out::Failed(e) => panic!("{e}"),
+        Out::Suspended(s) => panic!("{s:?}"),
+    }
+    assert!(j.entries.lock().unwrap().values().all(|e| e.sealed.is_none()), "rows hold no secret, so the journal keeps them as they are");
 }

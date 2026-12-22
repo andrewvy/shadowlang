@@ -785,3 +785,122 @@ async fn a_request_goes_on_after_another_change_to_its_environment() {
     assert_eq!((&v["outcome"], &v["done"]["author"]), (&json!("done"), &json!("agent:claude")), "{v}");
     svc.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_like_another_starts_with_its_routes_and_what_its_code_uses() {
+    let (svc, dir, _pk, mut envs, ns2, _id) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let create = async |token: &str, env: &str, body: Value| api(&svc.url, token, "POST", &format!("/v1/envs/{env}/create"), Some(body)).await;
+    let made = async |env: &str, body: Value| {
+        let (st, v) = create(&ada, env, body).await;
+        assert_eq!(st, 200, "{v}");
+        (v["record"]["config"]["routes"].as_object().unwrap().len(), v["record"]["config"]["grants"].clone())
+    };
+    // dev has two routes, and api.bye logs. Nothing it serves uses the clock.
+    envs.configure("dev", None, Some(vec!["Clock".into(), "Log".into()]), None, "agent:claude", None).await.unwrap();
+    assert_eq!(made("staging", json!({ "like": "dev" })).await, (2, json!(["Log"])));
+    // prod serves api.hello alone, which needs nothing.
+    assert_eq!(made("demo", json!({ "like": "prod" })).await, (1, json!([])));
+    // What is named goes before what the other has.
+    assert_eq!(made("beta", json!({ "like": "dev", "config": { "grants": ["Clock"] } })).await, (2, json!(["Clock"])));
+    // One that serves nothing yet doesn't say what will be used.
+    assert_eq!(made("next", json!({ "like": "beta" })).await, (2, json!(["Clock"])));
+
+    // Its routes start with its first promotion, and what was taken away stops with the next one.
+    let staged = async |env: &str| {
+        let e = api(&svc.url, &ada, "GET", &format!("/v1/deploy/envs?env={env}"), None).await.1["envs"][0].clone();
+        (e["routes"].as_array().unwrap().len(), e["staged"].clone())
+    };
+    let starts = |route: &str, handler: &str| json!({ "route": route, "handler": handler, "state": "starts" });
+    assert_eq!(staged("staging").await, (0, json!([starts("GET /hello/:name", "api.hello"), starts("GET /bye/:name", "api.bye")])));
+    envs.promote("staging", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
+    assert_eq!(staged("staging").await, (2, json!([])));
+    let routes = [("GET /hello/:name".to_string(), "api.hello".to_string())].into_iter().collect();
+    envs.configure("staging", Some(routes), None, None, "agent:claude", None).await.unwrap();
+    assert_eq!(staged("staging").await, (2, json!([{ "route": "GET /bye/:name", "handler": "", "state": "stops" }])));
+    let routes = [("ROUTER".to_string(), "api.routes".to_string())].into_iter().collect();
+    envs.create("routed", Some(routes), None, None, "agent:claude").await.unwrap();
+    assert_eq!(staged("routed").await, (0, json!([starts("", "api.routes")])));
+
+    let (st, v) = create(&ada, "more", json!({ "like": "nope" })).await;
+    assert_eq!((st, &v["error"]["message"]), (404, &json!("no environment nope")), "{v}");
+    let some = add_token(&dir, "agent:some", &["write".into()], Some(vec!["more".into()])).unwrap();
+    let (st, v) = create(&some, "more", json!({ "like": "dev" })).await;
+    assert_eq!((st, &v["error"]["message"]), (403, &json!("token agent:some is not for dev")), "{v}");
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
+    let (svc, dir, mut pk, _envs, _ns2, _id) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let asks = async |token: &str, body: Value| {
+        let (st, v) = api(&svc.url, token, "POST", "/v1/deploy/trust/rules", Some(body)).await;
+        if st == 200 { Ok(v["id"].as_str().unwrap().to_string()) } else { Err((st, v["error"]["message"].as_str().unwrap().to_string())) }
+    };
+    let says = async |id: &str| api(&svc.url, &ada, "GET", &format!("/v1/deploy/trust/{id}"), None).await.1;
+    let mut approve = async |id: &str| {
+        let (_, v) = api(&svc.url, &ada, "POST", "/v1/link", Some(json!({ "kind": "trust", "id": id }))).await;
+        let k = v["url"].as_str().unwrap().split("#k=").nth(1).unwrap().to_string();
+        let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await;
+        let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": pk.assert(&review["request"]) })).await;
+        assert_eq!(done["done"], json!(true), "{done}");
+    };
+    let rule = async |env: &str| {
+        let v = api(&svc.url, &ada, "GET", "/v1/deploy/trust", None).await.1;
+        let mut r = v["trust"]["envs"].as_array().unwrap().iter().find(|r| r["env"] == json!(env)).unwrap()["rule"].clone();
+        r.as_object_mut().unwrap().remove("adopt");
+        r
+    };
+
+    // dev serves code already: the rule vouches for it, and nothing changes until someone approves.
+    let id = asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap();
+    let v = says(&id).await;
+    assert_eq!((&v["by"], &v["summary"]), (&json!("human:ada"), &json!("Make dev strict")), "{v}");
+    assert!(v["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().starts_with("It also approves what dev serves now")), "{v}");
+    assert_eq!(asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap(), id, "it waits already");
+    approve(&id).await;
+    assert_eq!(rule("dev").await, json!({ "approve": "always", "min": 1, "rollback": "anyone" }));
+
+    // What isn't named stays.
+    let id = asks(&ada, json!({ "env": "dev", "rule": { "approve": "widening", "writes": ["payments"] } })).await.unwrap();
+    assert_eq!(says(&id).await["summary"], json!("Change the rules of dev"));
+    approve(&id).await;
+    approve(&asks(&ada, json!({ "env": "dev", "rule": { "rollback": "human" } })).await.unwrap()).await;
+    assert_eq!(rule("dev").await, json!({ "approve": "widening", "writes": ["payments"], "min": 1, "rollback": "human" }));
+    approve(&asks(&ada, json!({ "env": "dev", "rule": { "approve": "always" } })).await.unwrap()).await;
+    assert_eq!(rule("dev").await, json!({ "approve": "always", "min": 1, "rollback": "human" }));
+    let id = asks(&ada, json!({ "branch": "main", "rule": { "when": "always" } })).await.unwrap();
+    assert_eq!(says(&id).await["lines"][0], json!("Every change gets into main through a merge request with an approval."));
+
+    // morgan is the only one who can approve: a rule that asks for two people would lock everyone out.
+    let locked = "that takes 2 people who can approve, and only 1 can here: nothing could change dev any more";
+    for (body, why) in [
+        (json!({ "env": "dev", "rule": { "min": 2 } }), locked),
+        (json!({ "env": "dev", "rule": { "notInitiator": true } }), locked),
+        (json!({ "env": "dev", "rule": { "min": 0 } }), "a rule asks for at least 1 approval"),
+        (json!({ "env": "dev", "rule": { "approve": "sometimes" } }), "approve is always or widening, not sometimes"),
+        (json!({ "env": "dev", "rule": { "rollback": "human", "adopt": { "ns": "x", "entries": "y", "grants": [] } } }), "dev is like that already"),
+        (json!({ "env": "staging", "rule": null }), "staging is like that already"),
+        (json!({ "branch": "main", "rule": { "when": "never" } }), "when is agent or always, not never"),
+        (json!({ "env": "a/b", "rule": {} }), "a/b can't be an environment's name"),
+        (json!({ "rule": {} }), "name the environment or the branch the rule is for"),
+    ] {
+        assert_eq!(asks(&ada, body.clone()).await, Err((400, why.to_string())), "{body}");
+    }
+    let (st, why) = asks(&ada, json!({ "env": "dev", "rule": { "minimum": 2 } })).await.unwrap_err();
+    assert!(st == 400 && why.starts_with("not a rule: unknown field `minimum`"), "{why}");
+    let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    let elsewhere = add_token(&dir, "agent:dev", &["write".into()], Some(vec!["dev".into()])).unwrap();
+    for (token, who) in [(&reader, "agent:reader"), (&elsewhere, "agent:dev")] {
+        assert_eq!(asks(token, json!({ "env": "prod", "rule": null })).await, Err((403, format!("token {who} may not ask for this"))));
+    }
+    svc.close().await;
+
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let (st, v) = api(&svc.url, &ada, "POST", "/v1/deploy/trust/rules", Some(json!({ "env": "dev", "rule": {} }))).await;
+    assert_eq!((st, &v["error"]["message"]), (404, &json!("nobody can approve here yet: set up who can first")), "{v}");
+    svc.close().await;
+}

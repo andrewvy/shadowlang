@@ -539,7 +539,7 @@ async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Opt
     if last.patch.is_some() && last.patch == source.head {
         return Ok(None);
     }
-    let heads = cb.branch_set(source).await?.heads;
+    let heads = cb.branch_heads(source).await?;
     let now = lacking(cb, &r.target, &heads).await?;
     Ok((now != lacking(cb, &r.target, &last.heads).await?).then_some(now))
 }
@@ -558,7 +558,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     if cb.get_branch(&o.target).await?.is_none() {
         return Err(no_branch(&o.target));
     }
-    let heads = cb.branch_set(&source).await?.heads;
+    let heads = cb.branch_heads(&source).await?;
     let heads = lacking(cb, &o.target, &heads).await?;
     if heads.is_empty() {
         return Err(nothing_new(&o.source, &o.target));

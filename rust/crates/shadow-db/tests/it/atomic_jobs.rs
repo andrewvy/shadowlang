@@ -69,21 +69,25 @@ fn kept(): Unit / {Db, Jobs, Net} {
   with Db(all: List<DbChange> = []) { write(cs) => resume(true, List.concat(all, cs)), return(v) => { Db.write(all); v } }
 }
 // The first try expects an account that is not there.
+fn missing(): List<DbChange> / {Db} {
+  handle Table.swap(accounts, "nobody", Some(Account { owner: "No", balance: 1 }), None) with Db(all: List<DbChange> = []) { write(cs) => resume(true, cs), return(_) => all }
+}
 fn secondTry(): List<Bool> / {Db, Jobs, Net} {
-  let missing = DbChange { table: Table.ref(accounts), key: Json.from("nobody"), expect: ExpectRow(Json.from(1)), then: ThenKeep };
+  let stale = missing();
   handle { Jobs.enqueue(notify, "eve"); [] } with Db(tries: List<Bool> = []) {
-    write(cs) => { let first = Db.write(List.append(cs, missing)); let second = Db.write(cs); resume(true, [first, second]) },
+    write(cs) => { let first = Db.write(List.concat(cs, stale)); let second = Db.write(cs); resume(true, [first, second]) },
     return(_) => tries,
   }
 }
-// It can't say what runs, or with what.
+// It can't say what runs, or with what: not with the parts of another job either.
 fn change(f: fn(DbChange) -> DbChange): Unit / {Db, Jobs, Net} {
   handle Jobs.enqueue(notify, "eve") with Db { write(cs) => resume(Db.write(List.map(cs, f))) }
 }
-fn changedJob(): Unit / {Db, Jobs, Net} {
-  change(fn(c) => DbChange { table: c.table, key: c.key, expect: c.expect, then: ThenPut(Json.from("{\"f\":\"sh2_0\",\"arg\":41}")) })
+fn other(): List<DbChange> / {Db, Jobs, Net} {
+  handle Jobs.enqueue(notify, "bob") with Db(all: List<DbChange> = []) { write(cs) => resume(true, cs), return(_) => all }
 }
-fn changedKey(): Unit / {Db, Jobs, Net} { change(fn(c) => DbChange { table: c.table, key: Json.from("job:1"), expect: c.expect, then: c.then }) }
+fn changedJob(): Unit / {Db, Jobs, Net} { let all = other(); change(fn(c) => List.fold(all, c, fn(c, o) => DbChange { ..c, then: o.then })) }
+fn changedKey(): Unit / {Db, Jobs, Net} { let all = other(); change(fn(c) => List.fold(all, c, fn(c, o) => DbChange { ..c, key: o.key })) }
 fn droppedJob(): Unit / {Db, Jobs, Net} { change(fn(c) => DbChange { table: c.table, key: c.key, expect: c.expect, then: ThenDelete }) }
 "#;
 

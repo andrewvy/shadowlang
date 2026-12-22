@@ -332,7 +332,7 @@ fn swaps(): List<Bool> / {Db} {
   Table.put(notes, "a", note("x", 1));
   [Table.swap(notes, "a", Some(note("x", 0)), Some(note("x", 5))), Table.swap(notes, "a", Some(note("x", 1)), Some(note("x", 5))), seen("a") == 5, Table.swap(notes, "a", Some(note("x", 1)), None)]
 }
-fn write(seen: Int): Bool / {Db} { Db.write([DbChange { table: Table.ref(notes), key: Json.from("a"), expect: ExpectRow(Json.from(note("x", seen))), then: ThenDelete }]) }
+fn write(seen: Int): Bool / {Db} { handle Table.swap(notes, "a", Some(note("x", seen)), None) with Db { write(cs) => resume(Db.write(cs)) } }
 fn writes(): List<Bool> / {Db} { Table.put(notes, "a", note("x", 1)); [write(0), write(1)] }
 // A change to an equal row is a change.
 fn updates(): List<Int> / {Db} {
@@ -616,77 +616,86 @@ fn uploads(): List<Bool> { [files() == copies(), Json.encode(files()) == Json.en
     );
 }
 
-/// A table, with what its handlers answer and what `Db.write` is given as JSON.
+/// Tables whose rows and keys a handler of `Db` passes on.
 const ROWS: &str = r#"
 type State = Open | Held(Text, Int)
 type Who = { name: Text }
 type Item = { qty: Int, note: Option<Text>, tags: List<Text>, state: State, by: Who, any: Json, raw: Bytes }
 table items: Table<Int, Item>
-table counts: Table<Text, Int>
+table others: Table<Int, Item>
 fn item(): Item {
   Item { qty: 41, note: Some("n"), tags: ["a", "b"], state: Held("x", 2), by: Who { name: "ada" }, any: Json.from([1, 2]), raw: Bytes.fromText("hi") }
 }
+fn passing<a>(f: fn() -> a / {Db}): a / {Db} { handle f() with Db { read(t, plan) => resume(Db.read(t, plan)), write(cs) => resume(Db.write(cs)) } }
 
-fn answer(value: Json): Option<Item> / {Db} {
-  handle Table.get(items, 1) with Db { read(t, plan) => resume([DbRow { key: Json.from(1), value: value }]) }
+fn read(): List<Bool> / {Db} {
+  Table.put(items, 1, item());
+  passing(fn() => [Table.get(items, 1) == Some(item()), Table.rows(items) == [item()], Table.keys(items) == [1], Table.getMany(items, [2, 1]) == [None, Some(item())]])
 }
-fn put(value: Json): Bool / {Db} { Db.write([DbChange { table: Table.ref(items), key: Json.from(1), expect: ExpectAbsent, then: ThenPut(value) }]) }
+fn written(): List<Bool> / {Db} {
+  passing(fn() => {
+    let other = Item { ..item(), qty: 1 };
+    let first = [Table.insert(items, 1, item()), Table.insert(items, 1, other), Table.swap(items, 1, Some(other), None), Table.swap(items, 1, Some(item()), Some(other))];
+    Table.put(items, 2, item());
+    Table.delete(items, 1);
+    List.concat(first, [Table.rows(items) == [item()], Table.swap(items, 2, Some(item()), None), Table.count(items) == 0])
+  })
+}
+// A handler takes rows apart and puts them together again, as long as they stay in their table.
+fn mixed(): List<Int> / {Db} {
+  List.map([1, 2, 3], fn(n) => Table.put(items, n, Item { ..item(), qty: n }));
+  let backwards = handle Table.rows(items) with Db {
+    read(t, plan) => {
+      let rows = Db.read(t, plan);
+      resume(List.map(List.reverse(rows), fn(r) => DbRow { key: r.key, value: r.value }))
+    },
+  };
+  List.map(backwards, .qty)
+}
 
-// A row as a handler was given it, and one made with Json.from.
-fn passedOn(): List<Bool> / {Db} {
-  Table.put(items, 1, item());
-  handle [Table.get(items, 1) == Some(item()), Table.rows(items) == [item()], Table.keys(items) == [1], Table.getMany(items, [2, 1]) == [None, Some(item())]]
-  with Db { read(t, plan) => resume(Db.read(t, plan)) }
+// The same keys, rows and plans, for a table they are not from.
+fn otherPlan(): Int / {Db} { handle Table.count(items) with Db { read(_, plan) => resume(Db.read(Table.ref(others), plan)) } }
+fn answered(f: fn() -> Int / {Db}): Int / {Db} {
+  Table.put(others, 1, item());
+  let rows = handle { Table.rows(others); [] } with Db(all: List<DbRow> = []) { read(t, plan) => { let rows = Db.read(t, plan); resume(rows, rows) }, return(_) => all };
+  handle f() with Db { read(_, _) => resume(rows) }
 }
-fn made(): Bool / {Db} { answer(Json.from(item())) == Some(item()) }
-fn written(): List<Bool> / {Db} { [put(Json.from(item())), Table.get(items, 1) == Some(item()), put(Json.from(item()))] }
-fn expected(): List<Bool> / {Db} {
-  Table.put(items, 1, item());
-  List.map([Json.from("no item"), Json.from(item())], fn(row) => Db.write([DbChange { table: Table.ref(items), key: Json.from(1), expect: ExpectRow(row), then: ThenDelete }]))
+fn otherGet(): Int / {Db} { answered(fn() => match Table.get(items, 1) { Some(i) => i.qty, None => 0 }) }
+fn otherKeys(): Int / {Db} { answered(fn() => List.length(Table.keys(items))) }
+fn otherMany(): Int / {Db} { answered(fn() => List.length(Table.getMany(items, [1]))) }
+fn moved(f: fn(DbChange, DbChange) -> DbChange): Int / {Db} {
+  let changes = handle { Table.put(items, 1, item()); Table.swap(others, 1, Some(item()), Some(item())); [] }
+  with Db(all: List<DbChange> = []) { write(cs) => resume(true, List.concat(all, cs)), return(_) => all };
+  let changed = Option.andThen(List.get(changes, 0), fn(a) => Option.map(List.get(changes, 1), fn(b) => f(a, b)));
+  match changed { Some(c) => if Db.write([c]) { 0 } else { 1 }, None => 2 }
 }
-
-fn json(t: Text): Json { Option.withDefault(Json.parse(t), Json.from("not JSON")) }
-// `item()` as a handler is given it, with one thing in it changed.
-fn changed(old: Text, new: Text): Json / {Db} {
-  Table.put(items, 1, item());
-  json(Text.join(Text.split(Text.join(List.map(Db.read(Table.ref(items), json("{}")), fn(r) => Json.encode(r.value)), ""), old), new))
-}
-fn wrongInt(): Option<Item> / {Db} { answer(changed("41", "\"41\"")) }
-fn wrongDeep(): Option<Item> / {Db} { answer(changed("\"ada\"", "[]")) }
-fn wrongVariant(): Option<Item> / {Db} { answer(changed("Held", "Gone")) }
-fn wrongSome(): Option<Item> / {Db} { answer(changed("Some", "None")) }
-fn extra(): Option<Item> / {Db} { answer(changed("\"qty\":", "\"more\":1,\"qty\":")) }
-fn less(): Option<Item> / {Db} { answer(json("{\"qty\": 1}")) }
-fn aFunction(): Option<Int> / {Db} {
-  handle Table.get(counts, "a") with Db { read(t, plan) => resume([DbRow { key: Json.from("a"), value: json("{\"$\":\"fn\",\"h\":\"sh2_0\"}") }]) }
-}
-fn wrongKey(): List<Text> / {Db} { handle Table.keys(counts) with Db { read(t, plan) => resume([DbRow { key: Json.from(1), value: Json.from(1) }]) } }
-fn wrongWrite(): Bool / {Db} { put(changed("41", "true")) }
-fn wrongWriteKey(): Bool / {Db} { Db.write([DbChange { table: Table.ref(counts), key: Json.from(1), expect: ExpectAny, then: ThenPut(Json.from(1)) }]) }
+fn otherKey(): Int / {Db} { moved(fn(a, b) => DbChange { ..a, key: b.key }) }
+fn otherRow(): Int / {Db} { moved(fn(a, b) => DbChange { ..a, then: b.then }) }
+fn otherExpected(): Int / {Db} { moved(fn(a, b) => DbChange { ..a, expect: b.expect }) }
+fn otherTable(): Int / {Db} { moved(fn(a, b) => DbChange { ..a, table: b.table }) }
 "#;
 
 #[test]
-fn rows_made_as_json_are_read_by_the_tables_type() {
-    check(ROWS, &[("passedOn", "[true, true, true, true]"), ("made", "true"), ("written", "[true, true, false]"), ("expected", "[false, true]")]);
+fn a_handler_passes_rows_on_as_they_are() {
+    check(ROWS, &[("read", "[true, true, true, true]"), ("written", "[true, false, false, true, true, true, true]"), ("mixed", "[3, 2, 1]")]);
 }
 
 #[test]
-fn rows_of_another_type_are_refused() {
-    let read = |what: &str| format!("a row from Db.read is not one that table items holds: {what}");
-    let count = "a row from Db.read is not one that table counts holds: expected ";
+fn what_a_handler_passes_on_stays_in_its_table() {
+    let stops = |part: &str, from: &str, to: &str| {
+        format!("{part} of table {from} was passed on to table {to}: a handler of Db can pass it on only to where it came from")
+    };
     check_stops(
         ROWS,
         &[
-            ("wrongInt", &read("qty: expected Int, found \"41\"")),
-            ("wrongDeep", &read("by.name: expected Text, found a list")),
-            ("wrongVariant", &read("state: expected State, found Gone")),
-            ("wrongSome", &read("note: expected an Option, found None")),
-            ("extra", &read("more: Item has no such field")),
-            ("less", &read("any: missing (expected any JSON)")),
-            ("aFunction", &format!("{count}Int, found something else")),
-            ("wrongKey", &format!("{count}Text, found 1")),
-            ("wrongWrite", "a row for Db.write is not one that table items holds: qty: expected Int, found true"),
-            ("wrongWriteKey", "a row for Db.write is not one that table counts holds: expected Text, found 1"),
+            ("otherPlan", &stops("a plan", "items", "others")),
+            ("otherGet", &stops("a row", "others", "items")),
+            ("otherKeys", &stops("a key", "others", "items")),
+            ("otherMany", &stops("a key", "others", "items")),
+            ("otherKey", &stops("a key", "others", "items")),
+            ("otherRow", &stops("a row", "others", "items")),
+            ("otherExpected", &stops("a row", "others", "items")),
+            ("otherTable", &stops("a key", "items", "others")),
         ],
     );
 }

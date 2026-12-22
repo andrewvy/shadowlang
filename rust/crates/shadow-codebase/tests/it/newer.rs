@@ -3,7 +3,7 @@
 //! nothing is damaged.
 
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest};
+use shadow_codebase::{Codebase, EditRequest, Shelf};
 use shadow_core::hash_of;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
@@ -100,7 +100,7 @@ async fn code_that_uses_what_this_version_lacks_is_refused_by_name() {
         };
         says(reader().await.get_def(&key).await, what);
         says(reader().await.preload([&key]).await, what);
-        says(reader().await.adopt(&[(at.clone(), body.clone())]), what);
+        says(Shelf::default().put_code(&[(at.clone(), body.clone())]), what);
     }
 }
 

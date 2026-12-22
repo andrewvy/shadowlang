@@ -948,6 +948,15 @@ impl Codebase {
         Ok(g)
     }
 
+    /// The changes at the top of a branch's change set. The rest of the set ([`Codebase::branch_set`])
+    /// is as long as the branch has names, and most questions need only these.
+    pub async fn branch_heads(&mut self, ptr: &BranchPtr) -> CbResult<Vec<String>> {
+        match &ptr.head {
+            Some(head) => frontier_of_patch(head, &self.raw_patch(head).await?),
+            None => Ok(vec![]),
+        }
+    }
+
     /// A branch's change set, as its head patch describes it.
     pub async fn branch_set(&mut self, ptr: &BranchPtr) -> CbResult<BranchSet> {
         let Some(head) = &ptr.head else { return Ok(BranchSet::default()) };
@@ -1298,7 +1307,7 @@ impl Codebase {
     /// sides moved independently is held as a conflict instead of refusing the merge.
     pub async fn merge(&mut self, from: &str, into: &str, author: &str) -> CbResult<EditResult> {
         let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
-        let heads = self.branch_set(&src).await?.heads;
+        let heads = self.branch_heads(&src).await?;
         let (from2, into2) = (from.to_string(), into.to_string());
         let mut r = self
             .bring(into, &heads, author, &move |cs: &[&Change]| {
@@ -1321,15 +1330,15 @@ impl Codebase {
     /// The changes a branch pointer moving from `old` to `new` would add, as stored (a branch
     /// rule checks who wrote them).
     pub async fn landing(&mut self, old: Option<&BranchPtr>, new: &BranchPtr) -> CbResult<Vec<Change>> {
-        let new_set = self.branch_set(new).await?;
+        let new_heads = self.branch_heads(new).await?;
         let old_heads = match old {
-            Some(o) => self.branch_set(o).await?.heads,
+            Some(o) => self.branch_heads(o).await?,
             None => vec![],
         };
-        let roots: Vec<String> = old_heads.iter().chain(new_set.heads.iter()).cloned().collect();
+        let roots: Vec<String> = old_heads.iter().chain(&new_heads).cloned().collect();
         let g = self.explore(&roots).await?;
         let have = g.closure(&old_heads);
-        let new: HashSet<String> = g.closure(&new_set.heads).into_iter().filter(|c| !have.contains(c)).collect();
+        let new: HashSet<String> = g.closure(&new_heads).into_iter().filter(|c| !have.contains(c)).collect();
         Ok(g.order(&new).iter().map(|id| g.nodes[id].clone()).collect())
     }
 
@@ -1339,7 +1348,7 @@ impl Codebase {
         if let Some((_, had)) = self.had.iter().find(|(h, _)| h == head) {
             return Ok(had.clone());
         }
-        let heads = frontier_of_patch(head, &self.raw_patch(head).await?)?;
+        let heads = self.branch_heads(branch).await?;
         let had: Arc<HashSet<String>> = Arc::new(self.explore(&heads).await?.nodes.into_keys().collect());
         if self.had.len() == MAX_HAD {
             self.had.remove(0);
