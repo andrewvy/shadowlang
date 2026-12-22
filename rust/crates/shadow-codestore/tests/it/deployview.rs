@@ -36,6 +36,15 @@ fn store(s: &Served, token: &str) -> Arc<HttpStore> {
     Arc::new(HttpStore::new(&s.url, Some(token.into()), true).unwrap())
 }
 
+/// morgan approves a request to `prod` on the store's page.
+async fn approve(svc: &Served, dir: &std::path::Path, pk: &mut FakePasskey, id: &str) {
+    let agent = store(svc, &add_token(dir, "agent:asks", &["write".into()], None).unwrap());
+    let link = agent.approval_link("prod", id).await.unwrap();
+    let k = link.split("#k=").nth(1).unwrap().to_string();
+    let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &k, json!({})).await;
+    post(&svc.url, &format!("/ui/approve/prod/{id}"), &k, json!({ "assertion": pk.assert(&review["request"]) })).await;
+}
+
 /// A project whose trust root is morgan's passkey, with `prod` strict and `dev` relaxed, both
 /// serving api.hello; then a second version promoted to dev and waiting for approval on prod.
 async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, String) {
@@ -270,12 +279,9 @@ async fn a_token_for_some_environments_sees_only_theirs() {
 async fn a_request_the_environment_moved_past_is_closed() {
     let (svc, dir, mut pk, mut envs, ns2, id) = project().await;
     let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    let (_, asked) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
     // morgan approves; the promote uses the approval and the request is no longer open.
-    let agent = store(&svc, &add_token(&dir, "agent:a2", &["write".into()], None).unwrap());
-    let link = agent.approval_link("prod", &id).await.unwrap();
-    let lk = link.split("#k=").nth(1).unwrap().to_string();
-    let review = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
-    post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&review["request"]) })).await;
+    approve(&svc, &dir, &mut pk, &id).await;
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/requests?env=prod", None).await;
     assert_eq!(v["requests"][0]["approvedBy"], json!(["human:morgan"]));
     assert_eq!(v["requests"][0]["approvals"][0]["fresh"], json!(true));
@@ -293,8 +299,12 @@ async fn a_request_the_environment_moved_past_is_closed() {
     assert!(created.windows(2).all(|w| w[0] >= w[1]), "{v}");
     let (st, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
     assert_eq!(st, 200);
-    assert_eq!((&v["open"], &v["outcome"]), (&json!(false), &json!("done")));
-    assert!(v["evidence"].is_null());
+    assert_eq!((&v["open"], &v["outcome"], &v["done"]["author"]), (&json!(false), &json!("done"), &json!("agent:claude")));
+    // It still says what it did, as it was shown to who approved it.
+    assert_eq!((&v["routes"], &v["schedules"]), (&asked["routes"], &asked["schedules"]), "{v}");
+    let told = |v: &Value| ["tests", "routes", "effectDelta", "tables", "data"].map(|k| v["evidence"][k].clone());
+    assert_eq!(told(&v), told(&asked), "{v}");
+    assert_eq!(v["routes"]["changed"], json!(["GET /hello/:name"]), "{v}");
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(v["envs"][0]["ns"], json!(ns2));
     assert_eq!(v["envs"][0]["history"].as_array().unwrap().len(), 1);
@@ -418,15 +428,53 @@ async fn a_request_to_change_the_configuration_shows_what_it_does() {
     assert_eq!((&v["request"]["kind"], &v["open"], &v["outcome"], &v["matches"]), (&json!("configure"), &json!(true), &Value::Null, &json!(true)), "{v}");
     assert_eq!((&v["evidence"]["grants"]["added"], &v["evidence"]["grants"]["removed"]), (&json!(["Clock"]), &json!([])), "{v}");
 
-    // Once the environment moved past it, it is closed; it never got its grant.
+    // A request can't claim that something else ran before it.
     let agent = store(&svc, &add_token(&dir, "agent:a2", &["write".into()], None).unwrap());
-    let link = agent.approval_link("prod", &id).await.unwrap();
-    let lk = link.split("#k=").nth(1).unwrap().to_string();
-    let shown = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
-    post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&shown["request"]) })).await;
+    let key = format!("pending/prod/{config}");
+    let mut r: Value = serde_json::from_str(&agent.get(&key).await.unwrap().unwrap().body).unwrap();
+    assert_eq!(r["before"], json!({}), "{r}");
+    r["before"] = json!({ "GET /hello/:name": null });
+    let e = agent.put_if_absent(&key, &r.to_string()).await.unwrap_err();
+    assert!(e.to_string().contains("ran something else before it"), "{e}");
+
+    // The list says so too: there is no change of code to name it after.
+    let list = async |query: &str, id: &str| {
+        let (_, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/requests{query}"), None).await;
+        v["requests"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap_or_else(|| panic!("{id} in {v}")).clone()
+    };
+    let r = list("", &config).await;
+    assert_eq!((&r["title"], &r["grants"]["added"], &r["configChange"]), (&Value::Null, &json!(["Clock"]), &Value::Null), "{r}");
+
+    // Once the environment moved past it, it is closed; it never got its grant, and still says
+    // which one it asked for.
+    approve(&svc, &dir, &mut pk, &id).await;
     envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
     let v = review(&config).await;
-    assert_eq!((&v["open"], &v["outcome"], &v["evidence"]), (&json!(false), &json!("closed"), &Value::Null), "{v}");
+    assert_eq!((&v["open"], &v["outcome"], &v["done"], &v["matches"]), (&json!(false), &json!("closed"), &Value::Null, &Value::Null), "{v}");
+    assert_eq!(v["evidence"]["grants"]["added"], json!(["Clock"]), "{v}");
+
+    // One that was carried out stays so, whatever its environment is given later.
+    let mut change = async |grants: &[&str]| {
+        let grants = Some(grants.iter().map(|g| g.to_string()).collect::<Vec<_>>());
+        let e = envs.configure("prod", None, grants.clone(), None, "agent:claude", None).await.expect_err("a pending request");
+        let id = e.detail["request"].as_str().unwrap().to_string();
+        approve(&svc, &dir, &mut pk, &id).await;
+        envs.configure("prod", None, grants, None, "agent:claude", None).await.unwrap();
+        id
+    };
+    let clock = change(&["Clock", "Log"]).await;
+    change(&["Clock", "Log", "Random"]).await;
+    let v = review(&clock).await;
+    assert_eq!((&v["outcome"], &v["done"]["author"], &v["evidence"]["grants"]["added"]), (&json!("done"), &json!("agent:claude"), &json!(["Clock"])), "{v}");
+    assert_eq!((&v["comments"], &v["moreComments"]), (&json!([]), &json!(0)), "{v}");
+    let r = list("?state=closed", &clock).await;
+    assert_eq!((&r["outcome"], &r["grants"]["added"], &r["comments"]), (&json!("done"), &json!(["Clock"]), &json!(0)), "{r}");
+
+    // Only the store that does it says that something was carried out.
+    let claim = json!({ "author": "agent:a2", "text": "", "verdict": "done", "at": "2026-12-22T00:00:00.000Z" }).to_string();
+    let e = agent.put_if_absent(&format!("comments/env/prod/{config}/000001"), &claim).await.unwrap_err();
+    assert!(e.to_string().contains("noted by the store"), "{e}");
+    assert_eq!(review(&config).await["outcome"], json!("closed"));
     svc.close().await;
 }
 

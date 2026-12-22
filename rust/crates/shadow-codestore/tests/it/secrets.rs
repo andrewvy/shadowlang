@@ -6,7 +6,7 @@
 
 use crate::common;
 
-use common::{FakePasskey, tmp};
+use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
@@ -240,6 +240,11 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     // And the approved one goes in only as approved.
     let rec = envs.finish("prod", &right, "agent:claude", None).await.unwrap();
     assert_eq!(secrets::refs_of(&rec)["apiKey"].hash, digest);
+    // The environment's page says where it may go and who set it.
+    let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
+    let set = json!([{ "name": "apiKey", "for": [format!("http://127.0.0.1:{up}")], "by": "agent:claude", "at": "1970-01-01T00:00:00.001Z" }]);
+    assert_eq!((&v["envs"][0]["secrets"], &v["envs"][0]["secretsKey"]), (&set, &json!(secrets::key_fingerprint(&public))), "{v}");
     // The swapped request can't be finished: prod moved on, and nobody approved it.
     let e = envs.finish("prod", &other, "agent:claude", None).await.unwrap_err();
     assert!(e.message().contains("changed since request"), "{}", e.message());

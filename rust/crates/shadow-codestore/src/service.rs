@@ -1080,15 +1080,20 @@ impl ProjectService {
 
     /// What people say about a merge request, a promotion or a trust change is theirs: an
     /// agent's or a runtime's token can't say it for them, take it back or reopen what they
-    /// rejected. (`check_change_author` keeps their name off its comments.)
+    /// rejected. (`check_change_author` keeps their name off its comments.) That something was
+    /// carried out is nobody's to say.
     async fn check_voice(&self, tok: &TokenRecord, key: &str, body: &str) -> R<()> {
+        let on = comments::place(key);
+        let verdict = on.as_ref().and_then(|_| serde_json::from_str::<Comment>(body).ok()?.verdict);
+        if verdict == Some(Verdict::Done) {
+            return Err(err("guard", "that something was carried out is noted by the store that does it"));
+        }
         if !machine_principal(tok) {
             return Ok(());
         }
         let store: &dyn ObjectStore = self.guarded.as_ref();
-        let why = if let Some((about, _)) = comments::place(key) {
-            let reopens = serde_json::from_str::<Comment>(body).is_ok_and(|c| c.verdict == Some(Verdict::Reopened));
-            let was = if reopens { comments::rejection(store, &about).await? } else { None };
+        let why = if let Some((about, _)) = on {
+            let was = if verdict == Some(Verdict::Reopened) { comments::rejection(store, &about).await? } else { None };
             was.and_then(|was| comments::may_not_reopen(&was, &tok.principal))
         } else if let Some(n) = requests::number_of_key(key) {
             let old = requests::get(store, n).await?.map(|(r, _)| r);
