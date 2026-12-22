@@ -299,20 +299,20 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             Ok(json!({ "message": format!("updated {env}: grants {{{}}}{tail}", r.config.grants.join(", ")), "staged": to_v(&st) }))
         }
         "shadow/check" => {
-            let ns_hash = ws.envs.cb.ns_hash_of(&arg_or(p, "from", "main")).await?;
-            let (evidence, ..) = ws.envs.evaluate(&arg(p, "env"), &ns_hash, &PromoteOptions::default()).await?;
+            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
+            let (evidence, ..) = ws.envs.evaluate(&arg(p, "env"), &ns_hash, &PromoteOptions { held, ..Default::default() }).await?;
             Ok(json!({ "blocked": evidence.blocked, "text": format_evidence(&evidence), "evidence": to_v(&evidence) }))
         }
         "shadow/promote" => {
             let env = arg(p, "env");
-            let ns_hash = ws.envs.cb.ns_hash_of(&arg_or(p, "from", "main")).await?;
+            let (ns_hash, held) = ws.envs.version_of(&arg_or(p, "from", "main")).await?;
             if truthy(p, "approve") {
                 return Err(err(
                     "auth",
                     "the editor cannot approve: approval needs a person's security key or passkey. Promote, then approve the pending request with the approval link or 'shadow approve'.",
                 ));
             }
-            let opts = PromoteOptions { one_way: truthy(p, "oneWay"), ..Default::default() };
+            let opts = PromoteOptions { one_way: truthy(p, "oneWay"), held, ..Default::default() };
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
                 Ok(r) => Ok(
                     json!({ "status": "promoted", "message": format!("promoted: {env} now serves {}", short_hash(&ns_hash)), "text": format_evidence(&r.evidence) }),

@@ -764,8 +764,8 @@ async fn shadow_fork(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
 }
 
 async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
-    let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions::default()).await?;
+    let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+    let (evidence, ..) = ws.envs.evaluate(&need(a, "env"), &ns, &PromoteOptions { held, ..Default::default() }).await?;
     Ok(format_evidence(&evidence))
 }
 
@@ -865,8 +865,8 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
             ws.envs.finish(&env, &id, &who, None).await.map(|r| format!("{env} now serves {}", short_hash(r.ns.as_deref().unwrap_or_default())))
         }
         None => {
-            let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
-            let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, ..Default::default() };
+            let (ns, held) = ws.envs.version_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+            let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, held, ..Default::default() };
             ws.envs.promote(&env, &ns, &who, opts).await.map(|r| format!("{}\npromoted {env}", format_evidence(&r.evidence)))
         }
     };

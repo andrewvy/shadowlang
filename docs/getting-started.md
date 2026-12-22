@@ -2796,6 +2796,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
   ! todo greetAll still uses the old version: mismatched types
 ```
 
+When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
+
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
 
 On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.

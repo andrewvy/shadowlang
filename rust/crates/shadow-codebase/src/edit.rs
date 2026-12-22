@@ -247,6 +247,17 @@ pub struct Edited {
     pub warnings: Vec<Value>,
     /// What the text calls impls that go by another name here, with that name (see `unnamed.rs`).
     pub impls: HashMap<String, String>,
+    /// Definitions that changes left with something that has no name here any more.
+    pub(crate) stranded: Vec<Stranded>,
+}
+
+/// A definition that refers to something by a name that is gone.
+#[derive(Debug, Clone)]
+pub(crate) struct Stranded {
+    pub name: String,
+    /// The name that is gone, and what it held.
+    pub uses: String,
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1601,13 +1612,34 @@ impl Codebase {
                 });
             }
         }
+        let stranded = if deriving { self.stranded(&ns, &refs)? } else { vec![] };
         let written = self.settle(&ns, &refs, &now).await?;
         ns.set_written(written);
         self.tidy_friends(&mut ns);
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, stranded })
+    }
+
+    /// The definitions that changes left with a name that is gone: one side took it away, and the
+    /// other's code uses it.
+    fn stranded(&self, ns: &NsMap, refs: &Refs) -> CbResult<Vec<Stranded>> {
+        let live: HashSet<&String> = ns.values().collect();
+        let mut out = vec![];
+        for (n, h) in ns {
+            let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
+            // The old rows of a table and the functions of its migrations need no name.
+            if matches!(info.kind, Kind::Lib | Kind::Table) || self.is_pinned(ns, n) {
+                continue;
+            }
+            for x in info.deps.iter().filter(|x| !live.contains(x)) {
+                if let Some(uses) = refs.called(n, x).into_iter().flatten().find(|w| !ns.contains_key(w)) {
+                    out.push(Stranded { name: n.clone(), uses, hash: x.clone() });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
@@ -2114,6 +2146,12 @@ impl Codebase {
                 touched.iter().filter(|n| set.held.iter().any(|h| h.name == **n)).filter(as_here).cloned().partition(|n| alone || lists(n));
             r.unchanged.retain(|n| !settled.contains(n));
             r.ops.extend(settled.into_iter().map(|name| PatchOp::Replace { from: r.ns[&name].clone(), to: r.ns[&name].clone(), name }));
+            for h in set.held.iter().filter(|h| r.ops.iter().any(|o| o.names().contains(&h.name.as_str()))) {
+                if let Err(e) = self.check_settled(&r.ns, h).await {
+                    self.unsent.clear();
+                    return Err(e);
+                }
+            }
             let used = self.deprecated_uses(&r.ns, &doc_base, &built, &r.ops).await;
             let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);
             r.warnings.extend(deprecated_warnings(&used, &at, &req.lints.clone().unwrap_or_default()));

@@ -1233,7 +1233,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let mut text = format_edit(&r);
             if !held.is_empty() {
                 text.push('\n');
-                text.push_str(&format_held(&held));
+                text.push_str(&format_held(&mut ws.envs.cb, &held).await?);
             }
             let mut v = to_v(&r);
             if let Some(o) = v.as_object_mut() {
@@ -1246,7 +1246,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let b = pos.get(1).cloned().unwrap_or_else(|| branch.clone());
             let limit = a.flag("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
             let list = ws.envs.cb.changes(&b, limit).await?;
-            out(json, &format_changes(&list), to_v(&list));
+            let text = format_changes(&mut ws.envs.cb, &list).await?;
+            out(json, &text, to_v(&list));
             Ok(0)
         }
         "diff" => {
@@ -1275,11 +1276,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 "forward" => ws.envs.forward_version(&env, a.flag("to")).await?,
                 _ => a.flag("from").unwrap_or(&branch).to_string(),
             };
-            let ns_hash = ws.envs.cb.ns_hash_of(&from).await?;
-            if ns_hash != from {
-                // A branch: a version that reaches a name it holds as a conflict is blocked.
-                ws.envs.held = ws.envs.cb.held(&from).await?;
-            }
+            let (ns_hash, held) = ws.envs.version_of(&from).await?;
             if a.has("approve-as") {
                 return Err(err(
                     "usage",
@@ -1291,7 +1288,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let drop_pending = list("drop-pending");
             // They only ever add to what the environment grants, so a + before one says the same.
             let grant = list("grant").iter().map(|g| g.trim_start_matches('+').to_string()).collect();
-            let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, ..Default::default() };
+            let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, held, ..Default::default() };
             if cmd == "check" {
                 let (evidence, ..) = ws.envs.evaluate(&env, &ns_hash, &opts).await?;
                 out(json, &format_evidence(&evidence), to_v(&evidence));
