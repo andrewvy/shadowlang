@@ -762,7 +762,8 @@ impl Codebase {
         )))
     }
 
-    async fn compute_edit_held(&mut self, base: &NsMap, req: &EditRequest) -> CbResult<Edited> {
+    /// [`Codebase::compute_edit`], but what it stores is held back until the next `flush`.
+    pub(crate) async fn compute_edit_held(&mut self, base: &NsMap, req: &EditRequest) -> CbResult<Edited> {
         self.compute_edit_inner(base, req, None).await
     }
 

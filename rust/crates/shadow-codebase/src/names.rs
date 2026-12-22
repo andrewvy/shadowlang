@@ -499,7 +499,7 @@ impl Codebase {
 
     /// What the definition at `hash` refers to directly: terms, then types, then the others of
     /// its own cycle. Empty if it is not loaded.
-    fn refers_to(&self, hash: &str) -> Vec<String> {
+    pub(crate) fn refers_to(&self, hash: &str) -> Vec<String> {
         let Some(d) = self.try_def(hash) else { return vec![] };
         let (terms, types) = direct_deps(&d);
         terms.into_iter().chain(types).chain(self.members_used(hash)).collect()

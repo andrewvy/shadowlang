@@ -18,6 +18,7 @@ pub mod index;
 mod names;
 mod queries;
 pub mod rehash;
+mod reread;
 
 pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo};
 pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
@@ -27,6 +28,7 @@ pub use friends::{Friends, Opaque};
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
+pub use reread::{Mismatch, Misread};
 
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};

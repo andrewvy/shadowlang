@@ -2521,7 +2521,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below).
+Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below). All of its code has to be up to date: what an edit left on an older version, as a to-do, has to be changed before you publish.
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -2577,7 +2577,7 @@ added greetings: you/greetings 1.0.0 (#ae888f46de), signed by SHA256:GNDke0DT...
   2 names under greetings.*, every definition re-checked here; performs {Log}
 ```
 
-"Re-checked here" means what it says. Installing doesn't trust what the registry says about types, effects or labels. Every definition is checked again on your machine and must come out byte-for-byte the same as the stored one, so a release can't hide an effect behind a false signature. Then use it like any other name:
+"Re-checked here" means what it says. Installing doesn't trust what the registry says about types, effects or labels. Every definition is saved again on your machine, from the text that a reader sees, and must come out with the same hash, so a release can't hide an effect behind a false signature. Then use it like any other name:
 
 ```shadow
 fn greetAll(names: List<Text>): List<Text> { List.map(names, greetings.hello) }

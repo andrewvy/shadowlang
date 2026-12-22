@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, NsMap};
+use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap};
 use shadow_core::ast::{Def, ExprKind, LibDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
@@ -13,7 +13,7 @@ use shadow_core::strip::strip_names;
 use shadow_deploy::sigs::{self, parse_public};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::trust::{Signature, parse_signature};
-use shadow_lang::core::{direct_deps, grant_covers, granted_effects, library_table, map_expr, table_eff, table_library, walk_expr};
+use shadow_lang::core::{direct_deps, grant_covers, granted_effects, library_table, table_eff, table_library, walk_expr};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -918,6 +918,9 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
             let v = read_release(cb, drel, memo, recheck).await?;
+            if recheck && pin.sealed.clone().unwrap_or_default() != v.sealed {
+                return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not name the opaque types of {dname}"), &[], &[]));
+            }
             if v.release.exports() != pin.exports {
                 return Err(lib_error(
                     "S0903",
@@ -960,68 +963,29 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 ));
             }
         }
-        // Re-check every term it owns, in its own namespace, and require the same bytes back.
+        // Save all of its code again from its text, and require the same hashes back.
         // Not for the std this toolchain builds: its hash says it is exactly what this
         // toolchain's own checker made (TOOLCHAIN_STD; tests/toolchain_std.rs keeps it right),
-        // so checking it again gives the same bytes, and it is on the path of every `init`,
+        // so checking it again gives the same hashes, and it is on the path of every `init`,
         // `lib add` and `lib publish`. An earlier std is what the checker of its time made, which
         // may have let more through than this one.
         let own_std = toolchain_std_hash() == Some(h) || KNOWN_STD.iter().any(|(_, k)| *k == h);
-        let owned_checked: &[String] = if own_std || !recheck { &[] } else { &owned };
-        let pending = Default::default();
-        let tables = IndexMap::new();
-        let env = shadow_codebase::Env::new(cb, &ns, &pending, &tables).with_sealed(sealed.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let names = shadow_codebase::NsNames::new(cb, &ns, &[]);
-        for x in owned_checked {
-            let Some(d) = cb.try_def(x) else { continue };
-            let Some(t) = d.as_term() else { continue };
-            let name = shadow_lang::print::Names::term(&names, x).unwrap_or_else(|| short_hash(x));
-            let comp = x.contains('.').then(|| key_of(x).to_string());
-            let is_test = matches!(&*d, Def::Test(_));
-            let mut again = match shadow_lang::typecheck::check_term(&name, &shadow_lang::core::by_hash(x, t), is_test, &env) {
-                Ok(r) => r.def,
-                Err(e) => {
-                    let mut refused = lib_error(
-                        "S0903",
-                        format!("{who}: `{name}` does not check: {}", e.text),
-                        &["do not install it"],
-                        &[
-                            "the stored definition says one thing and its code another: it was not built by Shadowlang, was changed after, or is from an older Shadowlang that allowed this, and needs a new release",
-                        ],
-                    );
-                    refused.detail.insert("definition".into(), json!(name));
-                    return Err(refused);
-                }
+        if recheck
+            && !own_std
+            && let Some(m) = cb.misread(&ns).await?
+        {
+            let note = "Shadowlang saves every definition that a library brings in again from its text, so that stored code can't say one thing and do another. This one was not saved by Shadowlang, was changed after, or is from an older Shadowlang that allowed this, and needs a new release";
+            let mut refused = lib_error("S0903", format!("{who}: {m}"), &["do not install it"], &[note]);
+            refused.detail.insert("definition".into(), json!(m.name));
+            let how = match m.how {
+                Mismatch::NotExported { .. } => "not exported",
+                Mismatch::Left { .. } => "left",
+                Mismatch::Refused(_) => "refused",
+                Mismatch::Moved => "moved",
             };
-            // Stored code refers to everything by hash, what the checker looked up by name
-            // (the `impl`s it chose) included, and to its own cycle by position.
-            let prefix = comp.map(|c| format!("{c}."));
-            again.body = map_expr(again.body, &mut |mut e| {
-                if let ExprKind::BRef { name, d } = &e.k
-                    && let Some(h) = ns.get(name)
-                {
-                    e.k = ExprKind::Ref { h: h.clone(), d: d.clone() };
-                }
-                if let ExprKind::Ref { h, d } = &e.k
-                    && let Some(rest) = prefix.as_ref().and_then(|p| h.strip_prefix(p.as_str()))
-                    && let Ok(i) = rest.parse::<i64>()
-                {
-                    e.k = ExprKind::CRef { i, d: d.clone() };
-                }
-                e
-            });
-            let wrap =
-                |t: &shadow_core::ast::TermDef| serde_json::to_value(if is_test { Def::Test(t.clone()) } else { Def::Fn(t.clone()) }).unwrap_or_default();
-            if canonical(&strip_names(&wrap(&again))) != canonical(&strip_names(&wrap(t))) {
-                return Err(lib_error(
-                    "S0903",
-                    format!("{who}: `{name}` checks, but not to what was published: its stored signature, labels or trait dictionaries differ from its code"),
-                    &["do not install it"],
-                    &["Shadowlang re-checks every definition a library brings in, so a stored type cannot hide an effect"],
-                ));
-            }
+            refused.detail.insert("how".into(), json!(how));
+            return Err(refused);
         }
-        drop(env);
         for x in &owned {
             if let Some(Def::Type(t)) = cb.try_def(x).as_deref()
                 && t.opaque.is_some()
