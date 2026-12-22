@@ -25,6 +25,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
 use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, map_type};
 use shadow_lang::regions::Edge;
+use shadow_lang::resolve::js_cmp;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -2176,12 +2177,13 @@ impl Runtime {
                 fail("runtime", "no match arm matched")
             }
             ExprKind::Record { fields, .. } => {
-                let mut f = Fields::with_capacity(fields.len());
+                let mut vs: Vec<(Text, Value)> = Vec::with_capacity(fields.len());
                 for (n, x) in fields {
-                    let v = self.eval(x, env, fr)?;
-                    f.insert(n.as_str().into(), v);
+                    vs.push((n.as_str().into(), self.eval(x, env, fr)?));
                 }
-                Ok(Value::rec(f))
+                // The fields run in the order they are stored in, and a record holds them by name.
+                vs.sort_by(|(a, _), (b, _)| js_cmp(a, b));
+                Ok(Value::rec(vs.into_iter().collect()))
             }
             ExprKind::Field { e: x, name } => {
                 let r = self.eval(x, env, fr)?;

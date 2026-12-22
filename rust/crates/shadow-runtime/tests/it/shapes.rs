@@ -35,3 +35,43 @@ fn back(): Bool { let found: Result<Two<Int, Text>, HttpError> = Json.decode(Jso
         ],
     );
 }
+
+#[test]
+fn a_record_literal_runs_its_fields_as_they_are_written() {
+    check(
+        r#"
+effect Ticket { fn next(): Int }
+type Four = { a: Int, b: Int, c: Int, d: Int }
+type Pair<a> = { second: a, first: a }
+fn from1<a>(f: fn() -> a / {Ticket}): a { handle f() with Ticket(n = 1) { next() => resume(n, n + 1) } }
+fn zero(): Four { Four { a: 0, b: 0, c: 0, d: 0 } }
+
+fn written(): Four { from1(fn() => Four { d: Ticket.next(), a: Ticket.next(), c: 9, b: Ticket.next() }) }
+fn byName(): Four { from1(fn() => Four { a: Ticket.next(), b: Ticket.next(), c: Ticket.next(), d: Ticket.next() }) }
+fn changed(): Four { from1(fn() => Four { c: Ticket.next(), a: Ticket.next(), ..zero() }) }
+fn inside(): Four { from1(fn() => Four { d: { let x = Ticket.next(); x * 10 }, c: List.sum([Ticket.next(), Ticket.next()]), ..zero() }) }
+fn both<a, e>(f: fn() -> a / {e}, g: fn() -> a / {e}): Pair<a> / {e} { Pair { second: g(), first: f() } }
+fn passed(): Pair<Int> { from1(fn() => both(Ticket.next, Ticket.next)) }
+
+// The first `?` that is written leaves first, before what comes after it runs.
+fn fails(t: Text): Result<Int, Text> { Err(t) }
+fn leaves(): Result<Four, Text> { Ok(Four { d: fails("d")?, a: fails("a")?, b: 1, c: 1 }) }
+fn leavesFirst(): Int { from1(fn() => { let f = fn(r: Result<Int, Text>) => Ok(Four { b: r?, a: Ticket.next(), ..zero() }); let _r = f(fails("b")); Ticket.next() }) }
+
+// It is the same record, whatever order its fields ran in.
+fn same(): Bool { written() == Four { a: 2, b: 3, c: 9, d: 1 } }
+fn json(): Text { Json.encode(written()) }
+"#,
+        &[
+            ("written", "{ a: 2, b: 3, c: 9, d: 1 }"),
+            ("byName", "{ a: 1, b: 2, c: 3, d: 4 }"),
+            ("changed", "{ a: 2, b: 0, c: 1, d: 0 }"),
+            ("inside", "{ a: 0, b: 0, c: 5, d: 10 }"),
+            ("passed", "{ first: 2, second: 1 }"),
+            ("leaves", r#"Err("d")"#),
+            ("leavesFirst", "1"),
+            ("same", "true"),
+            ("json", r#""{\"a\":2,\"b\":3,\"c\":9,\"d\":1}""#),
+        ],
+    );
+}
