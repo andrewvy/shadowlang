@@ -51,6 +51,7 @@ Codebase
                                             (a Markdown file, docs/intro.md, is the guide `intro`;
                                             README.md is the front page)
   shadow edit <file> <file>...              one edit per file, in order, in one process
+  shadow edit <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
   shadow rename <old> <new> | delete <name>
   shadow ls | view <name> | deps <name> | callers <name> | pack <name>
   shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
@@ -250,6 +251,7 @@ const SWITCHES: &[&str] = &[
     "all",
     "any",
     "check",
+    "promote",
     "md",
     "with-dependents",
     "no-browser",
@@ -876,6 +878,14 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
             if json && files.len() > 1 {
                 out(json, "", json!(results));
+            }
+            if a.has("promote") {
+                // `--promote` alone is for dev, `--promote=prod` for another.
+                let env = a.flag("promote").filter(|e| *e != "true").unwrap_or(DEV_ENV);
+                let mut flags = a.flags.clone();
+                flags.remove("promote");
+                let promote = Args { pos: vec!["promote".into(), env.into()], flags, lint_flags: a.lint_flags.clone() };
+                return Box::pin(command(ws, "promote", &promote, json)).await;
             }
             Ok(0)
         }

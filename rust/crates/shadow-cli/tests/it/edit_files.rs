@@ -80,3 +80,36 @@ fn the_first_failing_file_stops_the_rest() {
     let out = fails(w.path(), &["edit", "a.shd", "c.shd", "--intent", "both"]);
     assert!(out.contains("several files"), "{out}");
 }
+
+#[test]
+fn an_edit_can_go_on_to_promote() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    ok(w, &["init"]);
+    std::fs::write(w.join("a.shd"), "fn hi(): Text { \"hi\" }\ntest greets { hi() == \"hi\" }\n").unwrap();
+    let out = ok(w, &["edit", "a.shd", "--promote"]);
+    assert!(out.contains("+ hi") && out.contains("tests: 1/1 pass") && out.contains("promoted: dev"), "{out}");
+    // A failing test keeps the edit and stops the promote.
+    std::fs::write(w.join("a.shd"), "fn hi(): Text { \"ho\" }\n").unwrap();
+    ok(w, &["env", "create", "prod"]);
+    let out = fails(w, &["edit", "a.shd", "--promote=prod"]);
+    assert!(out.contains("~ hi") && out.contains("✗ greets") && !out.contains("promoted: prod"), "{out}");
+}
+
+#[test]
+fn promote_says_what_changed_and_counts_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    ok(w, &["init", "--no-dev"]);
+    let pages: String = (0..14).map(|i| format!("fn page{i}(_r: Request): Response {{ Response.text(200, \"{i}\") }}\n")).collect();
+    let routes: Vec<String> = (0..14).map(|i| format!("Route.get(\"/p{i}\", page{i})")).collect();
+    std::fs::write(w.join("a.shd"), format!("{pages}fn site(): Router {{ Router.routes([{}]) }}\n", routes.join(", "))).unwrap();
+    ok(w, &["edit", "a.shd"]);
+    ok(w, &["env", "create", "prod", "--grant", "Log", "--router", "site"]);
+    ok(w, &["promote", "prod"]);
+    std::fs::write(w.join("b.shd"), "fn page3(_r: Request): Response / {Log} { Log.info(\"three\"); Response.text(200, \"3\") }\n").unwrap();
+    let out = ok(w, &["edit", "b.shd", "--promote=prod"]);
+    assert!(out.contains("effects: as before on 13 routes"), "{out}");
+    assert!(out.contains("effects GET /p3: {Log}  (+Log)"), "{out}");
+    assert!(!out.contains("GET /p4"), "{out}");
+}
