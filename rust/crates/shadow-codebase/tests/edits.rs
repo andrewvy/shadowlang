@@ -213,6 +213,9 @@ fn without_rust_builtins(v: Value) -> Value {
         "Field.update",
         "Field.then",
         "Field.path",
+        "Field.cell",
+        "Field.values",
+        "Column",
         "Table.query",
         "Table.queryCount",
         "Asset",
@@ -279,7 +282,8 @@ fn without_rust_builtins(v: Value) -> Value {
             Value::Array(a) => Value::Array(a.into_iter().map(walk).collect()),
             Value::String(s) => Value::String(
                 s.replace("`Form`, `Decode`, `Encode`, `Handler`, `Respond`, `Extract`", "`Form`")
-                    .replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, "),
+                    .replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, ")
+                    .replace("`Hash`, `Column`, ", "`Hash`, "),
             ),
             x => x,
         }

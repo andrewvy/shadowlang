@@ -3676,6 +3676,9 @@ impl<'e> Checker<'e> {
         if trait_ == "Handler" {
             return self.handler_dict(&t, w);
         }
+        if trait_ == "Column" {
+            return self.column_dict(&t, w);
+        }
         let shown = self.show(&t);
         // A table with an impl that is only for what other tables perform.
         let (help, notes) = match (table_effects(&t), &t, self.env.impl_for(trait_, "Table")) {
@@ -4140,6 +4143,36 @@ impl<'e> Checker<'e> {
             return Err(refuse(self, vec![format!("{what} is text, so these fields cannot come from one: {}", list(&ticks(&bad)))]));
         }
         Ok(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: t.clone(), d: vec![] }))
+    }
+
+    /// Column: the type of a field that a query can compare, because a table keeps it in a column
+    /// of its own (`shadow_db::columns`).
+    fn column_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
+        let inner = if let Type::Option { a } = t { self.zonk(a) } else { t.clone() };
+        let has = match &inner {
+            Type::Int | Type::Text | Type::Bool => true,
+            Type::Named { h, .. } => h == "Bytes" || self.type_def(h)?.names().is_some(),
+            _ => false,
+        };
+        if has {
+            return Ok(Expr::new(ExprKind::Derive { trait_: "Column".into(), ty: t.clone(), d: vec![] }));
+        }
+        let help = if matches!(inner, Type::Param { .. }) {
+            // It stands for an `Option` too, and one inside another has no column.
+            format!("take a {} instead, which may be an `Option` too", tick(&format!("Field<_, {}>", self.show(&inner))))
+        } else {
+            "read the rows and compare them in code, or keep what a query looks for in a field of its own".into()
+        };
+        let shown = self.show(t);
+        Err(self.fail(
+            "S0321",
+            format!("{} has no `Column`", tick(&shown)),
+            DiagParts::default()
+                .label(format!("{} needs {}", tick(&w.via), tick(&format!("Column<{shown}>"))))
+                .note("a query compares what a table keeps in a column of its own: Int, Text, Bool, Bytes, a type whose constructors take no arguments, or an Option of one of these")
+                .help(vec![Help::msg(help)]),
+            &[],
+        ))
     }
 
     /// Handler: the shape of a function a router can call (`Route.get`, `Route.with`,

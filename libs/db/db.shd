@@ -10,15 +10,21 @@
 // its meaning as Shadowlang functions: `db.eval` runs a query over a list with those, and
 // that is the answer every driver must give (the conformance suite compares them).
 //
-// The rules, the same on every database: None comes before every Some, false before true,
-// text is ordered by Unicode code point, and contains/startsWith are case-sensitive.
+// The rules, the same on every database: fields compare by the `Eq` and `Order` of their type.
+// None comes before every Some, false before true, text is ordered by Unicode code point, and
+// contains/startsWith are case-sensitive.
+//
+// A database knows nothing of an `impl Order`. So for a type whose constructors take no arguments
+// the plan names the ones a condition holds for, and says where each one goes in a sort.
 
 // ---------- plans: what the runtime reads ----------
 
 // One condition of a plan. Every op uses the same record; members an op doesn't read stay empty.
 type internal.Node = { op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<internal.Node> }
 
-type internal.SortBy = { path: List<Text>, desc: Bool }
+type internal.Rank = { value: Json, rank: Int }
+
+type internal.SortBy = { path: List<Text>, desc: Bool, ranks: Option<List<internal.Rank>> }
 
 type internal.After = { values: List<Json>, key: Json }
 
@@ -28,76 +34,50 @@ fn internal.node(op: Text, path: List<Text>, value: Json, values: List<Json>, ar
   internal.Node { op, path, value, values, args }
 }
 
-// ---------- the order of values ----------
-
-// Two plan values in a field's order: None first, false before true, text by code point.
-fn internal.cmp(a: Json, b: Json): Ordering {
-  if Json.isNull(a) {
-    if Json.isNull(b) { Equal } else { Less }
-  } else {
-    if Json.isNull(b) {
-      Greater
-    } else {
-      match Json.int(a) {
-        Some(x) => Order.compare(x, Option.withDefault(Json.int(b), 0)),
-        None => match Json.bool(a) {
-          Some(x) => internal.cmpBool(x, Option.withDefault(Json.bool(b), false)),
-          None => internal.cmpText(Option.withDefault(Json.text(a), ""), Option.withDefault(Json.text(b), "")),
-        },
-      }
-    }
-  }
-}
-
-fn internal.cmpBool(x: Bool, y: Bool): Ordering {
-  if x == y { Equal } else { if x { Greater } else { Less } }
-}
-
-// By code point: UTF-8 bytes order the same way. (Text's own Order compares UTF-16 units,
-// which differs only between characters above U+FFFF and those from U+E000 to U+FFFF.)
-fn internal.cmpText(x: Text, y: Text): Ordering {
-  Order.compare(Bytes.toList(Bytes.fromText(x)), Bytes.toList(Bytes.fromText(y)))
-}
-
 // ---------- conditions ----------
 
 /// A condition on a row: a comparison ([db.eq], [db.lt], ...), or others put together with [db.and],
 /// [db.or] and [db.not].
 pub opaque type Cond<r> = { node: internal.Node, test: fn(r) -> Bool } for internal.compareWith, isIn, contains, startsWith, and, or, not, always, internal.holds, internal.condNode
 
-fn internal.compareWith<r, a: Encode>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): Cond<r> {
-  let j = Json.from(v);
-  Cond { node: internal.node(op, Field.path(f), j, [], []), test: fn(x: r) => keep(internal.cmp(Json.from(Field.get(f, x)), j)) }
+fn internal.oneOf<r, a: Column>(f: Field<r, a>, vs: List<a>): internal.Node {
+  internal.node("in", Field.path(f), Json.from(()), List.map(vs, fn(v) => Field.cell(f, v)), [])
+}
+
+fn internal.compareWith<r, a: Column>(op: Text, f: Field<r, a>, v: a, keep: fn(a) -> Bool): Cond<r> {
+  let node = match Field.values(f) {
+    Some(all) => internal.oneOf(f, List.filter(all, keep)),
+    None => internal.node(op, Field.path(f), Field.cell(f, v), [], []),
+  };
+  Cond { node, test: fn(x: r) => keep(Field.get(f, x)) }
 }
 
 /// The field equals the value. Comparing an Option field with None finds the rows without one.
-pub fn eq<r, a: Eq + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("eq", f, v, fn(o) => o == Equal) }
+pub fn eq<r, a: Eq + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("eq", f, v, fn(x: a) => x == v) }
 
 /// The field is anything but the value.
-pub fn ne<r, a: Eq + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ne", f, v, fn(o) => o != Equal) }
+pub fn ne<r, a: Eq + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ne", f, v, fn(x: a) => x != v) }
 
 /// The field comes before the value. None comes before every Some.
-pub fn lt<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("lt", f, v, fn(o) => o == Less) }
+pub fn lt<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("lt", f, v, fn(x: a) => x < v) }
 
 /// The field comes before the value or equals it.
-pub fn le<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("le", f, v, fn(o) => o != Greater) }
+pub fn le<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("le", f, v, fn(x: a) => x <= v) }
 
 /// The field comes after the value.
-pub fn gt<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("gt", f, v, fn(o) => o == Greater) }
+pub fn gt<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("gt", f, v, fn(x: a) => x > v) }
 
 /// The field comes after the value or equals it.
-pub fn ge<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ge", f, v, fn(o) => o != Less) }
+pub fn ge<r, a: Order + Column>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ge", f, v, fn(x: a) => x >= v) }
 
 /// The field is one of the values (at most 1,000).
-pub fn isIn<r, a: Eq + Encode>(f: Field<r, a>, vs: List<a>): Cond<r> {
-  let js = List.map(vs, Json.from);
-  Cond {
-    node: internal.node("in", Field.path(f), Json.from(()), js, []),
-    test: fn(x: r) => {
-      let here = Json.from(Field.get(f, x));
-      !List.isEmpty(List.filter(js, fn(j) => internal.cmp(here, j) == Equal))
-    },
-  }
+pub fn isIn<r, a: Eq + Column>(f: Field<r, a>, vs: List<a>): Cond<r> {
+  let one = fn(x: a) => List.contains(vs, x);
+  let named = match Field.values(f) {
+    Some(all) => List.filter(all, one),
+    None => vs,
+  };
+  Cond { node: internal.oneOf(f, named), test: fn(x: r) => one(Field.get(f, x)) }
 }
 
 /// The text field contains the text, letter case and all.
@@ -135,23 +115,41 @@ fn internal.condNode<r>(c: Cond<r>): internal.Node { c.node }
 // ---------- order ----------
 
 /// One field to sort by, from [db.asc] or [db.desc].
-pub opaque type Sort<r> = { sort: internal.SortBy, cell: fn(r) -> Json } for asc, desc, internal.sortBy, internal.sortCell, internal.isDesc
+pub opaque type Sort<r> = { sort: internal.SortBy, cell: fn(r) -> Json, compare: fn(r, r) -> Ordering } for internal.sort, internal.sortBy, internal.sortCell, internal.compareBy
 
 /// Smallest first: None, then false, then text by code point.
-pub fn asc<r, a: Order + Encode>(f: Field<r, a>): Sort<r> {
-  Sort { sort: internal.SortBy { path: Field.path(f), desc: false }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
-}
+pub fn asc<r, a: Order + Column>(f: Field<r, a>): Sort<r> { internal.sort(f, false) }
 
 /// Largest first.
-pub fn desc<r, a: Order + Encode>(f: Field<r, a>): Sort<r> {
-  Sort { sort: internal.SortBy { path: Field.path(f), desc: true }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
+pub fn desc<r, a: Order + Column>(f: Field<r, a>): Sort<r> { internal.sort(f, true) }
+
+fn internal.sort<r, a: Order + Column>(f: Field<r, a>, desc: Bool): Sort<r> {
+  Sort {
+    sort: internal.SortBy { path: Field.path(f), desc, ranks: Option.map(Field.values(f), fn(all) => internal.ranks(f, all)) },
+    cell: fn(x: r) => Field.cell(f, Field.get(f, x)),
+    compare: fn(x: r, y: r) => if desc { Order.compare(Field.get(f, y), Field.get(f, x)) } else { Order.compare(Field.get(f, x), Field.get(f, y)) },
+  }
+}
+
+type internal.Ranked<a> = { last: Option<a>, rank: Int, ranks: List<internal.Rank> }
+
+// Where each value of a field goes in the order of its type. Equal ones go to the same place.
+fn internal.ranks<r, a: Order + Column>(f: Field<r, a>, all: List<a>): List<internal.Rank> {
+  let ranked = List.fold(List.sort(all), internal.Ranked { last: None, rank: 0, ranks: [] }, fn(so, x) => {
+    let rank = match so.last {
+      Some(before) => if before < x { so.rank + 1 } else { so.rank },
+      None => 0,
+    };
+    internal.Ranked { last: Some(x), rank, ranks: List.append(so.ranks, internal.Rank { value: Field.cell(f, x), rank }) }
+  });
+  ranked.ranks
 }
 
 fn internal.sortBy<r>(s: Sort<r>): internal.SortBy { s.sort }
 
 fn internal.sortCell<r>(s: Sort<r>, x: r): Json { s.cell(x) }
 
-fn internal.isDesc<r>(s: Sort<r>): Bool { s.sort.desc }
+fn internal.compareBy<r>(s: Sort<r>, x: r, y: r): Ordering { s.compare(x, y) }
 
 // ---------- queries ----------
 
@@ -208,7 +206,11 @@ pub fn count<k, r, e>(q: Query<k, r, {e}>): Int / {e} { Table.queryCount(q.table
 // ---------- paging ----------
 
 /// Where a page ended: opaque text, safe to hand to a client and take back.
-pub opaque type Cursor = { at: internal.After } for page, cursorText, cursorFrom
+pub opaque type Cursor = { at: internal.After } for page, cursorText, cursorFrom, Eq.Cursor
+
+impl Eq<Cursor> {
+  fn eq(a: Cursor, b: Cursor): Bool { a.at == b.at }
+}
 
 /// One page: its rows, and where the next one starts if there are more.
 pub type Page<r> = { rows: List<r>, next: Option<Cursor> }
@@ -244,8 +246,8 @@ pub fn cursorFrom(t: Text): Option<Cursor> {
 
 /// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
 /// for tables they hold in a list, and every driver must answer the same.
-pub fn eval<k: Encode, r, e>(q: Query<k, r, {e}>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
-  let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !internal.holds(c, row.value))) && internal.isAfter(q.sorts, q.after, row));
+pub fn eval<k: Order, r, e>(q: Query<k, r, {e}>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+  let kept = List.filter(rows, fn(row) => std.List.all(q.conds, fn(c) => internal.holds(c, row.value)));
   let sorted = internal.sortWith(kept, fn(a, b) => internal.cmpRows(q.sorts, a, b));
   let skipped = std.List.drop(sorted, q.offset);
   match q.limit {
@@ -254,43 +256,12 @@ pub fn eval<k: Encode, r, e>(q: Query<k, r, {e}>, rows: List<TableRow<k, r>>): L
   }
 }
 
-fn internal.cmpRows<k: Encode, r>(sorts: List<Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
-  let byKey = internal.cmp(Json.from(a.key), Json.from(b.key));
-  List.fold(List.reverse(sorts), byKey, fn(later, s) => {
-    let o = internal.cmp(internal.sortCell(s, a.value), internal.sortCell(s, b.value));
-    let o2 = if internal.isDesc(s) { internal.flip(o) } else { o };
-    if o2 == Equal { later } else { o2 }
+// By the first sort in which they differ, or by key.
+fn internal.cmpRows<k: Order, r>(sorts: List<Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
+  List.fold(List.reverse(sorts), Order.compare(a.key, b.key), fn(later, s) => match internal.compareBy(s, a.value, b.value) {
+    Equal => later,
+    o => o,
   })
-}
-
-fn internal.flip(o: Ordering): Ordering {
-  match o {
-    Less => Greater,
-    Greater => Less,
-    Equal => Equal,
-  }
-}
-
-// Whether a row comes after the cursor position in the order.
-fn internal.isAfter<k: Encode, r>(sorts: List<Sort<r>>, after: Option<internal.After>, row: TableRow<k, r>): Bool {
-  match after {
-    None => true,
-    Some(at) => internal.afterFrom(sorts, at.values, at.key, row),
-  }
-}
-
-// The row's position against the cursor's, field by field, then by key.
-fn internal.afterFrom<k: Encode, r>(sorts: List<Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
-  let byKey = internal.cmp(Json.from(row.key), key);
-  let o = List.fold(List.reverse(List.range(0, List.length(sorts))), byKey, fn(later, i) => match List.get(sorts, i) {
-    Some(s) => {
-      let c = internal.cmp(internal.sortCell(s, row.value), Option.withDefault(List.get(vals, i), Json.from(())));
-      let c2 = if internal.isDesc(s) { internal.flip(c) } else { c };
-      if c2 == Equal { later } else { c2 }
-    },
-    None => later,
-  });
-  o == Greater
 }
 
 // A stable insertion sort with a comparison.
@@ -320,10 +291,25 @@ pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
   }
 }
 
-test everyFieldHasOneOrder {
-  let before = fn(a: Json, b: Json) => internal.cmp(a, b) == Less && internal.cmp(b, a) == Greater;
-  let none: Option<Int> = None;
-  before(Json.from(none), Json.from(0)) && before(Json.from(false), Json.from(true)) && before(Json.from(-2), Json.from(1)) && before(Json.from("Z"), Json.from("a")) && before(Json.from("\u{ffff}"), Json.from("\u{1f600}"))
+type internal.Size = Small | Medium | Large
+
+type internal.Shirt = { size: internal.Size, worn: Option<Int>, name: Text }
+
+test aConditionNamesTheConstructorsItHoldsFor {
+  let values = fn(c: Cond<internal.Shirt>) => internal.condNode(c).values;
+  values(lt(.size, Large)) == List.map([Small, Medium], Json.from) && values(ne(.size, Medium)) == List.map([Small, Large], Json.from) && values(isIn(.size, [Large, Large])) == [Json.from(Large)]
+}
+
+test aSortSaysWhereEachConstructorGoes {
+  let bySize: Sort<internal.Shirt> = desc(.size);
+  let ranks = Option.withDefault(internal.sortBy(bySize).ranks, []);
+  List.map(ranks, fn(r) => r.value) == List.map([Small, Medium, Large], Json.from) && List.map(ranks, fn(r) => r.rank) == [0, 1, 2]
+}
+
+test otherFieldsAreComparedByValue {
+  let worn: Cond<internal.Shirt> = gt(.worn, None);
+  let byName: Sort<internal.Shirt> = asc(.name);
+  internal.condNode(worn).op == "gt" && internal.sortBy(byName).ranks == None
 }
 
 test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) => cursorFrom(t) == None) }

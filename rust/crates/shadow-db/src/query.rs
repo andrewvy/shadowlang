@@ -2,57 +2,52 @@
 //! from the layout, never from the plan, and values stay values. Each condition is written so
 //! it is true or false, never NULL, so `not` means what the plan says.
 
-use crate::columns::Layout;
+use crate::columns::{Column, Keeps, Layout};
 use crate::driver::{Cmp, Expr, Kind, Order, SqlValue, Stmt};
-use base64::Engine;
-use serde_json::Value as J;
 use shadow_runtime::eval::{Error, rt_error};
-use shadow_runtime::plan::{CmpOp, Col, Cond, FieldKind, Kind as PKind, Plan, TextOp};
-use std::collections::HashMap;
+use shadow_runtime::plan::{Cell, CmpOp, Col, Cond, Plan, TextOp};
 
-/// The queryable fields of a layout, as the plan check sees them.
-pub fn layout_fields(l: &Layout) -> HashMap<String, FieldKind> {
-    l.columns
-        .iter()
-        .filter_map(|c| {
-            let f = c.field.clone()?;
-            let kind = match c.kind {
-                Kind::Int => PKind::Int,
-                Kind::Text => PKind::Text,
-                Kind::Bool => PKind::Bool,
-                Kind::Bytes => PKind::Bytes,
-                Kind::Json => PKind::Other,
-            };
-            Some((f, FieldKind { kind, nullable: c.nullable }))
-        })
-        .collect()
-}
-
-pub fn key_kind(l: &Layout) -> PKind {
-    if l.key.kind == Kind::Int { PKind::Int } else { PKind::Text }
+fn field<'a>(l: &'a Layout, name: &str) -> Option<&'a Column> {
+    l.columns.iter().find(|c| c.field.as_deref() == Some(name))
 }
 
 /// The column of a plan's column, its kind and whether it can be NULL.
 fn col(l: &Layout, c: &Col) -> Result<(String, Kind, bool), Error> {
     match c {
         Col::Key => Ok((l.key.name.clone(), l.key.kind, false)),
-        Col::Field(f) => {
-            let c = l.columns.iter().find(|c| c.field.as_deref() == Some(f)).ok_or_else(|| rt_error("query", format!("no column for field {f}")))?;
-            Ok((c.name.clone(), c.kind, c.nullable))
+        Col::Field { name, .. } => {
+            let c = field(l, name).ok_or_else(|| rt_error("query", format!("no column for field {name}")))?;
+            Ok((c.name.clone(), c.keeps.kind(), c.nullable))
         }
     }
 }
 
-fn value(kind: Kind, v: &J) -> Result<SqlValue, Error> {
-    Ok(match (kind, v) {
-        (Kind::Int, J::Number(n)) => SqlValue::Int(n.as_i64().unwrap_or(0)),
-        (Kind::Text, J::String(s)) => SqlValue::Text(s.clone()),
-        (Kind::Bool, J::Bool(b)) => SqlValue::Bool(*b),
-        (Kind::Bytes, J::String(s)) => {
-            SqlValue::Bytes(base64::engine::general_purpose::STANDARD.decode(s).map_err(|_| rt_error("query", "bad bytes in a query"))?)
+/// Whether a database can run the plan on these columns. It can't compare one that is kept as
+/// JSON, as an earlier build did with a type whose constructors take no arguments.
+pub fn can_run(l: &Layout, plan: &Plan) -> bool {
+    fn cond(c: &Cond, ok: &impl Fn(&Col) -> bool) -> bool {
+        match c {
+            Cond::All => true,
+            Cond::Cmp(c, ..) | Cond::In(c, _) | Cond::Text(c, ..) => ok(c),
+            Cond::And(cs) | Cond::Or(cs) => cs.iter().all(|c| cond(c, ok)),
+            Cond::Not(c) => cond(c, ok),
         }
-        _ => return Err(rt_error("query", format!("internal: {v} for a {kind:?} column"))),
-    })
+    }
+    let ok = |c: &Col| match c {
+        Col::Key => true,
+        Col::Field { name, .. } => field(l, name).is_some_and(|c| c.keeps != Keeps::Json),
+    };
+    cond(&plan.cond, &ok) && plan.order.iter().all(|o| ok(&o.col))
+}
+
+fn value(v: &Cell) -> SqlValue {
+    match v {
+        Cell::None => SqlValue::Null,
+        Cell::Int(n) => SqlValue::Int(*n),
+        Cell::Bool(b) => SqlValue::Bool(*b),
+        Cell::Text(s) => SqlValue::Text(s.clone()),
+        Cell::Bytes(b) => SqlValue::Bytes(b.clone()),
+    }
 }
 
 /// A plan's condition as a condition on columns, true or false and never NULL: None comes
@@ -62,7 +57,7 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
         Cond::All => Expr::True,
         Cond::Cmp(column, op, v) => {
             let (c, kind, nullable) = col(l, column)?;
-            if v.is_null() {
+            if *v == Cell::None {
                 return Ok(match op {
                     CmpOp::Eq | CmpOp::Le => Expr::IsNull(c),
                     CmpOp::Ne | CmpOp::Gt => Expr::NotNull(c),
@@ -78,7 +73,7 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
                 CmpOp::Gt => Cmp::Gt,
                 CmpOp::Ge => Cmp::Ge,
             };
-            let test = Expr::Cmp { col: c.clone(), kind, op: op2, value: value(kind, v)? };
+            let test = Expr::Cmp { col: c.clone(), kind, op: op2, value: value(v) };
             if !nullable {
                 test
             } else if matches!(op, CmpOp::Ne | CmpOp::Lt | CmpOp::Le) {
@@ -90,13 +85,13 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
         }
         Cond::In(column, vs) => {
             let (c, kind, nullable) = col(l, column)?;
-            let values = vs.iter().filter(|v| !v.is_null()).map(|v| value(kind, v)).collect::<Result<Vec<_>, _>>()?;
+            let values: Vec<SqlValue> = vs.iter().filter(|v| **v != Cell::None).map(value).collect();
             let mut parts = vec![];
             if !values.is_empty() {
                 let t = Expr::In { col: c.clone(), kind, values };
                 parts.push(if nullable { Expr::And(vec![Expr::NotNull(c.clone()), t]) } else { t });
             }
-            if vs.iter().any(|v| v.is_null()) {
+            if vs.contains(&Cell::None) {
                 parts.push(Expr::IsNull(c));
             }
             match parts.len() {
@@ -127,7 +122,8 @@ pub fn select(l: &Layout, table: &str, columns: Vec<String>, plan: &Plan, count:
     let mut order = vec![];
     for o in &plan.order {
         let (c, kind, nullable) = col(l, &o.col)?;
-        order.push(Order { col: c, kind, desc: o.desc, nullable });
+        let ranks = o.ranks.iter().flatten().filter(|(v, _)| *v != Cell::None).map(|(v, rank)| (value(v), *rank)).collect();
+        order.push(Order { col: c, kind, desc: o.desc, nullable, ranks });
     }
     Ok(Stmt::Select { table: table.into(), columns, cond, order, limit: plan.limit, offset: plan.offset })
 }

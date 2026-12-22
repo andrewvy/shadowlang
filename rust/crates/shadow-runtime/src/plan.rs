@@ -18,20 +18,26 @@
 //!
 //! A condition may carry other members (`value`, `values`, `args`) that its op doesn't read:
 //! the library writes every condition as one record type.
-//! ```text
-//! ```
 //!
 //! The meaning is fixed here, the same on every database:
 //! - Values are as `Json.from` writes them: Int, Text and Bool as themselves, `None` as null,
-//!   `Some(x)` as x, Bytes as base64 text.
+//!   `Some(x)` as x, Bytes as base64 text, a constructor without arguments as its name.
 //! - Comparisons follow the type's order: `None` comes before every `Some`, `false` before `true`.
-//!   Text is ordered by Unicode code point (UTF-8 byte order), which every database can do.
+//!   Text is ordered by Unicode code point (UTF-8 byte order), and Bytes by their bytes, which
+//!   every database can do.
+//! - What a type's constructors mean is for its `Eq` and `Order` to say, which a plan can't ask.
+//!   So a condition names the ones it looks for (`in`), and a sort by such a field says where each
+//!   one goes: `"ranks": [{ "value": "Low", "rank": 0 }, ..]`, every value once.
 //! - `contains` and `startsWith` are case-sensitive and take the value literally (no wildcards).
 //! - Every condition is true or false, never unknown: `not` of a comparison with `None` is defined.
 
-use crate::eval::{Error, rt_error};
+use crate::eval::{Defs, Error, rt_error};
+use crate::value::{Record, Value};
 use serde_json::Value as J;
+use shadow_core::ast::{Def, Type, TypeDef};
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// At most this many values in one plan, `isIn` lists included.
 pub const MAX_PARAMS: usize = 1000;
@@ -41,18 +47,20 @@ pub const MAX_LIMIT: i64 = 10_000;
 const MAX_DEPTH: usize = 32;
 
 /// How a field's values are kept, for the check: a field a plan may name has one of these.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Int,
     Text,
     Bool,
     Bytes,
-    /// Anything else (records, lists, variants, Json): not queryable yet.
+    /// A type whose constructors take no arguments: their names.
+    Names(Arc<[String]>),
+    /// Anything else (records, lists, constructors with arguments, Json): not to be compared.
     Other,
 }
 
 /// A field as the check sees it: its kind, and whether it is an Option (None allowed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldKind {
     pub kind: Kind,
     pub nullable: bool,
@@ -77,16 +85,27 @@ pub enum TextOp {
 /// Which column a condition reads: a record field, or the table key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Col {
-    Field(String),
+    Field { name: String, nullable: bool },
     Key,
+}
+
+/// A value of a column. Those of one column are in the order of this type: None first, then by
+/// value, and text by code point. A constructor is its name, which says nothing of its order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cell {
+    None,
+    Int(i64),
+    Bool(bool),
+    Text(String),
+    Bytes(Vec<u8>),
 }
 
 /// A checked condition.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cond {
     All,
-    Cmp(Col, CmpOp, J),
-    In(Col, Vec<J>),
+    Cmp(Col, CmpOp, Cell),
+    In(Col, Vec<Cell>),
     Text(Col, TextOp, String),
     And(Vec<Cond>),
     Or(Vec<Cond>),
@@ -97,6 +116,8 @@ pub enum Cond {
 pub struct OrderBy {
     pub col: Col,
     pub desc: bool,
+    /// Of a column of constructors: each with its place, None's before the others'.
+    pub ranks: Option<Vec<(Cell, i64)>>,
 }
 
 /// A checked plan. `order` ends with the key, so the order is total.
@@ -118,45 +139,55 @@ struct Checker<'a> {
     params: usize,
 }
 
+/// The fields a condition or a sort names, as code writes them.
+fn path_text(x: &J) -> String {
+    x.get("path").and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(".")).unwrap_or_default()
+}
+
 impl Checker<'_> {
+    /// The column that a condition or a sort is on.
     fn col(&self, x: &J) -> Result<(Col, FieldKind), Error> {
-        let Some(path) = x.as_array() else { return Err(bad("a path is a list of field names")) };
+        let Some(path) = x.get("path").and_then(|p| p.as_array()) else { return Err(bad("a path is a list of field names")) };
         let names: Vec<&str> = path.iter().filter_map(|p| p.as_str()).collect();
         if names.len() != path.len() || names.is_empty() {
             return Err(bad("a path is a list of field names"));
         }
         if names == ["$key"] {
-            return Ok((Col::Key, FieldKind { kind: self.key, nullable: false }));
+            return Ok((Col::Key, FieldKind { kind: self.key.clone(), nullable: false }));
         }
         if names.len() > 1 {
             return Err(bad(format!("`.{}` reaches inside a field; queries read top-level fields only for now", names.join("."))));
         }
         match (self.field)(names[0]) {
-            Some(fk) if fk.kind != Kind::Other => Ok((Col::Field(names[0].to_string()), fk)),
-            Some(_) => {
-                Err(bad(format!("`.{}` is not an Int, Text, Bool or Bytes field (or an Option of one), so it can't be compared in a query yet", names[0])))
-            }
+            Some(fk) if fk.kind != Kind::Other => Ok((Col::Field { name: names[0].to_string(), nullable: fk.nullable }, fk)),
+            Some(_) => Err(bad(format!(
+                "`.{}` has no column of its own to compare: it is not an Int, a Text, a Bool, Bytes or a constructor without arguments (or an Option of one)",
+                names[0]
+            ))),
             None => Err(bad(format!("the table's rows have no field `{}`", names[0]))),
         }
     }
 
-    fn value(&mut self, v: &J, fk: FieldKind, path: &str) -> Result<J, Error> {
+    fn count(&mut self) -> Result<(), Error> {
         self.params += 1;
-        if self.params > MAX_PARAMS {
-            return Err(bad(format!("more than {MAX_PARAMS} values in one query")));
-        }
-        let ok = match (v, fk.kind) {
-            (J::Null, _) => fk.nullable,
-            (J::Number(n), Kind::Int) => n.as_i64().is_some(),
-            (J::String(_), Kind::Text) => true,
-            (J::Bool(_), Kind::Bool) => true,
-            (J::String(s), Kind::Bytes) => crate::value::from_json(&serde_json::json!({"$": "bytes", "b": s})).is_ok(),
-            _ => false,
+        if self.params > MAX_PARAMS { Err(bad(format!("more than {MAX_PARAMS} values in one query"))) } else { Ok(()) }
+    }
+
+    fn value(&mut self, v: &J, fk: &FieldKind, path: &str) -> Result<Cell, Error> {
+        self.count()?;
+        let cell = match (v, &fk.kind) {
+            (J::Null, _) => fk.nullable.then_some(Cell::None),
+            (J::Number(n), Kind::Int) => n.as_i64().map(Cell::Int),
+            (J::Bool(b), Kind::Bool) => Some(Cell::Bool(*b)),
+            (J::String(s), Kind::Text) => Some(Cell::Text(s.clone())),
+            (J::String(s), Kind::Names(all)) => all.contains(s).then(|| Cell::Text(s.clone())),
+            (J::String(s), Kind::Bytes) => match crate::value::from_json(&serde_json::json!({"$": "bytes", "b": s})) {
+                Ok(Value::Bytes(b)) => Some(Cell::Bytes(b.to_vec())),
+                _ => None,
+            },
+            _ => None,
         };
-        if !ok {
-            return Err(bad(format!("{} is not a value of the field `{path}`", crate::value::stringify(v))));
-        }
-        Ok(v.clone())
+        cell.ok_or_else(|| bad(format!("{} is not a value of the field `{path}`", crate::value::stringify(v))))
     }
 
     fn cond(&mut self, x: &J, depth: usize) -> Result<Cond, Error> {
@@ -173,30 +204,28 @@ impl Checker<'_> {
             "ge" => Some(CmpOp::Ge),
             _ => None,
         };
-        let path_text =
-            |x: &J| x.get("path").and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(".")).unwrap_or_default();
         if let Some(c) = cmp {
-            let (col, fk) = self.col(x.get("path").unwrap_or(&J::Null))?;
-            if fk.kind == Kind::Bytes && !matches!(c, CmpOp::Eq | CmpOp::Ne) {
-                return Err(bad(format!("Bytes have no order: `.{}` can only be compared for equality", path_text(x))));
+            let (col, fk) = self.col(x)?;
+            if matches!(fk.kind, Kind::Names(_)) && !matches!(c, CmpOp::Eq | CmpOp::Ne) {
+                return Err(bad(format!("the values of `.{}` are in the order their type says: name those to look for, with `in`", path_text(x))));
             }
-            let v = self.value(x.get("value").unwrap_or(&J::Null), fk, &path_text(x))?;
+            let v = self.value(x.get("value").unwrap_or(&J::Null), &fk, &path_text(x))?;
             return Ok(Cond::Cmp(col, c, v));
         }
         Ok(match op {
             "all" => Cond::All,
             "in" => {
-                let (col, fk) = self.col(x.get("path").unwrap_or(&J::Null))?;
+                let (col, fk) = self.col(x)?;
                 let vs = x.get("values").and_then(|v| v.as_array()).ok_or_else(|| bad("`in` takes a list of values"))?;
                 let p = path_text(x);
-                Cond::In(col, vs.iter().map(|v| self.value(v, fk, &p)).collect::<Result<_, _>>()?)
+                Cond::In(col, vs.iter().map(|v| self.value(v, &fk, &p)).collect::<Result<_, _>>()?)
             }
             "contains" | "startsWith" => {
-                let (col, fk) = self.col(x.get("path").unwrap_or(&J::Null))?;
+                let (col, fk) = self.col(x)?;
                 if fk.kind != Kind::Text || fk.nullable {
                     return Err(bad(format!("`{op}` reads a Text field, and `.{}` is not one", path_text(x))));
                 }
-                self.params += 1;
+                self.count()?;
                 let Some(v) = x.get("value").and_then(|v| v.as_str()) else { return Err(bad(format!("`{op}` takes text"))) };
                 Cond::Text(col, if op == "contains" { TextOp::Contains } else { TextOp::StartsWith }, v.to_string())
             }
@@ -212,6 +241,39 @@ impl Checker<'_> {
             other => return Err(bad(format!("unknown condition `{other}`"))),
         })
     }
+
+    /// One field to sort by, and its kind.
+    fn order(&mut self, x: &J) -> Result<(OrderBy, FieldKind), Error> {
+        let (col, fk) = self.col(x)?;
+        let p = path_text(x);
+        let ranks = match (&fk.kind, x.get("ranks").filter(|r| !r.is_null())) {
+            (Kind::Names(all), Some(r)) => {
+                let mut ranks: Vec<(Cell, i64)> = vec![];
+                for x in r.as_array().ok_or_else(|| bad("`ranks` is a list"))? {
+                    let v = self.value(x.get("value").unwrap_or(&J::Null), &fk, &p)?;
+                    let rank = x.get("rank").and_then(|r| r.as_i64()).ok_or_else(|| bad("a rank is a whole number"))?;
+                    if ranks.iter().any(|(y, _)| *y == v) {
+                        return Err(bad(format!("a value of `.{p}` has two ranks")));
+                    }
+                    ranks.push((v, rank));
+                }
+                if ranks.len() != all.len() + usize::from(fk.nullable) {
+                    return Err(bad(format!("a sort by `.{p}` ranks every value it can have")));
+                }
+                let none = ranks.iter().find(|(v, _)| *v == Cell::None).map(|(_, r)| *r);
+                if none.is_some_and(|none| ranks.iter().any(|(v, r)| *v != Cell::None && *r <= none)) {
+                    return Err(bad(format!("None comes before every other value of `.{p}`")));
+                }
+                Some(ranks)
+            }
+            (Kind::Names(_), None) => {
+                return Err(bad(format!("a sort by `.{p}` has to say in which order its values go (`ranks`), which an older shadowlang/db doesn't")));
+            }
+            (_, Some(_)) => return Err(bad(format!("`.{p}` is sorted by value, without `ranks`"))),
+            (_, None) => None,
+        };
+        Ok((OrderBy { col, desc: x.get("desc").and_then(|d| d.as_bool()).unwrap_or(false), ranks }, fk))
+    }
 }
 
 /// Check a plan against a table's fields (`field` answers each field's kind, or None when the
@@ -224,7 +286,7 @@ pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> 
             return Err(bad(format!("unknown part `{k}`")));
         }
     }
-    let mut c = Checker { field, key, params: 0 };
+    let mut c = Checker { field, key: key.clone(), params: 0 };
     let mut cond = match o.get("cond") {
         None | Some(J::Null) => Cond::All,
         Some(w) => c.cond(w, 0)?,
@@ -232,17 +294,14 @@ pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> 
     let mut order = vec![];
     let mut kinds = vec![];
     for x in o.get("order").and_then(|x| x.as_array()).map(|v| v.as_slice()).unwrap_or_default() {
-        let (col, fk) = c.col(x.get("path").unwrap_or(&J::Null))?;
-        if fk.kind == Kind::Bytes {
-            return Err(bad("Bytes have no order, so a query can't sort by them"));
-        }
-        order.push(OrderBy { col, desc: x.get("desc").and_then(|d| d.as_bool()).unwrap_or(false) });
+        let (by, fk) = c.order(x)?;
+        order.push(by);
         kinds.push(fk);
     }
     if order.len() > 8 {
         return Err(bad("at most 8 sort fields"));
     }
-    order.push(OrderBy { col: Col::Key, desc: false });
+    order.push(OrderBy { col: Col::Key, desc: false, ranks: None });
     kinds.push(FieldKind { kind: key, nullable: false });
     if let Some(a) = o.get("after").filter(|a| !a.is_null()) {
         let vals = a.get("values").and_then(|v| v.as_array()).ok_or_else(|| bad("`after` has the values of the last row's sort fields"))?;
@@ -250,10 +309,10 @@ pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> 
             return Err(bad("`after` must have one value per sort field"));
         }
         let mut pos = vec![];
-        for (i, v) in vals.iter().enumerate() {
-            pos.push(c.value(v, kinds[i], "a sort field")?);
+        for (v, kind) in vals.iter().zip(&kinds) {
+            pos.push(c.value(v, kind, "a sort field")?);
         }
-        pos.push(c.value(a.get("key").unwrap_or(&J::Null), kinds[kinds.len() - 1], "the key")?);
+        pos.push(c.value(a.get("key").unwrap_or(&J::Null), &kinds[kinds.len() - 1], "the key")?);
         let after = after_cond(&order, &pos);
         cond = match cond {
             Cond::All => after,
@@ -282,7 +341,10 @@ pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> 
 /// before every other character, so against a row's text such a value is just after the part of it
 /// before the NUL.
 fn without_nul(c: Cond) -> Cond {
-    let before = |v: &J| v.as_str().and_then(|s| s.split_once('\0')).map(|(b, _)| J::from(b));
+    let before = |v: &Cell| match v {
+        Cell::Text(s) => s.split_once('\0').map(|(b, _)| Cell::Text(b.into())),
+        _ => None,
+    };
     match c {
         Cond::Cmp(col, op, v) => match (before(&v), op) {
             (None, _) => Cond::Cmp(col, op, v),
@@ -300,59 +362,64 @@ fn without_nul(c: Cond) -> Cond {
     }
 }
 
+impl OrderBy {
+    /// Whether `a` comes before `b` in this column, smallest first.
+    fn compare(&self, a: &Cell, b: &Cell) -> Ordering {
+        let Some(ranks) = &self.ranks else { return a.cmp(b) };
+        let rank = |v: &Cell| ranks.iter().find(|(x, _)| x == v).map(|(_, r)| *r);
+        rank(a).cmp(&rank(b))
+    }
+
+    /// The rows with a value that comes after `pos` here (`Greater`), or with it (`Equal`).
+    fn rows(&self, is: Ordering, pos: &Cell) -> Cond {
+        let Some(ranks) = &self.ranks else {
+            let op = match (is, self.desc) {
+                (Ordering::Equal, _) => CmpOp::Eq,
+                (_, true) => CmpOp::Lt,
+                (_, false) => CmpOp::Gt,
+            };
+            return Cond::Cmp(self.col.clone(), op, pos.clone());
+        };
+        let is = if self.desc { is.reverse() } else { is };
+        Cond::In(self.col.clone(), ranks.iter().map(|(v, _)| v).filter(|v| self.compare(v, pos) == is).cloned().collect())
+    }
+}
+
 /// Rows strictly after `pos` in the order: (a, b, key) after (va, vb, vk), each field in its direction.
-fn after_cond(order: &[OrderBy], pos: &[J]) -> Cond {
+fn after_cond(order: &[OrderBy], pos: &[Cell]) -> Cond {
     let mut ors = vec![];
     for i in 0..order.len() {
-        let mut ands: Vec<Cond> = (0..i).map(|j| Cond::Cmp(order[j].col.clone(), CmpOp::Eq, pos[j].clone())).collect();
-        ands.push(Cond::Cmp(order[i].col.clone(), if order[i].desc { CmpOp::Lt } else { CmpOp::Gt }, pos[i].clone()));
+        let mut ands: Vec<Cond> = (0..i).map(|j| order[j].rows(Ordering::Equal, &pos[j])).collect();
+        ands.push(order[i].rows(Ordering::Greater, &pos[i]));
         ors.push(if ands.len() == 1 { ands.pop().unwrap() } else { Cond::And(ands) });
     }
     if ors.len() == 1 { ors.pop().unwrap() } else { Cond::Or(ors) }
 }
 
-/// Two values of one field, in the field's order: None first, then by value.
-pub fn compare(a: &J, b: &J) -> Ordering {
-    match (a, b) {
-        (J::Null, J::Null) => Ordering::Equal,
-        (J::Null, _) => Ordering::Less,
-        (_, J::Null) => Ordering::Greater,
-        (J::Number(x), J::Number(y)) => x.as_i64().cmp(&y.as_i64()),
-        (J::String(x), J::String(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (J::Bool(x), J::Bool(y)) => x.cmp(y),
-        _ => Ordering::Equal,
-    }
-}
-
-/// Run a checked plan over rows held in memory: `get(row, col)` reads a column as plan JSON.
+/// Run a checked plan over rows held in memory: `get(row, col)` reads a column.
 /// This is the reference answer every driver must give.
-pub fn run<T>(plan: &Plan, rows: Vec<T>, get: &dyn Fn(&T, &Col) -> J) -> Vec<T> {
-    let mut kept: Vec<T> = rows.into_iter().filter(|r| holds(&plan.cond, r, get)).collect();
-    kept.sort_by(|a, b| {
-        for o in &plan.order {
-            let c = compare(&get(a, &o.col), &get(b, &o.col));
-            let c = if o.desc { c.reverse() } else { c };
-            if c != Ordering::Equal {
-                return c;
-            }
-        }
-        Ordering::Equal
+pub fn run<T>(plan: &Plan, rows: Vec<T>, get: &dyn Fn(&T, &Col) -> Cell) -> Vec<T> {
+    let kept = rows.into_iter().filter(|r| holds(&plan.cond, r, get));
+    let mut kept: Vec<(Vec<Cell>, T)> = kept.map(|r| (plan.order.iter().map(|o| get(&r, &o.col)).collect(), r)).collect();
+    kept.sort_by(|(a, _), (b, _)| {
+        let each = plan.order.iter().zip(a.iter().zip(b)).map(|(o, (x, y))| if o.desc { o.compare(y, x) } else { o.compare(x, y) });
+        each.fold(Ordering::Equal, Ordering::then)
     });
     let skip = plan.offset.max(0) as usize;
     let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-    kept.into_iter().skip(skip).take(take).collect()
+    kept.into_iter().skip(skip).take(take).map(|(_, r)| r).collect()
 }
 
 /// How many rows a plan's condition keeps (order, limit and offset don't count).
-pub fn count<T>(plan: &Plan, rows: &[T], get: &dyn Fn(&T, &Col) -> J) -> usize {
+pub fn count<T>(plan: &Plan, rows: &[T], get: &dyn Fn(&T, &Col) -> Cell) -> usize {
     rows.iter().filter(|r| holds(&plan.cond, *r, get)).count()
 }
 
-fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> J) -> bool {
+fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> Cell) -> bool {
     match c {
         Cond::All => true,
         Cond::Cmp(col, op, v) => {
-            let o = compare(&get(r, col), v);
+            let o = get(r, col).cmp(v);
             match op {
                 CmpOp::Eq => o == Ordering::Equal,
                 CmpOp::Ne => o != Ordering::Equal,
@@ -362,12 +429,9 @@ fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> J) -> bool {
                 CmpOp::Ge => o != Ordering::Less,
             }
         }
-        Cond::In(col, vs) => {
-            let x = get(r, col);
-            vs.iter().any(|v| compare(&x, v) == Ordering::Equal)
-        }
+        Cond::In(col, vs) => vs.contains(&get(r, col)),
         Cond::Text(col, op, needle) => match get(r, col) {
-            J::String(s) => match op {
+            Cell::Text(s) => match op {
                 TextOp::Contains => s.contains(needle.as_str()),
                 TextOp::StartsWith => s.starts_with(needle.as_str()),
             },
@@ -379,76 +443,75 @@ fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> J) -> bool {
     }
 }
 
-/// The kind of a field of this type, for the check.
-pub fn kind_of(t: &shadow_core::ast::Type) -> FieldKind {
-    use shadow_core::ast::Type;
-    let scalar = |t: &Type| match t {
-        Type::Int => Kind::Int,
-        Type::Text => Kind::Text,
-        Type::Bool => Kind::Bool,
-        Type::Named { h, .. } if h == "Bytes" => Kind::Bytes,
-        _ => Kind::Other,
-    };
-    match t {
-        Type::Option { a } => FieldKind { kind: scalar(a), nullable: true },
-        t => FieldKind { kind: scalar(t), nullable: false },
-    }
-}
-
-/// A row value's column as plan JSON (`Json.from`'s encoding).
-pub fn cell(key: &crate::value::Value, row: &crate::value::Value, col: &Col) -> J {
-    let v = match col {
-        Col::Key => key,
-        Col::Field(f) => match row.field(f) {
-            Some(v) => v,
-            None => return J::Null,
+/// A row value's column.
+pub fn cell(key: &Value, row: &Value, col: &Col) -> Cell {
+    let (v, nullable) = match col {
+        Col::Key => (key, false),
+        Col::Field { name, nullable } => match row.field(name) {
+            Some(v) => (v, *nullable),
+            None => return Cell::None,
         },
     };
-    crate::http::to_wire_json(v, 0).unwrap_or(J::Null)
+    match v {
+        Value::Int(n) => Cell::Int(*n),
+        Value::Bool(b) => Cell::Bool(*b),
+        Value::Text(s) => Cell::Text(s.to_string()),
+        Value::Bytes(b) => Cell::Bytes(b.to_vec()),
+        Value::Ctor(c) if nullable => match c.a.first() {
+            Some(Value::Ctor(c)) => Cell::Text(c.c.to_string()),
+            Some(v) => cell(v, &Value::Unit, &Col::Key),
+            None => Cell::None,
+        },
+        Value::Ctor(c) => Cell::Text(c.c.to_string()),
+        _ => Cell::None,
+    }
 }
 
 /// `{ key, value }`, the record `Table.query` answers with.
-pub fn table_row(key: crate::value::Value, value: crate::value::Value) -> crate::value::Value {
-    use crate::value::{Record, Value};
+pub fn table_row(key: Value, value: Value) -> Value {
     thread_local! {
-        static SHAPE: std::sync::Arc<[String]> = vec!["key".to_string(), "value".to_string()].into();
+        static SHAPE: Arc<[String]> = vec!["key".to_string(), "value".to_string()].into();
     }
-    Value::Rec(std::sync::Arc::new(Record::new(SHAPE.with(|s| s.clone()), vec![key, value])))
+    Value::Rec(Arc::new(Record::new(SHAPE.with(|s| s.clone()), vec![key, value])))
 }
 
 /// The queryable kind of each field of a table's row type (none when the row is not a record).
-pub fn row_fields(defs: &dyn crate::eval::Defs, row: &shadow_core::ast::Type) -> Result<std::collections::HashMap<String, FieldKind>, Error> {
-    use shadow_core::ast::{Def, Type};
-    let mut out = std::collections::HashMap::new();
+pub fn row_fields(defs: &dyn Defs, row: &Type) -> Result<HashMap<String, FieldKind>, Error> {
+    let mut out = HashMap::new();
     let Type::Named { h, args } = row else { return Ok(out) };
-    let td = match shadow_lang::core::builtin_typedef(h) {
-        Some(t) => t.clone(),
-        None => match &*defs.get(h)? {
-            Def::Type(t) => t.clone(),
-            _ => return Ok(out),
-        },
-    };
-    if td.opaque.is_some() || td.variants.is_some() {
-        return Ok(out);
-    }
-    let args = args.clone().unwrap_or_default();
-    let sub = |t: &Type| -> Type {
-        match t {
-            Type::Param { i } => args.get(*i as usize).cloned().unwrap_or(Type::Json),
-            Type::Option { a } => match &**a {
-                Type::Param { i } => Type::Option { a: Box::new(args.get(*i as usize).cloned().unwrap_or(Type::Json)) },
-                _ => t.clone(),
-            },
-            _ => t.clone(),
-        }
-    };
-    for (n, t) in td.record.iter().flatten() {
-        out.insert(n.clone(), kind_of(&sub(t)));
+    let record = |td: &TypeDef| if td.opaque.is_none() { td.record.clone().unwrap_or_default() } else { vec![] };
+    let args = args.as_deref().unwrap_or_default();
+    let known = |t: Type| if let Type::Param { i } = t { args.get(i as usize).cloned().unwrap_or(Type::Json) } else { t };
+    for (n, t) in of_type(defs, h, record)?.unwrap_or_default() {
+        let (t, nullable) = match known(t) {
+            Type::Option { a } => (known(*a), true),
+            t => (t, false),
+        };
+        let kind = match &t {
+            Type::Int => Kind::Int,
+            Type::Text => Kind::Text,
+            Type::Bool => Kind::Bool,
+            Type::Named { h, .. } if h == "Bytes" => Kind::Bytes,
+            Type::Named { h, .. } => {
+                let names = of_type(defs, h, |td| Some(td.names()?.into_iter().map(str::to_string).collect()))?;
+                names.flatten().map_or(Kind::Other, Kind::Names)
+            }
+            _ => Kind::Other,
+        };
+        out.insert(n, FieldKind { kind, nullable });
     }
     Ok(out)
 }
 
+/// What `f` makes of the type `h`, if that is one.
+fn of_type<T>(defs: &dyn Defs, h: &str, f: impl FnOnce(&TypeDef) -> T) -> Result<Option<T>, Error> {
+    if let Some(td) = shadow_lang::core::builtin_typedef(h) {
+        return Ok(Some(f(td)));
+    }
+    Ok(if let Def::Type(td) = &*defs.get(h)? { Some(f(td)) } else { None })
+}
+
 /// The kind of a table key type.
-pub fn key_kind(t: &shadow_core::ast::Type) -> Kind {
-    if matches!(t, shadow_core::ast::Type::Int) { Kind::Int } else { Kind::Text }
+pub fn key_kind(t: &Type) -> Kind {
+    if matches!(t, Type::Int) { Kind::Int } else { Kind::Text }
 }

@@ -220,6 +220,18 @@
    }
   ],
   [
+   "Column",
+   {
+    "kind": "type",
+    "name": "Column",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": []
+   }
+  ],
+  [
    "TableRow",
    {
     "kind": "type",
@@ -7207,6 +7219,85 @@
      },
      "eff": []
     }
+   }
+  ],
+  [
+   "Field.cell",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      },
+      {
+       "t": "gen",
+       "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Json"
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Column"
+     ]
+    ]
+   }
+  ],
+  [
+   "Field.values",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "named",
+       "h": "Field",
+       "args": [
+        {
+         "t": "gen",
+         "n": "r"
+        },
+        {
+         "t": "gen",
+         "n": "a"
+        }
+       ]
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "List",
+       "a": {
+        "t": "gen",
+        "n": "a"
+       }
+      }
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Column"
+     ]
+    ]
    }
   ],
   [

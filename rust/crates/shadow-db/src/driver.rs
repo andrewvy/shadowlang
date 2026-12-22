@@ -24,7 +24,8 @@ use shadow_core::error::ShadowError;
 /// says whether another transaction got in the way ([`Failed`]).
 /// 5: several statements at once ([`SqlDriver::run_all`]), [`Stmt::Expect`], [`Why`] a statement
 /// failed, and connections that only read ([`Database::reader`]).
-pub const DRIVER_API: u32 = 5;
+/// 6: [`Order`] may say where each value of the column goes.
+pub const DRIVER_API: u32 = 6;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +116,8 @@ pub struct Order {
     /// Whether the column can be NULL. Where it can't, a driver need not say where NULLs go, so
     /// that an index in the database's own order serves.
     pub nullable: bool,
+    /// If the column isn't sorted by its values: where each of them goes (NULL isn't among them).
+    pub ranks: Vec<(SqlValue, i64)>,
 }
 
 /// What an insert does when a row with the same key is there.

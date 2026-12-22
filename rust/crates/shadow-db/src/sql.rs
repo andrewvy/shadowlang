@@ -64,14 +64,18 @@ impl W<'_> {
         }
     }
 
-    fn order(&self, o: &Order) -> String {
+    fn order(&mut self, o: &Order) -> String {
         let how = match (o.desc, o.nullable) {
             (false, false) => "ASC",
             (false, true) => "ASC NULLS FIRST",
             (true, false) => "DESC",
             (true, true) => "DESC NULLS LAST",
         };
-        format!("{} {how}", self.col(&o.col, o.kind))
+        if o.ranks.is_empty() {
+            return format!("{} {how}", self.col(&o.col, o.kind));
+        }
+        let ranks: Vec<String> = o.ranks.iter().map(|(v, rank)| format!("WHEN {} THEN {rank}", self.param(v))).collect();
+        format!("CASE {} {} END {how}", quote(&o.col), ranks.join(" "))
     }
 }
 
@@ -115,7 +119,8 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
             let wher = w.expr(cond);
             let mut t = format!("SELECT {} FROM {} WHERE {wher}", names(columns), quote(table));
             if !order.is_empty() {
-                t.push_str(&format!(" ORDER BY {}", order.iter().map(|o| w.order(o)).collect::<Vec<_>>().join(", ")));
+                let by: Vec<String> = order.iter().map(|o| w.order(o)).collect();
+                t.push_str(&format!(" ORDER BY {}", by.join(", ")));
             }
             if limit.is_some() || *offset > 0 {
                 let lim = match limit {

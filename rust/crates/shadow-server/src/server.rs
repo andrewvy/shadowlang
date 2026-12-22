@@ -301,17 +301,12 @@ impl State {
                         }
                         out + ")"
                     });
-                    (self.log)(&format!(
-                        "{}: table {} {}{} {} {}{} for {}",
-                        self.env,
-                        s.table,
-                        s.action,
-                        s.from.as_deref().map(|f| format!(" from {}", short_hash(f))).unwrap_or_default(),
-                        if s.action == "created" { "as" } else { "to" },
-                        short_hash(&s.to),
-                        rows.unwrap_or_default(),
-                        short_hash(&ns)
-                    ));
+                    let did = match (s.action, &s.from) {
+                        ("rewritten", _) => "rewritten with the columns of this build".into(),
+                        (action, Some(from)) => format!("{action} from {} to {}", short_hash(from), short_hash(&s.to)),
+                        (action, None) => format!("{action} as {}", short_hash(&s.to)),
+                    };
+                    (self.log)(&format!("{}: table {} {did}{} for {}", self.env, s.table, rows.unwrap_or_default(), short_hash(&ns)));
                 }
                 *self.migration_failed.lock().unwrap() = None;
                 true

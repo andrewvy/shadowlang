@@ -5,8 +5,9 @@
 //!   Text           -> text   (TEXT)
 //!   Bool           -> bool   (INTEGER 0/1 / BOOLEAN)
 //!   Bytes          -> bytes  (BLOB / BYTEA)
+//!   Low | High     -> name   (TEXT): a constructor's name, of a type where none takes an argument
 //!   Option<T>      -> T's column, nullable: None is NULL
-//!   anything else  -> json   (TEXT checked by json_valid / JSONB): lists, records,
+//!   anything else  -> json   (TEXT checked by json_valid / JSONB): lists, records, other
 //!                             variants and Json, written as plain JSON (below)
 //!
 //! A row type that is not a record (Table<Text, Text>, a variant) has one column,
@@ -17,8 +18,9 @@
 //! null), a constructor with no arguments its name ("Open"), one with arguments
 //! {"Name": x} or {"Name": [x, y]}, Bytes base64, Json as is, Unit null.
 //!
-//! This mapping is stable, so a database any earlier version wrote can be served
-//! as it is.
+//! Which columns a table has is kept beside it, so rows read back the way they were written. One
+//! that an earlier build wrote with other columns (it kept names as JSON) gets those of this build
+//! when a server prepares it.
 
 use crate::driver::{ColumnSpec, Kind, SqlValue};
 use base64::Engine;
@@ -31,13 +33,52 @@ use shadow_runtime::value::{CtorVal, Fields, Value, json_int, stringify};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+/// How a column keeps the values of its type. An earlier build that finds one it doesn't know
+/// leaves the table alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keeps {
+    Int,
+    Text,
+    Bool,
+    Bytes,
+    Json,
+    /// The name of a constructor.
+    Name,
+}
+
+impl Keeps {
+    fn of(env: &TypeEnv, t: &Type) -> Keeps {
+        match t {
+            Type::Int => Keeps::Int,
+            Type::Text => Keeps::Text,
+            Type::Bool => Keeps::Bool,
+            Type::Named { h, .. } if h == "Bytes" => Keeps::Bytes,
+            Type::Named { h, .. } if env.def(h).names().is_some() => Keeps::Name,
+            _ => Keeps::Json,
+        }
+    }
+
+    /// The column it takes.
+    pub fn kind(self) -> Kind {
+        match self {
+            Keeps::Int => Kind::Int,
+            Keeps::Text | Keeps::Name => Kind::Text,
+            Keeps::Bool => Kind::Bool,
+            Keeps::Bytes => Kind::Bytes,
+            Keeps::Json => Kind::Json,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Column {
     /// SQL column name.
     pub name: String,
     /// Record field it holds, or None for the single `value` column.
     pub field: Option<String>,
-    pub kind: Kind,
+    #[serde(rename = "kind")]
+    pub keeps: Keeps,
     /// An Option: None is NULL. `ty` is then the type inside the Option.
     pub nullable: bool,
     #[serde(rename = "type")]
@@ -63,6 +104,12 @@ impl Layout {
             [c] if c.field.is_none() => Some(c),
             _ => None,
         }
+    }
+
+    /// Whether rows of one type are written the same way in both.
+    pub fn writes_as(&self, other: &Layout) -> bool {
+        let of = |l: &Layout| l.columns.iter().map(|c| (c.name.clone(), c.keeps, c.nullable)).collect::<Vec<_>>();
+        self.key == other.key && of(self) == of(other)
     }
 }
 
@@ -165,23 +212,12 @@ fn fields_of(env: &TypeEnv, t: &Type) -> Option<Vec<(String, Type)>> {
     Some(rec.iter().map(|(n, ft)| (n.clone(), subst(ft, args_of(t), t))).collect())
 }
 
-fn scalar_kind(t: &Type) -> Option<Kind> {
-    match t {
-        Type::Int => Some(Kind::Int),
-        Type::Text => Some(Kind::Text),
-        Type::Bool => Some(Kind::Bool),
-        Type::Named { h, .. } if h == "Bytes" => Some(Kind::Bytes),
-        _ => None,
-    }
-}
-
-fn column(name: &str, field: Option<&str>, t: &Type) -> Column {
-    if let Type::Option { a } = t
-        && !matches!(**a, Type::Option { .. })
-    {
-        return Column { name: name.into(), field: field.map(str::to_string), kind: scalar_kind(a).unwrap_or(Kind::Json), nullable: true, ty: (**a).clone() };
-    }
-    Column { name: name.into(), field: field.map(str::to_string), kind: scalar_kind(t).unwrap_or(Kind::Json), nullable: false, ty: t.clone() }
+fn column(env: &TypeEnv, name: &str, field: Option<&str>, t: &Type) -> Column {
+    let (t, nullable) = match t {
+        Type::Option { a } if !matches!(**a, Type::Option { .. }) => (&**a, true),
+        _ => (t, false),
+    };
+    Column { name: name.into(), field: field.map(str::to_string), keeps: Keeps::of(env, t), nullable, ty: t.clone() }
 }
 
 /// The columns a row type gets.
@@ -192,8 +228,8 @@ pub fn layout_of(env: &TypeEnv, key: &Type, row: &Type) -> Result<Layout, Error>
         _ => return Err(err("table keys are Text or Int")),
     };
     let columns: Vec<Column> = match fields_of(env, row) {
-        Some(fields) => fields.iter().map(|(n, ft)| column(n, Some(n), ft)).collect(),
-        None => vec![column("value", None, row)],
+        Some(fields) => fields.iter().map(|(n, ft)| column(env, n, Some(n), ft)).collect(),
+        None => vec![column(env, "value", None, row)],
     };
     let has = |n: &str| columns.iter().any(|c| c.name == n);
     let key_name = if has("key") { "key_" } else { "key" };
@@ -207,7 +243,7 @@ impl Layout {
     /// The columns to create, key first.
     pub fn specs(&self) -> Vec<ColumnSpec> {
         std::iter::once(ColumnSpec { name: self.key.name.clone(), kind: self.key.kind, nullable: false })
-            .chain(self.columns.iter().map(|c| ColumnSpec { name: c.name.clone(), kind: c.kind, nullable: c.nullable }))
+            .chain(self.columns.iter().map(|c| ColumnSpec { name: c.name.clone(), kind: c.keeps.kind(), nullable: c.nullable }))
             .collect()
     }
     /// Every column's name, key first: a statement always names them, never `*`.
@@ -419,18 +455,18 @@ fn cell(env: &TypeEnv, c: &Column, v: &Value) -> Result<SqlValue, Error> {
             _ => return Err(bad("a value", &Type::Option { a: Box::new(c.ty.clone()) })),
         }
     }
-    Ok(match c.kind {
-        Kind::Int => SqlValue::Int(to_json(env, &c.ty, v)?.as_i64().unwrap_or_default()),
-        Kind::Text => match to_json(env, &c.ty, v)? {
+    Ok(match c.keeps {
+        Keeps::Int => SqlValue::Int(to_json(env, &c.ty, v)?.as_i64().unwrap_or_default()),
+        Keeps::Text | Keeps::Name => match to_json(env, &c.ty, v)? {
             Json::String(s) => SqlValue::Text(s),
             _ => return Err(bad("a value", &c.ty)),
         },
-        Kind::Bool => SqlValue::Bool(to_json(env, &c.ty, v)?.as_bool().unwrap_or_default()),
-        Kind::Bytes => match v {
+        Keeps::Bool => SqlValue::Bool(to_json(env, &c.ty, v)?.as_bool().unwrap_or_default()),
+        Keeps::Bytes => match v {
             Value::Bytes(b) => SqlValue::Bytes((**b).clone()),
             _ => return Err(bad("a value", &c.ty)),
         },
-        Kind::Json => {
+        Keeps::Json => {
             let json = stringify(&to_json(env, &c.ty, v)?);
             // Each level is two characters at least, so most rows needn't be looked through.
             let levels = if json.len() > 2 * MAX_LEVELS { nested::nesting(&json) } else { 0 };
@@ -450,14 +486,14 @@ fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
         }
         return Err(err(format!("column {} is NULL, and its type has no None", c.name)));
     }
-    let v = match c.kind {
-        Kind::Int => match x {
+    let v = match c.keeps {
+        Keeps::Int => match x {
             SqlValue::Int(n) => Value::Int(*n),
             SqlValue::Real(f) => Value::Int(*f as i64),
             SqlValue::Text(s) => Value::Int(s.parse().map_err(|_| err(format!("column {} holds {s:?}, not an Int", c.name)))?),
             _ => return Err(err(format!("column {} does not hold an Int", c.name))),
         },
-        Kind::Text => Value::text(match x {
+        Keeps::Text => Value::text(match x {
             SqlValue::Text(s) => s.clone(),
             SqlValue::Int(n) => n.to_string(),
             SqlValue::Real(f) => serde_json::Number::from_f64(*f).map(|n| stringify(&Json::Number(n))).unwrap_or_default(),
@@ -465,13 +501,17 @@ fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
             SqlValue::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
             SqlValue::Null => unreachable!(),
         }),
-        Kind::Bool => Value::Bool(matches!(x, SqlValue::Bool(true) | SqlValue::Int(1)) || matches!(x, SqlValue::Text(t) if t == "t")),
-        Kind::Bytes => match x {
+        Keeps::Name => match x {
+            SqlValue::Text(name) => from_json(env, &c.ty, &Json::String(name.clone()))?,
+            _ => return Err(err(format!("column {} does not hold the name of a constructor", c.name))),
+        },
+        Keeps::Bool => Value::Bool(matches!(x, SqlValue::Bool(true) | SqlValue::Int(1)) || matches!(x, SqlValue::Text(t) if t == "t")),
+        Keeps::Bytes => match x {
             SqlValue::Bytes(b) => Value::Bytes(Arc::new(b.clone())),
             SqlValue::Text(s) => Value::Bytes(Arc::new(s.as_bytes().to_vec())),
             _ => return Err(err(format!("column {} does not hold Bytes", c.name))),
         },
-        Kind::Json => {
+        Keeps::Json => {
             let j: Json = match x {
                 SqlValue::Text(s) => nested::from_str(s).map_err(|e| err(format!("column {} is not JSON ({e})", c.name)))?,
                 SqlValue::Int(n) => Json::from(*n),

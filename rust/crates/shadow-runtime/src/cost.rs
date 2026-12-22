@@ -278,7 +278,7 @@ pub(crate) fn of(name: &str) -> Cost {
         // ---------- JSON ----------
         "Json.parse" => before(|a| text(a, 0).len().saturating_mul(8)),
         "Json.encode" | "Json.from" | "Json.canonical" => before(|a| written(arg(a, 0))),
-        "Response.json" | "Request.withJson" => before(|a| written(arg(a, 1))),
+        "Response.json" | "Request.withJson" | "Field.cell" => before(|a| written(arg(a, 1))),
         "Hash.of" => before(|a| digested(arg(a, 0))),
         "Hash.matches" | "Derived.of" => before(|a| digested(arg(a, 1))),
         "Json.without" | "Json.list" => before(|a| cloned(arg(a, 0))),
@@ -415,7 +415,7 @@ mod tests {
         Response.status Response.body Response.isOk Response.file Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
         Auth.bearer Secrets.deriveHmac Layer.requestId Layer.securityHeaders
-        Field.get Field.set Field.update Field.path Table.ref
+        Field.get Field.set Field.update Field.path Field.values Table.ref
         Asset.url Asset.size Asset.mediaType Asset.sha256 Asset.width Asset.height Asset.fromFile
         Derived.key Derived.url Image.width Image.height";
 

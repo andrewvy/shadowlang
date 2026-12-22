@@ -18,23 +18,33 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const APP: &str = r#"
-type Todo = { title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text }
+type Size = Small | Medium | Large
+type State = Open | Waiting | Done | Dropped
+
+type Todo = { title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text, size: Size, state: Option<State>, raw: Bytes }
 table todos: Table<Text, Todo>
 
-fn todo(title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text): Todo { Todo { title, done, due, prio, tag } }
+// An order of its own: who waits comes first, and what is over is all the same.
+fn place(s: State): Int { match s { Waiting => 0, Open => 1, Done => 2, Dropped => 2 } }
+impl Eq<State> { fn eq(a: State, b: State): Bool { place(a) == place(b) } }
+impl Order<State> { fn compare(a: State, b: State): Ordering { Order.compare(place(a), place(b)) } }
+
+fn todo(title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text, size: Size, state: Option<State>, raw: List<Int>): Todo {
+  Todo { title, done, due, prio, tag, size, state, raw: Option.withDefault(Bytes.fromList(raw), Bytes.fromText("")) }
+}
 
 // Awkward values: empty text, accents, a character above U+FFFF and one just below it
 // (they order differently by code point than by UTF-16), the largest and smallest Int,
-// None, and equal sort keys.
+// None, bytes that are no text, and equal sort keys.
 fn seed(): Unit / {Db} {
-  Table.put(todos, "a", todo("Abc", false, Some(3), 1, "a"));
-  Table.put(todos, "b", todo("abc", true, None, 1, "é"));
-  Table.put(todos, "c", todo("", false, Some(5), -9223372036854775808, ""));
-  Table.put(todos, "d", todo("😀 smile", false, Some(5), 9223372036854775807, "a"));
-  Table.put(todos, "e", todo("！wide", true, None, 2, "b"));
-  Table.put(todos, "f", todo("éclair", false, Some(1), 2, "é"));
-  Table.put(todos, "g", todo("Ab", true, Some(9), 0, "c"));
-  Table.put(todos, "h", todo("x%_y", false, None, 1, "a"))
+  Table.put(todos, "a", todo("Abc", false, Some(3), 1, "a", Large, Some(Open), [0]));
+  Table.put(todos, "b", todo("abc", true, None, 1, "é", Small, Some(Dropped), [255, 0]));
+  Table.put(todos, "c", todo("", false, Some(5), -9223372036854775808, "", Medium, None, []));
+  Table.put(todos, "d", todo("😀 smile", false, Some(5), 9223372036854775807, "a", Large, Some(Waiting), [127, 255]));
+  Table.put(todos, "e", todo("！wide", true, None, 2, "b", Small, Some(Done), [128]));
+  Table.put(todos, "f", todo("éclair", false, Some(1), 2, "é", Medium, Some(Waiting), [0, 0]));
+  Table.put(todos, "g", todo("Ab", true, Some(9), 0, "c", Large, Some(Dropped), [255]));
+  Table.put(todos, "h", todo("x%_y", false, None, 1, "a", Medium, None, [0]))
 }
 
 fn base(): List<TableRow<Text, Todo>> / {Db} { db.rows(db.from(todos)) }
@@ -90,6 +100,30 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.where(db.contains(.title, \"\\u{0}\"))",
     "db.from(todos) |> db.where(db.not(db.startsWith(.title, \"Ab\\u{0}\")))",
     "db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.asc(.prio)) |> db.limit(2)",
+    // Constructors go by the order they are declared in, and by a type's own `Eq` and `Order`.
+    "db.from(todos) |> db.where(db.eq(.size, Medium))",
+    "db.from(todos) |> db.where(db.ne(.size, Medium))",
+    "db.from(todos) |> db.where(db.lt(.size, Large))",
+    "db.from(todos) |> db.where(db.le(.size, Small))",
+    "db.from(todos) |> db.where(db.gt(.size, Large))",
+    "db.from(todos) |> db.where(db.not(db.ge(.size, Medium)))",
+    "db.from(todos) |> db.where(db.isIn(.size, [Large, Small, Large]))",
+    "db.from(todos) |> db.where(db.isIn(.size, []))",
+    "db.from(todos) |> db.where(db.eq(.state, Some(Done)))",
+    "db.from(todos) |> db.where(db.ne(.state, Some(Done)))",
+    "db.from(todos) |> db.where(db.eq(.state, None))",
+    "db.from(todos) |> db.where(db.gt(.state, None))",
+    "db.from(todos) |> db.where(db.lt(.state, Some(Open)))",
+    "db.from(todos) |> db.where(db.not(db.lt(.state, Some(Open))))",
+    "db.from(todos) |> db.where(db.isIn(.state, [None, Some(Dropped)]))",
+    "db.from(todos) |> db.orderBy(db.asc(.size))",
+    "db.from(todos) |> db.orderBy(db.desc(.size)) |> db.limit(4)",
+    "db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.asc(.title))",
+    "db.from(todos) |> db.where(db.ne(.tag, \"c\")) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.desc(.size)) |> db.limit(5) |> db.offset(1)",
+    "db.from(todos) |> db.orderBy(db.asc(.state)) |> db.offset(3)",
+    "db.from(todos) |> db.where(db.eq(.raw, Bytes.fromText(\"\")))",
+    "db.from(todos) |> db.where(db.gt(.raw, Bytes.fromText(\"\\u{7f}\")))",
+    "db.from(todos) |> db.orderBy(db.desc(.raw))",
 ];
 
 fn source() -> String {
@@ -117,6 +151,10 @@ fn paged0(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.asc(.due)
 fn whole0(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.asc(.due)) |> db.orderBy(db.desc(.title))) }
 fn paged1(): List<Todo> / {Db} { pages(db.from(todos) |> db.where(db.ne(.tag, "c")) |> db.orderBy(db.desc(.prio)), None, 20) }
 fn whole1(): List<Todo> / {Db} { db.all(db.from(todos) |> db.where(db.ne(.tag, "c")) |> db.orderBy(db.desc(.prio))) }
+fn paged2(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.desc(.size)), None, 20) }
+fn whole2(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.desc(.size))) }
+fn paged3(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.asc(.raw)), None, 20) }
+fn whole3(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.asc(.raw))) }
 fn firstOpen(): Option<Todo> / {Db} { db.first(db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.asc(.title))) }
 "#,
     );
@@ -171,12 +209,18 @@ fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &N
         ("db.from(todos) |> db.where(db.startsWith(.title, \"Ab\"))", "[a, g]"),
         ("db.from(todos) |> db.where(db.contains(.title, \"%\"))", "[h]"),
         ("db.from(todos) |> db.orderBy(db.asc(.due)) |> db.orderBy(db.desc(.prio)) |> db.limit(3) |> db.offset(1)", "[b, h, f]"),
+        ("db.from(todos) |> db.where(db.lt(.size, Large))", "[b, c, e, f, h]"),
+        ("db.from(todos) |> db.orderBy(db.asc(.size))", "[b, e, c, f, h, a, d, g]"),
+        ("db.from(todos) |> db.where(db.eq(.state, Some(Done)))", "[b, e, g]"),
+        ("db.from(todos) |> db.where(db.lt(.state, Some(Open)))", "[c, d, f, h]"),
+        ("db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.asc(.title))", "[c, h, f, d, a, g, b, e]"),
+        ("db.from(todos) |> db.orderBy(db.desc(.raw))", "[b, g, e, d, f, a, h, c]"),
     ] {
         let i = QUERIES.iter().position(|x| *x == q).unwrap();
         let got = keys(&call(defs, handler.clone(), ns, &format!("run{i}")));
         assert_eq!(got, want, "{what}: {q}");
     }
-    for p in ["0", "1"] {
+    for p in ["0", "1", "2", "3"] {
         let paged = call(defs, handler.clone(), ns, &format!("paged{p}"));
         let whole = call(defs, handler.clone(), ns, &format!("whole{p}"));
         if paged != whole {
@@ -231,6 +275,23 @@ fn a_plan_that_does_not_fit_the_table_is_refused() {
         (serde_json::json!({"cond": {"op": "eq", "path": ["prio"], "value": "x"}}), "is not a value of the field"),
         (serde_json::json!({"cond": {"op": "eq", "path": ["prio"], "value": null}}), "is not a value of the field"),
         (serde_json::json!({"cond": {"op": "contains", "path": ["due"], "value": "1"}}), "reads a Text field"),
+        (serde_json::json!({"cond": {"op": "contains", "path": ["size"], "value": "S"}}), "reads a Text field"),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["size"], "value": "Huge"}}), "is not a value of the field"),
+        // Which constructor comes first is for the type to say.
+        (serde_json::json!({"cond": {"op": "lt", "path": ["size"], "value": "Large"}}), "name those to look for, with `in`"),
+        (serde_json::json!({"order": [{"path": ["size"]}]}), "in which order its values go (`ranks`)"),
+        (serde_json::json!({"order": [{"path": ["prio"], "ranks": [{"value": 1, "rank": 0}]}]}), "sorted by value, without `ranks`"),
+        (serde_json::json!({"order": [{"path": ["size"], "ranks": [{"value": "Small", "rank": 0}]}]}), "ranks every value it can have"),
+        (
+            serde_json::json!({"order": [{"path": ["size"], "ranks": [{"value": "Small", "rank": 0}, {"value": "Small", "rank": 1}, {"value": "Large", "rank": 2}]}]}),
+            "has two ranks",
+        ),
+        (
+            serde_json::json!({"order": [{"path": ["state"], "ranks": [
+                {"value": "Open", "rank": 0}, {"value": "Waiting", "rank": 1}, {"value": "Done", "rank": 2}, {"value": "Dropped", "rank": 2}, {"value": null, "rank": 0}
+            ]}]}),
+            "None comes before every other value",
+        ),
         (serde_json::json!({"limit": 10001}), "at most 10000"),
         (serde_json::json!({"sql": "DROP TABLE todos"}), "unknown part `sql`"),
     ] {
