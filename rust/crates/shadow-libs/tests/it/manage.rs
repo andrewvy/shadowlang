@@ -697,6 +697,76 @@ async fn libraries_that_disagree_on_a_shared_type_are_refused() {
     remove_library(&mut app, "main", "a", "color").await.unwrap();
 }
 
+/// `acme/color` 1.0.0, and 1.1.0 with an `Order` of its own for the same `Color`.
+async fn color_with_order() -> (Registry, SoftwareSigner) {
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let mut color = fresh().await;
+    edit(&mut color, "pub type Color = { r: Int, g: Int }\npub type Pair<a> = { l: a, r: a }\npub fn black(): Color { Color { r: 0, g: 0 } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.0.0").await.unwrap();
+    edit(&mut color, "impl Order<Color> { fn compare(a: Color, b: Color): Ordering { Order.compare(b.g, a.g) } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.1.0").await.unwrap();
+    (reg, signer)
+}
+
+#[tokio::test]
+async fn an_upgrade_with_an_impl_moves_the_code_that_used_the_built_in_one() {
+    let (reg, _) = color_with_order().await;
+    let pinned = |version| AddOptions { version: Some(version), ..add("acme/color", Some(&reg), &[]) };
+    let code = "fn darkest(xs: List<color.Color>): List<color.Color> { List.sort(xs) }";
+    let mut want = fresh().await;
+    add_library(&mut want, pinned("1.1.0")).await.unwrap();
+    edit(&mut want, code).await;
+
+    let mut app = fresh().await;
+    add_library(&mut app, pinned("1.0.0")).await.unwrap();
+    edit(&mut app, code).await;
+    let (_, r) = upgrade_library(&mut app, &up("color", &reg)).await.unwrap();
+    assert!(r.unwrap().todos.is_empty());
+    assert_eq!(ns(&mut app).await["darkest"], ns(&mut want).await["darkest"]);
+}
+
+#[tokio::test]
+async fn a_librarys_type_keeps_the_built_in_impl_its_code_uses() {
+    let (reg, _) = color_with_order().await;
+    let mut app = fresh().await;
+    add_library(&mut app, AddOptions { version: Some("1.0.0"), ..add("acme/color", Some(&reg), &[]) }).await.unwrap();
+    let save = async |cb: &mut Codebase, src: &str| {
+        cb.edit("main", &EditRequest { source: Some(src.into()), author: "a".into(), intent: "x".into(), ..Default::default() }).await
+    };
+    let compare = "{ fn compare(a: color.Pair<Int>, b: color.Pair<Int>): Ordering { Order.compare(b.l, a.l) } }";
+    let (id, _) = id_of(save(&mut app, &format!("impl Order<color.Pair<Int>> {compare}")).await);
+    assert_eq!(id, "S0323");
+    // Named, for the calls that ask for it, and an impl of a trait that code may differ on, are fine.
+    save(&mut app, &format!("impl byLeft: Order<color.Pair<Int>> {compare}")).await.unwrap();
+    save(&mut app, "impl Show<color.Color> { fn show(c: color.Color): Text { Int.toText(c.r) } }").await.unwrap();
+}
+
+#[tokio::test]
+async fn libraries_agree_on_the_impls_of_a_shared_type() {
+    let (reg, signer) = color_with_order().await;
+    let build = async |code: &str, name: &str| {
+        let mut lib = fresh().await;
+        add_library(&mut lib, AddOptions { version: Some("1.0.0"), ..add("acme/color", Some(&reg), &[]) }).await.unwrap();
+        edit(&mut lib, code).await;
+        publish(&mut lib, &reg, &signer, name, "1.0.0").await.unwrap();
+    };
+    build("pub fn sorted(xs: List<color.Color>): List<color.Color> { List.sort(xs) }", "acme/sorter").await;
+    build("pub fn darker(c: color.Color): color.Color { color.Color { ..c, r: 0 } }", "acme/paint").await;
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/color", Some(&reg), &[])).await.unwrap();
+    // paint takes and gives colors, and never puts them in order.
+    add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    let (id, msg) = id_of(add_library(&mut app, add("acme/sorter", Some(&reg), &[])).await);
+    assert_eq!(id, "S0915", "{msg}");
+    assert!(msg.contains("`sorted` in `sorter`") && msg.contains("uses the `Order` that `color.Color` has in acme/color 1.0.0"), "{msg}");
+
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/sorter", Some(&reg), &[])).await.unwrap();
+    let (id, _) = id_of(upgrade_library(&mut app, &up("color", &reg)).await);
+    assert_eq!(id, "S0915");
+}
+
 #[tokio::test]
 async fn a_dependency_kept_out_of_the_api_stays_private() {
     let reg = color_and_paint().await;

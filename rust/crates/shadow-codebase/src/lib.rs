@@ -12,6 +12,7 @@ pub mod docs;
 mod edit;
 mod env;
 pub mod fix;
+mod impls;
 pub mod index;
 mod names;
 mod queries;
