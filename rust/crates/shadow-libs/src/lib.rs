@@ -377,11 +377,14 @@ pub const KNOWN_STD: &[(&str, &str)] = &[
     // 0.3.0's opaque types had no JSON of their own: `Json.from` wrote what is inside them.
     ("0.3.0", "sh1_4aa4eb33931224d34b01bd43fa01d491"),
     ("0.3.0", "sh2_8573199606bbf0762f2faec3a89a82f24db5e8068c6f199d8dbcf76d6dcfcbe4"),
+    // 0.4.0's opaque types had no `Eq` of their own: `==` compared what is inside them.
+    ("0.4.0", "sh1_4ba976bfd648ee7652bd592caa6ffd0b"),
+    ("0.4.0", "sh2_6c2b64bcc119ed90226af9e38af75c612bee5e880eb255035bfb83b1f7b21353"),
 ];
 
 /// The standard library's version, which is the toolchain's version. It is part of std's release
 /// record, so changing it changes std's release hash.
-pub const STD_VERSION: &str = "0.4.0";
+pub const STD_VERSION: &str = "0.5.0";
 
 /// The toolchain's version, which is the standard library's version.
 pub fn std_version() -> String {
@@ -485,7 +488,9 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
     Ok(StdDocs { map, objects, defs })
 }
 
-/// The releases of std so far say who may look inside an opaque type in the type itself.
+/// The releases of std so far say who may look inside an opaque type in the type itself. So a type
+/// whose list changes is another type, and rows that hold one have to migrate: leave the lists as
+/// they are, and write what is new by way of the functions on them.
 const STD_LISTS_IN_TYPES: bool = true;
 
 static STD: OnceLock<tokio::sync::OnceCell<Arc<StdRelease>>> = OnceLock::new();
@@ -570,7 +575,7 @@ pub async fn std_release() -> Result<Arc<StdRelease>> {
 /// every std file: a large part of `shadow lib add` or `lib publish`). tests/known_std.rs
 /// builds std and checks these.
 pub const TOOLCHAIN_STD: &[(&str, &str)] =
-    &[("sh1", "sh1_4ba976bfd648ee7652bd592caa6ffd0b"), ("sh2", "sh2_6c2b64bcc119ed90226af9e38af75c612bee5e880eb255035bfb83b1f7b21353")];
+    &[("sh1", "sh1_8b50fc31377d57d2664cef69d98386b6"), ("sh2", "sh2_2eb57874d4dc07003ce24c9ae156d5b99895012ed5a183a2db7a34ae07ba1d8e")];
 
 /// The hash of the std this toolchain builds, when it is known without building it (not with
 /// SHADOW_STD_SOURCE, which builds std from another folder).
@@ -941,17 +946,8 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
             let Some(t) = d.as_term() else { continue };
             let name = shadow_lang::print::Names::term(&names, x).unwrap_or_else(|| short_hash(x));
             let comp = x.contains('.').then(|| key_of(x).to_string());
-            let mut as_refs = t.clone();
-            if let Some(c) = &comp {
-                as_refs.body = map_expr(as_refs.body, &mut |mut e| {
-                    if let ExprKind::CRef { i, d } = &e.k {
-                        e.k = ExprKind::Ref { h: format!("{c}.{i}"), d: d.clone() };
-                    }
-                    e
-                });
-            }
             let is_test = matches!(&*d, Def::Test(_));
-            let mut again = match shadow_lang::typecheck::check_term(&name, &as_refs, is_test, &env) {
+            let mut again = match shadow_lang::typecheck::check_term(&name, &shadow_codebase::by_hash(x, t), is_test, &env) {
                 Ok(r) => r.def,
                 Err(e) => {
                     let mut refused = lib_error(

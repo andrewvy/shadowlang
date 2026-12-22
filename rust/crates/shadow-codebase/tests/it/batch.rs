@@ -3,6 +3,7 @@
 use shadow_codebase::{Codebase, EditRequest, EditResult, Env};
 use shadow_core::ast::{Def, ExprKind};
 use shadow_lang::core::map_expr;
+use shadow_lang::lint::{Level, LintConfig};
 use shadow_lang::typecheck::check_term;
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -15,7 +16,9 @@ pub(crate) async fn codebase() -> Codebase {
 
 /// Save `src`. The error of an edit that is refused comes as JSON (message, label, notes, help).
 pub(crate) async fn edit(cb: &mut Codebase, src: &str) -> Result<EditResult, String> {
-    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    // What is written by chance may never end. It is only checked here, not run.
+    let lints = LintConfig { levels: Some([("endless_recursion".to_string(), Level::Allow)].into()), allow: None };
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), lints: Some(lints), ..Default::default() };
     cb.edit("main", &req).await.map_err(|e| e.to_json().to_string())
 }
 

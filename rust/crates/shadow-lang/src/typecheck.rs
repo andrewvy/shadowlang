@@ -10,11 +10,11 @@
 
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
-    erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff,
-    plain_encode, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
+    erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
+    parse_local_eff, plain_dict, plain_encode, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::flows::{facts_in, may_store_flows, worth_storing};
-use crate::kept::{Kept, SECRET, unkept};
+use crate::kept::{Kept, SECRET, carries, unkept};
 use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::regions;
@@ -98,6 +98,9 @@ pub fn head_key(t: &Type) -> Option<String> {
     })
 }
 
+/// A use of a trait that comes from the structure of a type alone: the trait, the type and where.
+pub type Plain = (&'static str, Type, Option<Span>);
+
 /// Whether the check of a definition follows the code into whatever it calls, for all of which
 /// `term_def` has to know the code then. Labelled data is followed there (`labels.rs`), and so are
 /// functions that run under a handler of a built-in effect (`later.rs`), and what goes into a
@@ -112,8 +115,9 @@ pub struct CheckResult {
     /// The effects the body actually performs.
     pub performed: Vec<String>,
     pub holes: Vec<(String, String)>,
-    /// The types it writes as JSON by their structure alone, and where. `def` says nothing of these.
-    pub written: Vec<(Type, Option<Span>)>,
+    /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
+    /// writes JSON, `Eq` where it compares) and the type. `def` says nothing of these.
+    pub plain: Vec<Plain>,
     /// The definition with the checker's choices filled in: dictionaries for trait bounds and methods.
     pub def: TermDef,
 }
@@ -124,6 +128,20 @@ pub struct CheckResult {
 /// differ on that. What a trait of your own is for, only you know.
 pub fn has_to_agree(trait_: &str) -> bool {
     matches!(trait_, "Encode" | "Decode") || values_depend_on(trait_)
+}
+
+/// Is this `None` or `[]`, written out? Both are of a built-in type, which has the one `Eq`.
+fn holds_nothing(e: &Expr) -> bool {
+    match &e.k {
+        ExprKind::Ctor { type_, ctor, .. } => type_ == "Option" && ctor == "None",
+        ExprKind::List { items } => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Is this an operator that goes by the order of two values?
+fn compares_order(name: &str) -> bool {
+    matches!(name, "<" | "<=" | ">" | ">=")
 }
 
 /// Whether values can depend on which impl of the trait their type has.
@@ -507,8 +525,8 @@ pub struct Checker<'e> {
     deriving: Vec<(String, Type)>,
     /// The types looked at for the first of `deriving`.
     looked_inside: usize,
-    /// The types written as JSON by their structure alone, and where (`CheckResult::written`).
-    written: Vec<(Type, Option<Span>)>,
+    /// What is done by the structure of a type alone (`CheckResult::plain`).
+    plain: Vec<Plain>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
 }
@@ -574,6 +592,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
         x = x.because(move |exp| Some(Label { span: ds.ret, message: format!("expected {} because of this return type", tick(exp)) }));
     }
     c.expect(lam_ret, sig_ret, x).map_err(diag)?;
+    c.settle_orders();
     c.check_paths(true).map_err(diag)?;
     c.check_html_holes().map_err(diag)?;
     c.solve_effects().map_err(diag)?;
@@ -672,7 +691,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
-    Ok(CheckResult { effects: declared, performed: perf, holes, written: c.written, def })
+    Ok(CheckResult { effects: declared, performed: perf, holes, plain: c.plain, def })
 }
 
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
@@ -722,7 +741,7 @@ impl<'e> Checker<'e> {
             getters: HashMap::new(),
             deriving: vec![],
             looked_inside: 0,
-            written: vec![],
+            plain: vec![],
             field_effs: HashMap::new(),
         }
     }
@@ -1364,7 +1383,7 @@ impl<'e> Checker<'e> {
                         ));
                     }
                 }
-                "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" | "Workflows.start" | "Workflows.signal" => {
+                name if carries(name) => {
                     let whose = if r.name.starts_with("Jobs.") {
                         "a job's argument"
                     } else if r.name == "Workflows.start" {
@@ -1603,6 +1622,15 @@ impl<'e> Checker<'e> {
         self.fail("S0309", "infinite type", DiagParts::default().label(format!("this would have to contain itself: {}", tick(shown))), &[])
     }
 
+    /// What `fn(a, b) => a < b` compares is numbers, where nothing says otherwise.
+    fn settle_orders(&mut self) {
+        let compared = self.wants.values().filter(|w| compares_order(&w.via)).flat_map(|w| &w.items);
+        let open: Vec<u32> = compared.filter_map(|it| if let Type::Var { id } = self.zonk_ro(&it.ty) { Some(id) } else { None }).collect();
+        for id in open {
+            self.subst.entry(id).or_insert(Type::Int);
+        }
+    }
+
     /// Unify a found type `x` with an expected type `y`. Effects are checked by inclusion.
     /// `pol` is the variance: 1 where `x` flows into `y`, -1 under a function parameter, 0 both ways.
     fn unify(&mut self, x: &Type, y: &Type, pol: i8) -> CR<()> {
@@ -1832,8 +1860,9 @@ impl<'e> Checker<'e> {
         if op == Some("++") {
             notes.push("`++` joins two `Text` values".into());
         }
-        if matches!(op, Some("==" | "!=")) {
-            notes.push(format!("{} compares two values of the same type", tick(op.unwrap())));
+        let order = op.is_some_and(compares_order);
+        if let Some(op) = op.filter(|op| order || matches!(*op, "==" | "!=")) {
+            notes.push(format!("{} compares two values of the same type", tick(op)));
         }
         if matches!(op, Some("&&" | "||" | "!")) {
             notes.push(format!("{} works on {} values", tick(op.unwrap()), tick("Bool")));
@@ -1850,7 +1879,12 @@ impl<'e> Checker<'e> {
                 Applicability::Maybe,
             ));
         } else if matches!(expected, Type::Option { a } if self.show(a) == f) {
-            help.push(fix("wrap the value in `Some`", wrap("Some(", ")"), Applicability::Maybe));
+            // `None` comes before every `Some`, which is seldom what `limit < 3` is to ask.
+            help.push(if order {
+                Help::msg("give the left side a value for `None` first, as in `Option.withDefault(limit, 0) < 3`")
+            } else {
+                fix("wrap the value in `Some`", wrap("Some(", ")"), Applicability::Maybe)
+            });
         } else if matches!(found, Type::Option { a } if self.show(a) == e) {
             help.push(fix("give a value for `None`", wrap("Option.withDefault(", ", ?default)"), Applicability::Placeholder));
             notes.push("or handle both cases: `match value { Some(v) => v, None => ... }`".into());
@@ -2786,6 +2820,10 @@ impl<'e> Checker<'e> {
         if built_in && let Some(r) = self.ruled.get_mut(ruled) {
             r.args = args.iter().map(|x| x.span.clone()).collect();
         }
+        // `x == None` and `xs == []` ask whether there is anything, never what it is equal to.
+        if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "==" || name == "!=") && args.iter().any(holds_nothing) {
+            self.wants.remove(&key(f));
+        }
         let ft = self.resolve(&ft0);
         if using.is_some_and(|u| !u.is_empty()) {
             self.apply_using(f, using.unwrap())?;
@@ -3424,10 +3462,17 @@ impl<'e> Checker<'e> {
                 ExprKind::CRef { i, .. } => ExprKind::CRef { i: *i, d: Some(ds) },
                 ExprKind::BRef { name, .. } => ExprKind::BRef { name: name.clone(), d: Some(ds) },
                 ExprKind::Builtin { name, .. } => {
-                    // Plain data: left out (see `writes_json`).
-                    let plain = if let [d] = &ds[..] { plain_encode(d) } else { None };
-                    self.written.extend(plain.map(|t| (t.clone(), w.at.as_deref().map(NodeSpan::span))));
-                    ExprKind::Builtin { name: name.clone(), d: plain.is_none().then_some(ds) }
+                    let plain = if let [d] = &ds[..] { plain_dict(d) } else { None };
+                    let left_out = match (plain, left_out_of(name)) {
+                        (Some((trait_, ty)), Some(tr)) if tr == trait_ => {
+                            self.plain.push((tr, ty.clone(), w.at.as_deref().map(NodeSpan::span)));
+                            true
+                        }
+                        // These are in one order, for all code (S0323).
+                        (Some((_, Type::Int | Type::Text)), _) => compares_order(name),
+                        _ => false,
+                    };
+                    ExprKind::Builtin { name: name.clone(), d: (!left_out).then_some(ds) }
                 }
                 k => k.clone(),
             };
@@ -3570,8 +3615,8 @@ impl<'e> Checker<'e> {
     /// The dictionary of a trait at a type: a bound of this definition, an impl, or the type's structure.
     fn dict_for(&mut self, trait_: &str, t0: &Type, w: &Want) -> CR<Expr> {
         let mut t = self.zonk(t0);
-        if trait_ == "Encode" {
-            // Nothing says what `Json.from([])` is a list of, as no value of that type is there.
+        if trait_ == "Encode" || left_out_of(&w.via) == Some(trait_) {
+            // Nothing says what `Json.from([])` or `xs == []` is a list of, as no value of that type is there.
             t = map_type(t, &mut |x| if matches!(x, Type::Var { .. }) { Type::Unit } else { x });
         }
         let tn = self.trait_name(trait_);
@@ -3926,16 +3971,19 @@ impl<'e> Checker<'e> {
                     _ => Ok(x.clone()),
                 }
             }
+            // Two of them are equal when all in them is.
+            Type::Request | Type::Response if trait_ == "Eq" => Ok(x),
             _ => {
                 let tn = self.trait_name(trait_);
                 let shown = self.show(&x);
                 let shown_whole = self.show(whole);
+                let without = if trait_ == "Eq" { "functions" } else { "functions, requests and responses" };
                 Err(self.fail(
                     "S0321",
                     format!("{} has no {}", tick(&shown), tick(&tn)),
                     DiagParts::default()
                         .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown_whole}>"))))
-                        .note(format!("{} comes from a type's structure only for data: functions, requests and responses do not have it", tick(&tn))),
+                        .note(format!("{} comes from a type's structure only for data: {without} do not have it", tick(&tn))),
                     &[],
                 ))
             }
@@ -4211,7 +4259,7 @@ impl<'e> Checker<'e> {
         {
             let d = self.dict_for("Encode", json, w)?;
             match plain_encode(&d) {
-                Some(t) => self.written.push((t.clone(), w.at.as_deref().map(NodeSpan::span))),
+                Some(t) => self.plain.push(("Encode", t.clone(), w.at.as_deref().map(NodeSpan::span))),
                 None => found[at] = Some(d),
             }
         }
@@ -4230,7 +4278,8 @@ impl<'e> Checker<'e> {
         let tn = self.trait_name(trait_);
         let td = self.type_def(h)?;
         let outer = self.env.type_name(h);
-        if td.opaque.is_some() {
+        // What a job carries only has to be data, which `check_ruled` looks at.
+        if td.opaque.is_some() && !carries(&w.via) {
             if tables().opaque_traits.get(h).is_some_and(|ts| ts.iter().any(|t| t == trait_)) {
                 return Ok(false);
             }
@@ -4267,24 +4316,36 @@ impl<'e> Checker<'e> {
     fn opaque_note(&self, trait_: &str, h: &str, outer: &str) -> String {
         let shown = tick(outer);
         let own = tick(&format!("impl {trait_}<{outer}> {{ ... }}"));
+        // What the type itself has to say, and what to do with its library's functions instead.
+        let (says, instead) = match trait_ {
+            "Encode" => (format!("how to write {shown} as JSON"), "write what one of the library's functions gives for it"),
+            "Eq" => (format!("when two of {shown} are equal"), "compare what one of the library's functions gives for them"),
+            "Order" => (format!("which of two {shown} comes first"), "compare what one of the library's functions gives for them"),
+            _ => (String::new(), ""),
+        };
         match trait_ {
             "Encode" if h == "Secret" => "a secret cannot be written as JSON; read it with `declassify(s, \"reason\")` first".into(),
+            "Eq" if h == "Secret" => "compare a secret with a text by `Secret.equals(s, text)`, which takes as long whether they are equal or not".into(),
             _ if h == "Secret" => "secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into(),
             "Encode" if builtin_typedef(h).is_some() => format!("{shown} is not data: write what you need of it, such as its name or its URL"),
-            "Encode" if self.env.in_library(h) => {
+            "Eq" | "Order" if builtin_typedef(h).is_some() => format!("{shown} is not data: compare what it was made from, such as a name or a number"),
+            "Encode" | "Eq" | "Order" if self.env.in_library(h) => {
                 if let Some(alias) = self.env.outdated(h) {
-                    return format!(
-                        "this `{alias}` is older than the toolchain's, which may say how to write {shown} as JSON: run `shadow lib upgrade {alias}`"
-                    );
+                    return format!("this `{alias}` is older than the toolchain's, which may say {says}: run `shadow lib upgrade {alias}`");
                 }
-                format!(
-                    "its library does not say how to write {shown} as JSON: write what one of the library's functions gives for it, such as its text, or write {own} with those functions"
-                )
+                format!("its library does not say {says}: {instead}, such as a text, or write {own} with those functions")
             }
             "Encode" => format!(
                 "writing its structure would show what only the functions the type names may see: write {}, and name it in the type's `for` list if it needs to see inside",
                 tick(&format!("impl Encode<{outer}> {{ fn encode(x: {outer}): Text {{ ... }} }}"))
             ),
+            "Eq" | "Order" => {
+                let (m, ret) = if trait_ == "Eq" { ("eq", "Bool") } else { ("compare", "Ordering") };
+                format!(
+                    "an opaque type says itself {says}: write {}, and name it in the type's `for` list if it needs to see inside",
+                    tick(&format!("impl {trait_}<{outer}> {{ fn {m}(x: {outer}, y: {outer}): {ret} {{ ... }} }}"))
+                )
+            }
             "Decode" => format!(
                 "decoding its structure would build {shown} without the functions the type names: decode plain data (Text, Int, a record of them) and build it with those functions, or write {own} and name the impl in the type's `for` list"
             ),
@@ -4309,6 +4370,7 @@ impl<'e> Checker<'e> {
                 Ok(self.check_derivable(trait_, h, seen, w)? || own)
             }
             Type::SelfRef { args } => all(self, args.as_deref().unwrap_or_default()),
+            Type::Request | Type::Response if trait_ == "Eq" => Ok(false),
             Type::Fn { .. } | Type::Request | Type::Response => {
                 let what = if matches!(ft, Type::Fn { .. }) { "a function".to_string() } else { format!("a {}", type_tag(ft)) };
                 Err(self.fail(

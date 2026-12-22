@@ -327,6 +327,7 @@ impl<'a> S<'a> {
                 }
                 _ => out.push_str("None"),
             },
+            Type::Named { h, .. } if h == "Bytes" => out.push_str(&show_value(v)),
             Type::Named { h, args } => {
                 let sh = match self.way(t, h, args)? {
                     Way::Shape(sh) => sh,
@@ -421,6 +422,11 @@ impl<'a> S<'a> {
                 }
                 if &*x.c == "Some" { self.cmp(&x.a[0], &y.a[0], et)? } else { 0 }
             }
+            Type::Named { h, .. } if h == "Bytes" => {
+                let (Value::Bytes(x), Value::Bytes(y)) = (a, b) else { return fail("runtime", "expected bytes") };
+                self.pay(x.len().min(y.len()) / 4)?;
+                ord(x.cmp(y))
+            }
             Type::Named { h, args } => {
                 let sh = match self.way(t, h, args)? {
                     Way::Shape(sh) => sh,
@@ -490,6 +496,11 @@ impl<'a> S<'a> {
                 Value::Ctor(c) if &*c.c == "Some" => mix(fnv("Some"), self.hash(&c.a[0], a)?),
                 _ => fnv("None"),
             },
+            Type::Named { h, .. } if h == "Bytes" => {
+                let Value::Bytes(b) = v else { return fail("runtime", "expected bytes") };
+                self.pay(b.len().saturating_mul(4))?;
+                fnv(&format!("Bytes:{}", hex::encode(&**b)))
+            }
             Type::Named { h: th, args } => {
                 let sh = match self.way(t, th, args)? {
                     Way::Shape(sh) => sh,
@@ -650,6 +661,7 @@ impl<'a> S<'a> {
                 }
                 true
             }
+            Type::Request | Type::Response => self.seen.rt.equal(a, b)?,
             Type::Json => match (a, b) {
                 (Value::Json(_), Value::Json(_)) => self.seen.rt.equal(a, b)?,
                 _ => json_text(a) == json_text(b),

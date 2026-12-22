@@ -3,6 +3,7 @@
 
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_core::strip::def_key;
+use shadow_lang::lint::{Level, LintConfig};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
 
@@ -414,6 +415,82 @@ async fn what_has_no_json_is_refused_and_says_what_to_write() {
 }
 
 #[tokio::test]
+async fn what_cannot_be_compared_is_refused_and_says_what_to_do() {
+    let mut cb = codebase().await;
+    let types = r#"
+opaque type Token = { raw: Text } for tok
+fn tok(): Token { Token { raw: "" } }
+type Holder = { token: Token, n: Int }
+type Box<a> = Empty | Full(a)
+type Hook = { run: fn(Int) -> Int }"#;
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    let own = [
+        ("==", "Eq", "write `impl Eq<Token> { fn eq(x: Token, y: Token): Bool { ... } }`, and name it in the type's `for` list if it needs to see inside"),
+        ("!=", "Eq", "an opaque type says itself when two of `Token` are equal"),
+        ("<", "Order", "write `impl Order<Token> { fn compare(x: Token, y: Token): Ordering { ... } }`, and name it"),
+        (">=", "Order", "an opaque type says itself which of two `Token` comes first"),
+    ];
+    for (op, tr, says) in own {
+        for ty in ["Token", "List<Token>", "Holder", "Option<Holder>", "Box<Token>", "Result<Int, Box<Token>>"] {
+            let e = edit_err(&mut cb, &format!("fn f(x: {ty}, y: {ty}): Bool {{ x {op} y }}")).await;
+            let what = format!("`Token` is opaque, so it has no structural `{tr}`");
+            assert!(e.contains("S0321") && e.contains(&what) && e.contains(&format!("`{op}` needs `{tr}<Token>`")) && e.contains(says), "{op} of {ty}\n{e}");
+        }
+    }
+    let secret = "compare a secret with a text by `Secret.equals(s, text)`";
+    let function = "comes from a type's structure only for data: functions do not have it";
+    let refused = [
+        ("==", "Secret<Text>", secret),
+        ("==", "Box<Secret<Int>>", secret),
+        ("<", "Secret<Text>", "secrets cannot be shown, ordered or hashed"),
+        ("==", "fn(Int) -> Int", function),
+        ("!=", "List<Box<fn(Int) -> Int>>", function),
+        ("==", "Hook", "`Hook` has no `Eq`: it contains a function"),
+        ("==", "Option<Secret<Text>>", secret),
+        ("<", "Option<Token>", "`Token` is opaque, so it has no structural `Order`"),
+        ("==", "Router", "`Router` is not data: compare what it was made from, such as a name or a number"),
+        ("<", "Response", "functions, requests and responses do not have it"),
+        ("<", "Html", "`Html` is not data"),
+    ];
+    for (op, ty, why) in refused {
+        let e = edit_err(&mut cb, &format!("fn f(x: {ty}, y: {ty}): Bool {{ x {op} y }}")).await;
+        assert!(e.contains("S0321") && e.contains(why), "{op} of {ty}\n{e}");
+    }
+    // Code for any type has to ask for it.
+    for (op, tr) in [("==", "Eq"), ("<", "Order")] {
+        let e = edit_err(&mut cb, &format!("fn f<a>(x: a, y: a): Bool {{ [x] {op} [y] }}")).await;
+        assert!(e.contains("S0321") && e.contains(&format!("type parameter `a` has no `{tr}` bound")) && e.contains(&format!("`<a: {tr}>`")), "{e}");
+    }
+    for (src, why) in [
+        ("fn f(x: Option<Token>): Bool { x < None }", "`Token` is opaque, so it has no structural `Order`"),
+        ("fn f(x: Option<Token>): Bool { let none = None; x == none }", "`Token` is opaque, so it has no structural `Eq`"),
+        ("fn f(x: fn(Int) -> Option<Int>): Bool { x == Some }", function),
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(e.contains("S0321") && e.contains(why), "{src}\n{e}");
+    }
+    // Two sides of two types, and one of an Option.
+    let e = edit_err(&mut cb, "fn f(x: Int, y: Text): Bool { x < y }").await;
+    assert!(e.contains("S0302") && e.contains("`<` compares two values of the same type"), "{e}");
+    let e = edit_err(&mut cb, "fn f(limit: Option<Int>): Bool { limit < 3 }").await;
+    assert!(e.contains("S0302") && e.contains("as in `Option.withDefault(limit, 0) < 3`"), "{e}");
+
+    // All of these can, and nothing has to say what an empty list is a list of.
+    let fine = r#"
+fn requests(a: Request, b: Request, x: Response, y: Response): Bool { a == b || x == y }
+fn origins(a: Origin, b: Origin): Bool { a != b }
+fn bytes(a: Bytes, b: Bytes): Bool { a < b || Hash.hash(a) == Hash.hash(b) || Show.show([a]) == "" }
+fn data(a: Box<List<Bool>>, b: Box<List<Bool>>, j: Json, k: Json): Bool { a < b || a == b || j <= k }
+fn empty(a: List<Int>): Bool { a == [] || Some([]) == None }
+fn bounded<a: Eq, b: Order>(x: a, y: a, z: b): Bool { Full(x) == Full(y) || [z] < [] }
+// These two ask only whether there is anything.
+fn missing<a>(x: Option<a>, xs: List<a>): Bool { x == None || [] != xs }
+fn missingAny(s: Option<Secret<Text>>, t: List<Token>, h: Option<Hook>): Bool { s != None || t == [] || None == h }
+fn unknown(): Bool { let least = fn(a, b) => if a < b { a } else { b }; least(1, 2) == 1 }"#;
+    assert_eq!(edit(&mut cb, fine).await, Ok(false));
+}
+
+#[tokio::test]
 async fn a_type_whose_parts_need_each_other_without_end_needs_an_impl_of_its_own() {
     let mut cb = codebase().await;
     let src = r#"
@@ -800,4 +877,66 @@ fn one(): Int { Run.run(Some(logged)) + Run.run(Both { x: 1, f: fn(n: Int) => n 
         let e = edit_err(&mut cb, &format!("fn two(): Int {{ Run.run({value}) }}")).await;
         assert!(e.contains(&format!("no impl of `Run` for `{ty}`")), "{e}");
     }
+}
+
+/// What an impl asks of itself is easy to miss: `==` in an `Eq` is that very `eq`.
+#[tokio::test]
+async fn a_definition_that_only_asks_itself_again_is_refused() {
+    let mut cb = codebase().await;
+    let types = r#"
+opaque type Token = { raw: Text, seen: Int } for Eq.Token, Order.Token, Encode.Token
+type Bag<a> = { items: List<a> }
+type Later = { next: fn() -> Later }
+trait Size<a> { fn size(x: a): Int }
+"#;
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    for (src, who, label) in [
+        ("fn f(n: Int): Int { if n == 0 { 0 } else { let m = n * 2; m + f(n) } }", "`f`", "the same call again, so it never ends"),
+        ("fn f<a: Eq>(x: a, y: a): Bool { match Some(x == y) { None => true, _ => [f(x, y)] == [] } }", "`f`", "the same call again, so it never ends"),
+        ("fn f(): Int { Some(f()) |> Option.withDefault(1) }", "`f`", "the same call again, so it never ends"),
+        ("impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }", "the `eq` of `Eq.Token`", "`==` calls this `eq` again, so it never ends"),
+        ("impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.seen == y.seen || !(x != y) } }", "the `eq` of `Eq.Token`", "`!=` calls this `eq` again"),
+        ("impl Eq<Token> { fn eq(x: Token, y: Token): Bool { Eq.eq(x, y) } }", "the `eq` of `Eq.Token`", "`Eq.eq` calls this `eq` again"),
+        (
+            "impl Order<Token> { fn compare(x: Token, y: Token): Ordering { if x < y { Less } else { Greater } } }",
+            "the `compare` of `Order.Token`",
+            "`<` calls this `compare` again",
+        ),
+        ("impl Encode<Token> { fn encode(t: Token): Json { Json.from(t) } }", "the `encode` of `Encode.Token`", "`Json.from` calls this `encode` again"),
+        ("impl Size<Token> { fn size(t: Token): Int { Size.size(t) + 1 } }", "the `size` of `Size.Token`", "`Size.size` calls this `size` again"),
+        ("impl<a: Eq> Eq<Bag<a>> { fn eq(x: Bag<a>, y: Bag<a>): Bool { x == y } }", "the `eq` of `Eq.Bag`", "`==` calls this `eq` again"),
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(
+            e.contains("endless_recursion") && e.contains(&format!("{who} calls itself with the arguments it was given")) && e.contains(label),
+            "{src}: {e}"
+        );
+    }
+    let fine = r#"
+// Other arguments, code that may never run, or an answer that may be another one the next time.
+fn down(n: Int, m: Int): Int { if n < m { down(m, n) } else { n - m } }
+fn later(n: Int): Later { Later { next: fn() => later(n) } }
+fn ready(n: Int): Int / {Db} { match Db.get("ready") { Some(_) => n, None => ready(n) } }
+fn each<a, e>(x: a, f: fn(a) -> Bool / {e}): Unit / {e} { if f(x) { () } else { each(x, f) } }
+// It says that it never ends.
+fn never(): Never { never() }
+impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }
+impl Order<Token> { fn compare(x: Token, y: Token): Ordering { if x == y { Equal } else { Order.compare(x.raw, y.raw) } } }
+impl Encode<Token> { fn encode(t: Token): Json { Json.from(t.raw) } }
+impl<a: Eq> Eq<Bag<a>> { fn eq(x: Bag<a>, y: Bag<a>): Bool { x.items == y.items } }
+"#;
+    assert_eq!(edit(&mut cb, fine).await, Ok(false));
+
+    // Saved all the same, `shadow lint` finds it.
+    let stored = async |cb: &mut Codebase| {
+        let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+        let found = cb.lint_namespace(&ns, &LintConfig::default()).await.unwrap().denied;
+        found.iter().map(|f| format!("{} {}", f["id"].as_str().unwrap(), f["def"].as_str().unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(stored(&mut cb).await, [""; 0]);
+    let src = "fn f(n: Int): Int { f(n) }\nimpl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }";
+    let lints = LintConfig { levels: Some([("endless_recursion".to_string(), Level::Allow)].into()), allow: None };
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), lints: Some(lints), ..Default::default() };
+    cb.edit("main", &req).await.unwrap();
+    assert_eq!(stored(&mut cb).await, ["endless_recursion Eq.Token", "endless_recursion f"]);
 }

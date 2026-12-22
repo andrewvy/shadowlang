@@ -57,22 +57,24 @@ fn recipes(): List<Bool> { [same(Derived.of(work, 1), Derived.of(work, 1)), same
 }
 
 #[test]
-fn constructors_operations_and_trait_methods_are_equal_to_themselves() {
+fn requests_responses_and_markup_are_compared_by_what_they_hold() {
     check(
         r#"
-type Msg = Typed(Text) | Sent(Text)
-effect Ask { fn ask(): Int  fn tell(n: Int): Unit }
-fn ctor(n: Int): fn(Text) -> Msg { if n < 3 { Typed } else { Sent } }
-fn op(_n: Int): fn() -> Int / {Ask} { Ask.ask }
-fn method(_n: Int): fn(Int) -> Text { Show.show }
-fn plain(_n: Int): fn(Text) -> Int { Text.length }
-fn named(_n: Int): fn(Int) -> Text { method(0) }
+type Msg = Typed(Text) | Sent(Text) | Cleared
+fn sends(n: Int): fn(Text) -> Msg { if n < 3 { Typed } else { Sent } }
+fn field(n: Int): Html<Msg> { <input name="q" on:input={sends(n)} /> }
+fn button(n: Int): Html<Msg> { <button on:click={Cleared}>{n}</button> }
+type Page = { status: Int, answer: Response }
 
-fn ctors(): List<Bool> { [ctor(1) == ctor(2), ctor(1) == ctor(3)] }
-fn others(): List<Bool> { [op(1) == op(2), method(1) == method(2), plain(1) == plain(2), named(1) == method(1)] }
-fn within(): List<Bool> { [[Some(ctor(1))] == [Some(ctor(2))], [Some(ctor(1))] == [Some(ctor(3))]] }
+fn markup(): List<Bool> { [field(1) == field(2), field(1) == field(3), [Some(field(1))] == [Some(field(2))], button(1) == button(2), button(1) != button(1 + 0)] }
+fn requests(): List<Bool> { [Request.get("/a") == Request.get("/" ++ "a"), Request.get("/a") == Request.get("/b"), Request.get("/a") != Request.post("/a")] }
+fn answers(): List<Bool> {
+  let page = fn(t: Text) => Page { status: 200, answer: Response.text(200, t) };
+  let a = Response.text(200, "a");
+  [a == Response.text(200, "a"), a == Response.text(201, "a"), page("a") == page("" ++ "a"), [page("a")] == [page("b")]]
+}
 "#,
-        &[("ctors", "[true, false]"), ("others", "[true, true, true, true]"), ("within", "[true, false]")],
+        &[("markup", "[true, false, true, false, false]"), ("requests", "[true, false, true]"), ("answers", "[true, false, true, false]")],
     );
 }
 
@@ -213,6 +215,134 @@ fn both(): Text { Show.show(Both { x: Two { a: "n", b: 1 }, y: Two { a: 2, b: 3 
             ("misread", r#""first.items: [1]: expected a price in cents""#),
             ("both", r#""Both { x: named n, y: Two { a: 2, b: 3 } }""#),
         ],
+    );
+}
+
+#[test]
+fn equals_and_less_than_go_by_a_types_own_eq_and_order() {
+    check(
+        &format!(
+            "{PRICE_AND_DAY}{}",
+            r#"
+type Line = { item: Text, on: Option<Day>, price: Price }
+type Paid = Cash(Price) | Later(Day, Price) | Free
+fn line(units: Int, places: Int, on: Int): Line { Line { item: "cup", on: Some(day.of(on)), price: price.of(units, places) } }
+fn every(a: Price, b: Price): List<Bool> { [a == b, a != b, a < b, a <= b, a > b, a >= b] }
+fn alike(): List<Bool> { every(price.of(35, 1), price.of(350, 2)) }
+fn cheaper(): List<Bool> { every(price.of(35, 1), price.of(4, 0)) }
+fn dearer(): List<Bool> { every(price.of(4, 0), price.of(35, 1)) }
+
+// The later day comes first, inside other types too.
+fn days(): List<Bool> { [day.of(2) < day.of(1), Some(day.of(2)) < Some(day.of(1)), [day.of(3), day.of(1)] < [day.of(2)], day.of(1) <= day.of(2), None < Some(day.of(1))] }
+fn lines(): List<Bool> { [
+  line(35, 1, 1) == line(350, 2, 1), line(35, 1, 1) != line(350, 2, 2), line(35, 1, 2) < line(1, 0, 1), line(35, 1, 1) < line(1, 0, 1),
+  [line(35, 1, 1)] == [line(350, 2, 1)], Ok(line(1, 0, 1)) == Err(line(1, 0, 1)),
+] }
+fn free(): Paid { Free }
+fn payments(): List<Bool> { [
+  Cash(price.of(1, 0)) == Cash(price.of(10, 1)), Later(day.of(2), price.of(1, 0)) > Later(day.of(1), price.of(1, 0)), Free > Cash(price.of(9, 0)), free() == Free,
+] }
+
+// Conditions, and code for any type.
+fn which(x: Price, y: Price): Text { if x < y { "first" } else { if x == y { "either" } else { "second" } } }
+fn conditions(): List<Text> { [which(price.of(1, 0), price.of(2, 0)), which(price.of(1, 0), price.of(100, 2)), which(price.of(2, 0), price.of(100, 2))] }
+fn least<a: Order>(x: a, y: a): a { if y < x { y } else { x } }
+fn within<a: Eq>(xs: List<a>, x: a): Bool { List.fold(xs, false, fn(found, y) => found || y == x) }
+fn generic(): List<Int> { [price.cents(least(price.of(2, 0), price.of(150, 2))), day.n(least(day.of(1), day.of(2))), least(2, 1)] }
+fn found(): List<Bool> { [within([price.of(1, 0), price.of(2, 0)], price.of(20, 1)), within([Some(day.of(1))], None), within(["a", "b"], "b"), within([[price.of(10, 1)]], [price.of(1, 0)])] }
+
+// Whether there is anything, whatever it is.
+type Hook = { run: fn(Int) -> Int }
+fn hook(): Option<Hook> { Some(Hook { run: fn(n: Int) => n }) }
+fn hooks(): List<Hook> { [Hook { run: fn(n: Int) => n }] }
+fn missing<a>(x: Option<a>, xs: List<a>): List<Bool> { [x == None, None != x, xs == [], [] != xs] }
+fn anything(): List<List<Bool>> { [missing(hook(), []), missing(None, hooks()), [hook() == None], missing(Some(day.of(1)), [day.of(1)])] }
+
+// Text goes by its characters' code points and Bool false first, as in a table.
+fn plain(): List<Bool> { ["Z" < "a", "a" < "ab", false < true, [1, 2] < [1, 10], Some(1) > None, Bytes.fromText("a") < Bytes.fromText("b"), nothing() <= ()] }
+fn nothing(): Unit { () }
+"#
+        ),
+        &[
+            ("alike", "[true, false, false, true, false, true]"),
+            ("cheaper", "[false, true, true, true, false, false]"),
+            ("dearer", "[false, true, false, false, true, true]"),
+            ("days", "[true, true, true, false, true]"),
+            ("lines", "[true, true, true, false, true, false]"),
+            ("payments", "[true, false, true, true]"),
+            ("conditions", r#"["first", "either", "second"]"#),
+            ("generic", "[150, 2, 1]"),
+            ("found", "[true, false, true, true]"),
+            ("anything", "[[false, true, true, false], [true, false, false, true], [false], [false, true, false, true]]"),
+            ("plain", "[true, true, true, true, true, true, true]"),
+        ],
+    );
+}
+
+/// Two notes are equal if their texts are, however often they were seen.
+const NOTES: &str = r#"
+type Note = { text: Text, seen: Int }
+impl Eq<Note> { fn eq(a: Note, b: Note): Bool { a.text == b.text } }
+impl Order<Note> { fn compare(a: Note, b: Note): Ordering { Order.compare(b.text, a.text) } }
+table notes: Table<Text, Note>
+fn note(text: Text, seen: Int): Note { Note { text: text, seen: seen } }
+fn seen(k: Text): Int / {Db} { match Table.get(notes, k) { Some(n) => n.seen, None => -1 } }
+"#;
+
+#[test]
+fn a_comparison_is_the_same_inside_a_transaction_and_a_handler() {
+    check(
+        &format!(
+            "{NOTES}{}",
+            r#"
+fn start(): Unit / {Db} { Table.put(notes, "a", note("x", 1)); Table.put(notes, "b", note("y", 1)); }
+fn same(): List<Bool> / {Db} { [Table.get(notes, "a") == Some(note("x", 9)), Table.rows(notes) == [note("x", 0), note("y", 0)], note("y", 1) < note("x", 1)] }
+
+fn outside(): List<Bool> / {Db} { start(); same() }
+fn inTransaction(): Option<List<Bool>> / {Db} { start(); Table.atomic(same) }
+fn inUpdate(): Option<Note> / {Db} { start(); Table.update(notes, "a", fn(n) => if n == Some(note("x", 7)) { Some(note("equal", 2)) } else { None }) }
+fn underAHandler(): List<Bool> / {Db} { start(); handle same() with Db { read(t, plan) => resume(Db.read(t, plan)) } }
+// A handler that compares, itself.
+fn inAHandler(): Int / {Db} {
+  start();
+  handle seen("a") with Db {
+    read(t, plan) => { let known = note("y", 1) == note("y", 2) && note("z", 1) < note("y", 1); resume(if known { Db.read(t, plan) } else { [] }) },
+  }
+}
+"#
+        ),
+        &[
+            ("outside", "[true, true, true]"),
+            ("inTransaction", "Some([true, true, true])"),
+            ("inUpdate", r#"Some({ seen: 2, text: "equal" })"#),
+            ("underAHandler", "[true, true, true]"),
+            ("inAHandler", "1"),
+        ],
+    );
+}
+
+#[test]
+fn a_conditional_write_goes_by_what_is_stored_not_by_a_types_own_eq() {
+    check(
+        &format!(
+            "{NOTES}{}",
+            r#"
+// Equal to the row that is there, and not what was read: another writer got in between.
+fn swaps(): List<Bool> / {Db} {
+  Table.put(notes, "a", note("x", 1));
+  [Table.swap(notes, "a", Some(note("x", 0)), Some(note("x", 5))), Table.swap(notes, "a", Some(note("x", 1)), Some(note("x", 5))), seen("a") == 5, Table.swap(notes, "a", Some(note("x", 1)), None)]
+}
+fn write(seen: Int): Bool / {Db} { Db.write([DbChange { table: Table.ref(notes), key: Json.from("a"), expect: ExpectRow(Json.from(note("x", seen))), then: ThenDelete }]) }
+fn writes(): List<Bool> / {Db} { Table.put(notes, "a", note("x", 1)); [write(0), write(1)] }
+// A change to an equal row is a change.
+fn updates(): List<Int> / {Db} {
+  Table.put(notes, "a", note("x", 1));
+  Table.update(notes, "a", fn(n) => Option.map(n, fn(n) => Note { ..n, seen: n.seen + 1 }));
+  [seen("a"), match Table.atomic(fn() => { Table.put(notes, "a", note("x", 9)); seen("a") }) { Some(n) => n, None => 0 }, seen("a")]
+}
+"#
+        ),
+        &[("swaps", "[false, true, true, false]"), ("writes", "[false, true]"), ("updates", "[2, 9, 9]")],
     );
 }
 
@@ -381,10 +511,12 @@ fn what_a_job_or_a_workflow_carries_is_whole_and_holds_no_secret() {
     // Code for any type hides from the checker what it passes on.
     const SRC: &str = r#"
 type Deep = End | In(Deep)
+type Key = { of: Secret<Text> }
+impl Eq<Key> { fn eq(a: Key, b: Key): Bool { false } }
 fn work<a>(_x: a): Unit { () }
 fn wait<a>(_x: a): Unit / {Durable} { Durable.sleep(1) }
 fn queue<a: Eq>(x: a): Unit / {Jobs} { Jobs.enqueue(work, x) }
-fn key(): Secret<Text> { Secret.wrap("sk_live") }
+fn key(): Key { Key { of: Secret.wrap("sk_live") } }
 fn deep(n: Int, d: Deep): Deep { if n == 0 { d } else { deep(n - 1, In(d)) } }
 fn start<a: Eq>(x: a): Text / {Workflows} { Workflows.start(wait, x) }
 fn tell<a: Eq>(s: Signal<a>, x: a): Bool / {Workflows} { Workflows.signal("wf", s, x) }
@@ -398,7 +530,18 @@ fn deepJob(): Unit / {Jobs} { queue(deep(1100, End)) }
 fn deepWorkflow(): Text / {Workflows} { start(deep(1100, End)) }
 
 // The secrets of an environment are there by their names.
-fn named(): Unit / {Jobs, Secrets} { queue(Secrets.get("stripe")) }
+fn named(): Unit / {Jobs, Secrets} { queue(Key { of: Secrets.get("stripe") }) }
+
+// Nor can it be what is only there while the program runs.
+type Hook = { run: fn(Int) -> Int }
+impl Eq<Hook> { fn eq(a: Hook, b: Hook): Bool { true } }
+fn closure(): Unit / {Jobs} { queue([Hook { run: fn(n: Int) => n + 1 }]) }
+fn twice(n: Int): Int { n * 2 }
+fn function(): Unit / {Jobs} { queue(Hook { run: twice }) }
+fn request(): Unit / {Jobs} { queue(Some(Request.get("/"))) }
+fn response(): Text / {Workflows} { start(Response.text(200, "x")) }
+fn bold(): Html<Text> { <b on:click={"hi"}>hi</b> }
+fn markup(): Unit / {Jobs} { queue(bold()) }
 "#;
     let secret = |what: &str| {
         format!(
@@ -406,6 +549,9 @@ fn named(): Unit / {Jobs, Secrets} { queue(Secrets.get("stripe")) }
         )
     };
     let (job, workflow) = (secret("a job's argument"), secret("a workflow's argument"));
+    let gone = |what: &str, held: &str| format!("{what} holds {held}, which can't be written down and read back later: keep the data it is made from");
+    let gone = [("a job's argument", "a function"), ("a job's argument", "a request"), ("a workflow's argument", "a response"), ("a job's argument", "markup")]
+        .map(|(what, held)| gone(what, held));
     check_stops(
         SRC,
         &[
@@ -416,6 +562,11 @@ fn named(): Unit / {Jobs, Secrets} { queue(Secrets.get("stripe")) }
             ("signal", &secret("a signal's value")),
             ("deepJob", "a job's argument is nested more than 1000 deep"),
             ("deepWorkflow", "a workflow's argument is nested more than 1000 deep"),
+            ("closure", &gone[0]),
+            ("function", &gone[0]),
+            ("request", &gone[1]),
+            ("response", &gone[2]),
+            ("markup", &gone[3]),
         ],
     );
     check(SRC, &[("named", "()")]);

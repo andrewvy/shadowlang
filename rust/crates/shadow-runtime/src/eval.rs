@@ -1047,7 +1047,7 @@ impl Runtime {
     pub(crate) fn builtin(&self, name: &str, args: Vec<Value>, dicts: &[Value]) -> R<Value> {
         // Operators (`+`, `==`, `++`, ..: every builtin name this short) are pure: straight there.
         if name.len() <= 2
-            && let Some(r) = builtins::operator(self, name, &args)
+            && let Some(r) = builtins::operator(self, name, &args, dicts)
         {
             return r;
         }
@@ -2249,6 +2249,12 @@ impl Runtime {
                             let vs = self.eval_args(args, env, fr)?;
                             return self.builtin(name, vs, &[]);
                         }
+                        // A comparison by a dictionary is one operation too.
+                        ExprKind::Builtin { name, d: Some(ds) } if name.len() <= 2 => {
+                            let ds = self.dicts(ds, env, fr)?;
+                            let vs = self.eval_args(args, env, fr)?;
+                            return self.builtin(name, vs, &ds);
+                        }
                         _ => {}
                     }
                 }
@@ -2555,14 +2561,20 @@ pub fn check_data(v: &Value, what: &str) -> Result<(), Error> {
 }
 
 /// [check_data] for what a server keeps until it is picked up: no secret may be in it, since it is
-/// written down as it is. The checker sees to that, but for code that is generic in the value.
+/// written down as it is, and nothing that is only there while the program runs. The checker sees
+/// to that, but for code that is generic in the value.
 pub fn check_kept(v: &Value, what: &str) -> Result<(), Error> {
     check_data(v, what)?;
-    if !v.holds_secret() {
-        return Ok(());
-    }
-    let instead = "keep what the secret is found by, such as its name for Secrets.get, or the text that Seal.seal gives";
-    Err(rt_error("runtime", format!("{what} holds a secret, and is written down as it is: {instead}")))
+    let Some(held) = v.unkept() else { return Ok(()) };
+    Err(rt_error(
+        "runtime",
+        if held == "a secret" {
+            let instead = "keep what the secret is found by, such as its name for Secrets.get, or the text that Seal.seal gives";
+            format!("{what} holds a secret, and is written down as it is: {instead}")
+        } else {
+            format!("{what} holds {held}, which can't be written down and read back later: keep the data it is made from")
+        },
+    ))
 }
 
 /// What the last argument of `op` is, if a job, a workflow or a signal carries it.

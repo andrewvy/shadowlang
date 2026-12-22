@@ -119,7 +119,7 @@ fn render_matches_the_corpus() {
     }
     // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
-    // missing_docs, deprecated) came after the reference, and so did imports and `pub` (S0911-S0916),
+    // missing_docs, deprecated) came after the reference, and so did endless_recursion, imports and `pub` (S0911-S0916),
     // an opaque type with two owners (S0917), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
     // labels on types that need or can't have one (S0344, S0345), and new code that uses an old version (S0507).
     let index: String = explain_index()
@@ -139,6 +139,7 @@ fn render_matches_the_corpus() {
                 && !l.contains("missing_docs")
                 && !l.starts_with("deprecated ")
                 && !l.starts_with("unused_import ")
+                && !l.starts_with("endless_recursion ")
         })
         .map(|l| format!("{l}\n"))
         .collect();

@@ -106,7 +106,7 @@ fn code_of_every_shape_reads_back() {
 /// `g` is stored with the type of what it is called with, which nests 1900 levels more with each `wrap`.
 #[test]
 fn code_that_could_not_be_read_back_is_refused() {
-    let wrap = format!("fn wrap<a>(x: a): {} {{ wrap(x) }}", around(1900, "List<", "a", ">"));
+    let wrap = format!("fn wrap<a>(_x: a): {} {{ [] }}", around(1900, "List<", "a", ">"));
     let calls = |n| format!("{wrap}\nfn f(x: Int): Int {{ let g = fn(y) => 1; g({}) }}", around(n, "wrap(", "x", ")"));
     let check = || {
         with_names(async |mut cb, store| {

@@ -268,7 +268,7 @@
    "S0321",
    {
     "title": "no impl of a trait for a type",
-    "text": "A method call or a bound needs an impl of a trait for a type, and there is none. Types made only of data have `Eq`, `Order`, `Show`, `Hash`, `Encode` and `Decode` (how they are written and read as JSON) from their structure; functions, requests and responses do not, and user traits never do. An opaque type has only what its own module says, since its structure is for the functions its `for` list names. Write an impl:\n\n    impl Show<User> {\n      fn show(u: User): Text { u.name }\n    }\n\n    impl Encode<Token> {\n      fn encode(t: Token): Text { t.raw }\n    }\n\nInside a generic function, add a bound to the type parameter instead: `fn label<a: Show>(x: a): Text`.",
+    "text": "A method call or a bound needs an impl of a trait for a type, and there is none. Types made only of data have `Eq`, `Order`, `Show`, `Hash`, `Encode` and `Decode` (how they are written and read as JSON) from their structure. Functions have none of them, requests and responses only `Eq`, and user traits never come by themselves. `==` goes by `Eq` and `<` by `Order`, so comparing two values needs them too. An opaque type has only what its own module says, since its structure is for the functions its `for` list names. Write an impl:\n\n    impl Show<User> {\n      fn show(u: User): Text { u.name }\n    }\n\n    impl Encode<Token> {\n      fn encode(t: Token): Text { t.raw }\n    }\n\nInside a generic function, add a bound to the type parameter instead: `fn label<a: Show>(x: a): Text`.",
     "next": "write `impl Trait<Type> { ... }`, or add a bound `<a: Trait>`"
    }
   ],
@@ -848,6 +848,14 @@
     "group": "correctness",
     "summary": "both sides of a comparison or arithmetic operator are the same expression",
     "text": "`x == x` is always true, `x - x` is always 0 and `x < x` is always false. This is almost always a typo for another name:\n\n    fn sameDay(a: Event, b: Event): Bool { a.day == a.day }   // meant b.day\n\nTests are not linted for this, since `f(x) == f(x)` is a reasonable check that `f` is deterministic."
+   }
+  ],
+  [
+   "endless_recursion",
+   {
+    "group": "correctness",
+    "summary": "a definition calls itself with the arguments it was given",
+    "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }"
    }
   ],
   [

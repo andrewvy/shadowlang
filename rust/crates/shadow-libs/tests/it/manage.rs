@@ -767,6 +767,47 @@ async fn libraries_agree_on_the_impls_of_a_shared_type() {
     assert_eq!(id, "S0915");
 }
 
+/// `==` doesn't say in the code whose `Eq` it goes by, so its types are asked.
+#[tokio::test]
+async fn a_library_that_compares_a_shared_type_agrees_on_its_eq() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    let mut color = fresh().await;
+    edit(&mut color, "pub type Color = { r: Int, g: Int, name: Text }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.0.0").await.unwrap();
+    edit(&mut color, "impl Eq<Color> { fn eq(a: Color, b: Color): Bool { a.r == b.r && a.g == b.g } }").await;
+    publish(&mut color, &reg, &signer, "acme/color", "1.1.0").await.unwrap();
+    let old = || AddOptions { version: Some("1.0.0"), ..add("acme/color", Some(&reg), &[]) };
+    for (name, code) in [
+        ("acme/matcher", "pub fn same(a: color.Color, b: color.Color): Bool { a == b }"),
+        (
+            "acme/folder",
+            "type Tin = { of: List<color.Color> }\npub fn first(cs: List<color.Color>): Bool { let tin = Tin { of: cs }; Some(tin) != Some(Tin { of: [] }) }",
+        ),
+        ("acme/paint", "pub fn red(c: color.Color): Bool { c.r == 255 && [c.g] == [0] && c.name != \"\" }"),
+    ] {
+        let mut lib = fresh().await;
+        add_library(&mut lib, old()).await.unwrap();
+        edit(&mut lib, code).await;
+        publish(&mut lib, &reg, &signer, name, "1.0.0").await.unwrap();
+    }
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/color", Some(&reg), &[])).await.unwrap();
+    // paint compares the numbers and the text in a color, never two colors.
+    add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    for (name, says) in [("acme/matcher", "`same` in `matcher`"), ("acme/folder", "`first` in `folder`")] {
+        let (id, msg) = id_of(add_library(&mut app, add(name, Some(&reg), &[])).await);
+        assert_eq!(id, "S0915", "{msg}");
+        assert!(msg.contains(says) && msg.contains("uses the `Eq` that `color.Color` has in acme/color 1.0.0"), "{msg}");
+    }
+    // The other way round.
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/paint", Some(&reg), &[])).await.unwrap();
+    upgrade_library(&mut app, &up("color", &reg)).await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/matcher", Some(&reg), &[])).await.unwrap();
+    assert_eq!(id_of(upgrade_library(&mut app, &up("color", &reg)).await).0, "S0915");
+}
+
 #[tokio::test]
 async fn a_dependency_kept_out_of_the_api_stays_private() {
     let reg = color_and_paint().await;
