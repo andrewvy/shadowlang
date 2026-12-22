@@ -127,7 +127,7 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(bye["effects"], json!(["Log"]));
     assert_eq!(dev["history"].as_array().unwrap().len(), 1, "{dev}");
     assert_eq!(dev["history"][0]["routes"], json!(1));
-    assert_eq!((&dev["versions"][0]["branch"], &dev["versions"][0]["change"]["intent"]), (&json!("main"), &json!("Say goodbye too")));
+    assert_eq!(dev["versions"][0]["change"]["intent"], json!("Say goodbye too"));
     let prod = &envs[1];
     assert_eq!(prod["strict"], json!(true));
     assert_eq!(prod["rule"]["min"], json!(1));
@@ -220,8 +220,14 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!((&prod["branch"], &prod["at"], &prod["behind"]), (&json!("main"), &first["id"], &json!(4)));
     let b = &v["branches"][0];
     assert_eq!((&b["name"], &b["change"]["intent"], &b["ahead"], &b["behind"]), (&json!("agent/ciao"), &json!("Say ciao"), &json!(1), &json!(3)), "{v}");
+    // One environment's versions, those of the branch and those main had, in the order `envs` gives them.
+    assert!(v.get("versions").is_none());
+    let v = line("?room=1&env=dev").await;
+    let ran: Vec<(&Value, &Value, &Value)> = v["versions"].as_array().unwrap().iter().map(|x| (&x["ns"], &x["branch"], &x["at"])).collect();
+    assert_eq!(ran[0], (&json!(ciao), &json!("agent/ciao"), &newest["id"]), "{v}");
+    assert_eq!(ran[1], (&json!(ns2), &json!("main"), &newest["id"]), "{v}");
     let (_, seen) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=dev", None).await;
-    assert_eq!(seen["envs"][0]["versions"][0]["branch"], json!("agent/ciao"));
+    assert_eq!(seen["envs"][0]["versions"].as_array().unwrap().iter().map(|x| &x["ns"]).collect::<Vec<_>>(), ran.iter().map(|x| x.0).collect::<Vec<_>>());
     // The branch's own line goes on through what it was made from; a branch nobody made has none.
     assert_eq!(said(&line("?branch=agent/ciao").await), ["0 Say ciao", "0 Say goodbye too", "0 Say hello"]);
     assert_eq!(line("?branch=nobody").await["changes"], json!([]));

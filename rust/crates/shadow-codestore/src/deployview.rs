@@ -6,8 +6,8 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, branch, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it and the branch that has it (both null when none within reach does); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
-//! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `branches=1`, the other branches in the same way, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}`; `evidence` of an open one of any kind, `outcome` of a closed one, as in the list |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
@@ -240,15 +240,10 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
     let asked = |k: &str| query.get(k).filter(|v| !v.is_empty());
     let name = asked("branch").map_or("main", String::as_str);
     let room = asked("room").and_then(|r| r.parse().ok()).unwrap_or(LINE_ROOM).clamp(1, MAX_LINE_ROOM);
-    let envs: Vec<(String, Option<String>)> = env_records(store, tok, None).await?.into_iter().map(|(e, rec)| (e, rec.ns)).collect();
+    let envs = env_records(store, tok, None).await?;
     let s: Arc<dyn ObjectStore> = store.clone();
     let cb = Codebase::new(s);
     let mut past = History::default();
-    let row = |env: &String, ns: &Option<String>, on: Map<String, Value>| {
-        let mut v = Map::from_iter([("env".to_string(), json!(env)), ("ns".to_string(), json!(ns))]);
-        v.extend(on);
-        Value::Object(v)
-    };
     if let Some(id) = asked("before") {
         if !shadow_core::hash::is_hash(id) {
             return Err(err("usage", "before takes the id of a change"));
@@ -256,25 +251,30 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
         let from = cb.get_patch(id).await?.parent;
         let mut line = Line::new(name, from);
         line.read(&cb, &mut past, room).await;
-        let mut seen = vec![];
-        for (env, ns) in &envs {
-            if let Some((id, _)) = line.steps.iter().find(|(_, p)| Some(&p.result) == ns.as_ref()) {
-                seen.push(row(env, ns, Map::from_iter([("branch".to_string(), json!(name)), ("at".to_string(), json!(id))])));
-            }
-        }
+        let place = |ns: &Option<String>| line.steps.iter().find(|(_, p)| Some(&p.result) == ns.as_ref());
+        let seen: Vec<Value> =
+            envs.iter().filter_map(|(env, rec)| place(&rec.ns).map(|(id, _)| json!({ "env": env, "ns": rec.ns, "branch": name, "at": id }))).collect();
         return Ok(json!({ "branch": name, "changes": line.steps.iter().map(change_view).collect::<Vec<_>>(), "more": line.more(), "envs": seen }));
     }
     let mut line = Line::new(name, cb.get_branch(name).await?.and_then(|(ptr, _)| ptr.head));
     line.read(&cb, &mut past, room).await;
-    let run: Vec<String> = envs.iter().filter_map(|(_, ns)| ns.clone()).collect::<HashSet<_>>().into_iter().collect();
-    let stands = lineage::stands(&cb, &mut past, &mut line, &run).await?;
+    let one = asked("env").and_then(|e| envs.iter().find(|(env, _)| env == e)).map(|(_, rec)| rec);
+    let ran: HashSet<&String> = envs.iter().filter_map(|(_, rec)| rec.ns.as_ref()).chain(one.into_iter().flat_map(versions)).collect();
+    let ran: Vec<String> = ran.into_iter().filter(|ns| !ns.is_empty()).cloned().collect();
+    let stands = lineage::stands(&cb, &mut past, &mut line, &ran).await?;
+    let stand = |ns: &Value| {
+        let s = ns.as_str().and_then(|ns| stands.get(ns)).cloned().unwrap_or_default();
+        let mut v = stand_view(&line, &s);
+        v.insert("ns".into(), ns.clone());
+        v.insert("changes".into(), s.ahead.iter().flatten().take(MAX_AHEAD).map(change_view).collect());
+        v
+    };
     let on: Vec<Value> = envs
         .iter()
-        .map(|(env, ns)| {
-            let s = ns.as_ref().and_then(|ns| stands.get(ns)).cloned().unwrap_or_default();
-            let mut v = stand_view(&line, &s);
-            v.insert("changes".into(), s.ahead.iter().flatten().take(MAX_AHEAD).map(change_view).collect());
-            row(env, ns, v)
+        .map(|(env, rec)| {
+            let mut v = stand(&json!(rec.ns));
+            v.insert("env".into(), json!(env));
+            Value::Object(v)
         })
         .collect();
     let mut shown: Vec<usize> = (0..line.steps.len().min(room)).chain(stands.values().filter_map(|s| s.at)).collect();
@@ -291,6 +291,10 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
         .collect();
     let more = line.more() || shown.last().is_some_and(|l| l + 1 < line.steps.len());
     let mut out = json!({ "branch": name, "changes": changes, "more": more, "envs": on });
+    if let Some(rec) = one {
+        let made = made_by(&cb, versions(rec).cloned().collect()).await;
+        out["versions"] = in_order(rec, &made).iter().map(|v| Value::Object(stand(&v["ns"]))).collect();
+    }
     if asked("branches").is_some() {
         out["branches"] = other_branches(&cb, &mut past, &mut line).await?;
     }
@@ -369,8 +373,6 @@ struct Made {
     read: usize,
     author: String,
     intent: String,
-    /// The branch it was found on: `main` before the others.
-    branch: String,
 }
 
 /// The change that made each version in `wanted`. One no patch within reach made is left out.
@@ -387,7 +389,7 @@ async fn made_by(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, 
         {
             let Ok(p) = cb.get_patch(&h).await else { break };
             if wanted.remove(&p.result) {
-                made.insert(p.result, Made { time: p.time, read, author: p.author, intent: p.intent, branch: b.clone() });
+                made.insert(p.result, Made { time: p.time, read, author: p.author, intent: p.intent });
             }
             read += 1;
             at = p.parent;
@@ -403,12 +405,7 @@ fn in_order(rec: &EnvRecord, made: &HashMap<String, Made>) -> Vec<Value> {
     let mut all: Vec<&String> = versions(rec).filter(|h| !h.is_empty()).collect();
     all.sort_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.cmp(b)));
     all.dedup();
-    all.into_iter()
-        .map(|h| {
-            let m = made.get(h);
-            json!({ "ns": h, "branch": m.map(|m| &m.branch), "change": m.map(|m| json!({ "author": m.author, "intent": m.intent, "time": m.time })) })
-        })
-        .collect()
+    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|m| json!({ "author": m.author, "intent": m.intent, "time": m.time })) })).collect()
 }
 
 fn now_ms() -> i64 {
