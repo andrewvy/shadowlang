@@ -22,7 +22,7 @@ use crate::value::*;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, subst_params};
+use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, map_type};
 use shadow_lang::regions::Edge;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -2325,17 +2325,6 @@ fn match_pat(p: &Pat, v: &Value, binds: &mut Vec<Value>) -> bool {
     }
 }
 
-/// Replace {t:"self"} in a type declaration's field with the type itself.
-pub(crate) fn unself_to(t: &Type, this: &Type) -> Type {
-    match t {
-        Type::SelfRef { .. } => this.clone(),
-        Type::List { a } => Type::List { a: Box::new(unself_to(a, this)) },
-        Type::Option { a } => Type::Option { a: Box::new(unself_to(a, this)) },
-        Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h: h.clone(), args: Some(args.iter().map(|a| unself_to(a, this)).collect()) },
-        other => other.clone(),
-    }
-}
-
 /// A named type with its arguments, as the structural walks use it.
 pub(crate) struct Shape {
     pub td: TypeDef,
@@ -2360,8 +2349,15 @@ pub(crate) struct FieldTypes {
 }
 
 fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
-    let this = if args.is_empty() { Type::Named { h: h.into(), args: None } } else { Type::Named { h: h.into(), args: Some(args.to_vec()) } };
-    let fix = |t: &Type| subst_params(&unself_to(t, &this), args);
+    let named = |args: &[Type]| Type::Named { h: h.into(), args: (!args.is_empty()).then(|| args.to_vec()) };
+    // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
+    let fix = |t: &Type| {
+        map_type(t.clone(), &mut |x| match x {
+            Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
+            Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
+            x => x,
+        })
+    };
     FieldTypes {
         record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
         variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),

@@ -12,5 +12,6 @@ mod postgres;
 mod regions;
 mod resources;
 mod runtime;
+mod shapes;
 mod streams;
 mod tasks;
