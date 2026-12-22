@@ -142,10 +142,17 @@ fn mentions(text: &str, name: &str) -> usize {
     text.match_indices(name).filter(|(i, _)| !inside(text[..*i].chars().next_back()) && !inside(text[i + name.len()..].chars().next())).count()
 }
 
-/// The guide's answer for a name that has no docs or definition: a word it says (`Upload`,
-/// `migrations`), or a question. None for a misspelt name.
+/// The guide's answer for a name that has no docs or definition: a word it says (`origin`,
+/// `migrations`), a question, or `guide Upload` for more than the docs say. None for a misspelt name.
 pub fn instead(name: &str) -> Option<(String, Value)> {
-    (name.trim().contains(' ') || mentions(GUIDE, name.trim()) > 0).then(|| answer(name)).flatten()
+    let name = name.trim();
+    let name = name.strip_prefix("guide ").unwrap_or(name);
+    (name.contains(' ') || says(name)).then(|| answer(name)).flatten()
+}
+
+/// Whether the guide says something about a name.
+pub fn says(name: &str) -> bool {
+    mentions(GUIDE, name) > 0
 }
 
 /// The guide's answer to `query` as Markdown, and as JSON; None when it says nothing about it.

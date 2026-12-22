@@ -3,4 +3,5 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod appdocs;
+mod builtins;
 mod docsite;

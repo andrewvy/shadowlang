@@ -136,7 +136,8 @@ async fn names_and_definitions() {
         m["code"].as_array().unwrap().iter().flat_map(|l| l.as_array().unwrap()).filter_map(|p| Some((p["t"].as_str()?, p["c"].as_str()?))).collect();
     assert_eq!(marks, vec![("fn", "k"), ("hello", "n"), ("Text", "b"), ("greeting", "n")]);
     // And what each of them is, but for its own name.
-    assert_eq!(m["about"], serde_json::json!([{ "name": "greeting", "says": "fn greeting(): Text" }]));
+    let text = "Unicode text. A character is what a person sees as one (Text.chars).";
+    assert_eq!(m["about"], serde_json::json!([{ "name": "Text", "says": text }, { "name": "greeting", "says": "fn greeting(): Text" }]));
 
     // greeting is reached through hello's route; ping has an effect and no route.
     let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
@@ -401,9 +402,9 @@ async fn a_search_finds_modules_and_what_docs_say() {
     assert_eq!((&shop[0]["kind"], &shop[0]["n"], &shop[0]["names"]), (&Value::from("module"), &Value::from(5), &serde_json::json!(["Item", "Refusal"])));
     let cart = &find("cart").await[0];
     assert_eq!((cart["name"].as_str(), cart["summary"].as_str()), (Some("shop.cart"), Some("What someone is about to buy, and what it costs.")));
-    // A library's module comes after the project's own names, and the library itself is no module.
+    // A library's module comes after what has that very name, and the library itself is no module.
     let list = find("list").await;
-    assert_eq!((&list[0]["name"], &list[0]["kind"]), (&Value::from("std.List"), &Value::from("module")));
+    assert_eq!((names_of(&list)[..2].to_vec(), &list[0]["kind"], &list[1]["kind"]), (vec!["List", "std.List"], &"builtin".into(), &"module".into()));
     assert_eq!(find("std").await.as_array().unwrap().iter().filter(|h| h["name"] == "std").count(), 1);
     // Every word is somewhere in the name, or in the doc.
     assert_eq!(names_of(&find("total cart").await), ["shop.cart.total"]);
@@ -517,6 +518,14 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     let ty = ok(&w, &t, "/v1/code/builtin?name=Result").await;
     assert_eq!(ty["kind"], "type");
     assert!(ty["source"].as_str().unwrap().contains("Ok"), "{ty}");
+    // One that has versions goes by its name alone, as code writes it. Each says what it is for.
+    let functions = names_of(&all["functions"]);
+    assert!(functions.contains(&"Image.encode") && !functions.iter().any(|n| n.contains('@')), "{functions:?}");
+    let image = ok(&w, &t, "/v1/code/builtin?name=Image.encode").await;
+    assert_eq!((&image["kind"], &image["name"]), (&"fn".into(), &"Image.encode".into()));
+    for page in [&f, &ty, &image] {
+        assert!(!page["prose"].as_array().unwrap().is_empty(), "{page}");
+    }
     assert_eq!(get(&w, &t, "/v1/code/builtin?name=Nope").await.0, 404);
     assert_eq!(get(&w, &t, "/v1/code/builtin").await.0, 400);
 }

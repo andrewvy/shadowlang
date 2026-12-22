@@ -2904,6 +2904,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 
 ### Built-in functions
 
+`shadow doc Text.split` says what one of these does and shows an example, and `shadow doc FormBody` does the same for a type or trait that is built in.
+
 | Group | Functions |
 | --- | --- |
 | Text | `Text.length` (in characters: `"👍🏽"` is 1), `Text.upper`, `Text.lower`, `Text.trim`, `Text.contains`, `Text.startsWith`, `Text.split` (these match whole characters only, so `"👍🏽"` does not contain `"👍"`), `Text.join`, `Text.chars` (its characters, as `Text.length` counts them), `Text.substring(t, start, end)` (the characters from `start` up to `end`, each clamped to the text, and none when `end <= start`: `Text.substring("shs_abc", 4, 7) == "abc"`), `Text.codePoints` (the Unicode code points, as `Int`s), `Text.fromCodePoints` (returns `Option<Text>`), `Text.toInt` (returns `Option<Int>`), `Int.toText`; in std, `std.Text.reverse`, `.graphemes` (the same as `chars`), `.bytes` (UTF-8, as `Bytes`) |

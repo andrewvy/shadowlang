@@ -482,7 +482,10 @@ async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let map = ws.envs.cb.doc_map(&branch).await?;
     let name = opt(a, "name").unwrap_or_default();
     match shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await {
-        Ok(v) => Ok(v.markdown(&|_| None)),
+        Ok(v) => {
+            let more = v.in_guide().map(|n| format!("\n\nMore in the language's guide: `guide {n}`")).unwrap_or_default();
+            Ok(v.markdown(&|_| None) + &more)
+        }
         Err(e) => shadow_tools::guide::instead(&name).map(|(text, _)| format!("From the guide:\n\n{text}")).ok_or_else(|| e.into()),
     }
 }

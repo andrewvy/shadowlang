@@ -2624,14 +2624,18 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     };
     let v = match doc_view(&mut ws.envs, &ns, &map, name).await {
         Ok(v) => v,
-        // No definition (`Upload`, `FormBody`, `origin`), but the guide may say what it is.
+        // No definition (`origin`, `migrations`), but the guide may say what it is.
         Err(e) => {
             let Some((text, v)) = shadow_tools::guide::instead(name) else { return Err(e) };
+            let name = name.strip_prefix("guide ").unwrap_or(name);
             out(json, &format!("From the guide (shadow guide {name}):\n\n{text}"), json!({ "guide": v }));
             return Ok(0);
         }
     };
-    let text = if a.on("md") { v.markdown(&|_| None) } else { v.terminal(stdout_color()) };
+    let mut text = if a.on("md") { v.markdown(&|_| None) } else { v.terminal(stdout_color()) };
+    if let Some(name) = v.in_guide().filter(|_| !a.on("md")) {
+        text.push_str(&format!("\n\nMore in the guide: shadow guide {name}"));
+    }
     out(json, &text, v.json(&|_| None));
     Ok(0)
 }

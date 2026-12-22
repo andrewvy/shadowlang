@@ -23,8 +23,12 @@ fn the_guide_answers_by_topic() {
     assert!(!ok && none.contains("`shadow guide` lists its topics"), "{none}");
 
     assert!(shadow(work, &["init"]).0);
+    let (ok, doc) = shadow(work, &["doc", "origin"]);
+    assert!(ok && doc.starts_with("From the guide") && doc.contains("origin Stripe"), "{doc}");
+    // What is built in has a page, which says where the guide has more.
     let (ok, doc) = shadow(work, &["doc", "FormBody"]);
-    assert!(ok && doc.starts_with("From the guide") && doc.contains("Reading JSON bodies"), "{doc}");
+    assert!(ok && doc.starts_with("type FormBody<a> = {") && doc.ends_with("More in the guide: shadow guide FormBody\n"), "{doc}");
+    assert!(shadow(work, &["guide", "FormBody"]).1.contains("Reading JSON bodies"));
     // A definition's own docs come first, and a name nobody has is still an error.
     assert!(shadow(work, &["doc", "std.List.take"]).1.starts_with("std.List.take"));
     let (ok, typo) = shadow(work, &["doc", "Lisst.take"]);

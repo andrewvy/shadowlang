@@ -42,6 +42,7 @@ use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
+use shadow_lang::core::written_builtins;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_store::recent::Shared;
@@ -842,9 +843,7 @@ fn builtins(cb: &shadow_codebase::Codebase) -> Value {
     let t = shadow_lang::core::tables();
     let summary = |n: &str| docview::builtin_doc(n).map(|md| docview::show_text(cb, &NsMap::new(), n, md).summary()).filter(|s| !s.is_empty());
     let effects: Vec<Value> = t.effects.iter().map(|(n, e)| json!({ "name": n, "doc": e.doc, "reversible": e.reversible })).collect();
-    let functions: Vec<Value> = t
-        .builtins
-        .iter()
+    let functions: Vec<Value> = written_builtins()
         .map(|(n, b)| {
             let mut f = json!({ "name": n, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig), "operator": is_operator(n) });
             if let Some(s) = summary(n) {
@@ -867,15 +866,13 @@ fn builtin(name: &str) -> R<Value> {
     let t = shadow_lang::core::tables();
     if let Some((n, e)) = t.effects.iter().find(|(n, _)| n == name) {
         // Its operations: the built-in functions that perform it.
-        let ops: Vec<Value> = t
-            .builtins
-            .iter()
+        let ops: Vec<Value> = written_builtins()
             .filter(|(_, b)| builtin_effects(&b.sig).iter().any(|x| x == n))
             .map(|(on, b)| json!({ "name": on, "sig": builtin_sig(&b.sig) }))
             .collect();
         return Ok(json!({ "name": n, "kind": "effect", "doc": e.doc, "reversible": e.reversible, "ops": ops }));
     }
-    if let Some((n, b)) = t.builtins.iter().find(|(n, _)| n == name) {
+    if let Some((n, b)) = written_builtins().find(|(n, _)| *n == name) {
         return Ok(
             json!({ "name": n, "kind": if is_operator(n) { "operator" } else { "fn" }, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig) }),
         );
@@ -883,11 +880,11 @@ fn builtin(name: &str) -> R<Value> {
     if let Some((n, d)) = t.typedefs.iter().find(|(n, _)| n == name) {
         let source = shadow_lang::print::print_def(n, &shadow_core::ast::Def::Type(d.clone()), "", &shadow_lang::print::NoNames);
         let kind = if d.trait_ { "trait" } else { "type" };
-        let members = functions_under(t, n);
+        let members = functions_under(n);
         return Ok(json!({ "name": n, "kind": kind, "source": source, "ops": members }));
     }
     if t.builtin_types.iter().any(|n| n == name) {
-        return Ok(json!({ "name": name, "kind": "type", "ops": functions_under(t, name) }));
+        return Ok(json!({ "name": name, "kind": "type", "ops": functions_under(name) }));
     }
     let mut detail = Map::new();
     detail.insert("name".into(), json!(name));
@@ -895,9 +892,9 @@ fn builtin(name: &str) -> R<Value> {
 }
 
 /// The built-in functions named under a type (`List.map` for `List`).
-fn functions_under(t: &shadow_lang::core::Builtins, ty: &str) -> Vec<Value> {
+fn functions_under(ty: &str) -> Vec<Value> {
     let prefix = format!("{ty}.");
-    t.builtins.iter().filter(|(n, _)| n.starts_with(&prefix)).map(|(n, b)| json!({ "name": n, "sig": builtin_sig(&b.sig) })).collect()
+    written_builtins().filter(|(n, _)| n.starts_with(&prefix)).map(|(n, b)| json!({ "name": n, "sig": builtin_sig(&b.sig) })).collect()
 }
 
 // ---------- history ----------

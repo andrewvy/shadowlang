@@ -310,6 +310,9 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
     if d.effect {
         return format!("effect {name}{} {{\n{}\n}}", if tps.is_empty() { String::new() } else { format!("<{}>", tps.join(", ")) }, ms.join("\n"));
     }
+    if ms.is_empty() {
+        return format!("trait {name}<{}> {{}}", tps[0]);
+    }
     format!("trait {name}<{}> {{\n{}\n}}", tps[0], ms.join("\n"))
 }
 
@@ -428,6 +431,10 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         let labels = |f: &String| Some(Labels::of(d.labels.as_ref(), f.clone()));
         let fs: Vec<String> = rec.iter().map(|(f, t)| format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)))).collect();
         return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
+    }
+    // Only the runtime's own types have neither fields nor variants.
+    if d.variants.is_none() {
+        return format!("{head}{friends}");
     }
     let vs: Vec<String> = d
         .variants

@@ -17,6 +17,7 @@ use shadow_deploy::env::{Environments, behind};
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::{
     eff_base, eff_head, grant_covers, granted_effects, is_builtin_type, is_builtin_typedef, library_table, signal_type, table_eff, tables, walk_expr,
+    written_builtins,
 };
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
@@ -362,8 +363,18 @@ impl<'a> Navigator<'a> {
         let naming = cb.naming(ns);
         let mut found: Vec<(&String, &String, f64)> =
             ns.iter().filter_map(|(name, hash)| Some((name, hash, if text.is_empty() { LOOSE } else { score(name)? }))).collect();
-        let built_in = tables().builtins.iter().filter(|(name, _)| has_letter(name) && !text.is_empty());
-        let built_in: Vec<_> = built_in.filter_map(|(name, b)| Some((name, b, score(name).filter(|s| *s <= 2.0)?))).collect();
+        let wanted = |name: &str| (has_letter(name) && !text.is_empty()).then(|| score(name)).flatten().filter(|s| *s <= 2.0);
+        let mut built_in: Vec<(&str, String, f64)> = written_builtins()
+            .filter_map(|(name, b)| Some((name, wanted(name)?, b)))
+            .map(|(name, s, b)| (name, print_type(&b.sig, &names, None, &[]), s))
+            .collect();
+        for (name, d) in &tables().typedefs {
+            if let Some(s) = wanted(name) {
+                let sig = type_summary(d, &names, name);
+                built_in.push((name, if sig.is_empty() { "type".into() } else { sig }, s));
+            }
+        }
+        built_in.extend(tables().builtin_types.iter().filter_map(|name| Some((name.as_str(), "type".into(), wanted(name)?))));
         // The letters somewhere in a name say little: only when nothing matches better.
         if !built_in.is_empty() || found.iter().any(|(_, _, s)| *s < LOOSE) {
             found.retain(|(_, _, s)| *s < LOOSE);
@@ -371,9 +382,8 @@ impl<'a> Navigator<'a> {
         for (name, hash, s) in found {
             out.push(Self::hit(cb, &naming, name, hash, s, None));
         }
-        for (name, b, s) in built_in {
-            let sig = print_type(&b.sig, &names, None, &[]);
-            out.push(Hit { name: name.clone(), hash: None, kind: "builtin".into(), sig, score: s + BUILT_IN, why: None });
+        for (name, sig, s) in built_in {
+            out.push(Hit { name: name.into(), hash: None, kind: "builtin".into(), sig, score: s + BUILT_IN, why: None });
         }
         out.sort_by(by_score);
         out.truncate(limit);
@@ -403,13 +413,13 @@ impl<'a> Navigator<'a> {
                 out.push(Self::hit(cb, &naming, name, hash, score, Some(why)));
             }
         }
-        for (name, b) in &tables().builtins {
+        for (name, b) in written_builtins() {
             if !has_letter(name) || name == "neg" {
                 continue;
             }
             if let Some((score, why)) = fits(&b.sig) {
                 out.push(Hit {
-                    name: name.clone(),
+                    name: name.into(),
                     hash: None,
                     kind: "builtin".into(),
                     sig: print_type(&b.sig, &names, None, &[]),

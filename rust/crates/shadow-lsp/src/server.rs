@@ -13,7 +13,7 @@ use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
-use shadow_lang::core::{builtin, effect_info, granted_effects, tables};
+use shadow_lang::core::{builtin, effect_info, granted_effects, tables, unversioned, written_builtins};
 use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
 use shadow_tools::nav::{Callers, Hit, Navigator, Query, parse_query, route_status};
@@ -747,7 +747,12 @@ impl Server {
                 _ => None,
             };
             let names = self.ws.envs.cb.names(&c.ns);
-            let mut md = vec!["```shadow".to_string(), format!("{} : {}", site.name, print_type(&b.sig, &names, None, &[])), "```".into(), "builtin".into()];
+            let mut md = vec![
+                "```shadow".to_string(),
+                format!("{} : {}", unversioned(&site.name), print_type(&b.sig, &names, None, &[])),
+                "```".into(),
+                "builtin".into(),
+            ];
             if let Some(e) = eff {
                 let info = effect_info(&e);
                 let doc = info.map(|i| i.doc.clone()).unwrap_or_else(|| "undefined".into());
@@ -1140,7 +1145,7 @@ impl Server {
             }));
         }
         let names = cb.names(&c.ns);
-        for (name, b) in &tables().builtins {
+        for (name, b) in written_builtins() {
             if !LETTER.is_match(name) || name == "neg" || !ok(name) {
                 continue;
             }
@@ -1148,6 +1153,14 @@ impl Server {
                 "label": name,
                 "kind": COMPLETION_METHOD,
                 "detail": format!("builtin {}", print_type(&b.sig, &names, None, &[])),
+                "textEdit": { "range": r, "newText": name },
+            }));
+        }
+        for name in tables().builtin_types.iter().chain(tables().typedefs.iter().map(|(n, _)| n)).filter(|n| ok(n)) {
+            items.push(json!({
+                "label": name,
+                "kind": COMPLETION_STRUCT,
+                "detail": "builtin type",
                 "textEdit": { "range": r, "newText": name },
             }));
         }
