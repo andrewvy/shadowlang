@@ -354,9 +354,11 @@ pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<Stri
         on.insert(key, about);
     }
     let mut out = HashMap::new();
-    for (key, about) in on {
-        let n = count.get(&key).copied().unwrap_or_default();
-        out.insert(key, (n, rejection(store, &about).await?));
+    let on: Vec<(String, About)> = on.into_iter().collect();
+    for some in on.chunks(PARALLEL_READS) {
+        for ((key, _), no) in some.iter().zip(join_all(some.iter().map(|(_, about)| rejection(store, about))).await) {
+            out.insert(key.clone(), (count.get(key).copied().unwrap_or_default(), no?));
+        }
     }
     Ok(out)
 }

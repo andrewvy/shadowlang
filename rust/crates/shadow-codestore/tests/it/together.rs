@@ -6,18 +6,22 @@ use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
 use shadow_core::StoredObject;
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_store::http::HttpStore;
 use shadow_store::packed::packed;
 use shadow_store::{MemoryStore, ObjectStore, Result};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
-/// A bucket that takes a moment to read a doc or to write a definition or a pack, and counts the
-/// times someone began to wait: those who wait together count once.
+/// A bucket that takes a moment to read what is under `slow` or to write a definition or a pack,
+/// and counts the times someone began to wait: those who wait together count once.
 #[derive(Default)]
 struct Waits {
-    inner: MemoryStore,
+    inner: Arc<MemoryStore>,
+    slow: &'static [&'static str],
     waiting: AtomicUsize,
     waits: AtomicUsize,
 }
@@ -41,7 +45,7 @@ impl Waits {
 #[async_trait::async_trait]
 impl ObjectStore for Waits {
     async fn get(&self, k: &str) -> Result<Option<StoredObject>> {
-        if k.starts_with("docs/") {
+        if self.slow.iter().any(|p| k.starts_with(p)) {
             self.wait(tokio::time::sleep(Duration::from_millis(20))).await;
         }
         self.inner.get(k).await
@@ -71,7 +75,7 @@ impl ObjectStore for Waits {
 
 #[tokio::test]
 async fn a_page_reads_its_docs_together() {
-    let bucket = Arc::new(Waits::default());
+    let bucket = Arc::new(Waits { slow: &["docs/"], ..Default::default() });
     let mut cb = Codebase::new(bucket.clone());
     cb.init().await.unwrap();
     let source = (0..40).map(|i| format!("/// Adds {i} to it.\nfn add{i}(n: Int): Int {{ n + {i} }}\n\n")).collect::<String>();
@@ -79,18 +83,52 @@ async fn a_page_reads_its_docs_together() {
     cb.edit("main", &EditRequest { source: Some(source), guides, author: "agent:a".into(), intent: "sums".into(), ..Default::default() }).await.unwrap();
 
     // The names and the search show each doc's first sentence, llms.txt every page's.
-    for page in ["names", "find?q=to%20it", "llms"] {
-        let dir = tempfile::tempdir().unwrap();
-        let o = ServeStoreOptions { dir: dir.path().into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
-        let svc = serve_store(o).await.unwrap();
-        let token = add_token(dir.path(), "agent:r", &["read".into()], None).unwrap();
-        bucket.waits.store(0, SeqCst);
-        let r = reqwest::Client::new().get(format!("{}/v1/code/{page}", svc.url)).bearer_auth(token).send().await.unwrap();
-        let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
-        let said = v.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    for page in ["code/names", "code/find?q=to%20it", "code/llms"] {
+        let (said, waits) = first_view(&bucket, dir.path(), page).await;
         assert!((0..40).all(|i| said.contains(&format!("Adds {i} to it"))), "{page}: {said}");
-        assert_eq!(bucket.waits.load(SeqCst), 1, "{page} waited for the bucket once");
-        svc.close().await;
+        assert_eq!(waits, 1, "{page} waited for the bucket once");
+    }
+}
+
+/// What a store service that has just started answers, and how often that waited for the bucket.
+async fn first_view(bucket: &Arc<Waits>, dir: &Path, page: &str) -> (String, usize) {
+    let o = ServeStoreOptions { dir: dir.into(), port: 0, objects: Some(bucket.clone()), log: Some(Arc::new(|_: &str| {})), ..Default::default() };
+    let svc = serve_store(o).await.unwrap();
+    let token = add_token(dir, "agent:r", &["read".into()], None).unwrap();
+    bucket.waits.store(0, SeqCst);
+    let r = reqwest::Client::new().get(format!("{}/v1/{page}", svc.url)).bearer_auth(token).send().await.unwrap();
+    let v: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+    let waits = bucket.waits.load(SeqCst);
+    svc.close().await;
+    (v.to_string(), waits)
+}
+
+/// A project with a branch for each of many tasks, as agents make them.
+#[tokio::test]
+async fn a_page_about_environments_reads_the_branches_together() {
+    let bucket = Arc::new(Waits { slow: &["refs/", "patches/"], ..Default::default() });
+    let s: Arc<dyn ObjectStore> = bucket.inner.clone();
+    let (dir, keys) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(keys.path(), s).unwrap(), EnvOptions::default());
+    envs.cb.init().await.unwrap();
+    for env in ["dev", "live"] {
+        edit(&mut envs.cb, "main", &format!("fn {env}1(): Int {{ 1 }}")).await;
+        envs.create(env, None, None, None, "agent:a").await.unwrap();
+        let main = envs.cb.ns_hash_of("main").await.unwrap();
+        envs.promote(env, &main, "agent:a", PromoteOptions::default()).await.unwrap();
+        edit(&mut envs.cb, "main", &format!("fn {env}2(): Int {{ 2 }}")).await;
+    }
+    for i in 0..40 {
+        envs.cb.fork("main", &format!("task{i}")).await.unwrap();
+        edit(&mut envs.cb, &format!("task{i}"), &format!("fn task{i}(): Int {{ {i} }}")).await;
+    }
+    // One wait for the environments, one for main, one for each of its changes, and with the
+    // branches one for them and one for what each did last.
+    for (page, most) in [("deploy/envs", 6), ("deploy/line?room=3", 6), ("deploy/line?branches=1", 8)] {
+        let (said, waits) = first_view(&bucket, dir.path(), page).await;
+        assert!(said.contains("live") && !said.contains("error"), "{page}: {said}");
+        assert!((3..=most).contains(&waits), "{page} waited for the bucket {waits} times");
     }
 }
 
