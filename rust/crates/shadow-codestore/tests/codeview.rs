@@ -277,6 +277,68 @@ async fn std_library() {
     assert_eq!(e["error"]["detail"]["pinned"], serde_json::json!(["std"]));
 }
 
+/// A registry is a store that holds releases: one says what it performs and what each version up to
+/// it changed, and std is there though nobody put it there.
+#[tokio::test]
+async fn a_release_says_what_it_performs_and_what_its_versions_changed() {
+    let w = world().await;
+    let t = w.writer.clone();
+    let mut lib = Codebase::new(Arc::new(MemoryStore::new()));
+    lib.init().await.unwrap();
+    let signer = Keyring::new(tmp(), Arc::new(MemoryStore::new())).unwrap().ensure("agent:acme").await.unwrap();
+    let registry = shadow_libs::manage::Registry::new(w.envs.cb.store.clone(), w.svc.url.clone());
+    let mut releases = vec![];
+    for (version, source, notes) in [
+        ("1.0.0", "pub fn loud(t: Text): Text { Text.upper(t) }\npub fn quiet(t: Text): Text { Text.lower(t) }", None),
+        (
+            "2.0.0",
+            "/// Says it, and writes it down.\npub fn say(t: Text): Text / {Log} { Log.info(t); loud(t) }\npub fn quiet(t: Text, n: Int): Text { Text.substring(t, 0, n) }",
+            Some("Now [say] writes it down.".to_string()),
+        ),
+    ] {
+        lib.edit("main", &EditRequest { source: Some(source.into()), author: "agent:acme".into(), intent: version.into(), ..Default::default() })
+            .await
+            .unwrap();
+        let o = shadow_libs::manage::PublishOptions {
+            branch: "main",
+            name: "acme/voice",
+            version,
+            registry: &registry,
+            signer: &signer,
+            handoff: None,
+            time: None,
+            notes,
+        };
+        releases.push(shadow_libs::manage::publish_library(&mut lib, o).await.unwrap().hash);
+    }
+
+    let r = ok(&w, &t, &format!("/v1/code/release?at=release:{}", releases[1])).await;
+    assert_eq!((r["name"].as_str(), r["version"].as_str(), r["release"].as_str()), (Some("acme/voice"), Some("2.0.0"), Some(releases[1].as_str())));
+    assert_eq!((r["performs"].to_string(), r["uses"].to_string(), r["total"].as_u64()), (r#"["Log"]"#.into(), "[]".into(), Some(3)));
+    let versions = r["versions"].as_array().unwrap();
+    assert_eq!(versions.iter().map(|v| v["version"].as_str().unwrap()).collect::<Vec<_>>(), ["2.0.0", "1.0.0"]);
+    assert_eq!((versions[0]["added"].to_string(), versions[0]["retyped"].to_string()), (r#"["say"]"#.into(), r#"["quiet"]"#.into()));
+    assert_eq!((versions[0]["removed"].to_string(), versions[0]["bump"].as_str()), ("[]".into(), Some("major")));
+    assert!(versions[0]["notes"].to_string().contains("writes it down") && versions[0]["time"].is_string(), "{}", versions[0]);
+    assert!(versions[1]["notes"].is_null() && versions[1]["bump"].is_null(), "{}", versions[1]);
+    // The one before it performed nothing, and knows of no later one.
+    let r = ok(&w, &t, &format!("/v1/code/release?at=release:{}", releases[0])).await;
+    assert_eq!((r["performs"].to_string(), r["versions"].as_array().unwrap().len()), ("[]".into(), 1));
+    assert_eq!(get(&w, &t, "/v1/code/release?at=main").await.0, 400);
+
+    // std, with its docs, by a short name and by the hash that answers give.
+    let std = ok(&w, &t, "/v1/code/release?at=release:std").await;
+    assert_eq!((std["name"].as_str(), std["version"].as_str()), (Some(shadow_libs::STD_NAME), Some(shadow_libs::STD_VERSION)));
+    assert!(std["release"].as_str().unwrap().starts_with("sh"), "{}", std["release"]);
+    let lists = ok(&w, &t, "/v1/code/tree?at=release:std&of=List").await;
+    let take = lists["names"].as_array().unwrap().iter().find(|n| n["name"] == "List.take").expect("List.take");
+    assert!(take["summary"].as_str().is_some_and(|s| s.starts_with("The first n items")), "{take}");
+    let d = ok(&w, &t, "/v1/code/def?at=release:std&name=List.take&marked=1").await;
+    assert!(d["code"].is_array() && d["doc"].is_array(), "{d}");
+    // Reading it left nothing in the store.
+    assert!(w.envs.cb.store.get(&format!("releases/{}", std["release"].as_str().unwrap())).await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn find_by_name_type_effect_and_route() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
