@@ -10,7 +10,8 @@ use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, Shado
 
 const KEYWORDS: [&str; 9] = ["fn", "type", "test", "let", "if", "else", "match", "true", "false"];
 
-fn bin_prec(op: &str) -> Option<u32> {
+/// How tightly an operator holds what is beside it.
+pub(crate) fn bin_prec(op: &str) -> Option<u32> {
     Some(match op {
         // `x |> f(a)` binds loosest: `a + b |> f` is `f(a + b)`.
         "|>" => 1,

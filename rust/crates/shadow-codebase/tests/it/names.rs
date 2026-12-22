@@ -331,6 +331,72 @@ async fn a_conflict_between_names_with_one_body_is_only_about_the_name_written()
     assert_eq!((value(&cb, &n["links"]), value(&cb, &n["tags"])), (51, 9));
 }
 
+/// What `name` prints as. Saved again, it is the same definition.
+async fn reads_back(cb: &mut Codebase, name: &str) -> String {
+    let (before, text) = (ns(cb).await, view(cb, name).await);
+    edit(cb, &text).await;
+    assert_eq!(ns(cb).await[name], before[name], "{text}");
+    text
+}
+
+#[tokio::test]
+async fn code_reads_back_once_a_definition_has_a_locals_name() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "fn total(xs: List<Int>): Int { List.length(xs) }\nfn twice(sum: Int): Int { total([sum]) + sum }").await;
+    cb.edit("main", &rename("total", "sum")).await.unwrap();
+    assert_eq!(reads_back(&mut cb, "twice").await, "fn twice(sum2: Int): Int {\n  sum([sum2]) + sum2\n}");
+}
+
+#[tokio::test]
+async fn code_reads_back_beside_names_that_the_language_has_too() {
+    let mut cb = fresh().await;
+    let src = "fn check(t: Text): Int / {Fail<Text>} { if t == \"\" { Fail.fail(t) } else { List.length(Text.split(t, \" \")) } }
+fn run(t: Text): Result<Int, Text> { handle check(t) with Fail { fail(e) => Err(e), return(v) => Ok(v) } }
+fn half(n: Int): Option<Int> { if n % 2 == 0 { Some(n / 2) } else { None } }";
+    edit(&mut cb, src).await;
+    for name in ["check", "run", "half"] {
+        assert!(!reads_back(&mut cb, name).await.contains("builtin."));
+    }
+    // Later the program has its own.
+    let own = "type Result = Ok(Int) | Failed
+effect Fail { fn fail(x: Int): Unit }
+fn Text.split(t: Text, n: Int): Text { t }
+fn Err(n: Int): Int { n }
+fn Some(n: Int): Int { n }";
+    edit(&mut cb, own).await;
+    let check = reads_back(&mut cb, "check").await;
+    assert!(check.contains("/ {builtin.Fail<Text>}") && check.contains("builtin.Fail.fail(t)") && check.contains("builtin.Text.split(t, \" \")"), "{check}");
+    let run = reads_back(&mut cb, "run").await;
+    assert!(run.contains("): builtin.Result<Int, Text> {") && run.contains("with builtin.Fail {"), "{run}");
+    assert!(run.contains("=> builtin.Result.Err(e)") && run.contains("=> builtin.Result.Ok(v)"), "{run}");
+    assert!(reads_back(&mut cb, "half").await.contains("builtin.Some(n / 2)"));
+}
+
+#[tokio::test]
+async fn a_constructor_of_two_types_reads_back_as_the_one_it_is() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "type Light = Red | Green\nfn stop(): Light { Red }\nfn go(): Light { Green }").await;
+    edit(&mut cb, "type Paint = Red | Blue\nfn wall(): Paint { Paint.Red }").await;
+    assert!(reads_back(&mut cb, "stop").await.contains("  Light.Red\n"));
+    assert!(reads_back(&mut cb, "wall").await.contains("  Paint.Red\n"));
+    assert!(reads_back(&mut cb, "go").await.contains("  Green\n"));
+}
+
+#[tokio::test]
+async fn effects_print_on_the_function_that_performs_them() {
+    let mut cb = fresh().await;
+    let src = "effect mail.Email { fn send(to: Text): Unit }
+fn adder(n: Int): fn(Int) -> Int / {} / {mail.Email} { mail.Email.send(\"a\"); fn(x: Int) => x + n }
+fn sender(to: Text): fn(Int) -> Unit / {mail.Email} { fn(n: Int) => mail.Email.send(to) }
+trait Told<a> { fn tell(x: a): fn(Int) -> Unit / {} / {Log} }
+impl Told<Text> { fn tell(x: Text): fn(Int) -> Unit / {} / {Log} { Log.info(x); fn(n: Int) => () } }";
+    edit(&mut cb, src).await;
+    assert!(reads_back(&mut cb, "adder").await.starts_with("fn adder(n: Int): fn(Int) -> Int / {} / {mail.Email} {"));
+    assert!(reads_back(&mut cb, "sender").await.starts_with("fn sender(to: Text): fn(Int) -> Unit / {mail.Email} {"));
+    assert!(reads_back(&mut cb, "Told").await.contains("): fn(Int) -> Unit / {} / {Log}\n"));
+    reads_back(&mut cb, "Told.Text").await;
+}
+
 #[tokio::test]
 async fn doc_links_keep_the_name_they_were_written_with() {
     let mut cb = fresh().await;

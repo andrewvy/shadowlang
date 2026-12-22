@@ -99,6 +99,9 @@ fn is_type(cb: &Codebase, h: &str) -> bool {
     cb.is_type_hash(h)
 }
 
+/// Constructors by a name for them, each with its type.
+type Ctors = HashMap<String, Vec<(String, String)>>;
+
 /// What resolving a file's names went through.
 #[derive(Debug, Default)]
 pub struct Lookups {
@@ -106,9 +109,17 @@ pub struct Lookups {
     imports: Mutex<HashSet<String>>,
     /// The full names each type was found by, since [`Lookups::types`] was last asked.
     types: Mutex<HashMap<String, IndexSet<String>>>,
+    /// What each name for a constructor stands for, kept where the namespace stays as it is:
+    /// finding it reads every type.
+    ctors: Option<Mutex<Ctors>>,
 }
 
 impl Lookups {
+    /// For a namespace that stays as it is.
+    pub fn settled() -> Lookups {
+        Lookups { ctors: Some(Mutex::default()), ..Lookups::default() }
+    }
+
     pub fn imports(&self) -> HashSet<String> {
         self.imports.lock().map(|u| u.clone()).unwrap_or_default()
     }
@@ -324,11 +335,16 @@ impl Ctx<'_> {
         Some(h.clone())
     }
     fn ctors_direct(&self, name: &str) -> Vec<(String, String)> {
+        let kept = self.lookups.ctors.as_ref().and_then(|c| c.lock().ok());
+        let Some(mut kept) = kept else { return self.find_ctors(name) };
+        kept.entry(name.to_string()).or_insert_with(|| self.find_ctors(name)).clone()
+    }
+    fn find_ctors(&self, name: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = vec![];
         let mut from_lib: Vec<bool> = vec![];
         let entries = self.ns.iter().filter(|(_, h)| is_type(self.cb, h)).chain(self.batch_types.iter());
         for (tn, h) in entries {
-            let d = self.cb.def(h);
+            let Some(d) = self.cb.try_def(h) else { continue };
             let Def::Type(t) = &*d else { continue };
             // A constructor answers to its own name, to `Type.Ctor`, and to the type's namespace
             // and its name: `ui.Command` for `ui.Line`'s `Command`, so a library's constructors
