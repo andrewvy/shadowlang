@@ -28,7 +28,8 @@ use std::borrow::Cow;
 /// failed, and connections that only read ([`Database::reader`]).
 /// 6: [`Order`] may say where each value of the column goes, and a condition or a sort may read a
 /// value inside a column that holds JSON ([`Place`]).
-pub const DRIVER_API: u32 = 6;
+/// 7: decimals ([`Kind::Dec`]).
+pub const DRIVER_API: u32 = 7;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,9 @@ pub enum Kind {
     Bool,
     Bytes,
     Json,
+    /// A decimal, which comes and goes as text: `3.50`. It keeps its zeros and compares by what
+    /// it is, the same as 3.5.
+    Dec,
 }
 
 /// A value as a database holds it.
@@ -345,6 +349,8 @@ pub struct Dialect {
     pub begin: fn(Lock, bool) -> &'static [&'static str],
     /// Put after a text column in comparisons and ORDER BY, so text orders by code point.
     pub text_order: &'static str,
+    /// The same for a column of decimals, so they compare by what they are.
+    pub dec_order: &'static str,
     /// The function that finds text in text: `f(haystack, needle)`, 1-based, 0 when absent.
     pub find_text: &'static str,
     /// What LIMIT says for "no limit", when only an OFFSET is wanted.

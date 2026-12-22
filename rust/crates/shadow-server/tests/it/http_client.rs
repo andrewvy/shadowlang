@@ -117,11 +117,7 @@ fn up.bytes(req: Request): Response {{ Response.bytes(200, "application/octet-st
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_and_send_reach_an_origin_and_failures_come_back_as_values() {
     let port = echo_origin().await;
-    // A port nothing listens on: bind one, then let it go.
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let (closed, _held) = web::refusing_port();
     let routes = [
         ("GET /read", "up.read"),
         ("GET /send", "up.send"),

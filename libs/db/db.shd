@@ -15,7 +15,8 @@
 // contains/startsWith are case-sensitive.
 //
 // A database knows nothing of an `impl Order`. So for a type whose constructors take no arguments
-// the plan names the ones a condition holds for, and says where each one goes in a sort.
+// the plan names the ones a condition holds for, and says where each one goes in a sort. An opaque
+// type goes by the value inside it, once an `impl Column` says that its `Eq` and `Order` do.
 
 // ---------- plans: what the runtime reads ----------
 

@@ -8,6 +8,7 @@
 //! Expression nodes are identified by address while a definition is checked: the
 //! checker only borrows the tree, so addresses are stable until it returns.
 
+use crate::column::ColumnType;
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
     erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
@@ -3420,6 +3421,13 @@ impl<'e> Checker<'e> {
     /// A type that comes with a library keeps its built-in `Eq`, `Order` and `Hash`: the library's
     /// own code uses those, and can't use one written here.
     fn check_impl(&mut self, d: &TermDef) -> CR<()> {
+        if let Some(im) = d.impl_.as_ref().filter(|im| im.trait_ == "Column")
+            && let Type::Fn { ret, .. } = &d.sig
+            && let Type::Named { args: Some(args), .. } = &**ret
+            && let [head] = &args[..]
+        {
+            return self.check_column_impl(d, im.named, head);
+        }
         let Some(im) = d.impl_.as_ref().filter(|im| !im.named && has_to_agree(&im.trait_) && builtin_typedef(&im.trait_).is_some()) else { return Ok(()) };
         let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
         let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
@@ -3661,6 +3669,9 @@ impl<'e> Checker<'e> {
                 &[],
             ));
         }
+        if trait_ == "Column" {
+            return self.column_dict(&t, w);
+        }
         if let Some(i) = self.impl_of(trait_, &t, w)? {
             return Ok(i);
         }
@@ -3675,9 +3686,6 @@ impl<'e> Checker<'e> {
         }
         if trait_ == "Handler" {
             return self.handler_dict(&t, w);
-        }
-        if trait_ == "Column" {
-            return self.column_dict(&t, w);
         }
         let shown = self.show(&t);
         // A table with an impl that is only for what other tables perform.
@@ -4145,34 +4153,81 @@ impl<'e> Checker<'e> {
         Ok(Expr::new(ExprKind::Derive { trait_: "Form".into(), ty: t.clone(), d: vec![] }))
     }
 
-    /// Column: the type of a field that a query can compare, because a table keeps it in a column
-    /// of its own (`shadow_db::columns`).
+    /// Column: the type of a field that a query can compare, because of what a table keeps for it
+    /// (`ColumnType`). An opaque type around one value has it once its module says so, in an impl
+    /// without methods: that its `Eq` and `Order` go by that value is for the module to know.
     fn column_dict(&mut self, t: &Type, w: &Want) -> CR<Expr> {
         let inner = if let Type::Option { a } = t { self.zonk(a) } else { t.clone() };
-        let has = match &inner {
-            Type::Int | Type::Text | Type::Bool => true,
-            Type::Named { h, .. } => h == "Bytes" || self.type_def(h)?.names().is_some(),
-            _ => false,
-        };
-        if has {
-            return Ok(Expr::new(ExprKind::Derive { trait_: "Column".into(), ty: t.clone(), d: vec![] }));
-        }
-        let help = if matches!(inner, Type::Param { .. }) {
-            // It stands for an `Option` too, and one inside another has no column.
-            format!("take a {} instead, which may be an `Option` too", tick(&format!("Field<_, {}>", self.show(&inner))))
-        } else {
-            "read the rows and compare them in code, or keep what a query looks for in a field of its own".into()
-        };
         let shown = self.show(t);
+        let mut note = "a query compares what a table keeps in a column of its own: Int, Text, Bool, Bytes, a date, time or decimal of std, a type whose constructors take no arguments, an opaque type with an `impl Column`, or an Option of one of these".to_string();
+        let help = match self.column_type(&inner)? {
+            Some(ColumnType::Around(..)) => {
+                if let Some((r, needs)) = self.own_impl("Column", &inner, w)? {
+                    let inside = Want { around: None, ..w.clone() };
+                    needs.iter().try_for_each(|(tr, ty)| self.dict_for(tr, ty, &inside).map(|_| ()))?;
+                    let d = DerivedDict::join(vec![], vec![r], vec![]);
+                    return Ok(Expr::new(ExprKind::Derive { trait_: "Column".into(), ty: t.clone(), d }));
+                }
+                let one = self.show(&inner);
+                note = format!(
+                    "{} is opaque: whether its `Eq` and `Order` go by the one value inside it, as a query does, is for its own module to say",
+                    tick(&one)
+                );
+                format!("if they do, say so there: {}", tick(&format!("impl Column<{one}> {{}}")))
+            }
+            Some(_) => return Ok(Expr::new(ExprKind::Derive { trait_: "Column".into(), ty: t.clone(), d: vec![] })),
+            // It stands for an `Option` too, and one inside another has no column.
+            None if matches!(inner, Type::Param { .. }) => {
+                format!("take a {} instead, which may be an `Option` too", tick(&format!("Field<_, {}>", self.show(&inner))))
+            }
+            None => "read the rows and compare them in code, or keep what a query looks for in a field of its own".into(),
+        };
         Err(self.fail(
             "S0321",
             format!("{} has no `Column`", tick(&shown)),
-            DiagParts::default()
-                .label(format!("{} needs {}", tick(&w.via), tick(&format!("Column<{shown}>"))))
-                .note("a query compares what a table keeps in a column of its own: Int, Text, Bool, Bytes, a type whose constructors take no arguments, or an Option of one of these")
-                .help(vec![Help::msg(help)]),
+            DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("Column<{shown}>")))).note(note).help(vec![Help::msg(help)]),
             &[],
         ))
+    }
+
+    fn column_type(&self, t: &Type) -> CR<Option<ColumnType>> {
+        ColumnType::of(t, &mut |h| self.type_def(h).map(|d| Some(Arc::new(d))))
+    }
+
+    /// `impl Column<Email> {}` is for an opaque type around one value that a column can hold, and
+    /// from someone who may look inside it.
+    fn check_column_impl(&mut self, d: &TermDef, named: bool, head: &Type) -> CR<()> {
+        let Type::Named { h, .. } = head else { return Ok(()) };
+        let td = self.type_def(h)?;
+        let shown = self.show(head);
+        let fail = |c: &mut Self, msg: String, label: &str, help: String| {
+            let parts = DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() };
+            Err(c.fail("S0323", msg, parts.label(label).help(vec![Help::msg(help)]), &[]))
+        };
+        match self.column_type(head)? {
+            Some(ColumnType::Around(..)) if named => fail(
+                self,
+                "an impl of `Column` has no name".into(),
+                "every query goes by the same one",
+                format!("leave the name out: {}", tick(&format!("impl Column<{shown}> {{}}"))),
+            ),
+            Some(ColumnType::Around(..)) => {
+                self.see_inside(h, &td, "read", d.spans.as_ref().map(|s| Arc::new(NodeSpan { start: s.name.start, end: s.name.end, ..Default::default() })))
+            }
+            Some(_) => fail(self, format!("{} already has `Column`", tick(&shown)), "a query can compare it as it is", "leave the impl out".into()),
+            None if td.opaque.is_some() => fail(
+                self,
+                format!("{} can't have `Column`", tick(&shown)),
+                "it isn't around one value that a column can hold",
+                "compare the rows in code, or keep what a query looks for in a field of its own".into(),
+            ),
+            None => fail(
+                self,
+                format!("{} can't have `Column`", tick(&shown)),
+                "a table keeps its values as JSON",
+                "if it is a record, a query can go by a field inside it, as in `.address.city`".into(),
+            ),
+        }
     }
 
     /// Handler: the shape of a function a router can call (`Route.get`, `Route.with`,

@@ -19,7 +19,12 @@ impl W<'_> {
     }
 
     fn col(&self, c: &Place, kind: Kind) -> String {
-        if kind == Kind::Text { format!("{}{}", at(c), self.d.text_order) } else { at(c) }
+        let order = match kind {
+            Kind::Text => self.d.text_order,
+            Kind::Dec => self.d.dec_order,
+            _ => "",
+        };
+        format!("{}{order}", at(c))
     }
 
     fn expr(&mut self, e: &Expr) -> String {
@@ -44,9 +49,9 @@ impl W<'_> {
                 let _ = col;
                 "1 = 0".into()
             }
-            Expr::In { col, values, .. } => {
+            Expr::In { col, kind, values } => {
                 let ps: Vec<String> = values.iter().map(|v| self.param(v)).collect();
-                format!("{} IN ({})", at(col), ps.join(", "))
+                format!("{} IN ({})", self.col(col, *kind), ps.join(", "))
             }
             Expr::Contains { col, text } => {
                 let p = self.param(&SqlValue::Text(text.clone()));

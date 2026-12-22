@@ -485,3 +485,31 @@ fn madeInside(): Result<Int, Text> { catch(fn() => quiet(Job { name: "a", run: m
         ],
     );
 }
+
+#[test]
+fn a_traits_method_performs_what_it_names_where_it_is_called() {
+    check(
+        r#"
+effect Ask { fn ask(): Int }
+trait Size<a> { fn size(x: a): Int / {Ask, Fail<a>} }
+impl Size<Text> { fn size(x: Text): Int / {Ask, Fail<Text>} { if x == "" { Fail.fail("empty") } else { Ask.ask() + Text.length(x) } } }
+impl Size<Int> { fn size(x: Int): Int { x } }
+impl times: Size<Int> { fn size(x: Int): Int / {Ask} { x * Ask.ask() } }
+impl<a: Size> Size<List<a>> {
+  fn size(xs: List<a>): Int / {Ask, Fail<List<a>>} { match catch(fn() => List.fold(xs, 0, fn(n, x) => n + Size.size(x))) { Ok(n) => n, Err(x) => Fail.fail([x]) } }
+}
+
+fn twice<a: Size>(x: a): Int / {Ask, Fail<a>} { Size.size(x) + Size.size(x) }
+fn tried<a: Size>(x: a): Result<Int, a> / {Ask} { catch(fn() => twice(x)) }
+// Its own handler is for the method, not for the function it is given.
+fn with<a: Size, e>(x: a, f: fn(Int) -> Int / {e}): Result<Int, a> / {e} { catch(fn() => handle f(Size.size(x)) with Ask { ask() => resume(100) }) }
+
+fn ten<a>(f: fn() -> a / {Ask}): a { handle f() with Ask { ask() => resume(10) } }
+fn sizes(): List<Result<Int, Text>> { ten(fn() => [tried("abc"), tried("")]) }
+fn numbers(): List<Result<Int, Int>> { ten(fn() => [tried(4), tried(4, using times)]) }
+fn lists(): List<Result<Int, List<Text>>> { ten(fn() => [tried(["a", "bc"]), tried(["a", "", "b"])]) }
+fn own(): List<Result<Int, Int>> { ten(fn() => [with(4, fn(n) => n + Ask.ask()), with(4, fn(n) => n + Ask.ask(), using times)]) }
+"#,
+        &[("sizes", "[Ok(26), Err(\"empty\")]"), ("numbers", "[Ok(8), Ok(80)]"), ("lists", "[Ok(46), Err([\"empty\"])]"), ("own", "[Ok(14), Ok(410)]")],
+    );
+}

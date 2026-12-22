@@ -30,6 +30,7 @@ LIBS=(
   "ai:"
   "anthropic:ai"
   "stripe:"
+  "accounts:email,passkeys,ui"
 )
 fail=0
 for entry in "${LIBS[@]}"; do
@@ -59,6 +60,7 @@ if [ -d $HERE/example ]; then
   # ai comes with anthropic, in the same way.
   $S lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>' | grep "^also" | sed "s/^/  /"
   $S lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock' >/dev/null
+  $S lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test' >/dev/null
   files=($HERE/example/*.shd)
   out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: example"; exit 1; }
   res=$($S test 2>&1) || true

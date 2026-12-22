@@ -4,6 +4,7 @@
 
 mod atomic;
 mod atomic_jobs;
+mod columns;
 #[path = "../common/mod.rs"]
 mod common;
 mod connections;

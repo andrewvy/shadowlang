@@ -1,7 +1,9 @@
 //! A project that an earlier toolchain saved still opens, does what it did, and moves on to this
 //! toolchain's std. `corpus/projects/shop` is from Shadowlang 0.3.0, when the JSON of a date, a
-//! price or any other opaque type showed what is inside it.
+//! price or any other opaque type showed what is inside it, and tables held that JSON.
 
+use crate::sql::Srv;
+use shadow_db::driver::SqlValue;
 use std::path::Path;
 use std::process::Command;
 
@@ -46,8 +48,8 @@ fn shadow(cwd: &Path, args: &[&str]) -> String {
     out
 }
 
-#[test]
-fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     let dir = open("shop");
     let w = dir.path();
     let item = |w: &Path| shadow(w, &["call", "live", "items.json", "1", "--grant", "Db"]).trim().to_string();
@@ -102,4 +104,26 @@ fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
         })
     );
     assert_eq!(all["value"][0]["hold"], 300000);
+
+    // The first server of this toolchain gives the tables it uses plain columns. They say what they did.
+    let db = format!("sqlite:{}", w.join(".shadow/data/live/app.db").display());
+    let s = Srv::of("live", w, &db);
+    let one: serde_json::Value = serde_json::from_str(&s.get("/orders/2").await).unwrap();
+    assert_eq!(one, all["value"][1]);
+    assert!(s.logged("table orders rewritten with the columns of this build (3 rows)"), "{:?}", s.stop());
+    s.stop();
+    let mut db = shadow_db::open_database(&db, &[&shadow_db_sqlite::DRIVER], None, None).unwrap().connect().unwrap();
+    let mut held = |sql: &str| {
+        let text = |v: &SqlValue| if let SqlValue::Text(t) = v { t.clone() } else { format!("{v:?}") };
+        db.inspect(sql).unwrap()[0].values().map(text).collect::<Vec<_>>()
+    };
+    let order = held("SELECT due, paid, placed, total, hold, mood FROM orders WHERE key = 2");
+    assert_eq!(order, ["2026-01-05", "2026-12-01", "2026-12-19T14:19:49.002Z", "10", "Null", "Calm"]);
+    assert_eq!(
+        held("SELECT lines, rates, status, tags FROM orders WHERE key = 2"),
+        [r#"[{"count":2,"item":"cup","price":"10"}]"#, r#"[{"first":"no","second":"0.25"}]"#, r#"{"Sent":"2026-01-02"}"#, r#"["a","b"]"#]
+    );
+    // No route uses the items, so they are as they were, and code reads them all the same.
+    assert_eq!(held("SELECT price, sku FROM items"), [r#"{"places":1,"units":35}"#, r#"{"code":"CUP-1"}"#]);
+    assert_eq!(item(w), r#"{"name":"Cup","price":"3.5","sku":"CUP-1"}"#);
 }

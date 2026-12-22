@@ -96,7 +96,8 @@ pub struct ServeOptions {
     pub client_ip_header: Option<String>,
     /// Operator settings `Config.get` answers (`shadow serve --config name=value`, SHADOW_CONFIG_*).
     pub config: shadow_runtime::handlers::Config,
-    /// How often this server looks for schedule runs and jobs that are due (0: it runs none).
+    /// How often this server looks for schedule runs and jobs that other servers left it (0: it
+    /// runs none). Those it knows of itself it starts when they are due.
     pub background_ms: u64,
     /// Most schedule runs and jobs this server runs at once.
     pub background_concurrency: usize,
@@ -137,7 +138,7 @@ impl Default for ServeOptions {
             client_ip_header: None,
             config: Default::default(),
             background_ms: 1000,
-            background_concurrency: 4,
+            background_concurrency: 16,
             code_store: None,
             objects: None,
             master_key: None,
@@ -725,6 +726,9 @@ impl EffectHandler for Gated {
     }
     fn jobs_with_tables(&self) -> bool {
         self.st.handler.jobs_with_tables()
+    }
+    fn jobs_went_in(&self) {
+        self.st.handler.jobs_went_in();
     }
     /// A transaction may write, so it waits for the check, and before it begins: once it has,
     /// moving to a new version waits for it.
