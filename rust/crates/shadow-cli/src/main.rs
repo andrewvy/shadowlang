@@ -21,6 +21,7 @@ mod workspace;
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
 use approve::Change;
 use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table, pad};
+use hublink::count;
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
 use shadow_codebase::{EditRequest, NsMap, TableNames};
@@ -127,6 +128,8 @@ const HELP: &str = "Codebase
 
 Environments
   shadow env create <env> --grant Db,Log --route \"GET /hello/:name=hello\" [--strict]
+  shadow env create <env> --like dev        the routes and schedules of another, and those of its
+                 [--grant +Clock] [--route ..]   grants that the code it serves uses
   shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
@@ -680,7 +683,11 @@ fn add_close_matches(e: &mut ShadowError, kind: &str, known: &[String]) {
         e.notes.push(format!("{many}: {}", known.join(", ")));
     }
     e.help.push(Help::msg(if kind == "environment" {
-        format!("create it with `shadow env create {m} --grant Db,Log --route \"GET /path=handler\"`")
+        // Like `dev`, where a project starts, or another there is.
+        match known.iter().find(|k| *k == DEV_ENV).or(known.first()) {
+            Some(other) => format!("create it with `shadow env create {m} --like {other}`"),
+            None => format!("create it with `shadow env create {m} --grant Db,Log --route \"GET /path=handler\"`"),
+        }
     } else {
         format!("fork one with `shadow fork main {m}`")
     }));
@@ -1926,6 +1933,31 @@ fn granted(has: &[String], given: &[&str]) -> R<Vec<String>> {
     Ok(has.iter().cloned().chain(new).collect())
 }
 
+/// What an environment is set to serve, in numbers: "3 routes, 1 schedule".
+fn to_serve(routes: &shadow_deploy::records::Entries) -> String {
+    let schedules = routes.keys().filter(|k| shadow_runtime::schedule::is_schedule_key(k)).count();
+    let router = routes.get(shadow_runtime::router::ROUTER);
+    let named = routes.len() - schedules - usize::from(router.is_some());
+    let mut parts: Vec<String> = router.map(|f| format!("the routes of {f}")).into_iter().collect();
+    if named > 0 || router.is_none() {
+        parts.push(count(named, "route"));
+    }
+    if schedules > 0 {
+        parts.push(count(schedules, "schedule"));
+    }
+    parts.join(", ")
+}
+
+/// How to give an environment the secrets of the one it is made like: they are sealed to that one.
+fn secrets_to_set(env: &str, other: &str, extra: &Map<String, Value>) -> Vec<String> {
+    let Some(secrets) = extra.get("secrets").and_then(Value::as_object).filter(|s| !s.is_empty()) else { return vec![] };
+    let set = secrets.iter().map(|(name, s)| {
+        let to: Vec<&str> = s["for"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        format!("  shadow secret set {env} {name}{}", to.iter().map(|o| format!(" --for {o}")).collect::<String>())
+    });
+    [format!("{other}'s secrets stay with {other}. For {env}:"), format!("  shadow secret keygen {env}")].into_iter().chain(set).collect()
+}
+
 async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
     let name = a.pos.get(2).cloned().unwrap_or_default();
@@ -1969,8 +2001,17 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             {
                 return Ok(code);
             }
-            let grants = grants.map(|g| granted(&[], &g)).transpose()?;
-            let r = ws.envs.create(&name, Some(routes), grants, None, &who).await?;
+            // Like another environment, and what is named here on top.
+            let mut own_secrets = vec![];
+            let mut has = vec![];
+            if let Some(other) = a.flag("like") {
+                let (same, may) = ws.envs.like(other).await?;
+                routes = same.into_iter().chain(routes).collect();
+                has = may;
+                own_secrets = secrets_to_set(&name, other, &ws.envs.get(other).await?.map(|(r, _)| r.config.extra).unwrap_or_default());
+            }
+            let grants = grants.map_or(Ok(has.clone()), |g| granted(&has, &g))?;
+            let r = ws.envs.create(&name, Some(routes), Some(grants), None, &who).await?;
             let strict = ws.envs.rule(&name).await?.is_some();
             let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
                 format!("\nnote: {name} is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).")
@@ -1980,10 +2021,11 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(
                 json,
                 &format!(
-                    "created {name}{}: grants {{{}}}, {} route(s){warn}",
+                    "created {name}{}: grants {{{}}}, {}{warn}{}",
                     if strict { " (strict: changes need human approval)" } else { "" },
                     r.config.grants.join(", "),
-                    r.config.routes.len()
+                    to_serve(&r.config.routes),
+                    own_secrets.iter().map(|l| format!("\n{l}")).collect::<String>()
                 ),
                 to_v(&r),
             );

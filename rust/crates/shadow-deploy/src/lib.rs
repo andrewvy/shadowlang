@@ -11,6 +11,7 @@ pub mod hub;
 pub mod keys;
 pub mod lineage;
 pub mod platform;
+pub mod propose;
 pub mod records;
 pub mod renew;
 pub mod requests;

@@ -842,7 +842,7 @@ shadow promote prod
 ```
 
 ```
-created prod: grants {Db, Log}, 3 route(s)
+created prod: grants {Db, Log}, 3 routes
 note: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a Hub).
 promote prod: (empty) -> #e99a7e9e2d
   tests: 4/4 pass (4 run, 0 cached by hash)
@@ -856,6 +856,8 @@ promoted: prod now serves #e99a7e9e2d (pointer swap in 15 ms incl. evidence)
 ```
 
 Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
+
+The next environment doesn't have to be spelled out. `shadow env create staging --like prod` gives `staging` the routes and schedules of `prod`, and those of its grants that the code it serves uses. `--route` and `--grant +Clock` add to that.
 
 Start the server in a second terminal (same folder, same `SHADOW_HOME`) and send it some traffic:
 

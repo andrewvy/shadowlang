@@ -61,7 +61,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 2 route(s)\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stdout": "created prod: grants {Db, Log}, 2 routes\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
     "stderr": ""
   },
   {

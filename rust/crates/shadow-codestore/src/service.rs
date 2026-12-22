@@ -1026,7 +1026,16 @@ impl ProjectService {
             ))
         };
         if op == "create" {
-            let (r, g, pl) = parse(b.get("config").unwrap_or(&json!({})))?;
+            let (mut r, mut g, pl) = parse(b.get("config").unwrap_or(&json!({})))?;
+            // Its routes and what they may do from another environment, but for those it names.
+            if let Some(other) = b.get("like").and_then(Value::as_str) {
+                if !tok.envs.as_ref().is_none_or(|es| es.iter().any(|e| e == other)) {
+                    return Err(err("guard", format!("token {} is not for {other}", tok.principal)));
+                }
+                let (routes, grants) = envs.like(other).await?;
+                r = Some(r.unwrap_or(routes));
+                g = Some(g.unwrap_or(grants));
+            }
             let rec = envs.create(env, r, g, pl, &signer).await?;
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
