@@ -13,6 +13,7 @@ mod libcli;
 mod rehash;
 mod requestcli;
 mod storecli;
+mod typed;
 mod vault;
 mod workspace;
 
@@ -95,7 +96,8 @@ Environments
   shadow env show <env> [--routes] | env ls  a long list of routes is counted, not printed, without --routes
   shadow env finish <env> <request>          write an approved change to secrets or settings
   shadow secret keygen <env> [--force]       make the environment's key pair; the private half stays on its servers
-  shadow secret set <env> <name> --for <origin|signing> ..   seal a value read from stdin to <env>
+  shadow secret set <env> <name> --for <origin|signing> ..   seal a value to <env>: typed when asked
+                                             for it, or from a file (.. < key.pem)
                                              (a strict environment needs an approval for it)
   shadow secret ls <env> | rm <env> <name>   names, where each may go, who set it; never values
   shadow env rm <env> [--force]                       delete one (not strict ones; --force if it serves code)
@@ -1632,7 +1634,7 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
     Ok(0)
 }
 
-/// `shadow secret keygen|set|ls|rm`. Values are read from stdin, sealed here to the
+/// `shadow secret keygen|set|ls|rm`. Values are typed at a prompt or read from stdin, sealed here to the
 /// environment's public key, and never printed or sent anywhere in the clear. Each change is a
 /// signed record; on a strict environment it waits for people to approve it, because a swapped
 /// key can do as much harm as swapped code.
@@ -1705,13 +1707,13 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             } else {
                 return Err(err("usage", format!("say where {name} may go: --for https://api.example.com (an origin), or --for signing")));
             };
-            use std::io::{IsTerminal, Read};
-            if std::io::stdin().is_terminal() {
-                eprintln!("type the value for {name}, then a newline and Ctrl-D (it is sealed here; nothing is echoed back)");
-            }
-            let mut value = String::new();
-            std::io::stdin().read_to_string(&mut value).map_err(|e| err("io", e.to_string()))?;
-            let value = value.strip_suffix('\n').map(|v| v.strip_suffix('\r').unwrap_or(v)).unwrap_or(&value).to_string();
+            let value = if std::io::stdin().is_terminal() {
+                typed::hidden(&name, &format!("shadow secret set {env} {name} --for {} < <file>", allowed.join(",")))?
+            } else {
+                let mut value = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut value).map_err(|e| err("io", e.to_string()))?;
+                value.strip_suffix('\n').map(|v| v.strip_suffix('\r').unwrap_or(v)).unwrap_or(&value).to_string()
+            };
             if value.is_empty() {
                 return Err(err("usage", "the value is empty (pipe it in: shadow secret set <env> <name> --for .. < file)"));
             }

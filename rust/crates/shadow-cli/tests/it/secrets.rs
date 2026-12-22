@@ -306,3 +306,63 @@ fn sendLeak(_req: Request): Response / {{Net<other>, Secrets}} {{ sent(Http.send
     assert_eq!(r.text().await.unwrap(), "sk_audit_1");
     drop(child);
 }
+
+/// Runs a command at a terminal of its own, types `typed` once it asks for `prompt`, and answers
+/// whether it succeeded and all that the terminal showed.
+#[cfg(target_os = "linux")]
+fn at_a_terminal(work: &Path, args: &[&str], prompt: &str, typed: &str) -> (bool, String) {
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: openpty opens both, and each gets one owner.
+    let (mut terminal, end) = unsafe {
+        assert_eq!(libc::openpty(&mut ours, &mut theirs, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), 0);
+        (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs))
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadow"));
+    command.args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1");
+    command.stdin(end.try_clone().unwrap()).stdout(end.try_clone().unwrap()).stderr(end);
+    // SAFETY: both calls are safe between fork and exec: they make the terminal the command's own.
+    unsafe {
+        command.pre_exec(|| if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = Kill(Some(command.spawn().unwrap()));
+    // Without our copies of its end, reading stops when the command does.
+    drop(command);
+    let (mut shown, mut asked, mut some) = (vec![], false, [0u8; 4096]);
+    while let Ok(n) = terminal.read(&mut some) {
+        if n == 0 {
+            break;
+        }
+        shown.extend_from_slice(&some[..n]);
+        if !asked && String::from_utf8_lossy(&shown).ends_with(prompt) {
+            asked = true;
+            // Until the command has turned the echo off.
+            std::thread::sleep(Duration::from_millis(300));
+            terminal.write_all(typed.as_bytes()).unwrap();
+        }
+    }
+    let status = child.0.take().unwrap().wait().unwrap();
+    (status.success(), String::from_utf8_lossy(&shown).into())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_secret_typed_at_a_terminal_is_not_shown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    shadow(work, &["init"], None);
+    shadow(work, &["secret", "keygen", "dev"], None);
+    let (set, shown) = at_a_terminal(work, &["secret", "set", "dev", "apiKey", "--for", "signing"], "apiKey: ", "sk_live_TYPED\r");
+    assert!(set && shown.contains(&format!("apiKey: {}\r\n", "*".repeat(13))) && shown.contains("new secret apiKey") && !shown.contains("TYPED"), "{shown}");
+    // A key of several lines: only its first would be sealed, and the shell would run the others.
+    let (set, shown) = at_a_terminal(work, &["secret", "set", "dev", "pem", "--for", "signing"], "pem: ", "-----BEGIN KEY-----\rMIIEvQ\r-----END KEY-----\r");
+    assert!(
+        !set && shown.contains("more than one line") && shown.contains("shadow secret set dev pem --for signing < <file>") && !shown.contains("MIIEvQ"),
+        "{shown}"
+    );
+    let ls = shadow(work, &["secret", "ls", "dev"], None);
+    assert!(ls.contains("apiKey") && !ls.contains("pem"), "{ls}");
+}
