@@ -5,15 +5,20 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
+use shadow_runtime::memory::Counting;
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value, show_value};
 use std::sync::Arc;
 use std::time::Instant;
 
 // The `shadow` binary runs on mimalloc, so the timings here do too (except under
-// AddressSanitizer, built with `--cfg shadow_asan`, which needs the system allocator).
+// AddressSanitizer, built with `--cfg shadow_asan`, which needs the system allocator). It
+// counts what each thread holds, as `shadow` does, for the memory limit tests (limits.rs).
 #[cfg(not(shadow_asan))]
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: Counting<mimalloc::MiMalloc> = Counting(mimalloc::MiMalloc);
+#[cfg(shadow_asan)]
+#[global_allocator]
+static ALLOC: Counting<std::alloc::System> = Counting(std::alloc::System);
 
 async fn load() -> (Arc<FrozenDefs>, shadow_codebase::NsMap) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/compile.shd");

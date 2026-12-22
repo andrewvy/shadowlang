@@ -105,7 +105,14 @@ pub struct ServeOptions {
     /// This environment's private key (an X-Wing seed, base64), which opens the secrets its
     /// record names (`shadow serve --env-key-file`, SHADOW_ENV_KEY).
     pub env_key: Option<String>,
+    /// The most memory the code of one request, live view step or job may hold
+    /// (`shadow serve --request-memory`); None for no limit. Counted only in a program whose
+    /// allocator is `shadow_runtime::memory::Counting`, as `shadow` is.
+    pub request_memory: Option<usize>,
 }
+
+/// What a request's code may hold unless `--request-memory` says otherwise: 256 MiB.
+const DEFAULT_REQUEST_MEMORY: usize = 256 << 20;
 
 impl Default for ServeOptions {
     fn default() -> Self {
@@ -129,6 +136,7 @@ impl Default for ServeOptions {
             objects: None,
             master_key: None,
             env_key: None,
+            request_memory: Some(DEFAULT_REQUEST_MEMORY),
         }
     }
 }
@@ -174,6 +182,7 @@ pub(crate) struct State {
     /// (shadow_runtime::resources): shared by every version served that uses the same one.
     pub(crate) resources: Arc<shadow_runtime::resources::Resources>,
     env_key: Option<String>,
+    request_memory: Option<usize>,
     /// The secrets fingerprint that last failed to open, so the reason is logged once.
     secrets_failed: Mutex<Option<String>>,
 }
@@ -764,12 +773,16 @@ fn grants(rec: &EnvRecord) -> HashSet<String> {
 pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: Some(FUEL) }).keeping_time()
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: Some(FUEL) })
+        .keeping_time()
+        .memory_limit(st.request_memory)
 }
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(FUEL) }).keeping_time()
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(FUEL) })
+        .keeping_time()
+        .memory_limit(st.request_memory)
 }
 
 fn fail_500(st: &State, route: &str, hash: &str, e: &Error, base: &[(String, String)]) -> Outcome {
@@ -2094,6 +2107,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             realizing: Default::default(),
             resources: Arc::new(shadow_runtime::resources::Resources::new()),
             env_key: opts.env_key.clone(),
+            request_memory: opts.request_memory,
             secrets_failed: Mutex::new(None),
         }
     });

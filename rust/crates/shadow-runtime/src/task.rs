@@ -176,8 +176,11 @@ impl Runtime {
             return self.in_order(mode, call, works, durable);
         }
         let n = works.len();
+        let memory = Rc::new(std::cell::Cell::new(crate::memory::left()));
+        let start = memory.get();
         let g = Group {
             rt: self as *const Runtime,
+            memory: memory.clone(),
             mode,
             call,
             waiting: works.into_iter().enumerate().collect(),
@@ -200,6 +203,8 @@ impl Runtime {
         // with it every branch) before it unwinds the stack the runtime lives on (co::Live).
         let out: Result<Ended, Panic> = co::co_await(g);
         self.set_wait(before);
+        // What the branches took counts against this run.
+        crate::memory::replace(crate::memory::left() - (start - memory.get()));
         match out {
             Ok(e) => Ok(e),
             Err(p) => std::panic::resume_unwind(p),
@@ -283,6 +288,8 @@ struct Group {
     caller: Option<Rc<Stop>>,
     /// `Durable.all`: suspended branches, which stop no one.
     durable: bool,
+    /// What the run may still take of memory, shared by the branches.
+    memory: Rc<std::cell::Cell<isize>>,
     suspended: Vec<crate::durable::Suspended>,
     timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -308,6 +315,7 @@ impl Group {
                 rt.apply(&w.f, w.args)
             },
             hooks,
+            self.memory.clone(),
         );
         self.running.push((i, slot, Box::pin(fut)));
     }

@@ -278,6 +278,8 @@ pub struct Runtime {
     next_id: Cell<u64>,
     /// Whether this run keeps wall-clock time (a server's), so a deadline can be set.
     keeps_time: bool,
+    /// The most memory a call may hold, when the program counts it (memory.rs).
+    memory_limit: Option<usize>,
     /// When the innermost `Layer.timeout` running now gives up, if one is.
     deadline: Cell<Option<Instant>>,
     /// The request id `Layer.requestId` gave the request running now: the prefix of its `Log` lines.
@@ -359,6 +361,7 @@ impl Runtime {
             no_dicts: Arc::from(Vec::new()),
             next_id: Cell::new(1),
             keeps_time: false,
+            memory_limit: None,
             deadline: Cell::new(None),
             log_prefix: RefCell::new(None),
             request_ids: Cell::new(0),
@@ -394,6 +397,13 @@ impl Runtime {
     /// answering a request makes one; everywhere else a timeout layer just runs what it wraps.
     pub fn keeping_time(mut self) -> Runtime {
         self.keeps_time = true;
+        self
+    }
+
+    /// Stop a call that comes to hold more than `bytes` more memory than when it began. Counted
+    /// only in a program whose allocator is `memory::Counting`.
+    pub fn memory_limit(mut self, bytes: Option<usize>) -> Runtime {
+        self.memory_limit = bytes;
         self
     }
 
@@ -435,6 +445,7 @@ impl Runtime {
         if f < 0 {
             return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
         }
+        self.check_memory()?;
         if before / DEADLINE_STEPS != f / DEADLINE_STEPS {
             self.between_steps()?;
         }
@@ -550,7 +561,7 @@ impl Runtime {
         if f < 0 {
             return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
         }
-        Ok(())
+        self.check_memory()
     }
 
     /// May this run perform `effect`? Every effect, when the run grants all (a test).
@@ -622,7 +633,7 @@ impl Runtime {
     }
 
     pub fn call_value(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        match self.apply(f, args) {
+        match crate::memory::limited(self.memory_limit, || self.apply(f, args)) {
             Ok(v) => Ok(v),
             Err(Ctl::Err(e)) => Err(e),
             Err(Ctl::Early(v)) => Ok(v),
@@ -1212,7 +1223,7 @@ impl Runtime {
     /// Make (or find) a recipe's output, as `Derive.get` would: for a server making one whose
     /// URL was asked for.
     pub fn realize(&self, d: &DerivedVal) -> Result<Value, Error> {
-        self.derive(d).map_err(|c| match c {
+        crate::memory::limited(self.memory_limit, || self.derive(d)).map_err(|c| match c {
             Ctl::Err(e) => e,
             _ => rt_error("runtime", "a recipe's work ended early"),
         })
@@ -1850,6 +1861,9 @@ impl Runtime {
         if f < 0 {
             return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
         }
+        // What the last step built is checked here, so a run stops soon after it passes its
+        // limit, by no more than one step's work.
+        self.check_memory()?;
         // The one place a run stops for time, as for fuel: between steps, so an effect call in
         // progress finishes first (it may be a write; cutting it off would not undo it).
         if f % DEADLINE_STEPS == 0 {
@@ -1858,9 +1872,28 @@ impl Runtime {
         Ok(())
     }
 
+    /// Fail once the run holds more memory than its limit.
+    #[inline]
+    fn check_memory(&self) -> R<()> {
+        if crate::memory::over() {
+            return self.out_of_memory();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn out_of_memory(&self) -> R<()> {
+        let limit = self.memory_limit.map(|n| format!(" of {} MiB", n >> 20)).unwrap_or_default();
+        fail("limit", format!("evaluation used more memory than its limit{limit}"))
+    }
+
     /// The checks made every DEADLINE_STEPS steps: the deadline, and a yield to other requests.
     #[cold]
     pub(crate) fn between_steps(&self) -> R<()> {
+        // Freeing what another thread allocated (part of an answer) gives nothing back past the limit.
+        if let Some(limit) = self.memory_limit {
+            crate::memory::cap(limit);
+        }
         if let Some(d) = self.deadline.get()
             && Instant::now() >= d
         {

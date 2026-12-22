@@ -2,8 +2,9 @@
 //! error, not an allocation.
 
 use crate::common::load;
+use shadow_runtime::eval::{EffectHandler, Error};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
-use shadow_runtime::{Defs, Runtime, RuntimeOptions};
+use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value};
 use std::sync::Arc;
 
 // `tree(40)` holds 2^40 leaves in 41 distinct values, since each level uses the one below twice.
@@ -53,4 +54,74 @@ async fn oversized_values_are_refused_before_they_are_built() {
         }
         assert_eq!(run("lt.fits"), Ok(Some(1_000_000)), "compiled: {compiled}");
     }
+}
+
+// Each Text is 100 kB: 300 kept are 30 MB, past the 16 MiB a run is given here.
+const MEMORY: &str = r#"
+fn mem.keep(n: Int): List<Text> { List.map(List.range(0, n), fn(i: Int) => std.Text.repeat("a", 100000)) }
+fn mem.hoard(n: Int): Int { List.length(mem.keep(n)) }
+fn mem.churn(n: Int): Int { List.fold(List.range(0, n), 0, fn(acc, i) => acc + Text.length(std.Text.repeat("a", 100000))) }
+// Two branches share the run's limit.
+fn mem.branches(n: Int): Int { List.length(Task.all([fn() => mem.keep(n), fn() => mem.keep(n)])) }
+"#;
+
+/// The test binary counts what each thread holds (compile_bench.rs installs the allocator), so
+/// a run given 16 MiB stops when it holds more, however much it has freed on the way.
+#[tokio::test]
+async fn a_run_stops_past_its_memory_limit() {
+    let l = load(&[MEMORY]).await;
+    let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
+    let over = || Err(("limit".into(), "evaluation used more memory than its limit of 16 MiB".into()));
+    for compiled in [false, true] {
+        // Each takes an argument, so that no run answers with a constant remembered from another.
+        let run = |name: &str, n: i64, limit: Option<usize>| {
+            let (defs, h) = (defs.clone(), l.ns[name].clone());
+            move || {
+                let handler = Arc::new(TestHandler::new(None));
+                let rt = Runtime::new(defs, RuntimeOptions { handler, granted: None, fuel: Some(1_000_000_000) }).compiled(compiled).memory_limit(limit);
+                rt.call(&h, vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| (e.code.clone(), e.message()))
+            }
+        };
+        let limit = Some(16 << 20);
+        assert_eq!(run("mem.hoard", 300, limit)(), over(), "compiled: {compiled}");
+        assert_eq!(run("mem.hoard", 300, None)(), Ok(Some(300)), "compiled: {compiled}");
+        assert_eq!(run("mem.churn", 300, limit)(), Ok(Some(30_000_000)), "compiled: {compiled}");
+        assert_eq!(run("mem.hoard", 100, limit)(), Ok(Some(100)), "compiled: {compiled}");
+        // One after the other outside a coroutine, side by side inside one: 10 MB each.
+        assert_eq!(run("mem.branches", 100, limit)(), over(), "compiled: {compiled}");
+        assert_eq!(shadow_runtime::co::run(run("mem.branches", 100, limit)).await.unwrap(), over(), "compiled: {compiled}");
+        assert_eq!(shadow_runtime::co::run(run("mem.branches", 50, limit)).await.unwrap(), Ok(Some(2)), "compiled: {compiled}");
+    }
+}
+
+/// A handler whose `Config.get` answers 100 kB that comes from I/O.
+struct Fetches;
+
+impl EffectHandler for Fetches {
+    fn perform(&self, _op: &str, _args: &[Value]) -> Result<Value, Error> {
+        Ok(Value::some(shadow_runtime::co::co_await(async { Value::text("a".repeat(100_000)) })))
+    }
+}
+
+const FETCHED: &str = r#"
+fn mem.fetched(n: Int): Int / {Config} {
+  List.length(List.map(List.range(0, n), fn(i: Int) => Option.withDefault(Config.get("page"), "")))
+}
+"#;
+
+#[tokio::test]
+async fn what_io_brings_in_counts_too() {
+    let l = load(&[FETCHED]).await;
+    let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
+    let run = |n: i64| {
+        let (defs, h) = (defs.clone(), l.ns["mem.fetched"].clone());
+        move || {
+            let rt = Runtime::new(defs, RuntimeOptions { handler: Arc::new(Fetches), granted: None, fuel: Some(1_000_000) }).memory_limit(Some(16 << 20));
+            rt.call(&h, vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| e.code.clone())
+        }
+    };
+    // 30 MB kept is past 16 MiB, whether the run blocks on it or waits in a coroutine.
+    assert_eq!(run(300)(), Err("limit".into()));
+    assert_eq!(shadow_runtime::co::run(run(300)).await.unwrap(), Err("limit".into()));
+    assert_eq!(shadow_runtime::co::run(run(100)).await.unwrap(), Ok(Some(100)));
 }
