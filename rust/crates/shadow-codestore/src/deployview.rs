@@ -6,7 +6,7 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when none within reach did); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}], behind: {count, changes: [{author, intent, time}]}}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when none within reach did); `behind` is what `main` has that the environment doesn't: how many changes, and the newest few (null when `main` never was what it serves); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}`; `evidence` of an open one of any kind, `outcome` of a closed one, as in the list |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
@@ -48,6 +48,8 @@ const MAX_LOG: usize = 200;
 const NEXT_RUNS: usize = 3;
 /// How many patches, over all branches, are read to order the versions environments served.
 const MAX_ORDER_PATCHES: usize = 300;
+/// Changes named, of those `main` has and an environment doesn't.
+const MAX_BEHIND: usize = 5;
 
 fn err(code: &str, m: impl Into<String>) -> Fail {
     Box::new(ShadowError::simple(code, m))
@@ -171,6 +173,8 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
         }
     }
     let made = made_by(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
+    let main = cb.get_branch("main").await.ok().flatten().map(|(ptr, _)| ptr.ns);
+    let mut past = History::default();
     for (env, rec) in recs {
         // Handler names: a --route table names them; a router's come from the evidence.
         let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -210,9 +214,19 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "history": history,
             "rolledBack": rec.rolled_back.iter().rev().collect::<Vec<_>>(),
             "versions": in_order(&rec, &made),
+            "behind": behind(&cb, &mut past, rec.ns.as_deref(), main.as_deref()).await,
         }));
     }
     Ok(json!({ "envs": out }))
+}
+
+/// What `main` has that an environment doesn't: how many changes, and the newest few. Null when it
+/// serves nothing, or a version `main` never was within reach: there is nothing to count from.
+async fn behind(cb: &Codebase, past: &mut History, ns: Option<&str>, main: Option<&str>) -> Value {
+    let (Some(ns), Some(main)) = (ns, main) else { return Value::Null };
+    let Some(since) = past.between(cb, Some(ns), main).await else { return Value::Null };
+    let newest = since.iter().rev().take(MAX_BEHIND);
+    json!({ "count": since.len(), "changes": newest.map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect::<Vec<_>>() })
 }
 
 /// How many versions of a branch are read back to find a merge.
