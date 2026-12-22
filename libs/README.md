@@ -82,7 +82,7 @@ Then, for each library in order (css first; ui, highlight and markdown pin css),
 of the org, signed in with `shadow hub login`:
 
 ```sh
-shadow hub project create shadowlang/ui        # once; links this workspace to the project
+shadow hub project create shadowlang/ui        # once; this folder then uses the project
 export SHADOW_REGISTRY=$HUB/r/public
 shadow lib add shadowlang/css                  # what it pins, from the public registry
 shadow lib name shadowlang/ui                  # its docs write its names as users do (ui.page)

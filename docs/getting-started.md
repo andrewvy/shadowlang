@@ -1793,11 +1793,10 @@ A project made before Hub keys were hybrid has an Ed25519-only key (`ed25519:...
 
 On a real deployment the service runs on a server next to your app and is the only thing that holds the bucket's keys. Start it there with the keys in its environment, `shadow hub serve --dir /srv/shadow --objects s3://myapp/shadow --host 0.0.0.0 --public-url https://shadow.example.com`, and give your app's servers a token that can only serve, `shadow hub token --dir /srv/shadow node:web1 --scopes runtime --env prod`. Give each environment its own bucket with `--env-objects prod=s3://myapp-prod/shadow`, so a key for one can't touch another.
 
-If someone already runs a Shadow Hub for many projects, you don't run a service at all. Sign in once and make a project from inside your workspace:
+If someone already runs a Shadow Hub for many projects, you don't run a service at all. Sign in once, then make a project from inside your folder:
 
 ```sh
-shadow hub login https://hub.example.com
-shadow hub project create you/myapp
+shadow hub login hub.example.com
 ```
 
 ```
@@ -1808,14 +1807,25 @@ Type the code there, then confirm with your passkey.
 
 ⠹ Waiting for you to confirm in your browser · 9:41 left · Ctrl-C to cancel
 ✓ Signed in to hub.example.com as you.
-  Your session is kept in your system keychain. Next: shadow hub project create you/<name>
-✓ Created you/myapp.
-✓ This workspace now keeps its code and environments there, starting with branch main and a dev environment.
-Opened its setup page in your browser: add the passkey that will approve changes to live.
-  Then: shadow promote
+
+This folder keeps its code on this machine. To put it on the Hub:
+  shadow hub project create myapp
 ```
 
-Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. CI doesn't sign in: give it a project token in `SHADOW_STORE_TOKEN`.
+```sh
+shadow hub project create myapp
+```
+
+```
+✓ Created you/myapp.
+✓ Brought 12 definitions, their history and environment dev.
+✓ This folder now uses you/myapp.
+  https://hub.example.com/you/myapp
+```
+
+What the folder already holds goes along: its branches with their history, its docs, and its environments with their routes and grants. Rows your app saved stay on your machine. On another machine, `shadow hub use you/myapp` in an empty folder is all it takes, and `shadow hub` says where you are: who is signed in, the project this folder uses, and your other projects.
+
+Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. An agent, CI or a server doesn't sign in: `shadow hub token create agent:helper` makes a token for this folder's project (`runtime:web1` for a server that only runs its code) and prints the lines that use it.
 
 **The Hub in a browser.** A Shadow Hub is invitation-only unless its operator opens sign-ups. Open your invite link (or paste its code on `/signup`), pick a handle and make the account with a passkey: there are no passwords. Then add a second passkey kept somewhere else, because losing your only one loses the account. After that, `/signin` takes a passkey you already use, and `/account` lists your passkeys and organizations. The pages show what the CLI does, for the projects of your organizations:
 
@@ -2646,7 +2656,7 @@ Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` fo
 | Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow request open/show/approve/merge`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
-| Shadow Hub | `shadow hub login <url>`, `shadow hub project create <org>/<name>`, `shadow hub use <org>/<name>`, `shadow hub me`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
+| Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
 | Agents | `shadow mcp` |
 

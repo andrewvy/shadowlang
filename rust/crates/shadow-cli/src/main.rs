@@ -6,6 +6,7 @@ mod call;
 mod format;
 mod hubaccount;
 mod hubcli;
+mod hublink;
 mod hubmigrate;
 mod libcli;
 mod rehash;
@@ -149,9 +150,29 @@ Store
   shadow store info [<dir>|<bucket>]        format, packs and loose objects
   shadow hash [<file>|-]                    print the sh1 hash of a JSON value
 
-Hub: the service in front of a store (shadow store is the old name)
+Hub: projects you share, each with its code, environments and requests on its pages
+  shadow hub                                who you are, the project this folder uses, your projects
+  shadow hub login <address> [--no-browser] [--force] | logout | me | sessions [rm <id>]
+  shadow hub project create [[<org>/]<name>] [--no-link]   make a project (named after this folder) and use it
+                                            here, with the code and environments the folder has
+  shadow hub project ls | project public|private <org>/<project>   who may look at its pages (private: its org)
+  shadow hub use <org>/<project> [--bring <branch> | --leave]   use a project in this folder. The folder's own
+                                            code goes along when the project has none; when both have code,
+                                            --bring makes yours a branch to review and --leave keeps it here
+  shadow hub open [<org>/<project>]         its page in your browser
+  shadow hub token create [<org>/<project>] <agent:x|runtime:x> [--scopes read,write] [--env dev,staging]
+                                            a token for an agent or a server; without a project, this folder's
+  shadow hub token ls [<org>/<project>] | token rm [<org>/<project>] <id>
+  shadow hub org create|show <name> | member add|rm <org> <handle> [--role ..] | invite <org> | invite ls|rm
+  shadow hub registry public|<org>          the libraries `shadow lib` finds in this folder
+  shadow hub bucket set|show|rm <org>/<project> [<bucket address>]
+  shadow hub join <sj_token> --hub <https://hub> [--dir /var/lib/shadow] [--name n] [--systemd]   join this server to an
+                                            environment with a token from its page (install.sh runs this)
+
+Running a Hub: the service in front of a store (shadow store is the old name)
   shadow hub serve [--dir <path>] [--port 7070] [--host 127.0.0.1] [--public-url https://..]
                    [--objects <bucket>] [--no-memory] [--gc-every 1d] [--env-objects prod=<bucket>] [--packs]
+                   [--tls-cert f --tls-key f]   HTTP/2 over TLS, HTTP/1.1 on the same port
   shadow hub token [--dir <path>] <principal> --scopes read,write|runtime|admin [--env dev,staging]
   shadow hub check <bucket address>         test a bucket's conditional writes before trusting it
   Shadow Hub (many projects, each at <url>/p/<org>/<project>) is a Shadowlang program, which runs
@@ -170,20 +191,34 @@ Hub: the service in front of a store (shadow store is the old name)
                                             private registry (members keep their accounts; its name stays taken)
   (the first operator token is made on the Hub's machine: shadow call hub hub.ops.rotateOperator <now ms> --grant Db,Random)
   shadow hub operator rotate|invite|plan|token .. --hub-env hub   deprecated: the same in the Hub's environment, on its machine
-  shadow hub login <https://hub> [--no-browser] [--force] | logout | me | sessions [rm <id>]
-  shadow hub org create|show <name> | member add|rm <org> <handle> [--role ..] | invite <org> | invite ls|rm
-  shadow hub project create <org>/<project> [--no-link] | use <org>/<project> | registry public|<org>
-  shadow hub project public|private <org>/<project>   who may look at its pages (private: its org, the default)
-  shadow hub bucket set|show|rm <org>/<project> [<bucket address>]
-  shadow hub join <sj_token> --hub <https://hub> [--dir /var/lib/shadow] [--name n] [--systemd]   join this server to an
-                                            environment with a token from its page (install.sh runs this)
   shadow hub fly --app <name> --bucket tigris://<bucket>/<prefix> [--hub <name>] [--env live] [--region iad] [--org <org>]
                                             write fly.toml and Dockerfiles (images that build shadow from this toolchain's source)
                                             (Shadow Hub keeps its own Fly files)
-  shadow hub serve ... [--tls-cert f --tls-key f]   HTTP/2 over TLS, HTTP/1.1 on the same port
 
+Common flags: --on <branch> (default main), --as <principal>, --json. shadow help <command> prints its lines alone";
 
-Common flags: --on <branch> (default main), --as <principal>, --json";
+/// The part of HELP about one command: its entries with the lines that continue them; for `hub`,
+/// what a person does with one (running a Hub is in the full help).
+fn help_for(cmd: &str) -> Option<String> {
+    if cmd == "hub" {
+        let part = HELP.split("\n\n").find(|p| p.starts_with("Hub: "))?;
+        return Some(format!("{part}\n\nTo run a Hub yourself: shadow help"));
+    }
+    let mut out: Vec<&str> = vec![];
+    let mut on = false;
+    for l in HELP.lines() {
+        if let Some(entry) = l.strip_prefix("  shadow ") {
+            // One entry may hold several commands: `shadow ls | view <name> | deps <name>`.
+            on = entry.split(" | ").any(|c| c.split_whitespace().next() == Some(cmd));
+        } else if !l.starts_with("   ") {
+            on = false;
+        }
+        if on {
+            out.push(l);
+        }
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
 
 struct Args {
     pos: Vec<String>,
@@ -216,6 +251,7 @@ const SWITCHES: &[&str] = &[
     "force",
     "link",
     "no-link",
+    "leave",
     "projects",
     "shadowlang",
     "rust",
@@ -250,7 +286,12 @@ fn parse_args(argv: &[String]) -> Args {
     let mut out = Args { pos: vec![], flags: HashMap::new(), lint_flags: vec![] };
     let mut i = 0;
     while i < argv.len() {
-        let a = if argv[i] == "-o" { "--out" } else { argv[i].as_str() };
+        let a = match argv[i].as_str() {
+            "-o" => "--out",
+            "-h" => "--help",
+            "-V" => "--version",
+            a => a,
+        };
         if let Some(lv) = lint_flag(a)
             && i + 1 < argv.len()
         {
@@ -308,7 +349,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("find", &["<query>"], 1),
     ("save", &["<file>"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
-    ("hub", &["serve|token|check|fly|migrate"], 1),
+    ("hub", &["login|project|use|open|token|serve|help"], 0),
     ("trust", &["init|show|pending|sign|add-key|revoke|env|algorithms"], 1),
     ("agent", &["enroll", "<principal>"], 2),
     ("key", &["use", "<human:you>", "<key handle>"], 3),
@@ -484,16 +525,16 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     shadow_deploy::platform::install();
     let a = parse_args(argv);
     let json = a.on("json");
-    let Some(cmd) = a.pos.first().cloned() else {
-        println!("{HELP}");
-        return Ok(0);
-    };
-    if cmd == "help" || a.has("help") {
-        println!("{HELP}");
-        return Ok(0);
-    }
+    let cmd = a.pos.first().cloned().unwrap_or_default();
     if cmd == "version" || (cmd != "lib" && a.on("version")) {
         println!("shadow {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+    // `shadow help hub`, `shadow hub help`, `shadow hub --help`: that command's lines alone.
+    let asked =
+        if cmd == "help" { a.pos.get(1).map(String::as_str) } else { (a.has("help") || a.pos.get(1).is_some_and(|p| p == "help")).then_some(cmd.as_str()) };
+    if cmd.is_empty() || cmd == "help" || asked.is_some() {
+        println!("{}", asked.and_then(help_for).unwrap_or_else(|| HELP.to_string()));
         return Ok(0);
     }
     if cmd == "explain" {
@@ -3002,4 +3043,22 @@ fn hash(path: &str) -> R<()> {
     let h = shadow_core::try_hash_of(&v).map_err(|e| err("usage", e.to_string()))?;
     println!("{h}  {}", short_hash(&h));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::help_for;
+
+    #[test]
+    fn help_about_one_command_is_its_lines_alone() {
+        let edit = help_for("edit").unwrap();
+        assert!(edit.starts_with("  shadow edit <file|->") && edit.contains("one edit per file") && !edit.contains("shadow rename"), "{edit}");
+        // An entry may name several commands, and a command may have several entries.
+        assert_eq!(help_for("view"), help_for("ls"));
+        let env = help_for("env").unwrap();
+        assert!(env.contains("shadow env create") && env.contains("shadow env rm") && !env.contains("shadow secret"), "{env}");
+        let hub = help_for("hub").unwrap();
+        assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow hub serve"), "{hub}");
+        assert_eq!(help_for("nothing"), None);
+    }
 }

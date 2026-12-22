@@ -180,7 +180,7 @@ lists each file and the test that reads it.
     shadow hub serve [--dir <hub dir>] [--port 7070] [--objects s3://..] [--env-objects prod=..]   # this workspace's store without --dir
     shadow hub token --dir <hub dir> agent:bot --scopes write [--env dev]
     shadow hub check s3://bucket/prefix
-    shadow hub login https://hub.example.com              # then: me, sessions, org, member, invite, project create, use, bucket, registry, logout
+    shadow hub login hub.example.com                      # `shadow help hub` lists the rest
 
 App data is moving to SQLite next to the server by default, with Postgres by
 choice and nothing in the Hub.

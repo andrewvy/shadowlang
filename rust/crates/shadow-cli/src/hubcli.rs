@@ -2,7 +2,7 @@
 //! check a bucket.
 
 use crate::Args;
-use crate::workspace::{R, err, workspace_root};
+use crate::workspace::{R, err, err_help, workspace_root};
 use shadow_codestore::tenancy;
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
 use shadow_store::ObjectStore;
@@ -45,6 +45,11 @@ fn scopes_of(a: &Args) -> R<Vec<String>> {
     }
     Ok(scopes)
 }
+
+const HUB_COMMANDS: [&str; 19] = [
+    "login", "logout", "me", "sessions", "project", "use", "open", "token", "org", "member", "invite", "registry", "bucket", "join", "serve", "check", "fly",
+    "plan", "operator",
+];
 
 pub async fn store_command(a: &Args) -> R<u8> {
     let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
@@ -107,6 +112,15 @@ pub async fn store_command(a: &Args) -> R<u8> {
         }
         return Ok(if bad > 0 { 1 } else { 0 });
     }
+    if !matches!(sub, "serve" | "token") {
+        let known = HUB_COMMANDS.map(str::to_string);
+        let said = a.pos.iter().skip(1).take(2).cloned().collect::<Vec<_>>().join(" ");
+        let help = match shadow_lang::diagnostics::close_matches(sub, &known).first() {
+            Some(c) if c != sub => format!("a command with a similar name exists: `shadow hub {c}`"),
+            _ => "`shadow hub help` lists every command with its arguments".into(),
+        };
+        return Err(err_help("usage", format!("unknown command `shadow hub {said}`"), "S0802", &[&help]));
+    }
     // Without --dir, serve this workspace's own store: its service settings live in .shadow/service.
     let env_dir = std::env::var("SHADOW_STORE_DIR").ok().filter(|x| !x.is_empty());
     let own = a.flag("dir").is_none() && env_dir.is_none() && workspace_root().join("store").exists();
@@ -128,9 +142,6 @@ pub async fn store_command(a: &Args) -> R<u8> {
         };
         eprintln!("token for {principal} ({}{only}). It is shown once; give it to that client as SHADOW_STORE_TOKEN.", scopes.join(", "));
         return Ok(0);
-    }
-    if sub != "serve" {
-        return Err(err("usage", "shadow hub serve|token|check|fly|login|logout|project import --hub-env"));
     }
     let port: u16 = match a.flag("port") {
         Some(p) => p.parse().map_err(|_| err("usage", format!("bad port {p}")))?,
