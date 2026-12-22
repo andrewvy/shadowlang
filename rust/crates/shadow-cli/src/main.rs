@@ -134,7 +134,7 @@ Environments
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
   shadow env show <env> [--routes] | env ls  a long list of routes is counted, not printed, without --routes
-  shadow env finish <env> <request>          write an approved change to secrets or settings
+  shadow env finish <env> <request>          carry out an approved request, as it was asked for
   shadow secret keygen <env> [--force]       make the environment's key pair; the private half stays on its servers
   shadow secret set <env> <name> --for <origin|signing> ..   seal a value to <env>: typed when asked
                                              for it, or from a file (.. < key.pem)
@@ -146,6 +146,7 @@ Environments
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
   shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
   shadow check [env] [--from main] | promote [env] [--from main] [--one-way] [--drop-pending <function>] [--notify <urls>]
+                 [--grant Clock,Net<https://..>]   grant what this version needs in the same change
   shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
   shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
     (check, promote, rollback, forward: --notify <urls>; --data <bucket or folder> or SHADOW_DATA
@@ -1278,9 +1279,12 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     "--approve-as is gone: a name is not a human. Promote without it; on a strict environment you get a pending request, which a person approves with a security key (shadow approve <request>) or a passkey on the approval page.",
                 ));
             }
-            let drop_pending: Vec<String> =
-                a.all("drop-pending").iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), ..Default::default() };
+            let list =
+                |k: &str| -> Vec<String> { a.all(k).iter().flat_map(|s| s.split(',')).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect() };
+            let drop_pending = list("drop-pending");
+            // They only ever add to what the environment grants, so a + before one says the same.
+            let grant = list("grant").iter().map(|g| g.trim_start_matches('+').to_string()).collect();
+            let opts = PromoteOptions { one_way: a.has("one-way"), drop_pending: drop_pending.clone(), grant, ..Default::default() };
             if cmd == "check" {
                 let (evidence, ..) = ws.envs.evaluate(&env, &ns_hash, &opts).await?;
                 out(json, &format_evidence(&evidence), to_v(&evidence));
@@ -1292,7 +1296,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let promoted = match ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| Ok(ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await?.record);
-                    match approve::change(ws, a, json, &e, RUN_AGAIN, again).await? {
+                    // Only this command drops the jobs that it may lose.
+                    let later = (!drop_pending.is_empty()).then_some(RUN_AGAIN);
+                    match approve::change(ws, a, json, &e, later, again).await? {
                         Change::Done(record) => approve::promoted(ws, *record).await,
                         Change::Waits(code) => return Ok(code),
                     }
@@ -1352,7 +1358,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let back = match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| ws.envs.rollback(p(1), a.flag("to"), &who, None).await;
-                    match approve::change(ws, a, json, &e, RUN_AGAIN, again).await? {
+                    match approve::change(ws, a, json, &e, None, again).await? {
                         Change::Done(record) => Ok(*record),
                         Change::Waits(code) => return Ok(code),
                     }
@@ -1879,10 +1885,7 @@ async fn set_secrets(ws: &mut Workspace, a: &Args, json: bool, env: &str, set: M
     match ws.envs.set_config(env, set, &who, None).await {
         Ok(r) => Ok(Change::Done(Box::new(r))),
         // A secret sealed again is another ciphertext, so this one is finished by its request.
-        Err(e) if e.code == "pending" => {
-            let id = e.detail.get("request").and_then(Value::as_str).unwrap_or_default();
-            finish_when_approved(ws, a, json, &e, &format!("Once it is approved: shadow env finish {env} {id}")).await
-        }
+        Err(e) if e.code == "pending" => finish_when_approved(ws, a, json, &e).await,
         Err(e) => Err(e),
     }
 }
@@ -2065,7 +2068,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let grants = grants.map_or(Ok(cur.config.grants.clone()), |g| granted(&cur.config.grants, &g))?;
             let r = match ws.envs.configure(&name, Some(new_routes), Some(grants), None, &who, None).await {
                 Ok(r) => r,
-                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e, RUN_AGAIN).await? {
+                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e).await? {
                     Change::Done(record) => *record,
                     Change::Waits(code) => return Ok(code),
                 },
@@ -2133,9 +2136,22 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 return Err(err("usage", "shadow env finish <env> <request>"));
             }
             let id = requestcli::newest(ws, About::promotion(&name, &id)).await?.id();
-            let r = ws.envs.finish(&name, &id, &who, None).await?;
+            let kind = ws.envs.pending(&name, &id).await?.map(|r| r.kind).unwrap_or_default();
+            let r = match ws.envs.finish(&name, &id, &who, None).await {
+                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e).await? {
+                    Change::Done(record) => *record,
+                    Change::Waits(code) => return Ok(code),
+                },
+                r => r?,
+            };
             adopt_env_key(ws, &r);
-            out(json, &format!("{name}: request {id} written (seq {})", r.seq), to_v(&r));
+            let version = r.ns.as_deref().map(short_hash).unwrap_or_default();
+            let did = match kind.as_str() {
+                "promote" => format!("promoted: {name} now serves {version}"),
+                "rollback" => format!("rolled back {name} to {version}"),
+                _ => format!("updated {name}, as {id} asked for"),
+            };
+            out(json, &did, to_v(&r));
         }
         "rm" | "delete" => {
             if name.is_empty() {
@@ -2416,7 +2432,7 @@ async fn approve_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
     let signer = human_signer(ws, &approver(ws, a)?, a.flag("key")).await?;
     let ap = ws.envs.approve(&review, signer.as_ref(), None).await?;
-    let finish = approve::finish_with(&review.request);
+    let finish = approve::finish_with(&env, &id);
     out(
         json,
         &format!(
@@ -3047,14 +3063,14 @@ async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
     (out, moved)
 }
 
-/// What to do about a change that waits for approval: it is found again by what it asks for.
+/// What to do about a change that waits for approval, when the command does more than that.
 const RUN_AGAIN: &str = "Once it is approved, run the same command again.";
 
 /// A change to an environment's settings waits for approval: finish it once it has it.
-async fn finish_when_approved(ws: &mut Workspace, a: &Args, json: bool, e: &ShadowError, later: &str) -> R<Change> {
+async fn finish_when_approved(ws: &mut Workspace, a: &Args, json: bool, e: &ShadowError) -> R<Change> {
     let env = e.detail.get("env").and_then(Value::as_str).unwrap_or_default().to_string();
     let who = ws.identity.clone();
-    approve::change(ws, a, json, e, later, async |ws: &mut Workspace, id: &str| ws.envs.finish(&env, id, &who, None).await).await
+    approve::change(ws, a, json, e, None, async |ws: &mut Workspace, id: &str| ws.envs.finish(&env, id, &who, None).await).await
 }
 
 /// Humans who sign trust changes from this machine: --by/--key, or the configured keys;

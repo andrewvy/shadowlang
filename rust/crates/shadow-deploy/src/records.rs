@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::Label;
 use shadow_core::{canonical, hash_of};
+use shadow_lang::core::grant_covers;
 
 pub const NS_RECORD: &str = "shadowlang-env";
 
@@ -457,6 +458,14 @@ pub struct GrantChange {
     pub removed: Vec<String>,
 }
 
+impl GrantChange {
+    pub fn between(before: &[String], after: &[String]) -> GrantChange {
+        let added = after.iter().filter(|g| !grant_covers(before, g)).cloned().collect();
+        let removed = before.iter().filter(|g| !after.contains(g)).cloned().collect();
+        GrantChange { before: before.to_vec(), after: after.to_vec(), added, removed }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PolicyChange {
     pub before: Policy,
@@ -540,8 +549,13 @@ pub struct Evidence {
     pub routes: Option<RouteChanges>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Entries>,
+    /// What the environment may do from then on, when that changes. A promote only ever adds to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<GrantChange>,
+    /// What the version performs that the environment doesn't grant, which blocks it: it can be
+    /// promoted with these (`PromoteOptions::grant`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ungranted: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_change: Option<PolicyChange>,
     /// Secrets and settings that change (configure only).
@@ -746,6 +760,7 @@ impl Evidence {
             routes: None,
             entries,
             grants: None,
+            ungranted: vec![],
             policy_change: None,
             config_change: None,
             tables: None,

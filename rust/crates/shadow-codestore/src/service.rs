@@ -1097,6 +1097,7 @@ impl ProjectService {
         }
 
         let Some(ns) = b.get("ns").and_then(Value::as_str) else { return Err(err("usage", "promote needs ns")) };
+        let list = |k: &str| b[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
         let p = envs
             .promote(
                 env,
@@ -1106,7 +1107,8 @@ impl ProjectService {
                     fresh: truthy(&b["fresh"]),
                     one_way: truthy(&b["oneWay"]),
                     responsible: Some(who),
-                    drop_pending: b["dropPending"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                    drop_pending: list("dropPending"),
+                    grant: list("grant"),
                 },
             )
             .await?;

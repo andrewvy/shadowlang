@@ -249,7 +249,6 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // Http.get and Http.fetch became Http.read after it, and Http.forward performs Net now.
     let removed_builtins = Regex::new(r#"(\\n|\n)builtin +(Email\.send|Payments\.charge|Http\.get|Http\.fetch|Http\.forward) :[^\\\n"]*"#).unwrap();
     let rolled_back = Regex::new(r"\n  rolled back from: [^\n]*").unwrap();
-    let finish = Regex::new(r"Finish with: shadow env finish [A-Za-z0-9_.-]+ req_[0-9a-f]+").unwrap();
     let mut fix = |s: &str| -> String {
         let s = s.replace(&w, "<work>");
         let s = removed_builtins.replace_all(&s, "").to_string();
@@ -298,9 +297,6 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         let s = s
             .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n", "")
             .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\\n", "");
-        // An approved configure is finished with `shadow env finish <env> <request>` now (a
-        // secret sealed again would be another ciphertext, so running the command again can't).
-        let s = finish.replace_all(&s, "Finish with: the same shadow env set command").to_string();
         // Branch rules came after it: a new trust root asks for a person's approval before an
         // agent's changes land on main, and describing the root says so.
         let s = s.replace("  branch main: 1 person approves an agent's changes\n", "").replace("  branch main: 1 person approves an agent's changes\\n", "");

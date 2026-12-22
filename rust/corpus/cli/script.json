@@ -186,12 +186,12 @@
   },
   {
     "code": 1,
-    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): grant it: `shadow env set prod --grant '+Email'`\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (1 run, 1 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Email'`, which grants that with this version\n      or: remove the Email call from the code behind POST /users/:id\n",
     "stderr": ""
   },
   {
     "code": 2,
-    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): grant it: `shadow env set prod --grant '+Email'`\n      or: remove the Email call from the code behind POST /users/:id\n",
+    "stdout": "promote prod: #7390cde14a -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\n  effects GET /bye/:name: {}\n  routes: +GET /bye/:name\n  irreversible effects reachable: Email\n  BLOCKED (1):\n    - POST /users/:id needs Email, which prod does not grant\n      to unblock (needs a human): promote it with `--grant 'Email'`, which grants that with this version\n      or: remove the Email call from the code behind POST /users/:id\n",
     "stderr": ""
   },
   {

@@ -162,10 +162,14 @@ impl Environments {
                 if moved && next.ns != now.ns && History::default().between(&self.cb, now.ns.as_deref(), &to).await.is_none() {
                     return over(&format!("It would take back changes that {env} runs now."));
                 }
-                // Whoever asked for it said yes to what can't be taken back, and to dropping jobs.
-                let asked = PromoteOptions { fresh: false, one_way: true, responsible: None, drop_pending: vec!["*".into()] };
+                // Whoever asked for it said yes to what can't be taken back, to dropping jobs and to
+                // what it grants, as far as nothing else granted that.
+                let grant = req.config.grants.iter().filter(|g| !was.config.grants.contains(g)).cloned().collect();
+                let asked = PromoteOptions { fresh: false, one_way: true, responsible: None, drop_pending: vec!["*".into()], grant };
                 let (evidence, entries, ..) = self.evaluate(env, &to, &asked).await?;
-                if next.ns == now.ns && same_json(&entries, &now.entries) {
+                if let Some(g) = &evidence.grants {
+                    next.config.grants = g.after.clone();
+                } else if next.ns == now.ns && same_json(&entries, &now.entries) {
                     return over(&format!("{env} runs this version already."));
                 }
                 next.entries = entries;

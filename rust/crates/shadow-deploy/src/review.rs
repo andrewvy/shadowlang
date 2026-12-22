@@ -357,13 +357,24 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
                 return u("anyone", vec![format!("run `shadow test` to see why {} fail{s}, fix the code or the test, then promote again", &m[1])]);
             }
             if let Some(m) = NEEDS_GRANT.captures(b) {
-                return u(
-                    "human",
-                    vec![
-                        format!("grant it: `shadow env set {env} --grant '+{}'`", TABLE_NOTE.replace_all(&m[2], "").replace(", ", ",+")),
-                        format!("remove the {} call from the code behind {}", &m[2], &m[1]),
-                    ],
-                );
+                let remove = format!("remove the {} call from the code behind {}", &m[2], &m[1]);
+                if e.ungranted.is_empty() {
+                    // From a Hub whose promotes can't bring grants along yet.
+                    let grants = TABLE_NOTE.replace_all(&m[2], "").replace(", ", ",+");
+                    return u("human", vec![format!("grant it: `shadow env set {env} --grant '+{grants}'`"), remove]);
+                }
+                // One promote grants what every route needs, so the last of them says it.
+                let lacking: Vec<&String> = e.blocked.iter().filter(|b| NEEDS_GRANT.is_match(b)).collect();
+                if lacking.last() != Some(&b) {
+                    return u("human", vec![]);
+                }
+                let grants = e.ungranted.join(",");
+                let remove = if lacking.len() > 1 { "remove the calls that need it".into() } else { remove };
+                // Where people approve every change, whoever asks for both leaves the choice to them.
+                return match e.approval {
+                    Some(_) => u("anyone", vec![format!("promote it with `--grant '{grants}'`: one approval covers both"), remove]),
+                    None => u("human", vec![format!("promote it with `--grant '{grants}'`, which grants that with this version"), remove]),
+                };
             }
             if NEEDS_HUMAN.is_match(b) {
                 return u("human", vec![format!("promote to open a request, then a person approves it with their own key: `shadow requests {env}`, then `shadow approve <request> --env {env}`")]);
