@@ -2,7 +2,7 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source. None has tables, and all are pure except assets (`Derive`), db (`Db`)
+library's source. None has tables, and all are pure except assets (`Derive`)
 and the mail providers (`Net` for one host each).
 
 | Library | Pins | What it gives |
@@ -23,7 +23,7 @@ Two more are about databases:
 
 | Library | What it gives |
 | --- | --- |
-| [`shadowlang/db`](db/db.shd) | Added with `--allow Db`. Typed queries as values: field paths (`.done`, `.by.name`), conditions, order, paging with cursors, `db.atomic` transactions, and `db.eval`, the reference every database's answers are tested against |
+| [`shadowlang/db`](db/db.shd) | Typed queries as values, each performing `Db` for its own table: field paths (`.done`, `.by.name`), conditions, order, paging with cursors, `db.atomic` transactions, and `db.eval`, the reference every database's answers are tested against |
 | [`shadowlang/postgres`](../rust/crates/shadow-libs/libs/postgres/postgres.shd) | The Postgres wire protocol over `Net`: TLS upgrade (done by the runtime), SCRAM-SHA-256 sign-in, statements with bound parameters. `shadow serve --db postgres://...` runs it in a sandbox of its own, with its own fuel and only the database's origin. Apps don't call it |
 
 [`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's

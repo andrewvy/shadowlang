@@ -36,8 +36,7 @@ done
 if [ -d $HERE/example ]; then
   W=$ROOT/example; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
   # css comes with ui: ui's API uses css types, so adding ui pins css too.
-  for d in ui highlight markdown format parts; do [ -d $HERE/$d ] && $S lib add shadowlang/$d | grep "^also" | sed "s/^/  /"; done
-  $S lib add shadowlang/db --allow Db >/dev/null
+  for d in ui highlight markdown format parts db; do [ -d $HERE/$d ] && $S lib add shadowlang/$d | grep "^also" | sed "s/^/  /"; done
   # email comes with resend, which may reach one host and no other.
   $S lib add shadowlang/resend --allow 'Net<https://api.resend.com>' | grep "^also" | sed "s/^/  /"
   files=($HERE/example/*.shd)

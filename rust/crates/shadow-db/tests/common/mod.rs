@@ -34,5 +34,5 @@ pub fn skipped() {
 /// Pin shadowlang/db in a codebase as an app does, published from its source here (libs/db).
 pub fn pin_db(cb: &mut Codebase) {
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap();
-    block_on(shadow_libs::blessed::pin_source(cb, "main", "agent:a", "shadowlang/db", "0.1.0", &source, &["Db"])).unwrap_or_else(|e| panic!("{e}"));
+    block_on(shadow_libs::blessed::pin_source(cb, "main", "agent:a", "shadowlang/db", "0.1.0", &source, &[])).unwrap_or_else(|e| panic!("{e}"));
 }
