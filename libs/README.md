@@ -45,7 +45,7 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 ## Using them
 
 ```sh
-export SHADOW_REGISTRY=https://<your hub>/r/public
+export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public
 shadow lib add shadowlang/css
 shadow lib add shadowlang/ui
 ```
@@ -85,20 +85,19 @@ runs `shadow lib name shadowlang/<name>` before saving them.
 `libs/test.sh` builds each library in a fresh workspace in dependency order, saves its docs, runs its tests,
 publishes it to a throwaway registry, pins it in the next, and runs the example against them.
 
+The Hub's own tests run the same loop through a Hub: each library's code is a project under
+the `shadowlang` org, edited and tested through the Hub, published from that project to
+`/r/public`, pinned by the next library from there, and an app pins all four without signing in.
+
 ### Libraries that live on the Hub
 
 A library listed in [`published`](published) has no folder here. Its source is its project on the
 Hub, where changes to it are made, reviewed as merge requests and released. That file names the
 release this repository tests against, by version and hash. `libs/test.sh` downloads it from
-`SHADOW_LIBS_REGISTRY`, checks every definition with the build being tested, runs the tests
-that came with the release, and pins it in the apps:
-
-```sh
-SHADOW_LIBS_REGISTRY=https://<your hub>/r/public libs/test.sh
-```
-
-Without the variable, those libraries and the apps that need them are skipped, and the output
-says so.
+the Hub's public registry, checks every definition with the build being tested, runs the tests
+that came with the release, and pins it in the apps. `SHADOW_LIBS_REGISTRY` names another
+registry; set to nothing (`SHADOW_LIBS_REGISTRY= libs/test.sh`), for working offline, it skips
+those libraries and the apps that need them.
 
 - **After a release**, put its version and hash in `published` (`shadow lib show
   shadowlang/format --json` has both).
@@ -108,9 +107,6 @@ says so.
   until the new release is out.
 - **Move a library after the ones it pins**, so that one kept here never pins a different css or email
   than the published ones do.
-The Hub's own tests run the same loop through a Hub: each library's code is a project under
-the `shadowlang` org, edited and tested through the Hub, published from that project to
-`/r/public`, pinned by the next library from there, and an app pins all four without signing in.
 
 ## Publishing a release on a Hub
 

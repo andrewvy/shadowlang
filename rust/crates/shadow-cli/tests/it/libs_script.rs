@@ -1,7 +1,7 @@
 //! The blessed libraries in libs/: `libs/test.sh` builds each one with this build of `shadow`, runs
 //! its tests, publishes it and runs the apps that pin them (libs/example and examples/booking).
-//! The libraries in libs/published are downloaded from SHADOW_LIBS_REGISTRY; without it they are
-//! skipped, and so are the apps.
+//! The libraries in libs/published are downloaded from the Hub's public registry. Offline, run this
+//! with SHADOW_LIBS_REGISTRY= (empty): they are skipped, and so are the apps.
 
 use std::path::Path;
 use std::process::Command;
@@ -22,10 +22,10 @@ fn every_library_builds_passes_its_tests_and_publishes() {
         .unwrap();
     let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert!(o.status.success(), "{out}");
-    if std::env::var("SHADOW_LIBS_REGISTRY").is_ok_and(|v| !v.is_empty()) {
-        assert!(!out.contains("skipped"), "nothing is skipped with a registry: {out}");
+    if std::env::var("SHADOW_LIBS_REGISTRY").is_ok_and(|v| v.is_empty()) {
+        eprintln!("SHADOW_LIBS_REGISTRY is empty: the published libraries and the apps were skipped");
     } else {
-        eprintln!("SHADOW_LIBS_REGISTRY is not set: the published libraries and the apps were skipped");
+        assert!(!out.contains("skipped"), "nothing is skipped with a registry: {out}");
     }
     assert!(out.contains("example: ") && out.contains("booking: "), "the script got to the apps: {out}");
 }

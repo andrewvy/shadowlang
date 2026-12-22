@@ -4,9 +4,10 @@
 # libs/example and examples/booking pin them and run their own tests.
 #
 # A library listed in libs/published lives in a project on a Hub, not here. Its release, named
-# there by version and hash, is downloaded from SHADOW_LIBS_REGISTRY, checked definition by
-# definition with this build, and its own tests run. Without that variable these libraries, and
-# the apps that need them, are skipped.
+# there by version and hash, is downloaded from the Hub's public registry (or the one
+# SHADOW_LIBS_REGISTRY names), checked definition by definition with this build, and its own tests
+# run. With SHADOW_LIBS_REGISTRY= (empty, to work offline) these libraries, and the apps that need
+# them, are skipped.
 #   libs/test.sh                  # uses rust/target/release/shadow
 #   SHADOW=shadow libs/test.sh    # any other build
 set -e
@@ -17,7 +18,7 @@ S=${SHADOW:-$HERE/../rust/target/release/shadow}
 ROOT=$(mktemp -d)
 export SHADOW_REGISTRY=$ROOT/registry
 mkdir -p $SHADOW_REGISTRY
-FROM=${SHADOW_LIBS_REGISTRY:-}
+FROM=${SHADOW_LIBS_REGISTRY-https://shadowlang-hub.fly.dev/r/public}
 # What libs/published says of a library ("0.1.0 sh2_.."), nothing for one built from its folder.
 published() { sed -n "s/^$1  *//p" $HERE/published; }
 # Whether this run can't have a library: it's published, and there is no registry to get it from.
@@ -84,7 +85,7 @@ done
 # The published ones: each release as an app gets it, and its own tests on this build.
 while read -r name version _ <&3; do
   case $name in ''|'#'*) continue ;; esac
-  if missing $name; then echo "$name $version: skipped, SHADOW_LIBS_REGISTRY is not set"; continue; fi
+  if missing $name; then echo "$name $version: skipped, SHADOW_LIBS_REGISTRY is empty"; continue; fi
   W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
   out=$(add $name --allow "$(allowed $name)" 2>&1) || { echo "$out" | head -30; echo "ADD FAILED: $name $version"; exit 1; }
   res=$($S lib test $name 2>&1) || true
@@ -98,7 +99,7 @@ done 3< $HERE/published
 app() {
   local name=$1 dir=$2; shift 2
   for d in "$@"; do
-    if missing $d; then echo "$name: skipped, it needs $d, which is published, and SHADOW_LIBS_REGISTRY is not set"; return 0; fi
+    if missing $d; then echo "$name: skipped, it needs $d, which is published, and SHADOW_LIBS_REGISTRY is empty"; return 0; fi
   done
   W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
   for d in "$@"; do
