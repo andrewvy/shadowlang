@@ -938,6 +938,51 @@ pub fn map_term_types(d: &TermDef, f: &mut dyn FnMut(Type) -> Type) -> TermDef {
     out
 }
 
+/// The local variable that a record's `field: x` copies, if it copies one's field of that name.
+pub fn copied_from(field: &str, x: &Expr) -> Option<u32> {
+    match &x.k {
+        ExprKind::Field { e, name } if name == field => match e.k {
+            ExprKind::Local { i } => Some(i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The local that a record copies most fields of: `T { f: x, ..m }` is stored as `T { f: x, g: m.g }`
+/// and prints back as it was written.
+pub fn spread_from(fields: &[(String, Expr)]) -> Option<u32> {
+    let mut count: Vec<(u32, usize)> = vec![];
+    for i in fields.iter().filter_map(|(f, x)| copied_from(f, x)) {
+        match count.iter_mut().find(|(j, _)| *j == i) {
+            Some(c) => c.1 += 1,
+            None => count.push((i, 1)),
+        }
+    }
+    count.into_iter().min_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))).map(|c| c.0)
+}
+
+/// `d` with every `..m` in a record of one of these types copying the fields the type has now,
+/// as if its text had been saved again.
+pub fn spread_again(d: &TermDef, fields_now: &dyn Fn(&str) -> Option<Vec<String>>) -> TermDef {
+    let mut d = d.clone();
+    d.body = map_expr(d.body, &mut |e| match e.k {
+        ExprKind::Record { type_, mut fields, short } => {
+            if let (Some(now), Some(m)) = (fields_now(&type_), spread_from(&fields)) {
+                fields.retain(|(f, x)| copied_from(f, x) != Some(m));
+                let rest: Vec<String> = now.into_iter().filter(|f| !fields.iter().any(|(g, _)| g == f)).collect();
+                fields.extend(rest.into_iter().map(|f| {
+                    let from = Box::new(Expr::new(ExprKind::Local { i: m }));
+                    (f.clone(), Expr::new(ExprKind::Field { e: from, name: f }))
+                }));
+            }
+            Expr { k: ExprKind::Record { type_, fields, short }, span: e.span }
+        }
+        k => Expr { k, span: e.span },
+    });
+    d
+}
+
 /// Hashes a definition refers to directly (terms and types).
 pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut terms = BTreeSet::new();

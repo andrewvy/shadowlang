@@ -12,7 +12,9 @@ use shadow_core::ast::{Def, Expr, ExprKind, Migration, StoredDef, TableDef, Term
 use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
-use shadow_lang::core::{def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, table_library, walk_expr, walk_term_types, walk_type};
+use shadow_lang::core::{
+    def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, spread_again, table_library, walk_expr, walk_term_types, walk_type,
+};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
@@ -1207,6 +1209,11 @@ impl Codebase {
                 let d = map_term_types(t, &mut |x| match x {
                     Type::Named { h, args } if m.contains_key(&h) => Type::Named { h: m[&h].clone(), args },
                     x => x,
+                });
+                let moved_to: HashSet<&String> = m.values().collect();
+                let d = spread_again(&d, &|t| match &*self.try_def(t).filter(|_| moved_to.contains(&t.to_string()))? {
+                    Def::Type(td) => Some(td.record.as_ref()?.iter().map(|(f, _)| f.clone()).collect()),
+                    _ => None,
                 });
                 let d = by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w)).map(str::to_string));
                 pending.insert(n.clone(), Pend::new(d, test));

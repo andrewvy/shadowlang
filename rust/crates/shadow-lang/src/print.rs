@@ -3,7 +3,8 @@
 //! rename shows up everywhere at once.
 
 use crate::core::{
-    eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, unversioned, written_scalar,
+    copied_from, eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, spread_from,
+    unversioned, written_scalar,
 };
 use crate::parser::bin_prec;
 use crate::resolve::{NameCtx, value_named};
@@ -1311,26 +1312,7 @@ impl<'a> Printer<'a> {
             }
             ExprKind::Record { type_, fields, short } => {
                 // Fields copied from one local (`g: m.g`) print as `..m`, the way `T { f: x, ..m }` resolves.
-                let copied_from = |f: &str, x: &Expr| -> Option<u32> {
-                    match &x.k {
-                        ExprKind::Field { e: inner, name } if name == f => match inner.k {
-                            ExprKind::Local { i } => Some(i),
-                            _ => None,
-                        },
-                        _ => None,
-                    }
-                };
-                let mut count: Vec<(u32, usize)> = vec![];
-                for (f, x) in fields {
-                    if let Some(i) = copied_from(f, x) {
-                        match count.iter_mut().find(|(j, _)| *j == i) {
-                            Some(c) => c.1 += 1,
-                            None => count.push((i, 1)),
-                        }
-                    }
-                }
-                count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                let best = count.first().map(|c| c.0);
+                let best = spread_from(fields);
                 let mut parts: Vec<String> = fields
                     .iter()
                     .filter(|(f, x)| !(best.is_some() && copied_from(f, x) == best))
