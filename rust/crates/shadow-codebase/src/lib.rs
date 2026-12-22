@@ -24,6 +24,7 @@ pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, Do
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
+pub use impls::by_hash;
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};

@@ -53,6 +53,16 @@ impl Decode<Crypto.Digest> {
   }
 }
 
+/// The same algorithm and the same digest, compared in constant time.
+impl Eq<Crypto.Digest> { fn eq(a: Crypto.Digest, b: Crypto.Digest): Bool { Crypto.Digest.alg(a) == Crypto.Digest.alg(b) && Crypto.equal(Crypto.Digest.bytes(a), Crypto.Digest.bytes(b)) } }
+
+/// By their texts.
+impl Order<Crypto.Digest> { fn compare(a: Crypto.Digest, b: Crypto.Digest): Ordering { Order.compare(Crypto.Digest.text(a), Crypto.Digest.text(b)) } }
+
+impl Hash<Crypto.Digest> { fn hash(d: Crypto.Digest): Int { Hash.hash(Crypto.Digest.text(d)) } }
+
+impl Show<Crypto.Digest> { fn show(d: Crypto.Digest): Text { Crypto.Digest.text(d) } }
+
 /// Does `data` hash to `d` (with d's algorithm)? Compared in constant time.
 pub fn Crypto.Digest.matches(d: Crypto.Digest, data: Bytes): Bool {
   match Crypto.hash(Crypto.Digest.alg(d), data) {
@@ -123,6 +133,16 @@ impl Decode<Crypto.PublicKey> {
     Option.okOr(Option.andThen(Json.text(j), Crypto.PublicKey.parse), "expected a public key such as ed25519:<base64url>")
   }
 }
+
+/// The same scheme and the same key.
+impl Eq<Crypto.PublicKey> { fn eq(a: Crypto.PublicKey, b: Crypto.PublicKey): Bool { Crypto.PublicKey.scheme(a) == Crypto.PublicKey.scheme(b) && Crypto.PublicKey.bytes(a) == Crypto.PublicKey.bytes(b) } }
+
+/// By their texts.
+impl Order<Crypto.PublicKey> { fn compare(a: Crypto.PublicKey, b: Crypto.PublicKey): Ordering { Order.compare(Crypto.PublicKey.text(a), Crypto.PublicKey.text(b)) } }
+
+impl Hash<Crypto.PublicKey> { fn hash(k: Crypto.PublicKey): Int { Hash.hash(Crypto.PublicKey.text(k)) } }
+
+impl Show<Crypto.PublicKey> { fn show(k: Crypto.PublicKey): Text { Crypto.PublicKey.text(k) } }
 
 /// Whether the key's scheme resists quantum computers (ML-DSA, or a hybrid with it).
 pub fn Crypto.PublicKey.isPostQuantum(k: Crypto.PublicKey): Bool {
@@ -258,6 +278,18 @@ test cryptoWorks {
     && Bytes.hex(Crypto.hmacSha256(Bytes.fromText("Jefe"), Bytes.fromText("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     && Bytes.hex(Crypto.derInteger(Option.withDefault(Bytes.fromList([0, 0, 128]), Bytes.empty()))) == "02020080"
     && Crypto.schemeOfCose(0 - 49) == Some("mldsa65") && !Result.isOk(Crypto.publicKey("ed25519", abc))
+}
+
+test digestsAndKeysCompare {
+  let of = fn(t: Text) => Crypto.sha256(Bytes.fromText(t));
+  let key = fn(hex: Text) => Bytes.fromHex(hex) |> Option.andThen(fn(b: Bytes) => Result.toOption(Crypto.publicKey("ed25519", b)));
+  let one = key("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+  let two = key("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+  List.all([
+    of("abc") == of("abc") && of("abc") != of("abd") && Crypto.sha512(Bytes.empty()) != Crypto.sha256(Bytes.empty()),
+    of("abc") < of("") && Set.size(Set.fromList([of("a"), of("b"), of("a")])) == 2 && Hash.hash(of("a")) == Hash.hash(of("a")),
+    Option.isSome(one) && one == one && one != two && one < two && Show.show(of("abc")) == Crypto.Digest.text(of("abc")),
+  ], fn(ok: Bool) => ok)
 }
 
 test digestsAndKeysAreJson {

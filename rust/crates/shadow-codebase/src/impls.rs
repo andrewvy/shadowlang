@@ -7,14 +7,14 @@
 //! edit, another branch or a library brings the impl, or the code.
 
 use crate::changes::Move;
-use crate::env::impl_key;
+use crate::env::{Env, Pending, PendingTables, impl_key};
 use crate::index::Kind;
 use crate::names::Came;
 use crate::{CbResult, Codebase, NsMap};
 use indexmap::IndexSet;
-use shadow_core::ast::{ExprKind, TermDef, Type};
-use shadow_lang::core::{is_builtin_typedef, walk_derived, walk_expr, walk_type, writes_json, written_type};
-use shadow_lang::typecheck::{has_to_agree, values_depend_on};
+use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
+use shadow_lang::core::{is_builtin_typedef, left_out_of, map_expr, walk_derived, walk_expr, walk_type, written_type};
+use shadow_lang::typecheck::{check_term, has_to_agree, values_depend_on};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -97,13 +97,22 @@ impl Codebase {
     }
 
     /// Does this code use the built-in impl of one of `keys`, for the type or inside one that
-    /// holds it? Code that writes JSON may only seem to: it doesn't say what types it writes by
-    /// their structure, and another check of it does.
+    /// holds it? Code that compares values or writes them as JSON may only seem to: it doesn't say
+    /// of what types it does so by their structure (`left_out`), and another check of it does.
     fn on_built_in(&self, h: &str, d: &TermDef, keys: &HashSet<&String>) -> bool {
-        let mut hit = writes_plainly(d) && {
-            let mut holders = self.holders(keys.iter().copied().filter(|k| k.starts_with("Encode|")));
-            !holders.heads.is_empty() && holders.met_by(h)
-        };
+        self.may_go_by(h, d, keys) || self.says_built_in(d, keys)
+    }
+
+    /// May this code compare or write one of `keys` by its structure, where nothing says so?
+    fn may_go_by(&self, h: &str, d: &TermDef, keys: &HashSet<&String>) -> bool {
+        let left = left_out(d);
+        let mut holders = self.holders(keys.iter().copied().filter(|k| left.iter().any(|t| is_for(k, t))));
+        !holders.heads.is_empty() && holders.met_by(h)
+    }
+
+    /// Does this code say that it uses the built-in impl of one of `keys`?
+    fn says_built_in(&self, d: &TermDef, keys: &HashSet<&String>) -> bool {
+        let mut hit = false;
         walk_derived(&d.body, &mut |trait_, ty, parts| {
             if !hit {
                 let inside = parts.impls.iter().filter_map(|i| if let ExprKind::Ref { h, .. } = &i.k { self.term(h) } else { None });
@@ -120,11 +129,21 @@ impl Codebase {
     pub fn on_other_impl<'a>(&self, ns: &NsMap, types: &HashSet<&str>, exports: impl Iterator<Item = &'a String>) -> Option<(String, String, String)> {
         let of_types = |k: &str| k.split_once('|').is_some_and(|(t, h)| values_depend_on(t) && types.contains(h));
         let theirs: OwnImpls = exports.filter_map(|h| Some((self.agreed(h)?, h.clone()))).filter(|(k, _)| of_types(k)).collect();
+        let find = |of: &dyn Fn(&HashSet<&String>) -> bool| theirs.keys().find(|k| of(&HashSet::from([*k]))).cloned();
         ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
             let d = self.term(h)?;
             let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
             let stray = written.filter(|(k, x)| of_types(k) && theirs.get(k) != Some(x)).map(|(k, _)| k).next();
-            let key = stray.or_else(|| theirs.keys().find(|k| self.on_built_in(h, &d, &HashSet::from([*k]))).cloned())?;
+            let key = stray.or_else(|| find(&|k| self.says_built_in(&d, k))).or_else(|| {
+                let may = find(&|k| self.may_go_by(h, &d, k))?;
+                // Only a check says which types it compares by their structure. Code of an earlier
+                // version may not pass: that compared all types so.
+                let env = (Pending::default(), PendingTables::default());
+                match check_term(n, &by_hash(h, &d), false, &Env::new(self, ns, &env.0, &env.1)) {
+                    Ok(r) => find(&|k| r.plain.iter().any(|(trait_, ty, _)| self.goes_by_structure(trait_, ty, &[], k.iter().copied()))),
+                    Err(_) => Some(may),
+                }
+            })?;
             let (trait_, ty) = key.split_once('|')?;
             Some((n.clone(), trait_.to_string(), ty.to_string()))
         })
@@ -150,13 +169,14 @@ impl Codebase {
         self.load_shallow(unread).await?;
         let near: Vec<(&String, &String)> = {
             let (mut of_new, mut of_all) = (self.holders(new.iter().copied()), self.holders(all.iter().copied()));
-            let encodes = |keys: &HashSet<&String>| keys.iter().any(|k| k.starts_with("Encode|"));
-            let (new_encode, any_encode) = (encodes(&new), encodes(&all));
+            // Code may go by one of these and not say so.
+            let quiet = |keys: &HashSet<&String>| keys.iter().any(|k| LEFT_OUT.iter().any(|t| is_for(k, t)));
+            let (new_quiet, any_quiet) = (quiet(&new), quiet(&all));
             let mut near = |n: &str, h: &str| {
-                let (holders, written) = if came(n) { (&mut of_all, any_encode) } else { (&mut of_new, new_encode) };
+                let (holders, quiet) = if came(n) { (&mut of_all, any_quiet) } else { (&mut of_new, new_quiet) };
                 self.info(h).is_some_and(|i| {
                     i.deps.iter().any(|x| old.contains(x) || self.is_type_hash(x) && holders.has(x) || came(n) && self.kind_of(x) == Some(Kind::Impl))
-                }) || written && holders.met_by(h)
+                }) || quiet && holders.met_by(h)
             };
             terms.into_iter().filter(|(n, h)| near(n, h)).collect()
         };
@@ -183,7 +203,7 @@ impl Codebase {
             return Ok(true);
         }
         let code: Vec<(&String, Arc<TermDef>)> = came.defs.iter().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.term(h)?))).collect();
-        if !code.iter().any(|(_, d)| needs_built_in(d) || writes_plainly(d)) {
+        if !code.iter().any(|(_, d)| needs_built_in(d) || !left_out(d).is_empty()) {
             return Ok(false);
         }
         if !self.load_partial(ns, &[]).await? {
@@ -204,13 +224,39 @@ fn for_every_use(d: &TermDef) -> Option<String> {
     args.iter().flatten().all(|a| matches!(a, Type::Param { i } if seen.insert(*i))).then(|| h.clone())
 }
 
-/// Does this code write a value as JSON by the structure of its type? Naming a handler for a route
-/// may, as what the handler returns may be answered so.
-fn writes_plainly(d: &TermDef) -> bool {
-    let mut hit = false;
-    walk_expr(&d.body, &mut |e| hit |= matches!(&e.k, ExprKind::Builtin { name, d: None } if writes_json(name)));
-    walk_derived(&d.body, &mut |trait_, _, _| hit |= trait_ == "Handler");
-    hit
+/// The definition `h`, with what it says of the others in its cycle by their hashes instead of
+/// their places in it: to check it again.
+pub fn by_hash(h: &str, d: &TermDef) -> TermDef {
+    let mut d = d.clone();
+    if let Some((cycle, _)) = h.rsplit_once('.') {
+        d.body = map_expr(d.body, &mut |e| match e.k {
+            ExprKind::CRef { i, d } => Expr { k: ExprKind::Ref { h: format!("{cycle}.{i}"), d }, span: e.span },
+            k => Expr { k, span: e.span },
+        });
+    }
+    d
+}
+
+/// The traits that code may go by without saying so (`left_out`).
+const LEFT_OUT: [&str; 2] = ["Encode", "Eq"];
+
+/// The traits that this code goes by where it doesn't say of what type: `Encode` if it writes a
+/// value as JSON by the structure of its type, and `Eq` if it compares two by theirs. Naming a
+/// handler for a route may do the first, as what the handler returns may be answered so.
+fn left_out(d: &TermDef) -> HashSet<&'static str> {
+    let mut out = HashSet::new();
+    walk_expr(&d.body, &mut |e| {
+        if let ExprKind::Builtin { name, d: None } = &e.k {
+            out.extend(left_out_of(name));
+        }
+    });
+    walk_derived(&d.body, &mut |trait_, _, _| out.extend((trait_ == "Handler").then_some("Encode")));
+    out
+}
+
+/// Is this the key of an impl of `trait_` (see [`OwnImpls`])?
+fn is_for(key: &str, trait_: &str) -> bool {
+    key.split_once('|').is_some_and(|(t, _)| t == trait_)
 }
 
 /// Does this code use the built-in impl of a type that could have its own?

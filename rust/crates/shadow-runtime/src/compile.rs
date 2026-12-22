@@ -88,6 +88,14 @@ pub(crate) enum Ins {
         a: Src,
         b: Src,
     },
+    /// A comparison of registers a and b by the dictionary `dictexprs[d]`, their Eq or Order.
+    Compare {
+        d: u16,
+        dst: Reg,
+        op: Op2,
+        a: Src,
+        b: Src,
+    },
     /// `if a op b`: jump to `to` unless the comparison holds (no Bool is stored).
     JumpIfNotOp {
         op: Op2,
@@ -397,6 +405,7 @@ impl Code {
             Ins::CallDef { dst, callee, args, n: k, .. } => r(dst) && span(args, k) && (callee as usize) < self.callees.len(),
             Ins::CallBuiltin { dst, name, args, n: k } => r(dst) && span(args, k) && (name as usize) < self.names.len(),
             Ins::Op2 { dst, a, b, .. } => r(dst) && src(a) && src(b),
+            Ins::Compare { dst, a, b, d, .. } => r(dst) && src(a) && src(b) && (d as usize) < self.dictexprs.len(),
             Ins::JumpIfNotOp { a, b, to: t, .. } => src(a) && src(b) && to(t),
             Ins::FuelOp2 { dst, a, b, .. } => r(dst) && src(a) && src(b) && next_ok(at),
             Ins::FuelJumpIfNotOp { a, b, to: t, .. } => src(a) && src(b) && to(t) && next_ok(at),
@@ -1103,6 +1112,14 @@ impl<'a> Ctx<'a> {
                 let name = self.name(name);
                 self.emit(Ins::CallBuiltin { dst, name, args: base, n: args.len() as u32 });
             }
+            ExprKind::Builtin { name, d: Some(ds) }
+                if args.len() == 2
+                    && let ([by], Some(op), Ok(d)) = (&ds[..], Op2::of(name), u16::try_from(self.dictexprs.len())) =>
+            {
+                self.dictexprs.push(ExprRef::new(self.owner, by));
+                let (a, b) = self.operands(args);
+                self.emit(Ins::Compare { d, dst, op, a, b });
+            }
             _ => {
                 // The evaluator evaluates the function, then its arguments.
                 let fr = self.reg();
@@ -1458,6 +1475,10 @@ impl Runtime {
                         };
                         put!((*dst), v);
                     }
+                    Ins::Compare { d, dst, op, a, b } => {
+                        let by = self.eval_dict(code.dictexprs[*d as usize].get(), &code.comp, dicts, &code.owner)?;
+                        put!((*dst), crate::ordered::compare(self, op.name(), src!(*a), src!(*b), &[by])?);
+                    }
                     Ins::JumpIfNotOp { op, a, b, to } => {
                         let (x, y) = (src!(*a), src!(*b));
                         let holds = match (x, y) {
@@ -1800,7 +1821,7 @@ impl Runtime {
             _ => {}
         }
         let pair = [x.clone(), y.clone()];
-        match crate::builtins::operator(self, op.name(), &pair) {
+        match crate::builtins::operator(self, op.name(), &pair, &[]) {
             Some(r) => r,
             None => self.builtin(op.name(), pair.to_vec(), &[]),
         }

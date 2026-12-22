@@ -655,19 +655,27 @@ pub fn written_type(d: &TermDef) -> Type {
     written_scalar(body).map_or(Type::Json, |(t, _)| t.clone())
 }
 
-/// Whether the built-in function `name` writes a value as JSON, through its type's `Encode`. The
-/// dictionary is left out where that is plain (`plain_encode`).
-pub fn writes_json(name: &str) -> bool {
-    builtin(name).and_then(|b| b.bounds.as_ref()).is_some_and(|bs| bs.iter().any(|(_, t)| t == "Encode"))
+/// The trait of the built-in functions whose dictionary is left out where it is plain
+/// (`plain_dict`): `Encode` for those that write JSON, and `Eq` for `==` and `!=`.
+pub fn left_out_of(name: &str) -> Option<&'static str> {
+    if matches!(name, "==" | "!=") {
+        return Some("Eq");
+    }
+    builtin(name)?.bounds.as_ref()?.iter().any(|(_, t)| t == "Encode").then_some("Encode")
 }
 
-/// The type of plain data that `d` writes: a type with `Encode` from its structure, as all types
-/// inside it have. A value of one is written the same without a dictionary.
-pub fn plain_encode(d: &Expr) -> Option<&Type> {
+/// The trait and the type of a dictionary that is made from the structure of the type alone, as
+/// all types inside it have the trait from theirs. What needs one does the same without it.
+pub fn plain_dict(d: &Expr) -> Option<(&str, &Type)> {
     match &d.k {
-        ExprKind::Derive { trait_, ty, d } if trait_ == "Encode" && d.is_empty() => Some(ty),
+        ExprKind::Derive { trait_, ty, d } if d.is_empty() => Some((trait_, ty)),
         _ => None,
     }
+}
+
+/// The type of plain data that the dictionary `d` of `Encode` writes.
+pub fn plain_encode(d: &Expr) -> Option<&Type> {
+    plain_dict(d).filter(|(t, _)| *t == "Encode").map(|(_, ty)| ty)
 }
 
 /// What a handler that returns `ret` answers as JSON, where there is no `Respond` for it: which part

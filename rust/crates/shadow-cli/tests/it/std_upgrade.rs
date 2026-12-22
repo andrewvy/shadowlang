@@ -23,11 +23,11 @@ fn a_codebase_on_std_0_1_0_verifies_and_upgrades() {
     shadow(w, Some("0.1.0"), &["init"]);
     std::fs::write(w.join("a.shd"), "fn top(): List<Int> { std.List.sortBy([3, 1, 2], fn(n: Int) => n) }\n").unwrap();
     shadow(w, None, &["edit", "a.shd"]);
-    // This toolchain ships 0.4.0, and still checks the 0.1.0 pin byte for byte.
+    // This toolchain ships 0.5.0, and still checks the 0.1.0 pin byte for byte.
     assert!(shadow(w, None, &["lib", "show", "std"]).contains("shadowlang/std 0.1.0"));
     let up = shadow(w, None, &["lib", "upgrade", "std"]);
     assert!(up.contains("dependency changed"), "{up}");
-    assert!(shadow(w, None, &["lib", "show", "std"]).contains("shadowlang/std 0.4.0"));
+    assert!(shadow(w, None, &["lib", "show", "std"]).contains("shadowlang/std 0.5.0"));
     assert_eq!(shadow(w, None, &["run", "top"]).trim(), "[1, 2, 3]");
     // The new names are there after the upgrade.
     std::fs::write(w.join("b.shd"), "fn price(): Text { std.Dec.fixed(std.Dec.of(25, 1), 2) ++ \" \" ++ std.Url.encode(\"a b\") }\n").unwrap();

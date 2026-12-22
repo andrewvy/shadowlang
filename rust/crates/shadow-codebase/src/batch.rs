@@ -15,7 +15,7 @@ use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
 use shadow_lang::core::{DerivedDict, children, walk_expr};
 use shadow_lang::flows::{facts_of, worth_storing};
-use shadow_lang::lint::{Finding, LintEnv, lint_term};
+use shadow_lang::lint::{Finding, LintEnv, lint_recursion, lint_term};
 use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_goes_on, check_term, tick};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -246,8 +246,8 @@ impl Batch {
         let p = &self.pending[n];
         let r = check_term(n, &p.d, p.test, &self.env(cx))?;
         let edited = cx.edited.contains(n);
-        let written = || r.written.iter().find_map(|(ty, at)| self.stranded_in(cx, "Encode", ty, &[]).map(|s| (s, *at)));
-        match self.built_in(cx, &r.def.body, None).or_else(written) {
+        let plain = || r.plain.iter().find_map(|(trait_, ty, at)| self.stranded_in(cx, trait_, ty, &[]).map(|s| (s, *at)));
+        match self.built_in(cx, &r.def.body, None).or_else(plain) {
             Some((s, at)) if edited && s.behind => Err(self.stays_behind(n, vec![(&s.impl_, at)])),
             Some((s, _)) if edited || uses(&p.d, &s.impl_) => {
                 Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&s.impl_)))))
@@ -287,7 +287,9 @@ impl Batch {
             _ => None,
         };
         let lints = LintEnv { effects_of: &effects_of, source: cx.source, performed: Some(&r.performed), names: &env };
-        (holes, lint_term(n, &p.d, p.test, &lints))
+        let mut found = lint_term(n, &p.d, p.test, &lints);
+        found.extend(lint_recursion(n, &r.def, None, &lints));
+        (holes, found)
     }
 
     /// The definitions of the batch that use `n`, directly or through others of it.

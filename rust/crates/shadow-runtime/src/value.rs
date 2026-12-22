@@ -916,6 +916,35 @@ impl Value {
         }
         false
     }
+    /// What is in the value that can't be written down and read back later, in words: a secret, a
+    /// function, or what only means something while the program runs.
+    pub(crate) fn unkept(&self) -> Option<&'static str> {
+        let function = |v: &Value| {
+            use Value as V;
+            matches!(v, V::Fn(_) | V::Clo(_) | V::Builtin(_) | V::Mk(_) | V::Op(_) | V::Sd(_) | V::Scoped(_) | V::Resume(_))
+        };
+        let looked_at = |v: &&Value| v.nests() || function(v);
+        let mut todo = vec![self];
+        while let Some(v) = todo.pop() {
+            match v {
+                Value::Secret(_) if v.env_secret_name().is_none() => return Some("a secret"),
+                v if function(v) => return Some("a function"),
+                Value::List(xs) => todo.extend(xs.iter().filter(looked_at)),
+                Value::Rec(f) => todo.extend(f.values().filter(looked_at)),
+                Value::Ctor(c) => todo.extend(c.a.iter().filter(looked_at)),
+                Value::Obj(f) => match v.tag() {
+                    Some("req") => return Some("a request"),
+                    Some("resp") => return Some("a response"),
+                    Some("html" | "attr") => return Some("markup"),
+                    Some("router") => return Some("a router"),
+                    _ => todo.extend(f.values().filter(looked_at)),
+                },
+                Value::Derived(d) => todo.push(&d.input),
+                _ => {}
+            }
+        }
+        None
+    }
     pub fn some(v: Value) -> Value {
         Value::ctor("Some", vec![v])
     }

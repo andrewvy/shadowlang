@@ -180,16 +180,53 @@ fn handler(_req: Request): Option<Path> { Some(start()) }
 fn routes(): Router { Router.routes([Route.get(\"/\", handler)]) }";
     let moved = ["written", "inPath", "unnamed", "passed", "throughGeneric", "caller", "routes"];
     let stays = ["start", "generic", "numbers", "listed", "handler"];
+    let again = "fn written(p: Point): Text { Json.encode(p) }";
+    follows(types, ("Encode.Point", own), code, &moved, &stays, again).await;
+}
 
+#[tokio::test]
+async fn what_can_no_longer_be_compared_leaves_its_code_as_a_todo() {
+    let types = "type Key = { of: Int }
+type Box<a> = { v: a }
+opaque type Token = { raw: Text } for token.of, Eq.Token
+fn token.of(t: Text): Token { Token { raw: t } }
+impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }";
+    let code = "fn keys(a: Key, b: Key): Bool { a == b }
+fn boxed(a: Box<Key>, b: Box<Key>): Bool { [a] != [b] }
+fn tokens(a: Token, b: Token): Bool { Some(a) == Some(b) }
+fn other(a: Key): Key { a }";
+    let left = |r: &EditResult| r.todos.iter().map(|t| (t.name.clone(), t.error.clone())).collect::<Vec<_>>();
+    for (now, why) in [("Secret<Text>", "`Secret` is opaque, so it has no structural `Eq`"), ("fn(Int) -> Int", "`Key` has no `Eq`: it contains a function")] {
+        let mut cb = codebase(&[types, code]).await;
+        let before = ns(&mut cb, "main").await;
+        let r = saved(&mut cb, "main", &format!("type Key = {{ of: {now} }}")).await;
+        let todos = left(&r);
+        assert_eq!(todos.iter().map(|(n, _)| &n[..]).collect::<Vec<_>>(), ["boxed", "keys"], "{todos:?}");
+        assert!(todos.iter().all(|(_, e)| e.contains(why)), "{todos:?}");
+        let after = ns(&mut cb, "main").await;
+        assert_eq!((&before["keys"], &before["boxed"]), (&after["keys"], &after["boxed"]));
+        replays(&mut cb, "main").await;
+    }
+    // An opaque type's `Eq` stays as long as code compares with it.
+    let mut cb = codebase(&[types, code]).await;
+    let req = EditRequest { deletes: vec!["Eq.Token".into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let e = cb.edit("main", &req).await.map(|_| ()).map_err(|e| e.to_json().to_string()).unwrap_err();
+    assert!(e.contains("cannot delete: still referenced (tokens uses"), "{e}");
+}
+
+/// Code comes to the same whether the impl of a type was written before it, after it or on
+/// another branch, and goes back when the impl is deleted. `moved` uses the impl and `stays` does
+/// not; `again` is one of them, saved once more as it is.
+async fn follows(types: &str, (name, own): (&str, &str), code: &str, moved: &[&str], stays: &[&str], again: &str) {
     let mut plain = codebase(&[types, code]).await;
     let plain = ns(&mut plain, "main").await;
     let mut want = codebase(&[types, own, code]).await;
     let want = ns(&mut want, "main").await;
     for n in moved {
-        assert_ne!(plain[n], want[n], "{n}");
+        assert_ne!(plain[*n], want[*n], "{n}");
     }
     for n in stays {
-        assert_eq!(plain[n], want[n], "{n}");
+        assert_eq!(plain[*n], want[*n], "{n}");
     }
 
     // It arrives after the code, and goes again.
@@ -197,7 +234,7 @@ fn routes(): Router { Router.routes([Route.get(\"/\", handler)]) }";
     let r = saved(&mut cb, "main", own).await;
     assert!(r.todos.is_empty());
     assert_eq!(ns(&mut cb, "main").await, want);
-    let r = saved(&mut cb, "main", "fn written(p: Point): Text { Json.encode(p) }").await;
+    let r = saved(&mut cb, "main", again).await;
     assert!(r.noop, "checked again, the code comes to the same");
     replays(&mut cb, "main").await;
 
@@ -215,11 +252,56 @@ fn routes(): Router { Router.routes([Route.get(\"/\", handler)]) }";
     // One deletes the impl where nothing used it, the other writes the code.
     let mut cb = codebase(&[types, own]).await;
     cb.fork("main", "x").await.unwrap();
-    delete(&mut cb, "main", "Encode.Point").await;
+    delete(&mut cb, "main", name).await;
     saved(&mut cb, "x", code).await;
     cb.merge("x", "main", "agent:a").await.unwrap();
     assert_eq!(ns(&mut cb, "main").await, plain);
     replays(&mut cb, "main").await;
+}
+
+const HOLDERS: &str = "type Key = { name: Text, n: Int }
+type Holder = { key: Key, more: List<Key> }
+type Box<a> = Empty | Full(a)";
+
+#[tokio::test]
+async fn code_that_compares_with_equals_follows_the_types_own_eq() {
+    let own = "impl Eq<Key> { fn eq(a: Key, b: Key): Bool { a.n == b.n } }";
+    let code = "fn same(a: Key, b: Key): Bool { a == b }
+fn differ(a: Key, b: Key): Bool { !(a != b) }
+fn start(n: Int): Holder { Holder { key: Key { name: \"a\", n: n }, more: [] } }
+fn unnamed(): Bool { start(1) == start(2) }
+fn inside(a: Holder, b: Holder): Bool { Some([a]) == Some([b]) }
+fn boxed(a: Key, b: Key): Bool { Full(Some(a)) == Full(Some(b)) }
+fn passed(a: Key, b: Key): Bool { let ask = fn(f: fn(Key, Key) -> Bool) => f(a, b); ask(fn(x, y) => x == y) }
+fn generic<a: Eq>(x: a, y: a): Bool { [x] == [y] }
+fn throughGeneric(a: Key, b: Key): Bool { generic(Full(a), Full(b)) }
+fn listed(a: Key, xs: List<Key>): Bool { List.contains(xs, a) }
+fn caller(a: Key): Bool { same(a, a) }
+fn only(k: Key, xs: List<Key>): Bool { match xs == [k] { true => false, false => k.n == 1 } }
+fn nothing(a: Option<Key>, xs: List<Key>): Bool { a == None && [] != xs }
+fn numbers(a: Key, b: Key): Bool { [a.n] == [b.n] && a.name == b.name }
+fn earlier(a: Key, b: Key): Bool { a < b }";
+    let moved = ["same", "differ", "unnamed", "inside", "boxed", "passed", "throughGeneric", "listed", "caller", "only"];
+    let stays = ["start", "generic", "nothing", "numbers", "earlier"];
+    follows(HOLDERS, ("Eq.Key", own), code, &moved, &stays, "fn inside(a: Holder, b: Holder): Bool { Some([a]) == Some([b]) }").await;
+}
+
+#[tokio::test]
+async fn code_that_compares_with_less_than_follows_the_types_own_order() {
+    let own = "impl Order<Key> { fn compare(a: Key, b: Key): Ordering { Order.compare(b.n, a.n) } }";
+    let code = "fn less(a: Key, b: Key): Bool { a < b }
+fn most(a: Key, b: Key): Bool { !(a <= b) && a > b && a >= b }
+fn start(n: Int): Holder { Holder { key: Key { name: \"a\", n: n }, more: [] } }
+fn unnamed(): Bool { start(1) < start(2) }
+fn boxed(a: Key, b: Key): Bool { [Full(a)] < [Full(b)] }
+fn generic<a: Order>(x: a, y: a): Bool { Some(x) < Some(y) }
+fn throughGeneric(a: Key, b: Key): Bool { generic(a, b) }
+fn sorted(xs: List<Key>): List<Key> { List.sort(xs) }
+fn numbers(a: Key, b: Key): Bool { a.n < b.n && a.name < b.name && Some(a.n) < Some(b.n) }
+fn same(a: Key, b: Key): Bool { a == b }";
+    let moved = ["less", "most", "unnamed", "boxed", "throughGeneric", "sorted"];
+    let stays = ["start", "generic", "numbers", "same"];
+    follows(HOLDERS, ("Order.Key", own), code, &moved, &stays, "fn less(a: Key, b: Key): Bool { a < b }").await;
 }
 
 #[tokio::test]
