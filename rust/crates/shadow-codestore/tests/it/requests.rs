@@ -316,6 +316,14 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
     let offered = v["request"]["revisions"].as_array().unwrap();
     assert_eq!((offered.len(), &l["requests"][0]["revisions"]), (2, &json!([offered[1]])), "the last one");
     assert_eq!(l["requests"][0]["revision"], json!(2));
+    // Which changes a revision offered is for whoever reads the whole request.
+    let fields = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let ((_, o), (_, v)) = (get("/v1/requests/1?outline=0").await, get("/v1/requests/1").await);
+    assert_eq!(
+        (fields(&l["requests"][0]["revisions"][0]), fields(&o["request"]["revisions"][1])),
+        (vec!["at".into(), "by".into()], vec!["at".into(), "by".into()])
+    );
+    assert_eq!(v["request"]["revisions"][1]["heads"].as_array().map(Vec::len), Some(1), "{v}");
     call(&w, &writer, "POST", "/v1/requests/1/merge", None).await;
     let (_, l) = get("/v1/requests?state=merged").await;
     assert!(l["requests"][0]["merged"]["result"].is_string() && l["requests"][0]["merged"].get("changes").is_none(), "{l}");
@@ -348,6 +356,11 @@ async fn raw_writes_to_requests_follow_the_same_rules() {
     let mut bad = stored.clone();
     bad.revisions[0].heads = vec!["sh2_x".into()];
     assert!(store.put_if_match("requests/1", &put(&bad), Some(&o.etag)).await.is_err());
+    // An older client doesn't know the patch its branch was at, and leaves it out.
+    let mut older = stored.clone();
+    assert!(older.revisions[0].patch.take().is_some());
+    older.looks_good = vec!["agent:a".into()];
+    assert!(store.put_if_match("requests/1", &put(&older), Some(&o.etag)).await.unwrap().is_some());
     // A new request is open and unmarked.
     let mut bad = stored.clone();
     bad.n = 2;

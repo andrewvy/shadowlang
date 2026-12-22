@@ -2,7 +2,7 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::comments::{self, About, Comment};
-use shadow_deploy::requests::{self, Opening, Request};
+use shadow_deploy::requests::{self, Opening, Request, Revision};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
 
@@ -215,6 +215,64 @@ async fn revising_offers_the_branch_again_and_clears_marks() {
     let v = requests::view(&mut cb, None, 1).await.unwrap();
     assert_eq!(v.changes.len(), 2);
     assert_eq!(v.source_moved, Some(false));
+}
+
+#[tokio::test]
+async fn a_request_offers_only_what_its_branch_adds() {
+    let intents = |v: &requests::View| v.changes.iter().map(|c| c.intent.clone()).collect::<Vec<_>>();
+    let mut cb = fresh().await;
+    for name in ["one", "two", "three"] {
+        edit(&mut cb, "main", &format!("fn {name}(): Int {{ 1 }}"), name, "human:ada").await;
+    }
+    cb.fork("main", "b").await.unwrap();
+    edit(&mut cb, "b", "fn four(): Int { 1 }", "four", "agent:claude").await;
+    let r = requests::open(&mut cb, &opening("b", "Four"), "agent:claude", None).await.unwrap();
+    assert_eq!(r.revisions[0].heads.len(), 1, "{:?}", r.revisions[0]);
+
+    // What main gives up in the meantime stays out, though the branch has it still.
+    let two = cb.changes("main", 100).await.unwrap().changes.into_iter().find(|c| c.intent == "two").unwrap();
+    cb.back_out(&two.id, "main", false, "human:ada").await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    assert_eq!((intents(&v), v.source_moved), (vec!["four".to_string()], Some(false)));
+    assert!(requests::revise(&mut cb, 1, "agent:claude").await.is_err(), "the branch did nothing since");
+
+    // Nor is what the branch takes from main something new to offer.
+    edit(&mut cb, "main", "fn five(): Int { 1 }", "five", "human:ada").await;
+    let five = cb.changes("main", 100).await.unwrap().changes.into_iter().find(|c| c.intent == "five").unwrap();
+    cb.pick(&five.id, "b", "agent:claude").await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    assert_eq!(intents(&v), ["four"]);
+
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_eq!(main.keys().map(String::as_str).collect::<Vec<_>>(), ["five", "four", "one", "three"]);
+}
+
+/// It lists every change of the branch that no other depends on, also those that main has, and
+/// not the patch the branch was at.
+#[tokio::test]
+async fn a_request_that_an_older_client_opened_is_read_the_same() {
+    let mut cb = fresh().await;
+    for name in ["one", "two"] {
+        edit(&mut cb, "main", &format!("fn {name}(): Int {{ 1 }}"), name, "human:ada").await;
+    }
+    cb.fork("main", "b").await.unwrap();
+    edit(&mut cb, "b", "fn three(): Int { 1 }", "three", "agent:claude").await;
+    let mut r = requests::open(&mut cb, &opening("b", "Three"), "agent:claude", None).await.unwrap();
+    let (b, _) = cb.get_branch("b").await.unwrap().unwrap();
+    r.revisions[0] = Revision { heads: cb.branch_set(&b).await.unwrap().heads, patch: None, ..r.revisions[0].clone() };
+    assert_eq!(r.revisions[0].heads.len(), 3);
+    let at = cb.store.get("requests/1").await.unwrap().unwrap().etag;
+    cb.store.put_if_match("requests/1", &json!(r).to_string(), Some(&at)).await.unwrap().unwrap();
+
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    assert_eq!((v.changes.len(), v.source_moved), (1, Some(false)));
+    assert!(requests::revise(&mut cb, 1, "agent:claude").await.is_err());
+    edit(&mut cb, "b", "fn four(): Int { 1 }", "four", "agent:claude").await;
+    assert_eq!(requests::view(&mut cb, None, 1).await.unwrap().source_moved, Some(true));
+    let r = requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    assert_eq!(r.revisions[1].heads.len(), 2);
+    assert_eq!(requests::view(&mut cb, None, 1).await.unwrap().changes.len(), 2);
 }
 
 #[tokio::test]

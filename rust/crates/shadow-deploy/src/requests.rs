@@ -36,7 +36,7 @@ use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shadow_codebase::{Change, Codebase, EditResult, Held, NsMap, Todo};
+use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::collections::{HashMap, HashSet};
 
@@ -92,8 +92,13 @@ pub struct Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
-    /// The source branch's frontier changes at the time.
+    /// Of the changes that the source branch had and the target lacked, those that no other of
+    /// them depended on. Merging the revision brings these with all they depend on. (An older
+    /// client lists the branch's other changes too, which the target may have.)
     pub heads: Vec<String>,
+    /// The patch the source branch was at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
     pub at: String,
     pub by: String,
 }
@@ -167,7 +172,8 @@ pub struct View {
     pub more_held: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub more_todos: usize,
-    /// The source branch has changes the last revision doesn't offer (None: the branch is gone).
+    /// While the request is open: the source branch has something else to offer than the last
+    /// revision does (None: the branch is gone).
     pub source_moved: Option<bool>,
     /// Whether a merge would go through now.
     pub mergeable: bool,
@@ -515,11 +521,26 @@ async fn update(store: &dyn ObjectStore, n: u64, f: &(dyn Fn(&mut Request) -> Re
     Err(err("contention", format!("request #{n} is changing too fast; try again")))
 }
 
-async fn heads_of(cb: &mut Codebase, branch: &str) -> Result<Option<Vec<String>>> {
-    let Some((ptr, _)) = cb.get_branch(branch).await? else { return Ok(None) };
-    let mut h = cb.branch_set(&ptr).await?.heads;
-    h.sort();
-    Ok(Some(h))
+/// Of the changes that `heads` reach and `target` lacks, those that no other of them depends on.
+async fn lacking(cb: &mut Codebase, target: &str, heads: &[String]) -> Result<Vec<String>> {
+    let changes = cb.incoming(target, heads).await?;
+    let below: HashSet<&String> = changes.iter().flat_map(|c| &c.deps).collect();
+    let mut tops: Vec<String> = changes.iter().map(|c| &c.id).filter(|id| !below.contains(id)).cloned().collect();
+    tops.sort();
+    Ok(tops)
+}
+
+/// What revising a request offers: None when its last revision offers all that its branch has for
+/// the target. What the target does by itself, such as backing out a change that the branch has
+/// too, gives the branch nothing new to offer.
+async fn newer(cb: &mut Codebase, r: &Request, source: &BranchPtr) -> Result<Option<Vec<String>>> {
+    let Some(last) = r.revisions.last() else { return Ok(None) };
+    if last.patch.is_some() && last.patch == source.head {
+        return Ok(None);
+    }
+    let heads = cb.branch_set(source).await?.heads;
+    let now = lacking(cb, &r.target, &heads).await?;
+    Ok((now != lacking(cb, &r.target, &last.heads).await?).then_some(now))
 }
 
 /// Open a request to merge `o.source` into `o.target`.
@@ -531,13 +552,15 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     if o.source == o.target {
         return Err(err("usage", "a request merges one branch into another"));
     }
-    let Some(heads) = heads_of(cb, &o.source).await? else { return Err(err("missing", format!("no branch named '{}'", o.source))) };
+    let no_branch = |name: &str| err("missing", format!("no branch named '{name}'"));
+    let (source, _) = cb.get_branch(&o.source).await?.ok_or_else(|| no_branch(&o.source))?;
     if cb.get_branch(&o.target).await?.is_none() {
-        return Err(err("missing", format!("no branch named '{}'", o.target)));
+        return Err(no_branch(&o.target));
     }
-    let p = cb.preview(&o.target, &heads).await?;
-    if p.changes.is_empty() {
-        return Err(err("usage", format!("'{}' already has every change on '{}'", o.target, o.source)));
+    let heads = cb.branch_set(&source).await?.heads;
+    let heads = lacking(cb, &o.target, &heads).await?;
+    if heads.is_empty() {
+        return Err(nothing_new(&o.source, &o.target));
     }
     let n = next_number(cb.store.as_ref()).await?;
     let at = iso_now();
@@ -553,7 +576,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
         target: o.target.clone(),
         created: at.clone(),
         state: "open".into(),
-        revisions: vec![Revision { heads, at, by: author.into() }],
+        revisions: vec![Revision { heads, patch: source.head, at, by: author.into() }],
         looks_good: vec![],
         asks: vec![],
         closed: None,
@@ -566,17 +589,27 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     Ok(r)
 }
 
+fn nothing_new(source: &str, target: &str) -> crate::Error {
+    err("usage", format!("'{target}' already has every change on '{source}'"))
+}
+
 /// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
 pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
-    let Some(heads) = heads_of(cb, &r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
-    let by = by.to_string();
+    check_open(&r)?;
+    let Some((source, _)) = cb.get_branch(&r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
+    let offers_all = |r: &Request| err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source));
+    let heads = newer(cb, &r, &source).await?.ok_or_else(|| offers_all(&r))?;
+    if heads.is_empty() {
+        return Err(nothing_new(&r.source, &r.target));
+    }
+    let next = Revision { heads, patch: source.head, at: iso_now(), by: by.into() };
     update(cb.store.as_ref(), n, &move |r: &mut Request| {
         check_open(r)?;
-        if r.revisions.last().is_some_and(|l| l.heads == heads) {
-            return Err(err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source)));
+        if r.revisions.last().is_some_and(|l| l.heads == next.heads) {
+            return Err(offers_all(r));
         }
-        r.revisions.push(Revision { heads: heads.clone(), at: iso_now(), by: by.clone() });
+        r.revisions.push(next.clone());
         // A mark was for what people saw.
         r.looks_good.clear();
         Ok(())
@@ -902,7 +935,6 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
     let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-    let source_moved = heads_of(cb, &r.source).await?.map(|h| h != offered);
     let earlier = match since {
         Some(k) if r.merged.is_some() => return Err(err("usage", format!("#{n} is merged; there is nothing to compare revision {k} with"))),
         Some(k) => {
@@ -925,7 +957,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         more_changes: 0,
         more_held: 0,
         more_todos: 0,
-        source_moved,
+        source_moved: None,
         mergeable: false,
         blocked: None,
         approval: None,
@@ -946,6 +978,11 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         v.blocked = Some(format!("branch '{}' is gone", v.request.target));
         lay_out(&mut v, None);
         return Ok((v, None));
+    }
+    if v.request.state == "open"
+        && let Some((source, _)) = cb.get_branch(&v.request.source).await?
+    {
+        v.source_moved = Some(newer(cb, &v.request, &source).await?.is_some());
     }
     let p = cb.preview(&v.request.target, &offered).await?;
     let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
