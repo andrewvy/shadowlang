@@ -454,6 +454,53 @@ async fn a_librarys_routes_perform_what_the_app_hands_them() {
     assert!(get("/count").await.contains("<p>2</p>"));
 }
 
+/// The same with tables the library declares and the app makes. A grant for the set covers its
+/// tables and nothing else, and a route that works on one of them needs only that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_librarys_routes_work_on_the_tables_an_app_makes() {
+    let code = r#"
+type lib.User = { email: Text }
+tables lib.Store { users: Table<Text, lib.User>, visits: Table<Text, Int> }
+fn lib.join<e>(s: lib.Store<{e}>, req: Request): Int / {e} {
+  Table.put(s.users, "ann", lib.User { email: "ann@x.test" });
+  Table.count(s.users) + Table.count(s.visits)
+}
+fn lib.visit<e>(s: lib.Store<{e}>, req: Request): Int / {e} { Table.put(s.visits, "home", 1); Table.count(s.visits) }
+fn lib.routes<e>(): Router<lib.Store<{e}>> { Router.routes([Route.get("/join", lib.join), Route.get("/visit", lib.visit)]) }
+
+table acctOther: Table<Text, Int>
+tables acct: lib.Store
+tables staff: lib.Store
+fn store(req: Request): Result<lib.Store<{Db<acct.*>}>, HttpError> { Ok(acct) }
+fn staffOnly(req: Request): Result<lib.Store<{Db<staff.*>}>, HttpError> { Ok(staff) }
+fn users(req: Request): Int / {Db<acct.users>} { Table.count(acct.users) }
+fn app(): Router {
+  Router.routes([Route.get("/users", users), Route.with(store, lib.routes()), Router.nest("/staff", Router.routes([Route.with(staffOnly, lib.routes())]))])
+}
+"#;
+    let (mut envs, h, _dir) = env_with(code, &[("ROUTER", "app")], &["Db<acct.*>", "Db<staff.*>"]).await;
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let e = &p.record.entries;
+    for (route, does) in [("GET /join", "Db<acct.*>"), ("GET /visit", "Db<acct.*>"), ("GET /users", "Db<acct.users>"), ("GET /staff/join", "Db<staff.*>")] {
+        assert_eq!(envs.effects_of(&e[route]), [does], "{route}");
+    }
+    let refused = blocked(code, &[("ROUTER", "app")], &["Db<acct.*>"]).await;
+    assert!(refused.contains("GET /staff/join needs Db<staff.*>, which prod does not grant"), "{refused}");
+    assert!(!refused.contains("GET /users needs") && !refused.contains("GET /join needs"), "{refused}");
+    let refused = blocked(code, &[("ROUTER", "app")], &["Db<acct.users>", "Db<staff.*>"]).await;
+    assert!(refused.contains("GET /join needs Db<acct.*>") && !refused.contains("GET /users needs"), "{refused}");
+
+    let (srv, _dir) = web::serve_app_granting(code, &[("ROUTER", "app")], &["Db<acct.*>", "Db<staff.*>"], web::local()).await;
+    let get = async |path: &str| reqwest::get(format!("http://{}{path}", srv.addr)).await.unwrap().text().await.unwrap();
+    assert_eq!(get("/join").await, "1");
+    assert_eq!(get("/visit").await, "1");
+    assert_eq!(get("/join").await, "2");
+    // Two sets of one declaration share nothing.
+    assert_eq!(get("/staff/visit").await, "1");
+    assert_eq!(get("/staff/join").await, "2");
+    assert_eq!(get("/users").await, "1");
+}
+
 /// The guard says which effects: without one, or with another value, no route is served.
 #[tokio::test]
 async fn a_librarys_routes_need_the_guard_they_are_written_for() {

@@ -113,6 +113,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0909 now says how a library declares tables for apps to make.
+        if e[0] == "S0909" {
+            let want = e[1].as_str().unwrap_or_default();
+            let got = got.unwrap_or_default();
+            if !got.starts_with(want.split("\n\n").next().unwrap_or_default()) || !got.contains("pub tables Store") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         if got.as_deref() != e[1].as_str() {
             bad.push(format!("explain {}: want {:?} got {got:?}", e[0], e[1]));
         }
@@ -120,15 +129,18 @@ fn render_matches_the_corpus() {
     // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
     // missing_docs, deprecated) came after the reference, and so did imports and `pub` (S0911-S0916),
-    // an opaque type with two owners (S0917), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
+    // an opaque type with two owners (S0917), sets of tables (S0918, S0919), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
     // and new code that uses an old version (S0507).
     let index: String = explain_index()
         .lines()
         .filter(|l| {
             !l.contains("S0406")
-                && !["S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0337", "S0507", "S0911", "S0912", "S0913", "S0914", "S0915", "S0916", "S0917"]
-                    .iter()
-                    .any(|c| l.starts_with(c))
+                && ![
+                    "S0109", "S0112", "S0333", "S0334", "S0335", "S0336", "S0337", "S0507", "S0911", "S0912", "S0913", "S0914", "S0915", "S0916", "S0917",
+                    "S0918", "S0919",
+                ]
+                .iter()
+                .any(|c| l.starts_with(c))
                 && !l.contains("S0108")
                 && !l.contains("S0407")
                 && !l.starts_with("S100")

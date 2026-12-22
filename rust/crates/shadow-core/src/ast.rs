@@ -460,6 +460,10 @@ pub struct TermDef {
     pub impl_: Option<Impl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<TermLabels>,
+    /// `tables acct: accounts.Store`: the name the set was made with. The definition is a
+    /// function that gives its tables, `acct.users` and the rest, as a record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
     /// Signature spans, on definitions of the patch being checked. Never stored.
     #[serde(skip)]
     pub spans: Option<Arc<DeclSpans>>,
@@ -499,6 +503,10 @@ pub struct TypeDef {
     /// `asset logo = "ui/logo.png"`: the file's bytes are in the code store by sha256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<AssetMeta>,
+    /// `tables Store { users: Table<Text, User> }`: a record of tables for others to make. How
+    /// each is made, with its migrations, is a table definition of its own, `Store.users`.
+    #[serde(default, skip_serializing_if = "flag::skip")]
+    pub tables: bool,
 }
 
 /// What a source asset is: its bytes' sha256 (hex), its kind (Image, Css, Js, Font or File),
@@ -537,6 +545,27 @@ pub struct TableDef {
     /// by `shadow store rehash` (old tag -> new tag): rows read through them unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aliases: Option<BTreeMap<String, String>>,
+    /// Which table of a set this is, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<SetMember>,
+}
+
+/// A table's place in a set of tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SetMember {
+    /// Its field in the set: `users` for `acct.users`.
+    pub field: String,
+    /// The type of the set it was made for. None for the table as the set's declaration has it
+    /// (`Store.users`): that says how to make one, and has no rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+}
+
+impl TableDef {
+    /// Is this only how a set's declaration says to make a table? There is no such table.
+    pub fn is_plan(&self) -> bool {
+        self.of.as_ref().is_some_and(|m| m.set.is_none())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

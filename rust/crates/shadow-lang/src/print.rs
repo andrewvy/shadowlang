@@ -17,6 +17,14 @@ pub trait Names {
     fn table(&self, _made: &str) -> Option<String> {
         None
     }
+    /// Is the definition with this name a set of tables? Code writes its name alone.
+    fn is_set(&self, _name: &str) -> bool {
+        false
+    }
+    /// How a declaration of tables says to make one of them (`Store.users`).
+    fn plan(&self, _set: &str, _field: &str) -> Option<TableDef> {
+        None
+    }
     /// How code that refers to a definition by name (rather than by hash) shows that name.
     fn written(&self, name: &str) -> String {
         name.to_string()
@@ -57,6 +65,12 @@ impl Names for Imported<'_> {
     }
     fn table(&self, made: &str) -> Option<String> {
         self.names.table(made).map(|n| shorten(&n, self.imports))
+    }
+    fn is_set(&self, name: &str) -> bool {
+        self.names.is_set(name)
+    }
+    fn plan(&self, set: &str, field: &str) -> Option<TableDef> {
+        self.names.plan(set, field)
     }
     fn written(&self, name: &str) -> String {
         shorten(&self.names.written(name), self.imports)
@@ -171,6 +185,10 @@ pub fn trait_name(key: &str, names: &dyn Names) -> String {
 
 /// A function's signature as a type, with its type parameters in front: `<a: Show> fn(List<a>) -> Option<a>`.
 pub fn print_sig(d: &TermDef, names: &dyn Names) -> String {
+    // A set of tables is the record of them, not a function to call.
+    if let (Some(_), Type::Fn { ret, .. }) = (&d.set, &d.sig) {
+        return print_type(ret, names, None, &[]);
+    }
     let tps: Vec<String> = d.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect();
     format!("{}{}{}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if tps.is_empty() { "" } else { " " }, print_type(&d.sig, names, None, &tps))
 }
@@ -226,11 +244,13 @@ fn comp_of(h: &str) -> &str {
 pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
     match d {
         Def::Type(t) if t.trait_ || t.effect => print_trait(name, t, names),
+        Def::Type(t) if t.tables => print_tables(name, t, names),
         Def::Type(t) => print_type_def(name, t, names),
         Def::Table(t) => print_table_def(name, t, names),
         Def::Lib(l) => print_lib_def(name, l),
         Def::Fn(t) if t.impl_.is_some() => print_impl(name, t, h, names),
         Def::Test(t) if t.impl_.is_some() => print_impl(name, t, h, names),
+        Def::Fn(t) if t.set.is_some() => print_set(name, t, names),
         Def::Fn(t) => print_term(name, t, false, h, names),
         Def::Test(t) => print_term(name, t, true, h, names),
     }
@@ -312,15 +332,46 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
 
 fn print_table_def(name: &str, d: &TableDef, names: &dyn Names) -> String {
     let head = format!("table {name}: Table<{}, {}>", print_type(&d.key, names, None, &[]), print_type(&d.row, names, None, &[]));
-    let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return head };
+    format!("{head}{}", print_migrations(d, names, ""))
+}
+
+/// What goes between a table's braces, with them, if there is anything.
+fn print_migrations(d: &TableDef, names: &dyn Names, pad: &str) -> String {
+    let Some(from) = d.from.as_ref().filter(|f| !f.is_empty()) else { return String::new() };
     let f = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
     let lines: Vec<String> = from
         .iter()
         .map(|m| {
-            format!("  from {} up {}{}", print_type(&m.from, names, None, &[]), f(&m.up), m.down.as_ref().map_or(String::new(), |d| format!(" down {}", f(d))))
+            let down = m.down.as_ref().map_or(String::new(), |d| format!(" down {}", f(d)));
+            format!("{pad}  from {} up {}{down}", print_type(&m.from, names, None, &[]), f(&m.up))
         })
         .collect();
-    format!("{head} {{\n{}\n}}", lines.join("\n"))
+    format!(" {{\n{}\n{pad}}}", lines.join("\n"))
+}
+
+/// `tables Store { users: Table<Text, User> }`.
+fn print_tables(name: &str, d: &TypeDef, names: &dyn Names) -> String {
+    let one = |(f, t): &(String, Type)| {
+        let ty = match t {
+            Type::Named { h, args: Some(args) } if h == "Table" && args.len() == 3 => Type::Named { h: h.clone(), args: Some(args[..2].to_vec()) },
+            t => t.clone(),
+        };
+        let from = names.plan(name, f).map(|p| print_migrations(&p, names, "  ")).unwrap_or_default();
+        format!("  {f}: {}{from}", print_type(&ty, names, None, &[]))
+    };
+    format!("tables {name} {{\n{}\n}}", d.record.iter().flatten().map(one).collect::<Vec<_>>().join(",\n"))
+}
+
+/// `tables acct: accounts.Store`.
+fn print_set(name: &str, d: &TermDef, names: &dyn Names) -> String {
+    let of = match &d.sig {
+        Type::Fn { ret, .. } => match &**ret {
+            Type::Named { h, .. } => names.type_(h).unwrap_or_else(|| short_hash(h)),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    format!("tables {name}: {of}")
 }
 
 /// Text as markup writes it: `<` and entity-like `&` escaped, so it lexes back to the same text.
@@ -984,6 +1035,9 @@ impl<'a> Printer<'a> {
                     {
                         return format!("Text.of({})", self.part(x, scope, depth));
                     }
+                }
+                if args.is_empty() && matches!(&f.k, ExprKind::BRef { name, .. } if self.names.is_set(name)) {
+                    return self.expr(f, scope, depth);
                 }
                 let mut parts = all(args, scope, depth);
                 for u in using.iter().flatten() {

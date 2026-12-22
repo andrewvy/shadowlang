@@ -176,7 +176,9 @@ fn check_grant(g: &str) -> Result<()> {
         let mut c = s.chars();
         c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '.')
     };
-    if base == "Db" && ident(plain_name(ix)) {
+    // Each part of a set's name may have a number, as in `Db<acct~2.users>`, and `Db<acct.*>` is all of it.
+    let table = ix.strip_suffix(".*").unwrap_or(ix);
+    if base == "Db" && ident(&table.split('.').map(plain_name).collect::<Vec<_>>().join(".")) {
         return Ok(());
     }
     if (base == "Http" || base == "Net") && (ix == shadow_lang::core::PUBLIC || normalize_origin(ix).as_deref() == Some(ix)) {
@@ -188,7 +190,7 @@ fn check_grant(g: &str) -> Result<()> {
     Err(Box::new(ShadowError::new(
         "config",
         format!(
-            "'{g}' is not a grant: narrow Db to a table (Db<links>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
+            "'{g}' is not a grant: narrow Db to a table (Db<links>) or a set of them (Db<acct.*>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
         ),
         None,
         Map::new(),
@@ -342,6 +344,7 @@ fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[Answer],
         tparams: None,
         impl_: None,
         labels: None,
+        set: None,
         spans: None,
     })
 }
@@ -384,6 +387,7 @@ fn respond_def(handler: &str, t: &TermDef, resp: &[Answer]) -> Option<Def> {
         tparams: None,
         impl_: None,
         labels: None,
+        set: None,
         spans: None,
     }))
 }

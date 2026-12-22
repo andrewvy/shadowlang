@@ -168,6 +168,8 @@ fn api_of(d: &Def) -> String {
             }
             canonical(&Value::Object(o))
         }
+        // How to make a table: what it holds. Its migrations are code.
+        Def::Table(_) => canonical(&json!({ "key": s["key"], "row": s["row"] })),
         _ => canonical(&s),
     }
 }
@@ -198,6 +200,51 @@ pub async fn diff_api(cb: &mut Codebase, before: Option<&Verified>, after: &Veri
         }
     }
     Ok(out)
+}
+
+/// S0919: apps that made a table from the release before have rows of the type it had then. If the
+/// table has another row type now, its migrations must lead from the old one to it. An app could
+/// not add them itself.
+fn check_rows_move(cb: &Codebase, before: &Verified, exports: &serde_json::Map<String, Value>, name: &str) -> Result<()> {
+    use shadow_runtime::tables::{def_edges, row_tag};
+    for (n, old) in before.release.exports() {
+        let Some(new) = exports.get(&n).and_then(Value::as_str) else { continue };
+        let (was, now) = (cb.def(&old), cb.def(new));
+        let (Def::Table(was), Def::Table(now)) = (&*was, &*now) else { continue };
+        let edges = def_edges(now);
+        let mut reached = BTreeSet::from([row_tag(&was.row)]);
+        while let Some(e) = edges.iter().find(|e| reached.contains(&e.from) && !reached.contains(&e.to)) {
+            reached.insert(e.to.clone());
+        }
+        if reached.contains(&row_tag(&now.row)) {
+            continue;
+        }
+        let row = match &was.row {
+            shadow_core::ast::Type::Named { h, .. } => match cb.try_def(h).as_deref() {
+                Some(Def::Type(t)) => (shadow_core::ast::plain_name(&t.name).to_string(), h.clone()),
+                _ => ("Row".into(), h.clone()),
+            },
+            _ => ("Row".into(), String::new()),
+        };
+        let keep = match row.1.is_empty() {
+            true => format!("give `{n}` a migration from the type its rows had in {}", before.release.version()),
+            false => format!(
+                "name the old row type (`shadow rename '{}' {}V{}`), and give `{n}` a migration from it: `from {}V{} up .. down ..`",
+                short_hash(&row.1),
+                row.0,
+                before.release.version().split('.').next().unwrap_or("1"),
+                row.0,
+                before.release.version().split('.').next().unwrap_or("1"),
+            ),
+        };
+        return Err(lib_error(
+            "S0919",
+            format!("`{n}` holds other rows than in {name} {}, and no migration leads from those to these", before.release.version()),
+            &[&keep],
+            &["every app that upgrades has rows of the old type, and can't add a migration to a library's table"],
+        ));
+    }
+    Ok(())
 }
 
 /// Whether two definitions of an export have the same API (type, or signature, labels and bounds).
@@ -390,6 +437,9 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
         fetch_release(reg.store.clone(), cb.store.as_ref(), &h).await?;
         before = Some(verified_before(cb, &h).await?);
         previous = Some((v, h));
+    }
+    if let Some(b) = &before {
+        check_rows_move(cb, b, &exports, o.name)?;
     }
     let docs = match cb.docs_ptr(o.branch).await? {
         Some((p, _)) => {

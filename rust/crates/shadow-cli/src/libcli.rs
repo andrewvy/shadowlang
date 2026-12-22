@@ -143,8 +143,9 @@ fn format_edit_short(r: &EditResult) -> String {
             PatchOp::Rename { .. } | PatchOp::Open { .. } | PatchOp::Close { .. } => None,
         }
     };
+    // A library's own line comes before those of its names.
     let names: Vec<String> = r.ops.iter().filter_map(name_of).collect();
-    let mounted = |n: &str| n.find('.').is_some_and(|i| names.iter().any(|m| m == &n[..i]));
+    let mounted = |n: &str| n.find('.').is_some_and(|i| names.iter().take_while(|m| *m != n).any(|m| m == &n[..i]));
     let ops: Vec<PatchOp> = r.ops.iter().filter(|o| name_of(o).is_none_or(|n| !mounted(&n))).cloned().collect();
     let hidden = r.ops.len() - ops.len();
     let text = format_edit(&EditResult { ops, ..r.clone() });

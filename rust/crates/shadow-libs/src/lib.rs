@@ -696,7 +696,8 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
         // An impl without a name goes with its library: every codebase that pins it gets it.
         let unnamed_impl = d.as_term().is_some_and(|t| t.impl_.as_ref().is_some_and(|i| !i.named));
         let exported = match public {
-            Some(p) => p.contains(n) || unnamed_impl,
+            // How a public declaration of tables says to make each of them goes with it.
+            Some(p) => p.contains(n) || unnamed_impl || plan_of(&d, n).is_some_and(|set| p.contains(set)),
             None => !is_internal(n),
         };
         if !exported {
@@ -704,11 +705,11 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
         }
         match &*d {
             Def::Test(_) | Def::Lib(_) => continue,
-            Def::Table(_) => {
+            Def::Table(t) if !t.is_plan() => {
                 return Err(lib_error(
                     "S0909",
                     format!("`{n}` is a table, and a library cannot hold tables"),
-                    &["take a `Table<k, r>` as an argument instead, and keep the table in the app"],
+                    &["declare it for others to make, with `pub tables Store { users: Table<Text, User> }`, or take a `Table<k, r>` as an argument"],
                     &[],
                 ));
             }
@@ -735,6 +736,15 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
         check_public_api(cb, ns, &out)?;
     }
     Ok(out)
+}
+
+/// The declaration that `d` belongs to, if `d` says how to make one of its tables: `Store` for
+/// `Store.users`.
+fn plan_of<'a>(d: &Def, name: &'a str) -> Option<&'a str> {
+    match d {
+        Def::Table(t) if t.is_plan() => name.strip_suffix(t.of.as_ref()?.field.as_str())?.strip_suffix('.'),
+        _ => None,
+    }
 }
 
 /// The library's own types an export's type mentions that it does not export.
@@ -862,7 +872,7 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 return Err(lib_error("S0903", format!("{who}: export `{n}` is not in the library's namespace"), &[], &[]));
             }
             let d = cb.def(&eh);
-            if matches!(&*d, Def::Lib(_) | Def::Test(_) | Def::Table(_)) {
+            if matches!(&*d, Def::Lib(_) | Def::Test(_)) || matches!(&*d, Def::Table(t) if !t.is_plan()) {
                 return Err(lib_error("S0903", format!("{who}: `{n}` is a {} and cannot be exported", def_kind(&d)), &[], &[]));
             }
             if pins.keys().any(|a| n.starts_with(&format!("{a}."))) {
@@ -912,12 +922,16 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 ));
             }
         }
-        for x in &owned {
-            if let Some(Def::Table(t)) = cb.try_def(x).as_deref() {
+        // A table is an app's. A library may have one for its tests, where no app can reach it.
+        let exported = closure_of(cb, &r.exports().into_values().collect::<Vec<_>>()).await?;
+        for x in owned.iter().filter(|x| exported.contains(*x)) {
+            if let Some(Def::Table(t)) = cb.try_def(x).as_deref()
+                && !t.is_plan()
+            {
                 return Err(lib_error(
                     "S0909",
                     format!("{who}: a library cannot hold a table (`{}`)", t.name),
-                    &["take a `Table<k, r>` as an argument instead"],
+                    &["declare it for others to make, with `pub tables Store { .. }`, or take a `Table<k, r>` as an argument"],
                     &[],
                 ));
             }

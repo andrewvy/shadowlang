@@ -20,10 +20,10 @@
 use crate::{Codebase, Kind, NsMap};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, TableDef, TermDef, TypeDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr, table_eff};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr, set_target, table_eff};
 use shadow_lang::print::{Imported, Names, print_def};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
@@ -85,10 +85,14 @@ impl TableNames {
     pub fn new(cb: &Codebase, ns: &NsMap) -> TableNames {
         let mut out = TableNames::default();
         for (n, h) in ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(Kind::Table)) {
-            if let Some(Def::Table(t)) = cb.try_def(h).as_deref() {
+            if let Some(Def::Table(t)) = cb.try_def(h).as_deref().filter(|d| !matches!(d, Def::Table(t) if t.is_plan())) {
                 out.called.entry(t.name.clone()).or_default().push(n.clone());
                 out.names.insert(n.clone());
             }
+        }
+        for (n, s) in cb.table_sets(ns) {
+            out.called.entry(set_target(&s.made)).or_default().push(set_target(&n));
+            out.names.insert(set_target(&n));
         }
         out.called.values_mut().for_each(|ns| ns.sort_by(|a, b| utf16_cmp(a, b)));
         out
@@ -237,6 +241,10 @@ impl<'a> Naming<'a> {
             }
         }
         out
+    }
+
+    fn tables(&self, cb: &Codebase) -> &TableNames {
+        self.tables.get_or_init(|| TableNames::new(cb, self.ns))
     }
 
     /// How a definition's types and tables read: by the names it was written with.
@@ -403,7 +411,13 @@ impl Names for WrittenNames<'_, '_> {
         }
     }
     fn table(&self, made: &str) -> Option<String> {
-        Some(self.naming.tables.get_or_init(|| TableNames::new(self.cb, self.naming.ns)).called(made))
+        Some(self.naming.tables(self.cb).called(made))
+    }
+    fn is_set(&self, name: &str) -> bool {
+        self.naming.tables(self.cb).names.contains(&set_target(name))
+    }
+    fn plan(&self, set: &str, field: &str) -> Option<TableDef> {
+        self.cb.plan(self.naming.ns, set, field)
     }
 }
 

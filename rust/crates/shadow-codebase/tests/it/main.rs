@@ -22,6 +22,7 @@ mod nesting;
 mod orders;
 mod packed;
 mod partial;
+mod sets;
 
 /// A clock on which every edit is made later than those before it. By the real one, changes made in
 /// one millisecond are ordered by their ids.

@@ -732,8 +732,8 @@
    "S0909",
    {
     "title": "table in a library",
-    "text": "Libraries cannot hold tables: a table's name is its storage identity, and two apps using one library would share it. Take a `Table<k, r>` as an argument instead and keep the table in the app.",
-    "next": "move the table into the app and pass it in"
+    "text": "Libraries cannot hold tables: a table's name is its storage identity, and two apps using one library would share it. A library declares the tables it needs, and each app makes its own:\n\n    pub tables Store { users: Table<Text, User>, sessions: Table<Text, Session> }\n    pub fn signUp<e>(s: Store<{e}>, email: Text): User / {e} { ... }\n\n    tables acct: accounts.Store        // in the app\n\nA function that works on any table takes one as an argument: `t: Table<k, r, {e}>`. A library's tests may use tables of its own.",
+    "next": "declare the tables with `pub tables`, or move the table into the app and pass it in"
    }
   ],
   [
@@ -798,6 +798,22 @@
     "title": "a type that would have two owners",
     "text": "An opaque type belongs to whoever declares it: only the definitions on its `for` list may build it or look inside. A library's opaque types stay the library's own wherever it is pinned.\n\nWhat a type is comes from its name and its shape. When two libraries, or a library and your own code, each declare an opaque type with the same name and the same fields, that is one type, and either side could build values the other takes for its own. A pin that would bring them together is refused.\n\nA type you declare after the pin is always one of your own.",
     "next": "change the fields of your own type first, or pin only one of the two libraries"
+   }
+  ],
+  [
+   "S0918",
+   {
+    "title": "set of tables",
+    "text": "`tables Store { .. }` declares tables for others to make, usually in a library, and `tables acct: accounts.Store` makes them. The tables are `acct.users` and so on, `acct` is the record of them, and `Db<acct.*>` is the effect of working on any of them.\n\n    pub tables Store {\n      users: Table<Text, User> { from UserV1 up fromV1 down toV1 },\n      sessions: Table<Text, Session>\n    }\n\nA set is one thing. Its tables are what the declaration says, with its migrations, so they can't be written, renamed or deleted on their own, and when the declaration changes, the sets made from it do too. No other table may have a name inside a set, because the grant for the set would cover it.",
+    "next": "change the declaration, or rename or delete the set as a whole"
+   }
+  ],
+  [
+   "S0919",
+   {
+    "title": "release that leaves rows behind",
+    "text": "An app that makes a library's tables gets their migrations from the library. When a release gives a table another row type, apps that upgrade still have rows of the old one, and only the library can say how those become the new ones.\n\nKeep the old type under another name (`shadow rename User UserV1`), declare the new one, and list the conversions in the declaration:\n\n    pub tables Store { users: Table<Text, User> { from UserV1 up fromV1 down toV1 } }",
+    "next": "add the migration, then publish again"
    }
   ],
   [

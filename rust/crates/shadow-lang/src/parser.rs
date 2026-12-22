@@ -793,39 +793,33 @@ impl Parser {
             let name = self.dotted_name("a table name")?;
             self.expect_sym(":", Some("after the table name, as in `table links: Table<Text, Link>`"))?;
             let ty = self.ty()?;
-            let mut from = Vec::new();
-            if self.is_sym("{") {
-                self.next();
-                while !self.is_sym("}") {
-                    let at = self.p().clone();
-                    if !self.is_kw("from") {
-                        return self.fail(
-                            &at,
-                            format!("expected `from` in a table's migration block, found {}", describe(&at)),
-                            DiagParts::default().label("write `from OldRow up oldToNew down newToOld`"),
-                        );
-                    }
-                    self.next();
-                    let fty = self.ty()?;
-                    if !self.is_kw("up") {
-                        let p = self.p().clone();
-                        return self.fail(&p, "expected `up` and the migration function", DiagParts::default().label("write `up oldToNew`"));
-                    }
-                    self.next();
-                    let up = self.dotted_name("the up migration function")?;
-                    let mut down = None;
-                    if self.is_kw("down") {
-                        self.next();
-                        down = Some(self.dotted_name("the down migration function")?);
-                    }
-                    from.push(TableFrom { ty: fty, up, down, pos: at.pos });
-                    if self.is_sym(",") || self.is_sym(";") {
-                        self.next();
-                    }
-                }
-                self.expect_sym("}", None)?;
-            }
+            let from = self.table_block()?;
             return Ok(Decl::Table { name, ty, from, pos: t.pos });
+        }
+        if self.is_kw("tables") && self.peek(1).t == T::Ident {
+            self.next();
+            let name = self.dotted_name("a name for the tables")?;
+            if self.is_sym(":") {
+                self.next();
+                return Ok(Decl::Set { name, of: self.dotted_name("the set of tables to make, such as `accounts.Store`")?, pos: t.pos });
+            }
+            self.expect_sym("{", Some("after the name, or `:` and the set to make, as in `tables acct: accounts.Store`"))?;
+            let mut members = Vec::new();
+            while !self.is_sym("}") {
+                let at = self.i;
+                let pos = self.p().pos;
+                let field = self.ident("a table's name")?;
+                self.members.push((at, field.clone()));
+                self.expect_sym(":", Some("after the table's name, as in `users: Table<Text, User>`"))?;
+                let ty = self.ty()?;
+                let from = self.table_block()?;
+                members.push(STable { name: field, ty, from, pos });
+                if self.is_sym(",") || self.is_sym(";") {
+                    self.next();
+                }
+            }
+            self.expect_sym("}", None)?;
+            return Ok(Decl::Tables { name, members, pos: t.pos });
         }
         if self.is_kw("let") {
             return self.fail(
@@ -842,6 +836,43 @@ impl Parser {
             format!("expected `fn`, `type`, `table`, `test`, `trait` or `impl`, found {}", describe(&t)),
             DiagParts::default().id("S0106").label("expected a definition"),
         )
+    }
+
+    /// What goes between a table's braces, if it has them: its migrations.
+    fn table_block(&mut self) -> PResult<Vec<TableFrom>> {
+        let mut from = Vec::new();
+        if self.is_sym("{") {
+            self.next();
+            while !self.is_sym("}") {
+                let at = self.p().clone();
+                if !self.is_kw("from") {
+                    return self.fail(
+                        &at,
+                        format!("expected `from` in a table's migration block, found {}", describe(&at)),
+                        DiagParts::default().label("write `from OldRow up oldToNew down newToOld`"),
+                    );
+                }
+                self.next();
+                let fty = self.ty()?;
+                if !self.is_kw("up") {
+                    let p = self.p().clone();
+                    return self.fail(&p, "expected `up` and the migration function", DiagParts::default().label("write `up oldToNew`"));
+                }
+                self.next();
+                let up = self.dotted_name("the up migration function")?;
+                let mut down = None;
+                if self.is_kw("down") {
+                    self.next();
+                    down = Some(self.dotted_name("the down migration function")?);
+                }
+                from.push(TableFrom { ty: fty, up, down, pos: at.pos });
+                if self.is_sym(",") || self.is_sym(";") {
+                    self.next();
+                }
+            }
+            self.expect_sym("}", None)?;
+        }
+        Ok(from)
     }
 
     /// `opaque type T = ... for a, b`: who may see inside.
@@ -984,7 +1015,9 @@ impl Parser {
         let mut es = Vec::new();
         while !self.is_sym("}") {
             let mut name = self.dotted_name("an effect name")?;
-            if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
+            if let Some(set) = self.set_target() {
+                name.push_str(&format!("<{set}>"));
+            } else if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
                 // `Http<"https://api.stripe.com">`: an origin written out.
                 self.next();
                 let v = self.next().v;
@@ -1010,6 +1043,27 @@ impl Parser {
         }
         self.expect_sym("}", None)?;
         Ok(es)
+    }
+
+    /// `<acct.*>` after `Db`: every table of a set, as `acct.*`.
+    fn set_target(&mut self) -> Option<String> {
+        if !self.is_sym("<") || self.peek(1).t != T::Ident {
+            return None;
+        }
+        let mut n = 1;
+        let mut set = self.peek(1).v.clone();
+        while self.is_sym_at(".", n + 1) && self.peek(n + 2).t == T::Ident {
+            set.push('.');
+            set.push_str(&self.peek(n + 2).v);
+            n += 2;
+        }
+        if !(self.is_sym_at(".", n + 1) && self.is_sym_at("*", n + 2) && self.is_sym_at(">", n + 3)) {
+            return None;
+        }
+        for _ in 0..n + 4 {
+            self.next();
+        }
+        Some(crate::core::set_target(&set))
     }
 
     /// A type's argument: a type, or a set of effects (`Setup<{Db, e}>`).

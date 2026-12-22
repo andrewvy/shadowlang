@@ -15,7 +15,7 @@ use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, 
 use crate::typecheck::each_set;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{
-    Case, DeclSpans, Expr, ExprKind, HandleClause, HandleState, Impl, Label, NodeSpan, Param, Pat, TParam, TermDef, TermLabels, Type, TypeDef,
+    Case, DeclSpans, Expr, ExprKind, HandleClause, HandleState, Impl, Label, NodeSpan, Param, Pat, SetMember, TParam, TermDef, TermLabels, Type, TypeDef,
 };
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Pos, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
@@ -46,6 +46,11 @@ pub trait NameCtx {
     /// The table with this name, as the name it was made with (which is how effects name it).
     fn table(&self, _name: &str) -> Option<String> {
         None
+    }
+    /// Is this name a set of tables (`tables acct: accounts.Store`)? Its name is the record of
+    /// its tables.
+    fn is_set(&self, _name: &str) -> bool {
+        false
     }
     /// The full names a name could mean when the file's imports make it ambiguous (a builtin is
     /// listed as `builtin.<name>`), or None when it means one thing or nothing.
@@ -595,8 +600,9 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
         rerr(msg, pos, DiagParts { span: at, ..Default::default() }.id("S0405").label(label).notes(notes))
     };
     if base == "Db" {
-        let ok = arg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+        let target = arg.strip_suffix(".*").unwrap_or(arg);
+        let ok = target.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && target.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
         if !ok {
             return Err(fail(format!("`Db<{arg}>` does not name a table"), "write `Db<tableName>`", vec![]));
         }
@@ -607,7 +613,8 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
                 Some((_, now)) => Some(format!("the table that was made as `{arg}` is called `{now}` now: write `Db<{now}>`")),
                 None => suggest(arg, &tables.into_iter().map(|(_, n)| n).collect::<Vec<_>>()).first().map(|n| format!("did you mean `Db<{n}>`?")),
             };
-            let mut e = fail(format!("`Db<{arg}>` names no table"), &format!("`{arg}` is not a table"), vec![]);
+            let what = if target == arg { format!("`{arg}` is not a table") } else { format!("`{target}` is not a set of tables") };
+            let mut e = fail(format!("`Db<{arg}>` names no table"), &what, vec![]);
             e.help = help.map(Help::msg).into_iter().collect();
             return Err(e);
         };
@@ -786,6 +793,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         origin: None,
         labels: None,
         asset: None,
+        tables: false,
     };
     match d {
         Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
@@ -1087,6 +1095,7 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
         tparams: (!tparams.is_empty()).then_some(tparams),
         impl_: Some(Impl { trait_: tk, named: *named }),
         labels: None,
+        set: None,
         spans: Some(Arc::new(DeclSpans { name: Span::start(pos), ret: st_span(shead), eff: None, params: None })),
     })
 }
@@ -1098,6 +1107,8 @@ pub struct ResolvedTable {
     pub key: Type,
     pub row: Type,
     pub from: Vec<ResolvedMigration>,
+    /// Its place in a set of tables (`TableDef::of`).
+    pub of: Option<SetMember>,
 }
 
 #[derive(Debug, Clone)]
@@ -1167,7 +1178,7 @@ pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable>
         let down = m.down.as_ref().map(|d| func(d, m.pos)).transpose()?;
         out.push(ResolvedMigration { from: f, up, down, pos: m.pos });
     }
-    Ok(ResolvedTable { name: name.clone(), key, row, from: out })
+    Ok(ResolvedTable { name: name.clone(), key, row, from: out, of: None })
 }
 
 /// Builtin types with a context parameter (what a guard passes on), which may be written bare
@@ -1253,6 +1264,7 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
                     tparams: None,
                     impl_: None,
                     labels: None,
+                    set: None,
                     spans: None,
                 },
                 true,
@@ -1309,6 +1321,7 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
                     tparams: (!tparams.is_empty()).then_some(tparams),
                     impl_: None,
                     labels: has_labels.then_some(labels),
+                    set: None,
                     spans: Some(Arc::new(spans)),
                 },
                 false,
@@ -1390,7 +1403,7 @@ impl<'a> Resolver<'a> {
                     // `std.Text.chars` that std doesn't export: fall through to "unknown name".
                     break;
                 } else if let Some(t) = self.ctx.term(&name) {
-                    base = Some(t);
+                    base = Some(if self.ctx.is_set(&name) { Expr::new(ExprKind::Call { f: Box::new(t), args: vec![], using: None, pipe: false }) } else { t });
                 } else if builtin(&name).is_some() {
                     base = Some(Expr::new(ExprKind::Builtin { name: name.clone(), d: None }));
                 } else if let Some(b) = name.strip_prefix("builtin.").filter(|b| builtin(b).is_some()) {

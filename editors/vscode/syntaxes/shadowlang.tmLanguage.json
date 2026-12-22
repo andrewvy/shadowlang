@@ -44,7 +44,7 @@
       ]
     },
     "declaration": {
-      "match": "^\\s*(fn|type|table|test|trait|impl|effect|origin|opaque type)\\s+([A-Za-z][A-Za-z0-9_'.]*)",
+      "match": "^\\s*(fn|type|tables|table|test|trait|impl|effect|origin|opaque type)\\s+([A-Za-z][A-Za-z0-9_'.]*)",
       "captures": {
         "1": { "name": "keyword.declaration.shadowlang" },
         "2": { "name": "entity.name.function.shadowlang" }
@@ -81,7 +81,7 @@
     "number": { "match": "\\b[0-9][0-9_]*\\b", "name": "constant.numeric.shadowlang" },
     "keyword": {
       "patterns": [
-        { "match": "\\b(fn|type|table|test|trait|impl|effect|origin|opaque|for|using|handle|with|resume|let|if|else|match)\\b", "name": "keyword.control.shadowlang" },
+        { "match": "\\b(fn|type|tables|table|test|trait|impl|effect|origin|opaque|for|using|handle|with|resume|let|if|else|match)\\b", "name": "keyword.control.shadowlang" },
         { "match": "@(Personal|Secret|Public)\\b", "name": "storage.modifier.label.shadowlang" },
         { "match": "\\b(true|false)\\b", "name": "constant.language.shadowlang" }
       ]

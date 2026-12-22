@@ -410,6 +410,27 @@ pub enum Decl {
         from: Vec<TableFrom>,
         pos: Pos,
     },
+    /// `tables Store { users: Table<Text, User>, ... }`: tables for others to make.
+    #[serde(rename = "tables")]
+    Tables { name: String, members: Vec<STable>, pos: Pos },
+    /// `tables acct: accounts.Store`: makes the tables that `accounts.Store` declares.
+    #[serde(rename = "set")]
+    Set {
+        name: String,
+        /// The set's type, a name.
+        of: String,
+        pos: Pos,
+    },
+}
+
+/// One table of a `tables` declaration.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct STable {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: SType,
+    pub from: Vec<TableFrom>,
+    pub pos: Pos,
 }
 
 impl Decl {
@@ -420,7 +441,9 @@ impl Decl {
             | Decl::Test { name, .. }
             | Decl::Trait { name, .. }
             | Decl::Impl { name, .. }
-            | Decl::Table { name, .. } => name,
+            | Decl::Table { name, .. }
+            | Decl::Tables { name, .. }
+            | Decl::Set { name, .. } => name,
         }
     }
     pub fn pos(&self) -> Pos {
@@ -430,7 +453,9 @@ impl Decl {
             | Decl::Test { pos, .. }
             | Decl::Trait { pos, .. }
             | Decl::Impl { pos, .. }
-            | Decl::Table { pos, .. } => *pos,
+            | Decl::Table { pos, .. }
+            | Decl::Tables { pos, .. }
+            | Decl::Set { pos, .. } => *pos,
         }
     }
 }

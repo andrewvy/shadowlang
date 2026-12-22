@@ -6,7 +6,7 @@ use serde_json::json;
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
-use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode, table_of};
+use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode, set_target, table_of};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
@@ -257,6 +257,12 @@ impl NameCtx for Ctx<'_> {
             _ => None,
         }
     }
+    fn is_set(&self, name: &str) -> bool {
+        std::iter::once(name.to_string()).chain(self.expansions(name)).any(|n| {
+            self.batch_tables.contains_key(&set_target(&n))
+                || (!self.batch_terms.contains(&n) && self.ns.get(&n).and_then(|h| self.cb.term(h)).is_some_and(|t| t.set.is_some()))
+        })
+    }
     fn table(&self, name: &str) -> Option<String> {
         self.table_direct(name).or_else(|| {
             let t = self.expansions(name).iter().find_map(|f| self.table_direct(f));
@@ -274,8 +280,11 @@ impl Ctx<'_> {
         if let Some(made) = self.batch_tables.get(name) {
             return Some(made.clone());
         }
+        if let Some(set) = name.strip_suffix(".*") {
+            return self.cb.table_sets(self.ns).get(set).map(|s| set_target(&s.made));
+        }
         match self.cb.try_def(self.ns.get(name)?).as_deref() {
-            Some(Def::Table(t)) => Some(t.name.clone()),
+            Some(Def::Table(t)) if !t.is_plan() => Some(t.name.clone()),
             _ => None,
         }
     }
@@ -294,7 +303,7 @@ impl Ctx<'_> {
             }
             return named(full);
         };
-        if is_type(self.cb, h) {
+        if is_type(self.cb, h) || matches!(self.cb.try_def(h).as_deref(), Some(Def::Table(t)) if t.is_plan()) {
             return None;
         }
         named(name.to_string())
@@ -515,6 +524,7 @@ impl Codebase {
             tparams: None,
             impl_: None,
             labels: None,
+            set: None,
             spans: None,
         })))
     }

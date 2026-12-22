@@ -166,8 +166,11 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     let mut schedules = vec![];
     let called = TableNames::new(&envs.cb, &ns);
     let effects_as_called = |effects: &[String]| effects.iter().map(|e| called.effect(e)).collect::<Vec<_>>();
-    let table_names: Vec<(String, String)> =
-        ns.iter().filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Table(_)))).map(|(n, h)| (n.clone(), h.clone())).collect();
+    let table_names: Vec<(String, String)> = ns
+        .iter()
+        .filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(&*d, Def::Table(t) if !t.is_plan())))
+        .map(|(n, h)| (n.clone(), h.clone()))
+        .collect();
     // The docs of what is listed below, read together.
     let mut listed: Vec<String> = table_names.iter().map(|(n, _)| n.clone()).collect();
     listed.extend(rec.entries.iter().map(|(route, h)| served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(h), h)));

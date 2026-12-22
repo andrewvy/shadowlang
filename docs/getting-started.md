@@ -2279,6 +2279,8 @@ fn recent(): List<Todo> / {Db<todos>} { newest(todos, 10) }
 
 `Table<k, r>` is short for `Table<k, r, {Db}>`.
 
+Tables that belong together can be made as a set, `tables acct: accounts.Store`, and passed on as one value. `Db<acct.*>` is the effect of working on any of them, and an environment can grant it. Section 13 shows how a library declares one.
+
 **Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
 
 ```shadow
@@ -2461,7 +2463,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). Libraries can't hold tables: take a `Table<k, r, {e}>` as an argument instead.
+Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library has no tables of its own: it takes one as an argument (`Table<k, r, {e}>`), or declares the tables that each app makes for it ("Libraries that keep data" below).
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -2524,6 +2526,49 @@ fn greetAll(names: List<Text>): List<Text> { List.map(names, greetings.hello) }
 ```
 
 Each pin remembers the registry it came from, and upgrades go back there. `shadow lib ls` lists what's pinned, `shadow lib test greetings` runs the library's own tests, and `shadow lib verify` checks every pin again from its hash up. `shadow ls` shows each library as one row.
+
+### Libraries that keep data
+
+Some libraries need tables: accounts have users and sessions. The library says which with `pub tables`, and its functions take them as one value:
+
+```shadow
+pub type Visitor = { name: Text }
+pub tables Store { visitors: Table<Text, Visitor>, counts: Table<Text, Int> }
+
+pub fn sign<e>(s: Store<{e}>, name: Text): Unit / {e} {
+  Table.put(s.visitors, name, Visitor { name: name });
+  Table.put(s.counts, "all", Table.count(s.visitors))
+}
+
+tables fake: Store
+test signs { sign(fake, "Ada"); Table.get(fake.counts, "all") == Some(1) }
+```
+
+`tables fake: Store` makes a set of those tables. Here it is for the library's own tests, and it stays out of the release. An app makes its own set, under a name it chooses:
+
+```shadow
+tables book: guestbook.Store
+
+fn signBook(name: Text): Unit / {Db<book.*>} { guestbook.sign(book, name) }
+fn total(): Int / {Db<book.counts>} { Option.withDefault(Table.get(book.counts, "all"), 0) }
+```
+
+The tables are the app's, `book.visitors` and `book.counts`, in its own database. Its code can read them like any other table, a second set (`tables staff: guestbook.Store`) shares nothing with the first, and the library reaches only the tables it is handed. `Db<book.*>` stands for all tables of the set, in signatures and in grants (`--grant "Db<book.*>"`). A set is one thing: `shadow rename book visitors` and `shadow delete book` take all of it, and its tables can't be changed on their own (S0918).
+
+**When the library changes its rows**, it brings the migration. To publish a `Visitor` with another field, name the old type (`shadow rename Visitor VisitorV1`), then save the new one with the way there and back:
+
+```shadow
+pub type Visitor = { name: Text, from: Text }
+fn visitorFromV1(v: VisitorV1): Visitor { Visitor { name: v.name, from: "" } }
+fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
+
+pub tables Store {
+  visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 },
+  counts: Table<Text, Int>
+}
+```
+
+An app that upgrades gets the new tables and migrations with the release, and its rows move at the next `promote`, like those of any table (section 9). Without the migration the release is refused (S0919), because no app could add it.
 
 ### Upgrading
 
@@ -2597,6 +2642,8 @@ type Point = { x: Int, y: Int }                      // record type
 type Shape = Circle(Int) | Rect(Int, Int) | Empty    // variant type
 table todos: Table<Text, Todo>                       // typed table (Text or Int keys)
 table todos: Table<Text, Todo> { from TodoV1 up todoFromV1 down todoToV1 }   // with a migration
+tables Store { users: Table<Text, User>, sessions: Table<Text, Int> }   // tables for others to make
+tables acct: Store                                   // make them: acct.users, acct.sessions, Db<acct.*>
 type Pair<a, b> = { first: a, second: b }            // generic type
 fn first<a, b>(p: Pair<a, b>): a { p.first }         // generic function
 fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { ... }   // effect variable

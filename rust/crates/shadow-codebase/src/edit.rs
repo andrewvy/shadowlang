@@ -4,11 +4,12 @@
 use crate::batch::{Around, Batch, Reverted};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
+use crate::sets::{self, ToMake};
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Def, Expr, ExprKind, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, Migration, SetMember, StoredDef, TableDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
@@ -197,6 +198,7 @@ impl Codebase {
             origin: None,
             labels: None,
             asset: Some(meta),
+            tables: false,
         })
     }
 }
@@ -437,6 +439,9 @@ fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
     let mut out: IndexSet<String> = IndexSet::new();
     if let Some(s) = req.source.as_deref().filter(|s| !s.is_empty()) {
         for d in parse_program(s)? {
+            if let Decl::Tables { name, members, .. } = &d {
+                out.extend(members.iter().map(|m| sets::member(name, &m.name)));
+            }
             out.insert(d.name().to_string());
         }
     }
@@ -473,6 +478,16 @@ fn edit_names(req: &EditRequest) -> CbResult<Vec<String>> {
         }
     }
     Ok(out.into_iter().collect())
+}
+
+/// Notes the names that sets of tables have in effects (`Db<acct.users>`, `Db<acct.*>`), with
+/// what they are made as.
+fn note_sets(tables: &mut IndexMap<String, String>, sets: &IndexMap<String, ToMake>) {
+    for (n, m) in sets {
+        let set_target = shadow_lang::core::set_target;
+        tables.insert(set_target(n), set_target(&m.made));
+        tables.extend(m.fields.iter().map(|f| (sets::member(n, f), sets::member(&m.made, f))));
+    }
 }
 
 /// Record a name's new hash as an op.
@@ -780,6 +795,7 @@ impl Codebase {
         }
         let mut ns: NsMap = base.clone();
         let opaque = self.opaque_types(base);
+        let req = &self.with_members(base, req)?;
         for (from, to) in &req.renames {
             self.guard(base, from, "rename", None)?;
             self.guard(base, to, "rename into", None)?;
@@ -940,6 +956,7 @@ impl Codebase {
             ops.push(PatchOp::Rename { from: from.clone(), to: to.clone(), hash: h });
         }
 
+        let mut deletes = req.deletes.clone();
         let source = req.source.as_deref().unwrap_or("");
         if !source.is_empty() || !req.libs.is_empty() || deriving {
             let (decls, imports) = parse_program_imports(source)?;
@@ -947,7 +964,36 @@ impl Codebase {
                 self.guard(base, d.name(), "edit", Some(d.pos()))?;
             }
             check_imports(self, &ns, &decls, &imports)?;
+            self.check_set_names(&ns, &decls)?;
             let lookups = Lookups::default();
+            // Sets of tables: those that are declared, and those to make.
+            let had_sets = self.table_sets(&ns);
+            let mut to_make: IndexMap<String, ToMake> = IndexMap::new();
+            for d in &decls {
+                if let Decl::Set { name, of, pos } = d {
+                    let full: Vec<String> = {
+                        let none = (IndexSet::new(), IndexMap::new(), IndexMap::new());
+                        let ctx = self.name_ctx(&ns, &none.0, &none.1, &none.2, &imports, &lookups);
+                        std::iter::once(of.clone()).chain(ctx.expansions(of)).collect()
+                    };
+                    to_make.insert(name.clone(), self.set_to_make(&ns, name, of, &full, *pos, &decls)?);
+                }
+            }
+            let mut plans: IndexMap<String, String> = IndexMap::new();
+            let mut all_decls: Vec<Decl> = vec![];
+            for d in decls {
+                match d {
+                    Decl::Tables { name, members, pos } => {
+                        let old = ns.get(&name).and_then(|h| self.tables_type(h)).map(|t| sets::fields_of(&t)).unwrap_or_default();
+                        deletes.extend(old.iter().filter(|f| members.iter().all(|m| m.name != **f)).map(|f| sets::member(&name, f)));
+                        plans.extend(members.iter().map(|m| (sets::member(&name, &m.name), m.name.clone())));
+                        all_decls.extend(sets::expand(&name, &members, pos)?);
+                    }
+                    Decl::Set { .. } => {}
+                    d => all_decls.push(d),
+                }
+            }
+            let decls = all_decls;
             let mut written = TypesWritten::new();
             let mut seen: HashSet<&str> = HashSet::new();
             for d in &decls {
@@ -968,12 +1014,15 @@ impl Codebase {
                 seen.insert(d.name());
             }
             let type_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Type { .. } | Decl::Trait { .. })).collect();
-            let term_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Fn { .. } | Decl::Test { .. } | Decl::Impl { .. })).collect();
             let table_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Table { .. })).collect();
+
+            let set_types: HashSet<&str> = plans.iter().filter_map(|(n, f)| n.strip_suffix(f.as_str())?.strip_suffix('.')).collect();
 
             // 1. Types, in dependency order.
             let mut made_types = self.made_as(&ns, Kind::Type, &type_decls);
-            let made_tables = self.made_as(&ns, Kind::Table, &table_decls);
+            let real_tables: Vec<&Decl> = table_decls.iter().filter(|d| !plans.contains_key(d.name())).copied().collect();
+            let mut made_tables = self.made_as(&ns, Kind::Table, &real_tables);
+            note_sets(&mut made_tables, &to_make);
             let sealed = if type_decls.is_empty() { HashMap::new() } else { self.sealed_types(&ns) };
             // Who may look inside the opaque types declared here.
             let mut friends: IndexMap<String, Vec<String>> = IndexMap::new();
@@ -986,6 +1035,7 @@ impl Codebase {
                     _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &lookups))?,
                 };
                 td.name = made_types[d.name()].clone();
+                td.tables = set_types.contains(d.name());
                 if !req.lists_in_types
                     && let Some(list) = td.opaque.as_mut().map(std::mem::take)
                 {
@@ -1049,12 +1099,35 @@ impl Codebase {
                 ns.set_friends(&made_types[&n], list);
             }
 
+            // 2a. Sets of tables whose declaration changed are made again.
+            for (n, set) in had_sets.iter().filter(|(n, _)| ns.contains_key(*n) && !self.is_pinned(&ns, n)) {
+                if to_make.contains_key(n) {
+                    continue;
+                }
+                let Some(of) = refs.follows(n, &set.of, 0).map(str::to_string) else { continue };
+                let Some(t) = ns.get(&of).and_then(|h| self.tables_type(h)) else { continue };
+                let moved = |n: &String| refs.held(n) != ns.get(n);
+                let mut with = std::iter::once(of.clone()).chain(sets::fields_of(&t).into_iter().map(|f| sets::member(&of, &f)));
+                if with.any(|m| moved(&m) || plans.contains_key(&m)) {
+                    let at = shadow_core::error::Pos::new(1, 1);
+                    to_make.insert(n.clone(), self.set_to_make(&ns, n, &of, std::slice::from_ref(&of), at, &[])?);
+                }
+            }
+            note_sets(&mut made_tables, &to_make);
+            deletes.extend(sets::given_up(&had_sets, &to_make));
+            let set_tables = sets::tables_to_make(&to_make);
+            let givers: Vec<Decl> = to_make.iter().map(|(n, m)| sets::giver(n, m)).collect();
+            let term_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Fn { .. } | Decl::Test { .. } | Decl::Impl { .. })).chain(&givers).collect();
+
             // 2b. Tables: declared in this patch, or stored tables whose key or row type moved.
             let mut batch_tables: IndexMap<String, Option<TableDef>> = IndexMap::new();
             // Tables that stay on their old type: rows of the new one could not be stored.
             let mut stuck_tables: Vec<Reverted> = vec![];
             for d in &table_decls {
                 batch_tables.insert(d.name().to_string(), None);
+            }
+            for n in set_tables.keys() {
+                batch_tables.insert(n.clone(), None);
             }
             for (n, h) in &ns {
                 if self.kind_of(h) != Some(Kind::Table) || batch_tables.contains_key(n) || self.is_pinned(&ns, n) {
@@ -1136,7 +1209,9 @@ impl Codebase {
 
             // 4. One pending batch: edited terms (from text) plus dependents (converted back to by-name refs).
             self.load_shallow(s.iter().map(|n| ns[n].clone()).collect::<Vec<_>>()).await?;
-            let batch_names: IndexSet<String> = edited.iter().chain(s.iter()).chain(batch_tables.keys()).cloned().collect();
+            // How a set's tables are made is no value: code can't name `Store.users`.
+            let values = batch_tables.keys().filter(|n| !plans.contains_key(*n));
+            let batch_names: IndexSet<String> = edited.iter().chain(s.iter()).chain(values).cloned().collect();
             let checked = early.is_some();
             let mut batch = Batch::default();
             if let Some(e) = early {
@@ -1154,7 +1229,8 @@ impl Codebase {
                     let r = resolve_term_decl(d, &ctx);
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
-                        Ok((td, test)) => {
+                        Ok((mut td, test)) => {
+                            td.set = to_make.get(d.name()).map(|m| m.made.clone());
                             pending.insert(d.name().to_string(), Pend::new(td, test));
                         }
                         Err(mut e) => {
@@ -1212,7 +1288,9 @@ impl Codebase {
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
                         Ok(t) => {
-                            resolved_tables.insert(d.name().to_string(), ResolvedTable { name: made_tables[d.name()].clone(), ..t });
+                            let of = plans.get(d.name()).map(|f| SetMember { field: f.clone(), set: None });
+                            let name = made_tables.get(d.name()).cloned().unwrap_or(t.name);
+                            resolved_tables.insert(d.name().to_string(), ResolvedTable { name, of, ..t });
                         }
                         Err(mut e) => {
                             e.detail.entry("def").or_insert(json!(d.name()));
@@ -1220,6 +1298,20 @@ impl Codebase {
                         }
                     }
                 }
+            }
+            // The tables of a set are made as its declaration says.
+            for (n, (set, field)) in &set_tables {
+                let m = &to_make[set];
+                let from = sets::member(&m.of, field);
+                let plan = match batch_tables.get(&from) {
+                    Some(None) => resolved_tables[&from].clone(),
+                    Some(Some(t)) => sets::resolved(t, m.pos),
+                    None => sets::resolved(
+                        &self.plan(&ns, &m.of, field).ok_or_else(|| err("missing", format!("`{from}` does not say how to make a table")))?,
+                        m.pos,
+                    ),
+                };
+                resolved_tables.insert(n.clone(), sets::planned(&m.made, field, &ns[&m.of], &plan));
             }
             let mut table_types = PendingTables::new();
             for (n, t) in &batch_tables {
@@ -1414,8 +1506,8 @@ impl Codebase {
             });
         }
 
-        let deleted: IndexMap<String, String> = req.deletes.iter().filter_map(|n| Some((n.clone(), ns.get(n)?.clone()))).collect();
-        for name in &req.deletes {
+        let deleted: IndexMap<String, String> = deletes.iter().filter_map(|n| Some((n.clone(), ns.get(n)?.clone()))).collect();
+        for name in &deletes {
             let Some(h) = ns.shift_remove(name) else { return Err(err("missing", format!("cannot delete '{name}': no such name"))) };
             ops.push(PatchOp::Delete { name: name.clone(), hash: h });
         }
@@ -1507,6 +1599,7 @@ impl Codebase {
                 });
             }
         }
+        self.check_sets(&ns)?;
         let written = self.settle(&ns, &refs, &now).await?;
         ns.set_written(written);
         self.tidy_friends(&mut ns);
@@ -1854,7 +1947,14 @@ impl Codebase {
                 ));
             }
         }
-        Ok(TableDef { name: t.name.clone(), key: t.key.clone(), row: t.row.clone(), from: if from.is_empty() { None } else { Some(from) }, aliases: None })
+        Ok(TableDef {
+            name: t.name.clone(),
+            key: t.key.clone(),
+            row: t.row.clone(),
+            from: if from.is_empty() { None } else { Some(from) },
+            aliases: None,
+            of: t.of.clone(),
+        })
     }
 
     /// Apply an edit to a branch. The pointer moves with compare-and-swap. If the author's base

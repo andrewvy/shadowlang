@@ -282,7 +282,7 @@ fn strip_term(mut take: impl FnMut(&str) -> Option<Value>) -> Value {
             .collect();
         out.insert("tparams".into(), Value::Array(tps));
     }
-    for key in ["impl", "labels"] {
+    for key in ["impl", "labels", "set"] {
         if let Some(v) = take(key)
             && truthy(Some(&v))
         {

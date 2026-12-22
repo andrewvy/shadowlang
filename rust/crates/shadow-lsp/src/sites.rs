@@ -61,14 +61,14 @@ pub trait SiteLookup {
 
 /// Every reference site in a declaration, including the declared name itself.
 pub fn decl_sites(d: &Decl, lookup: &dyn SiteLookup, first_line: Option<&str>) -> Vec<Site> {
-    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)(fn|type|test|trait)(\s+)([A-Za-z][A-Za-z0-9_'.]*)").unwrap());
+    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)(fn|type|test|trait|tables)(\s+)([A-Za-z][A-Za-z0-9_'.]*)").unwrap());
     let mut w = Walker { lookup, out: vec![] };
     let pos = d.pos();
     if let Some(first) = first_line
         && let Some(m) = HEAD.captures(slice_from(first, (pos.col as usize).saturating_sub(1)))
     {
         let target = match d {
-            Decl::Type { .. } | Decl::Trait { .. } => lookup.type_(d.name()),
+            Decl::Type { .. } | Decl::Trait { .. } | Decl::Tables { .. } => lookup.type_(d.name()),
             _ => lookup.term(d.name()),
         };
         w.out.push(Site {
@@ -116,6 +116,14 @@ pub fn decl_sites(d: &Decl, lookup: &dyn SiteLookup, first_line: Option<&str>) -
                 w.ty(&m.ty, None);
             }
         }
+        Decl::Tables { members, .. } => {
+            for m in members {
+                w.ty(&m.ty, None);
+                m.from.iter().for_each(|f| w.ty(&f.ty, None));
+            }
+        }
+        // Its type is a name in the line that declares it, with no place of its own.
+        Decl::Set { .. } => {}
         Decl::Type { name, record, variants, .. } => {
             for (_, t) in record.iter().flatten() {
                 w.ty(t, Some(name));

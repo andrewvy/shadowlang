@@ -194,12 +194,30 @@ pub const PUBLIC_EFFECTS: &[&str] = &["Http", "Net"];
 /// The target of a grant that covers every origin on the public internet: `Net<public>`.
 pub const PUBLIC: &str = "public";
 
-/// Does a set of grants allow this effect? A bare grant covers all of its targets, and a prefix
+/// The target of an effect on every table of a set: `Db<acct.*>` for the tables of the set made
+/// as `acct`. Nothing else has such a name.
+pub fn set_target(made: &str) -> String {
+    format!("{made}.*")
+}
+
+/// Is `target` (of a `Db<..>`) a table of the set that `set` stands for? `acct.users` is one of
+/// `acct.*`. A table made as `acct.x` is always the set's (see `Codebase::check_sets`).
+fn in_set(set: &str, target: &str) -> bool {
+    set.strip_suffix('*').is_some_and(|p| p.ends_with('.') && target.len() > p.len() && target.starts_with(p))
+}
+
+/// Does a set of grants allow this effect? A bare grant covers all of its targets, a grant for a
+/// set of tables (`Db<acct.*>`) each of its tables, and a prefix
 /// grant ([PREFIX_EFFECTS]) every target that starts with its prefix. `Http<public>` and
 /// `Net<public>` cover every origin, as a bare `Http` or `Net` does.
 pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
     grants.into_iter().any(|g| {
         if g == e || g == eff_base(e) {
+            return true;
+        }
+        if let (Some(set), Some(t)) = (table_eff(g), table_eff(e))
+            && in_set(set, t)
+        {
             return true;
         }
         let base = eff_base(g);
@@ -489,6 +507,51 @@ pub fn effect_params(td: &TypeDef) -> Vec<bool> {
         });
     }
     out
+}
+
+/// Does a value of type `h` only ever perform what its effect parameter `i` stands for, so that it
+/// fits where a value that may perform more is expected? Not where the parameter is part of what
+/// a function in it takes, and not where that can't be told.
+pub fn only_performs(h: &str, i: usize, type_def: &dyn Fn(&str) -> Option<TypeDef>) -> bool {
+    /// Is parameter `i` anywhere in `t`?
+    fn in_type(t: &Type, i: usize) -> bool {
+        let mut found = false;
+        walk_type(t, &mut |x| match x {
+            Type::Param { i: j } => found |= *j as usize == i,
+            Type::Fn { eff, .. } => found |= eff.iter().any(|e| performs(e, i)),
+            _ => {}
+        });
+        found
+    }
+    fn performs(e: &str, i: usize) -> bool {
+        if is_local_eff(e) { parse_local_eff(e).1.iter().any(|t| in_type(t, i)) } else { is_eff_param(e) && eff_param_index(e) == i }
+    }
+    fn within(t: &Type, i: usize, own: &str, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &mut BTreeSet<(String, usize)>) -> bool {
+        match t {
+            // Its type arguments say which effect it is, exactly.
+            Type::Fn { params, ret, eff } => {
+                !params.iter().any(|p| in_type(p, i)) && within(ret, i, own, type_def, seen) && !eff.iter().any(|e| is_local_eff(e) && performs(e, i))
+            }
+            Type::List { a } | Type::Option { a } => within(a, i, own, type_def, seen),
+            Type::Named { h, args: Some(args) } if h == "Table" => !args.iter().take(2).any(|a| in_type(a, i)),
+            Type::Named { h, args: Some(args) } => all(h, args, i, own, type_def, seen),
+            Type::SelfRef { args: Some(args) } => all(own, args, i, own, type_def, seen),
+            _ => true,
+        }
+    }
+    fn all(h: &str, args: &[Type], i: usize, own: &str, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &mut BTreeSet<(String, usize)>) -> bool {
+        args.iter().enumerate().all(|(j, a)| !in_type(a, i) || (within(a, i, own, type_def, seen) && of(h, j, type_def, seen)))
+    }
+    fn of(h: &str, i: usize, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &mut BTreeSet<(String, usize)>) -> bool {
+        // Being asked about already: it depends on nothing but the rest of the answer.
+        if !seen.insert((h.to_string(), i)) {
+            return true;
+        }
+        let Some(td) = builtin_typedef(h).cloned().or_else(|| type_def(h)) else { return false };
+        let types = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+        types.into_iter().all(|t| within(t, i, h, type_def, seen))
+    }
+    of(h, i, type_def, &mut BTreeSet::new())
 }
 
 /// The effects of the functions that work on a table of this type: `Table<k, r>` is short for
@@ -837,11 +900,13 @@ pub fn map_term_types(d: &TermDef, f: &mut dyn FnMut(Type) -> Type) -> TermDef {
             .map(|p| TParam { n: p.n.clone(), eff: p.eff, bounds: p.bounds.as_ref().map(|b| b.iter().map(|k| tk(k.clone(), f)).collect()) })
             .collect::<Vec<_>>()
     });
-    let mut out = with_tparams(TermDef { sig: map_type(d.sig.clone(), f), body, tparams: None, impl_: None, labels: None, spans: d.spans.clone() }, tparams);
+    let mut out =
+        with_tparams(TermDef { sig: map_type(d.sig.clone(), f), body, tparams: None, impl_: None, labels: None, set: None, spans: d.spans.clone() }, tparams);
     if let Some(i) = &d.impl_ {
         out.impl_ = Some(shadow_core::ast::Impl { trait_: tk(i.trait_.clone(), f), named: i.named });
     }
     out.labels = d.labels.clone();
+    out.set = d.set.clone();
     out
 }
 
@@ -873,6 +938,7 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
         Def::Table(t) => {
             add_type(&t.key, &mut types);
             add_type(&t.row, &mut types);
+            types.extend(t.of.iter().filter_map(|m| m.set.clone()));
             for m in t.from.iter().flatten() {
                 add_type(&m.from, &mut types);
                 add_type(&m.to, &mut types);

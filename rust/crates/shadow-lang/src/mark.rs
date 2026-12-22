@@ -31,8 +31,10 @@ pub struct Piece {
 }
 
 /// Words that open or join a construct. Some may name something elsewhere (a field `for`).
-const WORDS: [&str; 18] =
-    ["fn", "let", "match", "if", "else", "test", "type", "table", "trait", "impl", "effect", "handle", "with", "resume", "opaque", "origin", "for", "using"];
+const WORDS: [&str; 19] = [
+    "fn", "let", "match", "if", "else", "test", "type", "table", "tables", "trait", "impl", "effect", "handle", "with", "resume", "opaque", "origin", "for",
+    "using",
+];
 
 /// Whether the runtime provides this name: an effect, a function (`List.map`) or a type.
 pub fn is_builtin(name: &str) -> bool {

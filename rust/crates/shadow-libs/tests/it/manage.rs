@@ -2,6 +2,7 @@
 //! covered by the CLI reference tests in shadow-cli).
 
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::ast::Def;
 use shadow_core::error::ShadowError;
 use shadow_deploy::keys::{Keyring, SoftwareSigner};
 use shadow_libs::*;
@@ -956,4 +957,87 @@ async fn a_librarys_handler_is_known_to_end_before_what_runs_later() {
         let e = app.edit("main", &req).await.unwrap_err().to_json().to_string();
         assert!(e.contains("S0337") && e.contains(says), "{e}");
     }
+}
+
+const ACCOUNTS: &str = r#"
+pub type User = { email: Text }
+pub tables Store { users: Table<Text, User>, sessions: Table<Text, Text> }
+pub fn signUp<e>(s: Store<{e}>, email: Text): Unit / {e} { Table.put(s.users, email, User { email: email }) }
+tables fake: Store
+test signsUp { let _ = signUp(fake, "a"); Table.count(fake.users) == 1 }
+"#;
+
+/// The next release of `ACCOUNTS`: users have a name, and there is a new table.
+const ACCOUNTS_V2: &str = r#"
+pub type User = { email: Text, name: Text }
+fn named(u: UserV1): User { User { email: u.email, name: "" } }
+fn unnamed(u: User): UserV1 { UserV1 { email: u.email } }
+pub tables Store {
+  users: Table<Text, User> { from UserV1 up named down unnamed },
+  sessions: Table<Text, Text>,
+  invites: Table<Text, Text>
+}
+pub fn signUp<e>(s: Store<{e}>, email: Text): Unit / {e} { Table.put(s.users, email, User { email, name: "" }) }
+"#;
+
+async fn accounts() -> (Codebase, Registry, SoftwareSigner) {
+    let (mut lib, reg, signer) = (fresh().await, registry(), publisher("agent:acme").await);
+    edit(&mut lib, ACCOUNTS).await;
+    publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.0").await.unwrap();
+    (lib, reg, signer)
+}
+
+/// Names and hashes of the app's own tables.
+async fn tables(cb: &mut Codebase) -> Vec<String> {
+    let ns = ns(cb).await;
+    cb.load_ns(&ns).await.unwrap();
+    let mut out: Vec<String> = ns.iter().filter(|(n, h)| n.starts_with("acct.") && matches!(&*cb.def(h), Def::Table(_))).map(|(n, _)| n.clone()).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn an_app_makes_the_tables_a_library_declares() {
+    let (mut lib, reg, signer) = accounts().await;
+    let mut app = fresh().await;
+    let added = add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    // How to make each table comes along. The table of the library's own tests does not.
+    let mut exports: Vec<String> = added.verified.release.exports().into_keys().collect();
+    exports.sort();
+    assert_eq!(exports, ["Store", "Store.sessions", "Store.users", "User", "signUp"]);
+    edit(&mut app, "use accounts.{Store}\ntables acct: Store\nfn join(email: Text): Unit / {Db<acct.*>} { accounts.signUp(acct, email) }").await;
+    assert_eq!(tables(&mut app).await, ["acct.sessions", "acct.users"]);
+
+    // A release that would leave the rows of its users behind is refused.
+    edit(&mut lib, "pub type User = { email: Text, name: Text }\npub tables Store { users: Table<Text, User>, sessions: Table<Text, Text> }\npub fn signUp<e>(s: Store<{e}>, email: Text): Unit / {e} { Table.put(s.users, email, User { email, name: \"\" }) }").await;
+    let (id, says) = id_of(publish(&mut lib, &reg, &signer, "acme/accounts", "2.0.0").await);
+    assert_eq!(id, "S0919");
+    assert!(says.contains("`Store.users`") && says.contains("UserV1"), "{says}");
+    let old = says.split("shadow rename '").nth(1).and_then(|s| s.split('\'').next()).unwrap().to_string();
+    let rename = EditRequest { renames: vec![(old, "UserV1".into())], author: "a".into(), intent: "x".into(), ..Default::default() };
+    lib.edit("main", &rename).await.unwrap();
+    edit(&mut lib, ACCOUNTS_V2).await;
+    publish(&mut lib, &reg, &signer, "acme/accounts", "2.0.0").await.unwrap();
+
+    // The upgrade brings the new table, and the migration of the old one.
+    let (_, r) = upgrade_library(&mut app, &up("accounts", &reg)).await.unwrap();
+    assert!(r.unwrap().todos.is_empty());
+    assert_eq!(tables(&mut app).await, ["acct.invites", "acct.sessions", "acct.users"]);
+    let ns = ns(&mut app).await;
+    app.load_ns(&ns).await.unwrap();
+    let users = app.def(&ns["acct.users"]);
+    let Def::Table(t) = &*users else { panic!("{users:?}") };
+    assert_eq!((t.name.as_str(), t.from.as_ref().map(Vec::len)), ("acct.users", Some(1)));
+
+    // Libraries whose code reaches a table of their own still hold it.
+    edit(&mut lib, "pub fn count(): Int / {Db} { Table.count(fake.users) }").await;
+    assert_eq!(id_of(publish(&mut lib, &reg, &signer, "acme/accounts", "2.1.0").await).0, "S0909");
+}
+
+#[tokio::test]
+async fn new_migrations_are_new_code_and_other_rows_a_new_type() {
+    let (mut lib, reg, signer) = accounts().await;
+    edit(&mut lib, "type Old = { mail: Text }\nfn up(o: Old): User { User { email: o.mail } }\npub tables Store { users: Table<Text, User> { from Old up up }, sessions: Table<Text, Text> }").await;
+    let r = publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.1").await.unwrap();
+    assert_eq!((r.diff.reimplemented, r.diff.retyped.len()), (vec!["Store.users".to_string()], 0));
 }

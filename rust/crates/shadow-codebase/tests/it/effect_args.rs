@@ -268,3 +268,32 @@ fn passes<e>(g: Grow<Int, {e}>): Int / {e} { g.run() }
     assert_eq!(edit(&mut cb, "fn a(g: Grow<Int, {Db}>): Int / {Db} { passes(g) }").await, Ok(false));
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
+
+const HOLDERS: &str = r#"
+type Runs<e> = { run: fn(Text) -> Unit / {e} }
+type Nested<e> = { first: Runs<{e}>, rest: List<Runs<{e}>>, last: Option<fn() -> Runs<{e}> / {e}> }
+type Loop<e> = | End | More(fn() -> Unit / {e}, Loop<{e}>)
+type Takes<e> = { with: fn(fn(Text) -> Unit / {e}) -> Unit }
+type Hidden<e> = { deep: Option<Takes<{e}>> }
+type Both<e> = { run: fn() -> Unit / {e}, with: fn(Runs<{e}>) -> Unit }
+"#;
+
+#[tokio::test]
+async fn a_value_fits_where_it_may_perform_more() {
+    let widen = |t: &str| format!("{HOLDERS}\nfn w(x: {t}<{{Db<links>}}>): {t}<{{Db<links>, Net<api>}}> {{ x }}");
+    for t in ["Runs", "Nested", "Loop"] {
+        fine(&[&widen(t)]).await;
+    }
+    // Not where a function in it takes one: that would be handed more than it allows.
+    for t in ["Takes", "Hidden", "Both"] {
+        refused(&[(&widen(t), &["S0403", "Net<api>"])]).await;
+    }
+    // And never the other way.
+    for t in ["Runs", "Nested", "Loop", "Takes", "Hidden", "Both"] {
+        let narrow = format!("{HOLDERS}\nfn n(x: {t}<{{Db<links>, Net<api>}}>): {t}<{{Db<links>}}> {{ x }}");
+        refused(&[(&narrow, &["S0403", "Net<api>"])]).await;
+    }
+    // A function that takes one is itself used the other way around.
+    fine(&[&format!("{HOLDERS}\nfn f(g: fn(Runs<{{Db, Net<api>}}>) -> Unit): fn(Runs<{{Db<links>}}>) -> Unit {{ g }}")]).await;
+    refused(&[(&format!("{HOLDERS}\nfn f(g: fn(Runs<{{Db<links>}}>) -> Unit): fn(Runs<{{Db, Net<api>}}>) -> Unit {{ g }}"), &["S0403"])]).await;
+}

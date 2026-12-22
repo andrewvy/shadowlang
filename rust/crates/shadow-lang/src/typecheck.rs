@@ -10,8 +10,8 @@
 
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
-    flat_bounds, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, plain_encode, subst_params,
-    table_effects, table_of, tables, walk_type, wrappable_ops,
+    flat_bounds, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, only_performs, parse_local_eff, plain_encode,
+    subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels, worth_storing};
@@ -1602,8 +1602,11 @@ impl<'e> Checker<'e> {
                     return Err(CErr::Mismatch);
                 }
                 let co = ha == "Html" || ha == "Attribute";
-                for (x, y) in aa.iter().zip(&ba) {
-                    self.unify(x, y, if co { pol } else { 0 })?;
+                for (i, (x, y)) in aa.iter().zip(&ba).enumerate() {
+                    // A record of functions that perform `e` fits where they may perform more.
+                    let more = || x.as_effects().is_some() && only_performs(ha, i, &|h| self.env.type_def(h));
+                    let pol = if co || pol != 0 && more() { pol } else { 0 };
+                    self.unify(x, y, pol)?;
                 }
             }
             (Type::Param { i }, Type::Param { i: j }) if i != j => return Err(CErr::Mismatch),
