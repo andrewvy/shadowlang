@@ -2060,7 +2060,7 @@ fn describeAll<a: Describe>(xs: List<a>): Text {
 
 `<a: Describe>` is a **bound**: `describeAll` takes a list of anything that has a `Describe` impl, and the checker refuses a call with a type that has none (`S0321`).
 
-Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so adding an impl somewhere later never changes what existing code does. When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
+Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so an impl you add later doesn't change how existing code shows a value. `Eq`, `Order` and `Hash` are different, because all code has to agree on them: a `std.Map` is kept in the order of its keys, and can't be read in another. When you write one of those for a type, the code that used the built-in one moves to yours. For the same reason `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`). When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
 
 ```shadow
 impl byName: Order<Planet> {
@@ -2507,7 +2507,7 @@ added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (softw
 also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
 ```
 
-Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
 
 The project keeps a few **blessed libraries** under `shadowlang/*`, published from the Hub's public registry: `shadowlang/css` (styles as values with hashed class names), `shadowlang/ui` (Shadow Hub's design system), `shadowlang/highlight` and `shadowlang/markdown`. Their source and docs are in the repository's `libs/` folder.
 

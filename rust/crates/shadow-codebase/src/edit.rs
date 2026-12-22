@@ -2,7 +2,7 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch};
-use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, table_type};
+use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -16,10 +16,10 @@ use shadow_lang::core::{def_hash, direct_deps, map_expr, map_term_types, map_typ
 use shadow_lang::kept::{Kept, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
-use shadow_lang::resolve::{ResolvedTable, resolve_table_decl, resolve_term_decl, resolve_type_decl};
+use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::Import;
 use shadow_lang::surface::{Decl, SType};
-use shadow_lang::typecheck::check_term;
+use shadow_lang::typecheck::{check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -588,13 +588,14 @@ impl Moving {
 }
 
 /// The candidates written with a name that moves, or that holds another hash than the one they
-/// refer to: directly or through each other (and the other members of a cycle that moves), in
-/// namespace order.
-fn dependents<'a>(ns: &NsMap, refs: &Refs, candidates: &[Candidate], moving: impl Iterator<Item = &'a String>) -> IndexSet<String> {
+/// refer to: directly or through each other (and the other members of a cycle that moves).
+/// `also` are candidates that move for another reason.
+fn dependents<'a>(ns: &NsMap, refs: &Refs, candidates: &[Candidate], moving: impl Iterator<Item = &'a String>, also: &IndexSet<String>) -> IndexSet<String> {
     let mut m = Moving::default();
     refs.moved(ns).for_each(|n| m.add(refs, n, ns.get(n)));
     moving.for_each(|n| m.add(refs, n, ns.get(n)));
-    let mut s: IndexSet<String> = IndexSet::new();
+    also.iter().for_each(|n| m.add(refs, n, ns.get(n)));
+    let mut s: IndexSet<String> = also.clone();
     if m.names.is_empty() && !refs.any_came() {
         return s;
     }
@@ -877,13 +878,15 @@ impl Codebase {
         }
         renames.extend(req.renames.iter().cloned());
         let deriving = arrived.is_some();
+        if let Some(a) = &arrived {
+            // Which names were a library's or an impl's before the change, too.
+            let moved = |n: &String, h: &String| !n.contains('.') || ns.get(n) != Some(h);
+            let unknown: Vec<&String> = a.before.iter().filter(|(n, h)| self.kind_of(h).is_none() && moved(n, h)).map(|(_, h)| h).collect();
+            self.load_shallow(unknown).await?;
+        }
+        let own_before = self.own_impls(arrived.as_ref().map_or(base, |a| a.before));
         let refs = match arrived {
-            Some(a) => {
-                // Which names were a library's before the change, too.
-                let unknown: Vec<&String> = a.before.iter().filter(|(n, h)| !n.contains('.') && self.kind_of(h).is_none()).map(|(_, h)| h).collect();
-                self.load_shallow(unknown).await?;
-                Refs::new(Naming::new(self, a.before), &a.renames, a.came)
-            }
+            Some(a) => Refs::new(Naming::new(self, a.before), &a.renames, a.came),
             None => Refs::new(Naming::new(self, base), &renames, Came::default()),
         };
         let mut now = Now::new();
@@ -1075,16 +1078,29 @@ impl Codebase {
                 .filter(|(n, _)| !edited.contains(*n) && !self.is_pinned(&ns, n))
                 .filter_map(|(n, h)| self.info(h).filter(|i| i.kind.is_term()).map(|i| (n, h, i)))
                 .collect();
+            // Code on another impl of a type than the type has now: it moves too (see impls.rs).
+            let other_impls = {
+                let mut own = self.own_impls(&ns);
+                let lookups = Lookups::default();
+                let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, &imports, &lookups);
+                for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
+                    if let Some(k) = impl_for(d, &ctx).filter(|(t, _)| has_to_agree(t)).and_then(|(t, head)| key_for(&t, &head)) {
+                        own.entry(k).or_default();
+                    }
+                }
+                let terms: Vec<_> = candidates.iter().map(|(n, h, _)| (*n, *h)).collect();
+                self.on_other_impls(&terms, &own_before, &own, &|n| refs.came(n)).await?
+            };
             // Early cutoff: in a plain edit of terms, the edited terms are checked and hashed
             // first, and only those whose hash moved send their callers through again.
             let mut early: Option<Early> = None;
-            let quiet = !types_moved && batch_tables.is_empty() && edited.iter().any(|n| ns.contains_key(n));
-            if quiet && dependents(&ns, &refs, &candidates, std::iter::empty()).is_empty() {
+            let quiet = !types_moved && batch_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
+            if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &other_impls).is_empty() {
                 early = self.early_cutoff(&term_decls, &edited, &ns, &batch_types, &imports, &lookups, &env_base, req).await?;
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
-                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(|n| ns.contains_key(*n)))
+                dependents(&ns, &refs, &candidates, batch_tables.keys().chain(edited).filter(|n| ns.contains_key(*n)), &other_impls)
             };
             let mut s = reached(&early);
             // A checked edited term that refers to a caller about to move (mutual recursion across

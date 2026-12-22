@@ -6,6 +6,7 @@
 //! in both. A dependency that never shows in the API is private, and may differ freely.
 
 use crate::*;
+use std::collections::HashSet;
 
 /// One dependency type that a release's exports mention.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -72,6 +73,9 @@ pub async fn public_deps(cb: &mut Codebase, release: &str) -> Result<Vec<SharedT
     Ok(out)
 }
 
+const SAME_TYPES: &str =
+    "libraries must agree on the types they hand each other; they are compared by type hash, so versions may differ as long as the types do not";
+
 /// S0915: every library pinned here must agree with the others on the types they share. For
 /// each pin, each dependency type its API mentions must be pinned here too, under any alias,
 /// with the same hash.
@@ -82,16 +86,19 @@ pub async fn check_shared(cb: &mut Codebase, pins: &IndexMap<String, LibDef>) ->
     Ok(())
 }
 
-/// S0915 for one pin: the dependency types its API mentions are pinned in `pins` with the same hash.
+/// S0915 for one pin: the dependency types its API mentions are pinned in `pins` with the same
+/// hash, and with the `Eq`, `Order` and `Hash` its code uses for them.
 pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins: &IndexMap<String, LibDef>) -> Result<()> {
     {
-        for st in public_deps(cb, &pin.release).await? {
+        let shared = public_deps(cb, &pin.release).await?;
+        for st in &shared {
             match pins.iter().find(|(_, p)| p.name == st.name) {
                 None => {
                     return Err(shared_error(
                         format!("`{alias}` ({}) uses `{}` from {} in its API, but this codebase does not pin {}", pin.name, st.written(), st.name, st.name),
                         &[&format!("pin it: `shadow lib add {} --version {}`", st.name, st.version), &format!("or remove `{alias}`")],
-                        &st,
+                        SAME_TYPES,
+                        st,
                         alias,
                     ));
                 }
@@ -113,12 +120,45 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
                             &format!("move `{a2}` to a release whose `{}` matches (`shadow lib upgrade {a2} --version {}`)", st.ty, st.version),
                             &format!("or upgrade `{alias}` to a release built on {} {}", p2.name, p2.version),
                         ],
-                        &st,
+                        SAME_TYPES,
+                        st,
                         alias,
                     ));
                 }
                 Some(_) => {}
             }
+        }
+        if shared.is_empty() {
+            return Ok(());
+        }
+        let signed = load_release(cb.store.as_ref(), &pin.release).await?;
+        let lns = cb.get_ns(Release(signed["release"].clone()).ns()).await?;
+        for (a2, p2) in pins {
+            let types: HashSet<&str> = shared.iter().filter(|st| st.name == p2.name).map(|st| st.hash.as_str()).collect();
+            if types.is_empty() {
+                continue;
+            }
+            let Some((user, trait_, ty)) = cb.on_other_impl(&lns, &types, p2.exports.values()) else { continue };
+            let st = shared.iter().find(|st| st.hash == ty).expect("one of the types");
+            return Err(shared_error(
+                format!(
+                    "`{user}` in `{alias}` ({} {}) uses the `{trait_}` that `{}` has in {} {}; `{a2}` here is {} {}, which has another",
+                    pin.name,
+                    pin.version,
+                    st.written(),
+                    st.name,
+                    st.version,
+                    p2.name,
+                    p2.version
+                ),
+                &[
+                    &format!("move `{a2}` to the release it was built on (`shadow lib upgrade {a2} --version {}`)", st.version),
+                    &format!("or upgrade `{alias}` to a release built on {} {}", p2.name, p2.version),
+                ],
+                "all code has to agree on a type's `Eq`, `Order` and `Hash`: a `std.Map` filled in one order can't be read in another",
+                st,
+                alias,
+            ));
         }
     }
     Ok(())
@@ -135,13 +175,8 @@ fn differs(a: &str, b: &str) -> bool {
     }
 }
 
-fn shared_error(message: String, help: &[&str], st: &SharedType, alias: &str) -> Error {
-    let mut e = lib_error(
-        "S0915",
-        message,
-        help,
-        &["libraries must agree on the types they hand each other; they are compared by type hash, so versions may differ as long as the types do not"],
-    );
+fn shared_error(message: String, help: &[&str], note: &str, st: &SharedType, alias: &str) -> Error {
+    let mut e = lib_error("S0915", message, help, &[note]);
     e.detail.insert("library".into(), json!(alias));
     e.detail.insert("shared".into(), json!(st));
     e

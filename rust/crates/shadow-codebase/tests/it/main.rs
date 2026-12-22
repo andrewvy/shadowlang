@@ -10,6 +10,7 @@ mod docs;
 mod effects;
 mod friends;
 mod history;
+mod impls;
 mod language;
 mod made;
 mod names;

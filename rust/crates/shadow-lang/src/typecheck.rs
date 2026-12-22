@@ -10,7 +10,7 @@
 
 use crate::core::{
     builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children,
-    parse_local_eff, subst_params, tables, wrappable_ops,
+    parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, unkept};
 use crate::labels::{LabelContext, check_labels};
@@ -33,6 +33,10 @@ pub trait TypeEnv {
     fn type_def(&self, h: &str) -> Option<TypeDef>;
     /// Display name for a type hash, for error messages.
     fn type_name(&self, h: &str) -> String;
+    /// Whether the type comes with a library.
+    fn in_library(&self, _h: &str) -> bool {
+        false
+    }
     /// Display name for a ref / bref, for error messages.
     fn term_name(&self, _e: &Expr) -> Option<String> {
         None
@@ -93,6 +97,14 @@ pub struct CheckResult {
     pub holes: Vec<(String, String)>,
     /// The definition with the checker's choices filled in: dictionaries for trait bounds and methods.
     pub def: TermDef,
+}
+
+/// Whether values can depend on which impl of the trait their type has: a `std.Map` is in the
+/// order of its keys' `Order`. So all code has to agree on it. The other built-in traits say how
+/// a value is shown or read, and code may differ on that. What a trait of your own is for, only
+/// you know.
+pub fn has_to_agree(trait_: &str) -> bool {
+    matches!(trait_, "Eq" | "Order" | "Hash") || builtin_typedef(trait_).is_none()
 }
 
 /// Calls whose trait impl comes from the type the caller wants back, not from an argument.
@@ -211,6 +223,50 @@ impl Expectation {
     fn because(mut self, f: impl Fn(&str) -> Option<Label> + 'static) -> Expectation {
         self.because = Some(Rc::new(f));
         self
+    }
+}
+
+/// Whether an impl is for a type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Fit {
+    No,
+    /// Only for some of the types the type parameters of the code being checked can stand for.
+    Depends,
+    Yes,
+}
+
+impl Fit {
+    fn and(self, other: impl FnOnce() -> Fit) -> Fit {
+        if self == Fit::No { self } else { self.min(other()) }
+    }
+}
+
+/// Whether two types are the same, or can be, given what their type parameters stand for.
+fn may_be(a: &Type, b: &Type) -> Fit {
+    let all = |xs: &[Type], ys: &[Type]| {
+        if xs.len() != ys.len() {
+            return Fit::No;
+        }
+        xs.iter().zip(ys).fold(Fit::Yes, |fit, (x, y)| fit.and(|| may_be(x, y)))
+    };
+    if a == b {
+        return Fit::Yes;
+    }
+    match (a, b) {
+        (Type::Param { .. }, _) | (_, Type::Param { .. }) => Fit::Depends,
+        (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => may_be(x, y),
+        (Type::Named { h: x, args: xs }, Type::Named { h: y, args: ys }) if x == y => all(xs.as_deref().unwrap_or_default(), ys.as_deref().unwrap_or_default()),
+        (Type::Fn { params: xs, ret: x, eff: xe }, Type::Fn { params: ys, ret: y, eff: ye }) => {
+            let effects = if xe == ye {
+                Fit::Yes
+            } else if xe.iter().chain(ye).any(|e| is_eff_param(e) || is_local_eff(e)) {
+                Fit::Depends
+            } else {
+                Fit::No
+            };
+            all(xs, ys).and(|| may_be(x, y)).and(|| effects)
+        }
+        _ => Fit::No,
     }
 }
 
@@ -392,6 +448,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
             )));
         }
     }
+    c.check_impl(d).map_err(diag)?;
     c.top_lambda = Some((**sig_ret).clone());
     let mut top_effs = Effs::new();
     let lam_type = c.infer(&d.body, &[], &mut top_effs).map_err(diag)?;
@@ -2918,6 +2975,22 @@ impl<'e> Checker<'e> {
                 &[],
             ));
         };
+        if has_to_agree(&itrait)
+            && let Some(callee_def) = self.env.term_def(f)
+            && let Some((i, _)) = flat_bounds(callee_def.tparams.as_deref()).get(idx)
+            && let Some(held) = self.opaque_of(&callee_def.sig, *i as u32, &mut HashSet::new())
+        {
+            let (tn, held) = (tick(&self.trait_name(&itrait)), tick(&held));
+            return Err(self.fail(
+                "S0325",
+                format!("{} needs the {tn} that every {held} is made with", tick(callee)),
+                DiagParts::default()
+                    .label(format!("another {tn}, for this call only"))
+                    .note(format!("{held} is opaque, so its functions can count on one {tn} for a type: what one puts in, another has to find"))
+                    .help(vec![Help::msg(format!("give the type its own {tn} for all code, or wrap it in a type that has another"))]),
+                &[],
+            ));
+        }
         let arg0 = match &ut {
             Type::Named { args: Some(a), .. } if !a.is_empty() => a[0].clone(),
             _ => Type::Unit,
@@ -2928,6 +3001,73 @@ impl<'e> Checker<'e> {
             w.items[idx].given = Some(u.clone());
         }
         Ok(())
+    }
+
+    /// An opaque type that `t` is made of and that is given the type parameter `i`, by name:
+    /// `std.Map` for the `k` of `List<std.Map<k, v>>`.
+    fn opaque_of(&self, t: &Type, i: u32, seen: &mut HashSet<(String, u32)>) -> Option<String> {
+        match t {
+            Type::List { a } | Type::Option { a } => self.opaque_of(a, i, seen),
+            Type::Fn { params, ret, eff } => {
+                let effects = || eff.iter().filter(|e| is_local_eff(e)).map(|e| parse_local_eff(e));
+                params
+                    .iter()
+                    .chain([&**ret])
+                    .find_map(|x| self.opaque_of(x, i, seen))
+                    .or_else(|| effects().find_map(|(h, args)| self.opaque_in(&h, &args, i, seen)))
+            }
+            Type::Named { h, args } => self.opaque_in(h, args.as_deref().unwrap_or_default(), i, seen),
+            _ => None,
+        }
+    }
+
+    /// [`Checker::opaque_of`] for the type (or effect) `h` with these arguments. Each of its own
+    /// parameters is looked at once.
+    fn opaque_in(&self, h: &str, args: &[Type], i: u32, seen: &mut HashSet<(String, u32)>) -> Option<String> {
+        args.iter().find_map(|a| self.opaque_of(a, i, seen)).or_else(|| {
+            args.iter().enumerate().find_map(|(j, a)| {
+                let mut given = false;
+                walk_type(a, &mut |x| given |= matches!(x, Type::Param { i: p } if p == &i));
+                if !given || !seen.insert((h.to_string(), j as u32)) {
+                    return None;
+                }
+                let td = self.type_def(h).ok()?;
+                if td.opaque.is_some() {
+                    return builtin_typedef(h).is_none().then(|| self.env.type_name(h));
+                }
+                let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+                parts.into_iter().find_map(|t| self.opaque_of(&unself(t, h), j as u32, seen))
+            })
+        })
+    }
+
+    /// A type that comes with a library keeps its built-in `Eq`, `Order` and `Hash`: the library's
+    /// own code uses those, and can't use one written here.
+    fn check_impl(&mut self, d: &TermDef) -> CR<()> {
+        let Some(im) = d.impl_.as_ref().filter(|im| !im.named && has_to_agree(&im.trait_) && builtin_typedef(&im.trait_).is_some()) else { return Ok(()) };
+        let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
+        let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
+        let Some(head @ Type::Named { h, .. }) = args.first() else { return Ok(()) };
+        if !self.env.in_library(h) {
+            return Ok(());
+        }
+        let w = Want { items: vec![], at: self.at.clone(), via: String::new(), around: None };
+        if self.check_derivable(&im.trait_, h, &mut HashSet::new(), &w).is_err() {
+            return Ok(());
+        }
+        let (tn, name) = (self.trait_name(&im.trait_), self.env.type_name(h));
+        Err(self.fail(
+            "S0323",
+            format!("{} already has {}", tick(&name), tick(&tn)),
+            DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }
+                .label("a library's type")
+                .note(format!("{} comes with a library, whose code uses the built-in {} for it", tick(&name), tick(&tn)))
+                .help(vec![Help::msg(format!(
+                    "name the impl, as in {}, and pass it with `using`, or wrap the type in one of your own",
+                    tick(&format!("impl mine: {tn}<{}>", self.show(head)))
+                ))]),
+            &[],
+        ))
     }
 
     /// Fill in the dictionaries the checker chose, once every type is known.
@@ -3167,8 +3307,10 @@ impl<'e> Checker<'e> {
             _ => return Ok(None),
         };
         let mut sub: HashMap<u32, Type> = HashMap::new();
-        if !self.match_head(&head, t, &mut sub) {
-            return Ok(None);
+        match self.match_head(&head, t, &mut sub) {
+            Fit::Yes => {}
+            Fit::No => return Ok(None),
+            Fit::Depends => return Err(self.depends(trait_, &r, &head, t, w)),
         }
         let mut ds = Vec::new();
         let inside = Want { around: None, ..w.clone() };
@@ -3184,49 +3326,83 @@ impl<'e> Checker<'e> {
         Ok(Some(Expr::new(k)))
     }
 
-    /// Match an impl head (with type parameters) against a concrete type.
-    fn match_head(&self, pat: &Type, t: &Type, sub: &mut HashMap<u32, Type>) -> bool {
+    /// The error of code whose type parameters decide whether `impl_`, an impl for some uses of a
+    /// generic type only, is the one. Its callers would pick it where this code can't.
+    fn depends(&self, trait_: &str, impl_: &Expr, head: &Type, t: &Type, w: &Want) -> CErr {
+        let tn = self.trait_name(trait_);
+        let (shown, own) = (self.show(t), self.show(head));
+        let name = self.env.term_name(impl_).unwrap_or_else(|| format!("{tn}<{own}>"));
+        self.fail(
+            "S0324",
+            format!("cannot tell which {} impl {} uses", tick(&tn), tick(&w.via)),
+            DiagParts::default()
+                .label(format!("{} may be {}, which has an impl of its own", tick(&shown), tick(&own)))
+                .note(format!("{} is for {} alone, and code for every {} can't pick it", tick(&name), tick(&own), tick(&shown)))
+                .help(vec![Help::msg(format!("write the impl for every {} instead, with type parameters", tick(&shown)))]),
+            &[],
+        )
+    }
+
+    /// Match an impl head (with type parameters) against the type an impl is needed for, which
+    /// can have type parameters too: those of the code being checked.
+    fn match_head(&self, pat: &Type, t: &Type, sub: &mut HashMap<u32, Type>) -> Fit {
         let t = self.zonk(t);
         if let Type::Param { i } = pat {
-            if let Some(prev) = sub.get(i) {
-                return self.zonk(prev) == t;
-            }
-            sub.insert(*i, t);
-            return true;
+            let Some(prev) = sub.get(i) else {
+                sub.insert(*i, t);
+                return Fit::Yes;
+            };
+            return may_be(&self.zonk(prev), &t);
+        }
+        if matches!(t, Type::Param { .. }) {
+            return Fit::Depends;
         }
         if type_tag(pat) != type_tag(&t) {
-            return false;
+            return Fit::No;
         }
         match (pat, &t) {
             (Type::List { a: p }, Type::List { a: x }) | (Type::Option { a: p }, Type::Option { a: x }) => self.match_head(p, x, sub),
             (Type::Named { h: ph, args: pa }, Type::Named { h: th, args: ta }) => {
                 if ph != th {
-                    return false;
+                    return Fit::No;
                 }
-                let pa = pa.as_deref().unwrap_or_default();
-                let ta = ta.as_deref().unwrap_or_default();
-                pa.len() == ta.len() && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
+                self.match_heads(pa.as_deref().unwrap_or_default(), ta.as_deref().unwrap_or_default(), sub)
             }
             (Type::Fn { params: pa, ret: pr, eff: pe }, Type::Fn { params: ta, ret: tr, eff: te }) => {
-                pa.len() == ta.len()
-                    && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
-                    && self.match_head(pr, tr, sub)
-                    && self.match_effects(pe, te, sub)
+                self.match_heads(pa, ta, sub).and(|| self.match_head(pr, tr, sub)).and(|| self.match_effects(pe, te, sub))
             }
-            _ => true,
+            _ => Fit::Yes,
         }
     }
 
+    fn match_heads(&self, pats: &[Type], ts: &[Type], sub: &mut HashMap<u32, Type>) -> Fit {
+        if pats.len() != ts.len() {
+            return Fit::No;
+        }
+        pats.iter().zip(ts).fold(Fit::Yes, |fit, (p, t)| fit.and(|| self.match_head(p, t, sub)))
+    }
+
     /// Match the effects of a function in an impl head: the same ones, no more and no fewer.
-    fn match_effects(&self, pat: &[String], effects: &[String], sub: &mut HashMap<u32, Type>) -> bool {
+    fn match_effects(&self, pat: &[String], effects: &[String], sub: &mut HashMap<u32, Type>) -> Fit {
         let mut same = |p: &String, e: &String| {
             if !is_local_eff(p) || !is_local_eff(e) {
-                return p == e && !is_eff_param(p);
+                return if p == e && !is_eff_param(p) { Fit::Yes } else { Fit::No };
             }
             let ((ph, pa), (eh, ea)) = (parse_local_eff(p), parse_local_eff(e));
-            ph == eh && pa.len() == ea.len() && pa.iter().zip(&ea).all(|(p, x)| self.match_head(p, x, sub))
+            if ph == eh { self.match_heads(&pa, &ea, sub) } else { Fit::No }
         };
-        pat.iter().all(|p| effects.iter().any(|e| same(p, e))) && effects.iter().all(|e| pat.iter().any(|p| same(p, e)))
+        // An effect parameter of the code being checked can stand for whatever is missing.
+        let open = effects.iter().any(|e| is_eff_param(e));
+        let missing = if open { Fit::Depends } else { Fit::No };
+        let mut fit = if open { Fit::Depends } else { Fit::Yes };
+        for p in pat {
+            let best = effects.iter().map(|e| same(p, e)).max().unwrap_or(Fit::No);
+            fit = fit.and(|| best.max(missing));
+        }
+        for e in effects.iter().filter(|e| !is_eff_param(e)) {
+            fit = fit.and(|| pat.iter().map(|p| same(p, e)).max().unwrap_or(Fit::No));
+        }
+        fit
     }
 
     /// A builtin trait from a type's structure.

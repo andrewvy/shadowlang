@@ -1,0 +1,199 @@
+//! All code comes to one impl of `Eq`, `Order` and `Hash` for a type: a `std.Map` filled in one
+//! order can't be read in another. An impl that arrives after the code that needs it, by an edit
+//! or a merge, moves that code; one that not all code could use is refused.
+
+use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
+use shadow_store::MemoryStore;
+use std::sync::Arc;
+
+const KEY: &str = "type Key = { name: Text, n: Int }";
+const ORDER: &str = "impl Order<Key> { fn compare(a: Key, b: Key): Ordering { Order.compare(b.n, a.n) } }";
+const CODE: &str = "fn first(a: Key, b: Key): Ordering { Order.compare(a, b) }
+fn inList(a: Key, b: Key): Ordering { Order.compare([Some(a)], [Some(b)]) }
+fn caller(a: Key): Ordering { first(a, a) }
+fn other(a: Key): Text { Show.show(a) }";
+
+async fn codebase(sources: &[&str]) -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    for src in sources {
+        saved(&mut cb, "main", src).await;
+    }
+    cb
+}
+
+/// Save `src` on `branch`: the error of an edit that is refused, as JSON (message, label, notes, help).
+async fn edit(cb: &mut Codebase, branch: &str, src: &str) -> Result<EditResult, String> {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    cb.edit(branch, &req).await.map_err(|e| e.to_json().to_string())
+}
+
+async fn saved(cb: &mut Codebase, branch: &str, src: &str) -> EditResult {
+    edit(cb, branch, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"))
+}
+
+async fn delete(cb: &mut Codebase, branch: &str, name: &str) {
+    let req = EditRequest { deletes: vec![name.into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    cb.edit(branch, &req).await.unwrap();
+}
+
+async fn ns(cb: &mut Codebase, branch: &str) -> NsMap {
+    let h = cb.ns_hash_of(branch).await.unwrap();
+    cb.get_ns(&h).await.unwrap()
+}
+
+/// The changes of `branch` applied from nothing give what it holds.
+async fn replays(cb: &mut Codebase, branch: &str) {
+    let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
+    let heads = cb.branch_set(&ptr).await.unwrap().heads;
+    let again = cb.materialize(&heads).await.unwrap();
+    assert_eq!(cb.put_ns(&again), ptr.ns);
+}
+
+#[tokio::test]
+async fn code_uses_the_impl_whichever_was_written_first() {
+    let mut want = codebase(&[KEY, ORDER, CODE]).await;
+    let want = ns(&mut want, "main").await;
+
+    let mut cb = codebase(&[KEY, CODE]).await;
+    let built_in = ns(&mut cb, "main").await;
+    let r = saved(&mut cb, "main", ORDER).await;
+    assert!(r.todos.is_empty());
+    let now = ns(&mut cb, "main").await;
+    for n in ["first", "inList", "caller"] {
+        assert_ne!(built_in[n], now[n], "{n}");
+    }
+    assert_eq!(built_in["other"], now["other"]);
+    assert_eq!(now, want);
+    replays(&mut cb, "main").await;
+
+    // In one edit with code that calls it, too.
+    let mut cb = codebase(&[KEY, CODE]).await;
+    saved(&mut cb, "main", &format!("{ORDER}\nfn caller(a: Key): Ordering {{ first(a, a) }}\nfn new(a: Key): Ordering {{ first(a, a) }}")).await;
+    let now = ns(&mut cb, "main").await;
+    assert_eq!((&now["first"], &now["caller"], &now["new"]), (&want["first"], &want["caller"], &want["caller"]));
+}
+
+#[tokio::test]
+async fn code_that_only_shows_a_value_keeps_the_impl_it_was_checked_with() {
+    let mut cb = codebase(&[KEY, CODE]).await;
+    let before = ns(&mut cb, "main").await;
+    saved(&mut cb, "main", "impl Show<Key> { fn show(k: Key): Text { k.name } }").await;
+    assert_eq!(before["other"], ns(&mut cb, "main").await["other"]);
+}
+
+#[tokio::test]
+async fn a_type_that_holds_the_one_with_an_impl_needs_its_own() {
+    let held = "type Holder = { key: Key, more: List<Int> }
+fn held(a: Holder): Int { Hash.hash(a) }
+fn generic<a: Order>(x: a): Ordering { Order.compare(x, x) }
+fn inside(a: Holder): Ordering { generic(Some(a)) }";
+    let mut cb = codebase(&[KEY, held]).await;
+    let before = ns(&mut cb, "main").await;
+    let r = saved(&mut cb, "main", ORDER).await;
+    let todos: Vec<_> = r.todos.iter().map(|t| (t.name.as_str(), t.error.contains("Order"))).collect();
+    assert_eq!(todos, [("inside", true)]);
+    assert_eq!(before["held"], ns(&mut cb, "main").await["held"]);
+    // With an impl for the type itself there is one again.
+    let r = saved(&mut cb, "main", "impl Order<Holder> { fn compare(a: Holder, b: Holder): Ordering { Order.compare(a.key, b.key) } }").await;
+    assert!(r.todos.is_empty());
+    assert_ne!(before["inside"], ns(&mut cb, "main").await["inside"]);
+}
+
+#[tokio::test]
+async fn a_merge_brings_code_and_impl_together() {
+    let mut want = codebase(&[KEY, ORDER, CODE]).await;
+    let want = ns(&mut want, "main").await;
+
+    for (here, there) in [(CODE, ORDER), (ORDER, CODE)] {
+        let mut cb = codebase(&[KEY]).await;
+        cb.fork("main", "x").await.unwrap();
+        saved(&mut cb, "main", here).await;
+        saved(&mut cb, "x", there).await;
+        let r = cb.merge("x", "main", "agent:a").await.unwrap();
+        assert!(r.todos.is_empty());
+        assert_eq!(ns(&mut cb, "main").await, want);
+        replays(&mut cb, "main").await;
+    }
+}
+
+#[tokio::test]
+async fn code_that_meets_no_impl_any_more_goes_back_to_the_built_in_one() {
+    let mut want = codebase(&[KEY, CODE]).await;
+    let want = ns(&mut want, "main").await;
+
+    // The impl is deleted where nothing used it, on one side or the other.
+    for (deleted_on, code_on) in [("x", "main"), ("main", "x")] {
+        let mut cb = codebase(&[KEY, ORDER]).await;
+        cb.fork("main", "x").await.unwrap();
+        delete(&mut cb, deleted_on, "Order.Key").await;
+        saved(&mut cb, code_on, CODE).await;
+        cb.merge("x", "main", "agent:a").await.unwrap();
+        assert_eq!(ns(&mut cb, "main").await, want, "deleted on {deleted_on}");
+        replays(&mut cb, "main").await;
+    }
+}
+
+#[tokio::test]
+async fn an_impl_for_some_uses_of_a_type_is_not_for_code_about_all_of_them() {
+    let two = "type Two<a, b> = { l: a, r: b }
+impl Order<Two<Text, Int>> { fn compare(x: Two<Text, Int>, y: Two<Text, Int>): Ordering { Order.compare(y.l, x.l) } }";
+    let mut cb = codebase(&[two]).await;
+    let e = edit(&mut cb, "main", "fn first<a: Order>(x: a, y: a): Ordering { Order.compare(Two { l: x, r: 1 }, Two { l: y, r: 1 }) }").await.unwrap_err();
+    for part in ["S0324", "cannot tell which `Order` impl", "`Two<a, Int>` may be `Two<Text, Int>`, which has an impl of its own"] {
+        assert!(e.contains(part), "wants {part}\ngot {e}");
+    }
+    for fine in [
+        "fn texts(x: Text): Ordering { Order.compare(Two { l: x, r: 1 }, Two { l: x, r: 2 }) }",
+        "fn ints(x: Int): Ordering { Order.compare(Two { l: x, r: 1 }, Two { l: x, r: 2 }) }",
+        "fn never<a: Order>(x: a): Ordering { Order.compare(Two { l: x, r: \"\" }, Two { l: x, r: \"\" }) }",
+        "fn passed<a>(x: a, using_: fn(Two<a, Int>, Two<a, Int>) -> Ordering): Ordering { using_(Two { l: x, r: 1 }, Two { l: x, r: 1 }) }",
+    ] {
+        saved(&mut cb, "main", fine).await;
+    }
+
+    // Code about all of them that was there before stays on the version it had, as a to-do.
+    let mut cb =
+        codebase(&["type Two<a, b> = { l: a, r: b }", "fn first<a: Order>(x: a): Ordering { Order.compare(Two { l: x, r: 1 }, Two { l: x, r: 1 }) }"]).await;
+    let r = saved(&mut cb, "main", two.split_once('\n').unwrap().1).await;
+    let todos: Vec<_> = r.todos.iter().map(|t| (t.name.as_str(), t.error.contains("cannot tell which"))).collect();
+    assert_eq!(todos, [("first", true)]);
+}
+
+#[tokio::test]
+async fn using_an_impl_for_one_call_is_not_for_an_opaque_type_that_is_made_with_it() {
+    let bag = "opaque type Bag<k> = { items: List<k> } for bags.none, bags.with, bags.has, bags.count
+fn bags.none<k>(): Bag<k> { Bag { items: [] } }
+fn bags.with<k: Order>(b: Bag<k>, x: k): Bag<k> { Bag { items: List.sort(List.append(b.items, x)) } }
+fn bags.has<k: Eq>(b: Bag<k>, x: k): Bool { List.contains(b.items, x) }
+fn bags.count<k>(b: Bag<k>): Int { List.length(b.items) }
+type Drawer<k> = { label: Text, bags: List<Bag<k>> }
+fn drawers.fill<k: Order>(d: Drawer<k>, _x: k): Drawer<k> { d }
+fn drawers.each<k: Order>(x: k, f: fn(Bag<k>) -> Bag<k>): Int { bags.count(f(bags.with(bags.none(), x))) }
+fn larger<k: Order>(a: k, b: k): k { match Order.compare(a, b) { Less => b, _ => a } }
+fn counted<k: Order>(x: k): Bag<Int> { bags.with(bags.none(), List.length([x])) }
+fn labelled<k: Show>(b: Bag<k>, x: k): Text { Int.toText(bags.count(b)) ++ Show.show(x) }
+impl downward: Order<Key> { fn compare(a: Key, b: Key): Ordering { Order.compare(b.n, a.n) } }
+impl byName: Eq<Key> { fn eq(a: Key, b: Key): Bool { a.name == b.name } }
+impl brief: Show<Key> { fn show(k: Key): Text { k.name } }";
+    let mut cb = codebase(&[KEY, bag]).await;
+    for (src, tr) in [
+        ("fn f(b: Bag<Key>, k: Key): Bag<Key> { bags.with(b, k, using downward) }", "Order"),
+        ("fn f(b: Bag<Key>, k: Key): Bool { bags.has(b, k, using byName) }", "Eq"),
+        ("fn f(d: Drawer<Key>, k: Key): Drawer<Key> { drawers.fill(d, k, using downward) }", "Order"),
+        ("fn f(k: Key): Int { drawers.each(k, fn(b) => b, using downward) }", "Order"),
+    ] {
+        let e = edit(&mut cb, "main", src).await.unwrap_err();
+        for part in ["S0325".to_string(), format!("needs the `{tr}` that every `Bag` is made with"), "wrap it in a type that has another".into()] {
+            assert!(e.contains(&part), "{src}\nwants {part}\ngot {e}");
+        }
+    }
+    for fine in [
+        "fn a(x: Key, y: Key): Key { larger(x, y, using downward) }",
+        "fn b(x: Key): Bag<Int> { counted(x, using downward) }",
+        "fn c(b: Bag<Key>, x: Key): Text { labelled(b, x, using brief) }",
+        "fn d(xs: List<Key>): List<Key> { List.sort(xs, using downward) }",
+    ] {
+        saved(&mut cb, "main", fine).await;
+    }
+}

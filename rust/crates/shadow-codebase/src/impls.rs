@@ -1,0 +1,167 @@
+//! One `Order` per type. Where code needs a type's `Eq`, `Order` or `Hash`, the checker takes the
+//! type's own impl if it has one, and makes one from the type's structure if not. All code has
+//! to come to the same one: a `std.Map` that is filled in one order can't be read in another. So
+//! once a type gets an impl of its own (or loses it), the code that used the other one is checked
+//! again and follows, as the callers of anything that moves do. It makes no difference whether an
+//! edit, another branch or a library brings the impl, or the code.
+
+use crate::changes::Move;
+use crate::env::impl_key;
+use crate::index::Kind;
+use crate::names::Came;
+use crate::{CbResult, Codebase, NsMap};
+use indexmap::IndexSet;
+use shadow_core::ast::{ExprKind, TermDef, Type};
+use shadow_lang::core::{is_builtin_typedef, walk_expr, walk_type};
+use shadow_lang::typecheck::has_to_agree;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// The impls of types that all code has to agree on, by what each is for (`trait|head`).
+pub(crate) type OwnImpls = HashMap<String, String>;
+
+/// The types that hold one of some others, or are one, as far as this was asked.
+struct Holders<'a> {
+    cb: &'a Codebase,
+    heads: HashSet<&'a str>,
+    known: HashMap<String, bool>,
+}
+
+impl Holders<'_> {
+    /// Is one of the heads anywhere in the structure of the type `h`?
+    fn has(&mut self, h: &str) -> bool {
+        if self.heads.contains(h) {
+            return true;
+        }
+        if let Some(known) = self.known.get(h) {
+            return *known;
+        }
+        self.known.insert(h.to_string(), false);
+        let inside = self.cb.info(h).is_some_and(|i| i.deps.iter().any(|x| self.has(x)));
+        self.known.insert(h.to_string(), inside);
+        inside
+    }
+}
+
+impl Codebase {
+    /// What `h` is an impl for, if all code has to agree on it.
+    fn agreed(&self, h: &str) -> Option<String> {
+        let d = self.term(h).filter(|d| d.impl_.as_ref().is_some_and(|im| has_to_agree(&im.trait_)))?;
+        impl_key(&d)
+    }
+
+    /// The impls all code has to agree on among the definitions of `ns` that are loaded.
+    pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
+        ns.values().filter(|h| self.kind_of(h) == Some(Kind::Impl)).filter_map(|h| Some((self.agreed(h)?, h.clone()))).collect()
+    }
+
+    fn holders<'a>(&'a self, keys: impl Iterator<Item = &'a String>) -> Holders<'a> {
+        Holders { cb: self, heads: keys.filter_map(|k| Some(k.split_once('|')?.1)).collect(), known: HashMap::new() }
+    }
+
+    /// Does this code use the built-in impl of one of `keys`, for the type or for one that holds it?
+    fn on_built_in(&self, d: &TermDef, keys: &HashSet<&String>) -> bool {
+        let mut hit = false;
+        walk_expr(&d.body, &mut |e| {
+            if let ExprKind::Derive { trait_, ty, .. } = &e.k
+                && !hit
+            {
+                let own = keys.iter().copied().filter(|k| k.split_once('|').is_some_and(|(t, _)| t == trait_));
+                let mut holders = self.holders(own);
+                walk_type(ty, &mut |t| hit = hit || matches!(t, Type::Named { h, .. } if holders.has(h)));
+            }
+        });
+        hit
+    }
+
+    /// A definition of `ns` that uses the `Eq`, `Order` or `Hash` of one of `types`, and not the one
+    /// that `exports` (a library's definitions) would give it: its name, the trait and the type. What
+    /// `ns` pins is left out, and all of `ns` has to be loaded.
+    pub fn on_other_impl<'a>(&self, ns: &NsMap, types: &HashSet<&str>, exports: impl Iterator<Item = &'a String>) -> Option<(String, String, String)> {
+        let of_types = |k: &str| k.split_once('|').is_some_and(|(_, h)| types.contains(h));
+        let theirs: OwnImpls = exports.filter_map(|h| Some((self.agreed(h)?, h.clone()))).filter(|(k, _)| of_types(k)).collect();
+        ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
+            let d = self.term(h)?;
+            let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
+            let stray = written.filter(|(k, x)| of_types(k) && theirs.get(k) != Some(x)).map(|(k, _)| k).next();
+            let key = stray.or_else(|| theirs.keys().find(|k| self.on_built_in(&d, &HashSet::from([*k]))).cloned())?;
+            let (trait_, ty) = key.split_once('|')?;
+            Some((n.clone(), trait_.to_string(), ty.to_string()))
+        })
+    }
+
+    /// The terms of `terms` (name, hash) that have to be checked again now that a type has another
+    /// impl than before, or has one, or has none any more. `came` says which of them were
+    /// written elsewhere, so may use an impl that `ns` never had.
+    pub(crate) async fn on_other_impls<'a>(
+        &mut self,
+        terms: &[(&'a String, &'a String)],
+        before: &OwnImpls,
+        now: &OwnImpls,
+        came: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> CbResult<IndexSet<String>> {
+        let new: HashSet<&String> = now.keys().filter(|k| !before.contains_key(*k)).collect();
+        let all: HashSet<&String> = now.keys().collect();
+        let old: HashSet<&String> = before.iter().filter(|(k, h)| now.get(*k) != Some(h)).map(|(_, h)| h).collect();
+        let terms: Vec<(&String, &String)> = terms.iter().copied().filter(|(n, _)| !new.is_empty() || !old.is_empty() || came(n)).collect();
+        // Which of the definitions that code from elsewhere uses are impls: some may have no name here.
+        let used = terms.iter().filter(|(n, _)| came(n)).filter_map(|(_, h)| self.info(h)).flat_map(|i| i.deps.clone());
+        let unread: IndexSet<String> = used.filter(|x| self.term(x).is_none() && self.kind_of(x).is_none_or(|k| k == Kind::Impl)).collect();
+        self.load_shallow(unread).await?;
+        let near: Vec<(&String, &String)> = {
+            let (mut of_new, mut of_all) = (self.holders(new.iter().copied()), self.holders(all.iter().copied()));
+            let mut near = |n: &str, h: &str| {
+                let holders = if came(n) { &mut of_all } else { &mut of_new };
+                self.info(h).is_some_and(|i| {
+                    i.deps.iter().any(|x| old.contains(x) || self.is_type_hash(x) && holders.has(x) || came(n) && self.kind_of(x) == Some(Kind::Impl))
+                })
+            };
+            terms.into_iter().filter(|(n, h)| near(n, h)).collect()
+        };
+        self.load_shallow(near.iter().map(|(_, h)| h)).await?;
+        let apart = |n: &str, h: &str| {
+            let stray = |x: &String| old.contains(x) || came(n) && self.agreed(x).is_some_and(|k| now.get(&k) != Some(x));
+            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.term(h).is_some_and(|d| self.on_built_in(&d, if came(n) { &all } else { &new }))
+        };
+        Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
+    }
+
+    /// Whether a change that leaves everything else as it is (see `settled` in changes.rs) may
+    /// still leave code on another impl than the rest: it brings an impl or takes one away, or
+    /// it brings code that was checked where a type had another one than here.
+    pub(crate) async fn moves_impls(&mut self, ns: &NsMap, applied: &[&Move], came: &Came) -> CbResult<bool> {
+        let moved = applied.iter().filter_map(|m| match m {
+            Move::Add { hash, .. } | Move::Delete { hash, .. } => Some(hash),
+            Move::Move { .. } | Move::Rename { .. } | Move::Open { .. } | Move::Close { .. } => None,
+        });
+        let gone = came.uses.iter().filter(|(_, n)| !ns.contains_key(*n)).map(|(h, _)| h);
+        let impls: Vec<&String> = moved.chain(gone).collect();
+        self.load_shallow(&impls).await?;
+        if impls.iter().any(|h| self.agreed(h).is_some()) {
+            return Ok(true);
+        }
+        let code: Vec<Arc<TermDef>> = came.defs.iter().filter_map(|n| self.term(ns.get(n)?)).collect();
+        if !code.iter().any(|d| needs_built_in(d)) {
+            return Ok(false);
+        }
+        if !self.load_partial(ns, &[]).await? {
+            self.load_ns(ns).await?;
+        }
+        let own = self.own_impls(ns);
+        let keys: HashSet<&String> = own.keys().collect();
+        Ok(code.iter().any(|d| self.on_built_in(d, &keys)))
+    }
+}
+
+/// Does this code use the built-in impl of a type that could have its own?
+fn needs_built_in(d: &TermDef) -> bool {
+    let mut hit = false;
+    walk_expr(&d.body, &mut |e| {
+        if let ExprKind::Derive { trait_, ty, .. } = &e.k
+            && has_to_agree(trait_)
+        {
+            walk_type(ty, &mut |t| hit |= matches!(t, Type::Named { h, .. } if !is_builtin_typedef(h)));
+        }
+    });
+    hit
+}

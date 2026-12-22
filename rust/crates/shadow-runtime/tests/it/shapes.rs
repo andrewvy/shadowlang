@@ -57,6 +57,26 @@ fn recipes(): List<Bool> { [same(Derived.of(work, 1), Derived.of(work, 1)), same
 }
 
 #[test]
+fn constructors_operations_and_trait_methods_are_equal_to_themselves() {
+    check(
+        r#"
+type Msg = Typed(Text) | Sent(Text)
+effect Ask { fn ask(): Int  fn tell(n: Int): Unit }
+fn ctor(n: Int): fn(Text) -> Msg { if n < 3 { Typed } else { Sent } }
+fn op(_n: Int): fn() -> Int / {Ask} { Ask.ask }
+fn method(_n: Int): fn(Int) -> Text { Show.show }
+fn plain(_n: Int): fn(Text) -> Int { Text.length }
+fn named(_n: Int): fn(Int) -> Text { method(0) }
+
+fn ctors(): List<Bool> { [ctor(1) == ctor(2), ctor(1) == ctor(3)] }
+fn others(): List<Bool> { [op(1) == op(2), method(1) == method(2), plain(1) == plain(2), named(1) == method(1)] }
+fn within(): List<Bool> { [[Some(ctor(1))] == [Some(ctor(2))], [Some(ctor(1))] == [Some(ctor(3))]] }
+"#,
+        &[("ctors", "[true, false]"), ("others", "[true, true, true, true]"), ("within", "[true, false]")],
+    );
+}
+
+#[test]
 fn a_record_literal_runs_its_fields_as_they_are_written() {
     check(
         r#"

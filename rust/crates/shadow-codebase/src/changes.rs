@@ -916,6 +916,8 @@ impl Codebase {
     pub(crate) async fn apply_changes(&mut self, mut ns: NsMap, order: &[String], g: &Graph, moved: &Moved) -> CbResult<(NsMap, Vec<Todo>)> {
         let holder: HashMap<&str, &str> = moved.held.iter().map(|h| (h.name.as_str(), h.candidates[0].change.as_str())).collect();
         let lists = g.lists(&moved.by);
+        // Read together what is read for each change.
+        self.load_shallow(order.iter().flat_map(|id| &g.nodes[id].moves).filter_map(Move::new_hash)).await?;
         let mut todos = Vec::new();
         for id in order {
             let c = g.nodes[id].clone();
@@ -950,7 +952,7 @@ impl Codebase {
                 uses: names_in(&c.moves, &uses),
                 written: c.written.clone(),
             };
-            if settled(&before, &ns, &applied, &came) {
+            if settled(&before, &ns, &applied, &came) && !self.moves_impls(&ns, &applied, &came).await? {
                 continue;
             }
             let renames = applied.iter().filter_map(|m| match m {

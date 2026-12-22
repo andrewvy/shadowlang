@@ -1431,16 +1431,15 @@ impl<'a> Equality<'a, '_> {
                     && self.all(caps(x).zip(caps(y)), json, d)?
             }
             (V::Clo(x), V::Clo(y)) => json || Arc::ptr_eq(x, y),
-            (V::Sd(x), V::Sd(y)) if json => {
+            (V::Sd(x), V::Sd(y)) => {
                 x.trait_ == y.trait_ && x.m == y.m && x.ty == y.ty && x.dicts.len() == y.dicts.len() && self.all(x.dicts.iter().zip(&y.dicts), json, d)?
             }
-            (V::Sd(x), V::Sd(y)) => Arc::ptr_eq(x, y),
-            (V::Op(x), V::Op(y)) => Arc::ptr_eq(x, y) || (json && x.eff == y.eff && x.op == y.op),
+            (V::Op(x), V::Op(y)) => x.eff == y.eff && x.op == y.op,
             (V::Origin(x), V::Origin(y)) => x.url == y.url && (!json || x.h == y.h),
             (V::Asset(x), V::Asset(y)) => x.meta.sha256 == y.meta.sha256 && (!json || (x.h == y.h && x.meta == y.meta)),
             (V::Derived(x), V::Derived(y)) => x.key == y.key,
             (V::Pixels(x), V::Pixels(y)) => Arc::ptr_eq(x, y) || (json && x.dimensions() == y.dimensions()),
-            (V::Mk(x), V::Mk(y)) => Arc::ptr_eq(x, y) || (json && x == y),
+            (V::Mk(x), V::Mk(y)) => x == y,
             (V::Resume(x), V::Resume(y)) if json => match (&x.s, &y.s) {
                 (Some(s), Some(t)) => self.pair(&x.v, &y.v, json, d)? && self.pair(s, t, json, d)?,
                 (None, None) => self.pair(&x.v, &y.v, json, d)?,

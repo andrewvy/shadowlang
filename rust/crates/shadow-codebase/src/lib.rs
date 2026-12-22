@@ -13,6 +13,7 @@ mod edit;
 mod env;
 pub mod fix;
 mod friends;
+mod impls;
 pub mod index;
 mod names;
 mod queries;

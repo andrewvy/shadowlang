@@ -364,8 +364,12 @@ pub(crate) fn impl_key(d: &TermDef) -> Option<String> {
     let im = d.impl_.as_ref().filter(|im| !im.named)?;
     let Type::Fn { ret, .. } = &d.sig else { return None };
     let Type::Named { args: Some(args), .. } = &**ret else { return None };
-    let head = args.first().and_then(head_key)?;
-    Some(format!("{}|{}", im.trait_, head))
+    key_for(&im.trait_, args.first()?)
+}
+
+/// The key of a canonical impl of `trait_` for `head`.
+pub(crate) fn key_for(trait_: &str, head: &Type) -> Option<String> {
+    Some(format!("{trait_}|{}", head_key(head)?))
 }
 
 /// [`impl_index`] over the namespace entries that may be impls (`ns_impls`, in namespace order).
@@ -529,6 +533,9 @@ impl TypeEnv for Env<'_> {
     }
     fn type_name(&self, h: &str) -> String {
         self.names.type_(h).unwrap_or_else(|| short_hash(h))
+    }
+    fn in_library(&self, h: &str) -> bool {
+        self.sealed.contains_key(h) || self.ns.iter().any(|(n, x)| x == h && self.cb.is_pinned(self.ns, n))
     }
     fn term_name(&self, e: &Expr) -> Option<String> {
         match &e.k {
