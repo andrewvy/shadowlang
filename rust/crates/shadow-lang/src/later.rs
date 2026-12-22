@@ -168,7 +168,7 @@ pub fn past_layer(layer: &TermDef, step: &str, env: &dyn TypeEnv) -> Option<Stri
 }
 
 thread_local! {
-    static KNOWN: RefCell<HashMap<String, Known>> = RefCell::new(HashMap::new());
+    static KNOWN: RefCell<reach::Memo<Known>> = RefCell::default();
 }
 
 /// What every definition does that `code` reaches.

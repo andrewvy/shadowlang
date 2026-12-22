@@ -7,7 +7,7 @@
 //! again. The order of a file, or how code is split into edits, makes no difference.
 
 use crate::edit::{Hole, tarjan};
-use crate::env::{Env, EnvBase, Pend, Pending, PendingTables, impl_key};
+use crate::env::{Done, Env, EnvBase, Pend, Pending, PendingTables, impl_key};
 use crate::{Codebase, NsMap, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
@@ -38,6 +38,8 @@ pub(crate) struct Around<'a> {
 #[derive(Default)]
 pub(crate) struct Batch {
     pub pending: Pending,
+    /// Those that stay as they are, while the others are checked.
+    done: Done,
     pub reverted: Vec<Reverted>,
     /// The typed holes and lint findings of each edited definition that has checked.
     found: HashMap<String, (Vec<Hole>, Vec<Finding>)>,
@@ -153,6 +155,7 @@ impl Batch {
         if todo.is_empty() {
             return;
         }
+        self.done = Done::new(names.iter().filter(|n| !todo.contains(*n)).cloned().collect());
         let g = Graph::new(&self.pending, names);
         while !todo.is_empty() {
             for names in &g.components {
@@ -179,6 +182,7 @@ impl Batch {
     /// Check one definition, or ones that refer to each other.
     fn check_together(&mut self, cx: &Around, names: &[String], todo: &mut HashSet<String>) {
         let names: Vec<&String> = names.iter().filter(|n| self.pending.contains_key(*n)).collect();
+        self.done.reopen(&names);
         self.set_facts(cx, &names);
         let mut results: Vec<_> = names.iter().map(|n| self.check_one(cx, n)).collect();
         while self.learn(&names, &results) {
@@ -196,6 +200,7 @@ impl Batch {
                 return;
             }
         }
+        self.done.add(names.into_iter().filter(|n| !self.errors.contains_key(*n)));
     }
 
     /// Work out what each of these logs and returns, ahead of their checks: when they call each
@@ -238,7 +243,7 @@ impl Batch {
     }
 
     fn env<'b>(&'b self, cx: &'b Around) -> Env<'b> {
-        Env::with_base(cx.cb, cx.ns, &self.pending, cx.tables, cx.base)
+        Env::with_base(cx.cb, cx.ns, &self.pending, cx.tables, cx.base).with_done(&self.done)
     }
 
     /// Check one definition against the others as they are now.

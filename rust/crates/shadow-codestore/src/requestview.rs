@@ -2,9 +2,9 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
+//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number), what that one offers (`heads`) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. A revision says when and by whom, not which changes it offered (`heads`). `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{comments}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
@@ -41,7 +41,7 @@ use shadow_core::error::ShadowError;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between, json_size};
 use shadow_deploy::env::Environments;
-use shadow_deploy::requests::{self, Opening, Request};
+use shadow_deploy::requests::{self, Opening, Request, Revision};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -150,11 +150,17 @@ async fn held_json(cb: &Codebase, v: &requests::View) -> Value {
     json!(held)
 }
 
+/// Revisions as pages show them: who offered something new, and when. What each brought is a list
+/// of changes by id, which can be long and says nothing to a reader.
+fn plain(revisions: &[Revision]) -> Value {
+    json!(revisions.iter().map(|r| json!({ "at": r.at, "by": r.by })).collect::<Vec<_>>())
+}
+
 /// A request in a list: without what can be long and only its own page shows.
 fn listed(r: &Request) -> Value {
     let mut v = json!(r);
     v["revision"] = json!(r.revisions.len());
-    v["revisions"] = json!(r.revisions.last().into_iter().collect::<Vec<_>>());
+    v["revisions"] = plain(&r.revisions[r.revisions.len().saturating_sub(1)..]);
     v.as_object_mut().expect("a request is an object").remove("description");
     if let Some(m) = v.get_mut("merged").and_then(Value::as_object_mut) {
         m.remove("changes");
@@ -200,6 +206,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
                 (v.changes, v.held) = (vec![], vec![]);
                 let mut out = json!(v);
                 out["held"] = held;
+                out["request"]["revisions"] = plain(&v.request.revisions);
                 let mut out = outline_json(out, o, changes);
                 if let Some(m) = &v.request.merged {
                     out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);

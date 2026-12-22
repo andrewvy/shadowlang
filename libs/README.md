@@ -2,7 +2,8 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source. All are pure except assets (`Derive`), the providers of mail
+library's source, and [`published`](published) lists the ones whose source is their Hub project
+instead ("Libraries that live on the Hub", below). All are pure except assets (`Derive`), the providers of mail
 and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 `Clock`), accounts and token, the ones with tables of their own.
 
@@ -11,13 +12,14 @@ and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 | [`shadowlang/css`](css/css.shd) | | Styles as values: typed declarations (`css.padding([css.px(6), css.px(12)])`, `css.display(Flex)`), classes with hashed names (`css.style("btn", ..)` is `btn-3fa2c1`), states and media (`css.hover`, `css.child`, `css.narrow`), variants (`css.variant(btn, "primary", ..)`), tokens (`css.define`, `css.token`), and a checked stylesheet: a bad property, value or selector is left out and `css.problems(..)` says why |
 | [`shadowlang/ui`](ui/ui.shd) | css | Shadow Hub's design system: `ui.page`, `ui.topBar`, head bands and tabs (`ui.band`, `ui.crumbs`, `ui.tabs`), notices, empty states, badges, buttons, fields, dialogs, menus, messages, facts, item lists, tables that sort (`ui.grid`), pages, avatars, people, versions with word names (`amber-fjord`), who did it (`ui.principal`), terminal figures; a `ui.Theme`, its tokens as `ui.t.*`, and every class as `ui.styles.*` |
 | [`shadowlang/form`](form/form.shd) | ui | Forms as values: `form.over(row) \|> form.field(.minutes, "Minutes", [form.between(5, 480)])` draws the form, reads what was sent into the record, and draws it again with what is wrong next to each field. Fields are typed paths, and what a form doesn't ask for can't be sent |
+| [`shadowlang/records`](records/records.shd) | db, form, ui | Pages over any table: `records.over(items, "/items", "Stock", page) \|> records.column(.name, "Name") \|> records.edits(itemForm)` lists the rows, sorts, searches and pages through them, and adds, changes and removes them. `records.only` keeps each customer to their own rows, and someone who saves over another's change is told first |
 | [`shadowlang/access`](access/access.shd) | | Who may do what, as rules: `access.allow([See, Edit], "its editors", isEditor)`. A route asks with `access.find(rules(), me, Edit, Table.get(docs, id))?` (404 for what they may not see, 403 with the reason), a page with `access.can` |
 | [`shadowlang/highlight`](highlight/highlight.shd) | css | Shadowlang source split into pieces (keywords, text, comments, type names, labels, numbers) and shown marked: `highlight.source(text)` |
 | [`shadowlang/markdown`](markdown/markdown.shd) | css | Markdown to safe `Html` for text from strangers: `markdown.render(text)`. No raw HTML, links through Html's URL check, images shown as links |
 | [`shadowlang/assets`](assets/assets.shd) | | Images and stylesheets as recipes the runtime makes once and serves for good: `assets.cover(photo, 400, 300)`, `assets.contain(..)`, responsive `assets.picture(..)` and `assets.srcset(..)`, `assets.stylesheet([site, more])`, `assets.preloadFont(..)`, and `assets.warm` to make an upload's sizes when it is saved. The one library that performs an effect (`Derive`), so an app adds it with `shadow lib add shadowlang/assets --allow Derive` |
 | [`shadowlang/passkeys`](passkeys/passkeys.shd) | | Passkeys (WebAuthn Level 3): the options a browser is asked with, and the checks of what it answers. The app keeps the credentials and challenges |
 | [`shadowlang/parts`](parts/parts.shd) | | Between a plain page and a live view: a form, link or search with `live="parts"` changes the pieces of the page that its answer names, `parts.answer(req, "/todos", [parts.append("rows", row), parts.inside("count", n)])`, and works as a plain page without the script |
-| [`shadowlang/format`](format/format.shd) | | Values as people read them: `format.ago`, `format.count(3, "file", "files")`, `format.money`, `format.bytes`, dates with the month as a word |
+| `shadowlang/format` (on the Hub) | | Values as people read them: `format.ago`, `format.count(3, "file", "files")`, `format.money`, `format.bytes`, dates with the month as a word |
 | [`shadowlang/tzdata`](tzdata/tzdata.shd) | | The IANA time zones as `std.Zone` values: `tzdata.zone("Europe/Oslo")`, and `tzdata.names()` for a menu. Written by [`generate.py`](tzdata/generate.py) from an IANA release |
 | [`shadowlang/email`](email/email.shd) | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
 | [`shadowlang/resend`](resend/resend.shd), [`shadowlang/postmark`](postmark/postmark.shd) | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
@@ -40,13 +42,14 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 [`example/assistant.shd`](example/assistant.shd) asks a model,
 [`example/shop.shd`](example/shop.shd) takes a payment,
 [`example/members.shd`](example/members.shd) has people sign in,
-[`example/invites.shd`](example/invites.shd) hands out invitations and API keys, and
+[`example/invites.shd`](example/invites.shd) hands out invitations and API keys,
+[`example/stock.shd`](example/stock.shd) lists and edits a table, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them
 
 ```sh
-export SHADOW_REGISTRY=https://<your hub>/r/public
+export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public
 shadow lib add shadowlang/css
 shadow lib add shadowlang/ui
 ```
@@ -85,9 +88,29 @@ runs `shadow lib name shadowlang/<name>` before saving them.
 
 `libs/test.sh` builds each library in a fresh workspace in dependency order, saves its docs, runs its tests,
 publishes it to a throwaway registry, pins it in the next, and runs the example against them.
+
 The Hub's own tests run the same loop through a Hub: each library's code is a project under
 the `shadowlang` org, edited and tested through the Hub, published from that project to
 `/r/public`, pinned by the next library from there, and an app pins all four without signing in.
+
+### Libraries that live on the Hub
+
+A library listed in [`published`](published) has no folder here. Its source is its project on the
+Hub, where changes to it are made, reviewed as merge requests and released. That file names the
+release this repository tests against, by version and hash. `libs/test.sh` downloads it from
+the Hub's public registry, checks every definition with the build being tested, runs the tests
+that came with the release, and pins it in the apps. `SHADOW_LIBS_REGISTRY` names another
+registry; set to nothing (`SHADOW_LIBS_REGISTRY= libs/test.sh`), for working offline, it skips
+those libraries and the apps that need them.
+
+- **After a release**, put its version and hash in `published` (`shadow lib show
+  shadowlang/format --json` has both).
+- **When a change to the language breaks a published release**, release the library again first, in a
+  form that both the old and the new `shadow` accept, and move `published` to it. If no such form
+  exists, bring the folder back (`git log -- libs/format` finds it) and take the line out of `published`
+  until the new release is out.
+- **Move a library after the ones it pins**, so that one kept here never pins a different css or email
+  than the published ones do.
 
 ## Publishing a release on a Hub
 
