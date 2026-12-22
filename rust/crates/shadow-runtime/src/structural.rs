@@ -774,6 +774,10 @@ impl<'a> S<'a> {
             },
             (Type::List { a }, Value::List(xs)) => J::Array(xs.iter().map(|x| self.encode(x, a, depth + 1)).collect::<R<_>>()?),
             (Type::Option { a }, Value::Ctor(c)) if &*c.c == "Some" => self.encode(&c.a[0], a, depth + 1)?,
+            (Type::Named { .. }, Value::Ctor(c)) if let Some(a) = patched(t) => match c.a.first() {
+                Some(x) => self.encode(x, a, depth + 1)?,
+                None => J::Null,
+            },
             // Markup and bytes are written as they are, and so is anything without parts.
             (Type::Named { h, args }, _) if h != "Html" && h != "Bytes" => {
                 let sh = match self.way(t, h, args)? {
@@ -785,7 +789,10 @@ impl<'a> S<'a> {
                         let mut m = serde_json::Map::new();
                         for (n, x) in f.iter() {
                             let Some((_, t)) = rec.iter().find(|(r, _)| r == n) else { return fail("runtime", format!("no field {n}")) };
-                            m.insert(n.clone(), self.encode(x, t, depth + 1)?);
+                            // A change that isn't there is a field that isn't there.
+                            if patched(t).is_none() || !x.is_ctor("Keep") {
+                                m.insert(n.clone(), self.encode(x, t, depth + 1)?);
+                            }
                         }
                         J::Object(m)
                     }
@@ -960,6 +967,10 @@ impl S<'_> {
                     _ => return expected("base64 text"),
                 }
             }
+            _ if let Some(a) = patched(t) => match self.decode(j, a, at)? {
+                Ok(v) => Value::ctor("Set", vec![v]),
+                Err(m) => return Ok(Err(m)),
+            },
             Type::Named { h, args } => {
                 let sh = match self.way(t, h, args)? {
                     Way::Shape(sh) => sh,
@@ -972,6 +983,7 @@ impl S<'_> {
                         let p = At::Field(&at, n);
                         let v = match o.get(n) {
                             None if matches!(x, Type::Option { .. }) => Value::none(),
+                            None if patched(x).is_some() => Value::ctor("Keep", vec![]),
                             None => return Ok(Err(p.says(&format!("missing (expected {})", type_word(x))))),
                             Some(fj) => match self.decode(fj, x, p)? {
                                 Ok(v) => v,
@@ -1017,6 +1029,14 @@ impl S<'_> {
             }
             other => return fail("runtime", format!("cannot decode a value of type {}", type_tag(other))),
         }))
+    }
+}
+
+/// What a `Patch<a>` may set, the language's own type for a field a request may leave out.
+fn patched(t: &Type) -> Option<&Type> {
+    match t {
+        Type::Named { h, args: Some(args) } if h == "Patch" => args.first(),
+        _ => None,
     }
 }
 
