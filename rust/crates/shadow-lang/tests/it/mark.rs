@@ -29,12 +29,24 @@ fn keywords_texts_and_names_are_marked() {
 }
 
 #[test]
+fn signal_and_asset_open_a_declaration_only_before_its_name() {
+    assert_eq!(marks("signal shop.paid: Int"), ["k:signal", "b:Int"]);
+    assert_eq!(marks("asset logo = \"ui/logo.png\""), ["k:asset", "s:\"ui/logo.png\""]);
+    assert_eq!(marks("fn f(signal: Int): Int { signal + 1 }"), ["k:fn", "b:Int", "b:Int"]);
+}
+
+#[test]
 fn a_name_the_source_binds_is_not_the_definition_called_the_same() {
     // A parameter, a `let`, a pattern and a field label called `total`, and a field read.
     assert_eq!(marks("fn f(total: Int): Int { total + 1 }"), ["k:fn", "b:Int", "b:Int"]);
     assert_eq!(marks("fn f(): Int { let total = 1; total }"), ["k:fn", "b:Int", "k:let"]);
     assert_eq!(marks("fn f(o: Option<Int>): Int { match o { Some(total) => total, None => 0 } }"), ["k:fn", "b:Option", "b:Int", "b:Int", "k:match"]);
     assert_eq!(marks("fn f(c: Chat): Int { c.total }"), ["k:fn", "n:Chat", "b:Int"]);
+    // What a lambda's parameter is called, not the type it has.
+    assert_eq!(
+        marks("fn f(xs: List<hub.ui.Tab>): Int { List.map(xs, fn(seen: hub.ui.Tab) => hub.ui.tab(seen)) }"),
+        ["k:fn", "b:List", "n:hub.ui.Tab", "b:Int", "b:List.map", "k:fn", "n:hub.ui.Tab", "n:hub.ui.tab"]
+    );
     // Called as itself, it is.
     assert_eq!(marks("fn f(): Int { total(1) }"), ["k:fn", "b:Int", "n:total"]);
     // The longest name wins, and what follows it is a field.

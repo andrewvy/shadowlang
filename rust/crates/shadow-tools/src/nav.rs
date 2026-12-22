@@ -15,7 +15,7 @@ use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::core::{grant_covers, granted_effects, library_table, table_eff, tables, walk_expr};
+use shadow_lang::core::{grant_covers, granted_effects, library_table, signal_type, table_eff, tables, walk_expr};
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::suggest;
@@ -568,6 +568,9 @@ struct RouteRow {
 }
 
 fn type_summary(d: &TypeDef, names: &dyn Names, name: &str) -> String {
+    if let Some(t) = &d.signal {
+        return print_type(&signal_type(t), names, None, &[]);
+    }
     if let Some(r) = &d.record {
         return format!("{{ {} }}", r.iter().map(|(f, t)| format!("{f}: {}", print_type(t, names, Some(name), &[]))).collect::<Vec<_>>().join(", "));
     }

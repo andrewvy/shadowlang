@@ -11,10 +11,10 @@
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
     erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
-    parse_local_eff, plain_dict, plain_encode, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
+    parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::flows::{facts_in, may_store_flows, worth_storing};
-use crate::kept::{Kept, SECRET, carries, unkept};
+use crate::kept::{Kept, carries, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::regions;
@@ -1395,17 +1395,7 @@ impl<'e> Checker<'e> {
                     let gives = if let Some(Type::Fn { ret, .. }) = params.first().filter(|_| r.name == "Workflows.start") { Some(&**ret) } else { None };
                     for (whose, t, i) in [(whose, params.last(), params.len() - 1), ("a workflow's result", gives, 0)] {
                         let Some(bad) = t.and_then(|t| kept(t, Kept::Message)) else { continue };
-                        let (note, help) = match &bad[..] {
-                            SECRET => (
-                                "it is written down as it is, so whoever can read the data could read the secret",
-                                "keep what the secret is found by, such as its name for `Secrets.get`, or the text that `Seal.seal` gives",
-                            ),
-                            "markup" => (
-                                "it is written down and read back later, maybe by another server, and what an event in markup sends may be a function",
-                                "keep the data the markup is made from, and make the markup from it there",
-                            ),
-                            _ => ("it is written down and read back later, maybe by another server", "keep the data it is made from"),
-                        };
+                        let (note, help) = why_not_sent(&bad);
                         return Err(self.fail(
                             "S0406",
                             format!("{whose} must be plain data"),
@@ -2682,6 +2672,22 @@ impl<'e> Checker<'e> {
                     return Err(self.fail("S0405", format!("{} is not an asset", tick(&self.env.type_name(h))), DiagParts::default(), &[]));
                 };
                 Ok(Type::Named { h: "Asset".into(), args: Some(vec![Type::Named { h: a.kind, args: None }]) })
+            }
+            ExprKind::Signal { h } => {
+                let Some(t) = self.type_def(h)?.signal else {
+                    return Err(self.fail("S0405", format!("{} is not a signal", tick(&self.env.type_name(h))), DiagParts::default(), &[]));
+                };
+                // Its declaration was checked, but not what has become of the types it names.
+                if let Some(bad) = unkept(&t, Kept::Message, &|h| self.env.type_def(h)) {
+                    let (note, help) = why_not_sent(&bad);
+                    return Err(self.fail(
+                        "S0406",
+                        "a signal's value must be plain data",
+                        DiagParts::default().label(format!("what is sent with it holds {bad}")).note(note).help(vec![Help::msg(help)]),
+                        &[],
+                    ));
+                }
+                Ok(signal_type(&t))
             }
             ExprKind::Op { eff, op } => {
                 // `Fail.fail` as a function value: its parameters, its result, and the effect itself with fresh type arguments.

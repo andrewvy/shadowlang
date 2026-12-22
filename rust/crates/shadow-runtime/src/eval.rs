@@ -25,7 +25,8 @@ use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, Ty
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
 use shadow_lang::core::{
-    DerivedDict, FieldTypes, builtin_typedef, effect_of_op, erase_effect_args, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op, table_core,
+    DerivedDict, FieldTypes, builtin_typedef, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op,
+    table_core, walk_expr,
 };
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
@@ -69,6 +70,39 @@ pub trait Defs: Send + Sync {
     fn shape_tags(&self, _t: &shadow_core::ast::Type) -> Vec<String> {
         vec![]
     }
+}
+
+/// Give `see` each definition that `entries` reach through the code they name, once: functions,
+/// tables and what a table's migrations call. Not types.
+pub fn each_reached<'a>(
+    defs: &dyn Defs,
+    entries: impl IntoIterator<Item = &'a str>,
+    see: &mut dyn FnMut(&str, &Def) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut todo: Vec<String> = entries.into_iter().map(str::to_string).collect();
+    while let Some(h) = todo.pop() {
+        if seen.contains(&h) {
+            continue;
+        }
+        let d = defs.get(&h)?;
+        see(&h, &d)?;
+        if !matches!(&*d, Def::Type(_)) {
+            todo.extend(direct_deps(&d).0);
+        }
+        // Members of the same component, referred to by index.
+        if let Some((comp, _)) = h.rsplit_once('.')
+            && let Some(t) = d.as_term()
+        {
+            walk_expr(&t.body, &mut |e| {
+                if let ExprKind::CRef { i, .. } = &e.k {
+                    todo.push(format!("{comp}.{i}"));
+                }
+            });
+        }
+        seen.insert(h);
+    }
+    Ok(())
 }
 
 /// The environment's effect handler: every granted effect call goes through it.
@@ -1077,9 +1111,6 @@ impl Runtime {
         }
         if name.starts_with("Durable.") {
             return self.durable(name, args);
-        }
-        if name == "Signal.called" {
-            return crate::durable::signal_called(&args);
         }
         if is_effect_op(name) {
             return self.perform(name, args);
@@ -2348,6 +2379,10 @@ impl Runtime {
                     _ => fail("runtime", format!("{} is not an asset", short_hash(h))),
                 }
             }
+            ExprKind::Signal { h } => match &*self.defs.get(h)? {
+                Def::Type(TypeDef { name, signal: Some(_), .. }) => Ok(crate::durable::signal_value(name, h)),
+                _ => fail("runtime", format!("{} is not a signal", short_hash(h))),
+            },
             ExprKind::Resume { v, s } => {
                 let v = self.eval(v, env, fr)?;
                 let s = match s {
@@ -2392,8 +2427,8 @@ impl Runtime {
 
 /// Whether evaluating this node is an operation of the canonical bytecode, and so takes a step
 /// of fuel. Operands are free: literals, locals, references without dictionaries, builtins and
-/// operations named as values, a dictionary of the running definition, origins, and `let` (it only
-/// names a value). Every other node is one operation.
+/// operations named as values, a dictionary of the running definition, origins, assets, signals, and
+/// `let` (it only names a value). Every other node is one operation.
 pub(crate) fn costs_fuel(k: &ExprKind) -> bool {
     !matches!(
         k,
@@ -2407,6 +2442,7 @@ pub(crate) fn costs_fuel(k: &ExprKind) -> bool {
             | ExprKind::Dict { .. }
             | ExprKind::Origin { .. }
             | ExprKind::Asset { .. }
+            | ExprKind::Signal { .. }
             | ExprKind::Let { .. }
             | ExprKind::Ctor { as_fn: true, .. }
     )

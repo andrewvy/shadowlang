@@ -13,7 +13,7 @@ use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, rt_error};
 use shadow_runtime::value::{Value, text_cmp, to_json};
 use shadow_store::ObjectStore;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -106,6 +106,9 @@ impl Uploads {
 pub struct LiveHandler {
     pub store: Arc<dyn ObjectStore>,
     pub env: String,
+    defs: Arc<dyn Defs>,
+    /// The signals that each workflow started here can wait for, by its hash.
+    signals: Mutex<HashMap<String, BTreeSet<String>>>,
     /// Where typed tables live: a SQL database (shadow-db).
     pub sql: Option<Arc<SqlTables>>,
     pub events: Arc<EventHub>,
@@ -146,11 +149,13 @@ fn store_err(e: impl std::fmt::Display) -> Error {
 }
 
 impl LiveHandler {
-    pub fn new(store: Arc<dyn ObjectStore>, env: &str, _defs: Arc<dyn Defs>, events: Arc<EventHub>, uploads: Arc<Uploads>, log: Log) -> LiveHandler {
+    pub fn new(store: Arc<dyn ObjectStore>, env: &str, defs: Arc<dyn Defs>, events: Arc<EventHub>, uploads: Arc<Uploads>, log: Log) -> LiveHandler {
         LiveHandler {
             sql: None,
             store,
             env: env.to_string(),
+            defs,
+            signals: Default::default(),
             events,
             uploads,
             log,
@@ -659,17 +664,26 @@ impl EffectHandler for LiveHandler {
                 }
                 let now = now_ms();
                 let id = format!("wf_{now}_{}", rand36());
-                let start = FlowStart { f: h, arg, started: now };
+                let known = self.signals.lock().unwrap().get(&h).cloned();
+                let signals = match known {
+                    Some(s) => s,
+                    None => {
+                        let s = shadow_runtime::durable::signals_of(self.defs.as_ref(), &h)?;
+                        self.signals.lock().unwrap().insert(h.clone(), s.clone());
+                        s
+                    }
+                };
+                let start = FlowStart { f: h, arg, started: now, signals };
                 let (store, env, id2) = (self.store.clone(), self.env.clone(), id.clone());
                 co_await(async move { start_flow(store.as_ref(), &env, &id2, &start).await }).map_err(store_err)?;
                 Ok(Value::text(id))
             }
             "Workflows.signal" => {
-                use shadow_runtime::background::{run_id_ok, send_flow_signal};
+                use shadow_runtime::background::{Sent, run_id_ok, send_flow_signal};
+                use shadow_runtime::durable::{signal_id, signal_parts};
                 let id = text(0);
-                let name = match args.get(1) {
-                    Some(Value::Ctor(c)) if &*c.c == "Signal" => c.a.first().and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    _ => return Err(rt_error("runtime", "Workflows.signal takes a signal (made by Signal.called)")),
+                let Some(signal) = args.get(1).and_then(signal_id).map(str::to_string) else {
+                    return Err(rt_error("runtime", "Workflows.signal takes a signal"));
                 };
                 if !run_id_ok(&id) {
                     return Ok(Value::Bool(false));
@@ -678,9 +692,16 @@ impl EffectHandler for LiveHandler {
                 if v.to_string().len() > shadow_runtime::background::MAX_JOB_ARG {
                     return Err(rt_error("runtime", "a signal's value is larger than 256 KiB as JSON; keep the data in a table and send its key"));
                 }
-                let (store, env) = (self.store.clone(), self.env.clone());
-                let sent = co_await(async move { send_flow_signal(store.as_ref(), &env, &id, &name, &v, now_ms()).await }).map_err(store_err)?;
-                Ok(Value::Bool(sent))
+                let (store, env, id2, signal2) = (self.store.clone(), self.env.clone(), id.clone(), signal.clone());
+                let sent = co_await(async move { send_flow_signal(store.as_ref(), &env, &id2, &signal2, &v, now_ms()).await }).map_err(store_err)?;
+                if sent == Sent::NotForIt {
+                    let (name, _) = signal_parts(&signal);
+                    (self.log)(&format!(
+                        "{}: workflow {id} can't take the signal {name}: in the code it started on, {name} isn't there or carries another type",
+                        self.env
+                    ));
+                }
+                Ok(Value::Bool(sent == Sent::Yes))
             }
             _ => Err(rt_error("runtime", format!("no live handler for {op}"))),
         }

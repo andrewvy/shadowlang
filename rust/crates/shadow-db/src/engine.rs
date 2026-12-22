@@ -50,12 +50,11 @@ use crate::kept::{Fields, Left, either, lost, set_part, unchanged, untouched};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
-use shadow_core::ast::{Def, ExprKind, TableDef, Type};
+use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, walk_expr};
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, rt_error, rt_error_with};
+use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, each_reached, rt_error, rt_error_with};
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
@@ -318,36 +317,12 @@ pub fn iso_now() -> String {
 /// Tables reachable from these entry points, by name, each with every definition found.
 pub fn tables_in<'a>(defs: &dyn Defs, entries: impl IntoIterator<Item = &'a String>) -> Result<BTreeMap<String, Vec<(String, TableDef)>>, Error> {
     let mut out: BTreeMap<String, Vec<(String, TableDef)>> = BTreeMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut todo: Vec<String> = entries.into_iter().cloned().collect();
-    while let Some(h) = todo.pop() {
-        if !seen.insert(h.clone()) {
-            continue;
+    each_reached(defs, entries.into_iter().map(String::as_str), &mut |h, d| {
+        if let Def::Table(t) = d {
+            out.entry(t.name.clone()).or_default().push((h.to_string(), t.clone()));
         }
-        let d = defs.get(&h)?;
-        match &*d {
-            Def::Type(_) => continue,
-            Def::Table(t) => {
-                let list = out.entry(t.name.clone()).or_default();
-                if !list.iter().any(|(x, _)| *x == h) {
-                    list.push((h.clone(), t.clone()));
-                }
-            }
-            _ => {}
-        }
-        todo.extend(direct_deps(&d).0);
-        // Members of the same component, referred to by index.
-        if let Some(i) = h.rfind('.')
-            && let Def::Fn(t) | Def::Test(t) = &*d
-        {
-            let comp = &h[..i];
-            walk_expr(&t.body, &mut |e| {
-                if let ExprKind::CRef { i, .. } = &e.k {
-                    todo.push(format!("{comp}.{i}"));
-                }
-            });
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 

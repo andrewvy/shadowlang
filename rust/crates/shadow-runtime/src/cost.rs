@@ -414,7 +414,7 @@ mod tests {
         Request.method Request.path Request.body Request.clientIp Request.id Request.withTimeout Request.withAuth
         Response.status Response.body Response.isOk Response.file Response.events Response.namedEvents
         Response.socket Response.binarySocket Response.socketWith Response.binarySocketWith
-        Auth.bearer Secrets.deriveHmac Layer.requestId Layer.securityHeaders Signal.called
+        Auth.bearer Secrets.deriveHmac Layer.requestId Layer.securityHeaders
         Field.get Field.set Field.update Field.path Table.ref
         Asset.url Asset.size Asset.mediaType Asset.sha256 Asset.width Asset.height Asset.fromFile
         Derived.key Derived.url Image.width Image.height";

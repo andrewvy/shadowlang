@@ -393,6 +393,9 @@ pub enum ExprKind {
     /// An asset declaration (a type hash), as a value of type Asset<kind>.
     #[serde(rename = "asset")]
     Asset { h: String },
+    /// A signal declaration (a type hash), as a value of type Signal<a>.
+    #[serde(rename = "signal")]
+    Signal { h: String },
     #[serde(rename = "handle")]
     Handle {
         eff: String,
@@ -507,6 +510,9 @@ pub struct TypeDef {
     /// `asset logo = "ui/logo.png"`: the file's bytes are in the code store by sha256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<AssetMeta>,
+    /// `signal approved: Bool`: what is sent with the signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<Type>,
 }
 
 /// What a source asset is: its bytes' sha256 (hex), its kind (Image, Css, Js, Font or File),

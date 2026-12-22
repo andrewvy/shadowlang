@@ -1538,7 +1538,7 @@ A function that shows whatever has a look says so with a bound, as in `fn box<t:
 | `<section live-src="/entries" live-events="/events" live-topic="guestbook">` | Reloads the section's content from `live-src` whenever the event stream at `live-events` sends an event on one of the topics (space separated). An element that is loading has `aria-busy`. |
 | `<div live-src="/entries/older" live-when="seen">` | Loads the section's content once, shortly before it scrolls into view: for the parts of a long page. What it holds until then (a link to the same content, say) is what a reader without the script keeps. |
 | `<div live-src="/steps" live-when="back">` | Loads the section's content again whenever the reader comes back to the window, unless they are typing in it: for what they changed elsewhere, such as in a terminal. |
-| `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark, and a list with a scrollbar of its own keeps it in view. |
+| `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark, and a list with a scrollbar of its own keeps it in view. In a list of links to other pages, the one you mark with `aria-current="page"` is in view as the page opens. |
 | `live-refresh="entries count"` | On a form: after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied, and the `dialog` or `popover` it is in closes. |
 | `live-show="new-token"` | On a form: after a 2xx answer, shows the element with this id (give it `hidden`) instead of loading the page again. Each element in it with `live-value="token"` holds the answer's `token`, as text. For what is shown once and belongs in no address, such as a new key. Works together with `live-refresh`. |
 | `<form live live-auto action="/done">` | Sends the form whenever one of its fields changes, such as a checkbox. If the server refuses, the field goes back to what it was and the form says why. |
@@ -1673,7 +1673,7 @@ A time of day always needs a time zone. When clocks move forward, a time that do
 A job runs once, start to finish. Some work has to wait in the middle: send a welcome mail, wait three days, then send a reminder unless the person has activated their account. A workflow is a function that can do that. It sleeps and waits for things to happen, and it keeps going through restarts and deploys:
 
 ```shadow
-fn onboarding.activated(): Signal<Bool> { Signal.called("activated") }
+signal onboarding.activated: Bool
 
 origin mail = "https://mail.example"
 
@@ -1687,7 +1687,7 @@ fn onboarding.mail(to: Text, text: Text): Unit / {Net<mail>, Secrets} {
 fn onboarding.run(id: Text): Unit / {Net<mail>, Secrets, Durable} {
   onboarding.mail(id, "Welcome!");
   Durable.sleep(3 * 24 * 3600 * 1000);
-  match Durable.wait(onboarding.activated(), 7 * 24 * 3600 * 1000) {
+  match Durable.wait(onboarding.activated, 7 * 24 * 3600 * 1000) {
     Some(true) => onboarding.mail(id, "Glad you're here"),
     _ => onboarding.mail(id, "Still want to try it?"),
   }
@@ -1698,12 +1698,13 @@ fn onboarding.start(id: Text, body: Text): Response / {Net<mail>, Secrets, Workf
 }
 
 fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
-  if Workflows.signal(run, onboarding.activated(), true) { Response.ok("thanks") } else { Response.notFound("no such run") }
+  if Workflows.signal(run, onboarding.activated, true) { Response.ok("thanks") } else { Response.notFound("no such run") }
 }
 ```
 
 - **Starting one.** `Workflows.start(f, x)` starts `f(x)` and returns the run's id. Like a job, `f` must be a top-level function of one argument, `x` and what `f` returns must be plain data, and the workflow's effects count as the caller's, so the environment must grant them. A new workspace's `dev` doesn't grant `Workflows` yet: `shadow env show dev` lists what it grants, and `shadow env set dev --grant` with that list plus `Workflows` adds it.
-- **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is a name with a type: `Signal.called("activated")` in a definition whose type says what it carries (`Signal<Bool>` here), so the sender and the waiter agree. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended.
+- **Sleeping and waiting.** `Durable.sleep(ms)` pauses the run. `Durable.wait(signal, ms)` waits until someone sends that signal to the run, and gives `Some(value)`, or `None` if `ms` passes first. A signal is declared with the type of what is sent with it (`signal onboarding.activated: Bool`), so the sender and the waiter agree. That type must be plain data, like the argument of a job. `Workflows.signal(run, signal, value)` sends one, and returns `false` if the run has ended or its code has no such signal.
+- **Changing what a signal carries.** A signal declared with another type is another signal, also under the same name, so a run that started before is never sent what its code doesn't expect. To reach those runs too, keep the old signal under another name: `shadow rename onboarding.activated onboarding.activatedV1`, declare the new one, and send whichever the run takes: `Workflows.signal(run, onboarding.activated, by) || Workflows.signal(run, onboarding.activatedV1, true)`.
 - **Only workflows have `Durable`.** No environment grants it, so a route or a job that sleeps is refused at promote.
 - **How it survives a restart.** The server records the result of every effect a run performs. To carry on after a sleep, a wait or a crash, it runs the function again from the start, and each effect that already happened answers from that record instead of happening again. Your code is pure between effects, so it takes the same path. There's nothing extra to write: no step names, no rules to remember. An effect that was cut off by a crash before it was recorded runs again, so `Http.send` carries an `Idempotency-Key` header that is the same when a call runs again: an API that honours it, as Stripe and most email services do, acts once.
 - **Secrets stay out of the record.** A key that a run makes (`Signing.newKey`) is recorded sealed with the server's master key, as `Seal.seal` would, so the server needs one: without it the run fails, and says so. What only opens a secret (`Secrets.get`, `Seal.open`, `declassify`) runs again each time, so a run that slept for a month sends the API key the environment has now.
@@ -2739,7 +2740,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Live and files | `Response.withCookie(r, name, value)`, `.withCookieFor(r, name, value, seconds)`, `.expireCookie(r, name)`, `.withCookieOpts(r, name, value, opts)` with a `CookieOptions { path, sameSite, httpOnly, maxAge }` record (`Cookie.defaults()` is `Path=/`, `SameSite=Lax`, `HttpOnly`, no `Max-Age`; `sameSite` is `Strict`, `Lax` or `None`; a `__Host-` cookie needs path `/`; Secure as for every cookie), `.file(sha, type)`, `.events(topics)`, `.namedEvents(topics)`, `.socket(topics, onMessage)`, `.binarySocket(topics, onMessage)`, `.socketWith(topics, onOpen, onMessage)`, `.binarySocketWith(topics, onOpen, onMessage)`; `Files.save(upload)` (effect `Db`), `Events.publish(topic, text)` (effect `Events`) |
 | Html | `Html.page(title, body)`, `Html.render(html)`, `Html.map(f, html)`, `Html.static(html)`, `Response.html(status, html)`; markup turns into `Html.el`, `Html.attr`, `Html.text`, `Html.of`, `Html.fragment`, `Html.on`, `Html.onText` and `Html.onSubmit` |
 | Jobs (effect `Jobs`) | `Jobs.enqueue(f, x)`, `Jobs.enqueueAt(at, f, x)`, `Jobs.enqueueOnce(key, f, x)` (returns `Bool`) |
-| Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `Signal.called(name)` (a `Signal<a>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
+| Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `signal name: Type` (declares a `Signal<Type>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
 | Live views | `Live.app(title, init, update, view)`, `Live.appWith(title, init, update, view, subscriptions)`, `Sub.topic(topic, f)`, `Sub.every(ms, msg)`, `Sub.task(key, work, done)` |
 | Task | `Task.both(f, g)` (a record `{ first, second }`), `Task.all(fs)`, `Task.map(xs, f)` (8 at once), `Task.mapUpTo(n, xs, f)` (1 to 16), `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, effect `Clock`); at most 16 functions of one request wait at once |
 | Bytes | `Bytes.fromText`, `.toText` (returns `Option`), `.size`, `.get(b, i)`, `.slice(b, from, to)`, `.concat`, `.fromList`, `.toList`, `.base64`, `.fromBase64`, `.hex`, `.readUint(b, at, n)` and `.readInt` (big-endian, n = 1, 2, 4 or 8; `None` past the end); `std.Bytes.base64url`, `.fromBase64url`, `.fromHex`, `.startsWith` |

@@ -10,6 +10,7 @@ use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_eff_param, local_eff, normalize_origin,
     table_of, tables, wrappable_ops, written_as_json,
 };
+use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::parse_type;
 use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
 use crate::typecheck::each_set;
@@ -787,6 +788,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         origin: None,
         labels: None,
         asset: None,
+        signal: None,
     };
     match d {
         Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
@@ -805,6 +807,16 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 ));
             };
             Ok(TypeDef { origin: Some(url), ..blank(name) })
+        }
+        Decl::Type { name, signal: Some(ty), .. } => {
+            no_label(ty, NoLabel::Signal)?;
+            let t = resolve_type(ty, ctx, None, &[])?;
+            if let Some(bad) = unkept(&t, Kept::Message, &|h| ctx.type_def(h)) {
+                let (note, help) = why_not_sent(&bad);
+                let d = DiagParts::default().id("S0406").span(st_span(ty)).label(format!("this holds {bad}")).note(note).help(vec![Help::msg(help)]);
+                return Err(rerr("a signal's value must be plain data", ty.pos(), d));
+            }
+            Ok(TypeDef { signal: Some(t), ..blank(name) })
         }
         Decl::Trait { name, methods, effect: true, params, .. } => {
             let tnames = params.clone().unwrap_or_default();
@@ -937,6 +949,7 @@ pub(crate) enum NoLabel {
     Let,
     State,
     Table,
+    Signal,
     Effect,
 }
 
@@ -966,6 +979,7 @@ pub(crate) fn no_label(st: &SType, place: NoLabel) -> RResult<()> {
         NoLabel::Let => ("on a variable", "a variable has the label of its value", None),
         NoLabel::State => ("on a handler's state", "the state has the label of its value", None),
         NoLabel::Table => ("in a table's type", "a table's rows have the labels of their fields", Some("label the field in the type of the row")),
+        NoLabel::Signal => ("in a signal's type", "what comes with a signal has the labels of its fields", Some("send a record that has a labelled field")),
         NoLabel::Effect => ("on what an effect is for", "an operation takes and gives back what the effect's declaration says", None),
     };
     let help = match help {
@@ -1463,6 +1477,8 @@ impl<'a> Resolver<'a> {
                     base = Some(Expr::new(ExprKind::Origin { h }));
                 } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.asset.is_some())) {
                     base = Some(Expr::new(ExprKind::Asset { h }));
+                } else if let Some(h) = self.ctx.type_(&name).filter(|h| self.ctx.type_def(h).is_some_and(|t| t.signal.is_some())) {
+                    base = Some(Expr::new(ExprKind::Signal { h }));
                 } else if name == "Some" || name == "None" || !self.ctx.ctors(&name).is_empty() || builtin_ctor(&name).is_some() {
                     let (ty, ctor) = self.ctor_of(&name, pos)?;
                     base = Some(Expr::new(ExprKind::Ctor { type_: ty, ctor, args: vec![], as_fn: false }));

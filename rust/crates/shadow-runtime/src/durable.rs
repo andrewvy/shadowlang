@@ -23,12 +23,14 @@
 //! `Durable.sleep` and `Durable.wait` end the run with a SUSPENDED error that `catch` doesn't
 //! see; its detail says until when, and which signals would wake it.
 
-use crate::eval::{Ctl, Error, R, Runtime, fail, rt_error, rt_error_with, writable};
+use crate::eval::{Ctl, Defs, Error, R, Runtime, each_reached, fail, rt_error, rt_error_with, writable};
 use crate::value::*;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use shadow_core::ast::{Def, ExprKind, plain_name};
 use shadow_core::nested;
-use std::collections::BTreeMap;
+use shadow_lang::core::walk_expr;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The error code of a run that stopped to sleep or wait (never a failure).
@@ -159,11 +161,48 @@ fn sealed_for(j: &dyn Journal, pos: &str) -> Value {
     Value::text(format!("shadowlang-workflow\n{}\n{pos}", j.run()))
 }
 
-fn signal_name(v: &Value) -> R<String> {
+/// The value of a declared signal. It is known by its name and the hash of its declaration, which
+/// holds the type of what is sent with it. So where another version of the code declares `approved`
+/// with another type, that is another signal, and a wait never gets what it is not typed for.
+pub(crate) fn signal_value(name: &str, h: &str) -> Value {
+    Value::ctor("Signal", vec![Value::text(format!("{name}.{h}"))])
+}
+
+/// What a signal is known by.
+pub fn signal_id(v: &Value) -> Option<&str> {
     match v {
-        Value::Ctor(c) if c.c.as_ref() == "Signal" => Ok(c.a.first().and_then(|x| x.as_str()).unwrap_or_default().to_string()),
-        _ => fail("runtime", "Durable.wait takes a signal (made by Signal.called)"),
+        Value::Ctor(c) if &*c.c == "Signal" => c.a.first()?.as_str(),
+        _ => None,
     }
+}
+
+/// The two parts of what a signal is known by: its name, as people read it, and its declaration.
+pub fn signal_parts(id: &str) -> (&str, &str) {
+    let (name, h) = id.rsplit_once('.').unwrap_or((id, ""));
+    (plain_name(name), h)
+}
+
+/// The signals that a workflow can wait for: those that its code names, or the code it calls. A
+/// signal can't be in the data that it is given.
+pub fn signals_of(defs: &dyn Defs, workflow: &str) -> Result<BTreeSet<String>, Error> {
+    let mut out = BTreeSet::new();
+    each_reached(defs, [workflow], &mut |_, d| {
+        let mut named = BTreeSet::new();
+        if let Some(t) = d.as_term() {
+            walk_expr(&t.body, &mut |e| {
+                if let ExprKind::Signal { h } = &e.k {
+                    named.insert(h.clone());
+                }
+            });
+        }
+        for h in named {
+            if let Def::Type(t) = &*defs.get(&h)? {
+                out.extend(signal_id(&signal_value(&t.name, &h)).map(str::to_string));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 impl Runtime {
@@ -308,7 +347,7 @@ impl Runtime {
             }
             "Durable.wait" => {
                 self.check_stop()?;
-                let signal = signal_name(args.first().unwrap_or(&Value::Unit))?;
+                let Some(signal) = args.first().and_then(signal_id).map(str::to_string) else { return fail("runtime", "Durable.wait takes a signal") };
                 let pos = self.next_position();
                 let e = match self.journaled(j, &pos, name)? {
                     Some(e) => e,
@@ -347,15 +386,6 @@ impl Runtime {
             _ => fail("runtime", format!("unknown builtin {name}")),
         }
     }
-}
-
-/// `Signal.called(name)`: a signal is its name, typed by the definition that makes it.
-pub fn signal_called(args: &[Value]) -> R<Value> {
-    let name = args.first().and_then(|v| v.as_str()).unwrap_or_default();
-    if name.is_empty() || name.chars().count() > 200 || name.chars().any(|c| c.is_control() || c == '/') {
-        return fail("runtime", "a signal's name is 1 to 200 characters, with no / or control characters");
-    }
-    Ok(Value::ctor("Signal", vec![Value::text(name)]))
 }
 
 /// Whether an error ends a run for now rather than failing it.

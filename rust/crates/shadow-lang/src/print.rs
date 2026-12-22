@@ -414,6 +414,9 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         // which `shadow edit` reads back from the code store.
         return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
     }
+    if let Some(t) = &d.signal {
+        return format!("signal {name}: {}", print_type(t, names, None, &[]));
+    }
     let tps: Vec<String> = d.params.clone().unwrap_or_default();
     // Printed without who may see inside, the type would be read back open to nobody, or to all.
     let (opaque, friends) = match d.opaque.as_deref() {
@@ -460,6 +463,17 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
     if test {
         return format!("test {name} {{\n{text}\n}}");
     }
+    match print_head(name, d, names) {
+        head if head.is_empty() => head,
+        head => format!("{head} {{\n{text}\n}}"),
+    }
+}
+
+/// A function's source without its body: what it is called with, and what it gives.
+pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
+    let tps = tps_of(d);
+    let ExprKind::Lam { params, .. } = &d.body.k else { return String::new() };
+    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
     let im = implicit_msg_param(d);
     let mut stps: Vec<String> = tps.iter().enumerate().map(|(i, n)| if Some(i) == im { IMPLICIT_MSG.to_string() } else { n.clone() }).collect();
     stps.push(IN_SIGNATURE.to_string());
@@ -477,9 +491,8 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
             format!("{}: {}", x.n, print_labelled(&x.t, names, None, &stps, Some(Labels::new(inside, format!("({i})"), whole))))
         })
         .collect();
-    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
     format!(
-        "fn {name}{}({}): {}{} {{\n{text}\n}}",
+        "fn {name}{}({}): {}{}",
         print_tparams(&shown, d.tparams.as_deref(), Some(names)),
         ps.join(", "),
         print_labelled(ret, names, None, &stps, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
@@ -1131,7 +1144,7 @@ impl<'a> Printer<'a> {
             ExprKind::List { items } => format!("[{}]", all(items, scope, depth).join(", ")),
             ExprKind::Hole { name } => format!("?{}", if name.is_empty() { "hole" } else { name }),
             ExprKind::Op { eff, op } => format!("{}.{op}", trait_name(eff, self.names)),
-            ExprKind::Origin { h } | ExprKind::Asset { h } => trait_name(h, self.names),
+            ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => trait_name(h, self.names),
             ExprKind::Resume { v, s } => {
                 format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
             }

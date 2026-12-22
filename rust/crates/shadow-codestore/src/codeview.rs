@@ -6,8 +6,11 @@
 //! branch, so they read no namespace.
 //!
 //! With `marked=1` a definition comes as `code`, its lines in pieces that say what is a keyword, a
-//! text or a name with a page, for a page to colour and link. One too long for that has its
-//! `source` all the same.
+//! text or a name with a page, for a page to colour and link, and as `about` what to say of each of
+//! those names where a reader points at it. One too long for that has its `source` all the same.
+//!
+//! `names` lists every name; `tree` (codeview/tree.rs) the modules and one part of the names at a
+//! time, for a page about a project of any size.
 //!
 //! Every answer is JSON. `at` picks the code: a branch (`main`, the default), `env:<name>` (what
 //! that environment serves) or a namespace hash (`sh1_..`). Nothing here writes.
@@ -34,13 +37,15 @@ use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::mark::{Mark, is_builtin, marked};
+use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_tools::docview;
 use shadow_tools::nav::{Navigator, Query, parse_query};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod tree;
 
 type Fail = Box<ShadowError>;
 type R<T> = std::result::Result<T, Fail>;
@@ -63,6 +68,9 @@ const MAX_TESTS: usize = 200;
 const MAX_REFS: usize = 2_000;
 /// The most `def`'s marked code may take, in bytes of JSON.
 const MAX_MARKED: usize = 400_000;
+/// Names in marked code that `about` says something of, and the most lines of a type it shows.
+const MAX_ABOUT: usize = 300;
+const ABOUT_LINES: usize = 16;
 /// Versions `history` returns at most (default 50).
 const MAX_HISTORY: usize = 200;
 /// Search hits.
@@ -79,7 +87,10 @@ const READER_CAP: usize = 200_000;
 /// Answer `GET /v1/code/<what>`. The caller has checked the token may read.
 pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, query: &HashMap<String, String>) -> R<Response<Body>> {
     let what = p.strip_prefix("/v1/code/").unwrap_or_default().to_string();
-    if !matches!(what.as_str(), "refs" | "names" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "find" | "builtins" | "builtin") {
+    if !matches!(
+        what.as_str(),
+        "refs" | "names" | "tree" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "find" | "builtins" | "builtin"
+    ) {
         return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
     }
     if let Some((k, _)) = query.iter().find(|(k, v)| k.len() > 40 || v.len() > MAX_PARAM) {
@@ -154,7 +165,7 @@ impl Keep {
             return Keep::Never;
         }
         match what {
-            "names" | "doc" | "md" | "llms" | "lib" => Keep::Always,
+            "names" | "tree" | "doc" | "md" | "llms" | "lib" => Keep::Always,
             "def" | "find" => Keep::WithoutEnvs,
             _ => Keep::Never,
         }
@@ -221,7 +232,9 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
         return refs(envs, tok).await;
     }
     if what == "builtins" {
-        return Ok(builtins());
+        // The same for as long as this binary runs.
+        static ALL: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        return Ok(ALL.get_or_init(|| builtins(&envs.cb)).clone());
     }
     if what == "builtin" {
         let mut v = builtin(q.get("name").map(String::as_str).filter(|s| !s.is_empty()).ok_or_else(|| err("usage", "builtin needs ?name="))?)?;
@@ -298,10 +311,16 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
             }
             v
         }
+        "tree" => tree::tree(envs, &ns, &map, q, at.release.as_ref().map(|r| r.exports.as_slice())).await?,
         "def" => {
             let mut v = def(envs, tok, &ns, &need_name()?).await?;
-            if truthy(q.get("marked")) {
-                mark_code(&ns, &mut v);
+            if truthy(q.get("marked"))
+                && let Some(code) = mark_code(&ns, &v)
+                && let Some(n) = v["name"].as_str().map(str::to_string)
+            {
+                v["about"] = json!(about(envs, &ns, &map, &n, &code).await);
+                v["code"] = json!(code);
+                v.as_object_mut().map(|m| m.remove("source"));
             }
             if let Some(n) = v["name"].as_str().map(str::to_string) {
                 if let Ok(d) = docview::doc_view(envs, &ns, &map, &n).await {
@@ -691,16 +710,48 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
     }))
 }
 
-/// A definition's source as marked lines: `code` in place of `source`, unless it is too long.
-fn mark_code(ns: &NsMap, v: &mut Value) {
+/// A definition's source as marked lines, unless it is too long.
+fn mark_code(ns: &NsMap, v: &Value) -> Option<Vec<Vec<Piece>>> {
     let known = |x: &str| if ns.contains_key(x) { Some(Mark::Name) } else { is_builtin(x).then_some(Mark::Builtin) };
-    let lines = marked(v["source"].as_str().unwrap_or_default(), &known);
-    if json_size(&lines) <= MAX_MARKED
-        && let Value::Object(m) = v
-    {
-        m.remove("source");
-        m.insert("code".into(), json!(lines));
+    Some(marked(v["source"].as_str()?, &known)).filter(|lines| json_size(lines) <= MAX_MARKED)
+}
+
+/// What the names in a definition's code are, but for its own: a function's head, the source of a
+/// type or a table, and the start of its doc.
+async fn about(envs: &mut Environments, ns: &NsMap, map: &DocMap, own: &str, code: &[Vec<Piece>]) -> Vec<Value> {
+    let named = code.iter().flatten().filter(|p| matches!(p.c, Some(Mark::Name | Mark::Builtin)) && p.t != own);
+    let names: Vec<&str> = named.map(|p| p.t.as_str()).collect::<IndexSet<_>>().into_iter().take(MAX_ABOUT).collect();
+    let docs = envs.cb.docs_of(ns, map, names.iter().filter(|n| ns.contains_key(**n)).map(|n| n.to_string()).collect()).await;
+    envs.cb.preload_docs(docs).await;
+    let naming = envs.cb.naming(ns);
+    let heads: Vec<Option<String>> = names
+        .iter()
+        .map(|n| match ns.get(*n) {
+            Some(h) => envs.cb.head(&naming, n, h).or_else(|| envs.cb.print(&naming, n, h, &[]).map(|s| first_lines(&s))),
+            None => shadow_lang::core::builtin(n).map(|b| format!("{n}{}", builtin_sig(&b.sig))),
+        })
+        .collect();
+    let mut out = vec![];
+    for (n, head) in names.into_iter().zip(heads) {
+        let doc = match ns.contains_key(n) {
+            true => summary_of(envs, ns, map, n).await,
+            false => docview::builtin_doc(n).map(|md| docview::show_text(&envs.cb, ns, n, md).summary()),
+        };
+        let says = [head, doc].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        if !says.is_empty() {
+            out.push(json!({ "name": n, "says": says }));
+        }
     }
+    out
+}
+
+fn first_lines(source: &str) -> String {
+    let mut lines = source.lines();
+    let mut out: Vec<&str> = lines.by_ref().take(ABOUT_LINES).collect();
+    if lines.next().is_some() {
+        out.push("…");
+    }
+    out.join("\n")
 }
 
 /// A definition's effects, each with the page it links to: a built-in effect's (`builtin`), or
@@ -780,14 +831,22 @@ fn is_operator(n: &str) -> bool {
     !n.starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
-/// Everything the runtime provides: its effects, its functions and its types.
-fn builtins() -> Value {
+/// Everything the runtime provides: its effects, its functions (each with how its doc starts) and
+/// its types.
+fn builtins(cb: &shadow_codebase::Codebase) -> Value {
     let t = shadow_lang::core::tables();
+    let summary = |n: &str| docview::builtin_doc(n).map(|md| docview::show_text(cb, &NsMap::new(), n, md).summary()).filter(|s| !s.is_empty());
     let effects: Vec<Value> = t.effects.iter().map(|(n, e)| json!({ "name": n, "doc": e.doc, "reversible": e.reversible })).collect();
     let functions: Vec<Value> = t
         .builtins
         .iter()
-        .map(|(n, b)| json!({ "name": n, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig), "operator": is_operator(n) }))
+        .map(|(n, b)| {
+            let mut f = json!({ "name": n, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig), "operator": is_operator(n) });
+            if let Some(s) = summary(n) {
+                f["summary"] = json!(s);
+            }
+            f
+        })
         .collect();
     let mut types: Vec<String> = t.builtin_types.clone();
     for (n, d) in &t.typedefs {

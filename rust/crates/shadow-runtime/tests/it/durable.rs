@@ -3,7 +3,7 @@
 
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_runtime::co;
-use shadow_runtime::durable::{Entry, Journal, REPLAY, Suspended, suspended};
+use shadow_runtime::durable::{Entry, Journal, REPLAY, Suspended, signal_parts, signals_of, suspended};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, Value};
 use shadow_store::MemoryStore;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SRC: &str = r#"
-fn w.approved(): Signal<Bool> { Signal.called("approved") }
+signal w.approved: Bool
 
 origin mail = "https://mail.example"
 
@@ -20,7 +20,7 @@ fn w.onboard(id: Text): Text / {Db, Net<mail>, Durable} {
   Db.put("step", "1");
   Http.send(mail, Request.new("POST", "/welcome", id));
   Durable.sleep(1000);
-  match Durable.wait(w.approved(), 5000) {
+  match Durable.wait(w.approved, 5000) {
     Some(true) => {
       Http.send(mail, Request.new("POST", "/activated", id));
       "activated"
@@ -31,6 +31,21 @@ fn w.onboard(id: Text): Text / {Db, Net<mail>, Durable} {
     },
   }
 }
+
+// What a run can wait for: the signals that its code names, wherever.
+signal w.first: Int
+signal w.second: List<Text>
+signal w.sent: Bool
+trait Pause<a> { fn pause(x: a): Unit / {Durable} }
+type Long = { n: Int }
+impl Pause<Long> { fn pause(x: Long): Unit / {Durable} { match Durable.wait(w.second, x.n) { Some(_) => (), None => () } } }
+fn w.even(n: Int): Unit / {Durable} { if n == 0 { () } else { w.odd(n - 1) } }
+fn w.odd(n: Int): Unit / {Durable} {
+  let other = w.first;
+  Pause.pause(Long { n: match Durable.wait(other, 5) { Some(sent) => sent, None => 5 } });
+  w.even(n)
+}
+fn w.send(run: Text): Bool / {Workflows} { Workflows.signal(run, w.sent, true) }
 
 fn w.both(): List<Text> / {Db, Durable} {
   Durable.all([fn() => { Durable.sleep(100); Db.put("a", "1"); "a" }, fn() => { Durable.sleep(300); "b" }])
@@ -223,6 +238,27 @@ fn run(f: &Fixture, h: &Arc<Counting>, j: &Arc<Mem>, name: &str, args: Vec<Value
         .unwrap()
 }
 
+/// What the signals that a workflow can wait for are known by.
+fn signals(f: &Fixture, workflow: &str) -> Vec<String> {
+    signals_of(f.defs.as_ref(), &f.ns[workflow]).unwrap().into_iter().collect()
+}
+
+fn approved(f: &Fixture) -> String {
+    signals(f, "w.onboard").pop().unwrap()
+}
+
+#[test]
+fn a_workflow_can_wait_for_the_signals_its_code_names() {
+    let f = fixture();
+    let parts = |w: &str| signals(&f, w).iter().map(|id| signal_parts(id)).map(|(name, h)| (name.to_string(), h.to_string())).collect::<Vec<_>>();
+    let known = |names: &[&str]| names.iter().map(|n| (n.to_string(), f.ns[*n].clone())).collect::<Vec<_>>();
+    assert_eq!(parts("w.onboard"), known(&["w.approved"]));
+    // In a function of a cycle, in another one of it, and in an impl.
+    assert_eq!(parts("w.even"), known(&["w.first", "w.second"]));
+    assert_eq!(parts("w.odd"), known(&["w.first", "w.second"]));
+    assert_eq!(parts("w.both"), []);
+}
+
 fn log(h: &Counting) -> Vec<String> {
     std::mem::take(&mut *h.log.lock().unwrap())
 }
@@ -246,10 +282,11 @@ fn a_workflow_replays_its_journal_then_sleeps_waits_and_finishes() {
     // After the sleep it waits for the signal, until 1000 + 5000.
     j.now.store(1000, Ordering::SeqCst);
     let Out::Suspended(s) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should wait") };
-    assert_eq!(s, Suspended { until: Some(6000), waits: vec![("approved".into(), 1)] });
+    let approved = approved(&f);
+    assert_eq!(s, Suspended { until: Some(6000), waits: vec![(approved.clone(), 1)] });
 
     // The signal comes: it takes the activated path, sending that email once.
-    j.signals.lock().unwrap().insert(("approved".into(), 1), serde_json::json!(true));
+    j.signals.lock().unwrap().insert((approved, 1), serde_json::json!(true));
     j.now.store(1200, Ordering::SeqCst);
     let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
     assert_eq!(v, r#""activated""#);
@@ -275,7 +312,7 @@ fn a_wait_that_times_out_gives_none() {
     let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
     assert_eq!(v, r#""reminded""#);
     // A signal sent after the wait gave up changes nothing: the journal says None.
-    j.signals.lock().unwrap().insert(("approved".into(), 1), serde_json::json!(true));
+    j.signals.lock().unwrap().insert((approved(&f), 1), serde_json::json!(true));
     let Out::Done(v) = run(&f, &h, &j, "w.onboard", id()) else { panic!("should finish") };
     assert_eq!(v, r#""reminded""#);
 }

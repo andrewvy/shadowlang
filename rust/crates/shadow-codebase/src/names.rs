@@ -24,7 +24,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, LibDef, TermDef, TypeDef, plain_name
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
-use shadow_lang::print::{Imported, Names, print_def};
+use shadow_lang::print::{Imported, Names, print_def, print_head};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -480,6 +480,15 @@ impl Codebase {
     pub(crate) fn callers_of(&self, naming: &Naming, name: Option<&str>, hash: &str) -> Vec<String> {
         let calls = |n: &str| name.is_none_or(|name| naming.names(n, hash).contains(&Some(name)));
         naming.ns.iter().filter(|(n, h)| self.refers_to(h).iter().any(|x| x == hash) && calls(n)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// How the source of the function `name` at `hash` begins: its parameters, and what it gives.
+    /// None for anything else, and if the definition is not loaded.
+    pub fn head(&self, naming: &Naming, name: &str, hash: &str) -> Option<String> {
+        match &*self.try_def(hash)? {
+            Def::Fn(t) if t.impl_.is_none() => Some(print_head(name, t, &naming.of(self, Codebase::reads_as(naming, name, hash)))),
+            _ => None,
+        }
     }
 
     /// The code of `name` at `hash` as it was written: each thing it refers to by the name it

@@ -7,6 +7,7 @@ use shadow_core::short_hash;
 use shadow_deploy::records::EnvRecord;
 use shadow_deploy::util::iso;
 use shadow_runtime::background::{self as bg, RunState};
+use shadow_runtime::durable::signal_parts;
 use shadow_runtime::schedule;
 use shadow_store::ObjectStore;
 use std::collections::HashMap;
@@ -186,12 +187,18 @@ pub async fn jobs_command(ws: &mut Workspace, pos: &[String], data: Option<&str>
     }
 }
 
-fn flow_line(s: &RunState) -> String {
+/// How a run is doing. What it waits for is called what the environment's code calls it now, if it
+/// still has it.
+fn flow_line(s: &RunState, names: &HashMap<String, String>) -> String {
     let mut t = state_line(s);
     if s.state == "sleeping" {
         let mut why = vec![];
         if !s.waits.is_empty() {
-            why.push(format!("waiting for {}", s.waits.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
+            let called = |id: &str| {
+                let (name, h) = signal_parts(id);
+                names.get(h).map_or(name, |n| n).to_string()
+            };
+            why.push(format!("waiting for {}", s.waits.iter().map(|(id, _)| called(id)).collect::<Vec<_>>().join(", ")));
         }
         if let Some(w) = s.wake {
             why.push(format!("until {}", iso(w)));
@@ -248,7 +255,7 @@ pub async fn workflows_command(ws: &mut Workspace, pos: &[String], data: Option<
         let state = bg::get_state(store.as_ref(), &bg::flow_state_key(&env, &id)).await.map_err(store_err)?.map(|(s, _)| s);
         let f = start.as_ref().map(|s| s.f.clone()).unwrap_or_default();
         let name = names.get(&f).cloned().unwrap_or_else(|| short_hash(&f));
-        lines.push(format!("  {id}  {name}  {}", state.as_ref().map(flow_line).unwrap_or_else(|| "starting".into())));
+        lines.push(format!("  {id}  {name}  {}", state.as_ref().map(|s| flow_line(s, &names)).unwrap_or_else(|| "starting".into())));
         out.push(json!({ "run": id, "function": name, "hash": f, "started": start.map(|s| s.started), "state": state }));
     }
     Ok((lines.join("\n"), json!({ "env": env, "runs": out })))

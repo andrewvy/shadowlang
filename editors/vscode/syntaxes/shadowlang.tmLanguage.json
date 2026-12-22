@@ -44,7 +44,7 @@
       ]
     },
     "declaration": {
-      "match": "^\\s*(fn|type|table|test|trait|impl|effect|origin|opaque type)\\s+([A-Za-z][A-Za-z0-9_'.]*)",
+      "match": "^\\s*(fn|type|table|test|trait|impl|effect|origin|asset|signal|opaque type)\\s+([A-Za-z][A-Za-z0-9_'.]*)",
       "captures": {
         "1": { "name": "keyword.declaration.shadowlang" },
         "2": { "name": "entity.name.function.shadowlang" }
