@@ -1,0 +1,99 @@
+/// A piece of a page: some markup, and where on the page it goes. Make one with [inside],
+/// [swap], [append], [prepend] or [remove].
+pub type Part = { id: Text, how: How, body: Html }
+
+/// What happens to the element a part names.
+pub type How = Inside | Swap | Append | Prepend | Remove
+
+/// What the element with this `id` holds, all of it. The same part draws the first page
+/// ([show]) and every later change ([answer]), so the two cannot differ.
+pub fn inside(id: Text, body: Html): Part { Part { id, how: Inside, body } }
+
+/// The element with this `id` itself. `body` is that one element as it is now, with the same
+/// `id`: a table's row, or a button that became another.
+pub fn swap(id: Text, body: Html): Part { Part { id, how: Swap, body } }
+
+/// More at the end of the element with this `id`. An element whose own `id` is on the page
+/// already is updated where it is, so nothing shows twice.
+pub fn append(id: Text, body: Html): Part { Part { id, how: Append, body } }
+
+/// More at the start of the element with this `id`, as [append] does at the end.
+pub fn prepend(id: Text, body: Html): Part { Part { id, how: Prepend, body } }
+
+/// The element with this `id` goes away.
+pub fn remove(id: Text): Part { Part { id, how: Remove, body: <></> } }
+
+/// The part in its place on a whole page: a `<div>` with its `id`. Where a `<div>` does not
+/// fit, such as in a table, write the element with the `id` yourself and put [body] in it.
+pub fn show(p: Part): Html { <div id={p.id}>{p.body}</div> }
+
+/// The part's markup alone, for an element that you write yourself.
+pub fn body(p: Part): Html { p.body }
+
+/// Whether this request came from a `live="parts"` form or link and wants parts, not a page.
+pub fn wanted(req: Request): Bool { Request.header(req, "x-live") == Some("1") }
+
+/// The answer to a form that changed something. The reader's page gets these parts. A browser
+/// without the live script goes to `back`, the page the form is on.
+pub fn answer(req: Request, back: Text, changed: List<Part>): Response {
+  if wanted(req) { internal.send(200, changed) } else { internal.apart(Response.redirectWith(303, back)) }
+}
+
+/// The answer to a link or a search: these parts for the page the reader is on, or the whole
+/// `page` for a reader who comes to the address itself.
+pub fn page(req: Request, changed: List<Part>, page: Html): Response {
+  if wanted(req) { internal.send(200, changed) } else { internal.apart(Response.html(200, page)) }
+}
+
+/// The answer to a form that was refused, usually the form again with what is wrong beside
+/// each field. Status 422. What the reader typed stays.
+pub fn refused(req: Request, changed: List<Part>, page: Html): Response {
+  if wanted(req) { internal.send(422, changed) } else { internal.apart(Response.html(422, page)) }
+}
+
+fn internal.send(status: Int, changed: List<Part>): Response {
+  internal.apart(Response.html(status, <>{List.map(changed, internal.piece)}</>))
+}
+
+/// One address has two answers, so no cache may keep one of them for the other.
+fn internal.apart(res: Response): Response {
+  Response.withHeader(Response.withHeader(res, "vary", "x-live"), "cache-control", "no-store")
+}
+
+fn internal.piece(p: Part): Html { <template live-to={p.id} live-how={internal.how(p.how)}>{p.body}</template> }
+
+fn internal.how(h: How): Text {
+  match h {
+    Inside => "inside",
+    Swap => "swap",
+    Append => "append",
+    Prepend => "prepend",
+    Remove => "remove",
+  }
+}
+
+fn internal.live(): Request { Request.withHeader(Request.new("POST", "/", ""), "x-live", "1") }
+
+test theReadersPageGetsTheParts {
+  let res = answer(internal.live(), "/todos", [inside("count", <>3</>), append("rows", <tr id="r3"><td>{"<Milk>"}</td></tr>), remove("empty")]);
+  Response.status(res) == 200
+    && Response.body(res) == "<template live-to=\"count\" live-how=\"inside\">3</template><template live-to=\"rows\" live-how=\"append\"><tr id=\"r3\"><td>&lt;Milk&gt;</td></tr></template><template live-to=\"empty\" live-how=\"remove\"></template>"
+}
+
+test withoutTheScriptItIsAPage {
+  let plain = Request.new("POST", "/", "");
+  let sent = answer(plain, "/todos", [remove("a")]);
+  let no = refused(plain, [remove("a")], <p>Whole</p>);
+  Response.status(sent) == 303 && Response.header(sent, "location") == Some("/todos")
+    && Response.status(no) == 422 && Text.contains(Response.body(no), "Whole")
+}
+
+test noCacheMixesTheTwo {
+  let res = page(internal.live(), [remove("a")], <p>Whole</p>);
+  Response.header(res, "vary") == Some("x-live") && Response.header(res, "cache-control") == Some("no-store") && !Text.contains(Response.body(res), "Whole")
+}
+
+test aPartDrawsItsPlace {
+  let p = inside("count", <b>3</b>);
+  Html.render(show(p)) == "<div id=\"count\"><b>3</b></div>" && Html.render(body(p)) == "<b>3</b>"
+}

@@ -56,17 +56,58 @@ document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.meta
 for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
+// `live="parts"`: a form or a link that changes parts of this page. The request is the one the browser makes without this script, plus `x-live: 1`. The answer
+// holds `<template live-to="id" live-how="append">` for each part; an answer with none is a page, and is gone to.
+const pieces=text=>/<template\b/i.test(text)?[...new DOMParser().parseFromString(text,"text/html").querySelectorAll("template[live-to]")]:[];
+// `a` becomes what `b` says and stays the same element, so the reader keeps their focus, their scrolling and what they typed. What they opened stays open.
+const alike=(a,b)=>a.nodeType===b.nodeType&&a.nodeName===b.nodeName&&(a.id||"")===(b.id||"");
+function morph(a,b){if(a.nodeType!==1){if(a.data!==b.data)a.data=b.data;return}
+const held=a===document.activeElement&&typing(a),was=a.defaultValue,on=a.defaultChecked,picked=a.tagName==="OPTION"&&a.defaultSelected;
+for(const x of[...a.attributes])if(x.name!=="open"&&!b.hasAttribute(x.name))a.removeAttribute(x.name);
+for(const x of[...b.attributes])if(x.name!=="open"&&a.getAttribute(x.name)!==x.value)a.setAttribute(x.name,x.value);
+morphIn(a,b);
+if(was!==undefined&&!held&&a.defaultValue!==was)a.value=a.defaultValue;if(on!==undefined&&a.defaultChecked!==on)a.checked=a.defaultChecked;if(a.tagName==="OPTION"&&a.defaultSelected!==picked)a.selected=a.defaultSelected}
+function morphIn(a,b){const named=new Map(),wanted=new Set();for(const c of a.children)if(c.id)named.set(c.id,c);for(const c of b.children)if(c.id)wanted.add(c.id);
+let at=a.firstChild;for(const n of[...b.childNodes]){while(at&&at.id&&!wanted.has(at.id)){const gone=at;at=at.nextSibling;gone.remove()}
+const m=n.id?named.get(n.id):at;if(!m||!alike(m,n)){a.insertBefore(n,at);continue}
+if(m===at)at=at.nextSibling;else a.insertBefore(m,at);morph(m,n)}
+while(at){const gone=at;at=at.nextSibling;gone.remove()}}
+function put(t){const el=document.getElementById(t.getAttribute("live-to")),how=t.getAttribute("live-how"),c=t.content;if(!el)return;
+if(how==="remove"){el.remove();return}
+if(how==="append"||how==="prepend"){for(const n of[...c.children]){const old=n.id&&document.getElementById(n.id);if(old){morph(old,n);n.remove()}}el[how](c)}
+else if(how==="swap"){const n=c.firstElementChild;if(n&&alike(el,n))morph(el,n);else el.replaceWith(c)}
+else morphIn(el,c)}
+function putAll(all){const fresh=all.map(t=>t.content.querySelector("[autofocus]")).find(Boolean);all.forEach(put);if(fresh){const el=fresh.isConnected?fresh:fresh.id&&document.getElementById(fresh.id);if(el)el.focus()}spySoon()}
+// A link, or a form that asks (method get). The newest wins. The address follows, unless `live-address="off"`; going back loads that page again.
+let asking;
+async function visit(el,url,how){if(asking)asking.abort();const mine=asking=new AbortController();el.setAttribute("aria-busy","true");
+try{const r=await fetch(url,{headers:{"x-live":"1"},credentials:"same-origin",signal:mine.signal}),all=pieces(await r.text());if(asking!==mine)return;
+if(!all.length){location.assign(url);return}
+if(el.getAttribute("live-address")!=="off"&&url!==location.href){history.replaceState({live:1},"");history[how]({live:1},"",url)}putAll(all)}
+catch(x){if(asking===mine)location.assign(url)}finally{el.removeAttribute("aria-busy")}}
+addEventListener("popstate",e=>{if(e.state&&e.state.live)location.reload()});
+document.addEventListener("click",e=>{const a=e.target&&e.target.closest&&e.target.closest('a[live="parts"]');
+if(!a||e.defaultPrevented||e.button||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||a.hasAttribute("download")||(a.target&&a.target!=="_self")||!same(a.href))return;
+e.preventDefault();visit(a,a.href,"pushState")});
+const asks=f=>f&&f.getAttribute("live")==="parts"&&(f.getAttribute("method")||"get").toLowerCase()==="get";
+function search(f,sub,how){const to=same(sub&&sub.hasAttribute("formaction")?sub.formAction:f.action);if(!to)return;const u=new URL(to);u.hash="";
+u.search=new URLSearchParams([...new FormData(f,sub||undefined)].filter(p=>typeof p[1]==="string"));visit(f,u.href,how)}
+document.addEventListener("input",e=>{const f=e.target&&e.target.form;if(asks(f)&&f.hasAttribute("live-auto")){clearTimeout(f.__asks);f.__asks=setTimeout(()=>{if(f.isConnected)search(f,null,"replaceState")},150)}});
 // `live-auto`: sent whenever one of its fields changes; what changes while it is being sent goes next.
-document.addEventListener("change",e=>{const f=e.target&&e.target.form;if(f&&f.hasAttribute("live")&&f.hasAttribute("live-auto"))f.requestSubmit()});
-document.addEventListener("submit",async e=>{const f=e.target;if(!(f instanceof HTMLFormElement)||!f.hasAttribute("live"))return;e.preventDefault();
+document.addEventListener("change",e=>{const f=e.target&&e.target.form;if(f&&f.hasAttribute("live")&&f.hasAttribute("live-auto")&&!asks(f))f.requestSubmit()});
+document.addEventListener("submit",async e=>{const f=e.target;if(!(f instanceof HTMLFormElement)||!f.hasAttribute("live"))return;e.preventDefault();if(asks(f)){clearTimeout(f.__asks);search(f,e.submitter,"pushState");return}
 const auto=f.hasAttribute("live-auto");if(f.__busy){f.__again=auto;return}f.__busy=true;let sent=false;
 const sub=e.submitter||null,attr=n=>sub&&sub.hasAttribute(n)?sub.getAttribute(n):f.getAttribute(n);
 const action=sub&&sub.hasAttribute("formaction")?sub.formAction:f.action,method=((sub&&sub.getAttribute("formmethod"))||f.getAttribute("method")||"post").toUpperCase();
 const mode=f.getAttribute("live")||"json",fd=new FormData(f,sub||undefined),headers={};let body;
 if(mode==="multipart")body=fd;else if(mode==="text"){const v=[...fd.values()].find(x=>typeof x==="string");body=v===undefined?"":v;headers["content-type"]="text/plain; charset=utf-8"}
+else if(mode==="parts"){headers["x-live"]="1";if((sub&&sub.getAttribute("formenctype")||f.enctype)==="multipart/form-data")body=fd;else body=new URLSearchParams([...fd].map(([k,v])=>[k,typeof v==="string"?v:v.name]))}
 else{const o={};for(const[k,v]of fd)if(typeof v==="string")o[k]=v===""?null:v;body=JSON.stringify({...o,...hashed(f)});headers["content-type"]="application/json"}
 const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>b.disabled=true);if(f.querySelector("[live-error]"))say(f,"");
 try{let r=await fetch(action,{method,headers,body,credentials:"same-origin"});let text=await r.text();
+if(mode==="parts"){const all=pieces(text);if(!all.length){if(!r.ok)say(f,/html/.test(r.headers.get("content-type"))?r.status+" "+r.statusText:why(text,r));else{sent=true;go(r.redirected?same(r.url):null)}return}
+const inside=all.some(t=>{const el=document.getElementById(t.getAttribute("live-to"));return el&&el.contains(f)});putAll(all);if(!r.ok)return;sent=true;
+if(!f.__again){if(auto&&!inside)keep(f);else f.reset()}const box=f.closest("dialog[open]");if(box)box.close();return}
 if(!r.ok){say(f,why(text,r));return}
 const pk=f.getAttribute("live-passkey");
 if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}

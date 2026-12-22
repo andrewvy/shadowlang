@@ -27,11 +27,38 @@ Text.contains(html, "Your changes are live.") == true
 | For | Use |
 | --- | --- |
 | Messages | [ui.notice], [ui.empty], [ui.badge] |
-| Forms and actions | [ui.field], [ui.linkButton], [ui.buttonStyle] |
-| Data | [ui.facts], [ui.table], [ui.items] |
+| Forms | [ui.field], [ui.fieldWrong], [ui.select], [ui.textArea], [ui.check], [ui.radios] |
+| Actions | [ui.button], [ui.linkButton], [ui.buttonStyle] |
+| Over the page | [ui.dialog], [ui.menu], [ui.toast] |
+| Data | [ui.grid], [ui.table], [ui.facts], [ui.items], [ui.progress] |
+| Long lists | [ui.pages], [ui.olderNewer], [ui.disclosure] |
 | People and versions | [ui.avatar], [ui.principal], [ui.version] |
 
 Tones (`Success`, `Attention`, `Danger`, `Info`, `Neutral`) mean the same thing everywhere: amber only when a person must act.
+
+## Dialogs, menus and messages
+
+These are the browser's own, so they need no script: Escape closes them, and the focus goes in and comes back. A button and what it opens share an `id`:
+
+```shadow
+let html = Html.render(<>{ui.dialogButton(Primary, "new", "New project")}{ui.dialog("new", "New project", <p>...</p>)}</>);
+Text.contains(html, "commandfor=\"new\"") == true
+```
+
+Put [ui.toasts] on the page once. With `shadowlang/parts`, a handler then says what it did with `parts.inside("toasts", ui.toast(Success, "Saved"))`, and a dialog closes when the form in it is saved.
+
+## Tables that sort
+
+A [ui.Grid] says what a table's columns are, once. [ui.grid] draws it, with headings that sort it by changing `?sort=` in the address, and [ui.gridRow] draws one row, for a form that adds or changes one:
+
+```shadow
+let columns = [ui.sortable("name", "Name", fn(n: Text) => <b>{n}</b>)];
+let sort = ui.sortFrom("-name", columns, ui.Sort { by: "name", down: false });
+let g = ui.Grid { id: "people", columns, key: fn(n: Text) => n, sort, href: fn(s: ui.Sort) => "/people?sort=" ++ ui.sortText(s) };
+Text.contains(Html.render(ui.grid(g, ["Bo", "Ada"], <p>Nobody yet</p>)), "aria-sort=\"descending\"")
+```
+
+The rows show in the order you give them: read `sort` to pick it. [ui.sortFrom] only answers with a column of the table, so a made-up `?sort=` does nothing.
 
 ## Your own theme and styles
 

@@ -17,10 +17,6 @@ use shadow_store::MemoryStore;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-fn library() -> String {
-    std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap()
-}
-
 const APP: &str = r#"
 type Todo = { title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text }
 table todos: Table<Text, Todo>
@@ -97,7 +93,7 @@ const QUERIES: &[&str] = &[
 ];
 
 fn source() -> String {
-    let mut s = format!("{}\n{APP}\n", library());
+    let mut s = format!("{APP}\n");
     for (i, q) in QUERIES.iter().enumerate() {
         s.push_str(&format!(
             "fn q{i}(): db.Query<Text, Todo> {{ {q} }}\nfn run{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.rows(q{i}()) }}\nfn eval{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.eval(q{i}(), base()) }}\nfn count{i}(): Int / {{Db}} {{ db.count(q{i}()) }}\nfn evalCount{i}(): Int / {{Db}} {{ List.length(db.eval(db.offset(q{i}(), 0), base())) }}\n"
@@ -130,6 +126,7 @@ fn firstOpen(): Option<Todo> / {Db} { db.first(db.from(todos) |> db.where(db.eq(
 fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     block_on(cb.init()).unwrap();
+    common::pin_db(&mut cb);
     let req = EditRequest { source: Some(source()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     if let Err(e) = block_on(cb.edit("main", &req)) {
         panic!("{e}");

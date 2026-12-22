@@ -91,9 +91,19 @@ fn setup(src: &str, with_store: bool) -> Fx {
 }
 
 pub fn setup_on(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool) -> Fx {
+    setup_in(url, dir, src, with_store, |_| ())
+}
+
+/// The same for an app that pins shadowlang/db.
+pub fn setup_with_db(url: String, dir: Option<tempfile::TempDir>, src: &str) -> Fx {
+    setup_in(url, dir, src, false, common::pin_db)
+}
+
+fn setup_in(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool, pins: impl FnOnce(&mut Codebase)) -> Fx {
     let store = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     block_on(cb.init()).unwrap();
+    pins(&mut cb);
     let defs = CodebaseDefs::new(cb);
     edit(&defs, src, vec![]);
     let db = open_database(&url, &DRIVERS, None, None).unwrap();

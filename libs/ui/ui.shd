@@ -213,9 +213,22 @@ pub fn styles.wide(): css.Style { css.style("wide", [css.display(Flex), css.widt
 // Form fields.
 pub fn styles.field(): css.Style {
   css.style("field", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(6)]), css.margin([css.zero()]), css.fontSize(css.px(13)), css.fontWeight(600)])
-    |> css.inside("input", [css.display(Block), css.height(css.px(36)), css.width(css.pct(100)), css.margin([css.zero()]), css.radius([css.px(6)]), css.border(css.px(1), Solid, t.field()),
+    |> css.on("& input, & select, & textarea", [css.boxSizing(true), css.display(Block), css.height(css.px(36)), css.width(css.pct(100)), css.margin([css.zero()]), css.radius([css.px(6)]), css.border(css.px(1), Solid, t.field()),
       css.background(t.page()), css.padding([css.zero(), css.px(10)]), css.raw("font", "inherit"), css.fontSize(css.px(14)), css.fontWeight(400), css.color(t.ink())])
-    |> css.on("& input:focus", [css.outline(css.px(2), Solid, t.link()), css.outlineOffset(css.px(1))])
+    |> css.on("& textarea", [css.height(css.auto()), css.padding([css.px(8), css.px(10)]), css.lineHeight(css.dec(15, 1)), css.raw("resize", "vertical")])
+    |> css.on("& :is(input, select, textarea):focus", [css.outline(css.px(2), Solid, t.link()), css.outlineOffset(css.px(1))])
+    |> css.on("& [aria-invalid=true]", [css.borderColor(t.bad())])
+}
+/// What is wrong with a field, under it.
+pub fn styles.wrong(): css.Style { css.style("wrong", [css.fontWeight(400), css.color(t.bad()), css.fontSize(css.px(12))]) }
+/// A checkbox or a radio button with its label beside it.
+pub fn styles.check(): css.Style {
+  css.style("check", [css.display(Flex), css.alignItems(Center), css.gap([css.px(8)]), css.margin([css.zero()]), css.fontSize(css.px(13)), css.cursor(CursorPointer)])
+    |> css.inside("input", [css.margin([css.zero()]), css.width(css.px(16)), css.height(css.px(16)), css.raw("accent-color", "var(--ink)")])
+}
+pub fn styles.choices(): css.Style {
+  css.style("choices", [css.display(Flex), css.flexDirection(Column), css.gap([css.px(8)]), css.borderNone(), css.margin([css.zero()]), css.padding([css.zero()]), css.minWidth(css.zero())])
+    |> css.child("legend", [css.fontSize(css.px(13)), css.fontWeight(600), css.padding([css.zero()]), css.marginBottom(css.px(6))])
 }
 pub fn styles.help(): css.Style { css.style("help", [css.fontWeight(400), css.color(t.muted()), css.fontSize(css.px(12))]) }
 /// The big one-code input (a device code): put it on the <input> inside ui.field.
@@ -324,6 +337,71 @@ pub fn styles.termPrompt(): css.Style { css.style("term-p", [css.color(css.hex("
 pub fn styles.termCommand(): css.Style { css.style("term-cmd", [css.color(white())]) }
 pub fn styles.termOk(): css.Style { css.style("term-ok", [css.color(css.hex("#7ee2a8"))]) }
 
+// What opens over the page: dialogs, menus, messages.
+pub fn styles.dialog(): css.Style {
+  css.style("dialog", [css.width(css.px(440)), css.raw("max-width", "calc(100vw - 32px)"), css.border(css.px(1), Solid, t.line()), css.radius([css.px(10)]), css.padding([css.zero()]),
+    css.background(t.page()), css.color(t.ink()), css.shadow(css.zero(), css.px(12), css.px(40), css.rgba(20, 20, 30, 22))])
+    |> css.on("&::backdrop", [css.background(css.rgba(20, 20, 30, 40))])
+}
+pub fn styles.dialogHead(): css.Style {
+  css.style("dialog-head", [css.display(Flex), css.alignItems(Center), css.gap([css.px(12)]), css.padding([css.px(14), css.px(12), css.px(14), css.px(18)]), css.borderBottom(css.px(1), Solid, t.line())])
+    |> css.child("h2", [css.flex(1, 1, css.auto())])
+}
+pub fn styles.dialogBody(): css.Style { css.variant(styles.stack(), "dialog-body", [css.padding([css.px(18)])]) }
+/// A square button that is only an icon.
+pub fn styles.close(): css.Style {
+  css.style("close", [css.display(InlineFlex), css.alignItems(Center), css.justifyContent(Center), css.width(css.px(28)), css.height(css.px(28)), css.flexNone(), css.borderNone(), css.radius([css.px(6)]),
+    css.padding([css.zero()]), css.background(transparent()), css.color(t.muted()), css.cursor(CursorPointer)])
+    |> css.hover([css.background(t.pill()), css.color(t.ink())])
+}
+pub fn styles.menu(): css.Style {
+  css.style("menu", [css.raw("inset", "auto"), css.raw("position-area", "bottom span-right"), css.raw("position-try-fallbacks", "flip-inline, flip-block, flip-block flip-inline"),
+    css.margin([css.px(4), css.zero()]), css.minWidth(css.px(180)), css.border(css.px(1), Solid, t.line()), css.radius([css.px(8)]), css.padding([css.px(4)]), css.background(t.page()), css.color(t.ink()),
+    css.shadow(css.zero(), css.px(6), css.px(20), css.rgba(20, 20, 30, 16))])
+    |> css.on("& a, & button", [css.boxSizing(true), css.display(Block), css.width(css.pct(100)), css.padding([css.px(7), css.px(10)]), css.borderNone(), css.radius([css.px(5)]), css.background(transparent()),
+      css.color(t.ink()), css.raw("font", "inherit"), css.fontSize(css.px(13)), css.textAlign(TextLeft), css.textDecoration(NoDecoration), css.cursor(CursorPointer)])
+    |> css.on("& :is(a, button):is(:hover, :focus-visible)", [css.background(t.pill()), css.color(t.ink()), css.textDecoration(NoDecoration)])
+    |> css.inside("hr", [css.borderNone(), css.borderTop(css.px(1), Solid, t.line()), css.margin([css.px(4), css.zero()])])
+}
+pub fn styles.menuDanger(): css.Style { css.style("menu-danger", [css.raw("color", "var(--bad) !important")]) }
+pub fn styles.toasts(): css.Style {
+  css.style("toasts", [css.position(Fixed), css.right(css.px(20)), css.bottom(css.px(20)), css.zIndex(10), css.display(Flex), css.flexDirection(Column), css.gap([css.px(8)]), css.raw("max-width", "calc(100vw - 40px)")])
+}
+pub fn styles.toast(): css.Style {
+  css.style("toast", [css.position(Static), css.margin([css.zero()]), css.width(css.auto()), css.maxWidth(css.px(380)), css.border(css.px(1), Solid, t.line()), css.radius([css.px(8)]),
+    css.padding([css.px(10), css.px(8), css.px(10), css.px(14)]), css.background(t.page()), css.color(t.ink()), css.fontSize(css.px(13)), css.shadow(css.zero(), css.px(6), css.px(20), css.rgba(20, 20, 30, 16))])
+    |> css.on("&[open]", [css.display(Flex), css.alignItems(Center), css.gap([css.px(10)])])
+    |> css.child("svg", [css.flexNone(), css.color(t.muted())])
+    |> css.child("span", [css.flex(1, 1, css.auto())])
+}
+pub fn styles.toastTone(tone: Tone): css.Style {
+  match tone {
+    Success => css.variant(styles.toast(), "ok", []) |> css.child("svg", [css.color(t.ok())]),
+    Attention => css.variant(styles.toast(), "attention", []) |> css.child("svg", [css.color(t.attn())]),
+    Danger => css.variant(styles.toast(), "danger", []) |> css.child("svg", [css.color(t.bad())]),
+    _ => styles.toast(),
+  }
+}
+pub fn styles.disclosure(): css.Style { css.style("disclosure", [css.borderTop(css.px(1), Solid, t.line()), css.padding([css.px(12), css.zero()])]) |> css.child("summary", [css.cursor(CursorPointer), css.fontWeight(600)]) |> css.on("&[open] > summary", [css.marginBottom(css.px(10))]) }
+
+// Tables that sort, and pages of them.
+/// A table whose cells may hold buttons: they line up in the middle.
+pub fn styles.grid(): css.Style { css.variant(styles.table(), "grid", []) |> css.on("& td", [css.raw("vertical-align", "middle")]) }
+pub fn styles.sort(): css.Style { css.style("sort", [css.color(css.inheritColor()), css.whiteSpace(WhiteNowrap)]) |> css.hover([css.color(t.ink())]) }
+pub fn styles.end(): css.Style { css.style("end", [css.raw("text-align", "right !important"), css.raw("font-variant-numeric", "tabular-nums")]) }
+pub fn styles.pages(): css.Style {
+  css.style("pages", [css.display(Flex), css.alignItems(Center), css.gap([css.px(4)]), css.flexWrap(Wrap), css.marginTop(css.px(12)), css.fontSize(css.px(13))])
+    |> css.child("a, & > span", [css.boxSizing(true), css.minWidth(css.px(32)), css.padding([css.px(5), css.px(9)]), css.radius([css.px(6)]), css.textAlign(TextCenter), css.color(t.text())])
+    |> css.on("& > a:hover", [css.background(t.pill()), css.textDecoration(NoDecoration)])
+    |> css.on("& > [aria-current=page]", [css.background(t.ink()), css.color(white())])
+}
+pub fn styles.progress(): css.Style {
+  css.style("progress", [css.display(Block), css.width(css.pct(100)), css.height(css.px(8)), css.raw("appearance", "none"), css.borderNone(), css.radius([css.px(4)]), css.overflow(OverflowHidden), css.background(t.pill()), css.raw("accent-color", "var(--ink)")])
+    |> css.on("&::-webkit-progress-bar", [css.background(t.pill())])
+    |> css.on("&::-webkit-progress-value", [css.background(t.ink())])
+    |> css.on("&::-moz-progress-bar", [css.background(t.ink())])
+}
+
 pub fn styles.tone(tone: Tone): css.Style {
   match tone {
     Neutral => css.style("tone-neutral", []),
@@ -356,11 +434,13 @@ pub fn styles.all(): List<css.Style> {
     styles.avatar(), styles.avatarSmall(), styles.avatarLarge(),
     styles.band(), styles.bandIn(), styles.bandTitle(), styles.meta(), styles.crumbs(), styles.sep(), styles.tabs(), styles.count(),
     styles.button(), styles.primary(), styles.danger(), styles.big(), styles.wide(),
-    styles.field(), styles.help(), styles.codeInput(), styles.form(),
+    styles.field(), styles.wrong(), styles.check(), styles.choices(), styles.help(), styles.codeInput(), styles.form(),
     styles.badge(), styles.badgeTone(Attention), styles.badgeTone(Success), styles.badgeTone(Danger), styles.badgeTone(Info),
     styles.notice(), styles.noticeText(), styles.noticeBody(), styles.tone(Attention), styles.tone(Success), styles.tone(Danger),
     styles.empty(), styles.emptyBody(), styles.cli(), styles.copy(),
     styles.items(), styles.itemTop(), styles.itemName(), styles.itemWhen(), styles.itemDesc(), styles.people(), styles.person(), styles.role(), styles.table(), styles.facts(),
+    styles.dialog(), styles.dialogHead(), styles.dialogBody(), styles.close(), styles.menu(), styles.menuDanger(), styles.toasts(), styles.toast(), styles.toastTone(Success), styles.toastTone(Attention), styles.toastTone(Danger), styles.disclosure(),
+    styles.grid(), styles.sort(), styles.end(), styles.pages(), styles.progress(),
     styles.version(), styles.swatch(0), styles.swatch(1), styles.swatch(2), styles.swatch(3), styles.hash(), styles.principal(),
     styles.source(), styles.diff(), styles.added(), styles.removed(),
     styles.figure(), styles.terminal(), styles.dots(), styles.termPrompt(), styles.termCommand(), styles.termOk(),
@@ -623,6 +703,200 @@ pub fn table(heads: List<Text>, rows: Html): Html {
   </table></div>
 }
 
+// ---------- buttons and fields that send something ----------
+
+/// The button that sends a form.
+pub fn button(kind: ButtonKind, label: Text): Html { <button class={buttonStyle(kind)}>{label}</button> }
+
+/// A field with what is wrong with it under it: draw the form again with this when it is refused.
+/// Put `aria-invalid="true"` on the input for its red edge.
+pub fn fieldWrong(label: Text, input: Html, wrong: Text): Html {
+  <label class={styles.field()}>{label}{input}<span class={styles.wrong()} role="alert">{wrong}</span></label>
+}
+
+/// One of several values: what the form sends, and what the reader sees.
+pub type Choice = { value: Text, label: Text }
+
+/// A choice that is sent as it reads.
+pub fn choice(value: Text): Choice { Choice { value, label: value } }
+
+/// A drop-down list, for [field]. `value` is the one chosen now; "" is the first.
+pub fn select(name: Text, choices: List<Choice>, value: Text): Html {
+  <select name={name}>{List.map(choices, fn(c) => <option value={c.value} selected={c.value == value}>{c.label}</option>)}</select>
+}
+
+/// A field of several lines, for [field].
+pub fn textArea(name: Text, value: Text, rows: Int): Html { <textarea name={name} rows={rows}>{value}</textarea> }
+
+/// A checkbox and its label. A form sends `name=yes` when it is ticked, and nothing when not.
+pub fn check(name: Text, label: Text, on: Bool): Html {
+  <label class={styles.check()}><input type="checkbox" name={name} value="yes" checked={on} />{label}</label>
+}
+
+/// Radio buttons: one of a few choices, all in view. `value` is the one chosen now.
+pub fn radios(legend: Text, name: Text, choices: List<Choice>, value: Text): Html {
+  <fieldset class={styles.choices()}><legend>{legend}</legend>{List.map(choices, fn(c) =>
+    <label class={styles.check()}><input type="radio" name={name} value={c.value} checked={c.value == value} />{c.label}</label>)}</fieldset>
+}
+
+// ---------- over the page: dialogs, menus, messages ----------
+
+fn internal.cross(): Html {
+  <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" /></svg>
+}
+
+/// A dialog over the page, closed until its [dialogButton] is pressed. Escape, the cross and a
+/// click beside it close it; so does a `live="parts"` form in it, once it is saved.
+///
+/// ```
+/// let html = Html.render(<>{ui.dialogButton(Primary, "new", "New project")}{ui.dialog("new", "New project", <p>Its name</p>)}</>);
+/// Text.contains(html, "commandfor=\"new\"") && Text.contains(html, "id=\"new\"")
+/// ```
+pub fn dialog(
+  /// Its `id`, which the button names.
+  id: Text,
+  /// Its heading, which is also its name for screen readers.
+  title: Text,
+  /// What is in it, usually a form.
+  body: Html,
+): Html {
+  <dialog class={styles.dialog()} id={id} closedby="any" aria-labelledby={id ++ "-title"}>
+    <div class={styles.dialogHead()}><h2 id={id ++ "-title"}>{title}</h2><button type="button" class={styles.close()} command="close" commandfor={id} aria-label="Close">{internal.cross()}</button></div>
+    <div class={styles.dialogBody()}>{body}</div>
+  </dialog>
+}
+
+/// The button that opens the dialog with this `id`.
+pub fn dialogButton(kind: ButtonKind, id: Text, label: Text): Html {
+  <button type="button" class={buttonStyle(kind)} command="show-modal" commandfor={id}>{label}</button>
+}
+
+/// A button that opens a menu under it. `items` are made with [menuLink], [menuAction],
+/// [menuDanger] and `<hr />`. Escape or a click elsewhere closes it.
+pub fn menu(id: Text, label: Text, items: Html): Html {
+  <><button type="button" class={styles.button()} popovertarget={id}>{label}<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2 3.5l3 3 3-3" /></svg></button>
+  <div class={styles.menu()} id={id} popover="auto">{items}</div></>
+}
+
+/// A menu's link.
+pub fn menuLink(href: Text, label: Text): Html { <a href={href}>{label}</a> }
+
+/// A menu's button that posts to `action` and changes parts of the page.
+pub fn menuAction(action: Text, label: Text): Html { <form live="parts" action={action} method="post"><button>{label}</button></form> }
+
+/// The same in red, for what cannot be taken back.
+pub fn menuDanger(action: Text, label: Text): Html {
+  <form live="parts" action={action} method="post"><button class={styles.menuDanger()}>{label}</button></form>
+}
+
+/// Where messages show, in the corner. Put it on the page once, after everything else, and send
+/// [toast]s into it: `parts.inside("toasts", ui.toast(Success, "Saved"))`.
+pub fn toasts(): Html { <div class={styles.toasts()} id="toasts" role="status"></div> }
+
+/// A short message in the corner that says what happened. It stays until the reader closes it
+/// or the next one takes its place, so nobody misses it.
+pub fn toast(tone: Tone, text: Text): Html {
+  <dialog class={styles.toastTone(tone)} open={true}>{icon(tone)}<span>{text}</span><form method="dialog"><button class={styles.close()} aria-label="Dismiss">{internal.cross()}</button></form></dialog>
+}
+
+/// A heading that opens to show more.
+pub fn disclosure(summary: Text, body: Html): Html { <details class={styles.disclosure()}><summary>{summary}</summary>{body}</details> }
+
+/// How far something has come: `done` of `total`.
+pub fn progress(label: Text, done: Int, total: Int): Html { <progress class={styles.progress()} value={done} max={std.Int.max(total, 1)} aria-label={label}></progress> }
+
+// ---------- tables that sort, and pages ----------
+
+/// The order of a table: by which column, and whether from the largest down. In an address it
+/// is `name` or `-name` ([sortText], [sortFrom]).
+pub type Sort = { by: Text, down: Bool }
+
+pub fn sortText(s: Sort): Text { if s.down { "-" ++ s.by } else { s.by } }
+
+/// Reads `?sort=`. A column that is not in the table gives `otherwise`, so the text can be used
+/// to pick an order without checking it again.
+pub fn sortFrom<r>(text: Text, columns: List<Column<r>>, otherwise: Sort): Sort {
+  let down = Text.startsWith(text, "-");
+  let by = if down { Text.substring(text, 1, Text.length(text)) } else { text };
+  if by != "" && std.List.any(columns, fn(c) => c.sort == by) { Sort { by, down } } else { otherwise }
+}
+
+/// A column: its heading, what sorting by it is called in the address ("" when it doesn't sort),
+/// whether it is lined up on the right, and a row's cell.
+pub type Column<r> = { label: Text, sort: Text, end: Bool, cell: fn(r) -> Html<Never> }
+
+/// A column that doesn't sort.
+pub fn column<r>(label: Text, cell: fn(r) -> Html<Never>): Column<r> { Column { label, sort: "", end: false, cell } }
+
+/// A column whose heading sorts the table: `sort` is its name in the address.
+pub fn sortable<r>(sort: Text, label: Text, cell: fn(r) -> Html<Never>): Column<r> { Column { label, sort, end: false, cell } }
+
+/// A column lined up on the right, for numbers.
+pub fn atEnd<r>(c: Column<r>): Column<r> { Column { end: true, ..c } }
+
+/// A table of `r`s. `key` names a row, so that it stays the same row when the table changes;
+/// `href` is the address of this table in another order.
+pub type Grid<r> = { id: Text, columns: List<Column<r>>, key: fn(r) -> Text, sort: Sort, href: fn(Sort) -> Text }
+
+/// A table with headings that sort it. Its `<tbody>` has the id `<id>-rows` and each row
+/// `<id>-<key>`, so a form can append, swap or remove one row ([gridRow]).
+pub fn grid<r>(g: Grid<r>, rows: List<r>, whenEmpty: Html): Html {
+  if List.isEmpty(rows) { whenEmpty } else {
+    <div class={styles.scroll()}><table class={styles.grid()}>
+      <thead><tr>{List.map(g.columns, fn(c) => internal.heading(c, g.sort, g.href))}</tr></thead>
+      <tbody id={g.id ++ "-rows"}>{List.map(rows, fn(x) => gridRow(g, x))}</tbody>
+    </table></div>
+  }
+}
+
+/// One row of a [grid].
+pub fn gridRow<r>(g: Grid<r>, x: r): Html {
+  let key = g.key;
+  <tr id={g.id ++ "-" ++ key(x)}>{List.map(g.columns, fn(c) => internal.cell(c, x))}</tr>
+}
+
+fn internal.cell<r>(c: Column<r>, x: r): Html {
+  let draw = c.cell;
+  <td class={if c.end { Some(styles.end()) } else { None }}>{Html.map(fn(n: Never) => n, draw(x))}</td>
+}
+
+fn internal.heading<r>(c: Column<r>, now: Sort, href: fn(Sort) -> Text): Html {
+  let here = c.sort != "" && c.sort == now.by;
+  <th scope="col" class={if c.end { Some(styles.end()) } else { None }} aria-sort={if here { Some(if now.down { "descending" } else { "ascending" }) } else { None }}>{
+    if c.sort == "" { <>{c.label}</> } else {
+      <a class={styles.sort()} live="parts" href={href(Sort { by: c.sort, down: here && !now.down })}>{c.label}{if here { if now.down { " ↓" } else { " ↑" } } else { "" }}</a>
+    }
+  }</th>
+}
+
+/// Links to the pages of a list: the first, the last and those around the one shown. Nothing
+/// when there is only one.
+pub fn pages(now: Int, last: Int, href: fn(Int) -> Text): Html {
+  if last < 2 { none() } else {
+    <nav class={styles.pages()} aria-label="Pages">{List.map(internal.pageNumbers(now, last), fn(n) =>
+      if n == 0 { <span aria-hidden="true">…</span> }
+      else if n == now { <a href={href(n)} live="parts" aria-current="page">{n}</a> }
+      else { <a href={href(n)} live="parts" aria-label={"Page " ++ Int.toText(n)}>{n}</a> })}</nav>
+  }
+}
+
+// The page numbers shown, with 0 for a gap.
+fn internal.pageNumbers(now: Int, last: Int): List<Int> {
+  let low = std.Int.max(now - 1, 2);
+  let high = std.Int.min(now + 1, last - 1);
+  std.List.flatten([
+    [1], if low == 3 { [2] } else if low > 3 { [0] } else { [] },
+    List.range(low, high + 1),
+    if high == last - 2 { [last - 1] } else if high < last - 2 { [0] } else { [] }, [last],
+  ])
+}
+
+/// Links to the next and the previous page of a list that is read with cursors. None for an end.
+pub fn olderNewer(newer: Option<Text>, older: Option<Text>): Html {
+  let link = fn(to: Option<Text>, label: Text) => match to { Some(h) => <a class={styles.button()} live="parts" href={h}>{label}</a>, None => none() };
+  <nav class={styles.row()} aria-label="Pages">{link(newer, "Newer")}{link(older, "Older")}</nav>
+}
+
 // ---------- people ----------
 
 pub type AvatarSize = Small | Medium | Large
@@ -803,4 +1077,36 @@ test versionsGetAStableWordNameAndSwatch {
 test theTerminalFigureMarksEachKindOfLine {
   let html = Html.render(terminal("Ship it", [Command("shadow promote"), Passed("3 tests"), Output("done")]));
   Text.contains(html, "<figcaption>Ship it</figcaption>") && Text.contains(html, ">shadow promote</span>") && Text.contains(html, "✓ </span>3 tests") && Text.contains(html, ">done</span>")
+}
+
+type internal.City = { name: Text, people: Int }
+
+fn internal.cityGrid(sort: Sort): Grid<internal.City> {
+  Grid { id: "cities", key: fn(c: internal.City) => c.name, sort, href: fn(s) => "/cities?sort=" ++ sortText(s), columns: [
+    sortable("name", "City", fn(c: internal.City) => <b>{c.name}</b>), atEnd(sortable("people", "People", fn(c: internal.City) => <>{c.people}</>)), column("", fn(_c: internal.City) => <>-</>),
+  ] }
+}
+
+test headingsSortAndTurnAround {
+  let g = internal.cityGrid(Sort { by: "name", down: false });
+  let html = Html.render(grid(g, [internal.City { name: "Oslo", people: 7 }], none()));
+  Text.contains(html, "aria-sort=\"ascending\"") && Text.contains(html, "href=\"/cities?sort=-name\">City ↑</a>") && Text.contains(html, "href=\"/cities?sort=people\">People</a>") &&
+  Text.contains(html, "<tbody id=\"cities-rows\"><tr id=\"cities-Oslo\"><td><b>Oslo</b></td>") && Html.render(grid(g, [], <p>None</p>)) == "<p>None</p>"
+}
+
+test onlyAColumnOfTheTableSorts {
+  let cols = internal.cityGrid(Sort { by: "name", down: false }).columns;
+  let first = Sort { by: "name", down: false };
+  let read = fn(t: Text) => sortText(sortFrom(t, cols, first));
+  read("-people") == "-people" && read("people") == "people" && read("") == "name" && read("-") == "name" && read("secret") == "name"
+}
+
+test pagesShowTheEndsAndTheNeighbours {
+  internal.pageNumbers(1, 2) == [1, 2] && internal.pageNumbers(1, 9) == [1, 2, 0, 9] && internal.pageNumbers(5, 9) == [1, 0, 4, 5, 6, 0, 9] &&
+  internal.pageNumbers(4, 7) == [1, 2, 3, 4, 5, 6, 7] && internal.pageNumbers(9, 9) == [1, 0, 8, 9] && Html.render(pages(1, 1, fn(_n) => "/")) == ""
+}
+
+test aToastClosesWithoutAScript {
+  let html = Html.render(toast(Success, "Saved <1>"));
+  Text.contains(html, " open") && Text.contains(html, "<form method=\"dialog\">") && Text.contains(html, "Saved &lt;1&gt;")
 }
