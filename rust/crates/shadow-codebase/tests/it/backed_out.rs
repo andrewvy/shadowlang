@@ -441,29 +441,35 @@ async fn docs_go_along_with_the_names() {
     assert!(cb.find_doc(&ns, &map, "cost").await.unwrap().is_none());
 }
 
+/// A type that only these definitions may look inside.
+fn email(by: &str) -> String {
+    format!("opaque type Email = {{ raw: Text }} for {by}\n")
+}
+
+/// Who may look inside it on a branch.
+async fn inside(cb: &mut Codebase, branch: &str) -> String {
+    let ns = ns_of(cb, branch).await;
+    let text = cb.view(&ns, "Email").await.unwrap();
+    text.split_once(" for ").unwrap().1.trim().to_string()
+}
+
 #[tokio::test]
 async fn who_may_look_inside_goes_back_too() {
-    let ty = |by: &str| format!("opaque type Email = {{ raw: Text }} for {by}\n");
-    let list = async |cb: &mut Codebase, branch: &str| {
-        let ns = ns_of(cb, branch).await;
-        let text = cb.view(&ns, "Email").await.unwrap();
-        text.split_once(" for ").unwrap().1.trim().to_string()
-    };
     let mut cb = fresh().await;
-    let base = ty("email.make, email.show") + "fn email.make(raw: Text): Email { Email { raw: raw } }\nfn email.show(e: Email): Text { e.raw }";
+    let base = email("email.make, email.show") + "fn email.make(raw: Text): Email { Email { raw: raw } }\nfn email.show(e: Email): Text { e.raw }";
     edit(&mut cb, "main", &base, "base").await;
-    let host = ty("email.make, email.show, email.host") + "fn email.host(e: Email): Text { e.raw }";
+    let host = email("email.make, email.show, email.host") + "fn email.host(e: Email): Text { e.raw }";
     let host = edit(&mut cb, "main", &host, "host").await;
     cb.fork("main", "older").await.unwrap();
-    let size = ty("email.make, email.show, email.host, email.size") + "fn email.size(e: Email): Text { e.raw }";
+    let size = email("email.make, email.show, email.host, email.size") + "fn email.size(e: Email): Text { e.raw }";
     edit(&mut cb, "main", &size, "size").await;
     let r = back_out(&mut cb, &host, "main").await;
     assert_eq!(ops(&r), ["- email.host", "- email.host may no longer look inside Email"]);
-    assert_eq!(list(&mut cb, "main").await, "email.make, email.show, email.size");
+    assert_eq!(inside(&mut cb, "main").await, "email.make, email.show, email.size");
     // It stays that way with a branch that had let it in, and comes back with it.
     edit(&mut cb, "older", "fn hosts(e: Email): Text { email.show(e) }", "hosts").await;
     merge(&mut cb, "older", "main").await;
-    assert_eq!(list(&mut cb, "main").await, "email.make, email.show, email.size");
+    assert_eq!(inside(&mut cb, "main").await, "email.make, email.show, email.size");
     let r = cb.pick(&host, "main", "human:me").await.unwrap();
     assert_eq!(ops(&r), ["+ email.host", "+ email.host may look inside Email"]);
     adds_up(&mut cb, "main").await;
@@ -485,5 +491,166 @@ async fn what_others_did_as_well_stays_until_theirs_is_taken_back_too() {
         cb.fork("main", id).await.unwrap();
         assert_eq!(cb.pick(id, id, "human:me").await.unwrap().result, four);
         adds_up(&mut cb, id).await;
+    }
+}
+
+#[tokio::test]
+async fn code_that_a_change_let_look_inside_a_type_goes_with_it() {
+    let mut cb = fresh().await;
+    let base = email("email.make") + "fn email.make(raw: Text): Email { Email { raw: raw } }\nfn email.show(e: Email): Text { \"?\" }";
+    edit(&mut cb, "main", &base, "base").await;
+    // This change writes nothing else.
+    let lets = edit(&mut cb, "main", &email("email.make, email.show"), "let it look").await;
+    let r = back_out(&mut cb, &lets, "main").await;
+    assert_eq!(ops(&r), ["- email.show may no longer look inside Email"]);
+    assert_eq!(inside(&mut cb, "main").await, "email.make");
+    cb.pick(&lets, "main", "human:me").await.unwrap();
+    assert_eq!(inside(&mut cb, "main").await, "email.make, email.show");
+    let shows = edit(&mut cb, "main", "fn email.show(e: Email): Text { e.raw }", "show it").await;
+    let e = cb.back_out(&lets, "main", false, "human:me").await.unwrap_err();
+    let [lets_short, shows] = [&lets, &shows].map(|id| shadow_core::short_hash(id));
+    assert_eq!(e.message(), format!("cannot back out {lets_short}: 1 change on 'main' builds on it: {shows} show it"));
+    cb.back_out(&lets, "main", true, "human:me").await.unwrap();
+    adds_up(&mut cb, "main").await;
+    assert_eq!(inside(&mut cb, "main").await, "email.make");
+    assert_eq!(body(&mut cb, "main", "email.show").await.unwrap(), "\"?\"");
+}
+
+#[tokio::test]
+async fn what_was_backed_out_for_another_reason_stays_out() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let checkout = edit(&mut cb, "main", "fn checkout(): Int { total() }", "checkout").await;
+    let coupons = edit(&mut cb, "main", "fn coupon(): Int { 1 }", "coupons").await;
+    edit(&mut cb, "main", "fn checkout(): Int { total() - coupon() }", "checkout with coupons").await;
+    let r = cb.back_out(&coupons, "main", true, "human:me").await.unwrap();
+    assert_eq!(ops(&r), ["~ checkout", "- coupon"]);
+    assert_eq!(body(&mut cb, "main", "checkout").await.unwrap(), "total()");
+    // Without a checkout nothing needs the coupons to be out, but nobody asked for them either.
+    let r = back_out(&mut cb, &checkout, "main").await;
+    assert_eq!(ops(&r), ["- checkout"]);
+    let out = cb.changes("main", 1).await.unwrap().changes.remove(0).id;
+    let r = back_out(&mut cb, &out, "main").await;
+    assert_eq!(ops(&r), ["+ checkout"]);
+    assert_eq!(body(&mut cb, "main", "checkout").await.unwrap(), "total()");
+}
+
+#[tokio::test]
+async fn an_older_branch_changes_what_was_backed_out() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "without").await.unwrap();
+    let bad = edit(&mut cb, "main", "fn price(): Int { 300 }", "in cents").await;
+    cb.fork("main", "with").await.unwrap();
+    back_out(&mut cb, &bad, "main").await;
+
+    // One that was made on what is there now is the next version, as if nothing had happened.
+    edit(&mut cb, "without", "fn price(): Int { 4 }", "four").await;
+    for (from, into) in [("without", "main"), ("main", "without")] {
+        let on = format!("{from} into {into}");
+        cb.fork(into, &on).await.unwrap();
+        merge(&mut cb, from, &on).await;
+        assert!(held(&mut cb, &on).await.is_empty(), "{on}");
+        assert_eq!(body(&mut cb, &on, "price").await.unwrap(), "4", "{on}");
+    }
+
+    // One that was made on what was backed out is at odds with that.
+    let dear = edit(&mut cb, "with", "fn price(): Int { 350 }", "dearer").await;
+    merge(&mut cb, "with", "main").await;
+    assert_eq!(held(&mut cb, "main").await, ["price"]);
+    assert_eq!(body(&mut cb, "main", "price").await.unwrap(), "3");
+    for (how, is) in [("bring back what it was made on", "350"), ("back it out too", "3")] {
+        cb.fork("main", how).await.unwrap();
+        if is == "3" {
+            back_out(&mut cb, &dear, how).await
+        } else {
+            cb.pick(&bad, how, "human:me").await.unwrap()
+        };
+        adds_up(&mut cb, how).await;
+        assert!(held(&mut cb, how).await.is_empty(), "{how}");
+        assert_eq!(body(&mut cb, how, "price").await.unwrap(), is, "{how}");
+    }
+}
+
+#[tokio::test]
+async fn two_branches_back_out_the_same_change() {
+    let (mut cb, bad) = a_bad_price().await;
+    for branch in ["main", "older"] {
+        back_out(&mut cb, &bad, branch).await;
+    }
+    edit(&mut cb, "older", "fn price(): Int { 7 }", "seven").await;
+    for (from, into) in [("older", "main"), ("main", "older")] {
+        merge(&mut cb, from, into).await;
+        assert!(held(&mut cb, into).await.is_empty());
+        assert_eq!(body(&mut cb, into, "price").await.unwrap(), "7");
+    }
+}
+
+/// Where two sides say different things of a change, whoever changed something since they parted
+/// has it their way.
+#[tokio::test]
+async fn one_side_changes_its_mind_twice() {
+    let (mut cb, bad) = a_bad_price().await;
+    // `twice` takes it back and brings it back: it is where they parted.
+    for (start, is) in [("in effect", "3"), ("out", "300")] {
+        let [once, twice] = ["once", "twice"].map(|b| format!("{b}, {start}"));
+        for b in [&once, &twice] {
+            cb.fork("main", b).await.unwrap();
+        }
+        let flip = async |cb: &mut Codebase, branch: &str, out: bool| {
+            if out { cb.back_out(&bad, branch, false, "human:me").await } else { cb.pick(&bad, branch, "human:me").await }.unwrap();
+        };
+        let was_in = start == "in effect";
+        flip(&mut cb, &once, was_in).await;
+        flip(&mut cb, &twice, was_in).await;
+        flip(&mut cb, &twice, !was_in).await;
+        for (from, into) in [(&twice, &once), (&once, &twice)] {
+            merge(&mut cb, from, into).await;
+            assert_eq!(body(&mut cb, into, "price").await.unwrap(), is, "{into}");
+            assert!(held(&mut cb, into).await.is_empty(), "{into}");
+        }
+        if was_in {
+            back_out(&mut cb, &bad, "main").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_was_deleted_by_mistake_goes_on() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn count(): Int { 2 }", "base").await;
+    cb.fork("main", "older").await.unwrap();
+    let gone = change(&mut cb, "main", &delete("count")).await;
+    back_out(&mut cb, &gone, "main").await;
+    change(&mut cb, "main", &rename("count", "amount")).await;
+    // Code of a branch that knows none of this calls it what it is called now.
+    edit(&mut cb, "older", "fn twice(): Int { count() * 2 }", "twice").await;
+    merge(&mut cb, "older", "main").await;
+    assert_eq!(body(&mut cb, "main", "twice").await.unwrap(), "amount() * 2");
+}
+
+/// A back-out can leave all code as it is. What is done to those names after it knows of it all
+/// the same.
+#[tokio::test]
+async fn a_back_out_counts_where_it_changes_no_code() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "release").await.unwrap();
+    let start = cb.ns_hash_of("main").await.unwrap();
+    let bad = edit(&mut cb, "main", "fn price(): Int { 300 }", "in cents").await;
+    let same = edit(&mut cb, "main", "fn price(): Int { 3 }", "as before").await;
+    let r = cb.back_out(&bad, "main", true, "human:me").await.unwrap();
+    assert_eq!((ops(&r), r.result), (vec![], start.clone()));
+    let out = cb.get_change(&cb.change_id(r.patch.as_deref().unwrap()).await.unwrap()).await.unwrap();
+    let price = ns_of(&mut cb, "main").await["price"].clone();
+    assert_eq!(out.undo.unwrap().kept.into_iter().collect::<Vec<_>>(), [("price".to_string(), Some(price))]);
+    let five = edit(&mut cb, "main", "fn price(): Int { 5 }", "five").await;
+    let r = back_out(&mut cb, &five, "main").await;
+    let last = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
+    assert_eq!(cb.pick(&last, "release", "human:me").await.unwrap().result, start);
+    adds_up(&mut cb, "release").await;
+    for id in [&bad, &same, &five] {
+        let e = cb.back_out(id, "release", false, "human:me").await.unwrap_err();
+        assert!(e.message().contains("is backed out of 'release' already"), "{}", e.message());
     }
 }
