@@ -23,3 +23,4 @@ mod secrets;
 mod serve;
 mod sql;
 mod std_upgrade;
+mod trust_rules;

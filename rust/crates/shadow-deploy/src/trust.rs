@@ -215,9 +215,14 @@ fn d_anyone() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvRule {
-    /// "always": every change to what is served needs approval. "widening": only new effects, routes, grants or policy changes.
+    /// "always": every change to what is served needs approval. "widening": only what lets it do
+    /// more, such as new effects, routes and grants, and what `writes` asks for.
     #[serde(default = "d_always")]
     pub approve: String,
+    /// The tables, by the names they were made with, for which every change to the code that
+    /// writes them needs approval. `acme/accounts.*` are all of a library's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
     /// Distinct humans needed.
     #[serde(default = "d_one")]
     pub min: i64,
@@ -237,7 +242,16 @@ pub struct EnvRule {
 
 impl Default for EnvRule {
     fn default() -> Self {
-        EnvRule { approve: d_always(), min: 1, irreversible_min: None, not_initiator: None, rollback: d_anyone(), adopt: None }
+        EnvRule { approve: d_always(), writes: vec![], min: 1, irreversible_min: None, not_initiator: None, rollback: d_anyone(), adopt: None }
+    }
+}
+
+impl EnvRule {
+    /// What needs approval, in a few words: "always", or "widening and changes to the code that
+    /// writes payments".
+    pub fn asks(&self) -> String {
+        let writes = if self.writes.is_empty() { String::new() } else { format!(" and changes to the code that writes {}", self.writes.join(" or ")) };
+        format!("{}{writes}", self.approve)
     }
 }
 
@@ -1039,10 +1053,13 @@ impl Trust {
                     Some(r) => {
                         out.push(format!("Make {env} strict"));
                         out.push(if r.approve == "widening" {
-                            format!("A change to {env} that widens effects, routes or grants needs {}.", approvals(r.min))
+                            format!("A change to {env} that widens effects, routes or grants, or what a route writes or sends, needs {}.", approvals(r.min))
                         } else {
                             format!("Every change to {env} needs {}.", approvals(r.min))
                         });
+                        if r.approve == "widening" && !r.writes.is_empty() {
+                            out.push(format!("So does every change to the code that writes the table {}.", r.writes.join(" or ")));
+                        }
                         if let Some(n) = r.irreversible_min.filter(|n| *n > r.min) {
                             out.push(format!("One that can do something that can't be undone needs {}.", approvals(n)));
                         }

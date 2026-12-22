@@ -1,0 +1,51 @@
+//! `shadow trust env <env> --strict`: what a rule for an environment can ask for.
+
+use std::path::Path;
+use std::process::Command;
+
+fn shadow(work: &Path, args: &[&str]) -> (bool, String) {
+    let o =
+        Command::new(env!("CARGO_BIN_EXE_shadow")).args(args).current_dir(work).env("SHADOW_HOME", work.join(".shadow")).env("NO_COLOR", "1").output().unwrap();
+    (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+fn ok(work: &Path, args: &[&str]) -> String {
+    let (ok, out) = shadow(work, args);
+    assert!(ok, "shadow {}: {out}", args.join(" "));
+    out
+}
+
+#[test]
+fn a_rule_names_tables_that_exist_by_what_they_were_made_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let app = "type Row = { n: Int }\ntable payments: Table<Text, Row>\ntable notes: Table<Text, Row>\nfn total(_req: Request): Int / {Db<payments>} { Table.count(payments) }";
+    std::fs::write(work.join("app.shd"), app).unwrap();
+    ok(work, &["init"]);
+    ok(work, &["edit", "app.shd"]);
+    ok(work, &["env", "create", "prod", "--grant", "Db", "--route", "GET /total=total"]);
+    ok(work, &["promote", "prod"]);
+    ok(work, &["rename", "payments", "charges"]);
+    ok(work, &["trust", "init", "--human", "human:morgan", "--dev"]);
+
+    let rule = |more: &[&str]| shadow(work, &[&["trust", "env", "prod", "--strict"], more].concat());
+    let widening = |more: &[&str]| rule(&[&["--approve", "widening"], more].concat());
+    for ((done, out), says) in [
+        (rule(&["--writes", "charges"]), "--writes goes with --approve widening"),
+        (rule(&["--approve", "widenin"]), "--approve is always or widening, not widenin"),
+        (widening(&["--rollback", "nobody"]), "--rollback is anyone or human, not nobody"),
+        (widening(&["--min", "two"]), "--min takes a number, not two"),
+        (widening(&["--writes", "chrages"]), "a table with a similar name exists: `charges`"),
+        (widening(&["--writes", "charges,somethingElse"]), "tables: charges, notes"),
+    ] {
+        assert!(!done && out.contains(says), "{says}: {out}");
+    }
+
+    // The version served now still calls it payments. Both names are the same table.
+    let (done, out) = widening(&["--writes", "charges,notes", "--writes", "payments"]);
+    assert!(done && out.contains("The table charges was made as payments"), "{out}");
+    let log = ok(work, &["trust", "show"]);
+    assert!(log.contains("prod: approve widening and changes to the code that writes payments or notes, 1 person"), "{log}");
+    let env = ok(work, &["env", "show", "prod"]);
+    assert!(env.contains("strict: approve widening and changes to the code that writes payments or notes, 1 person"), "{env}");
+}

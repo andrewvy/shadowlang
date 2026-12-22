@@ -21,7 +21,7 @@ use approve::Change;
 use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table, pad};
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
-use shadow_codebase::{EditRequest, NsMap};
+use shadow_codebase::{EditRequest, NsMap, TableNames};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
@@ -31,6 +31,7 @@ use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
 use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::{Sign, SshKeygenSigner};
+use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_runtime::tablecheck::{Moved, read_sql_state};
@@ -138,8 +139,10 @@ Approvals and trust
   shadow trust init                         on a Hub: say who can approve changes, with your passkey
   shadow trust init --human human:you --key <handle> [--key ..] [--threshold N] | --dev
   shadow trust show | pending | sign <id> | add-key <human:name> --key <handle> | revoke <keyId>
-  shadow trust env <env> --strict [--approve always|widening] [--min N] [--irreversible-min N]
-                  [--not-initiator] [--rollback anyone|human] | --relaxed
+  shadow trust env <env> --strict [--approve always|widening] [--writes <table>,..] [--min N]
+                  [--irreversible-min N] [--not-initiator] [--rollback anyone|human] | --relaxed
+                                            --approve widening asks for changes that let it do more, and with
+                                            --writes for every change to the code that writes these tables
   shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] | --off   what a merge into it needs
   shadow trust hub ed25519:<key> | --next | --none
   shadow trust algorithms [--human a,b] [--agent a,b] [--hub a,b] [--retire a] [--distrust a] [--allow a]
@@ -1928,7 +1931,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         "show" => {
             let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
             let trust = ws.envs.trust().await?;
-            let rule = trust.as_ref().and_then(|t| t.rule(&name).cloned());
+            let mut rule = trust.as_ref().and_then(|t| t.rule(&name).cloned());
+            if let (Some(rule), Some(ns)) = (rule.as_mut().filter(|r| !r.writes.is_empty()), &r.ns) {
+                let ns = ws.envs.cb.get_ns(ns).await?;
+                ws.envs.cb.load_ns(&ns).await?;
+                let names = TableNames::new(&ws.envs.cb, &ns);
+                rule.writes = rule.writes.iter().map(|made| names.called(made)).collect();
+            }
             let signed_by = match (&r.key_id, &trust) {
                 (Some(k), Some(t)) => t.describe_key(k),
                 _ => format!("{}{}", r.signer, if r.key_id.is_some() { " (key not enrolled)" } else { "" }),
@@ -1995,7 +2004,7 @@ fn env_show(
         format!(
             "  {}",
             match rule {
-                Some(ru) => format!("strict: approve {}, {}, rollback by {}", ru.approve, shadow_deploy::util::people(ru.min), ru.rollback),
+                Some(ru) => format!("strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
                 None => "relaxed: no human approval needed".into(),
             }
         ),
@@ -2888,26 +2897,56 @@ async fn approvers(ws: &mut Workspace, a: &Args, key: Option<&str>) -> R<Vec<Box
     Ok(vec![human_signer(ws, &by, key).await?])
 }
 
+/// The names that these tables were made with, which they keep when they are renamed.
+async fn made_as(ws: &mut Workspace, env: &str, branch: &str, tables: &[String]) -> R<Vec<String>> {
+    let mut versions = vec![ws.envs.cb.ns_hash_of(branch).await?];
+    versions.extend(ws.envs.get(env).await?.and_then(|(cur, _)| cur.ns));
+    let mut names = vec![];
+    for h in versions {
+        let ns = ws.envs.cb.get_ns(&h).await?;
+        ws.envs.cb.load_ns(&ns).await?;
+        names.push(TableNames::new(&ws.envs.cb, &ns));
+    }
+    let mut out: Vec<String> = vec![];
+    for t in tables {
+        let Some(made) = names.iter().find_map(|n| n.made(t)) else {
+            let (all, mut e) = (names[0].all(), err("missing", format!("{branch} has no table '{t}'")));
+            match close_matches(t, &all).first() {
+                Some(c) => e.help.push(Help::msg(format!("a table with a similar name exists: `{c}`"))),
+                None if !all.is_empty() => e.notes.push(format!("tables: {}", all.join(", "))),
+                None => {}
+            }
+            return Err(e);
+        };
+        if made != t && table_library(made).is_none() {
+            eprintln!("The table {t} was made as {made}. The rule keeps that name, so it holds however the table is renamed.");
+        }
+        if !out.iter().any(|x| x == made) {
+            out.push(made.to_string());
+        }
+    }
+    Ok(out)
+}
+
 /// Says in the trust log what changes to `env` need. Err(code): nobody can approve changes here
 /// yet, and the command said how to set that up.
 async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later: &str) -> R<Result<Landed, u8>> {
-    let who = ws.identity.clone();
-    let trust = match approve::trust_log(ws, a, json, &who).await? {
-        Ok(t) => t,
-        Err(code) => return Ok(Err(code)),
-    };
-    let num = |k: &str| a.flag(k).and_then(|v| v.parse::<i64>().ok());
+    let num = |k: &str| a.flag(k).map(|v| v.parse::<i64>().map_err(|_| err("usage", format!("--{k} takes a number, not {v}")))).transpose();
     let mut rule = if a.on("relaxed") {
         None
     } else {
         Some(env_rule(RuleFlags {
             approve: a.flag("approve").map(str::to_string),
-            min: num("min"),
-            irreversible_min: num("irreversible-min"),
+            writes: a.all("writes").iter().flat_map(|w| w.split(',')).map(str::trim).filter(|w| !w.is_empty()).map(str::to_string).collect(),
+            min: num("min")?,
+            irreversible_min: num("irreversible-min")?,
             not_initiator: if a.on("not-initiator") { Some(true) } else { None },
             rollback: a.flag("rollback").map(str::to_string),
         })?)
     };
+    if let Some(r) = rule.as_mut().filter(|r| !r.writes.is_empty()) {
+        r.writes = made_as(ws, env, a.flag("on").unwrap_or("main"), &r.writes).await?;
+    }
     if let Some(r) = rule.as_mut()
         && let Some(cur) = ws.store.get(&format!("refs/env/{env}")).await.map_err(|e| err("store", e.to_string()))?
         && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
@@ -2915,6 +2954,12 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     {
         r.adopt = serde_json::from_value(adopt).ok();
     }
+    // Setting up who approves takes a person's time, so it comes once the rule is known to be right.
+    let who = ws.identity.clone();
+    let trust = match approve::trust_log(ws, a, json, &who).await? {
+        Ok(t) => t,
+        Err(code) => return Ok(Err(code)),
+    };
     let mut op = Map::new();
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!(env));
@@ -2922,8 +2967,11 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     let entry = trust.next(op, &ws.identity);
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    if let Some(serves) = rule.and_then(|r| r.adopt).filter(|_| !refs.is_empty()) {
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is; every change after it needs approval.", short_hash(&serves.ns));
+    if let Some(r) = rule.filter(|_| !refs.is_empty())
+        && let Some(serves) = &r.adopt
+    {
+        let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
+        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", short_hash(&serves.ns));
     }
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
     approve::trust_change(ws, a, json, r, later).await

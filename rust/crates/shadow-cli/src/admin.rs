@@ -162,6 +162,7 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
 
 pub struct RuleFlags {
     pub approve: Option<String>,
+    pub writes: Vec<String>,
     pub min: Option<i64>,
     pub irreversible_min: Option<i64>,
     pub not_initiator: Option<bool>,
@@ -170,16 +171,24 @@ pub struct RuleFlags {
 
 pub fn env_rule(o: RuleFlags) -> R<EnvRule> {
     let mut r = EnvRule::default();
+    let one_of = |flag: &str, v: String, all: [&str; 2]| match all.contains(&v.as_str()) {
+        true => Ok(v),
+        false => Err(err("usage", format!("--{flag} is {} or {}, not {v}", all[0], all[1]))),
+    };
     if let Some(a) = o.approve {
-        r.approve = a;
+        r.approve = one_of("approve", a, ["always", "widening"])?;
     }
+    if !o.writes.is_empty() && r.approve != "widening" {
+        return Err(err("usage", "--writes goes with --approve widening: without that, every change needs approval, whatever it writes"));
+    }
+    r.writes = o.writes;
     if let Some(m) = o.min {
         r.min = m;
     }
     r.irreversible_min = o.irreversible_min;
     r.not_initiator = o.not_initiator;
     if let Some(rb) = o.rollback {
-        r.rollback = rb;
+        r.rollback = one_of("rollback", rb, ["anyone", "human"])?;
     }
     if r.min < 1 {
         return Err(err("usage", "min must be at least 1"));

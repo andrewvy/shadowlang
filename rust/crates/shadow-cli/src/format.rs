@@ -149,7 +149,7 @@ pub fn describe_trust(t: &Trust) -> String {
     for (env, r) in &t.envs {
         lines.push(format!(
             "    {env}: approve {}, {}{}{}, rollback by {}",
-            r.approve,
+            r.asks(),
             people(r.min),
             r.irreversible_min.filter(|n| *n != 0).map(|n| format!(", {n} for irreversible effects")).unwrap_or_default(),
             if r.not_initiator == Some(true) { ", not the initiator" } else { "" },

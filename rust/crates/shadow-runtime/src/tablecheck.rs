@@ -102,8 +102,9 @@ async fn grown_in(cb: &mut Codebase, edges: &[Edge], from: &Type, to: &Type) -> 
     Ok(grown_edges(&|h| cb.try_def(h), from, to).into_iter().flatten().collect())
 }
 
-/// Names of tables whose new row shape the served version could not read back (no `down` path).
-pub async fn one_way_tables(cb: &mut Codebase, before: &[String], after: &[String]) -> Result<Vec<String>> {
+/// The tables whose rows have another shape in the new version, and whether that is one way: the
+/// served version could not read the new ones back (no `down` path).
+pub async fn moved_tables(cb: &mut Codebase, before: &[String], after: &[String]) -> Result<Vec<(String, bool)>> {
     if before.is_empty() {
         return Ok(vec![]);
     }
@@ -116,12 +117,13 @@ pub async fn one_way_tables(cb: &mut Codebase, before: &[String], after: &[Strin
             continue;
         }
         let (from, to) = (row_tag(&list[0].1.row), row_tag(&was.1.row));
+        if from == to {
+            continue;
+        }
         let mut edges = table_edges_in(&cb.store, &list[0].1).await;
         edges.extend(table_edges_in(&cb.store, &was.1).await);
         edges.extend(grown_in(cb, &edges, &was.1.row, &list[0].1.row).await?);
-        if from != to && find_path(&edges, &from, &to).is_none() {
-            out.push(name.clone());
-        }
+        out.push((name.clone(), find_path(&edges, &from, &to).is_none()));
     }
     Ok(out) // already sorted: BTreeMap order is the same as JavaScript's sort for table names
 }
@@ -210,7 +212,8 @@ pub async fn check_tables(
     };
     let old = if before.is_empty() { BTreeMap::new() } else { tables_in(cb, before).await? };
     let next = tables_in(cb, after).await?;
-    let ways = if kind == CheckKind::Promote { one_way_tables(cb, before, after).await? } else { vec![] };
+    let moved = if kind == CheckKind::Promote { moved_tables(cb, before, after).await? } else { vec![] };
+    let ways: Vec<String> = moved.into_iter().filter(|(_, one_way)| *one_way).map(|(table, _)| table).collect();
     let mut tables = vec![];
     let mut blocked = vec![];
     // Tables migrate when a server swaps versions, so the database holds exactly one shape
