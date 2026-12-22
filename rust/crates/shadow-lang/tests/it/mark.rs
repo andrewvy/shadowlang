@@ -18,6 +18,7 @@ fn marks(src: &str) -> Vec<String> {
         Mark::Text => 's',
         Mark::Name => 'n',
         Mark::Builtin => 'b',
+        Mark::Note => 'c',
     };
     lines.iter().flatten().filter_map(|p| p.c.map(|m| format!("{}:{}", letter(m), p.t))).collect()
 }
@@ -66,4 +67,14 @@ fn markup_and_texts_with_expressions_read_as_the_compiler_reads_them() {
 fn source_that_does_not_lex_comes_back_unmarked() {
     assert_eq!(marks("fn f(): Text { \"open }"), Vec::<String>::new());
     assert!(marked("", &known).is_empty());
+}
+
+#[test]
+fn a_note_is_what_no_token_reaches() {
+    let src = "// é: what it does\nfn f(): Int { // here\n  total(1) /// there\n}\n  // and after";
+    assert_eq!(marks(src), ["c:// é: what it does", "k:fn", "b:Int", "c:// here", "n:total", "c:/// there", "c:// and after"]);
+    // Two slashes in a text, in markup and in a text over several lines are none.
+    assert_eq!(marks("fn f(): Text { \"https://a.test\" }"), ["k:fn", "b:Text", "s:\"https://a.test\""]);
+    assert_eq!(marks("fn f(): Html { <p>https://a.test\n  // so</p> }"), ["k:fn", "b:Html"]);
+    assert_eq!(marks("fn f(): Text { \"\"\"\n// so\n\"\"\" }"), ["k:fn", "b:Text", "s:\"\"\"", "s:// so", "s:\"\"\""]);
 }

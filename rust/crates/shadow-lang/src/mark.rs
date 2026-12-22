@@ -1,5 +1,5 @@
 //! A definition's source in marked pieces, for a page that shows code: its keywords, its texts,
-//! and the names in it a reader can look up. The lexer finds them, so words between markup tags
+//! its notes, and the names in it a reader can look up. The lexer finds them, so words between markup tags
 //! and expressions inside a text are told apart as the compiler tells them.
 
 use crate::lexer::{T, Tok, lex};
@@ -20,6 +20,9 @@ pub enum Mark {
     /// A name the runtime provides.
     #[serde(rename = "b")]
     Builtin,
+    /// A `//` note. Stored code has none; code someone wrote for a document does.
+    #[serde(rename = "c")]
+    Note,
 }
 
 /// Some characters of a line, and what they are (None: nothing in particular).
@@ -122,10 +125,41 @@ fn stretches(toks: &[Tok], known: &dyn Fn(&str) -> Option<Mark>) -> Vec<(Pos, Po
     out
 }
 
+/// The notes of a source: a line's end from `//` on, where no token reaches.
+fn notes(toks: &[Tok], src: &str) -> Vec<(Pos, Pos, Mark)> {
+    let mut toks = toks.iter().filter(|t| t.t != T::Eof).peekable();
+    // Where the last token so far ends.
+    let mut done = Pos::new(1, 1);
+    let mut out = vec![];
+    for (n, line) in src.lines().enumerate() {
+        let n = n as u32 + 1;
+        while let Some(t) = toks.next_if(|t| t.pos.line <= n) {
+            done = t.end;
+        }
+        if done.line > n {
+            continue;
+        }
+        let from = if done.line == n { done.col } else { 1 };
+        let units: Vec<u16> = line.encode_utf16().collect();
+        let rest = String::from_utf16_lossy(&units[(from as usize - 1).min(units.len())..]);
+        let note = rest.trim_start();
+        if note.starts_with("//") {
+            let at = from + (rest.len() - note.len()) as u32;
+            out.push((Pos::new(n, at), Pos::new(n, units.len() as u32 + 1), Mark::Note));
+        }
+    }
+    out
+}
+
 /// A source line by line, in pieces. `known` says what a dotted name is, when a reader can look
 /// it up. A source that does not lex comes back whole, with nothing marked.
 pub fn marked(src: &str, known: &dyn Fn(&str) -> Option<Mark>) -> Vec<Vec<Piece>> {
-    let marks = lex(src).map(|toks| stretches(&toks, known)).unwrap_or_default();
+    let mut marks = vec![];
+    if let Ok(toks) = lex(src) {
+        marks = stretches(&toks, known);
+        marks.extend(notes(&toks, src));
+        marks.sort_by_key(|(from, ..)| (from.line, from.col));
+    }
     let mut marks = marks.into_iter().peekable();
     let mut out = vec![];
     for (n, line) in src.lines().enumerate() {
