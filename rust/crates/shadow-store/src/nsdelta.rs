@@ -27,6 +27,11 @@ pub const MAX_CHAIN: usize = 32;
 /// Names to hashes, in UTF-16 order.
 pub type Names = Vec<(String, String)>;
 
+/// About how many bytes of memory they take.
+pub(crate) fn in_memory(names: &Names) -> usize {
+    names.iter().map(|(n, h)| size_of::<(String, String)>() + n.len() + h.len()).sum()
+}
+
 /// What a namespace keeps beside its names, by the name of the part.
 pub type Parts = Map<String, Value>;
 

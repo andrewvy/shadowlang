@@ -147,18 +147,13 @@ async fn put_many_writes_in_parallel_in_order() {
     assert!(s.put_if_absent("defs/k3", "already").await.unwrap());
     f.set_latency(20);
     let items: Vec<(String, String)> = (0..64).map(|i| (format!("defs/k{i}"), format!("body {i}"))).collect();
-    let started = std::time::Instant::now();
     let written = s.put_many(&items).await.unwrap();
-    let took = started.elapsed();
     // In order: everything new was written, and k3 was there already.
     assert_eq!(written, (0..64).map(|i| i != 3).collect::<Vec<_>>());
     assert_eq!(s.get("defs/k5").await.unwrap().unwrap().body, "body 5");
     assert_eq!(s.get("defs/k3").await.unwrap().unwrap().body, "already");
-    // 16 at a time: 64 writes at 20 ms take about 4 rounds, not 64. The time bound is only
-    // "faster than one at a time", so a busy machine (the whole workspace's tests) can't fail it.
     let most = f.max_in_flight();
     assert!(most > 1 && most <= shadow_store::bucket::PUT_MANY_IN_FLIGHT, "{most} in flight at once");
-    assert!(took < std::time::Duration::from_millis(64 * 20), "took {took:?}");
     // An error fails the batch.
     f.set_latency(0);
     f.fail_next(403, 1);

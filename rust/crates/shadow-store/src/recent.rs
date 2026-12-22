@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Values by key, each with a weight. The ones used last stay, `max` in all and never less than
 /// half of that; what is put in or asked for again counts as used.
@@ -59,6 +60,25 @@ impl<K: Hash + Eq, V> Recent<K, V> {
         }
         self.old.remove(k).map(|(v, _)| v)
     }
+
+    /// Let go of every value that `keep` says no to.
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        self.old.retain(|k, _| keep(k));
+        self.young.retain(|k, (_, weight)| {
+            let kept = keep(k);
+            if !kept {
+                self.weight -= *weight;
+            }
+            kept
+        });
+    }
+}
+
+/// A number that nothing else in this process has: for one of several that share a memory to
+/// tell what is its own.
+pub fn number() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -101,6 +121,17 @@ mod tests {
         assert_eq!((r.remove(&3), r.remove(&3), r.weight), (Some(3), None, 0));
         assert_eq!(got(&mut r, 1), Some(2));
         assert_eq!((r.weight, r.old.len()), (5, 0), "used again, so in the younger half");
+    }
+
+    #[test]
+    fn some_can_be_let_go_of_at_once() {
+        let mut r = Recent::new(8);
+        for k in 0..6 {
+            r.put(k, k, 1);
+        }
+        assert_eq!((r.young.len(), r.old.len()), (2, 4));
+        r.retain(|k| k % 2 == 0);
+        assert_eq!((kept(&r), r.weight), (vec![0, 2, 4], 1));
     }
 
     /// What was there under a key goes even where the new value is not kept: it is out of date.

@@ -124,10 +124,7 @@ pub fn open_data_store(address: &str) -> R<Arc<dyn ObjectStore>> {
 pub async fn lease_data_store(store: Arc<dyn ObjectStore>) -> Arc<shadow_codestore::coherent::CoherentStore> {
     let log: shadow_codestore::service::Log = Arc::new(|m: &str| eprintln!("data: {m}"));
     let id = env_var("FLY_MACHINE_ID").filter(|x| !x.is_empty());
-    let c = shadow_codestore::coherent::CoherentStore::new(
-        store,
-        shadow_codestore::coherent::CoherentOptions { id, log: Some(log), max_entries: 20_000, max_bytes: 32 * 1024 * 1024, ..Default::default() },
-    );
+    let c = shadow_codestore::coherent::CoherentStore::new(store, shadow_codestore::coherent::CoherentOptions { id, log: Some(log), ..Default::default() });
     if !c.start().await {
         eprintln!("data: another server holds the data store's lease: reads go to the store, writes wait until it is free");
     }

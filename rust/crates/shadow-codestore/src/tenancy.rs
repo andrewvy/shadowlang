@@ -338,8 +338,6 @@ pub struct HubOptions {
     /// The shared bucket. Without it, each project keeps its objects in its own directory, and one machine serves.
     pub objects: Option<Arc<dyn ObjectStore>>,
     pub no_memory: bool,
-    /// Each project's share of memory.
-    pub memory_limits: Option<(usize, usize)>,
     pub gc_every_ms: Option<u64>,
     /// Offer projects' clients packs: each project's store is made format 2 when it starts here
     /// (ServeStoreOptions::packs). Registries keep loose objects.
@@ -1144,7 +1142,6 @@ impl Hub {
                     objects_dir: if store.is_some() { None } else { Some(project_dir(&h.o.dir, &p.id).join("objects")) },
                     objects: store,
                     no_memory: h.o.no_memory,
-                    memory_limits: Some(h.o.memory_limits.unwrap_or((10_000, 16 * 1024 * 1024))),
                     gc_every_ms: h.o.gc_every_ms,
                     packs: h.o.packs,
                     test_budget_ms: Some(h.o.test_budget_ms.unwrap_or(30_000)),
@@ -1216,7 +1213,6 @@ impl Hub {
                     objects: h.o.objects.clone().map(|o| Arc::new(PrefixedStore::new(o, &prefix)) as Arc<dyn ObjectStore>),
                     objects_dir: if h.o.objects.is_some() { None } else { Some(dir.join("objects")) },
                     no_memory: h.o.no_memory,
-                    memory_limits: Some(h.o.memory_limits.unwrap_or((10_000, 16 * 1024 * 1024))),
                     no_admin_token: true,
                     write_check: Some(Arc::new(move |tok: TokenRecord, key: String, body: String| {
                         let org = o3.clone();

@@ -24,7 +24,8 @@
 use crate::cache::safe_key;
 use crate::nsdelta::{self, Names, Stored};
 use crate::pack::{Pack, builtin_dictionary, is_content_name};
-use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY, PackedStore, RepackReport, is_packed_key, upgrade};
+use crate::packed::{FORMAT, FORMAT_KEY, INDEX_KEY, NAMES_BYTES, PackedStore, RepackReport, is_packed_key, upgrade};
+use crate::recent::Recent;
 use crate::{ObjectStore, PackAccepted, PackSupport, Result, StoreError};
 use shadow_core::StoredObject;
 use std::collections::HashMap;
@@ -78,6 +79,14 @@ pub fn reserved(key: &str) -> bool {
     key == FORMAT_KEY || key.starts_with("packs/") || key.starts_with("dicts/")
 }
 
+/// Namespaces by their hash: the names, and the links to a whole one.
+type Rebuilt = Recent<String, (Arc<Names>, usize)>;
+
+fn keep(done: &mut Rebuilt, h: &str, names: Arc<Names>, depth: usize) {
+    let size = nsdelta::in_memory(&names).min(NAMES_BYTES / 2);
+    done.put(h.to_string(), (names, depth), size);
+}
+
 pub struct PackHost {
     store: Arc<PackedStore>,
     pub limits: Limits,
@@ -112,7 +121,7 @@ impl PackHost {
         if self.store.format().await? < FORMAT {
             return Ok(None);
         }
-        let mut dicts: Vec<String> = self.store.index().await?.dicts.into_iter().collect();
+        let mut dicts = self.store.dicts().await?;
         let builtin = builtin_dictionary().id.clone();
         if !dicts.contains(&builtin) {
             dicts.push(builtin);
@@ -188,9 +197,9 @@ impl PackHost {
             .map_err(|e| refuse(500, "store", e.to_string()))?
             .map_err(|e| refuse(400, "usage", e.0))?;
         let mut bodies: Vec<(String, String)> = Vec::with_capacity(objects.len());
-        for (k, b) in &objects {
-            let body = std::str::from_utf8(b).map_err(|_| refuse(400, "usage", format!("{k} is not text")))?;
-            bodies.push((k.clone(), body.to_string()));
+        for (k, b) in objects {
+            let body = String::from_utf8(b).map_err(|_| refuse(400, "usage", format!("{k} is not text")))?;
+            bodies.push((k, body));
         }
         // Namespaces stored as changes, rebuilt from their bases in this pack or in the store.
         // One whose chain of bases, counted in the store as it is, would pass MAX_CHAIN is kept
@@ -198,7 +207,8 @@ impl PackHost {
         // of the store's (a namespace it read whole, or one the store already had in a longer
         // chain), and a refusal there would leave it no way to send its edit.
         let raw_ns: HashMap<&str, &str> = bodies.iter().filter_map(|(k, b)| k.strip_prefix("ns/").map(|h| (h, b.as_str()))).collect();
-        let mut rebuilt: HashMap<String, (Arc<Names>, usize)> = HashMap::new();
+        // The ones used last: a pack can hold thousands of a large project's, each as a small change.
+        let mut rebuilt = Recent::new(NAMES_BYTES);
         let mut whole: HashMap<String, Vec<u8>> = HashMap::new();
         for (k, body) in &bodies {
             let full = match k.strip_prefix("ns/").map(|h| (h, nsdelta::parse(body))) {
@@ -206,7 +216,7 @@ impl PackHost {
                     let (names, depth) = self.rebuild(h, &raw_ns, &mut rebuilt).await?;
                     let full = nsdelta::render_full(&names, &parts);
                     if depth > nsdelta::MAX_CHAIN {
-                        rebuilt.insert(h.to_string(), (names, 0));
+                        keep(&mut rebuilt, h, names, 0);
                         whole.insert(k.clone(), full.clone().into_bytes());
                     }
                     full
@@ -216,11 +226,11 @@ impl PackHost {
             shadow_core::verify::check_object(k, &full).map_err(|e| refuse(422, "hash", e))?;
             allow(k.clone(), full).await.map_err(|e| refuse(403, "guard", e))?;
         }
-        let objects: Vec<(String, Vec<u8>)> = objects
+        let objects: Vec<(String, Vec<u8>)> = bodies
             .into_iter()
             .map(|(k, b)| match whole.remove(&k) {
                 Some(full) => (k, full),
-                None => (k, b),
+                None => (k, b.into_bytes()),
             })
             .collect();
         let n = objects.len();
@@ -230,12 +240,7 @@ impl PackHost {
     }
 
     /// A namespace's names, following its changes through this pack and then the store.
-    async fn rebuild(
-        &self,
-        h: &str,
-        raw: &HashMap<&str, &str>,
-        done: &mut HashMap<String, (Arc<Names>, usize)>,
-    ) -> std::result::Result<(Arc<Names>, usize), Refusal> {
+    async fn rebuild(&self, h: &str, raw: &HashMap<&str, &str>, done: &mut Rebuilt) -> std::result::Result<(Arc<Names>, usize), Refusal> {
         let mut changes = vec![];
         let mut cur = h.to_string();
         let (base, base_depth) = loop {
@@ -270,7 +275,7 @@ impl PackHost {
         // bounded above, and the store's own chains by what it keeps.
         let depth = base_depth + changes.len();
         let names = Arc::new(changes.into_iter().rev().fold((*base).clone(), |n, (add, remove)| nsdelta::apply(&n, &add, &remove)));
-        done.insert(h.to_string(), (names.clone(), depth));
+        keep(done, h, names.clone(), depth);
         Ok((names, depth))
     }
 }

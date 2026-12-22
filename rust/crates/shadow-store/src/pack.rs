@@ -20,12 +20,19 @@
 //!
 //! Keys are sorted and unique, and the index sits at the end so a writer streams blocks first.
 
+use crate::recent::{Recent, number};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// Objects are grouped into blocks of at least this many bytes (the last one may be smaller).
 pub const BLOCK: usize = 64 * 1024;
+/// Unpacked blocks that this process keeps, in bytes: those of all its packs together. To
+/// unpack one again takes about 0.1 ms.
+const UNPACKED_BYTES: usize = 16 * 1024 * 1024;
+
+/// By their pack's number and their place in it.
+type Blocks = Recent<(u64, usize), Arc<Vec<u8>>>;
+static UNPACKED: LazyLock<Mutex<Blocks>> = LazyLock::new(|| Mutex::new(Recent::new(UNPACKED_BYTES)));
 
 pub const MAGIC: &[u8; 4] = b"SHPK";
 pub const VERSION: u8 = 1;
@@ -214,19 +221,23 @@ struct Entry {
     len: usize,
 }
 
-/// A pack read into memory and checked: its trailer, and that every block lies inside it and
-/// every object inside its block. Blocks are decompressed when first needed, then kept.
+/// A pack read into memory and checked: its trailer, that every block lies inside it, and every
+/// object inside its block and after the one before it. Blocks are decompressed when they are
+/// needed, and the ones used last are kept (UNPACKED_BYTES).
 pub struct Pack {
+    /// Tells its blocks from other packs' in UNPACKED.
+    number: u64,
     bytes: Vec<u8>,
     dict: Option<String>,
     blocks: Vec<Block>,
-    entries: BTreeMap<String, Entry>,
-    open: Vec<OnceLock<Vec<u8>>>,
+    /// The index, decompressed, and where in it each object is, in key order.
+    index: Vec<u8>,
+    objects: Vec<u32>,
 }
 
 impl std::fmt::Debug for Pack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Pack({} objects, {} bytes)", self.entries.len(), self.bytes.len())
+        write!(f, "Pack({} objects, {} bytes)", self.len(), self.bytes.len())
     }
 }
 
@@ -235,8 +246,8 @@ struct Reader<'a> {
     at: usize,
 }
 
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Result<&[u8], PackError> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PackError> {
         let end = self.at.checked_add(n).filter(|e| *e <= self.b.len()).ok_or_else(|| bad("the index runs past its end"))?;
         let s = &self.b[self.at..end];
         self.at = end;
@@ -250,6 +261,11 @@ impl Reader<'_> {
     }
     fn u64(&mut self) -> Result<u64, PackError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+    fn object(&mut self) -> Result<(&'a str, Entry), PackError> {
+        let len = self.u16()? as usize;
+        let key = std::str::from_utf8(self.take(len)?).map_err(|_| bad("a key is not UTF-8"))?;
+        Ok((key, Entry { block: self.u32()? as usize, offset: self.u32()? as usize, len: self.u32()? as usize }))
     }
 }
 
@@ -305,52 +321,57 @@ impl Pack {
             return Err(bad("bytes between the blocks and the index"));
         }
         let n = r.u32()? as usize;
-        let mut entries = BTreeMap::new();
-        let mut last: Option<String> = None;
+        let mut objects = vec![];
+        let mut last: Option<&str> = None;
+        let mut free = (0, 0);
         for _ in 0..n {
-            let klen = r.u16()? as usize;
-            let key = std::str::from_utf8(r.take(klen)?).map_err(|_| bad("a key is not UTF-8"))?.to_string();
-            let (block, offset, len) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-            if blocks.get(block).is_none_or(|b| offset.checked_add(len).is_none_or(|e| e > b.raw)) {
+            let at = r.at as u32;
+            let (key, e) = r.object()?;
+            if blocks.get(e.block).is_none_or(|b| e.offset.checked_add(e.len).is_none_or(|end| end > b.raw)) {
                 return Err(bad(format!("{key} lies outside its block")));
             }
-            if last.as_ref().is_some_and(|l| *l >= key) {
+            if last.is_some_and(|l| l >= key) {
                 return Err(bad("keys out of order"));
             }
-            last = Some(key.clone());
-            entries.insert(key, Entry { block, offset, len });
+            // So the objects are never bigger than the blocks, and one pass over the blocks reads them.
+            if (e.block, e.offset) < free {
+                return Err(bad(format!("{key} lies before the end of the object before it")));
+            }
+            free = (e.block, e.offset + e.len);
+            last = Some(key);
+            objects.push(at);
         }
         if r.at != r.b.len() {
             return Err(bad("bytes after the index"));
         }
-        let open = (0..blocks.len()).map(|_| OnceLock::new()).collect();
-        Ok(Pack { bytes, dict, blocks, entries, open })
+        objects.shrink_to_fit();
+        Ok(Pack { number: number(), bytes, dict, blocks, index, objects })
     }
 
-    /// The sha256 of the dictionary the frames need, if any.
     /// Bytes of every block once decompressed (what reading the whole pack costs in memory).
     pub fn raw_size(&self) -> usize {
         self.blocks.iter().map(|b| b.raw).sum()
     }
 
+    /// The sha256 of the dictionary the frames need, if any.
     pub fn dictionary(&self) -> Option<&str> {
         self.dict.as_deref()
     }
 
-    pub fn keys(&self) -> impl Iterator<Item = &String> {
-        self.entries.keys()
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.objects.iter().map(|at| self.object(*at).0)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.objects.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.objects.is_empty()
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.entries.contains_key(key)
+        self.find(key).is_some()
     }
 
     /// Bytes on disk or on the wire.
@@ -358,17 +379,37 @@ impl Pack {
         self.bytes.len()
     }
 
+    /// Bytes in memory, without the unpacked blocks.
+    pub(crate) fn in_memory(&self) -> usize {
+        self.bytes.len() + self.index.len() + size_of_val(&self.objects[..]) + size_of_val(&self.blocks[..])
+    }
+
+    fn object(&self, at: u32) -> (&str, Entry) {
+        Reader { b: &self.index, at: at as usize }.object().expect("parse read it")
+    }
+
+    fn find(&self, key: &str) -> Option<Entry> {
+        let i = self.objects.binary_search_by(|at| self.object(*at).0.cmp(key)).ok()?;
+        Some(self.object(self.objects[i]).1)
+    }
+
     /// One object's body, decompressed with `dict` (which must be the one the pack names).
     pub fn get(&self, key: &str, dict: Option<&Dictionary>) -> Result<Option<Vec<u8>>, PackError> {
-        let Some(e) = self.entries.get(key) else { return Ok(None) };
-        let block = self.block(e.block, dict)?;
+        let Some(e) = self.find(key) else { return Ok(None) };
+        let id = (self.number, e.block);
+        let kept = UNPACKED.lock().unwrap().get(&id).cloned();
+        let block = match kept {
+            Some(b) => b,
+            None => {
+                let b = Arc::new(self.unpack(e.block, dict)?);
+                UNPACKED.lock().unwrap().put(id, b.clone(), b.len());
+                b
+            }
+        };
         Ok(Some(block[e.offset..e.offset + e.len].to_vec()))
     }
 
-    fn block(&self, i: usize, dict: Option<&Dictionary>) -> Result<&[u8], PackError> {
-        if let Some(b) = self.open[i].get() {
-            return Ok(b);
-        }
+    fn unpack(&self, i: usize, dict: Option<&Dictionary>) -> Result<Vec<u8>, PackError> {
         let b = self.blocks[i];
         let frame = &self.bytes[b.offset..b.offset + b.len];
         let io = |e: std::io::Error| PackError(format!("block {i}: {e}"));
@@ -382,12 +423,23 @@ impl Pack {
         if out.len() != b.raw {
             return Err(PackError(format!("block {i} decompressed to {} bytes, not {}", out.len(), b.raw)));
         }
-        Ok(self.open[i].get_or_init(|| out))
+        Ok(out)
     }
 
-    /// Every object, decompressed.
+    /// Every object, decompressed. No block is kept for later.
     pub fn all(&self, dict: Option<&Dictionary>) -> Result<Vec<(String, Vec<u8>)>, PackError> {
-        self.entries.keys().map(|k| Ok((k.clone(), self.get(k, dict)?.expect("listed")))).collect()
+        let mut out = Vec::with_capacity(self.len());
+        let mut open: Option<(usize, Vec<u8>)> = None;
+        for at in &self.objects {
+            let (key, e) = self.object(*at);
+            let block = match open.take() {
+                Some((i, b)) if i == e.block => b,
+                _ => self.unpack(e.block, dict)?,
+            };
+            out.push((key.to_string(), block[e.offset..e.offset + e.len].to_vec()));
+            open = Some((e.block, block));
+        }
+        Ok(out)
     }
 }
 
@@ -438,21 +490,26 @@ mod tests {
         assert!(Pack::parse(bytes[..bytes.len() - 1].to_vec()).is_err());
         assert!(Pack::parse(vec![]).is_err());
         // Packs whose checksum holds but whose index lies.
-        let assemble = |entry: (u32, u32, u32), block_at: u64| {
+        let assemble = |objects: &[(&str, u32, u32, u32)], block_at: u64| {
             let frame = zstd::bulk::compress(b"abcdef", 3).unwrap();
             let mut out = MAGIC.to_vec();
             out.extend_from_slice(&[VERSION, 0]);
             out.extend_from_slice(&[0; 32]);
             out.extend_from_slice(&frame);
-            let mut index = 1u32.to_le_bytes().to_vec();
-            index.extend_from_slice(&block_at.to_le_bytes());
-            index.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-            index.extend_from_slice(&6u32.to_le_bytes());
-            index.extend_from_slice(&1u32.to_le_bytes());
-            index.extend_from_slice(&1u16.to_le_bytes());
-            index.push(b'k');
-            for x in [entry.0, entry.1, entry.2] {
-                index.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&frame);
+            let mut index = 2u32.to_le_bytes().to_vec();
+            for at in [block_at, block_at + frame.len() as u64] {
+                index.extend_from_slice(&at.to_le_bytes());
+                index.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                index.extend_from_slice(&6u32.to_le_bytes());
+            }
+            index.extend_from_slice(&(objects.len() as u32).to_le_bytes());
+            for (key, block, offset, len) in objects {
+                index.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                index.extend_from_slice(key.as_bytes());
+                for x in [block, offset, len] {
+                    index.extend_from_slice(&x.to_le_bytes());
+                }
             }
             let f = zstd::bulk::compress(&index, 3).unwrap();
             out.extend_from_slice(&f);
@@ -462,10 +519,20 @@ mod tests {
             out.extend_from_slice(&sum);
             out
         };
-        let good = Pack::parse(assemble((0, 2, 3), HEADER as u64)).unwrap();
+        let start = HEADER as u64;
+        let good = Pack::parse(assemble(&[("k", 0, 2, 3), ("l", 0, 5, 1), ("m", 1, 0, 6)], start)).unwrap();
         assert_eq!(good.get("k", None).unwrap().unwrap(), b"cde");
-        assert!(Pack::parse(assemble((0, 2, 5), HEADER as u64)).is_err(), "past the end of its block");
-        assert!(Pack::parse(assemble((1, 0, 1), HEADER as u64)).is_err(), "no such block");
-        assert!(Pack::parse(assemble((0, 0, 1), HEADER as u64 + 1)).is_err(), "a block out of place");
+        let all: Vec<Vec<u8>> = good.all(None).unwrap().into_iter().map(|(_, b)| b).collect();
+        assert_eq!(all, [b"cde".to_vec(), b"f".to_vec(), b"abcdef".to_vec()]);
+        let refused = |objects: &[(&str, u32, u32, u32)], block_at: u64| Pack::parse(assemble(objects, block_at)).unwrap_err().0;
+        assert!(refused(&[("k", 0, 2, 5)], start).contains("outside its block"));
+        assert!(refused(&[("k", 2, 0, 1)], start).contains("outside its block"), "no such block");
+        assert!(refused(&[("k", 0, 0, 1)], start + 1).contains("block 0 lies outside"), "a block out of place");
+        assert!(refused(&[("k", 0, 0, 1), ("k", 0, 1, 1)], start).contains("keys out of order"));
+        // Objects can't share bytes, or a small pack could stand for any number of them.
+        for second in [("l", 0, 0, 6), ("l", 0, 5, 1), ("l", 0, 0, 0)] {
+            assert!(refused(&[("k", 0, 1, 5), second], start).contains("before the end of the object before it"), "{second:?}");
+        }
+        assert!(refused(&[("k", 1, 0, 1), ("l", 0, 0, 1)], start).contains("before the end of the object before it"), "a block before");
     }
 }

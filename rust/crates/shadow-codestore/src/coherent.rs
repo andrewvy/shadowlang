@@ -7,19 +7,22 @@
 //! seconds. Memory is used only while the lease is held, and a Hub without the
 //! lease refuses writes, so a standby can't change data behind the holder's memory.
 //!
-//! Lists are remembered the same way: a prefix's keys stay true until a key under it is
-//! written or deleted here. A bucket's list is its slowest read (hundreds of milliseconds on
-//! Tigris), and every code page lists the store's branches and environments.
+//! Lists are remembered the same way: a folder's keys stay true until a key in it is written or
+//! deleted here. A bucket's list is its slowest read (hundreds of milliseconds on Tigris), and
+//! every code page lists the store's branches and environments.
+//!
+//! A Hub has a store for each project. What they remember has one limit for all of them, and what
+//! was used last stays.
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
-use indexmap::IndexMap;
 use serde_json::json;
 use shadow_core::StoredObject;
 use shadow_store::bucket::PUT_MANY_IN_FLIGHT;
+use shadow_store::recent::{Recent, number};
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 type R<T> = std::result::Result<T, StoreError>;
@@ -30,8 +33,6 @@ pub const LEASE_KEY: &str = "hub/lease";
 pub struct CoherentOptions {
     pub lease_ms: i64,
     pub renew_ms: u64,
-    pub max_entries: usize,
-    pub max_bytes: usize,
     /// Who holds the lease, as other machines see it.
     pub id: Option<String>,
     pub log: Option<crate::service::Log>,
@@ -40,71 +41,83 @@ pub struct CoherentOptions {
 
 impl Default for CoherentOptions {
     fn default() -> Self {
-        CoherentOptions { lease_ms: 15_000, renew_ms: 5_000, max_entries: 50_000, max_bytes: 64 * 1024 * 1024, id: None, log: None, now: None }
+        CoherentOptions { lease_ms: 15_000, renew_ms: 5_000, id: None, log: None, now: None }
     }
 }
 
 /// None: known not to exist.
 type Known = Option<StoredObject>;
 
+/// What this process remembers of objects, in bytes: all its stores together.
+const OBJECTS_BYTES: usize = 32 * 1024 * 1024;
+/// The same for lists.
+const LISTS_BYTES: usize = 8 * 1024 * 1024;
+/// Objects larger than this are not remembered.
+const OBJECT_MAX_BYTES: usize = 256 * 1024;
 /// Lists longer than this are not remembered.
 const LIST_MAX_KEYS: usize = 10_000;
-/// Remembered lists, at most this many bytes of keys in all (the least recently used go first).
-const LISTS_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// About what it takes to remember something, beside its text.
+const ENTRY_BYTES: usize = 200;
+/// Keys whose writes are counted, before the count starts over.
+const VERSIONS: usize = 10_000;
 
+/// By the number of the store, and the key or the folder.
+struct Memory {
+    objects: Recent<(u64, String), Known>,
+    lists: Recent<(u64, String), Arc<Vec<String>>>,
+}
+
+static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(|| Mutex::new(Memory { objects: Recent::new(OBJECTS_BYTES), lists: Recent::new(LISTS_BYTES) }));
+
+/// Where a store's own memory stands. Whoever holds this lock may lock MEMORY too, never the other
+/// way around.
 #[derive(Default)]
 struct Mem {
-    /// Oldest first; a hit moves an entry to the end.
-    map: IndexMap<String, Known>,
-    bytes: usize,
-    /// Bumped by every write of a key, so a read that started before it doesn't put an old value back.
+    /// Goes up when a write of a key starts, and again when it ends. What is read in between may be
+    /// the value before it: it is remembered only if this is the same after the read.
     version: HashMap<String, u64>,
+    /// The same for a write of any key: a list is remembered only if none ran alongside it.
+    writes: u64,
+    /// Goes up when everything is forgotten.
     epoch: u64,
     /// The lease as it is held: its tag, and until when.
     held: Option<(String, i64)>,
     /// The leases written since the last one known to have landed, and that one: the answer to a
     /// write can get lost, so any of them may be the one in the bucket.
     wrote: Vec<String>,
-    /// Lists by prefix, oldest use first, and the bytes of their keys.
-    lists: IndexMap<String, Arc<Vec<String>>>,
-    list_bytes: usize,
-    /// Bumped by every write (before and after it reaches the bucket), so a list that ran
-    /// alongside a write isn't remembered.
-    writes: u64,
 }
 
 impl Mem {
-    /// Forget every list a write of `key` changes.
-    fn wrote(&mut self, key: &str) {
-        self.writes += 1;
-        let mut freed = 0;
-        self.lists.retain(|prefix, keys| {
-            let keep = !key.starts_with(prefix.as_str());
-            if !keep {
-                freed += list_size(prefix, keys);
-            }
-            keep
-        });
-        self.list_bytes -= freed;
+    fn version(&self, key: &str) -> (u64, u64) {
+        (self.epoch, self.version.get(key).copied().unwrap_or(0))
     }
-}
 
-fn list_size(prefix: &str, keys: &[String]) -> usize {
-    prefix.len() + keys.iter().map(|k| k.len() + 16).sum::<usize>()
+    fn lists(&self) -> (u64, u64) {
+        (self.epoch, self.writes)
+    }
 }
 
 pub struct CoherentStore {
     pub inner: Arc<dyn ObjectStore>,
     pub id: String,
     opts: CoherentOptions,
+    /// Tells what it remembers from what other stores do.
+    number: u64,
     mem: Mutex<Mem>,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Nothing can ask for what it remembers any more.
+impl Drop for CoherentStore {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl CoherentStore {
     pub fn new(inner: Arc<dyn ObjectStore>, opts: CoherentOptions) -> Arc<CoherentStore> {
         let id = opts.id.clone().unwrap_or_else(|| format!("gk_{}", hex::encode(rand::random::<[u8; 6]>())));
-        Arc::new(CoherentStore { inner, id, opts, mem: Mutex::new(Mem::default()), timer: Mutex::new(None) })
+        Arc::new(CoherentStore { inner, id, opts, number: number(), mem: Mutex::new(Mem::default()), timer: Mutex::new(None) })
     }
 
     fn now(&self) -> i64 {
@@ -119,8 +132,11 @@ impl CoherentStore {
 
     /// Is this hub the bucket's only writer right now?
     pub fn leader(&self) -> bool {
-        let now = self.now();
-        self.mem.lock().unwrap().held.as_ref().is_some_and(|(_, until)| *until > now)
+        self.leads(&self.mem.lock().unwrap())
+    }
+
+    fn leads(&self, m: &Mem) -> bool {
+        m.held.as_ref().is_some_and(|(_, until)| *until > self.now())
     }
 
     /// Try to take or renew the lease. Returns whether it is held.
@@ -257,98 +273,72 @@ impl CoherentStore {
 
     fn clear(&self) {
         let mut m = self.mem.lock().unwrap();
-        m.map.clear();
-        m.bytes = 0;
-        m.lists.clear();
-        m.list_bytes = 0;
         m.epoch += 1;
+        let mut memory = MEMORY.lock().unwrap();
+        memory.objects.retain(|(store, _)| *store != self.number);
+        memory.lists.retain(|(store, _)| *store != self.number);
     }
 
-    /// Before a write of `key`: reads that ran alongside it aren't remembered.
-    fn bump(&self, key: &str) {
-        let mut m = self.mem.lock().unwrap();
-        m.wrote(key);
+    fn known(&self, key: &str) -> Option<Known> {
+        let m = self.mem.lock().unwrap();
+        if !self.leads(&m) {
+            return None;
+        }
+        MEMORY.lock().unwrap().objects.get(&(self.number, key.to_string())).cloned()
+    }
+
+    fn remember(&self, m: &Mem, key: &str, v: Known) {
+        let size = v.as_ref().map_or(0, |o| o.body.len());
+        if self.leads(m) && key != LEASE_KEY && size <= OBJECT_MAX_BYTES {
+            MEMORY.lock().unwrap().objects.put((self.number, key.to_string()), v, ENTRY_BYTES + key.len() + size);
+        }
+    }
+
+    fn known_list(&self, prefix: &str) -> Option<Arc<Vec<String>>> {
+        let m = self.mem.lock().unwrap();
+        if !self.leads(&m) {
+            return None;
+        }
+        MEMORY.lock().unwrap().lists.get(&(self.number, prefix.to_string())).cloned()
+    }
+
+    fn remember_list(&self, m: &Mem, prefix: &str, keys: &[String]) {
+        // The lease is written around the memory: never remember a list that may hold it.
+        let folder = prefix.ends_with('/') && !LEASE_KEY.starts_with(prefix);
+        if self.leads(m) && folder && keys.len() <= LIST_MAX_KEYS {
+            let size = ENTRY_BYTES + prefix.len() + keys.iter().map(|k| size_of::<String>() + k.len()).sum::<usize>();
+            MEMORY.lock().unwrap().lists.put((self.number, prefix.to_string()), Arc::new(keys.to_vec()), size);
+        }
+    }
+
+    /// A write of `key` starts or ends: from now on it may hold something else, and so may the
+    /// lists of the folders that it is in.
+    fn touch(&self, m: &mut Mem, key: &str) {
+        m.writes += 1;
         *m.version.entry(key.to_string()).or_default() += 1;
-        if m.version.len() > 4 * self.opts.max_entries {
+        if m.version.len() > VERSIONS {
             m.version.clear();
-            m.map.clear();
-            m.bytes = 0;
             m.epoch += 1;
         }
-    }
-
-    fn remember(&self, key: &str, v: Known) {
-        if !self.leader() || key == LEASE_KEY {
-            return;
-        }
-        let size = v.as_ref().map(|o| o.body.len()).unwrap_or(0);
-        let mut m = self.mem.lock().unwrap();
-        if let Some(old) = m.map.shift_remove(key) {
-            m.bytes -= old.map(|o| o.body.len()).unwrap_or(0);
-        }
-        if size > 256 * 1024 {
-            return;
-        }
-        m.map.insert(key.to_string(), v);
-        m.bytes += size;
-        while m.map.len() > self.opts.max_entries || m.bytes > self.opts.max_bytes {
-            let Some((_, old)) = m.map.shift_remove_index(0) else { break };
-            m.bytes -= old.map(|o| o.body.len()).unwrap_or(0);
+        let mut memory = MEMORY.lock().unwrap();
+        memory.objects.remove(&(self.number, key.to_string()));
+        for (slash, _) in key.match_indices('/') {
+            memory.lists.remove(&(self.number, key[..=slash].to_string()));
         }
     }
 
-    fn forget(&self, key: &str) {
-        let mut m = self.mem.lock().unwrap();
-        if let Some(old) = m.map.shift_remove(key) {
-            m.bytes -= old.map(|o| o.body.len()).unwrap_or(0);
-        }
-    }
-
-    /// Start a write of `key`.
     fn writing<'a>(&'a self, key: &'a str) -> Writing<'a> {
-        self.bump(key);
-        self.forget(key);
-        Writing { store: self, key }
+        let mut m = self.mem.lock().unwrap();
+        self.touch(&mut m, key);
+        Writing { store: self, key, version: m.version(key), landed: None }
     }
 
     /// Compare-and-swap in the bucket, and remember what is there now.
     async fn swap(&self, key: &str, body: &str, etag: Option<&str>) -> R<Option<String>> {
-        let writing = self.writing(key);
-        let tag = self.inner.put_if_match(key, body, etag).await;
-        drop(writing);
-        let tag = tag?;
-        if let Some(t) = &tag {
-            self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() }));
-        }
+        let mut writing = self.writing(key);
+        let tag = self.inner.put_if_match(key, body, etag).await?;
+        writing.landed = tag.clone().map(|etag| Some(StoredObject { body: body.into(), etag }));
         Ok(tag)
-    }
-
-    fn known_list(&self, prefix: &str) -> Option<Arc<Vec<String>>> {
-        if !self.leader() {
-            return None;
-        }
-        let mut m = self.mem.lock().unwrap();
-        let v = m.lists.shift_remove(prefix)?;
-        m.lists.insert(prefix.to_string(), v.clone());
-        Some(v)
-    }
-
-    fn remember_list(&self, prefix: &str, keys: Arc<Vec<String>>) {
-        // The lease is written around the memory: never remember a list that may hold it.
-        if !self.leader() || LEASE_KEY.starts_with(prefix) || keys.len() > LIST_MAX_KEYS {
-            return;
-        }
-        let size = list_size(prefix, &keys);
-        let mut m = self.mem.lock().unwrap();
-        if let Some(old) = m.lists.shift_remove(prefix) {
-            m.list_bytes -= list_size(prefix, &old);
-        }
-        m.lists.insert(prefix.to_string(), keys);
-        m.list_bytes += size;
-        while m.list_bytes > LISTS_MAX_BYTES {
-            let Some((p, old)) = m.lists.shift_remove_index(0) else { break };
-            m.list_bytes -= list_size(&p, &old);
-        }
     }
 
     /// Writes are refused while another hub may hold the lease.
@@ -361,30 +351,26 @@ impl CoherentStore {
         }
         Ok(())
     }
-
-    fn known(&self, key: &str) -> Option<Known> {
-        if !self.leader() {
-            return None;
-        }
-        let mut m = self.mem.lock().unwrap();
-        let v = m.map.shift_remove(key)?;
-        m.map.insert(key.to_string(), v.clone());
-        Some(v)
-    }
 }
 
 /// A write of `key` on its way to the bucket. It may land without a word: its answer gets lost, or
-/// the request it is for is cut off. So what was remembered of the key goes when the write starts.
-/// Reads and lists that ran alongside it, which may have seen the bucket as it was before, are not
-/// remembered.
+/// the request it is for is cut off. So nothing is known of the key until the write has ended, and
+/// after it only if the bucket said what it holds now, and nobody else wrote it meanwhile.
 struct Writing<'a> {
     store: &'a CoherentStore,
     key: &'a str,
+    version: (u64, u64),
+    landed: Option<Known>,
 }
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        self.store.bump(self.key);
+        let mut m = self.store.mem.lock().unwrap();
+        let alone = m.version(self.key) == self.version;
+        self.store.touch(&mut m, self.key);
+        if alone && let Some(v) = self.landed.take() {
+            self.store.remember(&m, self.key, v);
+        }
     }
 }
 
@@ -397,17 +383,11 @@ impl ObjectStore for CoherentStore {
         if let Some(k) = self.known(key) {
             return Ok(k);
         }
-        let (v, e) = {
-            let m = self.mem.lock().unwrap();
-            (m.version.get(key).copied().unwrap_or(0), m.epoch)
-        };
+        let before = self.mem.lock().unwrap().version(key);
         let o = self.inner.get(key).await?;
-        let same = {
-            let m = self.mem.lock().unwrap();
-            m.epoch == e && m.version.get(key).copied().unwrap_or(0) == v
-        };
-        if same {
-            self.remember(key, o.clone());
+        let m = self.mem.lock().unwrap();
+        if m.version(key) == before {
+            self.remember(&m, key, o.clone());
         }
         Ok(o)
     }
@@ -445,30 +425,67 @@ impl ObjectStore for CoherentStore {
         if let Some(keys) = self.known_list(prefix) {
             return Ok(keys.as_ref().clone());
         }
-        let (w, e) = {
-            let m = self.mem.lock().unwrap();
-            (m.writes, m.epoch)
-        };
+        let before = self.mem.lock().unwrap().lists();
         let keys = self.inner.list(prefix).await?;
-        let same = {
-            let m = self.mem.lock().unwrap();
-            m.writes == w && m.epoch == e
-        };
-        if same {
-            self.remember_list(prefix, Arc::new(keys.clone()));
+        let m = self.mem.lock().unwrap();
+        if m.lists() == before {
+            self.remember_list(&m, prefix, &keys);
         }
         Ok(keys)
     }
     async fn delete(&self, key: &str) -> R<bool> {
         self.may_write(key)?;
-        let writing = self.writing(key);
-        let ok = self.inner.delete(key).await;
-        drop(writing);
-        let ok = ok?;
-        self.remember(key, None);
+        let mut writing = self.writing(key);
+        let ok = self.inner.delete(key).await?;
+        writing.landed = Some(None);
         Ok(ok)
     }
     async fn describe(&self) -> R<StoreInfo> {
         self.inner.describe().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shadow_store::MemoryStore;
+
+    /// How many objects and lists of a store are in memory.
+    fn remembered(store: u64) -> (usize, usize) {
+        let counted = std::cell::Cell::new(0);
+        let count = |(s, _): &(u64, String)| {
+            counted.set(counted.get() + usize::from(*s == store));
+            true
+        };
+        let mut memory = MEMORY.lock().unwrap();
+        memory.objects.retain(count);
+        let objects = counted.replace(0);
+        memory.lists.retain(count);
+        (objects, counted.get())
+    }
+
+    #[tokio::test]
+    async fn what_a_store_remembers_goes_with_its_lease_and_with_the_store() {
+        let bucket = Arc::new(MemoryStore::new());
+        let (a, b) =
+            (CoherentStore::new(bucket.clone(), CoherentOptions::default()), CoherentStore::new(Arc::new(MemoryStore::new()), CoherentOptions::default()));
+        for s in [&a, &b] {
+            assert!(s.start().await);
+            assert!(s.put_if_absent("refs/ns/main", "1").await.unwrap());
+            assert_eq!(s.get("refs/ns/none").await.unwrap(), None);
+            for prefix in ["refs/", "refs/ns/", "refs/n", ""] {
+                assert_eq!(s.list(prefix).await.unwrap().len(), if prefix.is_empty() { 2 } else { 1 });
+            }
+            assert_eq!(remembered(s.number), (2, 2), "folders only, and none that has the lease in it");
+        }
+        // A large object is not remembered, and its folder's list has changed.
+        assert!(a.put_if_absent("refs/large", &"x".repeat(OBJECT_MAX_BYTES + 1)).await.unwrap());
+        assert_eq!(remembered(a.number), (2, 1));
+        a.stop().await;
+        assert_eq!(remembered(a.number), (0, 0));
+        assert_eq!(remembered(b.number), (2, 2));
+        let was = b.number;
+        drop(b);
+        assert_eq!(remembered(was), (0, 0));
     }
 }
