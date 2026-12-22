@@ -67,10 +67,38 @@ fn measure(given: Nest): Unit / {Db, Durable} {
 fn deep(body: Text): Response / {Db, Workflows} {
   Response.created(Workflows.start(measure, nest(400, End)))
 }
+
+type Stock = { left: Int }
+type Packed = { order: Text }
+table stock: Table<Text, Stock>
+table packed: Table<Int, Packed>
+
+fn pack(order: Text): Unit / {Db, Random} { Table.put(packed, Random.int(1000000000), Packed { order: order }) }
+fn left(): Int / {Db} { match Table.get(stock, "tea") { Some(s) => s.left, None => 10 } }
+fn names(a: Secret<Text>, b: Option<Secret<Text>>): Text {
+  let of = fn(key: Secret<Text>) => match Signing.publicKey(key) { Ok(k) => Text.substring(k, 0, 40), Err(e) => e };
+  match b { Some(b) => of(a) ++ " " ++ of(b), None => "none" }
+}
+
+fn sell(id: Text): Unit / {Db, Durable, Jobs, Random} {
+  Table.put(stock, "tea", Stock { left: left() - 1 });
+  Jobs.enqueue(pack, id);
+  let a = Signing.newKey();
+  let b = Table.atomic(fn() => { Table.put(stock, "keys", Stock { left: 1 }); Signing.newKey() });
+  Db.put("keys", names(a, b));
+  Durable.sleep(300);
+  Durable.sleep(300);
+  Db.put("keys-then", names(a, b))
+}
+
+fn sale(id: Text, body: Text): Response / {Db, Jobs, Random, Workflows} { Response.created(Workflows.start(sell, id)) }
+fn restock(body: Text): Response / {Db} { Table.put(stock, "tea", Stock { left: 100 }); Response.ok("${left()}") }
+fn see(body: Text): Response / {Db} { Response.ok("${left()} left, ${Table.count(packed)} to pack") }
 "#;
 
 fn routes() -> IndexMap<String, String> {
-    [("POST /begin/:id", "begin"), ("POST /approve/:run", "approve"), ("POST /deep", "deep")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    let own = ["begin/:id", "approve/:run", "deep", "sale/:id", "restock", "see"];
+    own.iter().map(|path| (format!("POST /{path}"), path.split('/').next().unwrap().to_string())).collect()
 }
 
 async fn edit(envs: &mut Environments, source: &str) -> String {
@@ -144,7 +172,7 @@ fn v1(api: &MailApi) -> String {
 }
 
 fn grants(api: &MailApi) -> Vec<String> {
-    vec!["Db".into(), format!("Net<http://127.0.0.1:{}>", api.port), "Workflows".into()]
+    vec!["Db".into(), "Jobs".into(), format!("Net<http://127.0.0.1:{}>", api.port), "Random".into(), "Workflows".into()]
 }
 
 struct Fx {
@@ -174,7 +202,8 @@ async fn setup(n: usize) -> Fx {
             EnvOptions::default(),
         );
         let l2 = logs.clone();
-        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, ..Default::default() };
+        let master_key = Some(shadow_runtime::seal::MasterKey::fixed([7; 32]));
+        let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, background_ms: 40, master_key, ..Default::default() };
         servers.push(
             serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(move |m: &str| l2.lock().unwrap().push(m.to_string()))).await.unwrap(),
         );
@@ -231,6 +260,33 @@ async fn a_workflow_sleeps_waits_for_a_signal_and_finishes_once() {
     // An ended run takes no more signals.
     assert_eq!(post(&fx.servers[0], &format!("/approve/{run}")).await.0, 404);
     assert_eq!(post(&fx.servers[0], "/approve/wf_nope").await.0, 404);
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// A run wakes twice here. What it did is not done again, also where it gave no answer (a write,
+/// a job) or a secret.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workflow_does_everything_once() {
+    let fx = setup(1).await;
+    let (status, run) = post(&fx.servers[0], "/sale/order-1").await;
+    assert_eq!(status, 201, "{run}");
+    let keys = until(|| async { kv(&fx.store, "keys").await }).await;
+    assert_eq!(keys.split(' ').filter(|k| k.starts_with("ed25519+mldsa65:")).count(), 2, "{keys}");
+    until(|| async { Some(post(&fx.servers[0], "/see").await.1).filter(|s| s == "9 left, 1 to pack") }).await;
+    // Someone else changes the row while it sleeps.
+    assert_eq!(post(&fx.servers[0], "/restock").await.1, "100");
+    assert_eq!(until(|| async { kv(&fx.store, "keys-then").await }).await, keys);
+    let s = until(|| async { Some(state(&fx, &run).await).filter(|s| s.state == "done") }).await;
+    assert_eq!(s.result, Some(serde_json::json!(null)));
+    // Time for a second job, if there were one.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(post(&fx.servers[0], "/see").await.1, "100 left, 1 to pack");
+    for k in fx.store.list("data/prod/workflows/").await.unwrap() {
+        let text = fx.store.get(&k).await.unwrap().map(|o| o.body).unwrap_or_default();
+        assert!(!text.contains("PRIVATE KEY"), "{k}: {text}");
+    }
     for s in fx.servers {
         s.stop().await;
     }

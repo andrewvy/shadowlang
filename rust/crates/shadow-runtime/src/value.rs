@@ -873,6 +873,23 @@ impl Value {
             _ => None,
         }
     }
+    /// Whether a secret is anywhere in it. An environment secret's handle is none: it holds only
+    /// the name.
+    pub(crate) fn holds_secret(&self) -> bool {
+        let mut todo = vec![self];
+        while let Some(v) = todo.pop() {
+            match v {
+                Value::Secret(_) if v.env_secret_name().is_none() => return true,
+                Value::List(xs) => todo.extend(xs.iter().filter(|x| x.nests())),
+                Value::Rec(f) => todo.extend(f.values().filter(|x| x.nests())),
+                Value::Ctor(c) => todo.extend(c.a.iter().filter(|x| x.nests())),
+                Value::Obj(f) => todo.extend(f.values().filter(|x| x.nests())),
+                Value::Derived(d) => todo.push(&d.input),
+                _ => {}
+            }
+        }
+        false
+    }
     pub fn some(v: Value) -> Value {
         Value::ctor("Some", vec![v])
     }

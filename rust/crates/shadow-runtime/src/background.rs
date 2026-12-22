@@ -88,7 +88,7 @@ pub struct RunState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits: Vec<(String, u32)>,
     /// A finished workflow's answer, as JSON.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "crate::durable::present", skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
 }
 
