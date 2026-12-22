@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
@@ -123,6 +123,8 @@ pub struct ServeOptions {
     /// Whether a page that says what went wrong also says why, to a browser on this machine: for an
     /// environment that somebody develops in.
     pub explain: bool,
+    /// The Hub that is told what this server serves.
+    pub tells: Option<crate::tells::Tells>,
 }
 
 /// What a request's code may hold unless `--request-memory` says otherwise: 256 MiB.
@@ -153,6 +155,7 @@ impl Default for ServeOptions {
             request_memory: Some(DEFAULT_REQUEST_MEMORY),
             request_ms: REQUEST_MS,
             explain: false,
+            tells: None,
         }
     }
 }
@@ -207,6 +210,10 @@ pub(crate) struct State {
     explain: bool,
     /// The secrets fingerprint that last failed to open, so the reason is logged once.
     secrets_failed: Mutex<Option<String>>,
+    /// The record as last read, which this server may not serve (yet): its etag and its number.
+    newest: Mutex<Option<(String, Option<i64>)>>,
+    /// The address it listens on, once it does.
+    pub(crate) listens: OnceLock<SocketAddr>,
 }
 
 /// How long a version whose tables failed to migrate waits before the next try (at once when the pointer moves again).
@@ -285,6 +292,38 @@ impl State {
         Ok(())
     }
 
+    /// Why this server stays on what it serves though its environment has a newer record: it needs
+    /// an `update`, or it couldn't change its `tables` or open the `secrets`.
+    pub(crate) fn stays(&self) -> Option<&'static str> {
+        let (newest, _) = self.newest.lock().unwrap().clone()?;
+        if self.current().is_some_and(|h| h.etag == newest) {
+            None
+        } else if self.too_old.lock().unwrap().as_ref() == Some(&newest) {
+            Some("update")
+        } else if self.migration_failed.lock().unwrap().as_ref().is_some_and(|(etag, ..)| *etag == newest) {
+            Some("tables")
+        } else {
+            self.secrets_failed.lock().unwrap().as_ref().map(|_| "secrets")
+        }
+    }
+
+    /// The number of the newest record that it has read.
+    pub(crate) fn newest(&self) -> Option<i64> {
+        self.newest.lock().unwrap().as_ref()?.1
+    }
+
+    /// This is the newest record. Only its number is read here: the rest may ask for a newer server.
+    fn note_newest(&self, etag: &str, record: &str) {
+        #[derive(serde::Deserialize)]
+        struct Numbered {
+            seq: i64,
+        }
+        let mut newest = self.newest.lock().unwrap();
+        if newest.as_ref().is_none_or(|(had, _)| had != etag) {
+            *newest = Some((etag.into(), serde_json::from_str(record).ok().map(|r: Numbered| r.seq)));
+        }
+    }
+
     /// This server is too old for the record with this etag, so it stays on what it serves.
     fn too_old(&self, etag: &str, why: &Error) -> Read {
         *self.too_old.lock().unwrap() = Some(etag.to_string());
@@ -356,6 +395,7 @@ impl State {
     async fn read_inner(&self) -> Read {
         let key = format!("refs/env/{}", self.env);
         let Some(o) = self.store.get(&key).await.map_err(|e| e.to_string())? else { return Ok(None) };
+        self.note_newest(&o.etag, &o.body);
         let cur = self.current();
         if cur.as_ref().is_some_and(|h| h.etag == o.etag) || self.too_old.lock().unwrap().as_ref() == Some(&o.etag) {
             return Ok(cur);
@@ -404,8 +444,8 @@ impl State {
                 Err(e) => {
                     let mut f = self.secrets_failed.lock().unwrap();
                     if f.as_deref() != Some(fp.as_str()) {
-                        let on = cur.as_ref().map(|h| format!("seq {}", h.rec.seq)).unwrap_or_else(|| "nothing".into());
-                        (self.log)(&format!("{}: not serving seq {}: {}; the server stays on {on}", self.env, rec.seq, e.message()));
+                        let on = cur.as_ref().and_then(|h| h.rec.ns.as_deref()).map_or("nothing".into(), short_hash);
+                        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on}", self.env, e.message()));
                         *f = Some(fp);
                     }
                     return Ok(self.current());
@@ -419,6 +459,7 @@ impl State {
             (self.log)(&format!("{}: keeping the record in the app's own store failed: {e}", self.env));
         }
         *self.too_old.lock().unwrap() = None;
+        *self.secrets_failed.lock().unwrap() = None;
         let new = Held { etag, rec: Arc::new(rec) };
         self.held.send_if_modified(|h| match h {
             Some(x) if new.rec.seq < x.rec.seq => false,
@@ -2428,8 +2469,13 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             request_ms: opts.request_ms,
             explain: opts.explain,
             secrets_failed: Mutex::new(None),
+            newest: Mutex::new(None),
+            listens: OnceLock::new(),
         }
     });
+    if let Some(t) = opts.tells.take() {
+        crate::tells::start(&st, t, if acceptor.is_some() { "https" } else { "http" }).await;
+    }
     // Read the pointer and load the served code before taking requests, so the first one is as quick as any.
     if let Err(e) = st.read_pointer().await {
         log(&format!("{env}: reading the pointer failed: {e}"));
@@ -2493,6 +2539,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
     crate::background::spawn(&st, opts.background_ms, opts.background_concurrency);
     let listener = bind_listener(&opts.host, opts.port).await?;
     let addr = listener.local_addr()?;
+    let _ = st.listens.set(addr);
     let st2 = st.clone();
     // Subscribe before spawning: a stop sent right after serve() returns must not be missed.
     let mut stop = st2.stop.subscribe();

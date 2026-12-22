@@ -315,8 +315,10 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
                 if shared.contains(&t) {
                     return t;
                 }
-                let n = names.len();
-                names.entry(t).or_insert_with(|| format!("<h{n}>")).clone()
+                // Keys count apart from versions: a record has more hashes now than the reference's.
+                let kind = if t.starts_with("SHA256:") { "k" } else { "h" };
+                let n = names.values().filter(|x| x[1..].starts_with(kind)).count();
+                names.entry(t).or_insert_with(|| format!("<{kind}{n}>")).clone()
             })
             .to_string()
     };

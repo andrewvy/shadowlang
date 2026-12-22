@@ -39,6 +39,7 @@ pub mod prefixed;
 pub mod releaseview;
 mod requestview;
 pub mod routed;
+mod servers;
 pub mod service;
 pub mod storehost;
 pub mod tenancy;

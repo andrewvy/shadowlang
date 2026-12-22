@@ -4,6 +4,7 @@
 use crate::common::{FakePasskey, client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_store::http::SERVING;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -41,7 +42,7 @@ impl World {
     async fn new() -> World {
         let dir = tmp();
         let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
-        let people = [("human:morgan", "admin"), ("human:ada", "write"), ("agent:claude", "write")];
+        let people = [("human:morgan", "admin"), ("human:ada", "write"), ("agent:claude", "write"), ("runtime:web1", "runtime"), ("runtime:web2", "runtime")];
         let tokens = people.map(|(who, scope)| (who, add_token(&dir, who, &[scope.into()], None).unwrap())).to_vec();
         let passkey = FakePasskey::new(&svc.url);
         World { svc, passkey, work: tmp(), tokens }
@@ -75,6 +76,22 @@ impl World {
         let mut w = Waiting { child, said, err: String::new(), link: String::new() };
         w.next_link();
         w
+    }
+
+    /// A server of prod, which `says` this when prod has that record. Until it is dropped.
+    fn server(&self, who: &str, says: impl Fn(&Value) -> Value + Send + 'static) -> tokio::task::JoinSet<()> {
+        let token = self.tokens.iter().find(|(w, _)| *w == who).unwrap().1.clone();
+        let url = format!("{}/v1/o/refs/env/prod", self.svc.url);
+        let mut runs = tokio::task::JoinSet::new();
+        runs.spawn(async move {
+            let mut record = Value::Null;
+            loop {
+                let r = client().get(&url).bearer_auth(&token).header(SERVING, says(&record).to_string()).send().await.unwrap();
+                record = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        runs
     }
 
     /// What the tools of an agent answer it over MCP.
@@ -662,4 +679,48 @@ async fn an_environment_s_key_counts_once_it_is_approved() {
     again.end().with(0);
     assert_ne!(std::fs::read_to_string(&key).unwrap(), first);
     w.svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promote_says_which_servers_are_on_it() {
+    let w = World::new().await;
+    let edit = |says: &str| {
+        std::fs::write(w.work.join("app.shd"), format!("fn home(): Text {{ \"{says}\" }}\n")).unwrap();
+        w.ok(&["edit", "app.shd", "--intent", says]);
+    };
+    // What a promote says below the version, and what `env show` says below the first two lines.
+    let last = |out: &str| out.split_once("\n  web").map(|(_, l)| format!("  web{l}")).unwrap_or_else(|| panic!("{out}"));
+    w.ok(&["init"]);
+    edit("one");
+    w.ok(&["env", "create", "prod", "--route", "GET /=home"]);
+    let _web1 = w.server("runtime:web1", |r| json!({ "host": "a", "ns": r["ns"], "seq": r["seq"], "at": "http://203.0.113.7:8080", "shared": true }));
+    assert_eq!(last(&w.ok(&["promote", "prod"])), "  web1 runs it\n");
+    assert_eq!(w.ok(&["env", "show", "prod"]).lines().nth(2), Some("  web1 runs it at http://203.0.113.7:8080"));
+
+    // One that can't take over what comes next goes on with what it has: other options for this
+    // version, then another version.
+    let had: Value = serde_json::from_str(&w.ok(&["env", "show", "prod", "--json"])).unwrap();
+    let first = had["ns"].as_str().unwrap().to_string();
+    let _web2 = w.server("runtime:web2", move |r| {
+        let back = r["rolledBack"].as_array().is_some_and(|b| !b.is_empty());
+        let (on, why) = (if back { r } else { &had }, if r["ns"] == had["ns"] { "secrets" } else { "tables" });
+        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "newest": r["seq"], "stays": (r["seq"] != on["seq"]).then_some(why) })
+    });
+    let without = "web2 goes on without the last change to prod: it can't open the secrets of prod, its log says why";
+    assert_eq!(last(&w.ok(&["env", "set", "prod", "--grant", "Clock"])), format!("  web1 has it\n  {without}\n"));
+    assert_eq!(w.ok(&["env", "show", "prod"]).lines().nth(3), Some(format!("  {without}").as_str()));
+    // A route starts with the next version.
+    assert!(!w.ok(&["env", "set", "prod", "--route", "GET /again=home"]).contains("web1"));
+    edit("two");
+    let stays = format!("web2 stays on {}: its tables couldn't be changed, its log says why", shadow_core::short_hash(&first));
+    assert_eq!(last(&w.ok(&["promote", "prod"])), format!("  web1 runs it\n  {stays}\n"));
+    assert_eq!(
+        w.ok(&["env", "show", "prod"]).lines().skip(2).take(2).collect::<Vec<_>>(),
+        ["  web1 runs it at http://203.0.113.7:8080", &format!("  {stays}")]
+    );
+    assert_eq!(last(&w.ok(&["rollback", "prod"])), "  web1 and web2 run it\n");
+    // A script gets the change alone.
+    edit("three");
+    let v: Value = serde_json::from_str(&w.ok(&["promote", "prod", "--json"])).unwrap();
+    assert!(v["record"]["ns"].is_string());
 }

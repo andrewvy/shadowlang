@@ -2,6 +2,7 @@
 //! Shadowlang program served by `shadow serve --code-store <dir>` (the Shadowlang Hub) serves
 //! stores exactly as Shadow Hub does.
 
+use crate::servers::CameFrom;
 use crate::service::{Body, full};
 use crate::tenancy::{StoreCaller, StoreHost};
 use futures::FutureExt;
@@ -50,6 +51,9 @@ impl CodeStoreHost for StorePlug {
                 b = b.header(k.as_str(), v.as_str());
             }
             b = b.header("content-length", r.body.len().to_string());
+            if let Ok(ip) = r.client_ip.parse() {
+                b = b.extension(CameFrom(ip));
+            }
             let req = match b.body(full(r.body)) {
                 Ok(req) => req,
                 Err(e) => return crate::service::fail(&shadow_core::error::ShadowError::simple("usage", format!("bad request: {e}"))),

@@ -253,6 +253,14 @@ fn hostname() -> String {
         .unwrap_or_else(|| "this machine".into())
 }
 
+/// What a server is called on its environment's page: `name`, or this machine's own name, with only
+/// lowercase letters, digits and dashes.
+pub fn server_name(name: Option<&str>) -> String {
+    let raw = name.map(str::to_string).unwrap_or_else(|| hostname().split('.').next().unwrap_or_default().to_string());
+    let kept: String = raw.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').take(40).collect();
+    if kept.is_empty() { "server".into() } else { kept }
+}
+
 fn mmss(ms: i64) -> String {
     let s = (ms.max(0) as f64 / 1000.0).round() as i64;
     format!("{}:{:02}", s / 60, s % 60)

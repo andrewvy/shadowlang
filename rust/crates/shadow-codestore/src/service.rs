@@ -4,6 +4,7 @@ use crate::coherent::{CoherentOptions, CoherentStore, UNAVAILABLE};
 use crate::guard::{GuardOptions, GuardedStore};
 use crate::releaseview::{RegistryOf, is_pending};
 use crate::routed::RoutedStore;
+use crate::servers::Servers;
 use bytes::Bytes;
 use futures::StreamExt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
@@ -31,6 +32,7 @@ use shadow_deploy::{
     Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, env_allows, load_hub_key, load_next_hub_key,
     webauthn_challenge,
 };
+use shadow_store::http::SERVING;
 use shadow_store::packhost::{Limits as PackLimits, PackHost, reserved};
 use shadow_store::recent::Share;
 use shadow_store::{DirStore, ObjectStore, StoreError};
@@ -280,6 +282,7 @@ pub struct ProjectService {
     pub(crate) code: tokio::sync::Mutex<Option<Environments>>,
     /// Answers of `GET /v1/code/*` at a library release, kept because a release never changes (codeview.rs).
     pub(crate) code_answers: Share<Arc<String>>,
+    servers: Servers,
     writes: tokio::sync::broadcast::Sender<String>,
     stop: tokio::sync::watch::Sender<bool>,
     issued: Mutex<IndexMap<String, Issued>>,
@@ -503,6 +506,7 @@ impl ProjectService {
             envs: tokio::sync::Mutex::new(envs),
             code: tokio::sync::Mutex::new(None),
             code_answers: Share::of(&crate::codeview::ANSWERS),
+            servers: Default::default(),
             writes,
             stop,
             issued: Mutex::new(IndexMap::new()),
@@ -694,7 +698,7 @@ impl ProjectService {
                 return Ok(json_res(401, &json!({ "error": { "code": "auth", "message": "missing or unknown token" } })));
             };
             if p.starts_with("/v1/deploy/") && method == "GET" {
-                return crate::deployview::handle(&self.guarded, &self.envs, &tok, p, &query).await;
+                return crate::deployview::handle(&self.guarded, &self.envs, &self.servers, &tok, p, &query).await;
             }
             if p.starts_with("/v1/deploy/") && method == "POST" {
                 return crate::deployview::say(&self.guarded, &tok, p, &read_body(req).await?).await;
@@ -733,6 +737,9 @@ impl ProjectService {
                     return Ok(empty(404));
                 }
                 if method == "GET" {
+                    if let Some(env) = key.strip_prefix("refs/env/") {
+                        self.servers.note(env, &tok.principal, hdr(SERVING).as_deref(), req.extensions().get());
+                    }
                     let Some(got) = self.guarded.get(&key).await.map_err(store_fail)? else { return Ok(empty(404)) };
                     let mut r = Response::new(full(got.body));
                     *r.status_mut() = StatusCode::OK;
