@@ -4499,10 +4499,12 @@ impl<'e> Checker<'e> {
         let own = tick(&format!("impl {trait_}<{outer}> {{ ... }}"));
         // What the type itself has to say, and what to do with its library's functions instead.
         let (says, instead) = match trait_ {
-            "Encode" => (format!("how to write {shown} as JSON"), "write what one of the library's functions gives for it"),
-            "Eq" => (format!("when two of {shown} are equal"), "compare what one of the library's functions gives for them"),
-            "Order" => (format!("which of two {shown} comes first"), "compare what one of the library's functions gives for them"),
-            _ => (String::new(), ""),
+            "Encode" => (format!("how to write {shown} as JSON"), "write what one of the library's functions gives for it, such as a text"),
+            "Decode" => (format!("how to read {shown} from JSON"), "decode plain data (Text, Int, a record of them) and build it with the library's functions"),
+            "Eq" => (format!("when two of {shown} are equal"), "compare what one of the library's functions gives for them, such as a text"),
+            "Order" => (format!("which of two {shown} comes first"), "compare what one of the library's functions gives for them, such as a text"),
+            "Hash" => (format!("how to hash {shown}"), "hash what one of the library's functions gives for it, such as a text"),
+            _ => (format!("how to show {shown}"), "show what one of the library's functions gives for it, such as a text"),
         };
         match trait_ {
             _ if SEALED.contains(&h) => sealed_note(h),
@@ -4511,11 +4513,12 @@ impl<'e> Checker<'e> {
             _ if h == "Secret" => "secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into(),
             "Encode" if builtin_typedef(h).is_some() => format!("{shown} is not data: write what you need of it, such as its name or its URL"),
             "Eq" | "Order" if builtin_typedef(h).is_some() => format!("{shown} is not data: compare what it was made from, such as a name or a number"),
-            "Encode" | "Eq" | "Order" if self.env.in_library(h) => {
+            _ if self.env.in_library(h) => {
                 if let Some(alias) = self.env.outdated(h) {
                     return format!("this `{alias}` is older than the toolchain's, which may say {says}: run `shadow lib upgrade {alias}`");
                 }
-                format!("its library does not say {says}: {instead}, such as a text, or write {own} with those functions")
+                let or = if only_from_its_library(trait_) { "wrap the type in one of your own".into() } else { format!("write {own} with those functions") };
+                format!("its library does not say {says}: {instead}, or {or}")
             }
             "Encode" => format!(
                 "writing its structure would show what only the functions the type names may see: write {}, and name it in the type's `for` list if it needs to see inside",
