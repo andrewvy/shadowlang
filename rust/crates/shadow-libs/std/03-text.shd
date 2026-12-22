@@ -78,6 +78,41 @@ pub fn Text.endsWith(t: Text, suffix: Text): Bool {
   Text.length(suffix) <= Text.length(t) && Text.join(List.drop(Text.chars(t), Text.length(t) - Text.length(suffix)), "") == suffix
 }
 
+/// Whether `t` has `part` in it, taking capitals and small letters as the same.
+///
+/// ```
+/// Text.containsIgnoreCase("Oslo Harbour", "harb")
+/// !Text.containsIgnoreCase("Oslo", "ol")
+/// ```
+pub fn Text.containsIgnoreCase(t: Text, part: Text): Bool { Text.contains(Text.lower(t), Text.lower(part)) }
+
+/// Whether `t` is made of `allowed` characters only, and has at least one.
+///
+/// ```
+/// Text.isOnly("b4a", "abcdef0123456789")
+/// !Text.isOnly("", "abc")
+/// ```
+pub fn Text.isOnly(t: Text, allowed: Text): Bool {
+  let chars = Text.chars(allowed);
+  t != "" && List.all(Text.chars(t), fn(c: Text) => List.contains(chars, c))
+}
+
+/// Whether `t` is digits only, 0 to 9, and has at least one.
+///
+/// ```
+/// Text.isDigits("0451")
+/// !Text.isDigits("-1") && !Text.isDigits("")
+/// ```
+pub fn Text.isDigits(t: Text): Bool { Text.isOnly(t, "0123456789") }
+
+/// Whether `t` is letters only, a to z and A to Z, and has at least one.
+///
+/// ```
+/// Text.isLetters("Oslo")
+/// !Text.isLetters("Oslo 1")
+/// ```
+pub fn Text.isLetters(t: Text): Bool { Text.isOnly(t, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") }
+
 /// At most `n` characters, ending in "..." when cut.
 ///
 /// ```

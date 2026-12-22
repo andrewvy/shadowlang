@@ -184,6 +184,15 @@ pub fn Result.andThen<a, b, x, e>(r: Result<a, x>, f: fn(a) -> Result<b, x> / {e
   }
 }
 
+/// Go on only if `ok`: `Ok(())` when it is, `err` when it isn't. With `?` after it, a function
+/// stops there and answers the error.
+///
+/// ```
+/// Result.ensure(1 < 2, "too big") == Ok(())
+/// Result.ensure(3 < 2, "too big") == Err("too big")
+/// ```
+pub fn Result.ensure<x>(ok: Bool, err: x): Result<Unit, x> { if ok { Ok(()) } else { Err(err) } }
+
 /// The value of an `Ok`, or `fallback` for an `Err`.
 ///
 /// ```

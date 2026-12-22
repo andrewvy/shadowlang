@@ -2671,7 +2671,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-bench"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -2691,7 +2691,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "hmac",
@@ -2725,7 +2725,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-codebase"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2741,7 +2741,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-codestore"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-crypto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2814,7 +2814,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-db"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "indexmap",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-deploy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-docs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "indexmap",
  "pulldown-cmark",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-lang"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-libs"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-lsp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "indexmap",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-mcp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "indexmap",
  "regex",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-tools"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "indexmap",
  "regex",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-webauthn"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "rsa",
