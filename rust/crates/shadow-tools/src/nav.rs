@@ -567,19 +567,24 @@ struct RouteRow {
     staged: Option<String>,
 }
 
-fn type_summary(d: &TypeDef, names: &dyn Names, name: &str) -> String {
+pub(crate) fn type_summary(d: &TypeDef, names: &dyn Names, name: &str) -> String {
+    let params = d.params.as_deref().unwrap_or_default();
     if let Some(t) = &d.signal {
         return print_type(&signal_type(t), names, None, &[]);
     }
     if let Some(r) = &d.record {
-        return format!("{{ {} }}", r.iter().map(|(f, t)| format!("{f}: {}", print_type(t, names, Some(name), &[]))).collect::<Vec<_>>().join(", "));
+        return format!("{{ {} }}", r.iter().map(|(f, t)| format!("{f}: {}", print_type(t, names, Some(name), params))).collect::<Vec<_>>().join(", "));
     }
     d.variants
         .as_deref()
         .unwrap_or_default()
         .iter()
         .map(|(c, ts)| {
-            if ts.is_empty() { c.clone() } else { format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), &[])).collect::<Vec<_>>().join(", ")) }
+            if ts.is_empty() {
+                c.clone()
+            } else {
+                format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), params)).collect::<Vec<_>>().join(", "))
+            }
         })
         .collect::<Vec<_>>()
         .join(" | ")

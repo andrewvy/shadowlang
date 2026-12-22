@@ -2174,7 +2174,12 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
                 if !r.summary.is_empty() {
                     lines.push(format!("    {}", r.summary));
                 }
+                lines.extend(r.takes().map(|t| format!("    {t}")));
             }
+        }
+        if !app.types.is_empty() {
+            lines.push(String::new());
+            lines.extend(app.types.iter().map(|t| format!("type {} = {}", t.name, t.shape)));
         }
         if !app.schedules.is_empty() {
             lines.push(String::new());
