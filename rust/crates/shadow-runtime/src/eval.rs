@@ -159,7 +159,7 @@ pub struct RuntimeOptions {
 }
 
 /// Default fuel for a run.
-pub const DEFAULT_FUEL: i64 = 5_000_000;
+pub const DEFAULT_FUEL: i64 = 20_000_000;
 /// The largest Text (in UTF-16 units) and List a program can build.
 pub const MAX_TEXT: usize = 16 * 1024 * 1024;
 pub const MAX_LIST: usize = 2_000_000;
