@@ -129,5 +129,5 @@ pub fn select(l: &Layout, table: &str, columns: Vec<String>, plan: &Plan, count:
         let (c, kind, nullable) = col(l, &o.col)?;
         order.push(Order { col: c, kind, desc: o.desc, nullable });
     }
-    Ok(Stmt::Select { table: table.into(), columns, cond, order, limit: plan.limit, offset: plan.offset, lock: false })
+    Ok(Stmt::Select { table: table.into(), columns, cond, order, limit: plan.limit, offset: plan.offset })
 }

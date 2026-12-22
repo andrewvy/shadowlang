@@ -21,19 +21,20 @@ pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind, nullable: Bool }
 
 pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
 
-// Requests share one lock; a migration takes it alone.
-pub type pg.Lock = LockShared | LockMigration
+// Requests share one lock; a migration takes it alone, and so does a server that makes the
+// engine's own tables.
+pub type pg.Lock = LockShared | LockMigration | LockSetup
 
 pub type pg.Create = { columns: List<pg.ColumnSpec>, ifMissing: Bool, key: List<Text>, table: Text }
 
-pub type pg.Select = { columns: List<Text>, cond: pg.Expr, limit: Option<Int>, lock: Bool, offset: Int, order: List<pg.Order>, table: Text }
+pub type pg.Select = { columns: List<Text>, cond: pg.Expr, limit: Option<Int>, offset: Int, order: List<pg.Order>, table: Text }
 
 pub type pg.Insert = { columns: List<Text>, conflict: pg.Conflict, key: List<Text>, table: Text, values: List<pg.V> }
 
 // One column of the rows to insert, a value for each row.
 pub type pg.ColumnValues = { kind: pg.Kind, name: Text, values: List<pg.V> }
 
-pub type pg.Stmt = SBegin(pg.Lock) | SCommit | SRollback | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr)
+pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave | SUndo | SKeep | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr)
 
 // One statement as Postgres runs it.
 pub type pg.Sql = { params: List<Option<Text>>, text: Text }
@@ -41,8 +42,22 @@ pub type pg.Sql = { params: List<Option<Text>>, text: Text }
 // What a statement did: the column names, its rows, and how many rows it changed.
 pub type pg.Answer = { changed: Int, columns: List<Text>, rows: List<List<pg.V>> }
 
-// The lock every Shadowlang server on this database takes: shared by requests, alone by migrations.
+// The lock a server takes before it migrates or makes the engine's own tables: one at a time.
 pub fn pg.lockKey(): Text { "7262876306452" }
+
+// The statements that start a transaction. Requests lock the engine's list of tables among
+// themselves, and a migration alone: LOCK, unlike a SELECT, sets no snapshot, so a request that
+// waited for a migration sees the tables as it left them. pg_dump's lock on the list conflicts
+// with neither.
+pub fn pg.begin(lock: pg.Lock, isolated: Bool): List<Text> {
+  let begin = if isolated { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" };
+  let alone = "SELECT pg_advisory_xact_lock(" ++ pg.lockKey() ++ ")";
+  match lock {
+    LockShared => [begin, "LOCK TABLE \"_shadow_tables\" IN ROW SHARE MODE"],
+    LockMigration => [begin, alone, "LOCK TABLE \"_shadow_tables\" IN EXCLUSIVE MODE"],
+    LockSetup => [begin, alone],
+  }
+}
 
 // ---------- writing SQL ----------
 
@@ -189,22 +204,21 @@ pub fn pg.selectSql(s: pg.Select): pg.Sql {
   let w = pg.expr(s.cond, []);
   let ordered = if List.isEmpty(s.order) { "" } else { " ORDER BY " ++ Text.join(List.map(s.order, fn(o) => pg.order(o)), ", ") };
   let base = "SELECT " ++ pg.names(s.columns) ++ " FROM " ++ pg.quote(s.table) ++ " WHERE " ++ w.text ++ ordered;
-  let paged = match s.limit {
+  match s.limit {
     Some(n) => {
       let l = pg.param(VInt(n), w.params);
       let o = pg.param(VInt(s.offset), l.params);
-      pg.Part { params: o.params, text: base ++ " LIMIT " ++ l.text ++ " OFFSET " ++ o.text }
+      pg.Sql { params: o.params, text: base ++ " LIMIT " ++ l.text ++ " OFFSET " ++ o.text }
     },
     None => {
       if s.offset > 0 {
         let o = pg.param(VInt(s.offset), w.params);
-        pg.Part { params: o.params, text: base ++ " OFFSET " ++ o.text }
+        pg.Sql { params: o.params, text: base ++ " OFFSET " ++ o.text }
       } else {
-        pg.Part { params: w.params, text: base }
+        pg.Sql { params: w.params, text: base }
       }
     },
-  };
-  pg.Sql { params: paged.params, text: paged.text ++ if s.lock { " FOR UPDATE" } else { "" } }
+  }
 }
 
 pub fn pg.insertSql(i: pg.Insert): pg.Sql {
@@ -255,18 +269,16 @@ pub fn pg.insertManySql(table: Text, cols: List<pg.ColumnValues>): pg.Sql {
   pg.Sql { params: r.params, text: "INSERT INTO " ++ pg.quote(table) ++ " (" ++ pg.names(List.map(cols, fn(c) => c.name)) ++ ") SELECT * FROM unnest(" ++ r.text ++ ")" }
 }
 
-// The SQL for a statement: one, or two for a transaction that takes its lock.
+// The SQL for a statement: one, or more for a transaction that takes its lock.
 pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
   match s {
-    SBegin(lock) => {
-      let take = match lock {
-        LockShared => "pg_advisory_xact_lock_shared",
-        LockMigration => "pg_advisory_xact_lock",
-      };
-      [pg.plain("BEGIN"), pg.plain("SELECT " ++ take ++ "(" ++ pg.lockKey() ++ ")")]
-    },
+    SBegin(lock, isolated) => List.map(pg.begin(lock, isolated), fn(t) => pg.plain(t)),
     SCommit => [pg.plain("COMMIT")],
     SRollback => [pg.plain("ROLLBACK")],
+    // The last savepoint of a name is the one meant.
+    SSave => [pg.plain("SAVEPOINT part")],
+    SUndo => [pg.plain("ROLLBACK TO part"), pg.plain("RELEASE part")],
+    SKeep => [pg.plain("RELEASE part")],
     SCreate(t) => [pg.plain(pg.createSql(t))],
     SDrop(t, ifExists) => [pg.plain("DROP TABLE " ++ (if ifExists { "IF EXISTS " } else { "" }) ++ pg.quote(t))],
     SRename(a, b) => [pg.plain("ALTER TABLE " ++ pg.quote(a) ++ " RENAME TO " ++ pg.quote(b))],
@@ -346,23 +358,20 @@ pub fn pg.answer(r: pg.Rows): pg.Answer {
 
 // ---------- running ----------
 
-pub fn pg.runFrom(c: pg.Conn, sqls: List<pg.Sql>, i: Int, last: pg.Answer): Result<pg.Got<pg.Answer>, Text> / {Net} {
-  match List.get(sqls, i) {
-    None => Ok(pg.Got { conn: c, value: last }),
-    Some(q) => {
-      let r = pg.query(c, q.text, q.params)?;
-      pg.runFrom(r.conn, sqls, i + 1, pg.answer(r.value))
-    },
+// Run one of the engine's statements, in one round trip.
+pub fn pg.run(c: pg.Conn, s: pg.Stmt): Result<pg.Got<pg.Answer>, Text> / {Net} {
+  let r = pg.ask(c, List.map(pg.render(s), fn(q) => pg.statement(q.text, q.params)))?;
+  match s {
+    // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
+    SCommit => if r.value.tag == "COMMIT" { pg.answered(r) } else { Err("the transaction had failed, so none of it was written") },
+    _ => pg.answered(r),
   }
 }
 
-// Run one of the engine's statements.
-pub fn pg.run(c: pg.Conn, s: pg.Stmt): Result<pg.Got<pg.Answer>, Text> / {Net} {
-  pg.runFrom(c, pg.render(s), 0, pg.Answer { changed: 0, columns: [], rows: [] })
-}
+pub fn pg.answered(r: pg.Got<pg.Rows>): Result<pg.Got<pg.Answer>, Text> { Ok(pg.Got { conn: r.conn, value: pg.answer(r.value) }) }
 
 // Read with SQL text: for tests and an operator's tools, never reachable from app code.
 pub fn pg.inspect(c: pg.Conn, sql: Text): Result<pg.Got<pg.Answer>, Text> / {Net} {
   let r = pg.query(c, sql, [])?;
-  Ok(pg.Got { conn: r.conn, value: pg.answer(r.value) })
+  pg.answered(r)
 }

@@ -35,6 +35,7 @@ use shadow_core::hash::short_hash;
 use shadow_db::{Database, SqlTables};
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
+use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
@@ -726,6 +727,12 @@ impl EffectHandler for Gated {
     }
     fn jobs_with_tables(&self) -> bool {
         self.st.handler.jobs_with_tables()
+    }
+    /// A transaction may write, so it waits for the check, and before it begins: once it has,
+    /// moving to a new version waits for it.
+    fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
+        self.check("Table.atomic")?;
+        self.st.handler.clone().begin(tries, row)
     }
 }
 

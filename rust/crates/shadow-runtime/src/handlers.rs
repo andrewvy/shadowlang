@@ -1,5 +1,6 @@
 //! Effect handlers the runtime ships with, and definitions loaded from a codebase.
 
+use crate::atomic::Transaction;
 use crate::eval::{Defs, EffectHandler, Error, rt_error};
 use crate::tables::{MemTables, block_on};
 use crate::value::*;
@@ -241,7 +242,7 @@ pub struct TestHandler {
     limits: RateLimits,
     db: Mutex<HashMap<String, String>>,
     seed: Mutex<f64>,
-    tables: Option<MemTables>,
+    tables: Option<Arc<MemTables>>,
     once: Mutex<std::collections::HashSet<String>>,
     /// `Objects`: an empty store in memory for each run.
     objects: Arc<MemoryStore>,
@@ -270,7 +271,7 @@ impl TestHandler {
             derived: Mutex::new(HashMap::new()),
             outputs: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
-            tables: defs.map(MemTables::new),
+            tables: defs.map(|d| Arc::new(MemTables::new(d))),
         }
     }
 }
@@ -295,6 +296,13 @@ impl TestHandler {
 }
 
 impl EffectHandler for TestHandler {
+    fn begin(self: Arc<Self>, _tries: u32, _row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
+        match &self.tables {
+            Some(t) => Ok(t.clone().begin()),
+            None => Err(rt_error("runtime", "no table store for Table.atomic")),
+        }
+    }
+
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         if op.starts_with("Table.") {
             let Some(t) = &self.tables else { return Err(rt_error("runtime", format!("no table store for {op}"))) };

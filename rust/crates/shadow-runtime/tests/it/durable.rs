@@ -48,6 +48,20 @@ fn w.stream(): Result<Int, HttpFailure> / {Net<mail>} {
   Http.sendStream(mail, Request.post("/v1/send"), fn(r: Response) => Continue(0), fn(n: Int, p: Bytes) => Continue(n + 1))
 }
 fn w.notInAWorkflow(): Unit / {Durable} { Durable.sleep(5) }
+
+// A handler of a granted effect in the workflow's own code: it counts the reads it passes on.
+fn w.counted(): Int / {Db, Durable} {
+  handle {
+    Db.put("a", "1");
+    let _ = Db.get("a");
+    Durable.sleep(100);
+    let _ = Db.get("a");
+    Db.put("b", "2");
+  } with Db(n: Int = 0) {
+    get(k) => { let v = Db.get(k); resume(v, n + 1) },
+    return(_) => n,
+  }
+}
 "#;
 
 struct Fixture {
@@ -76,11 +90,11 @@ fn fixture() -> Fixture {
 
 /// A journal in memory, with a clock the test moves.
 #[derive(Default)]
-struct Mem {
+pub struct Mem {
     entries: Mutex<HashMap<String, Entry>>,
     signals: Mutex<HashMap<(String, u32), serde_json::Value>>,
-    now: AtomicI64,
-    attempt: AtomicU32,
+    pub now: AtomicI64,
+    pub attempt: AtomicU32,
 }
 
 impl Journal for Mem {
@@ -291,4 +305,19 @@ fn what_a_workflow_cannot_do() {
     assert!(e.message().contains("Durable.sleep runs only in a workflow"), "{}", e.message());
     let rt = Runtime::new(defs, RuntimeOptions { handler: h2, granted: None, fuel: None });
     assert!(rt.call(&hash, vec![]).is_ok());
+}
+
+#[test]
+fn a_workflows_own_handler_runs_again_and_only_what_it_passes_on_is_journaled() {
+    let f = fixture();
+    let (h, j) = (counting(&f), Arc::new(Mem::default()));
+    assert!(matches!(run(&f, &h, &j, "w.counted", vec![]), Out::Suspended(_)));
+    assert_eq!(log(&h), ["Db.put a 1", "Db.get a"]);
+    j.now.store(100, Ordering::SeqCst);
+    match run(&f, &h, &j, "w.counted", vec![]) {
+        Out::Done(v) => assert_eq!(v, "2"),
+        Out::Failed(e) => panic!("{e}"),
+        Out::Suspended(s) => panic!("{s:?}"),
+    }
+    assert_eq!(log(&h), ["Db.get a", "Db.put b 2"], "what ran before the sleep comes from the journal");
 }

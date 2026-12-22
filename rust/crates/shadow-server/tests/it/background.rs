@@ -215,7 +215,7 @@ async fn a_job_queued_by_an_old_version_runs_under_its_name_now() {
     bg::enqueue(
         fx.store.as_ref(),
         "prod",
-        &bg::JobEntry { f: old.clone(), arg: serde_json::json!("dee"), at: now + 400, key: None, enqueued: now, hole: None },
+        &bg::JobEntry { f: old.clone(), arg: serde_json::json!("dee"), at: now + 2000, key: None, enqueued: now, hole: None },
     )
     .await
     .unwrap();

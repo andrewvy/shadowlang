@@ -15,6 +15,7 @@
 //! server's runs keep time (`Runtime::keeping_time`): tests, `shadow run` and promote never
 //! set a deadline, so what they compute does not depend on how fast the machine is.
 
+use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
 use crate::regions::{HNode, Handlers, Mark};
 use crate::value::*;
@@ -80,11 +81,19 @@ pub trait EffectHandler: Send + Sync {
     fn jobs_with_tables(&self) -> bool {
         false
     }
+    /// Start a transaction on the tables, for `Table.atomic` or `Table.update` (atomic.rs).
+    /// `tries` is how often it ran before and another transaction got in its way. `row` (table
+    /// and key) says that all it does is read that row and then write it, so those that change
+    /// the same one can wait for each other instead of getting in each other's way.
+    fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
+        let _ = (tries, row);
+        Err(rt_error("runtime", "there are no tables here to run a transaction on"))
+    }
 }
 
-/// The table that jobs queued inside a transaction (a handler of `Db.write`, such as db.atomic)
-/// are written to, as one more change of its batch. It is no table of the program's, so code
-/// can't name it. A change's key is the job's id in the transaction, its row a `JobEntry` as JSON text.
+/// The table that jobs queued inside a transaction (`Table.atomic`, or a handler of `Db.write`)
+/// are written to. It is no table of the program's, so code can't name it. A change's key is the
+/// job's id in the transaction, its row a `JobEntry` as JSON text.
 pub const JOBS_TABLE: &str = "$jobs";
 
 pub fn is_jobs_table(t: &Value) -> bool {
@@ -131,10 +140,9 @@ pub struct Deadline {
 }
 /// Effect operations that change nothing outside the run (reads, the clock, randomness, a log
 /// line): a request that performed only these can be retried or restarted safely.
-pub const READ_OPS: [&str; 16] = [
+pub const READ_OPS: [&str; 15] = [
     "Table.get",
     "Table.getMany",
-    "Table.peek",
     "Table.keys",
     "Table.rows",
     "Table.count",
@@ -255,6 +263,16 @@ pub(crate) struct Own {
     calls: u32,
     /// Effects performed so far in this branch: with `at`, an effect's position in a workflow's journal.
     effects: u32,
+    /// The transaction it runs in, if it is in one (atomic.rs).
+    transaction: Option<Rc<Atomic>>,
+}
+
+/// Where a transaction started: what is put back before its function runs again.
+pub(crate) struct Start {
+    calls: u32,
+    effects: u32,
+    /// The program's handlers around it, each with its state and how many clauses wait in it.
+    handlers: Vec<(Rc<Handler>, Value, usize)>,
 }
 
 /// What calling a definition runs: its code (with its cycle's hash, and its edge if it has one),
@@ -319,6 +337,7 @@ pub struct Runtime {
     at: RefCell<Str>,
     calls: Cell<u32>,
     effects: Cell<u32>,
+    transaction: RefCell<Option<Rc<Atomic>>>,
     /// Branches of this run started and not yet ended, for the cap on them (task.rs).
     pub(crate) branches: Cell<usize>,
     /// A workflow's journal (durable.rs): with one, every granted effect is answered from it or recorded in it.
@@ -388,6 +407,7 @@ impl Runtime {
             at: RefCell::new(Arc::from("")),
             calls: Cell::new(0),
             effects: Cell::new(0),
+            transaction: RefCell::new(None),
             branches: Cell::new(0),
             journal: None,
             queued: RefCell::new(std::collections::HashMap::new()),
@@ -515,6 +535,7 @@ impl Runtime {
             at,
             calls: 0,
             effects: 0,
+            transaction: self.transaction(),
         }
     }
 
@@ -530,6 +551,61 @@ impl Runtime {
         std::mem::swap(&mut *self.at.borrow_mut(), &mut o.at);
         o.calls = self.calls.replace(o.calls);
         o.effects = self.effects.replace(o.effects);
+        std::mem::swap(&mut *self.transaction.borrow_mut(), &mut o.transaction);
+    }
+
+    // ---------- transactions (atomic.rs) ----------
+
+    /// The transaction running now, the innermost if one is inside another.
+    pub(crate) fn transaction(&self) -> Option<Rc<Atomic>> {
+        self.transaction.borrow().clone()
+    }
+
+    pub(crate) fn set_transaction(&self, a: Option<Rc<Atomic>>) -> Option<Rc<Atomic>> {
+        self.transaction.replace(a)
+    }
+
+    pub(crate) fn handler(&self) -> &Arc<dyn EffectHandler> {
+        &self.handler
+    }
+
+    /// A table operation in the environment: in the transaction, if one is running.
+    fn tables(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        match self.transaction() {
+            Some(a) => a.perform(self, op, args),
+            None => self.handler.perform(op, args),
+        }
+    }
+
+    pub(crate) fn start(&self) -> Start {
+        let mut handlers = Vec::new();
+        let mut n = self.handlers.borrow().clone();
+        while let Some(node) = n {
+            if let Some(h) = node.handler() {
+                handlers.push((h.clone(), h.state.borrow().clone(), h.afters.borrow().len()));
+            }
+            n = node.next.clone();
+        }
+        Start { calls: self.calls.get(), effects: self.effects.get(), handlers }
+    }
+
+    /// Put back all that `m` marked, for a transaction that runs again.
+    pub(crate) fn back_to(&self, m: &Start) {
+        self.calls.set(m.calls);
+        self.effects.set(m.effects);
+        for (h, state, afters) in &m.handlers {
+            *h.state.borrow_mut() = state.clone();
+            h.afters.borrow_mut().truncate(*afters);
+        }
+    }
+
+    /// Put back the program's own handlers of `Db` for a transaction that failed: tables kept
+    /// in a handler's state (a test's) are undone like those of a database.
+    pub(crate) fn tables_back_to(&self, m: &Start) {
+        for (h, state, afters) in m.handlers.iter().filter(|(h, ..)| h.eff == "Db") {
+            *h.state.borrow_mut() = state.clone();
+            h.afters.borrow_mut().truncate(*afters);
+        }
     }
 
     /// Fail as an effect call would if `effect` is not granted here (`op` names the caller).
@@ -922,7 +998,10 @@ impl Runtime {
             return r;
         }
         if name == "Table.update" {
-            return self.table_update(args);
+            return self.update(&args);
+        }
+        if name == "Table.atomic" {
+            return self.atomic(args);
         }
         if name == "Derived.url" {
             // The URL a page links (as markup does), noted so the server can make it on first ask.
@@ -970,26 +1049,54 @@ impl Runtime {
 
     // ---------- effects ----------
 
-    fn record(&self, op: &str, args: Vec<Value>, result: Value) {
+    pub(crate) fn record(&self, op: &str, args: Vec<Value>, result: Value) {
         let at = self.at.borrow().clone();
-        self.events.borrow_mut().push(EffectEvent { op: op.to_string(), args, result, at });
+        self.event(EffectEvent { op: op.to_string(), args, result, at });
     }
 
-    fn perform(&self, op: &str, args: Vec<Value>) -> R<Value> {
+    /// Log an effect performed: a transaction's go to the run's log once it ends.
+    pub(crate) fn event(&self, e: EffectEvent) {
+        match self.transaction() {
+            Some(a) => a.event(e),
+            None => self.events.borrow_mut().push(e),
+        }
+    }
+
+    pub(crate) fn perform(&self, op: &str, args: Vec<Value>) -> R<Value> {
         // A stopped branch, or a run out of time, starts no new effect; one it has started
         // finishes (or, if it changes nothing, may be dropped while it waits: task.rs).
         self.check_stop()?;
         self.check_time()?;
-        let w = self.wait.replace(if changes_nothing(op) { Wait::Read } else { Wait::Write });
+        self.allowed_here(op)?;
+        let transaction = self.transaction();
+        // A read in a transaction is a use of its connection, which can't be cut off halfway.
+        let w = self.wait.replace(if changes_nothing(op) && transaction.is_none() { Wait::Read } else { Wait::Write });
+        let journal = match &transaction {
+            Some(a) => a.journal(),
+            None => self.journal.clone(),
+        };
+        // What a handler in the program answers is not journaled: it runs again as any code
+        // does, and the effects it performs itself are.
+        let journal = journal.filter(|_| !self.answered_here(op));
         let r = crate::profile::time(
             || format!("effect {op}"),
-            || match &self.journal {
+            || match journal {
                 Some(j) => self.perform_journaled(j.as_ref(), op, args, |args, key| self.perform_now(op, args, key)),
                 None => self.perform_now(op, args, None),
             },
         );
         self.wait.set(w);
         r
+    }
+
+    /// Whether a handler in the program gets effect `op`, itself or as an operation of the Db core.
+    pub(crate) fn answered_here(&self, op: &str) -> bool {
+        let core = match op {
+            _ if self.handlers.borrow().is_none() => return false,
+            _ if op.starts_with("Jobs.enqueue") => Some("Db.write"),
+            _ => table_core(op),
+        };
+        self.wrapper_at(op).is_some() || core.is_some_and(|c| self.wrapper_at(c).is_some())
     }
 
     /// A `Durable` operation outside a workflow: a test's handler may answer it; a server refuses it.
@@ -1035,13 +1142,13 @@ impl Runtime {
                 )));
             }
         }
-        // A transaction may run again, and may not go in at all: what can't be undone waits
-        // for it in a job, which goes in with its writes.
+        // A handler of Db.write may run its body again, or write nothing: what can't be undone
+        // waits in a job, which goes in with its writes. (`allowed_here` checks `Table.atomic`.)
         if irreversible(op) && self.wrapper_at("Db.write").is_some() {
             return fail(
                 "runtime",
                 format!(
-                    "{op} ran inside a transaction (a handler of Db.write, such as db.atomic), which may run again or write nothing: queue a job that does it instead, since Jobs.enqueue inside a transaction goes in with its writes"
+                    "{op} ran inside a handler of Db.write, which may run its body again or write nothing: queue a job that does it instead, since Jobs.enqueue there goes in with its writes"
                 ),
             );
         }
@@ -1050,11 +1157,10 @@ impl Runtime {
         {
             return r;
         }
-        // Inside a handler that wraps Db.read or Db.write (Db.atomic), table operations are
-        // performed as those, so the handler sees them.
-        if op.starts_with("Table.")
-            && op != "Table.peek"
-            && let Some(r) = self.table_via_core(op, &args)
+        // Inside a handler that wraps Db.read or Db.write, table operations are performed as
+        // those, so the handler sees them.
+        if let Some(core) = table_core(op)
+            && let Some(r) = self.table_via_core(op, core, &args)
         {
             return r;
         }
@@ -1063,10 +1169,16 @@ impl Runtime {
         if let Some((node, short)) = self.wrapper_checked(op)? {
             return self.run_at(node, &short, args);
         }
+        let transaction = self.transaction();
+        if let Some(a) = &transaction
+            && let Some(r) = self.perform_later(a, op, &args)
+        {
+            return r;
+        }
         match op {
             "Db.read" => {
                 // The table's rows for a plan, as the core's untyped rows.
-                let rows = self.handler.perform("Table.query", &args)?;
+                let rows = self.tables("Table.query", &args)?;
                 let out: Vec<Value> = rows
                     .as_list()
                     .unwrap_or_default()
@@ -1090,11 +1202,11 @@ impl Runtime {
                 // Where jobs are kept apart from the tables, the jobs are queued once the rows are in.
                 let later = !jobs.is_empty() && !self.handler.jobs_with_tables();
                 let result = if !later {
-                    self.handler.perform("Table.write", &[Value::list(changes)])?
+                    self.tables("Table.write", &[Value::list(changes)])?
                 } else if rows.is_empty() {
                     Value::Bool(true)
                 } else {
-                    self.handler.perform("Table.write", &[Value::list(rows)])?
+                    self.tables("Table.write", &[Value::list(rows)])?
                 };
                 self.record(op, vec![Value::Int(n as i64)], result.clone());
                 let mut queued = std::mem::take(&mut *self.queued.borrow_mut());
@@ -1102,7 +1214,9 @@ impl Runtime {
                     let id = c.as_list().and_then(|l| l.get(1).and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default();
                     let Some((jop, jargs)) = queued.remove(&id) else { continue };
                     if result.truthy() {
-                        if later {
+                        if let Some(a) = &transaction {
+                            a.after(Some(id), &jop, jargs, !later);
+                        } else if later {
                             let r = self.handler.perform(&jop, &jargs)?;
                             self.record(&jop, jargs, r);
                         } else {
@@ -1247,6 +1361,7 @@ impl Runtime {
             }
             _ => {
                 let result = match key {
+                    _ if op.starts_with("Table.") => self.tables(op, &args)?,
                     Some(k) => self.handler.perform_keyed(op, &args, k)?,
                     None => self.handler.perform(op, &args)?,
                 };
@@ -1331,6 +1446,7 @@ impl Runtime {
             return fail("runtime", format!("{op} writes the body of a streamed answer: call it inside the function given to Response.stream"));
         };
         self.check_stop()?;
+        self.allowed_here(op)?;
         let text = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let part = match op {
             "Stream.write" => text(0).into_bytes(),
@@ -1366,6 +1482,7 @@ impl Runtime {
             );
         }
         self.check_stop()?;
+        self.allowed_here(op)?;
         let atom = self.effect_atom(op, &args)?;
         if let Some(g) = &self.granted
             && !grant_covers(g.iter(), &atom)
@@ -1379,9 +1496,7 @@ impl Runtime {
         if irreversible(op) && self.wrapper_at("Db.write").is_some() {
             return fail(
                 "runtime",
-                format!(
-                    "{op} ran inside a transaction (a handler of Db.write, such as db.atomic), which may run again or write nothing: queue a job that does it instead"
-                ),
+                format!("{op} ran inside a handler of Db.write, which may run its body again or write nothing: queue a job that does it instead"),
             );
         }
         if let Some((node, short)) = self.wrapper_checked(op)? {
@@ -1524,35 +1639,12 @@ impl Runtime {
         Ok(out)
     }
 
-    /// A job queued inside a transaction (a handler in the program wraps Db.write): one more
-    /// change of its batch, to `JOBS_TABLE`, so the job is queued only if the batch goes in, and
-    /// once however often the transaction runs. None outside a transaction.
+    /// A job queued where a handler in the program wraps Db.write: one more change for that
+    /// handler, to `JOBS_TABLE`, so the job is queued only if it writes it. None elsewhere.
     fn job_via_core(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
         self.wrapper_at("Db.write")?;
         Some((|| -> R<Value> {
-            let int = |i: usize| args.get(i).and_then(|v| v.as_int());
-            let (at, key, f, x) = match op {
-                "Jobs.enqueue" => (None, None, args.first(), args.get(1)),
-                "Jobs.enqueueAt" => (int(0), None, args.get(1), args.get(2)),
-                _ => (None, args.first().and_then(|v| v.as_str()).map(str::to_string), args.get(1), args.get(2)),
-            };
-            let h = match f {
-                Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
-                _ => return fail("runtime", "a job must be a named function (S0406)"),
-            };
-            x.map_or(Ok(()), |x| writable(x, "a job's argument"))?;
-            let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
-            let max = crate::background::MAX_JOB_ARG;
-            if arg.to_string().len() > max {
-                return fail("runtime", format!("a job's argument is larger than {max} bytes as JSON; keep the data in a table and pass its key"));
-            }
-            // A key given to enqueueOnce is the job's id, so the transaction queues it once.
-            let id = match &key {
-                Some(k) => format!("once:{k}"),
-                None => format!("job:{}", job_id()),
-            };
-            let entry = crate::background::JobEntry { f: h, arg, at: at.unwrap_or(0), key, enqueued: 0, hole: None };
-            let body = serde_json::to_string(&entry).unwrap_or_default();
+            let (id, body) = job_entry(op, args)?;
             self.queued.borrow_mut().insert(id.clone(), (op.to_string(), args.to_vec()));
             let mut fs = crate::value::Fields::new();
             fs.insert("expect".into(), Value::ctor("ExpectAny", vec![]));
@@ -1560,16 +1652,15 @@ impl Runtime {
             fs.insert("table".into(), Value::text(JOBS_TABLE));
             fs.insert("then".into(), Value::ctor("ThenPut", vec![Value::json(serde_json::Value::String(body))]));
             self.perform("Db.write", vec![Value::list(vec![Value::rec(fs)])])?;
-            // Whether a job with this key is waiting already shows once the transaction is in.
+            // Whether a job with this key is waiting already shows only once the changes are in.
             Ok(if op == "Jobs.enqueueOnce" { Value::Bool(true) } else { Value::Unit })
         })())
     }
 
     /// A table operation as the Db core's Db.read or Db.write, when a handler in the program
     /// wraps that one; None otherwise (the operation goes to the environment as it is).
-    fn table_via_core(&self, op: &str, args: &[Value]) -> Option<R<Value>> {
-        let read = matches!(op, "Table.get" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount");
-        let core = if read { "Db.read" } else { "Db.write" };
+    fn table_via_core(&self, op: &str, core: &str, args: &[Value]) -> Option<R<Value>> {
+        let read = core == "Db.read";
         if let Err(e) = self.wrapper_checked(core) {
             return Some(Err(e));
         }
@@ -1630,37 +1721,6 @@ impl Runtime {
                 _ => ok,
             })
         })())
-    }
-
-    /// Table.update: read the row, run the pure function, and write only if the row
-    /// is still what was read (compare-and-swap); otherwise read again and retry.
-    fn table_update(&self, args: Vec<Value>) -> R<Value> {
-        let t = args.first().cloned().unwrap_or_default();
-        let k = args.get(1).cloned().unwrap_or_default();
-        let f = args.get(2).cloned().unwrap_or_default();
-        for i in 0..100 {
-            // First try the row as this server last saw it, with no read: the swap is a
-            // compare-and-swap, so if the row changed since, it fails and the loop reads it.
-            // (Not in a workflow: whether a row is remembered would change which effects it journals.)
-            let seen = if i == 0 && self.journal.is_none() { self.peek(&t, &k) } else { None };
-            let cur = match seen {
-                Some(v) => v,
-                None => self.perform("Table.get", vec![t.clone(), k.clone()])?,
-            };
-            let next = self.apply(&f, vec![cur.clone()])?;
-            if self.perform("Table.swap", vec![t.clone(), k.clone(), cur, next.clone()])?.truthy() {
-                return Ok(next);
-            }
-        }
-        fail("conflict", "Table.update gave up after 100 conflicting writes to the same row")
-    }
-
-    /// The row as the environment last saw it, if it remembers one; never reads the store.
-    fn peek(&self, t: &Value, k: &Value) -> Option<Value> {
-        match self.handler.perform("Table.peek", &[t.clone(), k.clone()]) {
-            Ok(Value::Unit) | Err(_) => None,
-            Ok(v) => Some(v),
-        }
     }
 
     fn fresh_id(&self) -> u64 {
@@ -2408,10 +2468,15 @@ pub(crate) fn path_value(names: &[String]) -> Value {
     Value::list(names.iter().map(Value::text).collect())
 }
 
-/// A Db.write's changes as the environment's table store takes them: per change the table,
-/// the key, what must be there first (Unit for anything, else an Option of the row) and what
-/// to leave (an Option of the row, or Unit to only check).
-/// An effect that can't be undone, which a transaction must not perform (see perform_now).
+/// The operation of the Db core that a table operation is to a handler of `Db` in the program.
+fn table_core(op: &str) -> Option<&'static str> {
+    match op {
+        "Table.get" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => Some("Db.read"),
+        _ => op.starts_with("Table.").then_some("Db.write"),
+    }
+}
+
+/// An effect that can't be undone, which a handler of Db.write must not perform (see perform_now).
 fn irreversible(op: &str) -> bool {
     let eff = effect_of_op(op);
     eff != "Declassify" && shadow_lang::core::effect_info(&eff).is_some_and(|i| !i.reversible)
@@ -2425,6 +2490,36 @@ fn job_id() -> String {
     hex::encode(b)
 }
 
+/// A job queued in a transaction: its id there, and the `JobEntry` as JSON text. A key given to
+/// enqueueOnce is the id, so the transaction queues it once.
+pub(crate) fn job_entry(op: &str, args: &[Value]) -> R<(String, String)> {
+    let int = |i: usize| args.get(i).and_then(|v| v.as_int());
+    let (at, key, f, x) = match op {
+        "Jobs.enqueue" => (None, None, args.first(), args.get(1)),
+        "Jobs.enqueueAt" => (int(0), None, args.get(1), args.get(2)),
+        _ => (None, args.first().and_then(|v| v.as_str()).map(str::to_string), args.get(1), args.get(2)),
+    };
+    let h = match f {
+        Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
+        _ => return fail("runtime", "a job must be a named function (S0406)"),
+    };
+    x.map_or(Ok(()), |x| writable(x, "a job's argument"))?;
+    let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
+    let max = crate::background::MAX_JOB_ARG;
+    if arg.to_string().len() > max {
+        return fail("runtime", format!("a job's argument is larger than {max} bytes as JSON; keep the data in a table and pass its key"));
+    }
+    let id = match &key {
+        Some(k) => format!("once:{k}"),
+        None => format!("job:{}", job_id()),
+    };
+    let entry = crate::background::JobEntry { f: h, arg, at: at.unwrap_or(0), key, enqueued: 0, hole: None };
+    Ok((id, serde_json::to_string(&entry).unwrap_or_default()))
+}
+
+/// A Db.write's changes as the environment's table store takes them: per change the table,
+/// the key, what must be there first (Unit for anything, else an Option of the row) and what
+/// to leave (an Option of the row, or Unit to only check).
 fn core_changes(list: &Value) -> Result<Vec<Value>, String> {
     let back = |j: &Value| from_json(&crate::value::plain_json(j));
     let mut out = Vec::new();

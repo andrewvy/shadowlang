@@ -181,6 +181,7 @@
  "Sshsig.verify": "Check an SSH signature over bytes, under a namespace, and return the key that made it.",
  "Sub.every": "In a live view, `msg` every `ms` milliseconds (at least 1000).",
  "Sub.topic": "In a live view, a message for each event published to a topic.",
+ "Table.atomic": "Run `f` as one transaction on the tables: its writes go in together or not at all, as if nothing else had run meanwhile. If another request gets in the way, `f` runs again; `None` means that kept happening. If `f` fails, nothing is written. Jobs it queues and events it publishes go out once it is in. It can't send requests or write anywhere but tables. The `db` library's `db.atomic` gives the result itself.",
  "Table.count": "How many rows there are.",
  "Table.delete": "Remove the row for a key.",
  "Table.get": "The row for a key, if there is one.",

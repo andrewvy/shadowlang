@@ -36,10 +36,12 @@
 //!
 //! Connections. The database hands them out: SQLite has one, lent to one caller at a
 //! time; a database server has a pool. Waiting for one suspends the request's coroutine,
-//! not its thread. Every table operation runs in a transaction taking the shared lock,
-//! and a migration takes it alone, so no request touches a table while it is rewritten.
+//! not its thread. Every table operation runs in a transaction taking the shared lock
+//! ([`crate::atomic`]), and a migration takes it alone, so no request touches a table while
+//! it is rewritten.
 //! A migration holds its connection across pure evaluation, which may load definitions.
 
+use crate::atomic::{Queues, Tx};
 use crate::columns::{Column, Layout, TypeEnv, decode_key, decode_row, encode_key, encode_row, layout_of};
 use crate::driver::{Answer, Cmp as CmpOp, ColumnSpec, Conflict, Database, Expr, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt};
 use crate::kept::{Fields, Left, either, lost, set_part, unchanged, untouched};
@@ -49,19 +51,20 @@ use serde_json::{Map, Value as Json, json};
 use shadow_core::ast::{Def, ExprKind, TableDef, Type};
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, walk_expr};
+use shadow_runtime::atomic::{CONFLICT, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, rt_error, rt_error_with};
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, def_edges, find_path, row_tag, table_edges};
-use shadow_runtime::value::{Value, plain_json, stringify, to_json, value_equals};
+use shadow_runtime::value::{Value, plain_json, stringify, to_json};
 use shadow_store::ObjectStore;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-type Conn = Box<dyn SqlDriver>;
+pub(crate) type Conn = Box<dyn SqlDriver>;
 /// A table as held, and the steps from its shape to the one the code uses (none: it is the same).
-type Found = (Arc<Held>, Vec<Step>);
+pub(crate) type Found = (Arc<Held>, Vec<Step>);
 
 /// One table as the database holds it.
 #[derive(Clone)]
@@ -105,7 +108,7 @@ struct StoredLayout {
 }
 
 /// One step along a table's shapes, as a row takes it.
-struct Step {
+pub(crate) struct Step {
     shape: String,
     row_type: Type,
     layout: Layout,
@@ -278,9 +281,10 @@ pub struct SqlTables {
     prepared: Mutex<Option<String>>,
     /// The version whose tables this engine migrated last, and what that did.
     moved: Mutex<(Option<String>, Vec<Moved>)>,
+    pub(crate) queues: Queues,
 }
 
-fn txt(s: &str) -> SqlValue {
+pub(crate) fn txt(s: &str) -> SqlValue {
     SqlValue::Text(s.into())
 }
 
@@ -292,12 +296,12 @@ fn eq(col: &str, kind: Kind, value: SqlValue) -> Expr {
     Expr::Cmp { col: col.into(), kind, op: CmpOp::Eq, value }
 }
 
-fn strs(xs: &[&str]) -> Vec<String> {
+pub(crate) fn strs(xs: &[&str]) -> Vec<String> {
     xs.iter().map(|x| x.to_string()).collect()
 }
 
 fn select(table: &str, columns: Vec<String>, cond: Expr, order: Vec<Order>) -> Stmt {
-    Stmt::Select { table: table.into(), columns, cond, order, limit: None, offset: 0, lock: false }
+    Stmt::Select { table: table.into(), columns, cond, order, limit: None, offset: 0 }
 }
 
 /// Insert these rows in as few statements as their size allows.
@@ -324,8 +328,8 @@ fn by(col: &str, kind: Kind) -> Vec<Order> {
     vec![Order { col: col.into(), kind, desc: false, nullable: false }]
 }
 
-fn run(c: &mut Conn, s: Stmt) -> Result<Answer, Error> {
-    c.run(&s).map_err(db_err)
+pub(crate) fn run(c: &mut Conn, s: Stmt) -> Result<Answer, Error> {
+    c.run(&s).map_err(|e| rt_error(if e.conflict { CONFLICT } else { "runtime" }, e.message))
 }
 
 fn rows(c: &mut Conn, s: Stmt) -> Result<Vec<SqlRow>, Error> {
@@ -367,9 +371,10 @@ impl SqlTables {
             parsed: Mutex::new(HashMap::new()),
             prepared: Mutex::new(None),
             moved: Mutex::new((None, vec![])),
+            queues: Queues::default(),
         };
         let mut c = t.conn()?;
-        t.write(&mut c, Lock::Migration, |c| {
+        t.migrate(&mut c, Lock::Setup, |c| {
             for s in own_tables() {
                 run(c, s)?;
             }
@@ -416,13 +421,13 @@ impl SqlTables {
 
     /// A connection of this caller's own until it lets go: the only one for SQLite, one from
     /// the pool for a database server. A migration holds it across evaluation.
-    fn conn(&self) -> Result<Conn, Error> {
+    pub(crate) fn conn(&self) -> Result<Conn, Error> {
         self.db.connect().map_err(db_err)
     }
 
-    /// Run `f` in a transaction taking `lock`: Shared for a request, Migration for a change of tables.
-    fn write<T>(&self, c: &mut Conn, lock: Lock, f: impl FnOnce(&mut Conn) -> Result<T, Error>) -> Result<T, Error> {
-        run(c, Stmt::Begin { lock })?;
+    /// Run `f`, which changes tables or makes them, in a transaction that has `lock` alone.
+    fn migrate<T>(&self, c: &mut Conn, lock: Lock, f: impl FnOnce(&mut Conn) -> Result<T, Error>) -> Result<T, Error> {
+        run(c, Stmt::Begin { lock, isolated: false })?;
         match f(c) {
             Ok(r) => {
                 run(c, Stmt::Commit)?;
@@ -436,7 +441,7 @@ impl SqlTables {
         }
     }
 
-    fn held(&self, c: &mut Conn, name: &str) -> Result<Option<Arc<Held>>, Error> {
+    pub(crate) fn held(&self, c: &mut Conn, name: &str) -> Result<Option<Arc<Held>>, Error> {
         let rows = rows(c, select("_shadow_tables", strs(&["name", "shape", "def", "row_type", "layout"]), eq("name", Kind::Text, txt(name)), vec![]))?;
         let Some(r) = rows.first() else { return Ok(None) };
         let (shape, layout, def) = (text(r.get("shape")), text(r.get("layout")), text(r.get("def")));
@@ -570,7 +575,7 @@ impl SqlTables {
         }
         let found = tables_in(self.defs.as_ref(), entries.values())?;
         let mut c = self.conn()?;
-        let steps = self.write(&mut c, Lock::Migration, |c| {
+        let steps = self.migrate(&mut c, Lock::Migration, |c| {
             self.note_earlier(c, window)?;
             let mut out = vec![];
             for (name, list) in &found {
@@ -782,10 +787,8 @@ impl SqlTables {
                 None => Expr::True,
                 Some(k) => Expr::Cmp { col: kq.clone(), kind: kk, op: CmpOp::Gt, value: k.clone() },
             };
-            let page = rows(
-                c,
-                Stmt::Select { table: name.clone(), columns: at.layout.names(), cond, order: by(&kq, kk), limit: Some(PAGE as i64), offset: 0, lock: false },
-            )?;
+            let page =
+                rows(c, Stmt::Select { table: name.clone(), columns: at.layout.names(), cond, order: by(&kq, kk), limit: Some(PAGE as i64), offset: 0 })?;
             let keys: Vec<SqlValue> = page.iter().map(|r| r.get(&kq).cloned().unwrap_or(SqlValue::Null)).collect();
             let had = if to.left.is_some() { self.kept(c, name, &to.shape, Some(&keys))? } else { HashMap::new() };
             let (mut moving, mut keeping) = (vec![], vec![]);
@@ -992,7 +995,7 @@ impl SqlTables {
     }
 
     /// Tell the store what the database holds, for promote's and rollback's checks.
-    fn publish(&self) {
+    pub(crate) fn publish(&self) {
         let Some(store) = self.store.clone() else { return };
         let Ok(state) = self.state() else { return };
         let key = sql_state_key(&self.env);
@@ -1009,36 +1012,31 @@ impl SqlTables {
 
     // ---------- Table.* ----------
 
-    fn def(&self, t: &Value) -> Result<(TableDef, String, String), Error> {
+    pub(crate) fn def(&self, t: &Value) -> Result<(TableDef, String, String), Error> {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };
         Ok((td.clone(), f.h.clone(), row_tag(&td.row)))
     }
 
-    /// Make sure the table exists: one nobody prepared yet is created, in a migration
-    /// transaction of its own (and `created` set, so the caller tells the store once it lets go
-    /// of the connection).
-    fn ensure(&self, c: &mut Conn, d: &TableDef, h: &str, created: &mut bool) -> Result<(), Error> {
-        if self.held(c, &d.name)?.is_some() {
-            return Ok(());
-        }
+    /// Make a table nobody prepared yet, in a migration of its own. Says whether it did: another
+    /// connection may have made it while this one waited for the lock. Who calls this tells the
+    /// store ([`Self::publish`]), once it has let go of the connection.
+    pub(crate) fn make(&self, c: &mut Conn, d: &TableDef, h: &str) -> Result<bool, Error> {
         self.check(d)?;
-        self.write(c, Lock::Migration, |c| {
-            // Another connection may have made it while this one waited for the lock.
-            if self.held(c, &d.name)?.is_none() {
-                self.create(c, d, h, "")?;
-                *created = true;
+        self.migrate(c, Lock::Migration, |c| {
+            if self.held(c, &d.name)?.is_some() {
+                return Ok(false);
             }
-            Ok(())
+            self.create(c, d, h, "")?;
+            Ok(true)
         })
     }
 
-    /// The table as stored, and the steps between its shape and the one this code uses
-    /// (none when they match). Read inside the request's transaction, so a migration
-    /// can't change it underneath.
-    fn table(&self, c: &mut Conn, d: &TableDef, tag: &str) -> Result<Found, Error> {
-        let held = self.held(c, &d.name)?.ok_or_else(|| db_err(format!("table {} is gone", d.name)))?;
+    /// The table as held, with the steps between its shape and the one this code uses (none
+    /// when they match). Read inside the request's transaction, so a migration can't change it
+    /// underneath.
+    pub(crate) fn found(&self, c: &mut Conn, d: &TableDef, tag: &str, held: Arc<Held>) -> Result<Found, Error> {
         if held.shape == tag {
             return Ok((held, vec![]));
         }
@@ -1081,17 +1079,10 @@ impl SqlTables {
     }
 
     /// The row stored under a key, in the shape held.
-    fn stored(&self, c: &mut Conn, held: &Held, key: &SqlValue, lock: bool) -> Result<Option<Value>, Error> {
+    fn stored(&self, c: &mut Conn, held: &Held, key: &SqlValue) -> Result<Option<Value>, Error> {
         let l = &held.layout;
-        let rows =
-            rows(c, Stmt::Select { table: held.name.clone(), columns: l.names(), cond: Self::by_key(held, key), order: vec![], limit: None, offset: 0, lock })?;
+        let rows = rows(c, select(&held.name, l.names(), Self::by_key(held, key), vec![]))?;
         rows.first().map(|r| decode_row(&self.types, l, r)).transpose()
-    }
-
-    fn read_row(&self, c: &mut Conn, held: &Held, steps: &[Step], key: &SqlValue, lock: bool) -> Result<Value, Error> {
-        let Some(v) = self.stored(c, held, key, lock)? else { return Ok(Value::none()) };
-        let kept = self.kept_along(c, held, steps, Some(std::slice::from_ref(key)))?;
-        Ok(Value::some(self.seen(held, steps, &kept, key, v)?))
     }
 
     /// `Table.getMany`: the rows of these keys, in the keys' order (None where there is none), read
@@ -1119,7 +1110,7 @@ impl SqlTables {
         }
         // Code on another version: it changes what it changed of the row as it saw it, and what
         // the shapes on the way have no room for is kept for its own.
-        let cur = self.stored(c, held, key, true)?;
+        let cur = self.stored(c, held, key)?;
         if cur.is_some() && !update {
             return Ok(false);
         }
@@ -1194,86 +1185,6 @@ impl SqlTables {
         Ok(rows.iter().map(|r| decode_key(l, r.get(&l.key.name).unwrap_or(&SqlValue::Null))).collect())
     }
 
-    /// Db.write: every change of the batch in one transaction. A change whose row is not what
-    /// it expects rolls the whole batch back, and the answer is false.
-    fn write_all(&self, changes: &Value) -> Result<Value, Error> {
-        const CONFLICT: &str = "db-write-conflict";
-        let changes = changes.as_list().unwrap_or_default();
-        let part = |c: &Value, i: usize| c.as_list().and_then(|l| l.get(i)).cloned().unwrap_or_default();
-        let mut created = false;
-        let mut c = self.conn()?;
-        // Every table the batch touches, made before its transaction starts: creating one
-        // takes a transaction of its own.
-        let mut defs: Vec<Option<(TableDef, String, String)>> = Vec::with_capacity(changes.len());
-        for ch in changes {
-            let t = part(ch, 0);
-            if shadow_runtime::eval::is_jobs_table(&t) {
-                defs.push(None);
-                continue;
-            }
-            match self.def(&t).and_then(|(d, h, tag)| self.ensure(&mut c, &d, &h, &mut created).map(|_| (d, h, tag))) {
-                Ok(x) => defs.push(Some(x)),
-                Err(e) => {
-                    drop(c);
-                    if created {
-                        self.publish();
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        let r = self.write(&mut c, Lock::Shared, |c| {
-            for (ch, d) in changes.iter().zip(&defs) {
-                let (k, expect, then) = (part(ch, 1), part(ch, 2), part(ch, 3));
-                // A job the transaction queued: it goes in with the rows (see `queued_jobs`).
-                let Some((d, _, tag)) = d else {
-                    if let Value::Ctor(n) = &then
-                        && &*n.c == "Some"
-                    {
-                        let id = txt(k.as_str().unwrap_or_default());
-                        let job = txt(n.a.first().and_then(|j| j.as_str()).unwrap_or_default());
-                        run(
-                            c,
-                            Stmt::Insert {
-                                table: "_shadow_jobs".into(),
-                                columns: strs(&["id", "job"]),
-                                values: vec![id, job],
-                                key: strs(&["id"]),
-                                conflict: Conflict::Update,
-                            },
-                        )?;
-                    }
-                    continue;
-                };
-                let (held, steps) = self.table(c, d, tag)?;
-                let key = encode_key(&held.layout, &k)?;
-                if !matches!(expect, Value::Unit) {
-                    let cur = self.read_row(c, &held, &steps, &key, true)?;
-                    if !value_equals(&cur, &expect) {
-                        return Err(rt_error(CONFLICT, "a row is not what the batch expects"));
-                    }
-                }
-                match &then {
-                    Value::Ctor(n) if &*n.c == "Some" => {
-                        self.upsert(c, &held, &steps, &key, n.a.first().unwrap_or(&Value::Unit), true)?;
-                    }
-                    Value::Ctor(_) => self.delete(c, &held, &key)?,
-                    _ => {}
-                }
-            }
-            Ok(())
-        });
-        drop(c);
-        if created {
-            self.publish();
-        }
-        match r {
-            Ok(()) => Ok(Value::Bool(true)),
-            Err(e) if e.code == CONFLICT => Ok(Value::Bool(false)),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Jobs that transactions queued and that went in with their writes, at most `n`: each
     /// an id and a `JobEntry` as JSON. The runner queues each, then `forget_job`s it.
     pub fn queued_jobs(&self, n: usize) -> Result<Vec<(String, String)>, Error> {
@@ -1285,7 +1196,6 @@ impl SqlTables {
             order: by("id", Kind::Text),
             limit: Some(n as i64),
             offset: 0,
-            lock: false,
         };
         Ok(rows(&mut c, s)?.iter().map(|r| (text(r.get("id")), text(r.get("job")))).collect())
     }
@@ -1295,66 +1205,47 @@ impl SqlTables {
         Ok(())
     }
 
-    pub fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
-        if op == "Table.write" {
-            return self.write_all(args.first().unwrap_or(&Value::Unit));
-        }
-        let (d, h, tag) = self.def(args.first().unwrap_or(&Value::Unit))?;
-        let mut created = false;
-        let mut c = self.conn()?;
-        let r = self.ensure(&mut c, &d, &h, &mut created).and_then(|_| {
-            self.write(&mut c, Lock::Shared, |c| {
-                let found = self.table(c, &d, &tag)?;
-                self.perform_in(c, op, args, &d, found)
-            })
-        });
-        drop(c);
-        if created {
-            self.publish();
-        }
-        r
+    /// The row under a key.
+    pub(crate) fn row(&self, c: &mut Conn, (held, steps): &Found, key: &Value) -> Result<Value, Error> {
+        let key = encode_key(&held.layout, key)?;
+        let Some(v) = self.stored(c, held, &key)? else { return Ok(Value::none()) };
+        let kept = self.kept_along(c, held, steps, Some(std::slice::from_ref(&key)))?;
+        Ok(Value::some(self.seen(held, steps, &kept, &key, v)?))
     }
 
-    /// One table operation, inside the request's transaction.
-    fn perform_in(&self, c: &mut Conn, op: &str, args: &[Value], d: &TableDef, (held, steps): Found) -> Result<Value, Error> {
+    /// Leave this under a key: `Some` row, or `None`. (Unit: what is there.)
+    pub(crate) fn leave(&self, c: &mut Conn, (held, steps): &Found, key: &Value, then: &Value) -> Result<(), Error> {
+        let Value::Ctor(n) = then else { return Ok(()) };
+        let key = encode_key(&held.layout, key)?;
+        match n.a.first() {
+            Some(row) => self.upsert(c, held, steps, &key, row, true).map(|_| ()),
+            None => self.delete(c, held, &key),
+        }
+    }
+
+    /// One table operation, inside the request's transaction (which does the others itself).
+    pub(crate) fn perform_in(&self, c: &mut Conn, op: &str, args: &[Value], d: &TableDef, found: &Found) -> Result<Value, Error> {
+        let (held, steps) = found;
         let key = || encode_key(&held.layout, args.get(1).unwrap_or(&Value::Unit));
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         match op {
-            "Table.get" => self.read_row(c, &held, &steps, &key()?, false),
             "Table.getMany" => match args.get(1) {
-                Some(Value::List(ks)) => self.read_many(c, &held, &steps, &ks.to_vec()),
+                Some(Value::List(ks)) => self.read_many(c, held, steps, &ks.to_vec()),
                 _ => Err(rt_error("runtime", "Table.getMany takes a list of keys")),
             },
-            // A read is cheap here: Table.update just reads.
-            "Table.peek" => Ok(Value::Unit),
             "Table.put" => {
-                self.upsert(c, &held, &steps, &key()?, &arg(2), true)?;
+                self.upsert(c, held, steps, &key()?, &arg(2), true)?;
                 Ok(Value::Unit)
             }
-            "Table.insert" => Ok(Value::Bool(self.upsert(c, &held, &steps, &key()?, &arg(2), false)?)),
+            "Table.insert" => Ok(Value::Bool(self.upsert(c, held, steps, &key()?, &arg(2), false)?)),
             "Table.delete" => {
-                self.delete(c, &held, &key()?)?;
+                self.delete(c, held, &key()?)?;
                 Ok(Value::Unit)
             }
-            "Table.swap" => {
-                let k = key()?;
-                let (expected, next) = (arg(2), arg(3));
-                let cur = self.read_row(c, &held, &steps, &k, true)?;
-                if !value_equals(&cur, &expected) {
-                    return Ok(Value::Bool(false));
-                }
-                match &next {
-                    Value::Ctor(n) if &*n.c == "Some" => {
-                        self.upsert(c, &held, &steps, &k, n.a.first().unwrap_or(&Value::Unit), true)?;
-                    }
-                    _ => self.delete(c, &held, &k)?,
-                }
-                Ok(Value::Bool(true))
-            }
-            "Table.keys" => Ok(Value::list(self.keys(c, &held)?)),
-            "Table.rows" => Ok(Value::list(self.every(c, &held, &steps)?.into_iter().map(|(_, v)| v).collect())),
+            "Table.keys" => Ok(Value::list(self.keys(c, held)?)),
+            "Table.rows" => Ok(Value::list(self.every(c, held, steps)?.into_iter().map(|(_, v)| v).collect())),
             "Table.count" => Ok(Value::Int(self.count(c, &held.name, Expr::True)?)),
-            "Table.query" | "Table.queryCount" => self.query(c, &held, &steps, d, &plain_json(&arg(1)), op == "Table.queryCount"),
+            "Table.query" | "Table.queryCount" => self.query(c, held, steps, d, &plain_json(&arg(1)), op == "Table.queryCount"),
             _ => Err(rt_error("runtime", format!("unknown table operation {op}"))),
         }
     }
@@ -1412,7 +1303,6 @@ impl SqlTables {
             order: vec![Order { col: "at".into(), kind: Kind::Text, desc: true, nullable: false }],
             limit: Some(limit.max(1) as i64),
             offset: 0,
-            lock: false,
         };
         Ok(rows(&mut c, s)?
             .iter()
@@ -1454,6 +1344,9 @@ fn row_json(r: &SqlRow) -> Json {
 impl EffectHandler for SqlTables {
     fn jobs_with_tables(&self) -> bool {
         true
+    }
+    fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
+        Ok(Box::new(Tx::begin(self, true, tries, row)?))
     }
     fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
         if op.starts_with("Table.") {

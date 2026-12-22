@@ -1,6 +1,5 @@
-//! db.atomic (libs/db/db.shd): a Shadowlang handler of the Db core's Db.read and Db.write.
-//! Table operations inside it are buffered and sent as one conditional Db.write; SQLite runs
-//! that in one transaction, and store tables check every change before writing.
+//! db.atomic (libs/db/db.shd) on each database, and on tables in memory: the operations inside
+//! see each other and go in together, or none does. (races.rs has those that run at once.)
 
 use crate::common;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
@@ -30,7 +29,7 @@ fn balance(k: Text): Int / {Db} { Option.withDefault(Option.map(Table.get(accoun
 fn move(src: Text, dst: Text, n: Int): Int / {Db, Fail<Text>} {
   Table.update(accounts, src, fn(a) => Option.map(a, fn(x) => Account { balance: x.balance - n, ..x }));
   Table.update(accounts, dst, fn(a) => Option.map(a, fn(x) => Account { balance: x.balance + n, ..x }));
-  // Read back inside the transaction: the buffered writes show.
+  // Read back inside the transaction: its own writes show.
   let left = balance(src);
   if left < 0 { Fail.fail("only ${Int.toText(left + n)} in ${src}") } else { left }
 }
