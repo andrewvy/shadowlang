@@ -21,11 +21,12 @@
 
 use crate::eval::{Ctl, Handler, R, Runtime, deeper, rt_error_with};
 use crate::value::{CtorVal, Value};
-use shadow_core::ast::{ExprKind, TermDef, Type};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type};
 use shadow_lang::core::{effect_info, later_args};
 use shadow_lang::later;
 use shadow_lang::regions::{Cross, Edge, FnCross, edge};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -168,19 +169,27 @@ pub(crate) fn edge_of(rt: &Runtime, h: &str, t: &TermDef) -> Option<Arc<Edge>> {
         return e.clone();
     }
     let comp = h.rfind('.').map_or(h, |i| &h[..i]);
-    let mut all_read = true;
-    let e = edge(t, &mut |e| {
+    let all_read = Cell::new(true);
+    let read = |h: &str| {
+        let d = rt.defs().get(h);
+        all_read.set(all_read.get() && d.is_ok());
+        d.ok()
+    };
+    let sig_of = &mut |e: &Expr| {
         let d = match &e.k {
-            ExprKind::Ref { h, .. } => rt.defs().get(h),
-            ExprKind::CRef { i, .. } => rt.defs().get(&format!("{comp}.{i}")),
+            ExprKind::Ref { h, .. } => read(h),
+            ExprKind::CRef { i, .. } => read(&format!("{comp}.{i}")),
             _ => return None,
         };
-        all_read &= d.is_ok();
         // Anything but a function (a table, an origin) has no functions in its type.
-        d.ok().map(|d| d.as_term().map_or(Type::Unit, |t| t.sig.clone()))
-    });
-    let e = e.map(Arc::new);
-    if all_read {
+        d.map(|d| d.as_term().map_or(Type::Unit, |t| t.sig.clone()))
+    };
+    let type_def = &mut |h: &str| match &*read(h)? {
+        Def::Type(t) => Some(t.clone()),
+        _ => None,
+    };
+    let e = edge(t, sig_of, type_def).map(Arc::new);
+    if all_read.get() {
         let mut all = EDGES.write().unwrap();
         if all.len() >= EDGES_MAX {
             all.clear();

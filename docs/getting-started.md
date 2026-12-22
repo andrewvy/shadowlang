@@ -1130,6 +1130,7 @@ shadow promote dev
 - `Route.get/post/put/patch/delete(pattern, handler)`, and `Route.any` for every method (a route for the method itself wins over it). Patterns are those of `--route`: `:name` segments and a last `*rest`.
 - `Router.routes([...])` makes a router, `Router.nest("/notes", r)` mounts one under a prefix, and `Router.all([a, b, c])` joins a list of routers (at most one of them may have a fallback). `Router.merge(a, b)` joins two.
 - `Route.with(guard, r)`: a guard is `fn(req: Request): Result<c, HttpError>` (or `Result<c, Response>`). Its `Ok` value is the first argument of each handler under it, followed by the handler's extractors. A guard inside another takes the outer one's value first: `fn(outer: C, req: Request): Result<d, HttpError>`.
+  A guard is also how an app hands its own functions and tables to routes it didn't write. A library's handlers take a value with an effect variable, `fn auth.ask<e>(s: auth.Setup<{e}>, req: Request): Response / {e}`, its routes are a `Router<auth.Setup<{e}>>`, and the app mounts them under a guard that returns, say, an `auth.Setup<{Net<mail>, Secrets}>`. Each route then performs exactly what that type names.
 - `Router.layer(r, layer)`: a layer is `fn(req: Request, next: fn(Request) -> Response / {e}): Response / {..., e}`. It wraps every route of `r` (the fallback too, if `r` has it). The last layer added is the outermost.
 - `Router.fallback(r, handler)` answers what no route matches. Only the outermost router has one. Without one, an unmatched request gets a JSON `404` (`{"error":{"code":"not_found","message":"no route for GET /nope"}}`), or plain text if the client asks for HTML.
 - **Methods.** A path that matches with the wrong method gets `405` with an `Allow` header, before the fallback. A `GET` route also answers `HEAD` (with no body), and `OPTIONS` gets `204` with `Allow` unless a route or a CORS policy answers it.
@@ -2043,7 +2044,7 @@ fn ageGap(a: Text, b: Text): Result<Int, Text> {
 }
 ```
 
-Renaming a type parameter changes no hash. A function that serves a route can't be generic: a route must say exactly what it takes and returns.
+Renaming a type parameter changes no hash. A function that serves a route can't be generic: a route must say exactly what it takes and returns. (Behind a guard, a handler may leave its effects to the guard's value: see section 9.)
 
 ### Effect variables
 
@@ -2056,6 +2057,18 @@ fn twice<a, e>(x: a, f: fn(a) -> a / {e}): a / {e} {
 ```
 
 `twice(n, fn(x: Int) => x * 2)` is pure. `twice(msg, fn(t: Text) => { Log.info(t); t })` performs `Log`, and the caller has to declare it. An effect can never hide inside a function value: passing a callback that sends email to a function that promises to be pure is an error (`S0403`). The built-in `List.map`, `List.filter`, `List.fold` and friends work the same way.
+
+A type that holds functions can have an effect variable too. The type says what running those functions performs:
+
+```shadow
+type Mailer<e> = { from: Text, deliver: fn(Text, Text) -> Unit / {e} }
+
+fn welcome<e>(m: Mailer<{e}>, to: Text): Unit / {e} { m.deliver(to, "Welcome, from ${m.from}") }
+
+fn logged(): Mailer<{Log}> { Mailer { from: "us", deliver: fn(to: Text, text: Text) => Log.info("${to}: ${text}") } }
+```
+
+`welcome(logged(), "ann")` performs `Log`. Effects are always in braces, as an argument too: `Mailer<{Log}>`, `Mailer<{Net<mail>, Secrets}>`, `Mailer<{}>` for one that performs nothing. The effects have to be the same where a type is expected, not fewer: a function that takes any mailer takes a `Mailer<{e}>`.
 
 ### Traits
 
@@ -2240,6 +2253,18 @@ fn balance(): Result<Response, HttpFailure> / {Http<stripe>} { Http.read(stripe,
 
 `Http.read` only reaches that origin. It refuses a path like `//evil.example` or `@evil.example`. An environment can grant `Http<https://api.stripe.com>` or `Db<todos>` instead of all of `Http` or `Db`, and `Objects<uploads/>` (every key under a prefix) instead of all of `Objects`. Changing the origin's URL changes the effect of every function that uses it, so the change shows up at the next promote.
 
+**Tables passed to a function.** A function can take a table: `Table<Text, r>`, for any row type `r`. Without more, its signature says `Db`, since it could be any table. To let each caller perform only what its own table needs, give the table's effect a name:
+
+```shadow
+fn newest<r, e>(t: Table<Text, r, {e}>, n: Int): List<r> / {e} {
+  std.List.take(List.reverse(Table.rows(t)), n)
+}
+
+fn recent(): List<Todo> / {Db<todos>} { newest(todos, 10) }
+```
+
+`Table<k, r>` is short for `Table<k, r, {Db}>`.
+
 **Addresses known only as the program runs.** A webhook your users register, or a link to preview, has no origin you could declare. `Origin.parse(url)` makes one as the program runs, and a call on it performs `Net<public>` (or `Http<public>` for a read): it may reach any address on the public internet, and nothing else. The server resolves the name itself, refuses loopback, private and link-local addresses (the cloud's metadata service among them) and ports other than 80 and 443, and connects only to the address it checked. A bare `Http` or `Net` grant reaches public addresses in the same way; only a grant that names an origin reaches a private one, such as a database on your internal network. Since it is an effect, the escape hatch shows up like any other: in signatures, in `shadow find '!Net'` and in the review before a promote.
 
 ```shadow
@@ -2422,7 +2447,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). Libraries can't hold tables: take a `Table<k, r>` as an argument instead.
+Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). Libraries can't hold tables: take a `Table<k, r, {e}>` as an argument instead.
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -2561,6 +2586,8 @@ table todos: Table<Text, Todo> { from TodoV1 up todoFromV1 down todoToV1 }   // 
 type Pair<a, b> = { first: a, second: b }            // generic type
 fn first<a, b>(p: Pair<a, b>): a { p.first }         // generic function
 fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { ... }   // effect variable
+type Mailer<e> = { deliver: fn(Text) -> Unit / {e} }    // a type that takes effects: Mailer<{Net<mail>}>
+fn total<k, r, e>(t: Table<k, r, {e}>): Int / {e} { Table.count(t) }   // any table: performs Db<todos> for todos
 trait Describe<a> { fn describe(x: a): Text }        // trait
 impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl everyone gets
 impl Encode<Token> { fn encode(t: Token): Text { t.raw } }          // how an opaque type is written as JSON

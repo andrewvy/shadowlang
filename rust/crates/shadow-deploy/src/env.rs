@@ -23,7 +23,8 @@ use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{
-    answers_json, eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin, plain_encode,
+    answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
+    normalize_origin, plain_encode, subst_params,
 };
 use shadow_lang::typecheck::TResult;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
@@ -31,7 +32,7 @@ use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::tablecheck::{CheckKind, check_tables, one_way_tables};
 use shadow_runtime::value::Value as RtValue;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
@@ -263,6 +264,54 @@ enum Step {
 
 fn ref_to(h: &str) -> Expr {
     Expr::new(ExprKind::Ref { h: h.to_string(), d: None })
+}
+
+/// A guard or a handler as it runs in one route, behind a guard that passes on a `ctx`: with the
+/// effect parameters that this settles filled in, and which those are. `fn signIn<e>(s: Setup<{e}>,
+/// req: Request): Response / {e}` behind a guard that gives a `Setup<{Net<api>}>` performs `Net<api>`.
+fn after_guard(mut t: TermDef, ctx: &Option<Type>) -> (TermDef, BTreeSet<usize>) {
+    let mut found = BTreeMap::new();
+    if let (Some(ctx), Type::Fn { params, .. }) = (ctx, &t.sig)
+        && let Some(first) = params.first()
+    {
+        settle_effects(first, ctx, &mut found);
+        // The parameters that are still open stay what they are.
+        let args: Vec<Type> = t
+            .tparams
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, p)| match found.get(&i) {
+                Some(eff) => Type::of_effects(eff.clone()),
+                None if p.eff => Type::of_effects(vec![eff_param(i)]),
+                None => Type::Param { i: i as u32 },
+            })
+            .collect();
+        // Where the guard's value is of another type, that is said of the types as written.
+        if subst_params(first, &args) == *ctx {
+            t.sig = subst_params(&t.sig, &args);
+        } else {
+            found.clear();
+        }
+    }
+    (t, found.into_keys().collect())
+}
+
+/// What the effect parameters in `want` stand for where a `given` is passed: all that is performed
+/// there. Whether the two are the same type then is for the caller to check.
+fn settle_effects(want: &Type, given: &Type, found: &mut BTreeMap<usize, Vec<String>>) {
+    match (want, given) {
+        (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => settle_effects(a, b, found),
+        (Type::Named { args: Some(a), .. }, Type::Named { args: Some(b), .. }) => a.iter().zip(b).for_each(|(a, b)| settle_effects(a, b, found)),
+        (Type::Fn { params: pa, ret: ra, eff: ea }, Type::Fn { params: pb, ret: rb, eff: eb }) => {
+            pa.iter().zip(pb).for_each(|(a, b)| settle_effects(a, b, found));
+            settle_effects(ra, rb, found);
+            for e in ea.iter().filter(|e| is_eff_param(e)) {
+                found.entry(eff_param_index(e)).or_insert_with(|| eb.clone());
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The definition a route behind guards or layers is served by: `fn(req: Request): Response`
@@ -928,7 +977,7 @@ impl Environments {
             };
             let d = self.cb.get_def(h).await?;
             if let Def::Fn(t) = &*d {
-                self.entry_problem(ns, route, name, t, false)?;
+                self.entry_problem(ns, route, name, t, &|_| false)?;
             }
             out.insert(route.clone(), h.clone());
         }
@@ -937,13 +986,14 @@ impl Environments {
 
     /// Why a function cannot be an entry point, as an error: generic (environments grant
     /// concrete effects and serve concrete types), or performing a local effect it does not
-    /// handle. A layer (`effect_params`) may be generic over effects: it runs what it wraps.
-    fn entry_problem(&self, ns: &NsMap, route: &str, name: &str, t: &TermDef, effect_params: bool) -> Result<()> {
+    /// handle. `known` says which effect parameters it may have: a layer any, since it runs what
+    /// it wraps, and a handler or guard those that the guard in front of it settles.
+    fn entry_problem(&self, ns: &NsMap, route: &str, name: &str, t: &TermDef, known: &dyn Fn(usize) -> bool) -> Result<()> {
         if let Some(tp) = &t.tparams
             && tp
                 .iter()
                 .enumerate()
-                .any(|(i, p)| (p.eff && !effect_params) || p.bounds.as_ref().is_some_and(|b| !b.is_empty()) || (!p.eff && !msg_only_param(&t.sig, i as u32)))
+                .any(|(i, p)| (p.eff && !known(i)) || p.bounds.as_ref().is_some_and(|b| !b.is_empty()) || (!p.eff && !msg_only_param(&t.sig, i as u32)))
         {
             let names: Vec<&str> = tp.iter().map(|p| p.n.as_str()).collect();
             let mut detail = Map::new();
@@ -1156,7 +1206,7 @@ impl Environments {
                         }
                         for u in uses {
                             if let Some(t) = term(u) {
-                                self.entry_problem(ns, &key, &fn_name(u), &t, false)?;
+                                self.entry_problem(ns, &key, &fn_name(u), &t, &|_| false)?;
                                 if let Type::Fn { eff, .. } = &t.sig {
                                     effects.extend(eff.iter().cloned());
                                 }
@@ -1177,7 +1227,8 @@ impl Environments {
                     problems.push(format!("{key} in {name}: its {kind} {fname} is not a function"));
                     continue;
                 };
-                self.entry_problem(ns, &key, &fname, &t, kind == "layer")?;
+                let (t, known) = after_guard(t, &ctx);
+                self.entry_problem(ns, &key, &fname, &t, &|i| kind == "layer" || known.contains(&i))?;
                 let Type::Fn { params, ret, eff } = &t.sig else { continue };
                 effects.extend(eff.iter().filter(|e| !shadow_lang::core::is_eff_param(e)).cloned());
                 if kind == "guard" {
@@ -1205,7 +1256,8 @@ impl Environments {
                 blocked.push(format!("{key} in {name}: its handler {hname} is not a function"));
                 continue;
             };
-            self.entry_problem(ns, &key, &hname, &t, false)?;
+            let (t, known) = after_guard(t, &ctx);
+            self.entry_problem(ns, &key, &hname, &t, &|i| known.contains(&i))?;
             // A route with nothing in front of its handler gets its impls later, as a --route does.
             let mut resp: Vec<Answer> = vec![];
             let mut extract: Vec<Expr> = vec![];

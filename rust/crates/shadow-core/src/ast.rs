@@ -68,11 +68,35 @@ pub enum Type {
         id: u32,
     },
     Never,
-    /// Builtin signatures only.
+    /// Builtin signatures only, and the mark of a set of effects (see [`Type::of_effects`]).
     #[serde(rename = "gen")]
     Gen {
         n: String,
     },
+}
+
+/// What a set of effects "gives", as a type argument. No type that can be written is this.
+const EFFECTS: &str = "effects";
+
+impl Type {
+    /// A set of effects as a type argument, as in `Setup<{Db, e}>`. It is written as a function
+    /// that performs them, so all that looks for the effects in a type finds these too. No value
+    /// has this type: what it gives is a mark that says it is a set.
+    pub fn of_effects(eff: Vec<String>) -> Type {
+        Type::Fn { params: vec![], ret: Box::new(Type::Gen { n: EFFECTS.into() }), eff }
+    }
+
+    /// The effects, if this is a set of them as a type argument.
+    pub fn as_effects(&self) -> Option<&[String]> {
+        match self {
+            Type::Fn { params, ret, eff } if params.is_empty() && ret.is_effects_mark() => Some(eff),
+            _ => None,
+        }
+    }
+
+    pub fn is_effects_mark(&self) -> bool {
+        matches!(self, Type::Gen { n } if n == EFFECTS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

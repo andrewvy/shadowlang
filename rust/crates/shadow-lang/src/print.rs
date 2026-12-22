@@ -109,6 +109,7 @@ pub fn print_type(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
             format!("{}{}", names.type_(h).unwrap_or_else(|| short_hash(h)), args_of(args))
         }
         Type::SelfRef { args } => format!("{}{}", self_name.unwrap_or("Self"), args_of(args)),
+        t if let Some(eff) = t.as_effects() => print_effect_set(eff, tparams, Some(names)),
         Type::Fn { params, ret, eff } => {
             format!("fn({}) -> {}{}", params.iter().map(p).collect::<Vec<_>>().join(", "), p(ret), effs(eff, tparams, Some(names)))
         }
@@ -130,7 +131,12 @@ pub fn effs(e: &[String], tparams: &[String], names: Option<&dyn Names>) -> Stri
     if e.is_empty() {
         return String::new();
     }
-    format!(" / {{{}}}", e.iter().map(|x| print_effect(x, tparams, names)).collect::<Vec<_>>().join(", "))
+    format!(" / {}", print_effect_set(e, tparams, names))
+}
+
+/// `{Db, e}`: a set of effects, after a function's type or as a type argument.
+fn print_effect_set(e: &[String], tparams: &[String], names: Option<&dyn Names>) -> String {
+    format!("{{{}}}", e.iter().map(|x| print_effect(x, tparams, names)).collect::<Vec<_>>().join(", "))
 }
 
 /// One effect of a set: a granted effect's name, an effect parameter, or a local effect with its type arguments.
