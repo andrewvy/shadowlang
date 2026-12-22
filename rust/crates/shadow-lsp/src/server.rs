@@ -18,7 +18,7 @@ use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
 use shadow_tools::nav::{Callers, Hit, Navigator, Query, parse_query, route_status};
 use shadow_tools::workbench::{
-    Diag, SaveOptions, SaveResult, WorkbenchDoc, WorkbenchEntry, opened_texts, render_def, render_workbench, save_workbench, split_doc,
+    Diag, SaveOptions, SaveResult, WorkbenchDoc, WorkbenchEntry, name_impls, opened_texts, render_def, render_workbench, save_workbench, split_doc,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -287,7 +287,8 @@ impl Server {
             };
             let ns = self.cb().get_ns(&ns_hash).await?;
             self.cb().load_ns(&ns).await?;
-            let doc = split_doc(&body, &default_branch);
+            let mut doc = split_doc(&body, &default_branch);
+            name_impls(&self.ws.envs.cb, &ns, &mut doc);
             for c in &doc.chunks {
                 if let Some(m) = &c.marker {
                     let _ = self.ws.envs.cb.preload([&m.hash]).await;
@@ -297,11 +298,12 @@ impl Server {
             let sites = doc_sites(&self.ws.envs.cb, &ns, &doc);
             return Ok(Ctx { branch: None, ns_hash, ns, doc, sites, readonly: true, uri_for });
         }
-        let doc = split_doc(&body, su.as_ref().and_then(|s| s.branch.as_deref()).unwrap_or(&default_branch));
+        let mut doc = split_doc(&body, su.as_ref().and_then(|s| s.branch.as_deref()).unwrap_or(&default_branch));
         let branch = su.and_then(|s| s.branch).unwrap_or_else(|| doc.branch.clone());
         let ns_hash = self.cb().ns_hash_of(&branch).await?;
         let ns = self.cb().get_ns(&ns_hash).await?;
         self.cb().load_ns(&ns).await?;
+        name_impls(&self.ws.envs.cb, &ns, &mut doc);
         for c in &doc.chunks {
             if let Some(m) = &c.marker {
                 let _ = self.ws.envs.cb.preload([&m.hash]).await;

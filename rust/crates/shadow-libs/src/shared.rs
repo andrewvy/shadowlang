@@ -182,6 +182,9 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
             }
             let Some((user, trait_, ty)) = cb.on_other_impl(&lns, &types, p2.exports.values()) else { continue };
             let st = shared.iter().find(|st| st.hash == ty).expect("one of the types");
+            // A library's own trait goes by its name here.
+            let named = |(a, p): (&String, &LibDef)| p.exports.iter().find(|(_, h)| **h == trait_).map(|(n, _)| format!("{a}.{n}"));
+            let trait_ = pins.iter().find_map(named).unwrap_or(trait_);
             return Err(shared_error(
                 format!(
                     "`{user}` in `{alias}` ({} {}) uses the `{trait_}` that `{}` has in {} {}; `{a2}` here is {} {}, which has another",
