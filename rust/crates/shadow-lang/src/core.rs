@@ -98,11 +98,12 @@ pub fn is_builtin_typedef(h: &str) -> bool {
     tables().typedef_ix.contains_key(h)
 }
 
-/// Prose for a built-in function, type or effect (data/builtin_docs.json): `///`-style Markdown,
-/// links by name.
+/// Prose for a built-in function or type (data/builtin_docs.json): `///`-style Markdown, links by
+/// name.
 pub fn builtin_doc(name: &str) -> Option<&'static str> {
     static D: OnceLock<HashMap<String, String>> = OnceLock::new();
-    D.get_or_init(|| serde_json::from_str(include_str!("../data/builtin_docs.json")).expect("builtin_docs.json")).get(name).map(String::as_str)
+    let docs = D.get_or_init(|| serde_json::from_str(include_str!("../data/builtin_docs.json")).expect("builtin_docs.json"));
+    docs.get(name).or_else(|| docs.get(&versioned_builtin(name)?)).map(String::as_str)
 }
 
 pub fn builtin(name: &str) -> Option<&'static Builtin> {
@@ -124,6 +125,17 @@ pub fn versioned_builtin(name: &str) -> Option<String> {
 /// A builtin's name as code writes it: without its version.
 pub fn unversioned(name: &str) -> &str {
     name.split_once('@').map_or(name, |(n, _)| n)
+}
+
+/// A builtin by the name that code writes, which leaves out the version that some have.
+pub fn written_builtin(name: &str) -> Option<&'static Builtin> {
+    builtin(name).or_else(|| builtin(&versioned_builtin(name)?))
+}
+
+/// The builtins by the names that code writes, each in its current version.
+pub fn written_builtins() -> impl Iterator<Item = (&'static str, &'static Builtin)> {
+    let current = |n: &str| unversioned(n) == n || versioned_builtin(unversioned(n)).as_deref() == Some(n);
+    tables().builtins.iter().filter(move |(n, _)| current(n)).map(|(n, b)| (unversioned(n), b))
 }
 
 pub fn is_builtin_type(name: &str) -> bool {

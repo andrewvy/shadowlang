@@ -368,6 +368,13 @@ async fn imported_names_hover_go_to_definition_and_complete_body() {
     let items = c.request("textDocument/completion", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": col } })).await;
     let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
     assert!(labels.contains(&"List.take"), "{labels:?}");
+    // What is built in goes by the name that code writes, types included.
+    let items = c.request("textDocument/completion", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": 0 } })).await;
+    let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
+    for name in ["Image.encode", "HttpFailure", "Json"] {
+        assert!(labels.contains(&name), "{name}: {labels:?}");
+    }
+    assert!(!labels.iter().any(|l| l.contains('@')), "{labels:?}");
     // What a save would do is worked out with the `use` lines too.
     edit(&mut ws, "fn more.three(): Int { 3 }", "human:morgan", "three").await;
     let changed = format!("use more.{{three}}\n\n{}", stored.replace("(xs, 2)", "(xs, three())"));

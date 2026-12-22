@@ -101,6 +101,13 @@ async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
     assert!(get.contains(&"notes.get".to_string()) && get.contains(&"api.getUser".to_string()) && !get.contains(&"greet".to_string()), "{get:?}");
     let put = found("put");
     assert!(put.contains(&"Table.put".to_string()) && !put.contains(&"shop.checkout".to_string()), "nor when something built in does: {put:?}");
+    // Built-in types and traits are found like functions, each by the name that code writes.
+    let failure = &Navigator::find_by_name(cb, &ns, "HttpFail", 50)[0];
+    assert_eq!((failure.name.as_str(), failure.kind.as_str(), failure.sig.starts_with("TimedOut | ")), ("HttpFailure", "builtin", true));
+    assert_eq!((found("Order")[0].as_str(), found("List")[0].as_str(), found("encode image")), ("Order", "List", vec![]));
+    let image = found("Image");
+    assert!(image.contains(&"Image.encode".to_string()) && !image.iter().any(|n| n.contains('@')), "{image:?}");
+    assert_eq!(Navigator::find_by_type(cb, &ns, "Pixels, Text, Int -> Asset<Image>", 50).unwrap()[0].name, "Image.encode");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

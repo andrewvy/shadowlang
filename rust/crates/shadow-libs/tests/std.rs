@@ -71,31 +71,99 @@ async fn std_is_documented_and_its_examples_pass() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// The examples in the built-ins' prose (shadow-lang/data/builtin_docs.json) are true.
+/// What the examples in the built-ins' prose work with, besides what each one makes itself.
+const EXAMPLES: &str = r#"
+type Todo = { title: Text, done: Bool }
+table todos: Table<Text, Todo>
+type State = Open | Closed
+type Person = { name: Text, city: Text }
+type Ticket = { state: State, by: Person }
+origin Api = "https://api.example.com"
+signal approved: Bool
+
+fn home(_r: Request): Text { "home" }
+fn note(r: Request): Text { "note " ++ Option.withDefault(Request.param(r, "id"), "") }
+fn nothingHere(_r: Request): Response { Response.notFound("nothing here") }
+fn signedIn(r: Request): Result<Text, HttpError> {
+  match Request.bearer(r) { Some(token) => Ok(token), None => Err(HttpError.unauthorized("sign in first")) }
+}
+fn mine(token: Text, _r: Request): Text { "the notes of ${token}" }
+fn titleOf(t: Todo): Text { t.title }
+fn shout(t: Text): Text { Text.upper(t) }
+fn theme(color: Text): Asset<Css> / {Derive} { Css.of("a { color: ${color} }") }
+fn welcome(name: Text): Unit / {Log} { Log.info("welcome, ${name}") }
+"#;
+
+/// Built-ins whose prose has no example: they need a picture, another server, a handler of `Db`,
+/// or the signed records of a code store.
+const NO_EXAMPLE: [&str; 26] = [
+    "Db.read",
+    "Db.write",
+    "Table.query",
+    "Table.queryCount",
+    "Table.ref",
+    "Net.connect",
+    "Net.send",
+    "Net.recv",
+    "Net.startTls",
+    "Net.close",
+    "Image.decode@1",
+    "Image.width",
+    "Image.height",
+    "Image.crop",
+    "Image.resize@1",
+    "Image.encode@1",
+    "CodeStore.serve",
+    "CodeStore.bucket",
+    "CodeStore.create",
+    "CodeStore.usage",
+    "CodeStore.drop",
+    "Sshsig.verify",
+    "Trust.checkSig",
+    "Records.verify",
+    "Records.keyPath",
+    "Records.hash",
+];
+
+/// Every built-in has prose (shadow-lang/data/builtin_docs.json). Each line of a function's
+/// examples is true, and a type's is a program that checks.
 #[tokio::test]
 async fn builtin_doc_examples_hold() {
-    let docs: std::collections::BTreeMap<String, String> = serde_json::from_str(include_str!("../../shadow-lang/data/builtin_docs.json")).unwrap();
-    let mut src = String::new();
-    let mut n = 0;
-    for text in docs.values() {
-        for b in shadow_docs::code_blocks(text).into_iter().filter(|b| b.is_shadow()) {
-            for line in b.code.lines().filter(|l| !l.trim().is_empty()) {
-                src.push_str(&format!("test builtinDoc{n} {{ {line} }}\n"));
-                n += 1;
-            }
+    let t = shadow_lang::core::tables();
+    let mut src = EXAMPLES.to_string();
+    let mut lines = vec![];
+    for (name, _) in &t.builtins {
+        let text = shadow_lang::core::builtin_doc(name).unwrap_or_else(|| panic!("{name} has no prose in builtin_docs.json"));
+        let blocks: Vec<_> = shadow_docs::code_blocks(text).into_iter().filter(|b| b.is_shadow()).collect();
+        assert_eq!(blocks.is_empty(), NO_EXAMPLE.contains(&name.as_str()), "an example for {name}, or a place in NO_EXAMPLE");
+        for line in blocks.iter().flat_map(|b| b.code.lines()).filter(|l| !l.trim().is_empty()) {
+            src.push_str(&format!("test builtinDoc{} {{ {line} }}\n", lines.len()));
+            lines.push(format!("{name}: {line}"));
         }
     }
-    assert!(n > 5);
+    // A type's example is a program.
+    let mut programs = vec![];
+    for name in t.builtin_types.iter().chain(t.typedefs.iter().map(|(n, _)| n)) {
+        let text = shadow_lang::core::builtin_doc(name).unwrap_or_else(|| panic!("{name} has no prose in builtin_docs.json"));
+        programs.extend(shadow_docs::code_blocks(text).into_iter().map(|b| (name, b.code)));
+    }
+    shadow_deploy::platform::install();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
+    for (name, program) in programs {
+        cb.fork("main", name).await.unwrap();
+        let e = shadow_codebase::EditRequest { source: Some(program), author: "test".into(), intent: "an example".into(), ..Default::default() };
+        cb.edit(name, &e).await.unwrap_or_else(|e| panic!("the example of {name}: {e}"));
+    }
     cb.edit("main", &shadow_codebase::EditRequest { source: Some(src), author: "test".into(), intent: "examples".into(), ..Default::default() }).await.unwrap();
     let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let keys = shadow_deploy::keys::Keyring::new(dir.path(), store).unwrap();
     let mut envs = shadow_deploy::env::Environments::new(cb, keys, Default::default());
     let r = envs.run_tests(&ns).await.unwrap();
-    assert_eq!(r.len(), n);
-    let failed: Vec<String> = r.iter().filter(|t| !t.pass).map(|t| format!("{}: {:?}", t.name, t.error)).collect();
+    assert_eq!(r.len(), lines.len());
+    let failed: Vec<String> =
+        r.iter().filter(|t| !t.pass).map(|t| format!("{} ({:?})", lines[t.name.trim_start_matches("builtinDoc").parse::<usize>().unwrap()], t.error)).collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }

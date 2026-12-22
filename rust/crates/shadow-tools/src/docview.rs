@@ -13,8 +13,8 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_docs::{Block, Resolved};
-use shadow_lang::core::{builtin, effect_info, tables};
-use shadow_lang::print::print_type;
+use shadow_lang::core::{builtin_typedef, effect_info, is_eff_param, tables, written_builtin, written_builtins};
+use shadow_lang::print::{print_def, print_type};
 
 pub type Result<T> = std::result::Result<T, Box<ShadowError>>;
 
@@ -134,7 +134,7 @@ pub fn readme_summary(readme: &ShownDoc) -> String {
 #[derive(Debug, Clone)]
 pub struct DocView {
     pub name: String,
-    /// "fn", "type", "test", "table", "lib", "builtin", "builtin type", "effect", "error", "lint" or "namespace".
+    /// "fn", "type", "test", "table", "lib", "builtin", "builtin type", "builtin trait", "effect", "error", "lint" or "namespace".
     pub kind: String,
     pub hash: Option<String>,
     /// The signature, one line.
@@ -244,23 +244,41 @@ pub fn show_text(cb: &Codebase, ns: &NsMap, owner: &str, md: &str) -> ShownDoc {
 }
 
 fn builtin_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(String, Vec<(String, bool)>)> {
-    let b = builtin(name)?;
+    let b = written_builtin(name)?;
     let names = cb.names(ns);
     let eff = match &b.sig {
-        Type::Fn { eff, .. } => eff.iter().map(|e| (e.clone(), effect_info(e).is_some_and(|i| i.reversible))).collect(),
+        Type::Fn { eff, .. } => effects_in(eff),
         _ => vec![],
     };
     Some((format!("{name} : {}", print_type(&b.sig, &names, None, &[])), eff))
 }
 
+/// A type or trait that is built in: what it is, and its source.
+fn builtin_type_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(&'static str, String)> {
+    if tables().builtin_types.iter().any(|n| n == name) {
+        return Some(("builtin type", format!("type {name}")));
+    }
+    let d = builtin_typedef(name)?;
+    let kind = match (d.trait_, d.effect) {
+        (true, _) => "builtin trait",
+        (_, true) => "effect",
+        _ => "builtin type",
+    };
+    Some((kind, print_def(name, &Def::Type(d.clone()), "", &cb.names(ns))))
+}
+
 fn effects_of(d: &Def) -> Vec<(String, bool)> {
     let Def::Fn(f) = d else { return vec![] };
     match &f.sig {
-        Type::Fn { eff, .. } => {
-            eff.iter().filter(|e| !e.starts_with('$') && effect_info(e).is_some()).map(|e| (e.clone(), effect_info(e).is_some_and(|i| i.reversible))).collect()
-        }
+        Type::Fn { eff, .. } => effects_in(eff),
         _ => vec![],
     }
+}
+
+/// The effects of a function type that go by a name, and whether each can be undone: not those of
+/// a function it is given.
+fn effects_in(eff: &[String]) -> Vec<(String, bool)> {
+    eff.iter().filter(|e| !is_eff_param(e)).filter_map(|e| Some((e.clone(), effect_info(e)?.reversible))).collect()
 }
 
 /// The items under a namespace prefix: the branch's names, then built-ins.
@@ -281,11 +299,11 @@ async fn items_under(cb: &mut Codebase, ns: &NsMap, map: &DocMap, prefix: &str) 
         };
         items.push(Item { name: n, kind: kind_of(&d).into(), sig, summary });
     }
-    for (n, _) in &tables().builtins {
+    for (n, _) in written_builtins() {
         if n.starts_with(&p) && !ns.contains_key(n) {
             let sig = builtin_sig(cb, ns, n).map(|s| s.0.split_once(" : ").map(|x| x.1.to_string()).unwrap_or(s.0)).unwrap_or_default();
             let summary = builtin_doc(n).map(|md| show_text(cb, ns, n, md).summary()).unwrap_or_default();
-            items.push(Item { name: n.clone(), kind: "builtin".into(), sig, summary });
+            items.push(Item { name: n.into(), kind: "builtin".into(), sig, summary });
         }
     }
     Ok(items)
@@ -432,9 +450,9 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         v.kind = "effect".into();
         v.sig = Some(format!("effect {name}{}", if info.reversible { "" } else { " (irreversible)" }));
         v.doc = Some(show_text(cb, ns, name, &info.doc));
-    } else if tables().builtin_types.iter().any(|n| n == name) {
-        v.kind = "builtin type".into();
-        v.sig = Some(format!("type {name}"));
+    } else if let Some((kind, sig)) = builtin_type_sig(cb, ns, name) {
+        v.kind = kind.into();
+        v.sig = Some(sig);
         v.doc = builtin_doc(name).map(|md| show_text(cb, ns, name, md));
     } else if let Some(text) = shadow_lang::diagnostics::explain(name) {
         let lint = shadow_lang::diagnostics::index().lints.iter().any(|(n, _)| n == name);
@@ -460,7 +478,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         return Ok(v);
     } else if page.is_none() && !has_items {
         let mut known: Vec<String> = ns.keys().cloned().collect();
-        known.extend(tables().builtins.iter().map(|(n, _)| n.clone()));
+        known.extend(written_builtins().map(|(n, _)| n.to_string()));
         known.extend(map.pages.keys().cloned());
         known.extend(map.guides.keys().cloned());
         let close = shadow_lang::resolve::suggest(name, &known);
@@ -554,6 +572,13 @@ impl DocView {
             }
         }
         out.join("\n")
+    }
+
+    /// The name to ask the language's guide for, where it explains a type, trait or effect that is
+    /// built in.
+    pub fn in_guide(&self) -> Option<&str> {
+        let built_in = self.hash.is_none() && ["builtin type", "builtin trait", "effect"].contains(&self.kind.as_str());
+        (built_in && crate::guide::says(&self.name)).then_some(&self.name)
     }
 
     /// Markdown, for editor hovers, `page.md` and agents. `url` gives links a target.
