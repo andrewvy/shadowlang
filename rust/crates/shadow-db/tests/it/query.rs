@@ -22,6 +22,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const APP: &str = r#"
+use std.{Date, Dec, Duration, Instant, Time}
+
 type Size = Small | Medium | Large
 type State = Open | Waiting | Done | Dropped
 
@@ -59,9 +61,61 @@ fn seed(): Unit / {Db} {
 }
 
 fn base(): List<TableRow<Text, Todo>> / {Db} { db.rows(db.from(todos)) }
+
+// Types that stand for one value: std's, and opaque ones that say a query may go by what is in them.
+opaque type Email = { raw: Text } for email, byRaw, Eq.Email, Order.Email, Column.Email
+fn email(raw: Text): Email { Email { raw: raw } }
+impl Eq<Email> { fn eq(a: Email, b: Email): Bool { a.raw == b.raw } }
+impl Order<Email> { fn compare(a: Email, b: Email): Ordering { Order.compare(a.raw, b.raw) } }
+impl Column<Email> {}
+
+opaque type Price = Price(Dec) for price, amount, Column.Price
+fn price(d: Dec): Price { Price(d) }
+fn amount(p: Price): Dec { match p { Price(d) => d } }
+impl Eq<Price> { fn eq(a: Price, b: Price): Bool { amount(a) == amount(b) } }
+impl Order<Price> { fn compare(a: Price, b: Price): Ordering { Order.compare(amount(a), amount(b)) } }
+impl Column<Price> {}
+
+// Around a record, which a table keeps without the type around it.
+opaque type Place = { geo: Geo } for placeAt, byLat
+fn placeAt(lat: Int): Place { Place { geo: Geo { lat, lng: None } } }
+
+type Stay = { from: Date, until: Option<Instant>, takes: Duration, costs: Price, by: Option<Email>, place: Place }
+type Booking = { day: Date, at: Option<Instant>, takes: Duration, costs: Dec, tip: Option<Dec>, by: Email, paid: Option<Price>, place: Place, stay: Stay }
+table bookings: Table<Text, Booking>
+
+fn day(y: Int, m: Int, d: Int): Date { Option.withDefault(Date.of(y, m, d), Date.fromDays(0)) }
+
+// The record in the row has the row's other values once more.
+fn booking(day: Date, at: Option<Int>, takes: Int, costs: Dec, tip: Option<Dec>, by: Text): Booking {
+  let at = Option.map(at, fn(ms: Int) => Time.fromMs(ms));
+  let takes = Duration.ms(takes);
+  let place = placeAt(Text.length(by));
+  let stay = Stay { from: day, until: at, takes, costs: price(costs), by: if by == "" { None } else { Some(email(by)) }, place };
+  Booking { day, at, takes, costs, tip, by: email(by), paid: Option.map(tip, fn(t: Dec) => price(t)), place, stay }
+}
+
+// Years that don't have four digits, decimals that are one number with another number of zeros,
+// more digits than a float has, negative ones, and the ends of what each type holds.
+fn seedBookings(): Unit / {Db} {
+  Table.put(bookings, "a", booking(day(2026, 11, 30), Some(1796029200000), 60000, Dec.of(350, 2), Some(Dec.of(5, 1)), "ada@b.c"));
+  Table.put(bookings, "b", booking(day(2026, 12, 1), None, 0, Dec.of(35, 1), None, "Ada@b.c"));
+  Table.put(bookings, "c", booking(day(9999, 12, 31), Some(253402300799999), -1, Dec.of(-35, 1), Some(Dec.of(50, 2)), ""));
+  Table.put(bookings, "d", booking(day(10000, 1, 1), Some(253402300800000), 9223372036854775807, Dec.of(9223372036854775807, 0), Some(Dec.of(0, 0)), "é@b.c"));
+  Table.put(bookings, "e", booking(day(0 - 44, 3, 15), Some(0 - 63554457600000), -9223372036854775808, Dec.of(9223372036854775806, 0), Some(Dec.of(0, 2)), "zoe@b.c"));
+  Table.put(bookings, "f", booking(day(999, 1, 2), Some(-1), 3600000, Dec.of(1, 18), None, "zoe@b.c"));
+  Table.put(bookings, "g", booking(day(0, 2, 29), Some(0), 60000, Dec.of(10, 0), Some(Dec.of(-1, 18)), "bob@b.c"));
+  Table.put(bookings, "h", booking(day(2026, 11, 30), Some(1796029200001), 60001, Dec.of(9, 0), Some(Dec.of(500, 3)), "bob@b.c"))
+}
+
+fn baseBookings(): List<TableRow<Text, Booking>> / {Db} { db.rows(db.from(bookings)) }
+
+// Only the type's own code sees what is inside one.
+fn byRaw(): db.Query<Text, Booking, {Db<bookings>}> { db.from(bookings) |> db.where(db.contains(.by.raw, "o")) |> db.orderBy(db.desc(.by.raw)) }
+fn byLat(): db.Query<Text, Booking, {Db<bookings>}> { db.from(bookings) |> db.where(db.gt(.place.geo.lat, 0)) |> db.orderBy(db.desc(.stay.place.geo.lat)) }
 "#;
 
-/// The queries the suite runs, as Shadowlang expressions over `db.from(todos)`.
+/// The queries the suite runs, as Shadowlang expressions over `todos` or `bookings`.
 const QUERIES: &[&str] = &[
     "db.from(todos)",
     "db.from(todos) |> db.where(db.eq(.done, false))",
@@ -155,19 +209,62 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.orderBy(db.asc(.at.was)) |> db.orderBy(db.desc(.at.geo.lat)) |> db.limit(5)",
     "db.from(todos) |> db.where(db.eq(.at.seal, Bytes.fromText(\"\")))",
     "db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.desc(.at.seal))",
+    // Dates, times and decimals of std, and opaque types around one value.
+    "db.from(bookings) |> db.orderBy(db.asc(.day))",
+    "db.from(bookings) |> db.orderBy(db.desc(.day)) |> db.limit(3)",
+    "db.from(bookings) |> db.where(db.eq(.day, day(2026, 11, 30)))",
+    "db.from(bookings) |> db.where(db.ne(.day, day(0 - 44, 3, 15)))",
+    "db.from(bookings) |> db.where(db.ge(.day, day(2026, 12, 1)))",
+    "db.from(bookings) |> db.where(db.lt(.day, day(999, 1, 2)))",
+    "db.from(bookings) |> db.where(db.isIn(.day, [day(10000, 1, 1), day(0, 2, 29), day(2027, 1, 1)]))",
+    "db.from(bookings) |> db.orderBy(db.asc(.at))",
+    "db.from(bookings) |> db.where(db.gt(.at, Some(Time.fromMs(0)))) |> db.orderBy(db.desc(.at))",
+    "db.from(bookings) |> db.where(db.le(.at, Some(Time.fromMs(1796029200000))))",
+    "db.from(bookings) |> db.where(db.eq(.at, None))",
+    "db.from(bookings) |> db.orderBy(db.desc(.takes))",
+    "db.from(bookings) |> db.where(db.le(.takes, Duration.minutes(1)))",
+    "db.from(bookings) |> db.orderBy(db.asc(.costs))",
+    "db.from(bookings) |> db.orderBy(db.desc(.costs)) |> db.offset(1)",
+    "db.from(bookings) |> db.where(db.eq(.costs, Dec.of(3500, 3)))",
+    "db.from(bookings) |> db.where(db.ne(.costs, Dec.of(35, 1)))",
+    "db.from(bookings) |> db.where(db.gt(.costs, Dec.of(9223372036854775806, 0)))",
+    "db.from(bookings) |> db.where(db.not(db.lt(.costs, Dec.of(9, 0))))",
+    "db.from(bookings) |> db.where(db.isIn(.costs, [Dec.of(100, 1), Dec.of(350, 2)]))",
+    "db.from(bookings) |> db.where(db.eq(.tip, Some(Dec.of(5, 1))))",
+    "db.from(bookings) |> db.where(db.lt(.tip, Some(Dec.of(0, 0))))",
+    "db.from(bookings) |> db.where(db.isIn(.tip, [None, Some(Dec.of(0, 1))]))",
+    "db.from(bookings) |> db.orderBy(db.desc(.tip))",
+    "db.from(bookings) |> db.where(db.eq(.by, email(\"zoe@b.c\")))",
+    "db.from(bookings) |> db.where(db.gt(.by, email(\"bob@b.c\"))) |> db.orderBy(db.asc(.by))",
+    "db.from(bookings) |> db.where(db.eq(.by, email(\"bob\\u{0}\")))",
+    "db.from(bookings) |> db.where(db.eq(.paid, Some(price(Dec.of(500, 3)))))",
+    "db.from(bookings) |> db.orderBy(db.asc(.paid))",
+    "db.from(bookings) |> db.orderBy(db.asc(.stay.from))",
+    "db.from(bookings) |> db.where(db.le(.stay.from, day(2026, 11, 30)))",
+    "db.from(bookings) |> db.where(db.ge(.stay.until, Some(Time.fromMs(-1)))) |> db.orderBy(db.desc(.stay.until))",
+    "db.from(bookings) |> db.where(db.eq(.stay.until, None))",
+    "db.from(bookings) |> db.orderBy(db.asc(.stay.takes))",
+    "db.from(bookings) |> db.orderBy(db.asc(.stay.costs))",
+    "db.from(bookings) |> db.where(db.eq(.stay.costs, price(Dec.of(3500, 3))))",
+    "db.from(bookings) |> db.where(db.isIn(.stay.costs, [price(Dec.of(90, 1)), price(Dec.of(35, 1))]))",
+    "db.from(bookings) |> db.where(db.ne(.stay.by, Some(email(\"bob@b.c\"))))",
+    "db.from(bookings) |> db.orderBy(db.desc(.stay.by))",
+    "byRaw()",
+    "byLat()",
 ];
 
 fn source() -> String {
     let mut s = format!("{APP}\n");
     for (i, q) in QUERIES.iter().enumerate() {
+        let (row, table, base) = if q.contains("todos") { ("Todo", "todos", "base") } else { ("Booking", "bookings", "baseBookings") };
         s.push_str(&format!(
-            "fn q{i}(): db.Query<Text, Todo, {{Db<todos>}}> {{ {q} }}\nfn run{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.rows(q{i}()) }}\nfn eval{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.eval(q{i}(), base()) }}\nfn count{i}(): Int / {{Db}} {{ db.count(q{i}()) }}\nfn evalCount{i}(): Int / {{Db}} {{ List.length(db.eval(db.offset(q{i}(), 0), base())) }}\n"
+            "fn q{i}(): db.Query<Text, {row}, {{Db<{table}>}}> {{ {q} }}\nfn run{i}(): List<TableRow<Text, {row}>> / {{Db}} {{ db.rows(q{i}()) }}\nfn eval{i}(): List<TableRow<Text, {row}>> / {{Db}} {{ db.eval(q{i}(), {base}()) }}\nfn count{i}(): Int / {{Db}} {{ db.count(q{i}()) }}\nfn evalCount{i}(): Int / {{Db}} {{ List.length(db.eval(db.offset(q{i}(), 0), {base}())) }}\n"
         ));
     }
     // Paging: pages of two, in two orders, put together, are the whole query.
     s.push_str(
         r#"
-fn pages(q: db.Query<Text, Todo, {Db<todos>}>, after: Option<db.Cursor>, fuel: Int): List<Todo> / {Db} {
+fn pages<r, e>(q: db.Query<Text, r, {e}>, after: Option<db.Cursor>, fuel: Int): List<r> / {e} {
   let p = db.page(q, 2, after);
   match p.next {
     Some(c) => if fuel > 0 {
@@ -188,6 +285,10 @@ fn paged3(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.desc(.sta
 fn whole3(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.asc(.raw))) }
 fn paged4(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.desc(.at.geo.lng)) |> db.orderBy(db.asc(.at.city)), None, 20) }
 fn whole4(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.desc(.at.geo.lng)) |> db.orderBy(db.asc(.at.city))) }
+fn paged5(): List<Booking> / {Db} { pages(db.from(bookings) |> db.orderBy(db.asc(.costs)) |> db.orderBy(db.desc(.day)), None, 20) }
+fn whole5(): List<Booking> / {Db} { db.all(db.from(bookings) |> db.orderBy(db.asc(.costs)) |> db.orderBy(db.desc(.day))) }
+fn paged6(): List<Booking> / {Db} { pages(db.from(bookings) |> db.orderBy(db.desc(.stay.by)) |> db.orderBy(db.desc(.tip)), None, 20) }
+fn whole6(): List<Booking> / {Db} { db.all(db.from(bookings) |> db.orderBy(db.desc(.stay.by)) |> db.orderBy(db.desc(.tip))) }
 fn firstOpen(): Option<Todo> / {Db} { db.first(db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.asc(.title))) }
 "#,
     );
@@ -197,6 +298,7 @@ fn firstOpen(): Option<Todo> / {Db} { db.first(db.from(todos) |> db.where(db.eq(
 fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     block_on(cb.init()).unwrap();
+    block_on(shadow_libs::add_std(&mut cb, "main", "human:a")).unwrap();
     common::pin_db(&mut cb);
     let req = EditRequest { source: Some(source()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     if let Err(e) = block_on(cb.edit("main", &req)) {
@@ -217,6 +319,7 @@ fn call(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap, n
 
 fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap, what: &str) {
     call(defs, handler.clone(), ns, "seed");
+    call(defs, handler.clone(), ns, "seedBookings");
     let mut bad = vec![];
     for (i, q) in QUERIES.iter().enumerate() {
         let got = call(defs, handler.clone(), ns, &format!("run{i}"));
@@ -251,12 +354,21 @@ fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &N
         ("db.from(todos) |> db.where(db.gt(.at.city, \"abc\")) |> db.orderBy(db.desc(.at.city))", "[d, e, f, h]"),
         ("db.from(todos) |> db.where(db.lt(.at.geo.lat, 2)) |> db.orderBy(db.asc(.at.geo.lat))", "[c, g, a, b, h]"),
         ("db.from(todos) |> db.where(db.lt(.at.kind, Large)) |> db.orderBy(db.desc(.at.kind))", "[c, f, h, b, e]"),
+        ("db.from(bookings) |> db.orderBy(db.asc(.day))", "[e, g, f, a, h, b, c, d]"),
+        ("db.from(bookings) |> db.orderBy(db.asc(.at))", "[b, e, f, g, a, h, c, d]"),
+        ("db.from(bookings) |> db.orderBy(db.asc(.costs))", "[c, f, a, b, h, g, e, d]"),
+        ("db.from(bookings) |> db.where(db.eq(.costs, Dec.of(3500, 3)))", "[a, b]"),
+        ("db.from(bookings) |> db.where(db.eq(.tip, Some(Dec.of(5, 1))))", "[a, c, h]"),
+        ("db.from(bookings) |> db.orderBy(db.asc(.stay.from))", "[e, g, f, a, h, b, c, d]"),
+        ("db.from(bookings) |> db.orderBy(db.asc(.stay.costs))", "[c, f, a, b, h, g, e, d]"),
+        ("byRaw()", "[e, f, g, h]"),
+        ("byLat()", "[a, b, e, f, g, h, d]"),
     ] {
         let i = QUERIES.iter().position(|x| *x == q).unwrap();
         let got = keys(&call(defs, handler.clone(), ns, &format!("run{i}")));
         assert_eq!(got, want, "{what}: {q}");
     }
-    for p in ["0", "1", "2", "3", "4"] {
+    for p in 0..=6 {
         let paged = call(defs, handler.clone(), ns, &format!("paged{p}"));
         let whole = call(defs, handler.clone(), ns, &format!("whole{p}"));
         if paged != whole {
@@ -300,23 +412,42 @@ fn queries_on_store_tables_match_the_reference() {
     conformance(&defs, handler, &ns, "store tables");
 }
 
-/// The database compares a field inside another itself, except for bytes: in JSON those are base64.
+/// The database compares every one of these fields itself, also inside another, except for bytes
+/// in JSON: those are base64.
 #[test]
-fn a_database_reads_a_field_inside_another() {
+fn a_database_compares_what_its_columns_hold() {
     let (defs, ns) = codebase();
-    let def = defs.get(&ns["todos"]).unwrap();
-    let Def::Table(todos) = &*def else { panic!("todos is a table") };
     let types = TypeEnv::new(defs.clone());
-    types.load(&todos.row).unwrap();
-    let layout = layout_of(&types, &todos.key, &todos.row).unwrap();
-    let by = |path: &[&str]| plan::check(&serde_json::json!({ "order": [{ "path": path }] }), &*defs, todos).unwrap();
-    let lat = by(&["at", "geo", "lat"]);
-    assert!(can_run(&layout, &lat) && !can_run(&layout, &by(&["at", "seal"])));
-    let read = select(&layout, "todos", layout.names(), &lat, false).unwrap();
-    let sqlite = shadow_db::sql::render(&shadow_db_sqlite::DIALECT, &read).remove(0).0;
-    assert!(sqlite.contains(r#"ORDER BY ("at" ->> '$."geo"."lat"') ASC"#), "{sqlite}");
-    let postgres = shadow_db_postgres::render(&read).unwrap().remove(0).0;
-    assert!(postgres.contains(r#"ORDER BY ("at" #>> '{"geo", "lat"}')::bigint ASC"#), "{postgres}");
+    // How SQLite and Postgres sort by a field, if they can.
+    let by = |table: &str, path: &[&str]| {
+        let def = defs.get(&ns[table]).unwrap();
+        let Def::Table(t) = &*def else { panic!("{table} is a table") };
+        types.load(&t.row).unwrap();
+        let layout = layout_of(&types, &t.key, &t.row).unwrap();
+        let plan = plan::check(&serde_json::json!({ "order": [{ "path": path }] }), &*defs, t).unwrap();
+        can_run(&layout, &plan).then(|| {
+            let read = select(&layout, table, layout.names(), &plan, false).unwrap();
+            let sqlite = shadow_db::sql::render(&shadow_db_sqlite::DIALECT, &read).remove(0).0;
+            let postgres = shadow_db_postgres::render(&read).unwrap().remove(0).0;
+            [sqlite, postgres].map(|sql| sql.split_once(" ORDER BY ").unwrap().1.split_once(" ASC").unwrap().0.to_string())
+        })
+    };
+    let sorts = |sqlite: &str, postgres: &str| Some([sqlite.to_string(), postgres.to_string()]);
+    assert_eq!(by("todos", &["at", "geo", "lat"]), sorts(r#"("at" ->> '$."geo"."lat"')"#, r#"("at" #>> '{"geo", "lat"}')::bigint"#));
+    assert_eq!(by("todos", &["at", "seal"]), None);
+    assert_eq!(by("bookings", &["day"]), sorts(r#""day""#, r#""day" COLLATE "C""#));
+    assert_eq!(by("bookings", &["takes"]), sorts(r#""takes""#, r#""takes""#));
+    assert_eq!(by("bookings", &["tip"]), sorts(r#""tip" COLLATE shadow_dec"#, r#""tip""#));
+    assert_eq!(by("bookings", &["stay", "costs"]), sorts(r#"("stay" ->> '$."costs"') COLLATE shadow_dec"#, r#"("stay" #>> '{"costs"}')::numeric"#));
+    // What is inside an opaque type is what its column holds.
+    assert_eq!(by("bookings", &["by", "raw"]), sorts(r#""by""#, r#""by" COLLATE "C""#));
+    assert_eq!(by("bookings", &["by", "raw"]), by("bookings", &["by"]));
+    assert_eq!(by("bookings", &["stay", "by"]), sorts(r#"("stay" ->> '$."by"')"#, r#"("stay" #>> '{"by"}') COLLATE "C""#));
+    assert_eq!(by("bookings", &["place", "geo", "lat"]), sorts(r#"("place" ->> '$."lat"')"#, r#"("place" #>> '{"lat"}')::bigint"#));
+    assert_eq!(by("bookings", &["stay", "place", "geo", "lat"]), sorts(r#"("stay" ->> '$."place"."lat"')"#, r#"("stay" #>> '{"place", "lat"}')::bigint"#));
+    // A part of a date isn't in any column by itself. Only std's own code could ask for one.
+    assert_eq!(by("bookings", &["day", "year"]), None);
+    assert_eq!(by("bookings", &["stay", "from", "year"]), None);
 }
 
 #[test]

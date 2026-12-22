@@ -24,6 +24,7 @@ use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
+use shadow_lang::column::ColumnType;
 use shadow_lang::core::{
     DerivedDict, FieldTypes, builtin_typedef, direct_deps, effect_of_op, erase_effect_args, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op,
     table_core, walk_expr,
@@ -886,18 +887,38 @@ impl Runtime {
         self.apply(&f, vec![])
     }
 
-    /// The dictionary of a `Column` has no methods either: it holds the values of a type whose
-    /// constructors take no arguments, for `Field.values`.
+    /// The dictionary of a `Column` has no methods either: it holds the type, for `Field.cell`, and
+    /// the values of one whose constructors take no arguments, for `Field.values`.
     fn column_dict(&self, t: &Type) -> R<Value> {
-        let (t, nullable) = if let Type::Option { a } = t { (&**a, true) } else { (t, false) };
-        let mut values = None;
-        if let Type::Named { h, args } = t
-            && let Some(names) = self.shape_of(h, args.as_deref().unwrap_or_default())?.td.names()
-        {
-            let all = names.into_iter().map(|n| Value::ctor(n, vec![]));
-            values = Some(Value::list(if nullable { std::iter::once(Value::none()).chain(all.map(Value::some)).collect() } else { all.collect() }));
+        let (of, nullable) = if let Type::Option { a } = t { (&**a, true) } else { (t, false) };
+        let values = match self.column_type(of)? {
+            ColumnType::Name(all) => {
+                let all = all.iter().map(|n| Value::ctor(n, vec![]));
+                Some(Value::list(if nullable { std::iter::once(Value::none()).chain(all.map(Value::some)).collect() } else { all.collect() }))
+            }
+            _ => None,
+        };
+        let of = Structural { trait_: "Column".into(), m: "of".into(), ty: t.clone(), with: Arc::default() };
+        Ok(Value::rec(Fields::from_iter([("of", Value::Sd(Arc::new(of))), ("values", Value::opt(values))])))
+    }
+
+    fn column_type(&self, t: &Type) -> R<ColumnType> {
+        let def = &mut |h: &str| Ok::<_, Ctl>(Some(Arc::new(self.shape_of(h, &[])?.td.clone())));
+        ColumnType::of(t, def)?.map_or_else(|| fail("runtime", "not the type of a column"), Ok)
+    }
+
+    /// `Field.cell`: what a column holds for `v`, by the dictionary of its `Column`.
+    pub(crate) fn cell_json(&self, column: &Value, v: &Value) -> R<Value> {
+        let Some(Value::Sd(of)) = column.field("of") else { return fail("runtime", "expected a Column") };
+        let (t, v) = match (&of.ty, v) {
+            (Type::Option { .. }, Value::Ctor(c)) if c.a.is_empty() => return Ok(Value::json(serde_json::Value::Null)),
+            (Type::Option { a }, Value::Ctor(c)) => (&**a, &c.a[0]),
+            (t, v) => (t, v),
+        };
+        match crate::cells::Cell::of(&self.column_type(t)?, v) {
+            Some(c) => Ok(Value::json(c.json())),
+            None => fail("runtime", "expected a value of the column's type"),
         }
-        Ok(Value::rec(Fields::from_iter([("values", Value::opt(values))])))
     }
 
     /// An impl that a structural dictionary uses for a type inside its own: what it is for.

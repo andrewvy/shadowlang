@@ -107,7 +107,17 @@ impl Order<Size> { fn compare(a: Size, b: Size): Ordering { if a == b { Equal } 
 impl Encode<Size> { fn encode(s: Size): Text { "size" } }
 opaque type Code = { raw: Text } for code
 fn code(raw: Text): Code { Code { raw: raw } }
-type Shirt = { size: Size, was: Option<Size>, cmp: Ordering, name: Text, worn: Option<Int>, photo: Bytes, tags: List<Text>, code: Code, twice: Option<Option<Int>> }
+// These say that a query may go by what is inside them, and a `Bar` is around an `Id`.
+opaque type Id<a> = Id(Int) for id, Column.Id
+fn id<a>(n: Int): Id<a> { Id(n) }
+impl<a> Column<Id<a>> {}
+opaque type Bar = { id: Id<Text> } for bar, Column.Bar
+fn bar(n: Int): Bar { Bar { id: id(n) } }
+impl Column<Bar> {}
+type Shirt = {
+  size: Size, was: Option<Size>, cmp: Ordering, name: Text, worn: Option<Int>, photo: Bytes, tags: List<Text>,
+  code: Code, twice: Option<Option<Int>>, id: Id<Shirt>, bar: Option<Bar>
+}
 fn cells<r, a: Column>(f: Field<r, a>, xs: List<a>): List<Json> { List.map(xs, fn(x) => Field.cell(f, x)) }
 "#;
 
@@ -121,13 +131,20 @@ fn was(): Bool { let f: Field<Shirt, Option<Size>> = .was; Field.values(f) == So
 fn cmp(): Bool { let f: Field<Shirt, Ordering> = .cmp; Field.values(f) == Some([Less, Equal, Greater]) }
 fn name(): Bool { let f: Field<Shirt, Text> = .name; Field.values(f) == None }
 fn worn(): Bool { let f: Field<Shirt, Option<Int>> = .worn; Field.values(f) == None }
+fn barred(): Bool { let f: Field<Shirt, Option<Bar>> = .bar; Field.values(f) == None }
 fn kept(): Text {
   let size: Field<Shirt, Size> = .size;
   let was: Field<Shirt, Option<Size>> = .was;
   let name: Field<Shirt, Text> = .name;
   let worn: Field<Shirt, Option<Int>> = .worn;
   let photo: Field<Shirt, Bytes> = .photo;
-  Json.encode(List.fold([cells(size, [Large]), cells(was, [None, Some(Small)]), cells(name, ["x"]), cells(worn, [None, Some(3)]), cells(photo, [Bytes.fromText("hi")])], [], fn(all, x) => List.concat(all, x)))
+  let byId: Field<Shirt, Id<Shirt>> = .id;
+  let byBar: Field<Shirt, Option<Bar>> = .bar;
+  let of = [
+    cells(size, [Large]), cells(was, [None, Some(Small)]), cells(name, ["x"]), cells(worn, [None, Some(3)]), cells(photo, [Bytes.fromText("hi")]),
+    cells(byId, [id(7)]), cells(byBar, [None, Some(bar(8))])
+  ];
+  Json.encode(List.fold(of, [], fn(all, x) => List.concat(all, x)))
 }
 "#;
     assert_eq!(edit(&mut cb, &format!("{SHIRTS}{src}")).await, Ok(false));
@@ -136,11 +153,11 @@ fn kept(): Text {
     cb.load_ns(&ns).await.unwrap();
     let defs: Arc<dyn Defs> = CodebaseDefs::new(cb);
     for compiled in [false, true] {
-        for n in ["size", "was", "cmp", "name", "worn"] {
+        for n in ["size", "was", "cmp", "name", "worn", "barred"] {
             assert_eq!(run(&defs, &ns[n], compiled)["result"], json!(true), "{n}");
         }
         // Not what the type is written as: a table keeps the constructor.
-        assert_eq!(run(&defs, &ns["kept"], compiled)["result"], json!(r#"["Large",null,"Small","x",null,3,"aGk="]"#));
+        assert_eq!(run(&defs, &ns["kept"], compiled)["result"], json!(r#"["Large",null,"Small","x",null,3,"aGk=",7,null,8]"#));
     }
 }
 
@@ -149,14 +166,54 @@ async fn a_field_that_has_no_column_of_its_own_is_refused() {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     assert_eq!(edit(&mut cb, SHIRTS).await, Ok(false));
-    for (ty, path) in [("List<Text>", "tags"), ("Code", "code"), ("Option<Option<Int>>", "twice")] {
+    for (ty, path, why) in [
+        ("List<Text>", "tags", "keep what a query looks for in a field of its own"),
+        ("Option<Option<Int>>", "twice", "keep what a query looks for in a field of its own"),
+        ("Code", "code", "if they do, say so there: `impl Column<Code> {}`"),
+    ] {
         let err = edit(&mut cb, &format!("fn f(x: Shirt): Json {{ let f: Field<Shirt, {ty}> = .{path}; Field.cell(f, Field.get(f, x)) }}")).await.unwrap_err();
-        for part in [&format!("`{ty}` has no `Column`"), &format!("`Field.cell` needs `Column<{ty}>`"), "keep what a query looks for in a field of its own"] {
+        for part in [&format!("`{ty}` has no `Column`"), &format!("`Field.cell` needs `Column<{ty}>`"), why] {
             assert!(err.contains(part), "{part} is not in {err}");
         }
     }
     let err = edit(&mut cb, "fn f<r, a: Column>(f: Field<r, Option<a>>): Json { Field.cell(f, None) }").await.unwrap_err();
     assert!(err.contains("`Option<a>` has no `Column`") && err.contains("take a `Field<_, a>` instead"), "{err}");
-    let err = edit(&mut cb, "impl Column<Code> {}").await.unwrap_err();
-    assert!(err.contains("`Column` takes no impl"), "{err}");
+}
+
+/// `impl Column<Code> {}` lets queries see what is inside a `Code`, so only its own module writes
+/// one, and only where a column can hold that.
+#[tokio::test]
+async fn an_impl_of_column_is_for_an_opaque_type_around_one_value() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    let types = r#"
+opaque type Pair = { a: Int, b: Int } for Column.Pair
+opaque type Grade = { size: Size } for Column.Grade
+opaque type Maybe = Maybe(Option<Int>) for Column.Maybe
+opaque type Box<a> = { it: a } for Column.Box
+opaque type Many = { all: List<Int> } for Column.Many
+"#;
+    assert_eq!(edit(&mut cb, &format!("{SHIRTS}{types}")).await, Ok(false));
+    for (impl_, why) in [
+        ("impl Column<Code> {}", "only `code` may"),
+        ("impl byRaw: Column<Bar> {}", "leave the name out: `impl Column<Bar> {}`"),
+        ("impl Column<Size> {}", "`Size` already has `Column`"),
+        ("impl Column<Int> {}", "`Column` is not for a builtin type"),
+        ("impl Column<Option<Bar>> {}", "`Column` is not for a builtin type"),
+        ("impl Column<Json> {}", "`Column` is not for a builtin type"),
+        ("impl Column<Shirt> {}", "a query can go by a field inside it, as in `.address.city`"),
+        ("impl Column<Pair> {}", "isn't around one value that a column can hold"),
+        ("impl Column<Grade> {}", "isn't around one value that a column can hold"),
+        ("impl Column<Maybe> {}", "isn't around one value that a column can hold"),
+        ("impl<a> Column<Box<a>> {}", "isn't around one value that a column can hold"),
+        ("impl Column<Many> {}", "isn't around one value that a column can hold"),
+        ("impl Column<Bar> { fn eq(a: Bar, b: Bar): Bool { true } }", "eq"),
+        ("impl Handler<Shirt> {}", "`Handler` takes no impl"),
+    ] {
+        let err = edit(&mut cb, impl_).await.unwrap_err();
+        assert!(err.contains(why), "{impl_}: {err}");
+    }
+    let h = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&h).await.unwrap();
+    assert_eq!(cb.view(&ns, "Column.Id").await.unwrap(), "impl<a> Column<Id<a>> {}");
 }

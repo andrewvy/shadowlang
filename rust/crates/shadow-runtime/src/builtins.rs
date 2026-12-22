@@ -380,7 +380,6 @@ fn fields(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
         }
         "Field.then" => Ok(Value::list(list(&arg(0)).iter().chain(list(&arg(1))).cloned().collect())),
         "Field.path" => Ok(arg(0)),
-        "Field.cell" => crate::http::to_wire_json(&arg(1), 0).map(Value::json),
         _ => return None,
     })
 }
@@ -475,8 +474,13 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             None => crate::http::to_wire_json(v, 0).map(Value::json),
         }));
     }
-    if name == "Field.values" {
-        return Some(Ok(dicts.first().and_then(|column| column.field("values")).cloned().unwrap_or_else(Value::none)));
+    if matches!(name, "Field.cell" | "Field.values") {
+        let column = dicts.first().cloned().unwrap_or_default();
+        return Some(if name == "Field.cell" {
+            rt.cell_json(&column, a.get(1).unwrap_or(&Value::Unit))
+        } else {
+            Ok(column.field("values").cloned().unwrap_or_else(Value::none))
+        });
     }
     if !matches!(name, "Html.onSubmit" | "Html.of" | "Html.attr" | "Text.of" | "Request.decode" | "Request.decodeQuery" | "Response.decode" | "Json.decode") {
         return None;

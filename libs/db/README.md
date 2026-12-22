@@ -28,7 +28,11 @@ db.from(todos)
 
 None comes before every Some, false before true, and text is ordered by code point. A type whose constructors take no arguments goes by the order it names them in, or by its own `Eq` and `Order`: with `type Priority = Low | Normal | High`, `db.ge(.priority, Normal)` keeps the normal and the high ones, and `db.desc(.priority)` puts the high ones first. The key breaks the last tie, so the order is always the same.
 
+Dates, times and decimals of std go by what they are: `db.lt(.due, today)` keeps what is overdue, `db.desc(.total)` puts the largest total first, and a total of 3.50 is equal to one of 3.5.
+
 A field can be inside another: `db.eq(.address.city, "Oslo")`.
+
+An opaque type around one value, such as `opaque type Email = { raw: Text }`, is kept as that value. Whether its `Eq` and `Order` go by it too, as a database does, is for its own module to say: `impl Column<Email> {}`, with `Column.Email` in the type's `for` list. Then `db.eq(.billedTo, email)` works, and any code can read the value inside, as a query does. A query on a type that doesn't say so is an error when the code is saved.
 
 A list, a whole record or a constructor with arguments is JSON in a table, which no database compares the way Shadowlang does. A query on such a field is an error when the code is saved: keep what you look for in a field of its own. A function of yours that takes any field says so with `Column`:
 

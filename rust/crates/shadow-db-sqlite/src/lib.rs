@@ -9,7 +9,9 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Failed, Kind, Lock, SqlDriver, SqlRow, SqlValue, Stmt, Why};
+use shadow_runtime::cells::Dec;
 use shadow_runtime::co::co_await;
+use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
@@ -23,7 +25,7 @@ pub static DIALECT: Dialect = Dialect {
         Kind::Text => "TEXT",
         Kind::Bool => "INTEGER",
         Kind::Bytes => "BLOB",
-        Kind::Json => "TEXT",
+        Kind::Json | Kind::Dec => "TEXT",
     },
     check: |k, c| match k {
         Kind::Bool => Some(format!("{c} IN (0, 1)")),
@@ -42,11 +44,13 @@ pub static DIALECT: Dialect = Dialect {
     },
     // BINARY, the default, compares UTF-8 bytes: code point order.
     text_order: "",
+    // Named by our own statements alone: a table that names it is one that others can't open.
+    dec_order: " COLLATE shadow_dec",
     find_text: "instr",
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 6, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 7, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -59,9 +63,16 @@ impl Sqlite {
         // A quoted name is never a text: a column this connection doesn't know yet, because another
         // has changed the table since, makes it look again.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
+        db.create_collation("shadow_dec", by_value)?;
         db.set_prepared_statement_cache_capacity(500);
         Ok(Sqlite { db })
     }
+}
+
+/// The order of decimals. Whatever else another tool has put there comes first.
+fn by_value(a: &str, b: &str) -> Ordering {
+    let (x, y) = (a.parse::<Dec>().ok(), b.parse::<Dec>().ok());
+    if x.is_none() && y.is_none() { a.cmp(b) } else { x.cmp(&y) }
 }
 
 fn to_sql(v: &SqlValue) -> ToSqlOutput<'_> {
