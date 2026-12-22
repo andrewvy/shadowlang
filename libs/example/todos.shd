@@ -1,0 +1,101 @@
+// A to-do list whose forms, links and search change parts of the page (shadowlang/parts). Every
+// piece is one function, drawn on the page and sent again when it changes. It works without the
+// script too. Routes: GET /todos = todos.page, POST /todos = todos.add,
+// POST /todos/:id/done = todos.done, POST /todos/:id/remove = todos.remove
+
+use parts.{Part}
+
+type Todo = { id: Text, title: Text, done: Bool }
+
+table todos: Table<Text, Todo>
+
+type NewTodo = { title: Text }
+
+fn todos.row(id: Text, t: Todo): Html {
+  <li id={"todo-" ++ id}>
+    <form live="parts" live-auto action={"/todos/" ++ id ++ "/done"} method="post"><label><input type="checkbox" name="done" value="yes" checked={t.done} /> {t.title}</label></form>
+    <form live="parts" action={"/todos/" ++ id ++ "/remove"} method="post"><button>Remove</button></form>
+  </li>
+}
+
+fn todos.count(): Part / {Db} {
+  let left = List.length(List.filter(Table.rows(todos), fn(r) => !r.done));
+  parts.inside("count", <>{left} left</>)
+}
+
+fn todos.form(title: Text, wrong: Option<Text>): Part {
+  parts.inside("new", <form live="parts" action="/todos" method="post">
+    <input name="title" value={title} aria-label="What to do" />
+    {match wrong { Some(w) => <p role="alert" id="wrong">{w}</p>, None => <></> }}
+    <button>Add</button>
+  </form>)
+}
+
+fn todos.list(q: Text): Part / {Db} {
+  let rows = List.filter(Table.rows(todos), fn(r) => Text.contains(r.title, q));
+  parts.inside("list", <ul id="rows">{List.map(rows, fn(r) => todos.row(r.id, r))}</ul>)
+}
+
+fn todos.whole(form: Part, q: Text): Html / {Db} {
+  Html.page("To do", <main>
+    <h1>To do</h1>
+    <p>{parts.show(todos.count())}</p>
+    <form live="parts" live-auto action="/todos"><input name="q" value={q} aria-label="Find" /></form>
+    <a live="parts" href="/todos?q=milk">Milk only</a>
+    {parts.show(form)}
+    {parts.show(todos.list(q))}
+  </main>)
+}
+
+fn todos.page(req: Request): Response / {Db} {
+  let q = Option.withDefault(Request.query(req, "q"), "");
+  parts.page(req, [todos.list(q)], todos.whole(todos.form("", None), q))
+}
+
+fn todos.add(req: Request): Response / {Db, Random} {
+  let title = Option.withDefault(Request.form(req, "title"), "");
+  if Text.trim(title) == "" {
+    let form = todos.form(title, Some("Write what to do"));
+    parts.refused(req, [form], todos.whole(form, ""))
+  } else {
+    let id = Int.toText(Random.int(1000000000));
+    let t = Todo { id, title, done: false };
+    Table.put(todos, id, t);
+    parts.answer(req, "/todos", [parts.append("rows", todos.row(id, t)), todos.count(), todos.form("", None)])
+  }
+}
+
+fn todos.done(req: Request): Response / {Db} {
+  let id = Option.withDefault(Request.param(req, "id"), "");
+  match Table.get(todos, id) {
+    Some(t) => {
+      let now = Todo { done: Request.form(req, "done") == Some("yes"), ..t };
+      Table.put(todos, id, now);
+      parts.answer(req, "/todos", [parts.swap("todo-" ++ id, todos.row(id, now)), todos.count()])
+    },
+    None => Response.notFound("no such todo"),
+  }
+}
+
+fn todos.remove(req: Request): Response / {Db} {
+  let id = Option.withDefault(Request.param(req, "id"), "");
+  Table.delete(todos, id);
+  parts.answer(req, "/todos", [parts.remove("todo-" ++ id), todos.count()])
+}
+
+fn todos.live(path: Text, form: Text): Request {
+  Request.new("POST", path, form)
+    |> Request.withHeader("content-type", "application/x-www-form-urlencoded")
+    |> Request.withHeader("x-live", "1")
+}
+
+test todos.addingChangesTheListAndTheCount {
+  let res = todos.add(todos.live("/todos", "title=Milk"));
+  let sent = Response.body(res);
+  Response.status(res) == 200 && Text.contains(sent, "live-to=\"rows\" live-how=\"append\"") && Text.contains(sent, ">1 left<")
+}
+
+test todos.nothingToAddIsRefused {
+  let res = todos.add(todos.live("/todos", "title=+"));
+  Response.status(res) == 422 && Text.contains(Response.body(res), "Write what to do") && List.isEmpty(Table.rows(todos))
+}
