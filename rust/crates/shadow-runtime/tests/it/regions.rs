@@ -42,7 +42,7 @@ fn run(defs: &Arc<dyn Defs>, h: &str, fuel: i64, compiled: bool) -> (String, Opt
 }
 
 /// Run each function of `src` that `want` names, and compare.
-fn check(src: &str, want: &[(&str, &str)]) {
+pub fn check(src: &str, want: &[(&str, &str)]) {
     const FUEL: i64 = 50_000_000;
     let (defs, ns) = saved(src);
     let mut wrong = vec![];

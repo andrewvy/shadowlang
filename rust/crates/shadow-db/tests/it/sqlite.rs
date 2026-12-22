@@ -334,6 +334,23 @@ fn an_int_keeps_every_digit_as_a_key_a_field_and_in_json() {
     }
 }
 
+#[test]
+fn a_type_inside_itself_has_arguments_of_its_own() {
+    let src = r#"
+type Two<a, b> = { x: a, y: b, next: Option<Two<b, a>> }
+table twos: Table<Text, Two<Int, Text>>
+fn two(): Two<Int, Text> { Two { x: 1, y: "a", next: Some(Two { x: "b", y: 2, next: Some(Two { x: 3, y: "c", next: None }) }) } }
+fn save(): Unit / {Db} { Table.put(twos, "k", two()) }
+fn load(): Bool / {Db} { Table.get(twos, "k") == Some(two()) }
+"#;
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, src, false);
+        let ns = ns(&fx.defs);
+        fx.call(&ns["save"], vec![]);
+        assert!(fx.call(&ns["load"], vec![]).truthy(), "the row reads back equal on {}", fx.engine());
+    }
+}
+
 /// Each branch is two levels of JSON.
 const TREES: &str = r#"
 type Tree = Leaf | Branch(Int, Tree)
