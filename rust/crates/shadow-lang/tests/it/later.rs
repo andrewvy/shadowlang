@@ -34,6 +34,8 @@ fn every_function_given_to_a_builtin_runs_at_once_or_is_known_to_be_kept() {
         "Field.update",
         "Http.readStream",
         "Http.sendStream",
+        "Request.readStream",
+        "Request.readForm",
         // The layer that it makes performs this, and says so in its type.
         "Layer.rateLimitBy",
         // Layers: this is the rest of the request.

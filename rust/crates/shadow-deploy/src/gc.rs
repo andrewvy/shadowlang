@@ -19,6 +19,10 @@
 //! re-reads the file's save record: if it moved, a save raced, and the collector
 //! puts the bytes back. Saves write that record before the bytes, so in every
 //! order either the saver or the collector restores them.
+//!
+//! A large file (Files.receive) is a list that names its parts, collected the same way, and its
+//! parts go with it. Parts that no list names are of an upload that is still arriving or never
+//! finished: they go once the upload began longer ago than the grace period.
 
 use crate::env::Environments;
 use crate::{Result, err, store_err};
@@ -27,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use shadow_core::nested;
 use shadow_runtime::tablecheck::read_sql_state;
 use shadow_store::ObjectStore;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DAY: f64 = 24.0 * 3_600_000.0;
 
@@ -55,6 +59,10 @@ pub struct TopicReport {
     pub removed: usize,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilesReport {
@@ -63,6 +71,9 @@ pub struct FilesReport {
     pub removed: Vec<String>,
     pub waiting: usize,
     pub restored: usize,
+    /// Uploads that never finished (Files.receive), whose parts were removed.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unfinished: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_for_sql: Option<bool>,
 }
@@ -224,6 +235,28 @@ pub fn blob_key(env: &str, sha: &str) -> String {
     format!("data/{env}/blobs/{sha}")
 }
 
+/// A file kept in parts (`Files.receive`, shadow_server::files): the id its parts are under, how
+/// many there are, and how many bytes in all.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileParts {
+    pub id: String,
+    pub count: i64,
+    pub size: i64,
+}
+
+/// Where the list of a file's parts is kept, by the file's sha256.
+pub fn file_list_key(env: &str, sha: &str) -> String {
+    format!("data/{env}/blobs/lists/{sha}")
+}
+
+pub fn file_parts_prefix(env: &str) -> String {
+    format!("data/{env}/blobs/parts/")
+}
+
+pub fn file_part_key(env: &str, id: &str, n: i64) -> String {
+    format!("{}{id}/{n:06}", file_parts_prefix(env))
+}
+
 pub fn file_meta_key(env: &str, sha: &str) -> String {
     format!("data/{env}/filemeta/{sha}")
 }
@@ -317,9 +350,21 @@ pub async fn collect_files(envs: &mut Environments, env: &str, opts: &GcOptions)
     let now = opts.now.unwrap_or_else(now_ms);
     let grace = opts.files_grace_ms.unwrap_or(DAY);
     let blobs = format!("data/{env}/blobs/");
-    let shas: Vec<String> = store.list(&blobs).await.map_err(store_err)?.into_iter().map(|k| k[blobs.len()..].to_string()).filter(|s| is_sha256(s)).collect();
+    // Files that are one object, files kept in parts, and the parts by the id they are under.
+    let (mut shas, mut lists, mut parts) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::<String, Vec<String>>::new());
+    for k in store.list(&blobs).await.map_err(store_err)? {
+        let rest = &k[blobs.len()..];
+        if let Some(sha) = rest.strip_prefix("lists/").filter(|s| is_sha256(s)) {
+            lists.insert(sha.to_string());
+            shas.insert(sha.to_string());
+        } else if let Some((id, _)) = rest.strip_prefix("parts/").and_then(|p| p.split_once('/')) {
+            parts.entry(id.to_string()).or_default().push(k.clone());
+        } else if is_sha256(rest) {
+            shas.insert(rest.to_string());
+        }
+    }
     let mut report = FilesReport { total: shas.len(), ..Default::default() };
-    if shas.is_empty() {
+    if shas.is_empty() && parts.is_empty() {
         return Ok(report);
     }
     let mut refs = BTreeSet::new();
@@ -366,21 +411,59 @@ pub async fn collect_files(envs: &mut Environments, env: &str, opts: &GcOptions)
             report.removed.push(sha);
             continue;
         }
-        let bytes = store.get(&blob_key(env, &sha)).await.map_err(store_err)?;
-        if bytes.is_some() {
-            store.delete(&blob_key(env, &sha)).await.map_err(store_err)?;
+        // A file saved both ways has both.
+        let keys = [Some(blob_key(env, &sha)), lists.contains(&sha).then(|| file_list_key(env, &sha))];
+        let mut gone = vec![];
+        for key in keys.into_iter().flatten() {
+            if let Some(o) = store.get(&key).await.map_err(store_err)? {
+                store.delete(&key).await.map_err(store_err)?;
+                gone.push((key, o.body));
+            }
         }
         let after = store.get(&meta_key).await.map_err(store_err)?;
         if after.as_ref().is_none_or(|a| a.etag != meta.etag) {
-            // Saved again while we were deleting: put the bytes back.
-            if let Some(b) = bytes {
-                store.put_if_absent(&blob_key(env, &sha), &b.body).await.map_err(store_err)?;
+            // Saved again while we were deleting: put it back.
+            for (key, body) in &gone {
+                store.put_if_absent(key, body).await.map_err(store_err)?;
             }
             report.restored += 1;
             continue;
         }
         store.delete(&meta_key).await.map_err(store_err)?;
+        // Its parts go now that nothing names them, however new they are.
+        if lists.remove(&sha)
+            && let Some(p) = gone.iter().find_map(|(_, body)| serde_json::from_str::<FileParts>(body).ok())
+        {
+            for k in parts.remove(&p.id).unwrap_or_default() {
+                store.delete(&k).await.map_err(store_err)?;
+            }
+        }
         report.removed.push(sha);
+    }
+    if parts.is_empty() {
+        return Ok(report);
+    }
+    // Parts that no file names are left from an upload that didn't finish, or are of one that is
+    // still arriving. An id starts with when it was made.
+    // The lists are read again, for a file that was finished since.
+    for key in store.list(&file_list_key(env, "")).await.map_err(store_err)? {
+        if let Some(o) = store.get(&key).await.map_err(store_err)?
+            && let Ok(p) = serde_json::from_str::<FileParts>(&o.body)
+        {
+            parts.remove(&p.id);
+        }
+    }
+    for (id, keys) in parts {
+        let begun = number(id.split_once('-').map(|x| x.0));
+        if (now as f64) - begun < grace {
+            continue;
+        }
+        if !opts.dry_run {
+            for k in &keys {
+                store.delete(k).await.map_err(store_err)?;
+            }
+        }
+        report.unfinished += 1;
     }
     Ok(report)
 }
@@ -414,12 +497,17 @@ pub fn format_gc(r: &GcReport) -> String {
         ));
     } else {
         lines.push(format!(
-            "  files: {} stored, {} in use, {verb} {}, {} unused but inside the grace period{}",
+            "  files: {} stored, {} in use, {verb} {}, {} unused but inside the grace period{}{}",
             f.total,
             f.referenced,
             f.removed.len(),
             f.waiting,
-            if f.restored > 0 { format!(", {} saved again while collecting (kept)", f.restored) } else { String::new() }
+            if f.restored > 0 { format!(", {} saved again while collecting (kept)", f.restored) } else { String::new() },
+            if f.unfinished > 0 {
+                format!(", {verb} {} upload{} that never finished", f.unfinished, if f.unfinished == 1 { "" } else { "s" })
+            } else {
+                String::new()
+            }
         ));
     }
     if let Some(o) = &r.outputs {

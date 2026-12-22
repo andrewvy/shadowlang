@@ -271,6 +271,14 @@ impl ObjectStore for KeptStore {
         if self.mine(key) { self.data.put_if_absent(key, body).await } else { self.hub.put_if_absent(key, body).await }
     }
 
+    async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        if self.mine(key) { self.data.get_bytes(key).await } else { self.via_hub(self.hub.get_bytes(key)).await }
+    }
+
+    async fn put_bytes_if_absent(&self, key: &str, body: &[u8]) -> Result<bool> {
+        if self.mine(key) { self.data.put_bytes_if_absent(key, body).await } else { self.hub.put_bytes_if_absent(key, body).await }
+    }
+
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> Result<Option<String>> {
         if self.mine(key) { self.data.put_if_match(key, body, etag).await } else { self.hub.put_if_match(key, body, etag).await }
     }

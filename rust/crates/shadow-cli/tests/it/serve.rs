@@ -367,3 +367,73 @@ async fn a_server_with_a_data_lease_is_its_stores_only_writer() {
     let (_, out) = shadow_status(&work, &["call", "prod", "todos.add", "2", "x", "--grant", "Db", "--data", d], None);
     assert!(out.contains("taken"), "the server's write landed in the store: {out}");
 }
+
+/// `--request-memory` bounds what a request holds, not what passes through it: an upload several
+/// times that size is saved in the data folder and sent back, and read in parts by a program.
+#[tokio::test]
+async fn an_upload_may_be_larger_than_a_requests_memory() {
+    const APP: &str = r#"
+fn up.save(req: Request): Result<Text, HttpError> / {Db, Receive} {
+  let sent = Files.receive(req)?;
+  Ok(Text.join(List.map(Request.files(sent), fn(f: Upload) => "${f.filename} ${f.size} ${f.sha256}"), "\n"))
+}
+fn up.size(req: Request): Result<Int, HttpError> / {Receive} { Request.readStream(req, 0, fn(n: Int, part: Bytes) => Continue(n + Bytes.size(part))) }
+fn up.file(req: Request): Response { Response.file(Option.withDefault(Request.param(req, "h"), ""), "video/mp4") }
+fn up.router(): Router {
+  Router.all([
+    Router.limit(Router.routes([Route.post("/save", up.save), Route.post("/size", up.size)]), Limits { body: 1073741824 }),
+    Router.routes([Route.get("/files/:h", up.file)]),
+  ])
+}
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    std::fs::write(work.join("app.shd"), APP).unwrap();
+    shadow(work, &["init"]);
+    shadow(work, &["edit", "app.shd"]);
+    shadow(work, &["env", "create", "prod", "--grant", "Db", "--router", "up.router"]);
+    shadow(work, &["promote", "prod"]);
+    let data = work.join("app-data");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["serve", "prod", "--port", "0", "--host", "127.0.0.1", "--request-memory", "16", "--data", data.to_str().unwrap()])
+        .current_dir(work)
+        .env("SHADOW_HOME", work.join(".shadow"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = loop {
+        let l = lines.next().expect("the server says where it listens").unwrap();
+        if let Some(p) = l.strip_prefix("serving prod on http://localhost:") {
+            break p.trim().to_string();
+        }
+    };
+    let log = std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>().join("\n"));
+    let base = format!("http://127.0.0.1:{port}");
+    let c = reqwest::Client::new();
+
+    // One large file, then several that are each kept as one object.
+    let files: Vec<Vec<u8>> = [50, 3, 3, 3, 3, 3, 3].iter().enumerate().map(|(i, mib)| vec![i as u8 + 1; mib * 1024 * 1024]).collect();
+    let mut form = vec![];
+    for (i, f) in files.iter().enumerate() {
+        form.extend(format!("--edge\r\nContent-Disposition: form-data; name=\"f\"; filename=\"{i}\"\r\n\r\n").into_bytes());
+        form.extend_from_slice(f);
+        form.extend_from_slice(b"\r\n");
+    }
+    form.extend_from_slice(b"--edge--\r\n");
+    let r = c.post(format!("{base}/save")).header("content-type", "multipart/form-data; boundary=edge").body(form).send().await.unwrap();
+    let saved = (r.status().as_u16(), r.text().await.unwrap());
+    let sent = c.post(format!("{base}/size")).body(files[0].clone()).send().await.unwrap().text().await.unwrap();
+    let want: Vec<String> = files.iter().enumerate().map(|(i, f)| format!("{i} {} {}", f.len(), shadow_core::asset::sha256_hex(f))).collect();
+    let mut back = vec![];
+    for line in &want {
+        let sha = line.rsplit(' ').next().unwrap();
+        back.push(c.get(format!("{base}/files/{sha}")).send().await.unwrap().bytes().await.unwrap());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let log = log.join().unwrap();
+    assert_eq!(saved, (200, want.join("\n")), "{log}");
+    assert_eq!(sent, files[0].len().to_string(), "{log}");
+    assert!(back.iter().zip(&files).all(|(a, b)| a == b), "{log}");
+}

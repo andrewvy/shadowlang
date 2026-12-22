@@ -165,6 +165,15 @@ fn without_rust_builtins(v: Value) -> Value {
         "Request.queryAll",
         "Request.file",
         "Request.fileBytes",
+        // Request bodies read as they arrive.
+        "Request.readStream",
+        "Request.readForm",
+        "Files.receive",
+        "FormPart",
+        "FormField",
+        "FileStart",
+        "FilePart",
+        "FileEnd",
         "Response.bodyBytes",
         "Response.headerNames",
         "Response.headerValues",
@@ -423,11 +432,11 @@ fn is_removed(source: &str) -> bool {
 
 /// The corpus's messages as they read with `Email` and `Payments` gone: the note on granted
 /// effects names `Net` instead, and the list of effects leaves them out (and `Derive` and
-/// `Stream`, newer than the corpus, which now come just before and after `Declassify`).
+/// `Stream` and `Receive`, newer than the corpus, which now come just before and after `Declassify`).
 fn without_removed_effects(got: Value, want: Value) -> (Value, Value) {
     let got = serde_json::to_string(&got)
         .unwrap()
-        .replace(", `Declassify` and `Stream`", " and `Declassify`")
+        .replace(", `Declassify`, `Stream` and `Receive`", " and `Declassify`")
         .replace("`Events`, `Derive` and `Declassify`", "`Events` and `Declassify`");
     let want = serde_json::to_string(&want)
         .unwrap()

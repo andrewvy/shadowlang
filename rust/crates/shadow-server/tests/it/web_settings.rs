@@ -258,7 +258,9 @@ async fn promote_refuses_settings_that_cannot_hold() {
             r#"Router.cors(Router.routes([Route.get("/x", two.a)]), Cors { origins: ["https://a.example/app"], methods: ["GET"], headers: [], credentials: false, maxAge: 0 })"#,
             "is not an origin: write \"https://a.example\"",
         ),
-        (r#"Router.limit(Router.routes([Route.get("/x", two.a)]), Limits { body: 40000000 })"#, "body is 0 to 33554432 bytes"),
+        (r#"Router.limit(Router.routes([Route.get("/x", two.a)]), Limits { body: 2000000000000 })"#, "body is 0 to 1099511627776 bytes (1 TiB)"),
+        // Larger than a body that is read whole can be.
+        (r#"Router.limit(Router.routes([Route.get("/x", two.a)]), Limits { body: 40000000 })"#, "Request.readStream"),
         (
             r#"Router.layer(Router.routes([Route.get("/x", two.a)]), Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: ["none"], referrerPolicy: "sometimes" }))"#,
             "referrerPolicy \"sometimes\" is not one of",

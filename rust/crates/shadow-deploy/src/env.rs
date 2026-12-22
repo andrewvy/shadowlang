@@ -169,6 +169,9 @@ fn check_grant(g: &str) -> Result<()> {
     if eff_base(g) == "Durable" {
         return Err(err("config", "Durable is never granted: only a workflow has it, as it runs (start one with Workflows.start)"));
     }
+    if eff_base(g) == shadow_runtime::receive::RECEIVE {
+        return Err(err("config", "Receive needs no grant: every route may read the request it answers"));
+    }
     if !shadow_lang::core::grantable(g) {
         return Err(err("config", format!("no environment can grant '{g}': it is the effect of test-only builtins (Router.handle), so only tests perform it")));
     }
@@ -1901,8 +1904,20 @@ impl Environments {
         for (route, h) in entries.iter().filter(|(r, _)| *r != shadow_runtime::router::ROUTER) {
             let after = self.effects_of(h);
             let before = old_entries.get(route).map(|o| self.effects_of(o)).unwrap_or_default();
-            let not_granted: Vec<String> =
-                granted_effects(&after).iter().filter(|e| !shadow_lang::core::grant_allows_code(&config.grants, e)).map(|e| table_names.grant(e)).collect();
+            // A route may always read its own request (Receive); nothing else has one to read.
+            let schedule = shadow_runtime::schedule::is_schedule_key(route);
+            let receives = shadow_runtime::receive::receives(&after);
+            if receives && schedule {
+                blocked.push(format!("{route} reads a request's body (Receive), but a schedule runs with no request"));
+            }
+            if let Err(m) = shadow_runtime::router::check_limit(route, &route_settings.get(route).cloned().unwrap_or_default(), receives) {
+                blocked.push(m);
+            }
+            let not_granted: Vec<String> = granted_effects(&after)
+                .iter()
+                .filter(|e| *e != shadow_runtime::receive::RECEIVE && !shadow_lang::core::grant_allows_code(&config.grants, e))
+                .map(|e| table_names.grant(e))
+                .collect();
             if !not_granted.is_empty() {
                 blocked.push(format!("{route} needs {}, which {env} does not grant", not_granted.join(", ")));
             }
@@ -1911,7 +1926,7 @@ impl Environments {
             // Jobs may only be queueing the wait; the server refuses Derive in requests either way.)
             let waits = after.iter().any(|e| e == "Derive" || e.starts_with("Derive<"));
             let queues = after.iter().any(|e| e == "Jobs" || e.starts_with("Jobs<"));
-            if !shadow_runtime::schedule::is_schedule_key(route) && waits && !queues {
+            if !schedule && waits && !queues {
                 blocked.push(format!(
                     "{route} waits on a recipe (Derive); a request never waits on a transform, so link the recipe in markup or wait on it in a job"
                 ));

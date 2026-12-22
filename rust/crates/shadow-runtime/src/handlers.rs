@@ -495,6 +495,8 @@ impl EffectHandler for TestHandler {
             }
             "CodeStore.drop" => Value::ctor("Ok", vec![Value::Int(0)]),
             "Files.save" => args.first().and_then(|r| r.field("sha256")).cloned().unwrap_or_default(),
+            // The parts of a file that Files.receive saves: a test keeps none of them.
+            "Files.begin" | "Files.part" | "Files.keep" | "Files.drop" => Value::Unit,
             _ => return Err(rt_error("runtime", format!("no test handler for {op}"))),
         })
     }

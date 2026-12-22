@@ -4,6 +4,7 @@
 //! and a Response `{$:"resp", status, headers: [[name, value]], body, file?, stream?}`.
 
 use crate::eval::{R, encodable, fail};
+use crate::receive::{STREAMED, whole_body};
 use crate::value::*;
 use sha2::{Digest, Sha256};
 use shadow_core::ast::Type;
@@ -501,7 +502,7 @@ pub(crate) fn with_param(r: &Value, k: &str, v: &str) -> Value {
     with_in(r, "params", k, v)
 }
 
-fn with_in(r: &Value, m: &str, k: &str, v: &str) -> Value {
+pub(crate) fn with_in(r: &Value, m: &str, k: &str, v: &str) -> Value {
     let mut inner = match r.field(m) {
         Some(Value::Obj(f)) => (**f).clone(),
         _ => Fields::new(),
@@ -661,7 +662,7 @@ fn parse_origin(t: &str) -> Value {
 }
 
 /// The body as bytes: the bytes it was given, or its text.
-fn body_bytes(r: &Value) -> Value {
+pub(crate) fn body_bytes(r: &Value) -> Value {
     match r.field(BODY_BYTES) {
         Some(b @ Value::Bytes(_)) => b.clone(),
         _ => Value::Bytes(std::sync::Arc::new(r.field("body").and_then(|b| b.as_str()).unwrap_or_default().as_bytes().to_vec())),
@@ -671,7 +672,7 @@ fn body_bytes(r: &Value) -> Value {
 fn request_with_body(r: &Value, content_type: &str, body: &str) -> R<Value> {
     check_header("content-type", content_type, false)?;
     let r = with(r, "body", Value::text(body));
-    let r = without(&r, BODY_BYTES);
+    let r = without(&without(&r, BODY_BYTES), STREAMED);
     Ok(with_in(&r, "headers", "content-type", content_type))
 }
 
@@ -692,6 +693,19 @@ const FORM_TYPE: &str = "application/x-www-form-urlencoded";
 /// A slow answer, such as a language model's, may leave a minute between its parts.
 pub const MAX_TIMEOUT_MS: i64 = 600_000;
 
+/// What reads or adds to a request's whole body: not of a request whose body is still to come.
+const NEEDS_BODY: [&str; 9] = [
+    "Request.body",
+    "Request.bodyBytes",
+    "Request.json",
+    "Request.form",
+    "Request.files",
+    "Request.file",
+    "Request.fileBytes",
+    "Request.withFormField",
+    "Request.withFile",
+];
+
 pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
     let txt = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
@@ -701,6 +715,11 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     };
     let plain = "text/plain; charset=utf-8";
     let r = arg(0);
+    if NEEDS_BODY.contains(&name)
+        && let Err(e) = whole_body(name, &r)
+    {
+        return Some(Err(e));
+    }
     Some(match name {
         "Response.ok" => response(&Value::Int(200), &txt(0), plain),
         "Response.created" => response(&Value::Int(201), &txt(0), plain),
@@ -739,7 +758,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.get" | "Request.post" | "Request.put" | "Request.patch" | "Request.delete" | "Request.head" => {
             Ok(make_request(&name["Request.".len()..], &txt(0), "", vec![], vec![]))
         }
-        "Request.withBody" => Ok(without(&with(&r, "body", Value::text(txt(1))), BODY_BYTES)),
+        "Request.withBody" => Ok(without(&without(&with(&r, "body", Value::text(txt(1))), BODY_BYTES), STREAMED)),
         "Request.withFormField" => {
             let ct = lookup(&r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
             let prev =
@@ -765,7 +784,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         }
         "Request.withBytes" => (|| {
             check_header("content-type", &txt(1), false)?;
-            let r = with(&r, "body", Value::text(""));
+            let r = without(&with(&r, "body", Value::text("")), STREAMED);
             Ok(with_in(&with(&r, BODY_BYTES, arg(2)), "headers", "content-type", &txt(1)))
         })(),
         "Request.withTimeout" => match arg(1) {
@@ -888,6 +907,9 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             let file = files_of(&r).iter().find(|f| f.field("sha256").and_then(|v| v.as_str()) == Some(sha));
             match file.and_then(|f| f.field(FILE_BYTES)) {
                 Some(b @ Value::Bytes(_)) => Ok(b.clone()),
+                _ if file.is_some() => {
+                    fail("runtime", "Request.fileBytes: Files.receive saved this file and holds none of it; Response.file serves it by its sha256")
+                }
                 _ => fail("runtime", "Request.fileBytes takes a file of the same request (from Request.file or Request.files)"),
             }
         }

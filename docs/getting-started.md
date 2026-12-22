@@ -1160,7 +1160,7 @@ fn app.router(): Router {
 }
 ```
 
-`Router.limit(r, Limits { body })` is the largest body the routes of `r` read, from 0 to 32 MiB. Without it the limit is 1 MiB, and 10 MiB for multipart uploads. `Router.cors(r, Cors { ... })` lets pages from the listed origins call those routes from the browser: the server answers the browser's preflight `OPTIONS` request from the policy, and adds `Access-Control-Allow-Origin` to answers for a listed origin. Any other origin gets no CORS headers, so the browser blocks it. A limit on an inner router wins over one around it, and a route takes one CORS policy. Promote refuses `credentials: true` with `origins: ["*"]` (browsers refuse it too) and two different policies on one path, since the browser's preflight asks the path. CORS opens reading to other origins, not writing: keep `Layer.sameOrigin` on cookie-authenticated routes that change things. `Router.handle` applies the same settings, so a test can send a preflight or an oversized body. Settings are signed into the environment record with the routes and listed in the evidence (`POST /import reads up to 8 MiB`, `cors https://app.example`), so an approver sees them.
+`Router.limit(r, Limits { body })` is the largest body the routes of `r` read, from 0 to 32 MiB, or to 1 TiB for a route that reads its body [as it arrives](#streaming-requests-that-arrive-in-parts). Without it the limit is 1 MiB, and 10 MiB for multipart uploads. `Router.cors(r, Cors { ... })` lets pages from the listed origins call those routes from the browser: the server answers the browser's preflight `OPTIONS` request from the policy, and adds `Access-Control-Allow-Origin` to answers for a listed origin. Any other origin gets no CORS headers, so the browser blocks it. A limit on an inner router wins over one around it, and a route takes one CORS policy. Promote refuses `credentials: true` with `origins: ["*"]` (browsers refuse it too) and two different policies on one path, since the browser's preflight asks the path. CORS opens reading to other origins, not writing: keep `Layer.sameOrigin` on cookie-authenticated routes that change things. `Router.handle` applies the same settings, so a test can send a preflight or an oversized body. Settings are signed into the environment record with the routes and listed in the evidence (`POST /import reads up to 8 MiB`, `cors https://app.example`), so an approver sees them.
 
 **Testing a whole router.** Guards, extractors and handlers are plain functions, so tests can call them one at a time (`notes.admin(Caller { name: "bob", admin: false }, req)`). To test what the server would do, with guards, layers, `405`s and the fallback, send a request through the router:
 
@@ -1396,6 +1396,25 @@ fn imports.create(req: Request): Response {
 
 The bytes stay in the server's memory for that request only. `Files.save(upload)` keeps them, stored under their sha256, and needs `Db`. In a test, `Request.withFile(req, "file", "a.csv", "text/csv", "sku,qty\nA1,3")` attaches a file. `Response.file(sha, contentType)` serves a stored file, always with `nosniff`. HTML, SVG, XML and scripts are sent as downloads, never shown inline, so an uploaded page can't run as your site.
 
+That holds each file in memory. For videos, backups and other large files, `Files.receive(req)` saves them as they arrive instead, 4 MiB at a time:
+
+```shadow
+table videos: Table<Text, Upload>
+
+fn videos.create(req: Request): Result<Response, HttpError> / {Db, Receive} {
+  let sent = Files.receive(req)?;
+  let Some(video) = Request.file(sent, "video") else { Err(HttpError.badRequest("attach a video")) };
+  Table.put(videos, video.sha256, video);
+  Ok(Response.created(video.sha256))
+}
+
+fn videos.router(): Router {
+  Router.limit(Router.routes([Route.post("/videos", videos.create)]), Limits { body: 5 * 1024 * 1024 * 1024 })
+}
+```
+
+It gives back the request with its form read, so `Request.form`, `Request.file` and `Request.files` work on it as above, and each file is saved already, as `Files.save` would. A body that is not a multipart form, such as `curl --data-binary @film.mp4`, is one file with no name. When the body is over the limit, breaks off or is no valid form, `?` answers with that error and nothing of an unfinished file is kept. `Response.file` sends a large file in parts too. To look at a body yourself as it comes, see [Streaming](#streaming-requests-that-arrive-in-parts).
+
 ```sh
 curl -F "file=@pic.png" localhost:8080/files      # /files/f97e15e9de21b51c...
 ```
@@ -1445,7 +1464,7 @@ dev
   files: 12 stored, 9 in use, removed 2, 1 unused but inside the grace period
 ```
 
-Event entries older than `--events` (7 days by default) go. A browser that was away longer resumes from the oldest message kept. A file stays as long as its sha256 appears anywhere in the environment's data (a table row, an event) or in code the environment serves or could roll back to. Others go once their last `Files.save` is more than `--files` ago (1 day by default), so a request that saved a file but hasn't stored its row yet never loses it. Run it from a scheduled job; it is safe to run on several machines at once.
+Event entries older than `--events` (7 days by default) go. A browser that was away longer resumes from the oldest message kept. A file stays as long as its sha256 appears anywhere in the environment's data (a table row, an event) or in code the environment serves or could roll back to. Others go once their last `Files.save` is more than `--files` ago (1 day by default), so a request that saved a file but hasn't stored its row yet never loses it. Uploads that never finished because a server stopped go after the same time. Run it from a scheduled job; it is safe to run on several machines at once.
 
 **Number parameters.** A path parameter can be `Int` as well as `Text`: `fn items.get(id: Int)` behind `GET /items/:id` gets `42` for `/items/42`, and `/items/abc` is answered `400` before your code runs.
 
@@ -2360,6 +2379,51 @@ fn chat.answer(req: Request): Response / {Net<chat.Llm>} {
 
 `Stream` is an effect that only `Response.stream` handles, so a function that writes says so in its signature (`/ {Stream}`) and can only be called from inside a streamed body. While a body waits on the network, no thread waits with it, and `Task.timeout` and `Task.race` work inside it as anywhere else. When the client goes away, the body's next write fails and the body stops there. `Router.handle` in a test runs the body and collects its parts into the answer's body. A stream can't run inside a workflow, since a step that runs again after a crash can't read the same stream twice.
 
+### Streaming: requests that arrive in parts
+
+A request's body is read into memory before your code runs. A route can read it as it arrives instead, so an import can be larger than memory. `Request.readStream(req, start, step)` works as `Http.readStream` does: `step` gets the state and each part, and returns `Continue(state)` or `Stop(state)`. Parts are cut anywhere, also in the middle of a line or a character, so keep what is left over in the state:
+
+```shadow
+type stock.Import = { rows: Int, rest: Bytes }
+
+fn stock.row(line: Text): Unit / {Log} { Log.info(line) }
+
+// Handles each whole line in `bytes`, and keeps what comes after the last one.
+fn stock.lines(s: stock.Import, bytes: Bytes): stock.Import / {Log} {
+  match Bytes.find(bytes, Bytes.fromText("\n"), 0) {
+    None => stock.Import { ..s, rest: bytes },
+    Some(end) => {
+      stock.row(Option.withDefault(Bytes.toText(Bytes.slice(bytes, 0, end)), ""));
+      stock.lines(stock.Import { ..s, rows: s.rows + 1 }, Bytes.slice(bytes, end + 1, Bytes.size(bytes)))
+    },
+  }
+}
+
+fn stock.import(req: Request): Result<Text, HttpError> / {Log, Receive} {
+  let start = stock.Import { rows: 0, rest: Bytes.fromText("") };
+  let done = Request.readStream(req, start, fn(s: stock.Import, part: Bytes) => Continue(stock.lines(s, Bytes.concat(s.rest, part))))?;
+  Ok("${done.rows} rows")
+}
+
+fn stock.router(): Router {
+  Router.limit(Router.routes([Route.post("/import", stock.import)]), Limits { body: 1024 * 1024 * 1024 })
+}
+
+test stock.importsEachLine {
+  Response.body(Router.handle(stock.router(), Request.new("POST", "/import", "pen,3\nink,5\n"))) == "2 rows"
+}
+```
+
+`Request.readForm(req, start, step)` does the same for a multipart form. Its parts are `FormField(name, value)`, and for each file `FileStart(field, filename, contentType)`, its contents as `FilePart(bytes)`s, then `FileEnd`. `Files.receive(req)` saves the files of a form for you (see Uploads).
+
+All three perform `Receive`. No environment has to grant it, and only a route has a body to read. A route that performs it:
+
+- Reads its body itself, once, so `Request.body`, `Request.json` and the rest fail in it. Checks that only need the headers, such as a sign-in guard, run before any of the body is read.
+- Takes a body up to its `Router.limit`, which may be up to 1 TiB. A request that says it is longer gets `413` before any code runs. One that turns out longer ends the read with an `HttpError`: `413`, or `408` when nothing comes for 30 seconds, or `400` when the client goes away.
+- Isn't timed while it waits for the client, unless a `Layer.timeout` is around it, and gets 20 more steps for each byte it reads.
+
+What `step` did before an error stays done. If half an import is no use, give its rows an import id and use only those of an import that ended. `Response.stream` can read the request while it answers. In a test, `Router.handle` gives even a short body in two parts, so code that loses what a part cuts in half fails there.
+
 ### Labels: personal and secret data
 
 A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. So can what a function type or an operation of your own effect takes and gives back. Unlabelled data is Public.
@@ -2771,7 +2835,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | HttpError | the record `{ status, code, message }`; `HttpError.new(status, message)`, `.badRequest(message)`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict` |
 | Request | `Request.method`, `.path`, `.param`, `.query`, `.header`, `.body`, `.json`, `.cookie`, `.form`, `.files`, `.bearer` (the token of `Authorization: Bearer`, an `Option`), `.need(req, name)` (a path parameter as `Result<Text, HttpError>`), `.decode` (the JSON body as the record the caller wants, `Result<a, HttpError>`), `.decodeQuery` (the query string as one), `.clientIp` (the caller's address: from the header named by `shadow serve --client-ip-header`, else the socket's peer; `""` in tests); for tests `Request.new(method, path, body)`, `.withHeader`, `.withParam`, `.withCookie`, `.withFile(req, field, filename, type, content)`, `.withClientIp(req, ip)` |
 | Routers | `Route.get/post/put/patch/delete/any(pattern, handler)`, `Router.routes(list)`, `Router.nest(prefix, r)`, `Router.all(list)`, `Router.merge(a, b)`, `Route.with(guard, r)`, `Router.layer(r, layer)`, `Router.fallback(r, handler)`, `Router.limit(r, Limits { body })`, `Router.cors(r, Cors { origins, methods, headers, credentials, maxAge })`, `Router<c>` (a bare `Router` is `Router<Unit>`); in tests `Router.handle(r, req)` (effect `Test`); handler parameters `Body<T>`, `Query<T>`, `Path<T>`, `FormBody<T>`, `Request`, or your own type with `impl Extract<T> { fn extract(req: Request): Result<T, HttpError> { ... } }`; builtin layers `Layer.rateLimit(key, perMinute, burst)` (effect `RateLimit`), `Layer.rateLimitBy(rule, refuse)` (with `RateRule { key, perMinute, burst }`), `Layer.sameOrigin(origins)`, `Layer.requireHeader(name, value)`, `Layer.timeout(ms)` (`503` when serving takes longer), `Layer.requestId` (with `Request.id(req)`), `Layer.securityHeaders(SecurityHeaders { hsts, frameAncestors, referrerPolicy })`, `Layer.etag`; `impl Respond<T> { fn respond(x: T): Response { ... } }` answers a handler's `T` (or a `Result`'s `Ok`/`Err` type) |
-| Live and files | `Response.withCookie(r, name, value)`, `.withCookieFor(r, name, value, seconds)`, `.expireCookie(r, name)`, `.withCookieOpts(r, name, value, opts)` with a `CookieOptions { path, sameSite, httpOnly, maxAge }` record (`Cookie.defaults()` is `Path=/`, `SameSite=Lax`, `HttpOnly`, no `Max-Age`; `sameSite` is `Strict`, `Lax` or `None`; a `__Host-` cookie needs path `/`; Secure as for every cookie), `.file(sha, type)`, `.events(topics)`, `.namedEvents(topics)`, `.socket(topics, onMessage)`, `.binarySocket(topics, onMessage)`, `.socketWith(topics, onOpen, onMessage)`, `.binarySocketWith(topics, onOpen, onMessage)`; `Request.file(req, field)` and `Request.fileBytes(req, upload)` read an upload, `Files.save(upload)` (effect `Db`) keeps it, `Events.publish(topic, text)` (effect `Events`) |
+| Live and files | `Response.withCookie(r, name, value)`, `.withCookieFor(r, name, value, seconds)`, `.expireCookie(r, name)`, `.withCookieOpts(r, name, value, opts)` with a `CookieOptions { path, sameSite, httpOnly, maxAge }` record (`Cookie.defaults()` is `Path=/`, `SameSite=Lax`, `HttpOnly`, no `Max-Age`; `sameSite` is `Strict`, `Lax` or `None`; a `__Host-` cookie needs path `/`; Secure as for every cookie), `.file(sha, type)`, `.events(topics)`, `.namedEvents(topics)`, `.socket(topics, onMessage)`, `.binarySocket(topics, onMessage)`, `.socketWith(topics, onOpen, onMessage)`, `.binarySocketWith(topics, onOpen, onMessage)`; `Request.file(req, field)` and `Request.fileBytes(req, upload)` read an upload, `Files.save(upload)` (effect `Db`) keeps it, `Files.receive(req)` (effects `Db` and `Receive`) saves a request's files as they arrive, `Events.publish(topic, text)` (effect `Events`) |
 | Html | `Html.page(title, body)`, `Html.render(html)`, `Html.map(f, html)`, `Html.static(html)`, `Response.html(status, html)`; markup turns into `Html.el`, `Html.attr`, `Html.text`, `Html.of`, `Html.fragment`, `Html.on`, `Html.onText` and `Html.onSubmit` |
 | Jobs (effect `Jobs`) | `Jobs.enqueue(f, x)`, `Jobs.enqueueAt(at, f, x)`, `Jobs.enqueueOnce(key, f, x)` (returns `Bool`) |
 | Workflows | `Workflows.start(f, x)` (the run's id), `Workflows.signal(run, signal, value)` (returns `Bool`), `signal name: Type` (declares a `Signal<Type>`); in a workflow (effect `Durable`): `Durable.sleep(ms)`, `Durable.wait(signal, ms)` (an `Option`), `Durable.all(fs)` |
@@ -2783,7 +2847,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Json | `Json.parse`, `Json.encode(value)`, `Json.from(value)`, `Json.object(names, values)`, `Json.get(j, key)`, `Json.at(j, i)`, `Json.text`, `Json.int`, `Json.bool`, `Json.list`, `Json.keys`, `Json.isNull`, `Json.decode(j)` (into the record the caller wants, `Result<a, HttpError>`) |
 | Table (effect `Db`) | `Table.get`, `.getMany(t, keys)` (a list of `Option`s, in the keys' order), `.put`, `.insert` (create only, returns `Bool`), `.delete`, `.keys`, `.rows`, `.count`, `.update(t, key, fn)` (retries on conflict), `.swap(t, key, expected, next)`, `.atomic(f)` (a transaction: `f`'s changes go in together or not at all; `None` if others kept getting in its way) |
 | Effects | `Db.get/put/delete/keys`, `Http.read(origin, req)` (GET or HEAD; `Ok(response)`, or `Err` with an `HttpFailure` such as `TimedOut` after 30 s, or after the time in `Request.withTimeout`, up to 10 minutes), `Clock.now`, `Random.int`, `Random.bytes(n)` (n bytes, 0 to 65536, from the system's secure generator when served; seeded in tests), `Config.get(name)` (an `Option<Text>`: `shadow serve --config name=value` or `SHADOW_CONFIG_<name>`, fixed while the server runs; none in tests unless `shadow run --config`), `RateLimit.take(key, perMinute, burst)` (0 to go ahead, else seconds to wait; buckets kept by the server), `Objects.get/putIfAbsent/putIfMatch/list/delete` (the store `shadow serve --objects` names; `Objects<prefix/>` grants narrow it), `Seal.seal(context, secret)` and `Seal.open(context, sealed)` (the master key `SHADOW_MASTER_KEY` or `--master-key-file`), `CodeStore.serve(req, store, path, caller)`, `CodeStore.create(store)` and `CodeStore.usage(store)` (a Shadowlang code store with its write checks, environments, trust and passkey pages, served by the runtime's store service: only with `shadow serve --code-store <dir>`; the Shadowlang Hub in `hub/` serves its projects with them), `Log.info`, `Http.send(origin, req)` (a request that changes something elsewhere: performs `Net<origin>`, which can't be undone; the answer is read whole, up to 1 MiB, as text and `Response.bodyBytes`; redirects are answered, not followed), requests built with `Request.get/post/put/patch/delete/head` and `Request.withJson/withBody/withBytes/withFormField/withQuery/withHeader/withAuth/withTimeout`, `Origin.parse(url)` for an address known only as the program runs (`Net<public>`: public addresses only), and `Http.readStream/sendStream(origin, req, start, step)` to read an answer part by part (`Continue(state)` or `Stop(state)`; no size limit) |
-| Streaming | `Response.stream(status, type, fn() => ...)` (a body written as it goes, with `Stream.write`, `Stream.writeBytes` and `Stream.event(name, data)`), `EventDecoder.new()` and `EventDecoder.feed(decoder, bytes)` (server-sent events back out of the parts of a stream: `{ decoder, events }`) |
+| Streaming | `Response.stream(status, type, fn() => ...)` (a body written as it goes, with `Stream.write`, `Stream.writeBytes` and `Stream.event(name, data)`), `EventDecoder.new()` and `EventDecoder.feed(decoder, bytes)` (server-sent events back out of the parts of a stream: `{ decoder, events }`); `Request.readStream(req, start, step)` and `Request.readForm(req, start, step)` (effect `Receive`) to read a request's body as it arrives |
 | Traits and data | `Eq.eq`, `Order.compare`, `Hash.hash`, `Show.show`, `List.sort`, `List.contains`, `List.dedup`, `List.max`, `List.min`, `Secret.wrap`, `Secret.pick(s, name)`, `Secret.equals(s, text)`, `Secret.map(s, f)` (effect `Declassify`), `declassify(s, "reason")` and `asPublic(x, "reason")` (effect `Declassify`) |
 
 ### Commands

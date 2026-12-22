@@ -1,11 +1,11 @@
 //! What a handler's value means on the wire: rendering responses and parsing multipart bodies.
 
-use regex::Regex;
 use sha2::{Digest, Sha256};
 use shadow_runtime::eval::{Ctl, Error, rt_error};
 use shadow_runtime::http::{Answers, FILE_BYTES, render_value, render_value_as};
-use shadow_runtime::value::{Fields, Value, utf16_slice};
-use std::sync::{Arc, OnceLock};
+use shadow_runtime::multipart::{Event, Form};
+use shadow_runtime::value::{Fields, Value};
+use std::sync::Arc;
 
 pub const TEXT: &str = "text/plain; charset=utf-8";
 /// Request bodies larger than this are refused with 413 before any code runs.
@@ -159,84 +159,34 @@ pub struct Multipart {
     pub files: Vec<Upload>,
 }
 
-fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() || needle.is_empty() {
-        return None;
-    }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from)
-}
-
-struct Res {
-    boundary: Regex,
-    disp: Regex,
-    name: Regex,
-    filename: Regex,
-    ctype: Regex,
-}
-
-fn res() -> &'static Res {
-    static R: OnceLock<Res> = OnceLock::new();
-    R.get_or_init(|| Res {
-        boundary: Regex::new(r#"(?i)boundary=(?:"([^"]+)"|([^;]+))"#).unwrap(),
-        disp: Regex::new(r"(?i)content-disposition:\s*form-data;([^\r\n]*)").unwrap(),
-        name: Regex::new(r#"(?i)\bname="([^"]*)""#).unwrap(),
-        filename: Regex::new(r#"(?i)\bfilename="([^"]*)""#).unwrap(),
-        ctype: Regex::new(r"(?i)content-type:\s*([^\r\n]+)").unwrap(),
-    })
-}
-
-/// The longest boundary accepted. RFC 2046 allows 70 characters; each search of the body costs
-/// its length times the boundary's, so the header that names it cannot be any length.
-const MAX_BOUNDARY: usize = 200;
-
 /// A multipart/form-data body: text fields (first of a name wins, 64 KiB each) and files.
 pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
-    let r = res();
-    let m = r.boundary.captures(content_type)?;
-    let b = m.get(1).or(m.get(2))?.as_str().trim();
-    if b.len() > MAX_BOUNDARY {
+    let mut form = Form::new(content_type)?;
+    let mut events = vec![];
+    form.feed(body, &mut events).ok()?;
+    if !form.done() {
         return None;
     }
-    let boundary = format!("--{b}").into_bytes();
-    let mut delim = b"\r\n".to_vec();
-    delim.extend_from_slice(&boundary);
     let mut out = Multipart { fields: vec![], files: vec![] };
-    let mut at = find(body, &boundary, 0)?;
-    for _ in 0..100 {
-        at += boundary.len();
-        let two = body.get(at..at + 2).unwrap_or_default();
-        if two == b"--" {
-            return Some(out);
-        }
-        if two == b"\r\n" {
-            at += 2;
-        }
-        let head_end = find(body, b"\r\n\r\n", at)?;
-        let head = String::from_utf8_lossy(&body[at..head_end]).to_string();
-        let next = find(body, &delim, head_end + 4)?;
-        let data = &body[head_end + 4..next];
-        let disp = r.disp.captures(&head).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()).unwrap_or_default();
-        let name = r.name.captures(&disp).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-        let filename = r.filename.captures(&disp).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-        let ctype = r.ctype.captures(&head).and_then(|c| c.get(1)).map(|m| m.as_str().trim().to_string()).unwrap_or_else(|| "application/octet-stream".into());
-        if let Some(name) = name {
-            if let Some(filename) = filename {
-                let clean = filename.replace(['\\', '/'], "_");
-                out.files.push(Upload {
-                    field: name,
-                    filename: utf16_slice(&clean, 0, 255),
-                    content_type: if ctype.contains(['\r', '\n']) { "application/octet-stream".into() } else { ctype },
-                    size: data.len(),
-                    sha256: hex::encode(Sha256::digest(data)),
-                    bytes: Arc::new(data.to_vec()),
-                });
-            } else if !out.fields.iter().any(|(k, _)| *k == name) && data.len() <= 64 * 1024 {
-                out.fields.push((name, String::from_utf8_lossy(data).to_string()));
+    let mut bytes = vec![];
+    for e in events {
+        match e {
+            Event::Field { name, value: Some(value) } if !out.fields.iter().any(|(k, _)| *k == name) => out.fields.push((name, value)),
+            Event::Field { .. } => {}
+            Event::FileStart { field, filename, content_type } => {
+                out.files.push(Upload { field, filename, content_type, size: 0, sha256: String::new(), bytes: Default::default() });
+            }
+            Event::File(more) if bytes.is_empty() => bytes = more,
+            Event::File(more) => bytes.extend(more),
+            Event::FileEnd => {
+                let f = out.files.last_mut()?;
+                f.size = bytes.len();
+                f.sha256 = hex::encode(Sha256::digest(&bytes));
+                f.bytes = Arc::new(std::mem::take(&mut bytes));
             }
         }
-        at = next + 2;
     }
-    None
+    Some(out)
 }
 
 #[cfg(test)]
@@ -258,7 +208,7 @@ mod tests {
             let b = "b".repeat(n);
             parse_multipart(format!("--{b}--\r\n").as_bytes(), &format!("multipart/form-data; boundary={b}")).is_some()
         };
-        assert!(long(MAX_BOUNDARY) && !long(MAX_BOUNDARY + 1));
+        assert!(long(200) && !long(201));
     }
 
     #[test]
