@@ -5,7 +5,7 @@
 # The same as scripts/fetch-shadow.sh (read it for the details): CI publishes shadow for each
 # rust/ tree as the GitHub release shadow-<first 16 hex digits of git rev-parse <commit>:rust>.
 # A binary is used only if it checks out against main's own CI run: uploaded by
-# github-actions[bot], labelled with a run that was a push to main of ci.yml, whose successful
+# github-actions[bot], labelled with a run that was main's own run of ci.yml, whose successful
 # "Build x86_64-pc-windows-msvc" job printed this rust/ tree and the binary's SHA-256 in its log.
 # It is kept in $env:SHADOW_BIN_CACHE, else %LOCALAPPDATA%\shadowlang\bin\<key>\shadow.exe.
 # Needs git and an authenticated gh. Exits 1 when there is no good build for the commit.
@@ -49,11 +49,11 @@ try {
   if ("$($a.label)" -notmatch '^run (\d+)$') { Say "refusing $tag/${asset}: its label names no CI run"; exit 1 }
   $run = $Matches[1]
 
-  # The run must be main's CI: a push to main running .github/workflows/ci.yml in this repository.
+  # The run must be main's CI: .github/workflows/ci.yml on main (push, schedule or workflow_dispatch).
   $r = GhJson "repos/$Repo/actions/runs/$run"
   if (-not $r) { Say "can't read CI run $run"; exit 1 }
-  if ($r.event -ne "push" -or $r.head_branch -ne "main" -or $r.path -ne ".github/workflows/ci.yml" -or $r.repository.full_name -ne $Repo) {
-    Say "refusing $tag/${asset}: run $run is not a push to main"; exit 1
+  if (@("push", "schedule", "workflow_dispatch") -notcontains $r.event -or $r.head_branch -ne "main" -or $r.path -ne ".github/workflows/ci.yml" -or $r.repository.full_name -ne $Repo) {
+    Say "refusing $tag/${asset}: run $run is not main's own CI"; exit 1
   }
 
   # Copy gh's stdout as bytes: a PowerShell 5 pipe or redirect would re-encode it as text.

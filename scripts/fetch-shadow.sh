@@ -13,11 +13,11 @@
 # branch, uses the same binary. Pull requests never publish.
 #
 # Before a binary is used it must check out against main's own CI run, which anyone with a write
-# token could not fake: the asset was uploaded by github-actions[bot], its label names a run that
-# was a push to main of ci.yml, and that run's successful "Build <target>" job printed, in the log
-# GitHub keeps for it, this exact rust/ tree and the binary's SHA-256. So a release made by hand,
-# or by a branch's edited copy of the workflow, is refused, and so is a real build of another
-# rust/ tree. (Whoever can push to main can still publish anything.)
+# token could not fake: the asset was uploaded by github-actions[bot], its label names main's own
+# run of ci.yml (never a pull request's), and that run's successful "Build <target>" job printed,
+# in the log GitHub keeps for it, this exact rust/ tree and the binary's SHA-256. So a release
+# made by hand, or by a branch's edited copy of the workflow, is refused, and so is a real build
+# of another rust/ tree. (Whoever can push to main can still publish anything.)
 #
 # The binary is kept in a cache folder shared by every checkout and worktree:
 #   $SHADOW_BIN_CACHE, else %LOCALAPPDATA%\shadowlang\bin on Windows, else ~/.cache/shadowlang/bin
@@ -94,13 +94,15 @@ fi
 run="${label#run }"
 [[ "$run" =~ ^[0-9]+$ ]] || { say "refusing $tag/$asset: its label names no CI run ($label)"; exit 1; }
 
-# The run must be main's CI: a push to main running .github/workflows/ci.yml in this repository.
+# The run must be main's CI: .github/workflows/ci.yml in this repository, run on main by a push,
+# the hourly catch-up (schedule) or by hand (workflow_dispatch). Never a pull request's run.
 # shellcheck disable=SC2016
 where="$(gh api "repos/$REPO/actions/runs/$run" -q '"\(.event) \(.head_branch) \(.path) \(.repository.full_name)"' 2>"$tmp/err")" \
   || { say "can't read CI run $run ($(err))"; exit 1; }
-if [ "$where" != "push main .github/workflows/ci.yml $REPO" ]; then
-  say "refusing $tag/$asset: run $run is not a push to main ($where)"; exit 1
-fi
+case "$where" in
+  "push main .github/workflows/ci.yml $REPO"|"schedule main .github/workflows/ci.yml $REPO"|"workflow_dispatch main .github/workflows/ci.yml $REPO") ;;
+  *) say "refusing $tag/$asset: run $run is not main's own CI ($where)"; exit 1 ;;
+esac
 
 gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$tmp/$asset" 2>"$tmp/err" \
   || { say "downloading $asset failed: $(err)"; exit 1; }

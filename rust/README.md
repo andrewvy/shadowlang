@@ -92,7 +92,7 @@ a cache shared by every checkout and worktree (`$SHADOW_BIN_CACHE`, else
 when CI has not built that `rust/` folder: Rust that is not on main yet, or a main
 commit whose CI run has not finished. A binary is used only if it checks out against
 main's own CI run, which a write token can't fake: it was uploaded by
-`github-actions[bot]`, its label names a run that was a push to main of `ci.yml`, and
+`github-actions[bot]`, its label names main's own run of `ci.yml` (a push, the hourly catch-up or a manual run on main), and
 that run's successful `Build <target>` job printed this `rust/` tree and the binary's
 SHA-256 in the log GitHub keeps for it (`shadow-build tree=... file=... sha256=...`).
 So a release made by hand or by a branch's edited workflow is refused, and so is a
