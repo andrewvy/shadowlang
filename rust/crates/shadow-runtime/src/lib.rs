@@ -25,6 +25,7 @@ mod ordered;
 pub mod plan;
 pub mod platform;
 pub mod profile;
+mod regions;
 pub mod resources;
 pub mod router;
 pub mod schedule;

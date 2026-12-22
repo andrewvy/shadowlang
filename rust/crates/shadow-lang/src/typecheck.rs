@@ -9,11 +9,12 @@
 //! checker only borrows the tree, so addresses are stable until it returns.
 
 use crate::core::{
-    builtin, builtin_typedef, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children, parse_local_eff,
-    subst_params, tables, wrappable_ops,
+    builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children,
+    parse_local_eff, subst_params, tables, wrappable_ops,
 };
 use crate::labels::{LabelContext, check_labels};
-use crate::resolve::{sort_effects, suggest};
+use crate::regions;
+use crate::resolve::{ONE_TYPE_EACH, sort_effects, suggest};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, HandleState, NodeSpan, Param, Pat, TermDef, Type, TypeDef};
@@ -224,6 +225,24 @@ struct Deferred {
     handled: Option<(String, Vec<Type>)>,
 }
 
+/// A function type whose effect sets are looked at once everything they hold is known.
+struct EffectSets {
+    t: Type,
+    /// The function of this type, for one that is used; None for a body in this definition.
+    used: Option<String>,
+    at: Option<Arc<NodeSpan>>,
+}
+
+/// A `catch`, or a `handle` of a local effect.
+struct Handles {
+    /// The effect it handles.
+    eff: String,
+    /// The type of what it is put around, as a function.
+    body: Type,
+    catch: bool,
+    at: Option<Arc<NodeSpan>>,
+}
+
 /// What an occurs check looks for.
 #[derive(Clone, Copy)]
 enum Sought<'a> {
@@ -273,6 +292,10 @@ pub struct Checker<'e> {
     deferred: Vec<Deferred>,
     /// The inclusions of a variable in `deferred`, so that each is there once.
     flows: HashSet<(String, Vec<String>)>,
+    /// The function types of the body whose effect sets may turn out to hold one effect twice.
+    sets: Vec<EffectSets>,
+    /// The handlers of local effects in the body, with what they are put around.
+    handlers: Vec<Handles>,
     clauses: Vec<ClauseCx>,
     current: Option<(Type, Type, Expectation)>,
     /// The type inferred for each expression, for the label check that runs after.
@@ -348,6 +371,8 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     c.check_paths(true).map_err(diag)?;
     c.check_html_holes().map_err(diag)?;
     c.solve_effects().map_err(diag)?;
+    c.name_each_once().map_err(diag)?;
+    c.reach_handlers().map_err(diag)?;
     let performed = c.expand_effects(lam_eff);
     // Tests run under the fake test handler set, so they may use any granted effect.
     // A local effect must be handled, in a test too.
@@ -408,6 +433,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
             parts,
         )));
     }
+    c.keep_apart(d).map_err(diag)?;
     let labels = {
         let types = &c.types;
         let subst_view = &c;
@@ -458,6 +484,8 @@ impl<'e> Checker<'e> {
             wants: HashMap::new(),
             deferred: vec![],
             flows: HashSet::new(),
+            sets: vec![],
+            handlers: vec![],
             clauses: vec![],
             current: None,
             types: HashMap::new(),
@@ -772,6 +800,8 @@ impl<'e> Checker<'e> {
         let mut waiting: HashMap<String, Vec<usize>> = HashMap::new();
         let mut due: BTreeSet<usize> = BTreeSet::new();
         let mut next = 0;
+        // Every inclusion starts with all its variable has.
+        self.grown.clear();
         loop {
             // Comparing the type arguments of two effects can defer more inclusions.
             for (i, d) in self.deferred.iter().enumerate().skip(passed.len()) {
@@ -816,6 +846,163 @@ impl<'e> Checker<'e> {
             Err(CErr::Effect(extra)) => Err(self.effect_mismatch(&d.found, &d.expected, &extra, &d.x)),
             r => r,
         }
+    }
+
+    /// Keep a function type for `name_each_once` if effects may still come together in its sets.
+    fn note_sets(&mut self, t: &Type, used: Option<&Expr>) {
+        let mut any = false;
+        each_set(t, &mut |set| any |= set.iter().any(|e| e.starts_with('?')) || set.iter().filter(|e| is_local_eff(e)).count() > 1);
+        if any {
+            let used = used.map(|e| self.callee_name(e));
+            self.sets.push(EffectSets { t: t.clone(), used, at: self.at.clone() });
+        }
+    }
+
+    /// An effect set names each local effect once (S0333), also where a body performs an effect
+    /// twice or a variable brings another in: a handler is found by its effect alone as the program
+    /// runs, so two types under one name would let it take a value for one of another type.
+    fn name_each_once(&mut self) -> CR<()> {
+        let mut sets = std::mem::take(&mut self.sets);
+        // A body can say where it performs each, so it goes first.
+        sets.sort_by_key(|s| s.used.is_some());
+        loop {
+            let known = (self.subst.len(), self.deferred.len());
+            for s in &sets {
+                let mut each: Vec<Vec<String>> = Vec::new();
+                each_set(&s.t, &mut |set| each.push(set.to_vec()));
+                for set in each {
+                    let local: Vec<String> = self.expand_effects(&set).into_iter().filter(|e| is_local_eff(e)).collect();
+                    for (i, e) in local.iter().enumerate() {
+                        if let Some(first) = local[..i].iter().find(|x| eff_head(x) == eff_head(e))
+                            && !self.same_effect(first, e)?
+                        {
+                            return Err(self.named_twice(s, first, e));
+                        }
+                    }
+                }
+            }
+            if (self.subst.len(), self.deferred.len()) == known && self.grown.is_empty() {
+                return Ok(());
+            }
+            // Agreeing on a type can bring more effects together.
+            self.solve_effects()?;
+        }
+    }
+
+    /// Whether two uses of one local effect can have the same type arguments; then they do.
+    fn same_effect(&mut self, a: &str, b: &str) -> CR<bool> {
+        let (x, y) = (parse_local_eff(a).1, parse_local_eff(b).1);
+        for (x, y) in x.iter().zip(&y) {
+            match self.unify(x, y, 0) {
+                Ok(()) => {}
+                Err(CErr::Mismatch | CErr::Effect(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(x.len() == y.len())
+    }
+
+    fn named_twice(&mut self, s: &EffectSets, a: &str, b: &str) -> CErr {
+        let origins = self.effect_origins();
+        let mut both = [a, b].map(|e| (origins.iter().find(|(x, _)| x == e).map(|(_, (span, _))| *span), tick(&self.show_effect(e))));
+        // The later one is marked.
+        let line = |at: Option<Span>| at.map(|s| (s.start.line, s.start.col));
+        if s.used.is_none() && line(both[1].0) < line(both[0].0) {
+            both.reverse();
+        }
+        let [(at_a, a), (at_b, b)] = both;
+        let mut parts = DiagParts { span: s.at.as_deref().map(span_of_node), ..Default::default() };
+        let mut notes = vec![ONE_TYPE_EACH.to_string()];
+        let help = match &s.used {
+            Some(name) => {
+                parts = parts.label(format!("{} is given both here", tick(name)));
+                notes.push(format!("here {} has type {}", tick(name), tick(&self.show(&s.t))));
+                format!("handle {b} before it gets here, as in `match catch(fn() => ...) {{ ... }}`, or use one type for both, such as a variant")
+            }
+            None => {
+                if let Some(span) = at_b {
+                    parts = parts.span(span).label(format!("this performs {b}"));
+                }
+                if let Some(span) = at_a {
+                    parts = parts.labels(vec![Label { span, message: format!("this performs {a}") }]);
+                }
+                "use one type for both, such as a variant with a constructor for each, or handle one of them before the other".into()
+            }
+        };
+        self.fail("S0333", format!("{a} and {b} in one effect set"), parts.notes(notes).help(vec![Help::msg(help)]), &[])
+    }
+
+    /// Refuse a handler that nothing can reach (S0334): what a function that was passed in performs
+    /// goes to its caller's handlers, unless its type names the effect.
+    fn reach_handlers(&mut self) -> CR<()> {
+        for h in std::mem::take(&mut self.handlers) {
+            let Type::Fn { eff, .. } = self.resolve(&h.body) else { continue };
+            let eff = self.expand_effects(&eff);
+            let Some(p) = eff.iter().find(|e| is_eff_param(e)) else { continue };
+            if eff.iter().any(|e| is_local_eff(e) && eff_head(e) == eff_head(&h.eff)) {
+                continue;
+            }
+            let (p, example) = (self.show_effect(p), self.show_effect(&h.eff));
+            let name = self.env.type_name(&parse_local_eff(&h.eff).0);
+            return Err(self.fail(
+                "S0334",
+                if h.catch { "this `catch` can never catch anything".to_string() } else { format!("this handler of {} can never run", tick(&name)) },
+                DiagParts { span: h.at.as_deref().map(span_of_node), ..Default::default() }
+                    .label(format!("nothing in here performs {} for it: `{{{p}}}` goes past", tick(&name)))
+                    .note(format!(
+                        "`{p}` stands for effects that {} doesn't know, so they are its caller's: they go to the handlers around the call of {}, not to the ones inside",
+                        tick(&self.def_name),
+                        tick(&self.def_name)
+                    ))
+                    .help(vec![Help::msg(format!(
+                        "to handle {} here, name it in the type of the function that performs it, as in `f: fn() -> Unit / {{{example}, {p}}}`",
+                        tick(&name)
+                    ))]),
+                &[],
+            ));
+        }
+        Ok(())
+    }
+
+    /// A definition whose own handlers must not see what the functions given to it perform can take
+    /// them only where the runtime can tell them apart (S0335; see `regions`).
+    fn keep_apart(&mut self, d: &TermDef) -> CR<()> {
+        let env = self.env;
+        let Some(edge) = regions::edge(d, &mut |e| env.term_sig(e).ok()) else { return Ok(()) };
+        let Type::Fn { params, ret, eff } = &d.sig else { return Ok(()) };
+        let own = Type::Fn { params: vec![], ret: Box::new(Type::Unit), eff: eff.clone() };
+        let spans = d.spans.as_deref();
+        let places = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p, spans.and_then(|s| s.params.as_ref()?.get(i).copied())))
+            .chain([(&**ret, spans.map(|s| s.ret)), (&own, spans.and_then(|s| s.eff))]);
+        for (t, span) in places {
+            let Some(found) = regions::unreachable(t, &|h| env.type_def(h)) else { continue };
+            let shown = match &found {
+                regions::Unreachable::Effect(e) => self.show_effect(e),
+                regions::Unreachable::Type(t) => self.show(t),
+            };
+            let name = tick(&self.def_name);
+            let mut notes = vec!["it works for functions in parameters and results, and inside lists, options, records and variants".to_string()];
+            if let Some(h) = &edge.handles {
+                let h = tick(&self.env.type_name(h));
+                notes.insert(
+                    0,
+                    format!("{name} handles {h} itself, and must leave it alone when a function given to it performs it without naming it in its type"),
+                );
+            }
+            return Err(self.fail(
+                "S0335",
+                format!("a function inside {} can't be kept apart from the handlers of {name}", tick(&shown)),
+                DiagParts { span, ..Default::default() }
+                    .label("this holds a function that may perform more than its type names")
+                    .notes(notes)
+                    .help(vec![Help::msg("pass the function as a parameter of its own, or name the effects it performs instead of an effect variable")]),
+                &[],
+            ));
+        }
+        Ok(())
     }
 
     fn fail(&self, id: &str, msg: impl Into<String>, parts: DiagParts, extra: &[(&str, Value)]) -> CErr {
@@ -1407,6 +1594,7 @@ impl<'e> Checker<'e> {
                     let via = self.callee_name(e);
                     self.want(e, items, via);
                 }
+                self.note_sets(&t, Some(e));
                 Ok(t)
             }
             ExprKind::Builtin { name, .. } => {
@@ -1420,6 +1608,7 @@ impl<'e> Checker<'e> {
                         bounds.iter().map(|(g, tr)| WantItem { trait_: tr.clone(), ty: self.param_var(&mut m, &format!("g:{g}")), given: None }).collect();
                     self.want(e, items, name.clone());
                 }
+                self.note_sets(&t, Some(e));
                 Ok(t)
             }
             ExprKind::Method { trait_, m: mname, .. } => {
@@ -1475,6 +1664,9 @@ impl<'e> Checker<'e> {
                     Ok(Type::Fn { params: ps.clone(), ret: Box::new(ret), eff })
                 })();
                 self.returns = saved_ret;
+                if let Ok(t) = &res {
+                    self.note_sets(t, None);
+                }
                 res
             }
             ExprKind::Try { e: inner } => {
@@ -1910,6 +2102,8 @@ impl<'e> Checker<'e> {
                     effs.extend(inner);
                 } else {
                     self.escape(&inner, (eff.clone(), args.clone()), effs)?;
+                    let body = Type::Fn { params: vec![], ret: Box::new(Type::Unit), eff: inner.into_iter().collect() };
+                    self.handlers.push(Handles { eff: local_eff(eff, Some(&args)), body, catch: false, at: self.at.clone() });
                 }
                 let result = match ret {
                     Some(r) => {
@@ -2101,6 +2295,10 @@ impl<'e> Checker<'e> {
         }
         if let ExprKind::Builtin { name: fname, .. } = &f.k {
             self.router_context(fname, &arg_types, params, ret, args)?;
+            if fname == "catch" {
+                let eff = local_eff("Fail", Some(&[Type::Text]));
+                self.handlers.push(Handles { eff, body: arg_types[0].clone(), catch: true, at: self.at.clone() });
+            }
         }
         if let ExprKind::Builtin { name: fname, .. } = &f.k {
             // A queued job is kept by its function's name: only a top-level definition will do.
@@ -3292,8 +3490,25 @@ impl<'e> Checker<'e> {
     }
 }
 
+/// Visit the effect set of every function type in `t`.
+fn each_set(t: &Type, f: &mut dyn FnMut(&[String])) {
+    match t {
+        Type::List { a } | Type::Option { a } => each_set(a, f),
+        Type::Named { args, .. } => args.iter().flatten().for_each(|a| each_set(a, f)),
+        Type::Fn { params, ret, eff } => {
+            f(eff);
+            for e in eff.iter().filter(|e| is_local_eff(e)) {
+                parse_local_eff(e).1.iter().for_each(|a| each_set(a, f));
+            }
+            params.iter().for_each(|p| each_set(p, f));
+            each_set(ret, f);
+        }
+        _ => {}
+    }
+}
+
 /// Replace `self` inside a type declaration's fields with the type itself.
-fn unself(t: &Type, h: &str) -> Type {
+pub(crate) fn unself(t: &Type, h: &str) -> Type {
     match t {
         Type::SelfRef { args } => match args {
             Some(a) if !a.is_empty() => Type::Named { h: h.into(), args: Some(a.iter().map(|x| unself(x, h)).collect()) },

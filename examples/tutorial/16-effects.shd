@@ -106,6 +106,22 @@ test retries {
   eventually() == Ok("ready after 3")
 }
 
+// retry catches what `f` fails with because f's type says Fail<Text>. This one has a failure of
+// its own to catch, and `f` is only `{e}`: what f fails with is for the caller, not for it.
+fn atLeastZero<e>(f: fn() -> Int / {e}): Int / {e} {
+  let checked = catch(fn() => {
+    let n = f();
+    if n < 0 { Fail.fail("negative") } else { n }
+  });
+  match checked { Ok(n) => n, Err(_) => 0 }
+}
+
+fn broken(): Int / {Fail<Text>} { Fail.fail("the disk is on fire") }
+
+test catchesOnlyItsOwn {
+  atLeastZero(fn() => 0 - 4) == 0 && catch(fn() => atLeastZero(broken)) == Err("the disk is on fire")
+}
+
 // ---------- Intermediate 5: dependency injection ----------
 
 type User = { id: Text, name: Text }

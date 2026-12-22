@@ -8,6 +8,7 @@
 //! written out (events, table rows, the corpus).
 
 use crate::items::Items;
+use crate::regions::Scoped;
 use base64::Engine;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, Type};
@@ -477,6 +478,8 @@ pub enum Value {
     Obj(Arc<Fields>),
     /// What `resume(v, s)` evaluates to inside a handler clause: never a value the program sees.
     Resume(Arc<ResumeVal>),
+    /// A function that a definition with handlers of its own was given, or gave out (regions.rs).
+    Scoped(Arc<Scoped>),
 }
 
 /// The constructor an environment secret's handle is made with: no program can write it.
@@ -580,7 +583,7 @@ pub fn recipe_json(v: &Value) -> Result<serde_json::Value, String> {
         Value::Bytes(b) => json!({ "$": "bytes", "sha256": shadow_core::asset::sha256_hex(b) }),
         Value::Json(j) => json!({ "$": "json", "v": (**j).clone() }),
         Value::Secret(_) => return Err("a recipe's input cannot hold a secret".into()),
-        Value::Clo(_) | Value::Fn(_) | Value::Builtin(_) | Value::Mk(_) | Value::Sd(_) | Value::Op(_) => {
+        Value::Clo(_) | Value::Fn(_) | Value::Builtin(_) | Value::Mk(_) | Value::Sd(_) | Value::Op(_) | Value::Scoped(_) => {
             return Err("a recipe's input cannot hold a function".into());
         }
         Value::Pixels(_) => return Err("a recipe's input cannot hold decoded pixels; pass the asset".into()),
@@ -676,7 +679,15 @@ impl Value {
     pub(crate) fn nests(&self) -> bool {
         matches!(
             self,
-            Value::List(_) | Value::Rec(_) | Value::Ctor(_) | Value::Obj(_) | Value::Clo(_) | Value::Secret(_) | Value::Derived(_) | Value::Resume(_)
+            Value::List(_)
+                | Value::Rec(_)
+                | Value::Ctor(_)
+                | Value::Obj(_)
+                | Value::Clo(_)
+                | Value::Secret(_)
+                | Value::Derived(_)
+                | Value::Resume(_)
+                | Value::Scoped(_)
         )
     }
 }
@@ -721,6 +732,11 @@ pub(crate) fn take_apart(mut todo: Vec<Value>) {
                 if let Some(mut x) = Arc::into_inner(x) {
                     todo.push(std::mem::take(&mut x.v));
                     todo.extend(x.s.take());
+                }
+            }
+            Value::Scoped(x) => {
+                if let Some(mut x) = Arc::into_inner(x) {
+                    todo.push(std::mem::take(&mut x.f));
                 }
             }
             _ => {}
@@ -799,6 +815,14 @@ impl Drop for DerivedVal {
     }
 }
 
+impl Drop for Scoped {
+    fn drop(&mut self) {
+        if self.f.nests() {
+            take_apart(vec![std::mem::take(&mut self.f)]);
+        }
+    }
+}
+
 impl Drop for ResumeVal {
     fn drop(&mut self) {
         if self.v.nests() || self.s.as_ref().is_some_and(Value::nests) {
@@ -812,6 +836,15 @@ impl Drop for ResumeVal {
 // ---------- constructors ----------
 
 impl Value {
+    /// The function itself, for one that crossed into a definition with handlers of its own or
+    /// out of it, and any other value as it is.
+    pub fn bare(&self) -> &Value {
+        let mut v = self;
+        while let Value::Scoped(s) = v {
+            v = &s.f;
+        }
+        v
+    }
     pub fn text(s: impl AsRef<str>) -> Value {
         Value::Text(Text::new(s.as_ref()))
     }
@@ -964,6 +997,7 @@ fn to_json_at(v: &Value, depth: usize) -> serde_json::Value {
         Value::Rec(f) => tagged("rec", vec![("f", fields(&f.to_fields()))]),
         Value::Ctor(c) => tagged("ctor", vec![("c", J::String(c.c.to_string())), ("a", list(&c.a))]),
         Value::Clo(_) => tagged("clo", vec![]),
+        Value::Scoped(_) => to_json_at(v.bare(), depth),
         Value::Fn(f) => {
             let mut rest = vec![("h", J::String(f.h.clone()))];
             if let Some(d) = &f.dicts {
@@ -1367,6 +1401,7 @@ impl<'a> Equality<'a, '_> {
                 (None, None) => self.pair(&x.v, &y.v, json, d)?,
                 _ => false,
             },
+            (V::Scoped(_), _) | (_, V::Scoped(_)) => self.pair(a.bare(), b.bare(), json, d)?,
             _ => false,
         })
     }
@@ -1503,6 +1538,7 @@ fn show_flat(v: &Value) -> String {
         Value::Builtin(b) => format!("<builtin {}>", b.name),
         Value::Mk(c) => format!("<constructor {c}>"),
         Value::Clo(_) => "<closure>".into(),
+        Value::Scoped(_) => show_flat(v.bare()),
         Value::Sd(s) => format!("<{}.{}>", s.trait_, s.m),
         Value::Secret(_) => "<secret>".into(),
         Value::Origin(o) => format!("Origin({})", o.url),

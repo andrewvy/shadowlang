@@ -8,6 +8,7 @@ mod fields;
 mod live_js;
 mod net;
 mod postgres;
+mod regions;
 mod resources;
 mod runtime;
 mod streams;

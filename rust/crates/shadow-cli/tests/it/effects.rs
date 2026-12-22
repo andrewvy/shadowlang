@@ -48,6 +48,7 @@ fn the_effects_tutorial_passes_its_tests() {
         "failing",
         "idsCount",
         "retries",
+        "catchesOnlyItsOwn",
         "renameWithFake",
         "renameWithTable",
         "signUpSendsOneWelcome",

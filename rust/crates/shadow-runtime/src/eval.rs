@@ -16,11 +16,13 @@
 //! set a deadline, so what they compute does not depend on how fast the machine is.
 
 use crate::builtins;
+use crate::regions::{HNode, Handlers, Mark};
 use crate::value::*;
-use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
 use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, subst_params};
+use shadow_lang::regions::Edge;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -183,7 +185,7 @@ pub(crate) struct Frame {
 }
 
 /// An installed handler of a local effect.
-struct Handler {
+pub(crate) struct Handler {
     eff: String,
     id: u64,
     /// The `handle` expression, for its clauses.
@@ -198,12 +200,6 @@ struct Handler {
     /// run once the handled body is done, each given what the one after it ended with.
     afters: RefCell<Vec<(ExprRef, Env)>>,
 }
-
-pub(crate) struct HNode {
-    h: Rc<Handler>,
-    next: Handlers,
-}
-pub(crate) type Handlers = Option<Rc<HNode>>;
 
 /// What a `Task` branch is waiting on while it is suspended (see task.rs): whether it may be
 /// dropped there when it is stopped.
@@ -261,10 +257,11 @@ pub(crate) struct Own {
     effects: u32,
 }
 
-/// What calling a definition runs: its code (with its cycle's hash), or a jet.
+/// What calling a definition runs: its code (with its cycle's hash, and its edge if it has one),
+/// or a jet.
 #[derive(Clone)]
 enum Called {
-    Code(Arc<Def>, Str),
+    Code(Arc<Def>, Str, Option<Arc<Edge>>),
     Jet(crate::jets::Jet),
 }
 
@@ -790,6 +787,7 @@ impl Runtime {
             Value::Mk(c) => Ok(Value::Ctor(Arc::new(CtorVal { c: c.clone(), a: args }))),
             Value::Op(o) => self.perform_local(&o.eff, &o.op, args),
             Value::Sd(s) => self.structural(s, &args),
+            Value::Scoped(s) => self.call_scoped(s, args),
             _ => fail("runtime", format!("cannot call {}", stringify(&to_json(f)))),
         }
     }
@@ -812,15 +810,16 @@ impl Runtime {
             Some(i) => Arc::from(&h[..i]),
             None => Arc::from(h),
         };
-        let c = Called::Code(d, comp);
+        let edge = d.as_term().and_then(|t| crate::regions::edge_of(self, h, t));
+        let c = Called::Code(d, comp, edge);
         self.def_cache.borrow_mut().insert(h.to_string(), c.clone());
         Ok(c)
     }
 
     /// Call the definition `h` with these dictionaries for its bounds.
     fn apply_def(&self, h: &str, dicts: Option<&[Value]>, args: Vec<Value>) -> R<Value> {
-        let (d, comp) = match self.def_of(h)? {
-            Called::Code(d, comp) => (d, comp),
+        let (d, comp, edge) = match self.def_of(h)? {
+            Called::Code(d, comp, edge) => (d, comp, edge),
             Called::Jet(j) => return j(self, &args, dicts.unwrap_or_default()),
         };
         let Some(t) = d.as_term() else {
@@ -830,10 +829,23 @@ impl Runtime {
             Some(ds) if !ds.is_empty() => ds.into(),
             _ => self.no_dicts.clone(),
         };
+        if let Some(edge) = edge {
+            // Its functions belong to one call of it, so it is never a constant.
+            if self.stays(&edge, &args)? {
+                return self.run_def(h, &d, t, comp, dicts, args, false);
+            }
+            return self.in_region(&edge, args, |args| self.run_def(h, &d, t, comp, dicts, args, false));
+        }
         // A test is never a constant: it may use effects its type doesn't name.
         let constant = args.is_empty() && dicts.is_empty() && matches!(*d, Def::Fn(_)) && is_constant(&t.sig);
+        self.run_def(h, &d, t, comp, dicts, args, constant)
+    }
+
+    /// Run the code of definition `h`, compiled if this run uses compiled code.
+    #[allow(clippy::too_many_arguments)]
+    fn run_def(&self, h: &str, d: &Arc<Def>, t: &TermDef, comp: Str, dicts: Arc<[Value]>, args: Vec<Value>, constant: bool) -> R<Value> {
         if self.vm
-            && let Some(code) = crate::compile::code_for(h, &d)
+            && let Some(code) = crate::compile::code_for(h, d)
             && code.nparams as usize == args.len()
         {
             if constant {
@@ -1657,26 +1669,41 @@ impl Runtime {
         id
     }
 
-    /// Run an operation of a local effect with the innermost handler for it.
-    fn perform_local(&self, eff: &str, op: &str, args: Vec<Value>) -> R<Value> {
-        let mut n = self.handlers.borrow().clone();
-        // Past the handlers a `Task` branch started with: the handler is outside the branch.
-        let mut outside = false;
+    pub(crate) fn handlers(&self) -> Handlers {
+        self.handlers.borrow().clone()
+    }
+
+    pub(crate) fn set_handlers(&self, h: Handlers) {
+        *self.handlers.borrow_mut() = h;
+    }
+
+    /// The handler for a local effect performed now, and where it is: the innermost one, past
+    /// those that a function given to a region doesn't see (regions.rs). Whether it is past the
+    /// handlers a `Task` branch started with too (outside the branch).
+    fn handler_for(&self, eff: &str) -> Option<(Rc<HNode>, bool)> {
         let boundary = if self.in_branch.get() { self.boundary.borrow().clone() } else { None };
-        while let Some(node) = &n {
-            if let Some(b) = &boundary
-                && Rc::ptr_eq(b, node)
-            {
-                outside = true;
-            }
-            if node.h.eff == eff {
-                break;
+        let mut outside = false;
+        // Where a region was entered, while going past its handlers.
+        let mut past: Option<Rc<HNode>> = None;
+        let mut n = self.handlers();
+        while let Some(node) = n {
+            outside = outside || boundary.as_ref().is_some_and(|b| Rc::ptr_eq(b, &node));
+            match (&node.what, &past) {
+                (Mark::Handler(h), None) if h.eff == eff => return Some((node.clone(), outside)),
+                (Mark::Leave { entry, by }, None) if !by.names(eff) => past = Some(entry.clone()),
+                (Mark::Enter(_), Some(p)) if Rc::ptr_eq(p, &node) => past = None,
+                _ => {}
             }
             n = node.next.clone();
         }
-        if outside
-            && let Some(node) = &n
-            && !node.h.native
+        None
+    }
+
+    /// Run an operation of a local effect with the handler for it.
+    fn perform_local(&self, eff: &str, op: &str, args: Vec<Value>) -> R<Value> {
+        let found = self.handler_for(eff);
+        if let Some((node, true)) = &found
+            && !node.handler().is_some_and(|h| h.native)
         {
             let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
             return Err(Ctl::Err(rt_error_with(
@@ -1687,7 +1714,7 @@ impl Runtime {
                 &[("effect", &name), ("op", op)],
             )));
         }
-        let Some(node) = n else {
+        let Some((node, _)) = found else {
             let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
             let shown = args.iter().map(show_value).collect::<Vec<_>>().join(", ");
             return Err(Ctl::Err(rt_error_with(
@@ -1718,9 +1745,11 @@ impl Runtime {
             {
                 outside = true;
             }
-            if !node.h.native
-                && node.h.eff == eff
-                && let Some(href) = &node.h.handle
+            // Marks don't count here: a handler around a granted effect sees all its body performs.
+            if let Some(h) = node.handler()
+                && !h.native
+                && h.eff == eff
+                && let Some(href) = &h.handle
                 && let ExprKind::Handle { ops, .. } = &href.get().k
                 && ops.iter().any(|c| c.op == short)
             {
@@ -1748,10 +1777,10 @@ impl Runtime {
 
     /// Run handler `node`'s clause for `op`, where its `handle` is.
     fn run_at(&self, node: Rc<HNode>, op: &str, args: Vec<Value>) -> R<Value> {
-        let h = node.h.clone();
+        let Some(h) = node.handler() else { return fail("runtime", "not a handler") };
         // The clause runs where the `handle` is: its own effects go to the handlers around it.
         let prev = self.handlers.replace(node.next.clone());
-        let r = self.run_clause(&h, op, args);
+        let r = self.run_clause(h, op, args);
         *self.handlers.borrow_mut() = prev;
         let r = r?;
         if let Value::Resume(rv) = r {
@@ -1868,7 +1897,7 @@ impl Runtime {
     /// Run `body` with `h` installed; an abort from one of its clauses ends here with its value.
     fn with_handler(&self, h: &Rc<Handler>, body: impl FnOnce() -> R<Value>) -> R<(bool, Value)> {
         let prev = self.handlers.borrow().clone();
-        *self.handlers.borrow_mut() = Some(Rc::new(HNode { h: h.clone(), next: prev.clone() }));
+        *self.handlers.borrow_mut() = HNode::push(Mark::Handler(h.clone()), &prev);
         let r = body();
         *self.handlers.borrow_mut() = prev;
         match r {
