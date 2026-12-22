@@ -533,3 +533,33 @@ async fn a_large_number_that_an_older_build_stored_prints_as_it_runs() {
     store.put_if_absent(&format!("defs/{key}"), &old).await.unwrap();
     assert_eq!(cb.view(&NsMap::from([("big".to_string(), key)]), "big").await.unwrap(), now);
 }
+
+#[tokio::test]
+async fn an_impl_for_a_function_type_is_for_that_one_alone() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Both<a, b> = { x: a, f: b }
+
+trait Run<a> { fn run(x: a): Int }
+
+impl Run<Option<fn(Int) -> Int / {Log}>> { fn run(x: Option<fn(Int) -> Int / {Log}>): Int { match x { Some(_) => 1, None => 0 } } }
+
+impl<a> Run<Both<a, fn(a) -> a>> { fn run(x: Both<a, fn(a) -> a>): Int { let _y = x.f(x.x); 2 } }
+
+fn logged(n: Int): Int / {Log} { Log.info("hi"); n }
+
+fn one(): Int { Run.run(Some(logged)) + Run.run(Both { x: 1, f: fn(n: Int) => n + 1 }) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (value, ty) in [
+        ("Some(fn(t: Text) => { Log.info(t); 1 })", "Option<fn(Text) -> Int / {Log}>"),
+        ("Some(fn(n: Int) => { Log.info(\"hi\"); \"a\" })", "Option<fn(Int) -> Text / {Log}>"),
+        ("Some(fn(n: Int, m: Int) => logged(n + m))", "Option<fn(Int, Int) -> Int / {Log}>"),
+        ("Some(fn(n: Int) => { Db.put(\"a\", \"b\"); logged(n) })", "Option<fn(Int) -> Int / {Db, Log}>"),
+        ("Some(fn(n: Int) => n)", "Option<fn(Int) -> Int>"),
+        ("Both { x: 1, f: fn(t: Text) => t }", "Both<Int, fn(Text) -> Text>"),
+    ] {
+        let e = edit_err(&mut cb, &format!("fn two(): Int {{ Run.run({value}) }}")).await;
+        assert!(e.contains(&format!("no impl of `Run` for `{ty}`")), "{e}");
+    }
+}
