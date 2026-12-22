@@ -13,6 +13,8 @@ use shadow_core::{canonical, hash_of};
 pub const NS_RECORD: &str = "shadowlang-env";
 
 pub type Entries = IndexMap<String, String>;
+/// Entry points that differ between two versions, with what they ran in the earlier one.
+pub type EntryChanges = IndexMap<String, Option<String>>;
 /// Route key to its settings (`{"POST /import": {"body": 8388608}}`).
 pub type RouteSettingsMap = IndexMap<String, shadow_runtime::router::RouteSettings>;
 
@@ -209,6 +211,12 @@ fn request_value(env: &str, prev: &str, ns: Option<&str>, entries: &Entries, con
     v
 }
 
+/// The entry points that differ in `new`, with what they run in `old` (None: nothing).
+pub fn entry_changes(old: &Entries, new: &Entries) -> EntryChanges {
+    let gone = old.iter().filter(|(k, h)| new.get(*k) != Some(h)).map(|(k, h)| (k.clone(), Some(h.clone())));
+    gone.chain(new.keys().filter(|k| !old.contains_key(*k)).map(|k| (k.clone(), None))).collect()
+}
+
 pub fn request_id_of(env: &str, prev: &str, ns: Option<&str>, entries: &Entries, config: &EnvConfig) -> String {
     let h = hash_of(&request_value(env, prev, ns, entries, config));
     format!("req_{}", &h[4..20])
@@ -382,6 +390,13 @@ pub struct PendingRequest {
     pub config: EnvConfig,
     /// Hash of the evidence core computed when the request was made.
     pub evidence: String,
+    /// That evidence whole, at `evidence/<hash>`. Once its environment moved on, it can't be worked
+    /// out again what the request would do, or did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+    /// What ran before behind each entry point that it adds (null), changes or takes away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<EntryChanges>,
     pub initiator: String,
     pub initiator_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,6 +405,15 @@ pub struct PendingRequest {
     pub needs: Needs,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl PendingRequest {
+    /// The entry points its environment had when it was asked for. None: it doesn't say.
+    pub fn entries_before(&self) -> Option<Entries> {
+        let before = self.before.as_ref()?;
+        let same = self.entries.iter().filter(|(k, _)| !before.contains_key(*k)).map(|(k, h)| (k.clone(), h.clone()));
+        Some(same.chain(before.iter().filter_map(|(k, h)| Some((k.clone(), h.clone()?)))).collect())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -314,8 +314,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The macOS check only runs when a Mac binary was just built (macOS minutes count 10x).
-        os: ${{ fromJSON(contains(needs.plan.outputs.matrix, 'apple-darwin') && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+        # The macOS check only runs when a Mac binary was just built. It runs on an Intel Mac, like
+        # the build: GitHub's arm64 Mac runners are often unavailable for hours and it drops jobs
+        # queued for one, which failed main's runs. So it checks the download and that the binary
+        # is arm64, but can't run it.
+        os: ${{ fromJSON(contains(needs.plan.outputs.matrix, 'apple-darwin') && '["ubuntu-latest","windows-latest","macos-15-intel"]' || '["ubuntu-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -334,6 +337,13 @@ jobs:
           if [ "${{ runner.os }}" = macOS ] && [ "$has_mac" != true ]; then
             echo "::warning::no Mac binary for this commit (its build was cancelled or replaced); skipping the macOS check"
             echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ runner.os }}" = macOS ] && [ "$(uname -m)" != arm64 ]; then
+            scripts/fetch-shadow.sh --target aarch64-apple-darwin --out "$RUNNER_TEMP/shadow"
+            file "$RUNNER_TEMP/shadow"
+            [ "$(lipo -archs "$RUNNER_TEMP/shadow")" = arm64 ]
+            echo "skip=true" >> "$GITHUB_OUTPUT"   # install.sh has no build for an Intel Mac
             exit 0
           fi
           scripts/fetch-shadow.sh

@@ -314,3 +314,41 @@ type Pick = All | One(User)
 fn row(u: User): Html<Pick> { Html.el("li", [Html.on("click", One(u))], [Html.text(u.name)]) }
 fn page(r: Request): Response { Live.app("all", fn() => All, fn(m: Pick, s: Pick) => s, fn(m: Pick) => row(User { id: 1, name: "a", email: "b", pin: "c" })) }
 fn app(): Router { Router.routes([Route.get("/me", page)]) }
+
+=== rows with labels
+type By = { mail: Text @Personal }
+type Note = { by: By, pin: Text @Secret, n: Int }
+table notes: Table<Text, Note>
+fn keep(k: Text, n: Note): Unit / {Db<notes>} { Table.put(notes, k, n) }
+fn go(u: User): Option<Note> / {Db<notes>} { keep(u.email, Note { by: By { mail: u.email }, pin: u.pin, n: Text.length(u.pin) }); Table.update(notes, u.email, fn(o: Option<Note>) => Option.map(o, fn(n: Note) => Note { n: n.n + 1, ..n })) }
+fn again(k: Text): Unit / {Db<notes>} { match Table.get(notes, k) { Some(n) => Table.put(notes, "copy", n), None => () } }
+
+=== personal data in a key, a text and an object
+fn go(u: User): Unit / {Db, Objects} { Db.put(u.email, u.email); Objects.putIfAbsent(u.email, u.email); () }
+
+=== rows of any type that hold personal data
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep<a: Encode>(x: a): Unit / {Db<notes>} { Table.put(notes, "a", Note { text: Json.encode(x) }) }
+fn go(p: Per): Unit / {Db<notes>} { keep(p) }
+
+=== sealed secret in a row
+type Note = { sealed: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>, Seal} { Table.put(notes, "a", Note { sealed: Seal.seal("pin", Secret.wrap(u.pin)) }) }
+
+=== row that says why
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>, Declassify} { Table.put(notes, "a", Note { text: asPublic(u.email, "the owner asked for it") }) }
+
+=== signal with a label
+type Told = { by: Text @Personal }
+signal told: Told
+fn go(u: User): Bool / {Workflows} { Workflows.signal("w1", told, Told { by: u.email }) }
+
+=== migration that adds a label
+type NoteV1 = { by: Text, pin: Text @Secret }
+type Note = { by: Text @Personal, pin: Text @Secret, n: Int }
+fn noteFromV1(n: NoteV1): Note { Note { by: n.by, pin: n.pin, n: 0 } }
+table notes: Table<Text, Note> { from NoteV1 up noteFromV1 }

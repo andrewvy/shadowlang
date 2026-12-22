@@ -24,9 +24,11 @@ use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
 use shadow_core::{StoredObject, check_object};
-use shadow_deploy::comments::{self, About};
+use shadow_deploy::comments::{self, About, Verdict};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
-use shadow_deploy::records::{Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, record_hash, record_hash_is, request_id_matches};
+use shadow_deploy::records::{
+    Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, entry_changes, record_hash, record_hash_is, request_id_matches,
+};
 use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, change_ids, parse_trust_key};
 use shadow_deploy::util::{count, now_ms};
@@ -489,8 +491,23 @@ impl GuardedStore {
         if t.is_some() {
             self.landed(key, &body);
             self.after_trust_entry(key, &body).await?;
+            if let (Some(env), Some(old)) = (key.strip_prefix("refs/env/"), &cur) {
+                self.after_env_record(env, &old.body, &body, r#as).await;
+            }
         }
         Ok(t)
+    }
+
+    /// The request whose approvals let a record in was carried out: that is noted beside it, since
+    /// nothing else tells once its environment moves on. The record is in, whether it can be or not.
+    async fn after_env_record(&self, env: &str, old: &str, new: &str, r#as: Option<&str>) {
+        let (Ok(old), Ok(new)) = (serde_json::from_str::<EnvRecord>(old), serde_json::from_str::<EnvRecord>(new)) else { return };
+        // Approvals that a record only keeps are for an earlier one.
+        let for_this = |a: &&Approval| a.field("prev").is_some_and(|p| record_hash_is(p, &old));
+        if let Some(id) = new.approvals.iter().flatten().find(for_this).and_then(|a| a.field("request")) {
+            let done = Comment { verdict: Some(Verdict::Done), ..Comment::by(&new.signer, r#as, "") };
+            let _ = comments::add(self, &About::promotion(env, id), done).await;
+        }
     }
 
     async fn trust(&self) -> R<Option<Arc<Trust>>> {
@@ -671,6 +688,13 @@ impl GuardedStore {
             let r: PendingRequest = serde_json::from_value(value).map_err(|_| guard(format!("{key}: request id does not match its contents")))?;
             if key != format!("pending/{}/{}", r.env, r.id) || !request_id_matches(&r.id, &r.env, &r.prev, r.ns.as_deref(), &r.entries, &r.config) {
                 return Err(guard(format!("{key}: request id does not match its contents")));
+            }
+            // What ran before it is what people read of it once its environment moved on.
+            let cur = self.inner.get(&format!("refs/env/{}", r.env)).await?.and_then(|o| serde_json::from_str::<EnvRecord>(&o.body).ok());
+            if let (Some(before), Some(cur)) = (&r.before, cur.filter(|c| record_hash_is(&r.prev, c)))
+                && *before != entry_changes(&cur.entries, &r.entries)
+            {
+                return Err(guard(format!("{key}: {} ran something else before it", r.env)));
             }
             return Ok(());
         }

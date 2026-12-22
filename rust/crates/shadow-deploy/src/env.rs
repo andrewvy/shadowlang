@@ -2348,6 +2348,7 @@ impl Environments {
         let core = evidence_core_hash(&evidence);
         let signer_key = self.keys.ensure(signer).await?;
         if self.pending(&env, &id).await?.is_none() {
+            self.put_evidence(&evidence_hash, &evidence).await?;
             let req = PendingRequest {
                 v: 1,
                 id: id.clone(),
@@ -2359,6 +2360,8 @@ impl Environments {
                 entries: next.entries.clone(),
                 config: next.config.clone(),
                 evidence: core.clone(),
+                kept: Some(evidence_hash.clone()),
+                before: Some(entry_changes(&cur.entries, &next.entries)),
                 initiator: signer.into(),
                 initiator_key: signer_key.key_id.clone(),
                 responsible: responsible.map(str::to_string),
@@ -2447,7 +2450,7 @@ impl Environments {
         for k in self.store().list(&prefix).await.map_err(store_err)? {
             let Ok(Some((r, _))) = get_json::<PendingRequest>(&self.cb, &k).await else { continue };
             let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
-            let rejected = said.get(&format!("{}/{}", r.env, r.id)).is_some_and(|(_, no)| no.is_some());
+            let rejected = said.get(&format!("{}/{}", r.env, r.id)).is_some_and(|s| s.rejected.is_some());
             // requests for an older state can never be used
             if !rejected && cur.is_some_and(|(c, _)| record_hash_is(&r.prev, &c)) {
                 out.push(r);
@@ -3004,7 +3007,8 @@ fn promoted_of(v: &Value) -> Result<Promoted> {
     Ok(Promoted { record, evidence, evidence_hash })
 }
 
-fn config_evidence(rec: &EnvRecord, config: &EnvConfig) -> Evidence {
+/// What it does to give an environment another configuration.
+pub fn config_evidence(rec: &EnvRecord, config: &EnvConfig) -> Evidence {
     let added = config.grants.iter().filter(|g| !grant_covers(&rec.config.grants, g)).cloned().collect();
     let removed = rec.config.grants.iter().filter(|g| !config.grants.contains(g)).cloned().collect();
     let mut e = Evidence::new(&rec.env, rec.ns.clone(), rec.ns.clone().unwrap_or_default(), "configure", Some(rec.entries.clone()));

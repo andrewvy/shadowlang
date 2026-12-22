@@ -322,7 +322,7 @@ pub async fn check_tables(
                 let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
                 let old_n = format!("{base}V1");
                 blocked.push(format!(
-                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1` (a new field that is an `Option` needs no migration)",
+                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1` (new fields that are an `Option` and other labels need no migration)",
                     show(s),
                     show(&tag),
                     short_hash(s),

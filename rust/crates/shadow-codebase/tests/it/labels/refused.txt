@@ -664,3 +664,101 @@ impl Encode<Mid> { fn encode(b: Mid): Json { Json.from([Json.encode(b.low), b.pi
 impl Encode<Outer> { fn encode(a: Outer): Json { let n = Text.length(Json.encode(a.mid)); Json.object(["n", "low"], [Json.from(n), Json.from(a.low)]) } }
 fn show(r: Request): Outer { let low = Low { n: 1, pin: "" }; Outer { mid: Mid { low: None, pin: "" }, low: low } }
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== row without the label: S0347 | `Table.put` would keep secret data without its label | this is secret, and `Note.text` has no label that says so | `text: Text @Secret`
+type Note = { id: Int, text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>} { Table.put(notes, "a", Note { id: 1, text: u.pin }) }
+
+=== row labelled too low: S0347 | this is secret, and `Note.to` has no label that says so | `to: Text @Secret`
+type Note = { to: Text @Personal }
+table notes: Table<Text, Note>
+fn go(u: User): Bool / {Db<notes>} { Table.insert(notes, "a", Note { to: u.pin }) }
+
+=== row that is a text: S0347 | `Table.insert` would keep personal data without its label | this is personal | put it in a field labelled `@Personal`
+table names: Table<Text, Text>
+fn go(u: User): Bool / {Db<names>} { Table.insert(names, "a", u.email) }
+
+=== row further in: S0347 | this is personal, and `By.mail` has no label that says so
+type By = { mail: Text }
+type Note = { by: List<By>, text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>} { let by = [By { mail: u.name }]; Table.put(notes, "a", Note { by: by, text: "" }); Table.put(notes, "a", Note { by: [By { mail: u.email }], text: "" }) }
+
+=== row of a variable: S0347 | `Table.put` would keep personal data without its label | label the field that it is in
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>} { let n = Note { text: u.email }; Table.put(notes, "a", n) }
+
+=== row swapped: S0347 | `Table.swap` would keep personal data without its label | `Note.text` has no label that says so
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Bool / {Db<notes>} { Table.swap(notes, "a", None, Some(Note { text: u.email })) }
+
+=== row updated: S0347 | `Table.update` would keep personal data without its label | `Note.text` has no label that says so
+type Note = { n: Int, text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Option<Note> / {Db<notes>} { Table.update(notes, "a", fn(o: Option<Note>) => Option.map(o, fn(n: Note) => Note { text: u.email, ..n })) }
+
+=== row with all of a value: S0347 | `Table.put` would keep secret data without its label | `Note.text` has no label that says so
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>} { Table.put(notes, "a", Note { text: Json.encode(u) }) }
+
+=== row by another: S0347 | personal data passed to `keep`, which keeps its parameter 1 in a table without its label
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep(t: Text): Unit / {Db<notes>} { Table.put(notes, "a", Note { text: t }) }
+fn go(u: User): Unit / {Db<notes>} { keep(u.email) }
+
+=== row by a function of any table: S0347 | personal data passed to `keep`, which keeps its parameter 2 in a table without its label | `Note.text` has no label that says so
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep<r>(t: Table<Text, r>, row: r): Unit / {Db} { Table.put(t, "a", row) }
+fn go(u: User): Unit / {Db} { keep(notes, Note { text: u.email }) }
+
+=== row with all of any value: S0347 | secret data passed to `keep`, which keeps all of a value that it gets in a table without its label
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep<a: Encode>(x: a): Unit / {Db<notes>} { Table.put(notes, "a", Note { text: Json.encode(x) }) }
+fn go(u: User): Unit / {Db<notes>} { keep(u) }
+
+=== row by one in map: S0347 | personal data passed to `keep`
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep(t: Text): Unit / {Db<notes>} { Table.put(notes, "a", Note { text: t }) }
+fn go(us: List<User>): Unit / {Db<notes>} { List.map(List.map(us, email), keep); () }
+
+=== secret as a key: S0347 | `Table.put` would keep secret data without its label | a key, a text or a file has no place for a label
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn go(u: User): Unit / {Db<notes>} { Table.put(notes, u.email, Note { text: "" }); Table.put(notes, u.pin, Note { text: "" }) }
+
+=== secret as a key by another: S0347 | secret data passed to `keep`, which keeps its parameter 1 where nothing has a label
+type Note = { text: Text }
+table notes: Table<Text, Note>
+fn keep(k: Text): Unit / {Db<notes>} { Table.put(notes, k, Note { text: "" }) }
+fn go(u: User): Unit / {Db<notes>} { keep(u.email); keep(u.pin) }
+
+=== secret in the key-value store: S0347 | `Db.put` would keep secret data without its label | seal it with `Seal.seal`
+fn go(u: User): Unit / {Db} { Db.put("a", u.pin) }
+
+=== secret in an object: S0347 | `Objects.putIfAbsent` would keep secret data without its label
+fn go(u: User): Bool / {Objects} { Objects.putIfAbsent("a", u.pin) }
+
+=== signal without the label: S0347 | `Workflows.signal` would keep personal data without its label | whoever waits for a signal sees the labels of the type that it carries
+signal told: Text
+fn go(u: User): Bool / {Workflows} { Workflows.signal("w1", told, u.email) }
+
+=== migration that drops a label: S0347 | table `notes`: the up migration gives back secret data without its label | label the field that it is in, in `Note`
+type NoteV1 = { pin: Text @Secret }
+type Note = { pin: Text }
+fn noteFromV1(n: NoteV1): Note @Secret { Note { pin: n.pin } }
+table notes: Table<Text, Note> { from NoteV1 up noteFromV1 }
+
+=== migration back that drops a label: S0347 | table `notes`: the down migration gives back personal data without its label
+type NoteV1 = { by: Text }
+type Note = { by: Text @Personal }
+fn noteFromV1(n: NoteV1): Note { Note { by: n.by } }
+fn noteToV1(n: Note): NoteV1 @Personal { NoteV1 { by: n.by } }
+table notes: Table<Text, Note> { from NoteV1 up noteFromV1 down noteToV1 }

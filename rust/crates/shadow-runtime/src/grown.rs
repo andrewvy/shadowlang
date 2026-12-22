@@ -1,4 +1,5 @@
-//! Rows whose type only got more optional fields move without a migration written for them.
+//! Rows whose type only got more optional fields, or other labels, move without a migration
+//! written for them.
 //!
 //! `type Task = { title: Text }` that becomes `type Task = { title: Text, due: Option<Text> }`
 //! has one way up, with `None` for `due`, and one way down, without it. So such a pair of shapes
@@ -9,6 +10,7 @@
 //!   +{"add":["due"]}                          up: due is None
 //!   -{"add":["due"]}                          down: no due
 //!   +{"in":{"lines":{"add":["note"]}}}        up: every row's lines get a note
+//!   +{}                                       up: only labels changed, so the rows stay as they are
 //!
 //! A type with a field less, a field of another type, or a new field that isn't optional has no
 //! such edges: what to do with those is the app's to say.
@@ -17,7 +19,7 @@ use crate::tables::{Edge, row_tag};
 use crate::value::{Str, Value};
 use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Type, TypeDef, plain_name};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The fields that a value's type got.
@@ -33,12 +35,18 @@ struct Grown {
 /// Finds a definition by its hash.
 pub type Find<'a> = &'a dyn Fn(&str) -> Option<Arc<Def>>;
 
-/// The edges between two shapes, if `to` is `from` with more optional fields. None if it isn't.
+/// The edges between two shapes, if `to` is `from` with more optional fields, whatever their
+/// labels. None if it isn't.
 pub fn grown_edges(find: Find, from: &Type, to: &Type) -> Option<[Edge; 2]> {
-    let grown = grow(find, from, to, 0)?;
+    let grown = Growing { find, pairs: HashMap::new() }.grow(from, to, 0)?;
     let how = serde_json::to_string(&grown).ok()?;
     let (from, to) = (row_tag(from), row_tag(to));
     Some([Edge { from: from.clone(), to: to.clone(), fn_: format!("+{how}") }, Edge { from: to, to: from, fn_: format!("-{how}") }])
+}
+
+/// Whether an edge of [`grown_edges`] leaves every row as it is.
+pub fn changes_nothing(f: &str) -> bool {
+    matches!(f, "+{}" | "-{}")
 }
 
 /// `v` moved along an edge of [`grown_edges`]. None if `f` is a function's hash.
@@ -54,46 +62,112 @@ pub fn along(f: &str, v: &Value) -> Option<Value> {
 /// Types nested deeper than this are left to the app.
 const DEPTH: usize = 32;
 
-fn grow(find: Find, from: &Type, to: &Type, depth: usize) -> Option<Grown> {
-    if from == to {
-        return Some(Grown::default());
+struct Growing<'a> {
+    find: Find<'a>,
+    /// What came out for two types, by their hashes.
+    pairs: HashMap<(String, String), Option<Grown>>,
+}
+
+impl Growing<'_> {
+    fn types(&self, a: &str, b: &str) -> Option<(Arc<Def>, Arc<Def>)> {
+        Some(((self.find)(a)?, (self.find)(b)?))
     }
-    match (from, to) {
-        (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => grow(find, a, b, depth),
-        (Type::Named { h, args }, Type::Named { h: h2, args: args2 }) if args == args2 && depth < DEPTH => {
-            let (was, now) = (find(h)?, find(h2)?);
-            let (Def::Type(was), Def::Type(now)) = (&*was, &*now) else { return None };
-            grow_record(find, was, now, depth)
+
+    fn grow(&mut self, from: &Type, to: &Type, depth: usize) -> Option<Grown> {
+        if self.alike(from, to, &mut HashSet::new()) {
+            return Some(Grown::default());
         }
-        _ => None,
+        match (from, to) {
+            (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => self.grow(a, b, depth),
+            (Type::Named { h, args }, Type::Named { h: h2, args: args2 }) if args == args2 && depth < DEPTH => {
+                let pair = (h.clone(), h2.clone());
+                if let Some(known) = self.pairs.get(&pair) {
+                    return known.clone();
+                }
+                let (was, now) = self.types(h, h2)?;
+                let grown = match (&*was, &*now) {
+                    (Def::Type(was), Def::Type(now)) => self.grow_record(was, now, depth),
+                    _ => None,
+                };
+                self.pairs.insert(pair, grown.clone());
+                grown
+            }
+            _ => None,
+        }
+    }
+
+    fn grow_record(&mut self, was: &TypeDef, now: &TypeDef, depth: usize) -> Option<Grown> {
+        if !same_name(was, now) || was.opaque.is_some() || now.opaque.is_some() {
+            return None;
+        }
+        let (old, new) = (was.record.as_ref()?, now.record.as_ref()?);
+        let mut out = Grown::default();
+        for (f, t) in old {
+            let (_, t2) = new.iter().find(|(f2, _)| f2 == f)?;
+            // A type inside itself is another type than before all the way down.
+            if names_itself(t) {
+                return None;
+            }
+            let g = self.grow(t, t2, depth + 1)?;
+            if g != Grown::default() {
+                out.within.insert(f.clone(), g);
+            }
+        }
+        for (f, t) in new.iter().filter(|(f, _)| !old.iter().any(|(f2, _)| f2 == f)) {
+            if !matches!(t, Type::Option { .. }) {
+                return None;
+            }
+            out.add.push(f.clone());
+        }
+        Some(out)
+    }
+
+    /// Whether two types have the same values: they, and the types in them, differ in nothing
+    /// but labels. `seen` has the types that are being compared, or are known to be.
+    fn alike(&self, a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => self.alike(a, b, seen),
+            (Type::Named { h, args }, Type::Named { h: h2, args: args2 }) => {
+                let (args, args2) = (args.as_deref().unwrap_or_default(), args2.as_deref().unwrap_or_default());
+                self.all_alike(args, args2, seen)
+                    && (h == h2
+                        || !seen.insert((h.clone(), h2.clone()))
+                        || self.types(h, h2).is_some_and(|(was, now)| match (&*was, &*now) {
+                            (Def::Type(was), Def::Type(now)) => self.alike_inside(was, now, seen),
+                            _ => false,
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    fn all_alike(&self, a: &[Type], b: &[Type], seen: &mut HashSet<(String, String)>) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.alike(a, b, seen))
+    }
+
+    fn alike_inside(&self, was: &TypeDef, now: &TypeDef, seen: &mut HashSet<(String, String)>) -> bool {
+        let fields = |a: &[(String, Type)], b: &[(String, Type)], seen: &mut _| {
+            a.len() == b.len() && a.iter().all(|(f, t)| b.iter().any(|(f2, t2)| f2 == f && self.alike(t, t2, seen)))
+        };
+        let variants = |a: &[(String, Vec<Type>)], b: &[(String, Vec<Type>)], seen: &mut _| {
+            a.len() == b.len() && a.iter().all(|(c, ts)| b.iter().any(|(c2, ts2)| c2 == c && self.all_alike(ts, ts2, seen)))
+        };
+        same_name(was, now)
+            && was.opaque.is_some() == now.opaque.is_some()
+            && match (&was.record, &now.record, &was.variants, &now.variants) {
+                (Some(a), Some(b), None, None) => fields(a, b, seen),
+                (None, None, Some(a), Some(b)) => variants(a, b, seen),
+                _ => false,
+            }
     }
 }
 
-fn grow_record(find: Find, was: &TypeDef, now: &TypeDef, depth: usize) -> Option<Grown> {
-    if plain_name(&was.name) != plain_name(&now.name) || was.params != now.params || was.opaque.is_some() || now.opaque.is_some() {
-        return None;
-    }
-    let (old, new) = (was.record.as_ref()?, now.record.as_ref()?);
-    let label = |t: &TypeDef, f: &str| t.labels.as_ref().and_then(|l| l.get(f)).copied();
-    let mut out = Grown::default();
-    for (f, t) in old {
-        let (_, t2) = new.iter().find(|(f2, _)| f2 == f)?;
-        // A type inside itself is another type than before all the way down.
-        if names_itself(t) || label(was, f) != label(now, f) {
-            return None;
-        }
-        let g = grow(find, t, t2, depth + 1)?;
-        if g != Grown::default() {
-            out.within.insert(f.clone(), g);
-        }
-    }
-    for (f, t) in new.iter().filter(|(f, _)| !old.iter().any(|(f2, _)| f2 == f)) {
-        if !matches!(t, Type::Option { .. }) {
-            return None;
-        }
-        out.add.push(f.clone());
-    }
-    Some(out)
+/// Whether this is one type that was edited.
+fn same_name(was: &TypeDef, now: &TypeDef) -> bool {
+    plain_name(&was.name) == plain_name(&now.name) && was.params == now.params
 }
 
 fn names_itself(t: &Type) -> bool {
@@ -128,7 +202,7 @@ fn convert(g: &Grown, up: bool, v: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use serde_json::json;
 
     fn named(h: &str) -> Type {
         Type::Named { h: h.into(), args: None }
@@ -148,7 +222,7 @@ mod tests {
     fn defs(types: &[Made]) -> HashMap<String, Arc<Def>> {
         let def = |name: &str, fields: &[(&str, Type)]| {
             let fields: Vec<_> = fields.iter().map(|(f, t)| (f.to_string(), t.clone())).collect();
-            Def::Type(serde_json::from_value(serde_json::json!({ "name": name, "record": fields })).unwrap())
+            Def::Type(serde_json::from_value(json!({ "name": name, "record": fields })).unwrap())
         };
         types.iter().map(|(h, name, fields)| (h.to_string(), Arc::new(def(name, fields)))).collect()
     }
@@ -177,6 +251,59 @@ mod tests {
         assert!(crate::value::value_equals(&new, &want));
         assert!(crate::value::value_equals(&along(&down.fn_, &new).unwrap(), &old));
         assert!(along("sh2_00", &old).is_none(), "a function's hash is not such an edge");
+    }
+
+    /// What the edges between the types `old` and `new` do, given what each hash is the type of.
+    fn moves(types: &[(&str, serde_json::Value)]) -> Option<[String; 2]> {
+        let def = |j: &serde_json::Value| Arc::new(Def::Type(serde_json::from_value(j.clone()).unwrap()));
+        let defs: HashMap<String, Arc<Def>> = types.iter().map(|(h, j)| (h.to_string(), def(j))).collect();
+        grown_edges(&|h| defs.get(h).cloned(), &named("old"), &named("new")).map(|es| es.map(|e| e.fn_))
+    }
+
+    #[test]
+    fn other_labels_leave_rows_as_they_are() {
+        let label = |f: &str, l: &str| json!({ f: l });
+        let note = json!({ "name": "Note", "record": [["text", Type::Text]] });
+        let secret = json!({ "name": "Note", "record": [["text", Type::Text]], "labels": label("text", "Secret") });
+        let stay = Some(["+{}".to_string(), "-{}".to_string()]);
+        assert_eq!(moves(&[("old", note.clone()), ("new", secret.clone())]), stay, "a label more");
+        assert_eq!(moves(&[("old", secret.clone()), ("new", note.clone())]), stay, "a label less");
+
+        // The rows of a type that holds one whose labels changed are the same rows too.
+        let of = |t: Type| json!({ "name": "Page", "record": [["notes", t]] });
+        let page = |h: &str| Type::Named { h: "listed".into(), args: Some(vec![named(h)]) };
+        let listed = json!({ "name": "Listed", "params": ["a"], "record": [["all", list(Type::Param { i: 0 })]] });
+        let either = |h: &str| json!({ "name": "Either", "variants": [["Empty", []], ["Full", [Type::Int, named(h)]]] });
+        for (what, t) in [("a field", (|a| a) as fn(Type) -> Type), ("a list", list), ("an option", option)] {
+            let types = [("old", of(t(named("n1")))), ("new", of(t(named("n2")))), ("n1", note.clone()), ("n2", secret.clone())];
+            assert_eq!(moves(&types), stay, "{what}");
+        }
+        let types = [("old", of(page("n1"))), ("new", of(page("n2"))), ("listed", listed), ("n1", note.clone()), ("n2", secret.clone())];
+        assert_eq!(moves(&types), stay, "a type's argument");
+        let types = [("old", of(named("e1"))), ("new", of(named("e2"))), ("e1", either("n1")), ("e2", either("n2")), ("n1", note), ("n2", secret)];
+        assert_eq!(moves(&types), stay, "a constructor's argument");
+
+        // Also those of types that no other change is seen in: opaque ones, and ones inside themselves.
+        let tree = |labels| json!({ "name": "Tree", "record": [["by", Type::Text], ["parts", list(Type::SelfRef { args: None })]], "labels": labels });
+        assert_eq!(moves(&[("old", tree(label("by", "Personal"))), ("new", tree(label("by", "Secret")))]), stay, "a type inside itself");
+        let token = |opaque: Option<&[&str]>, labels| json!({ "name": "Token", "record": [["raw", Type::Text]], "opaque": opaque, "labels": labels });
+        let (plain, hidden) = (serde_json::Value::Null, label("raw", "Secret"));
+        assert_eq!(moves(&[("old", token(Some(&[]), plain.clone())), ("new", token(Some(&["token.make"]), hidden.clone()))]), stay, "an opaque type");
+        assert_eq!(moves(&[("old", token(None, plain)), ("new", token(Some(&[]), hidden))]), None, "a type that became opaque");
+    }
+
+    #[test]
+    fn a_label_and_a_new_optional_field_come_together() {
+        let line = |labels, more: &[(&str, Type)]| {
+            let record: Vec<_> = [("sku", Type::Text)].iter().chain(more).cloned().collect();
+            json!({ "name": "Line", "record": record, "labels": labels })
+        };
+        let order = |h: &str| json!({ "name": "Order", "record": [["lines", list(named(h))], ["first", option(named(h))]] });
+        let size = [("size", option(Type::Int))];
+        let now = line(json!({ "sku": "Personal", "size": "Secret" }), &size);
+        let types = [("old", order("l1")), ("new", order("l2")), ("l1", line(serde_json::Value::Null, &[])), ("l2", now)];
+        let how = r#"{"in":{"first":{"add":["size"]},"lines":{"add":["size"]}}}"#;
+        assert_eq!(moves(&types), Some([format!("+{how}"), format!("-{how}")]));
     }
 
     #[test]
