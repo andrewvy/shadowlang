@@ -18,7 +18,8 @@
 //!
 //! `room` is how many names to send (200 when left out), `from` the first of them, and `brief=0`
 //! leaves out all but their names and kinds. `total` counts the names that were asked for. A
-//! function's `sig` is the head of its source, `(n: Int): Text`, and `module` is what a name is in.
+//! function's `sig` is the head of its source, `(n: Int): Text`, a type's what it holds, on one line
+//! (`{ name: Text, price: Int }`), and `module` is what a name is in.
 
 use super::{R, add_brief, add_readme, err, guides_of};
 use serde_json::{Value, json};
@@ -197,6 +198,10 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
             let mut r = serde_json::to_value(&row).unwrap_or_default();
             if let Some(head) = envs.cb.head(&naming, n.name, &row.hash) {
                 r["sig"] = json!(head.trim_start_matches("fn ").strip_prefix(n.name).unwrap_or(&head));
+            } else if n.kind == "type"
+                && let Some(holds) = envs.cb.print(&naming, n.name, &row.hash, &[]).as_deref().and_then(holds)
+            {
+                r["sig"] = json!(holds);
             }
             if !n.module.is_empty() {
                 r["module"] = json!(n.module);
@@ -209,6 +214,22 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
     }
     v["names"] = json!(rows);
     v
+}
+
+/// What a type holds, from its source: `{ name: Text, price: Int }`, `Sent(Draft) | Beat`. None for
+/// an opaque one, which is its module's own business, and for a trait or an effect.
+fn holds(source: &str) -> Option<String> {
+    const LONGEST: usize = 200;
+    if !source.starts_with("type ") && !source.starts_with("origin ") {
+        return None;
+    }
+    let (_, body) = source.split_once('=')?;
+    let line = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = line.strip_prefix("| ").unwrap_or(&line);
+    Some(match line.char_indices().nth(LONGEST) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line.to_string(),
+    })
 }
 
 /// The modules of the project, or of a library, for an answer about a part of it.

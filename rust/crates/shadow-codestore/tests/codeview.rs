@@ -457,6 +457,11 @@ async fn names_a_part_at_a_time() {
     assert_eq!(list(&v).1, 8);
     let refusal = v["names"].as_array().unwrap().iter().find(|n| n["name"] == "shop.Refusal").unwrap();
     assert_eq!((&refusal["kind"], &refusal["summary"]), (&Value::from("type"), &Value::from("Why a sale didn't happen.")));
+    // A type says what it holds, unless that is its module's own business.
+    let sig = |v: &Value, name: &str| v["names"].as_array().unwrap().iter().find(|n| n["name"] == name).unwrap()["sig"].as_str().map(str::to_string);
+    assert_eq!(sig(&v, "shop.Item").unwrap(), "{ name: Text, price: Int }");
+    assert_eq!(sig(&v, "shop.Refusal").unwrap(), "SoldOut | TooMany(Int)");
+    assert_eq!(sig(&ok(&w, &t, "/v1/code/tree?of=std").await, "std.Date").unwrap_or_default(), "");
 
     // No room for all of it: only what is in no module.
     let v = ok(&w, &t, "/v1/code/tree?room=7").await;
