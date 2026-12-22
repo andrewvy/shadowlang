@@ -373,3 +373,49 @@ async fn a_workbench_saves_an_impl_under_the_name_it_has() {
     let SaveResult::Conflict { conflicts, .. } = save_workbench(cb, &unmarked, &human).await.unwrap() else { panic!("no conflict") };
     assert_eq!(conflicts[0].name, "Big.Size");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workbench_saves_every_kind_of_definition() {
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    for (name, written, now) in [
+        ("shade", "fn shade(): Int { 1 }", "fn shade(): Int { 2 }"),
+        ("lib.shade", "pub fn lib.shade(): Int { 1 }", "pub fn lib.shade(): Int { 2 }"),
+        ("Shade", "type Shade = Dark | Light", "type Shade = | Dark | Light | Grey"),
+        ("Code", "opaque type Code = { digits: Text }", "opaque type Code = { digits: Text, length: Int }"),
+        ("adds", "test adds { 1 + 1 == 2 }", "test adds { 1 + 2 == 3 }"),
+        ("Shown", "trait Shown<a> { fn shown(x: a): Text }", "trait Shown<a> { fn shown(x: a, y: Bool): Text }"),
+        ("Mail", "effect Mail { fn mail(to: Text): Unit }", "effect Mail { fn mail(x: Text, y: Text): Unit }"),
+        ("todos", "table todos: Table<Text, Int>", "table todos: Table<Int, Int>"),
+        ("bank", "origin bank = \"https://bank.example.com\"", "origin bank = \"https://api.bank.example.com\""),
+        ("approved", "signal approved: Bool", "signal approved: Int"),
+    ] {
+        edit(cb, written, "human:morgan", "as it was").await;
+        let text = render_workbench(cb, "main", &[WorkbenchEntry::new(name)], None).await.unwrap();
+        assert_eq!(save_workbench(cb, &text, &human).await.unwrap().status(), "noop", "{text}");
+        let (header, _) = text.split_once(&format!("//@ {name} ")).unwrap();
+        let marker = text.lines().find(|l| l.starts_with("//@ ")).unwrap();
+        let saved = save_workbench(cb, &format!("{header}{marker}\n{now}\n"), &human).await.unwrap();
+        let SaveResult::Saved { result, .. } = &saved else { panic!("{now}: {}", saved.to_json()) };
+        assert_eq!(result.ops.iter().flat_map(|o| o.names()).collect::<Vec<_>>(), [name]);
+        let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+        let stored = shadow_tools::workbench::render_def(cb, &ns, name, &ns[name]);
+        let words = |t: &str| t.trim_start_matches("pub ").split_whitespace().collect::<String>();
+        assert_eq!(words(&stored).replace(",}", "}"), words(now));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workbench_says_what_it_cant_read() {
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    let text = "// Shadowlang workbench · branch main\n\ntabel todos: Table<Text, Int>\n";
+    let SaveResult::Draft { message, diags } = save_workbench(cb, text, &human).await.unwrap() else { panic!("it was passed over") };
+    assert!(message.starts_with("kept as a draft: line 3 does not parse yet"), "{message}");
+    assert_eq!((diags[0].line, diags[0].col), (2, Some(0)));
+    // A `use` line may be as long as it likes.
+    let text = "use notes.{\n  show,\n  get as one,\n}\n\nfn both(): Bool / {Db} {\n  show(\"a\") == \"\" && Option.isSome(one(\"b\"))\n}\n";
+    assert_eq!(save_workbench(cb, text, &human).await.unwrap().status(), "saved");
+}

@@ -222,7 +222,8 @@ pub async fn check_workbench(dry: &mut Codebase, text: &str, opts: &CheckOptions
             let _ = dry.preload([&m.hash]).await;
         }
     }
-    let planned = changed_chunks(dry, &ns, &doc, opts.opened);
+    let public = dry.doc_map(&doc.branch).await?.public.clone();
+    let planned = changed_chunks(dry, &ns, &doc, opts.opened, &public);
     for s in stale_chunks(dry, &doc.branch, &ns, &doc, &planned).await? {
         let submitted = planned.iter().any(|p| doc.chunks[p.chunk].line == s.line || doc.chunks[p.chunk].marker.as_ref().map(|m| m.line) == Some(s.line));
         let severity = if submitted || s.yours.is_none() { "error" } else { "warning" };

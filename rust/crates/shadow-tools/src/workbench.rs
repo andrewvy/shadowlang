@@ -32,9 +32,22 @@ fn marker_re() -> &'static Regex {
     re(&R, r"^//@\s+(\S+)\s+(sh[0-9]+_[0-9a-f]+(?:\.\d+)?)\s*$")
 }
 
+/// Whether a definition starts with this line. The words of the second group are names like any
+/// other elsewhere, so a name has to follow them.
 fn decl_start(l: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"^(fn|type|test|trait|impl)\b").is_match(l)
+    re(&R, r"^(?:pub\s+)?(?:(?:fn|type|test|trait|impl)\b|(?:opaque|table|effect|origin|asset|signal)\s+[A-Za-z])").is_match(l)
+}
+
+/// A header's `use` lines. One that opens a list goes on to the line that closes it.
+fn use_lines(header: &[String]) -> Vec<usize> {
+    let mut open = false;
+    let of_use = |(i, l): (usize, &String)| {
+        let its = open || l.starts_with("use ");
+        open = its && (open || l.contains('{')) && !l.contains('}');
+        its.then_some(i)
+    };
+    header.iter().enumerate().filter_map(of_use).collect()
 }
 
 /// A definition in a workbench.
@@ -79,20 +92,27 @@ fn trim_start_js(s: &str) -> &str {
     s.trim_start()
 }
 
-/// Split a workbench into one chunk per definition. A definition starts at a line beginning with fn, type or test.
+/// Split a workbench into one chunk per definition.
 pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
     static BRANCH: OnceLock<Regex> = OnceLock::new();
     static INTENT: OnceLock<Regex> = OnceLock::new();
     static NAME: OnceLock<Regex> = OnceLock::new();
     let branch_re = re(&BRANCH, r"^//\s*Shadowlang workbench\b.*\bbranch\s+(\S+)");
     let intent_re = re(&INTENT, r"^//\s*intent:\s*(.+)$");
-    let name_re = re(&NAME, r"^(?:fn|type|test|trait)\s+([A-Za-z][A-Za-z0-9_'.]*)");
+    let name_re = re(&NAME, r"^(?:pub\s+)?(?:opaque\s+)?(?:fn|type|test|trait|table|effect|origin|asset|signal)\s+([A-Za-z][A-Za-z0-9_'.]*)");
     let lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
     let mut branch = default_branch.to_string();
     let mut intent = None;
-    let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| decl_start(l)).map(|(i, _)| i).collect();
-    let header_end = starts.first().copied().unwrap_or(lines.len());
-    let use_lines: Vec<usize> = (0..header_end).filter(|&i| lines[i].starts_with("use ")).collect();
+    let mut starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| decl_start(l)).map(|(i, _)| i).collect();
+    let mut header_end = starts.first().copied().unwrap_or(lines.len());
+    let mut use_lines = use_lines(&lines[..header_end]);
+    // What else is above the first definition was meant to be one, so it gets its error.
+    let stray = |i: &usize| !use_lines.contains(i) && !matches!(lines[*i].trim(), l if l.is_empty() || l.starts_with("//"));
+    if let Some(i) = (0..header_end).find(stray) {
+        starts.insert(0, i);
+        header_end = i;
+        use_lines.retain(|u| *u < i);
+    }
     let header: String =
         lines[..header_end].iter().enumerate().map(|(i, l)| if use_lines.contains(&i) { l.as_str() } else { "" }).collect::<Vec<_>>().join("\n");
     let imports = shadow_lang::parse_program_imports(&header).map(|(_, i)| i).unwrap_or_default();
@@ -221,7 +241,7 @@ pub async fn render_with_docs(cb: &mut Codebase, ns: &NsMap, map: &shadow_codeba
 /// Token-level fingerprint: ignores whitespace, comments and formatting.
 pub fn fingerprint(text: &str) -> String {
     match lex(text) {
-        Ok(toks) => toks.iter().map(|t| format!("{:?}:{}", t.t, t.v)).collect::<Vec<_>>().join(" "),
+        Ok(toks) => toks.iter().map(|t| format!("{:?}:{}:{}", t.t, t.v, t.num)).collect::<Vec<_>>().join(" "),
         Err(_) => text.split_whitespace().collect::<Vec<_>>().join(" "),
     }
 }
@@ -306,13 +326,9 @@ pub struct Planned {
 /// tokens differ from the version they were read at. A definition counts as
 /// unchanged when it matches either the text an editor opened (`opened`, name
 /// -> text) or the read version rendered with today's names.
-pub fn changed_chunks(cb: &Codebase, ns: &NsMap, doc: &WorkbenchDoc, opened: Option<&HashMap<String, String>>) -> Vec<Planned> {
-    changed_chunks_with(cb, ns, doc, opened, &Default::default())
-}
-
-/// `changed_chunks`, knowing which names are exported (`pub`), so a chunk that only adds or
-/// drops `pub` counts as changed.
-pub fn changed_chunks_with(
+/// `public` has the names that are exported (`pub`), so a chunk that only adds or drops `pub`
+/// counts as changed.
+pub fn changed_chunks(
     cb: &Codebase,
     ns: &NsMap,
     doc: &WorkbenchDoc,
@@ -695,7 +711,7 @@ pub async fn save_workbench(cb: &mut Codebase, text: &str, opts: &SaveOptions) -
     }
     // Definitions whose code is the same but whose `///` docs or `pub` changed go too.
     let map = cb.doc_map(&doc.branch).await?;
-    let mut planned = changed_chunks_with(cb, &ns, &doc, opts.opened.as_ref(), &map.public);
+    let mut planned = changed_chunks(cb, &ns, &doc, opts.opened.as_ref(), &map.public);
     for (i, c) in doc.chunks.iter().enumerate() {
         if c.error.is_none() && !planned.iter().any(|p| p.chunk == i) && c.marker.is_some() && docs_changed(cb, &ns, &map, &doc, c).await? {
             planned.push(Planned { chunk: i, from: c.marker.as_ref().map(|m| m.name.clone()) });
