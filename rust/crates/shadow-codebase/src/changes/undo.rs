@@ -564,7 +564,7 @@ impl Codebase {
             let deps = self.info(h).map(|i| i.deps.clone()).unwrap_or_default();
             let mut called: HashSet<&str> = HashSet::new();
             for x in deps.into_iter().chain(self.members_used(h)) {
-                called.extend(naming.called(user, &x).into_iter().flatten().filter(|n| ns[*n] == x));
+                called.extend(naming.called(user, &x).into_iter().flatten().filter(|n| ns.get(*n) == Some(&x)));
             }
             called.into_iter().for_each(|n| out.entry(n).or_default().push(user));
         }

@@ -7,12 +7,12 @@
 //!
 //! Only what the names leave open is kept. A definition is taken to call a hash by the first
 //! name (in UTF-16 order) that holds it, and itself by its own name; what it was written with is
-//! kept where that is another one. A namespace whose names all hold different code keeps
-//! nothing, and is stored and hashed as it was before namespaces kept this.
+//! kept where that is another one. A namespace whose names all hold different code, and that has
+//! no to-dos, keeps nothing, and is stored and hashed as it was before namespaces kept this.
 //!
-//! A name that is kept and holds another hash by now marks code that was left on an older
-//! version (a to-do): it is shown as a hash, and never follows the other names that hold it.
-//! Where no name holds a hash there is nothing to choose, and nothing is kept.
+//! A name that is kept and holds another hash by now, or is gone, marks code that was left on an
+//! older version (a to-do): it is shown as a hash, and never follows another name that holds it
+//! or comes to hold it.
 //!
 //! A library's code is nobody's to edit here. What it calls things is not kept either: it is
 //! read with the library's own names, never with this codebase's.
@@ -266,29 +266,34 @@ impl<'a> Naming<'a> {
     }
 
     /// The name `of` calls `h` by, the `i`-th time it refers to it (from 0). None when it has
-    /// none: the name it was written with holds another version now, or no name holds the hash.
+    /// none: the name it was written with holds another version now or is gone, or no name holds
+    /// the hash.
     pub fn name(&self, of: &str, h: &str, i: usize) -> Option<&'a str> {
         let ns: &'a NsMap = self.ns;
         let name = match self.kept(of, h, i) {
-            Some(n) if ns.get(n).is_some_and(|now| now == h) => Some(n),
-            Some(n) if ns.contains_key(n) => None,
-            _ => self.assumed(of, h),
+            Some(n) => Some(n).filter(|n| ns.get(*n).is_some_and(|now| now == h)),
+            None => self.assumed(of, h),
         };
         name.map(|n| ns.shown(n))
     }
 
     /// What `of` calls `h`: as [`Naming::name`] for each entry, but with the name of an older
-    /// version where that is what is kept.
+    /// version, or one that is gone, where that is what is kept.
     pub(crate) fn called(&self, of: &str, h: &str) -> Vec<Option<&'a str>> {
         let ns: &'a NsMap = self.ns;
-        let one = |n: Option<&'a str>| match n {
-            Some(n) if ns.contains_key(n) => Some(n),
-            _ => self.assumed(of, h),
-        };
         match ns.written().get(of).and_then(|m| m.get(h)) {
-            Some(c) => c.names().iter().map(|n| one(Some(n))).collect(),
-            None => vec![one(None)],
+            Some(c) => c.names().iter().map(|n| Some(n.as_str())).collect(),
+            None => vec![self.assumed(of, h)],
         }
+    }
+
+    /// What `name`, which is gone and held `h`, is called now if it was a library's that is pinned
+    /// under another alias.
+    pub(crate) fn realiased(&self, name: &str, h: &str) -> Option<&'a str> {
+        let (_, export) = name.split_once('.')?;
+        let ns: &'a NsMap = self.ns;
+        let mut names = self.libs.iter().filter_map(|(alias, _)| ns.get_key_value(&format!("{alias}.{export}")));
+        names.find(|(_, now)| *now == h).map(|(n, _)| n.as_str())
     }
 
     /// The names `of` refers to `h` by now, each once (None: just the hash).
@@ -315,14 +320,13 @@ impl<'a> Naming<'a> {
     }
 
     /// What must be kept of what `of` calls things for it to read back from this namespace.
-    pub(crate) fn keep(&self, of: &str, uses: &Uses) -> IndexMap<String, Called> {
+    pub(crate) fn keep<'b>(&'b self, of: &str, uses: &'b Uses) -> IndexMap<String, Called> {
         let mut out = IndexMap::new();
         for (h, names) in uses {
-            let Some(assumed) = self.assumed(of, h) else { continue };
-            let names: Vec<&str> = names.iter().map(|n| n.as_deref().filter(|n| self.ns.contains_key(*n)).unwrap_or(assumed)).collect();
-            if names.iter().all(|n| *n == assumed) {
-                continue;
-            }
+            let assumed = self.assumed(of, h);
+            let now = |n: &'b str| if self.ns.contains_key(n) { n } else { self.realiased(n, h).unwrap_or(n) };
+            let names: Option<Vec<&str>> = names.iter().map(|n| n.as_deref().map(now).or(assumed)).collect();
+            let Some(names) = names.filter(|names| names.iter().any(|n| Some(*n) != assumed)) else { continue };
             let called = if names.iter().all(|n| *n == names[0]) {
                 Called::By(names[0].to_string())
             } else {
