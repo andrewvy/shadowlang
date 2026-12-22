@@ -261,6 +261,7 @@ fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result
         if reached.contains(&row_tag(&now.row)) || grew() {
             continue;
         }
+        let hint = shadow_runtime::tablecheck::rename_hint(&shadow_runtime::grown::renames_missing(&|h| cb.try_def(h), &was.row, &now.row));
         let row = match &was.row {
             shadow_core::ast::Type::Named { h, .. } => match cb.try_def(h).as_deref() {
                 Some(Def::Type(t)) => (shadow_core::ast::plain_name(&t.name).to_string(), h.clone()),
@@ -269,9 +270,9 @@ fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result
             _ => ("Row".into(), String::new()),
         };
         let keep = match row.1.is_empty() {
-            true => format!("give `{n}` a migration from the type its rows had in {}", before.release.version()),
+            true => format!("{hint}give `{n}` a migration from the type its rows had in {}", before.release.version()),
             false => format!(
-                "name the old row type (`shadow rename '{}' {}V{}`), and give `{n}` a migration from it: `from {}V{} up .. down ..`",
+                "{hint}name the old row type (`shadow rename '{}' {}V{}`), and give `{n}` a migration from it: `from {}V{} up .. down ..`",
                 short_hash(&row.1),
                 row.0,
                 before.release.version().split('.').next().unwrap_or("1"),

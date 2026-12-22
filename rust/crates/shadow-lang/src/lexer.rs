@@ -62,9 +62,9 @@ pub fn perr(message: impl Into<String>, pos: Pos, parts: DiagParts) -> Box<Shado
     Box::new(ShadowError::new("parse", message, Some(pos), Map::new(), parts))
 }
 
-pub const SYMS: [&str; 33] = [
-    "=>", "->", "==", "!=", "<=", ">=", "&&", "||", "|>", "++", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "{", "}", "[", "]", ",", ":", ";", ".",
-    "|", "?", "_", "@",
+pub const SYMS: [&str; 34] = [
+    "#[", "=>", "->", "==", "!=", "<=", ">=", "&&", "||", "|>", "++", "+", "-", "*", "/", "%", "<", ">", "=", "!", "(", ")", "{", "}", "[", "]", ",", ":", ";",
+    ".", "|", "?", "_", "@",
 ];
 
 /// Symbols other languages use: (symbol, what to write instead, why).
@@ -820,7 +820,7 @@ pub fn check_delimiters(toks: &[Tok]) -> PResult<()> {
         if t.t != T::Sym {
             continue;
         }
-        if matches!(t.v.as_str(), "(" | "{" | "[") {
+        if matches!(t.v.as_str(), "(" | "{" | "[" | "#[") {
             stack.push(t);
         } else if matches!(t.v.as_str(), ")" | "}" | "]") {
             let Some(open) = stack.pop() else {

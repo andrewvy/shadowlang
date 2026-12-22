@@ -1269,7 +1269,7 @@ curl -X POST localhost:8080/todos/1 -d "again"          # todo 1 already exists 
 curl localhost:8080/todos                               # [{"done":false,"title":"water plants"}]
 ```
 
-**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Other labels on the fields (section 12) leave the rows as they are, too. Any other change needs a plan. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
+**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Other labels on the fields (section 12) leave the rows as they are, too. A field with a new name needs only its old one ("Renaming a field", below). Any other change needs a plan. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
 
 ```shadow
 type Todo = { title: Text, done: Bool, due: Text }
@@ -1280,7 +1280,7 @@ The edit goes through, but `promote` stops it:
 ```
   table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#626d2df8a2)  (one-way: the version served now cannot read new rows)
   BLOCKED (1):
-    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (new fields that are an `Option` and other labels need no migration)
+    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (new fields that are an `Option`, fields with their old name before them as in `#[was("old")] new: Text`, and other labels need no migration)
 ```
 
 The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
@@ -1334,6 +1334,20 @@ rolled back dev to #065073d7cd
 `shadow forward dev` then gives the row its Friday back. It works in both directions: if the new type leaves out a field, a rollback brings its values back. Changes made in between win. A field that was changed keeps the change, and a row that was deleted stays deleted. A kept field goes for good once no version you can roll back or go forward to uses it.
 
 Without a `down`, the change is **one-way**: nothing is kept, and what `up` drops is gone. `promote` then wants `--one-way`, and on a strict environment it also asks a human. Once the table has moved to the new shape, `rollback` refuses, because the old code couldn't read it. You roll forward with a fix instead.
+
+**Renaming a field.** Write the old name before the field, and the rows move by themselves, in both directions:
+
+```shadow
+type Todo = { #[was("title")] text: Text, done: Bool }
+```
+
+```
+  table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#d7da0bf924), title is now text
+```
+
+A rollback gives the field its old name back, with the values the new version wrote. If you rename it again, name both, the newest first: `#[was("text"), was("title")] summary: Text`. If you leave `was` out, `promote` stops the change and suggests it when one field went and one of the same type came. It works for a record inside a row too, but not for an opaque type or a type that contains itself. Once no environment has rows with the old name, you can take `was` out again; that moves no rows.
+
+`#[..]` is an **attribute**: it says something about the field, for whoever looks at the type. A label such as `@Personal` (section 12) says something about the value, and stays with the value wherever it goes. `was` is the only attribute so far.
 
 **Where the rows are.** Tables live in a SQLite database next to the server, `.shadow/data/<env>/app.db` (or inside the folder `--data` names, section 10). There is nothing to install or run. Each table is an ordinary SQL table with one column per field, so `sqlite3`, backups and any SQL tool see your data as it is:
 
@@ -2783,7 +2797,7 @@ fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
 pub table visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 }
 ```
 
-An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. New `Option` fields and other labels need no migration, as in an app. A release that would leave rows behind can't be published (S0918).
+An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. New `Option` fields, fields renamed with `#[was("old")]` and other labels need no migration, as in an app. A release that would leave rows behind can't be published (S0918).
 
 ### Upgrading
 
@@ -2878,6 +2892,7 @@ fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
 effect Counter { fn next(): Int }                    // your own effect
 origin Stripe = "https://api.stripe.com"             // a website, for Http<Stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
+type Todo = { #[was("title")] text: Text }           // renamed field: stored rows move without a migration
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
 std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`
 use ui.{Line, page}                                  // at the top of a file: ui.page as page

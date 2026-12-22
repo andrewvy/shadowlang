@@ -419,6 +419,14 @@ fn lab(l: Option<Label>) -> &'static str {
     }
 }
 
+/// `#[a, b]` before the `line` it is about: on that line if it fits, else above it, as far in.
+fn print_attributes(values: &[String], line: &str) -> String {
+    let rest = line.trim_start();
+    let indent = &line[..line.len() - rest.len()];
+    let attributes = format!("{indent}#[{}]", values.join(", "));
+    if attributes.chars().count() + 1 + rest.chars().count() < WIDTH { format!("{attributes} {rest}") } else { format!("{attributes}\n{line}") }
+}
+
 fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
     if let Some(o) = &d.origin {
         return format!("origin {name} = {}", lit_text(&Value::String(o.clone())));
@@ -441,7 +449,13 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
     let head = format!("{opaque}type {name}{}", print_tparams(&tps, None, None));
     if let Some(rec) = &d.record {
         let labels = |f: &String| Some(Labels::of(d.labels.as_ref(), f.clone()));
-        let fs: Vec<String> = rec.iter().map(|(f, t)| format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)))).collect();
+        let field = |(f, t): &(String, Type)| {
+            let line = format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)));
+            let Some(olds) = d.was.as_ref().and_then(|w| w.get(f)) else { return line };
+            let was: Vec<String> = olds.iter().map(|o| format!("was({})", lit_text(&Value::String(o.clone())))).collect();
+            print_attributes(&was, &line)
+        };
+        let fs: Vec<String> = rec.iter().map(field).collect();
         return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
     }
     // Only the runtime's own types have neither fields nor variants.

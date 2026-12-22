@@ -144,8 +144,9 @@ async fn records_and_evidence_match() {
                 continue;
             }
             let (ev, ..) = r.unwrap_or_else(|x| panic!("{what}: {}", x.message()));
-            // Optional fields and labels migrate by themselves since the corpus was written, and this message says so.
-            let blocked: Vec<_> = ev.blocked.iter().map(|b| b.replace(" (new fields that are an `Option` and other labels need no migration)", "")).collect();
+            // Optional fields, renamed fields and labels migrate by themselves since the corpus was written, and this message says so.
+            const NO_MIGRATION: &str = " (new fields that are an `Option`, fields with their old name before them as in `#[was(\"old\")] new: Text`, and other labels need no migration)";
+            let blocked: Vec<_> = ev.blocked.iter().map(|b| b.replace(NO_MIGRATION, "")).collect();
             assert_eq!(json!(blocked), e["blocked"], "{what}: blocked");
             assert_eq!(norm(&evidence_core(&ev)), norm(&e["core"]), "{what}: evidence core");
             assert_eq!(norm(&json!(ev.approval)), norm(&e["approval"]), "{what}: approval");

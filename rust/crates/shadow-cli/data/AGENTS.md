@@ -184,7 +184,7 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 
 ## Changing a stored type
 
-Edit the type in place. A new `Option` field needs nothing else: stored rows have `None`. For any other change, keep the old shape under a new name and say how to get from one to the other, and back for a rollback:
+Edit the type in place. A new `Option` field needs nothing else: stored rows have `None`. A renamed field needs only its old name before it: `type Note = { id: Int, #[was("text")] body: Text }`. For any other change, keep the old shape under a new name and say how to get from one to the other, and back for a rollback:
 
 ```shadow
 type NoteV1 = { id: Int, text: Text }                      // exactly the old fields
@@ -199,7 +199,7 @@ table notes: Table<Int, Note> { from NoteV1 up note.up down note.down }
 ```
 file     = { "use" path ["as" name] | "use" path ".{" path, .. "}" } { definition }
 definition = "fn" path [ "<" a [":" Trait ["+" Trait]] , .. ">" ] "(" name ":" type, .. ")" ":" type [ "/" "{" Effect, .. "}" ] "{" block "}"
-         | "type" Path [ "<" a, .. ">" ] "=" ( "{" field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
+         | "type" Path [ "<" a, .. ">" ] "=" ( "{" [ "#[was(" "\"old\"" ")]" ] field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
          | "table" path ":" "Table<" key "," row ">" [ "{" "from" Old "up" f "down" g "}" ]
          | "test" name "{" block "}"      | "origin" Name "=" "https://.."      | "impl" Trait "<" type ">" "{" fn.. "}"
 type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Result<t, err> | Map<k, v> | Path [<t, ..>]

@@ -321,6 +321,14 @@
    }
   ],
   [
+   "S0328",
+   {
+    "title": "an attribute that says nothing here",
+    "text": "`#[..]` before a field of a record says something about that field. A field takes `was`, the name it had before, so that stored rows move to the new name without a migration:\n\n    type Product = { #[was(\"sku\")] code: Text, name: Text }\n\nIf a field was renamed twice, list both names, the newest first: `#[was(\"ref\"), was(\"sku\")]`. The old name is a text literal, and no field of the type has it now. A type that is opaque or contains itself needs a migration in the table: `from OldType up f down g`.",
+    "next": "write the attribute before the field, as `#[was(\"oldName\")] field: Type`, or remove it"
+   }
+  ],
+  [
    "S0330",
    {
     "title": "effect and type confused",

@@ -112,6 +112,11 @@ fn show(v: &Value) -> String {
     fields(v).into_iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
 }
 
+fn words(v: &Value) -> &str {
+    let Value::Text(t) = v else { panic!("{v:?}") };
+    t
+}
+
 /// (rows, kept, restored) of each step.
 fn counts(steps: &[PrepareStep]) -> Vec<(usize, usize, usize)> {
     steps.iter().filter(|s| s.action == "migrated").map(|s| (s.rows.unwrap(), s.kept, s.restored)).collect()
@@ -288,6 +293,83 @@ fn finish(k: Int): Option<Task> / {Db} {
         assert_eq!(counts(&e.serve(1)), [(1, 0, 1)]);
         let after = e.fx.call(&e.versions[0]["get"], vec![Value::Int(7)]);
         assert_eq!(show(&after), show(&before).replace("done false", "done true"));
+    }
+}
+
+/// `sku` is `code` from the second version on, in a product and in the lines of an order, and the
+/// third calls it `ref`. No version has a migration.
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_fields_keep_their_values_both_ways() {
+    let app = |product: &str, line: &str, order: &str, name: &str| {
+        format!(
+            r#"
+type Product = {{ {product}: Text, price: Int }}
+type Line = {{ {line}: Text, qty: Int }}
+type Order = {{ lines: List<Line>, gift: Option<Line>{order} }}
+table products: Table<Text, Product>
+table orders: Table<Text, Order>
+fn put(k: Text): Unit / {{Db}} {{ Table.put(products, k, Product {{ {name}: k, price: 1 }}) }}
+fn dearer(k: Text): Option<Product> / {{Db}} {{
+  Table.update(products, k, fn(p: Option<Product>) => Option.map(p, fn(x: Product) => Product {{ ..x, price: x.price + 1 }}))
+}}
+fn get(k: Text): Option<Product> / {{Db}} {{ Table.get(products, k) }}
+fn find(k: Text): Int / {{Db}} {{ List.length(List.filter(Table.rows(products), fn(p: Product) => p.{name} == k)) }}
+fn first(k: Text): Text / {{Db}} {{
+  match Table.get(orders, k) {{
+    Some(o) => Text.join(List.map(o.lines, fn(l: Line) => l.{name}), ",") ++ "/" ++ Option.withDefault(Option.map(o.gift, fn(l: Line) => l.{name}), "-"),
+    None => "none",
+  }}
+}}
+"#
+        )
+    };
+    let order = |name: &str, more: &str| {
+        format!(
+            r#"fn order(k: Text): Unit / {{Db}} {{
+  Table.put(orders, k, Order {{ lines: [Line {{ {name}: k, qty: 1 }}, Line {{ {name}: "x", qty: 2 }}], gift: Some(Line {{ {name}: "g", qty: 1 }}){more} }})
+}}"#
+        )
+    };
+    let v1 = app("sku", "sku", "", "sku") + &order("sku", "");
+    let v2 = app(r#"#[was("sku")] code"#, r#"#[was("sku")] code"#, ", note: Option<Text>", "code") + &order("code", ", note: Some(\"n\")");
+    let both = r#"#[was("code"), was("sku")] ref"#;
+    let v3 = app(both, both, ", note: Option<Text>", "ref") + &order("ref", ", note: None");
+    for db in databases() {
+        let mut e = Env::new(db, &v1);
+        for src in [&v2, &v3] {
+            edit(&e.fx.defs, src, vec![]);
+            e.versions.push(ns(&e.fx.defs));
+        }
+        e.serve(1);
+        for k in ["a", "b"] {
+            e.call(1, "put", &[k]);
+            e.call(1, "order", &[k]);
+        }
+        assert_eq!(counts(&e.serve(2)), [(2, 0, 0), (2, 0, 0)], "nothing is lost");
+        assert_eq!(e.get(2, "a"), r#"code "a", price 1"#);
+        assert_eq!(words(&e.call(2, "first", &["a"])), "a,x/g");
+        e.call(2, "put", &["c"]);
+        e.call(2, "order", &["c"]);
+        e.call(2, "dearer", &["a"]);
+        // A request still on the first version reads and writes the same rows.
+        assert_eq!(e.get(1, "a"), r#"price 2, sku "a""#);
+        e.call(1, "dearer", &["b"]);
+        assert_eq!(e.get(2, "b"), r#"code "b", price 2"#);
+
+        e.serve(1);
+        assert_eq!(e.get(1, "c"), r#"price 1, sku "c""#);
+        assert_eq!(words(&e.call(1, "first", &["c"])), "c,x/g");
+        e.call(1, "put", &["d"]);
+
+        // From the first version to the third, which knows both older names.
+        e.serve(3);
+        assert_eq!(e.get(3, "d"), r#"price 1, ref "d""#);
+        assert_eq!(e.call(3, "find", &["a"]).as_int(), Some(1));
+        assert_eq!(words(&e.call(3, "first", &["c"])), "c,x/g");
+        e.serve(2);
+        assert_eq!(e.get(2, "a"), r#"code "a", price 2"#);
+        e.serve(1);
+        assert_eq!(e.get(1, "a"), r#"price 2, sku "a""#);
     }
 }
 

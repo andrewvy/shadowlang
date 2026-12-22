@@ -203,7 +203,8 @@ pub fn comment_lines(text: &str, indent: &str) -> String {
 }
 
 /// A printed definition with its doc above it and each member's doc above the member's line.
-/// Members are found by how the printer writes them: `  name: Type`, `  | Name(..)`, `  fn name(`.
+/// Members are found by how the printer writes them: `  name: Type`, `  | Name(..)`, `  fn name(`,
+/// and a field with attributes as `  #[..] name: Type`, or with those on a line of their own.
 pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, String>) -> String {
     let mut out = vec![];
     if !doc.is_empty() {
@@ -211,7 +212,10 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
     }
     // A function's members are its parameters, never lines of its body.
     let is_fn = printed.starts_with("fn ") || printed.starts_with("pub fn ");
-    for line in printed.split('\n') {
+    let mut lines = printed.split('\n').peekable();
+    // Whether the line before had the attributes of this one, below the doc of both.
+    let mut above = false;
+    while let Some(line) = lines.next() {
         // A function whose parameters have docs: one parameter a line, each doc above its own.
         if (line.starts_with("fn ") || line.starts_with("pub fn "))
             && let Some((head, params, tail)) = split_params(line)
@@ -229,8 +233,15 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
         }
         let t = line.trim_start();
         let indent = &line[..line.len() - t.len()];
-        if !indent.is_empty() && !is_fn {
-            let name = t.strip_prefix("| ").or_else(|| t.strip_prefix("fn ")).unwrap_or(t);
+        if !indent.is_empty() && !is_fn && !std::mem::take(&mut above) {
+            let mut name = t.strip_prefix("| ").or_else(|| t.strip_prefix("fn ")).unwrap_or(t);
+            if let Some(attributes) = t.strip_prefix("#[") {
+                name = after_attributes(attributes).trim_start();
+                if name.is_empty() {
+                    above = true;
+                    name = lines.peek().map_or("", |l| l.trim_start());
+                }
+            }
             let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).unwrap_or(name.len());
             if let Some(d) = members.get(&name[..end]) {
                 out.push(comment_lines(d, indent));
@@ -239,6 +250,24 @@ pub fn with_docs(printed: &str, doc: &str, members: &indexmap::IndexMap<String, 
         out.push(line.to_string());
     }
     out.join("\n")
+}
+
+/// What follows the `]` that ends attributes, given what follows their `#[`.
+fn after_attributes(s: &str) -> &str {
+    let (mut depth, mut text, mut escaped) = (0, false, false);
+    for (i, c) in s.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if text => escaped = true,
+            '"' => text = !text,
+            _ if text => {}
+            '[' => depth += 1,
+            ']' if depth == 0 => return &s[i + 1..],
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    ""
 }
 
 fn param_name(p: &str) -> &str {
@@ -330,6 +359,8 @@ mod tests {
             "/// A shape.\ntype Shape =\n  /// A round one.\n  | Circle(Int)\n  | Square(Int)"
         );
         assert_eq!(with_docs("type Box = {\n  w: Int,\n  h: Int\n}", "", &m), "type Box = {\n  /// Width.\n  w: Int,\n  h: Int\n}");
+        assert_eq!(with_docs("type Box = {\n  #[was(\"]\")] w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"]\")] w: Int\n}");
+        assert_eq!(with_docs("type Box = {\n  #[was(\"x\")]\n  w: Int\n}", "", &m), "type Box = {\n  /// Width.\n  #[was(\"x\")]\n  w: Int\n}");
     }
 
     #[test]

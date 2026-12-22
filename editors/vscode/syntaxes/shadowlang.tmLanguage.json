@@ -88,6 +88,6 @@
     },
     "type": { "match": "\\b[A-Z][A-Za-z0-9_]*\\b", "name": "entity.name.type.shadowlang" },
     "call": { "match": "\\b([a-z][A-Za-z0-9_']*(?:\\.[A-Za-z][A-Za-z0-9_']*)*)\\s*(?=\\()", "captures": { "1": { "name": "entity.name.function.call.shadowlang" } } },
-    "operator": { "match": "=>|->|==|!=|<=|>=|&&|\\|\\||\\|>|\\+\\+|[-+*/%<>=!|]", "name": "keyword.operator.shadowlang" }
+    "operator": { "match": "#\\[|=>|->|==|!=|<=|>=|&&|\\|\\||\\|>|\\+\\+|[-+*/%<>=!|]", "name": "keyword.operator.shadowlang" }
   }
 }
