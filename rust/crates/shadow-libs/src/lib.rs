@@ -1023,7 +1023,8 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 }
             }
         }
-        let v = Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint: footprint.into_iter().collect(), sealed, tables, closure };
+        let v =
+            Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint: footprint.into_iter().collect(), sealed, tables, closure };
         memo.insert(h.to_string(), v.clone());
         Ok(v)
     })

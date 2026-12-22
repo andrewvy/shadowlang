@@ -202,7 +202,7 @@ pub async fn diff_api(cb: &mut Codebase, before: Option<&Verified>, after: &Veri
     Ok(out)
 }
 
-/// S0919: apps that use the release before have rows of the types its tables had then. If a table
+/// S0918: apps that use the release before have rows of the types its tables had then. If a table
 /// has another row type now, its migrations must lead from the old one to it. An app could not
 /// add them itself.
 fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result<()> {
@@ -240,7 +240,7 @@ fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result
             ),
         };
         return Err(lib_error(
-            "S0919",
+            "S0918",
             format!("`{n}` holds other rows than in {name} {}, and no migration leads from those to these", before.release.version()),
             &[&keep],
             &["every app that upgrades has rows of the old type, and can't add a migration to a library's table"],

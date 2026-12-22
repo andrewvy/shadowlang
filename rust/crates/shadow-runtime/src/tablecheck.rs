@@ -203,7 +203,12 @@ pub async fn check_tables(
     for made in next.keys().chain(sql.iter().flat_map(|s| s.tables.keys())) {
         let of = in_sql.entry(sql_name(made)).or_insert(made);
         if *of != made {
-            blocked.push(format!("table {}: the database already calls {} `{}`", names.called(made), names.called(of), sql_name(made)));
+            blocked.push(format!(
+                "tables {} and {} would both be `{}` in the database; keep the rows of one of them in a table of another name",
+                names.called(of),
+                names.called(made),
+                sql_name(made)
+            ));
         }
     }
     for (made, list) in &next {

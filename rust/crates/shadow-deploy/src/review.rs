@@ -6,7 +6,7 @@ use crate::records::{Evidence, Inside, LeftTable, LibraryChange};
 use regex::Regex;
 use serde_json::Value;
 use shadow_core::short_hash;
-use shadow_lang::core::table_eff;
+use shadow_lang::core::{sql_name, table_eff, table_library};
 use std::sync::LazyLock;
 
 fn uniq(xs: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -48,10 +48,11 @@ fn inside_line(x: &Inside) -> String {
 }
 
 /// Effects as an environment grants them, `Db<notes>`: a table by the name it was made with,
-/// and what the new version calls it where that is another name.
+/// and what the new version calls it where that is another name. A library's goes by the
+/// library's name.
 fn effect_words(e: &Evidence, effects: &[String]) -> Vec<String> {
     let now = |x: &str| {
-        let made = table_eff(x)?;
+        let made = table_eff(x).filter(|made| table_library(made).is_none())?;
         e.tables.iter().flatten().find(|t| t["name"] == made)?["called"].as_str()
     };
     effects.iter().map(|x| now(x).map_or_else(|| x.clone(), |n| format!("{x} (the table `{n}`)"))).collect()

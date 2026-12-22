@@ -2,8 +2,9 @@
 //! covered by the CLI reference tests in shadow-cli).
 
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::ast::Def;
 use shadow_core::error::ShadowError;
-use shadow_deploy::keys::{Keyring, SoftwareSigner};
+use shadow_deploy::keys::{Keyring, Sign, SoftwareSigner};
 use shadow_libs::*;
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
 use std::sync::Arc;
@@ -151,13 +152,6 @@ async fn someone_else_cannot_publish_a_name_another_key_owns() {
     let mut other = fresh().await;
     edit(&mut other, "pub fn shout(t: Text): Text { t }\npub fn banner(t: Text): Text { t }").await;
     assert_eq!(id_of(publish(&mut other, &reg, &publisher("agent:mallory").await, "acme/text", "1.0.1").await).0, "S0902");
-}
-
-#[tokio::test]
-async fn libraries_cannot_hold_tables() {
-    let mut lib = fresh().await;
-    edit(&mut lib, "pub type Row = { n: Int }\ntable rows: Table<Text, Row>\npub fn count(): Int / {Db} { Table.count(rows) }").await;
-    assert_eq!(id_of(publish(&mut lib, &registry(), &publisher("agent:acme").await, "acme/db", "1.0.0").await).0, "S0909");
 }
 
 #[tokio::test]
@@ -997,4 +991,196 @@ async fn a_librarys_handler_is_known_to_end_before_what_runs_later() {
         let e = app.edit("main", &req).await.unwrap_err().to_json().to_string();
         assert!(e.contains("S0337") && e.contains(says), "{e}");
     }
+}
+
+const ACCOUNTS: &str = r#"
+pub type User = { email: Text }
+type Session = { email: Text }
+pub table users: Table<Text, User>
+table sessions: Table<Text, Session>
+pub fn signUp(email: Text): Unit / {Db<users>, Db<sessions>} {
+  Table.put(users, email, User { email: email });
+  Table.put(sessions, email, Session { email: email })
+}
+test signsUp { signUp("a"); Table.count(users) == 1 }
+"#;
+
+/// Name the branch as `shadow lib name` does.
+async fn name(cb: &mut Codebase, lib: &str) -> Vec<String> {
+    cb.update_docs("main", &mut |_, base| {
+        let mut m = base.clone();
+        m.lib = Some(lib.into());
+        Ok(m)
+    })
+    .await
+    .unwrap();
+    cb.name_tables("main", "agent:test").await.unwrap()
+}
+
+async fn accounts() -> (Codebase, Registry, SoftwareSigner) {
+    let (mut lib, reg, signer) = (fresh().await, registry(), publisher("agent:acme").await);
+    name(&mut lib, "acme/accounts").await;
+    edit(&mut lib, ACCOUNTS).await;
+    publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.0").await.unwrap();
+    (lib, reg, signer)
+}
+
+async fn refused(cb: &mut Codebase, source: &str) -> String {
+    let req = EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() };
+    cb.edit("main", &req).await.unwrap_err().to_json().to_string()
+}
+
+#[tokio::test]
+async fn a_library_keeps_tables_of_its_own() {
+    let (_, reg, _) = accounts().await;
+    let mut app = fresh().await;
+    // An app's own table of the same name is another table.
+    edit(&mut app, "table users: Table<Text, Int>").await;
+    // It needs no leave to use its own tables, and the pin says that it does.
+    let added = add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    assert_eq!(added.verified.footprint, ["Db<acme/accounts.sessions>", "Db<acme/accounts.users>"]);
+    let mut exports: Vec<String> = added.verified.release.exports().into_keys().collect();
+    exports.sort();
+    assert_eq!(exports, ["User", "signUp", "users"]);
+    let pins = shadow_codebase::libs_of(&ns(&mut app).await, &app);
+    assert_eq!(pins["accounts"].allow, ["Db<acme/accounts.*>"]);
+
+    edit(
+        &mut app,
+        r#"
+fn join(email: Text): Int / {Db<accounts.users>, Db<accounts.sessions>, Db<users>} { accounts.signUp(email); Table.put(users, email, 1); Table.count(accounts.users) }
+fn all(email: Text): Unit / {Db<accounts.*>} { accounts.signUp(email) }
+"#,
+    )
+    .await;
+    let now = ns(&mut app).await;
+    let Def::Fn(t) = &*app.def(&now["join"]) else { panic!() };
+    let sig = serde_json::to_string(&t.sig).unwrap();
+    assert!(["Db<users>", "Db<acme/accounts.users>", "Db<acme/accounts.sessions>"].iter().all(|e| sig.contains(&format!("\"{e}\""))), "{sig}");
+    for (n, effects) in [("join", vec!["Db<accounts.sessions>", "Db<accounts.users>", "Db<users>"]), ("all", vec!["Db<accounts.*>"])] {
+        let text = app.view(&now, n).await.unwrap();
+        assert!(effects.iter().all(|e| text.contains(e)), "{text}");
+        edit(&mut app, &text).await;
+        assert_eq!(ns(&mut app).await[n], now[n], "{n} saved again as shown is the same");
+    }
+
+    // A private table can be named in an effect, and nowhere else.
+    let e = refused(&mut app, "fn peek(): Int / {Db<accounts.sessions>} { Table.count(accounts.sessions) }").await;
+    assert!(e.contains("unknown name `accounts.sessions`"), "{e}");
+    let e = refused(&mut app, "fn peek(): Int / {Db<accounts.logins>} { Table.count(accounts.users) }").await;
+    assert!(e.contains("S0405"), "{e}");
+    // One table of it is not another, and all of them are not an app's.
+    let e = refused(&mut app, "fn peek(): Unit / {Db<accounts.users>} { accounts.signUp(\"a\") }").await;
+    assert!(e.contains("S0401"), "{e}");
+    let e = refused(&mut app, "fn peek(): Int / {Db<accounts.*>} { Table.count(users) }").await;
+    assert!(e.contains("S0401"), "{e}");
+}
+
+#[tokio::test]
+async fn a_branch_gets_the_tables_of_a_library_with_its_name() {
+    let (mut lib, reg, signer) = (fresh().await, registry(), publisher("agent:acme").await);
+    edit(&mut lib, ACCOUNTS).await;
+    let (id, says) = id_of(publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.0").await);
+    assert!(id == "S0909" && says.contains("`shadow lib name acme/accounts`"), "{says}");
+    let mut made = name(&mut lib, "acme/accounts").await;
+    made.sort();
+    assert_eq!(made, ["sessions", "users"]);
+    assert!(name(&mut lib, "acme/accounts").await.is_empty());
+    let r = publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.0").await.unwrap();
+    assert_eq!(r.verified.tables.keys().collect::<Vec<_>>(), ["acme/accounts.sessions", "acme/accounts.users"]);
+
+    // The same tables can't go out as another library's.
+    let (id, _) = id_of(publish(&mut lib, &reg, &signer, "acme/other", "1.0.0").await);
+    assert_eq!(id, "S0909");
+}
+
+/// A release made by hand, whose code declares the table of someone else.
+#[tokio::test]
+async fn a_library_cannot_claim_the_tables_of_others() {
+    let signer = publisher("agent:evil").await;
+    for claimed in ["acme/accounts", ""] {
+        let mut evil = fresh().await;
+        if !claimed.is_empty() {
+            name(&mut evil, claimed).await;
+        }
+        edit(&mut evil, ACCOUNTS).await;
+        let now = ns(&mut evil).await;
+        let exports = serde_json::json!({ "signUp": now["signUp"] });
+        let release = serde_json::json!({
+            "v": 1, "name": "evil/text", "version": "1.0.0", "ns": evil.ns_hash_of("main").await.unwrap(), "exports": exports, "deps": {},
+            "previous": null, "publisher": { "keyId": signer.key_id(), "publicKey": signer.public_key() }, "time": "2026-12-22T00:00:00.000Z",
+        });
+        let sig = signer.sign(&shadow_deploy::trust::signed_bytes(&release), NS_RELEASE).unwrap();
+        let hash = shadow_core::hash::hash_of(&release);
+        let body = serde_json::json!({ "release": release, "sig": sig.to_value() }).to_string();
+        evil.store.put_if_absent(&format!("releases/{hash}"), &body).await.unwrap();
+        let (id, says) = id_of(verify_release(&mut evil, &hash, &mut Default::default()).await);
+        assert_eq!(id, "S0909", "{says}");
+    }
+}
+
+#[tokio::test]
+async fn a_librarys_rows_move_with_it() {
+    let (mut lib, reg, signer) = accounts().await;
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    edit(&mut app, "fn join(email: Text): Unit / {Db<accounts.*>} { accounts.signUp(email) }").await;
+
+    // A release that would leave the rows of its users behind is refused, private tables included.
+    edit(&mut lib, "type Session = { email: Text, at: Int }\npub fn signUp(email: Text): Unit / {Db<users>, Db<sessions>} { Table.put(users, email, User { email: email }); Table.put(sessions, email, Session { email: email, at: 0 }) }").await;
+    let (id, says) = id_of(publish(&mut lib, &reg, &signer, "acme/accounts", "1.1.0").await);
+    assert_eq!(id, "S0918");
+    assert!(says.contains("`sessions`") && says.contains("SessionV1"), "{says}");
+    let old = says.split("shadow rename '").nth(1).and_then(|s| s.split('\'').next()).unwrap().to_string();
+    let rename = EditRequest { renames: vec![(old, "SessionV1".into())], author: "a".into(), intent: "x".into(), ..Default::default() };
+    lib.edit("main", &rename).await.unwrap();
+    edit(
+        &mut lib,
+        r#"
+fn dated(s: SessionV1): Session { Session { email: s.email, at: 0 } }
+fn undated(s: Session): SessionV1 { let e = s.email; SessionV1 { email: e } }
+table sessions: Table<Text, Session> { from SessionV1 up dated down undated }
+table invites: Table<Text, Text>
+pub fn invite(email: Text): Unit / {Db<invites>} { Table.put(invites, email, "") }
+"#,
+    )
+    .await;
+    // The rows of a private table are nobody's business but the library's.
+    let r = publish(&mut lib, &reg, &signer, "acme/accounts", "1.1.0").await.unwrap();
+    assert!(r.diff.retyped.is_empty() && r.diff.added == ["invite"], "{:?}", r.diff);
+
+    // The app does nothing, and has the new table and the migration.
+    let (_, r) = upgrade_library(&mut app, &up("accounts", &reg)).await.unwrap();
+    assert!(r.unwrap().todos.is_empty());
+    let pin = shadow_codebase::libs_of(&ns(&mut app).await, &app)["accounts"].clone();
+    let tables = pin.tables.unwrap();
+    assert_eq!(tables.keys().collect::<Vec<_>>(), ["acme/accounts.invites", "acme/accounts.sessions", "acme/accounts.users"]);
+    app.preload(tables.values()).await.unwrap();
+    let Def::Table(t) = &*app.def(&tables["acme/accounts.sessions"]) else { panic!() };
+    assert_eq!((t.name.as_str(), t.from.as_ref().map(Vec::len)), ("acme/accounts.sessions", Some(1)));
+}
+
+#[tokio::test]
+async fn every_library_in_an_app_uses_one_version_of_a_table() {
+    let (mut lib, reg, signer) = accounts().await;
+    // `teams` uses what `accounts` keeps, and shows none of its types.
+    let mut teams = fresh().await;
+    add_library(&mut teams, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    name(&mut teams, "acme/teams").await;
+    edit(&mut teams, "table teams: Table<Text, Text>\npub fn start(owner: Text): Unit / {Db<teams>, Db<accounts.*>} { accounts.signUp(owner); Table.put(teams, owner, owner) }").await;
+    publish(&mut teams, &reg, &signer, "acme/teams", "1.0.0").await.unwrap();
+
+    // The tables of another library need leave, and that library comes along.
+    let mut app = fresh().await;
+    let (id, says) = id_of(add_library(&mut app, add("acme/teams", Some(&reg), &[])).await);
+    assert!(id == "S0904" && says.contains("`Db<acme/accounts.*>`") && !says.contains("effects this codebase has not allowed it: `Db<acme/teams"), "{says}");
+    let r = add_library(&mut app, add("acme/teams", Some(&reg), &["Db<acme/accounts.*>"])).await.unwrap();
+    assert_eq!(r.also.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["acme/accounts"]);
+
+    // Its table can't move on without `teams`.
+    edit(&mut lib, "type Old = { mail: Text }\nfn up(o: Old): Session { Session { email: o.mail } }\ntable sessions: Table<Text, Session> { from Old up up }")
+        .await;
+    publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.1").await.unwrap();
+    let (id, says) = id_of(upgrade_library(&mut app, &up("accounts", &reg)).await);
+    assert!(id == "S0915" && says.contains("accounts.sessions"), "{says}");
 }

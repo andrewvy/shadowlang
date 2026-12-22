@@ -4,7 +4,7 @@
 //! lints are errors by default; suspicious, style and complexity lints warn;
 //! pedantic lints are off until turned on.
 
-use crate::core::{builtin, eff_base};
+use crate::core::{builtin, eff_base, grant_covers, table_eff};
 use crate::print::{Names, print_effect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -853,7 +853,9 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
         let all_of = |e: &str| table_eff(e).is_some_and(|t| t.ends_with(".*"));
         let used = |e: &str| {
             performed.contains(e)
-                || performed.iter().any(|p| head(p) == e || (e.starts_with('#') && head(p) == head(e)) || (all_of(e) && grant_covers([e.to_string()].iter(), p)))
+                || performed
+                    .iter()
+                    .any(|p| head(p) == e || (e.starts_with('#') && head(p) == head(e)) || (all_of(e) && grant_covers([e.to_string()].iter(), p)))
         };
         let unused: Vec<&String> = eff.iter().filter(|e| !used(e)).collect();
         if !unused.is_empty() {
