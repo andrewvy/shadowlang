@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, NsMap};
-use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type};
+use shadow_codebase::{Codebase, NsMap, TableNames};
+use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin};
@@ -172,7 +172,7 @@ fn check_grant(g: &str) -> Result<()> {
         let mut c = s.chars();
         c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '.')
     };
-    if base == "Db" && ident(ix) {
+    if base == "Db" && ident(plain_name(ix)) {
         return Ok(());
     }
     if (base == "Http" || base == "Net") && (ix == shadow_lang::core::PUBLIC || normalize_origin(ix).as_deref() == Some(ix)) {
@@ -1688,11 +1688,13 @@ impl Environments {
         if !old_entries.is_empty() {
             self.cb.preload(old_entries.values()).await?;
         }
+        let table_names = TableNames::new(&self.cb, &ns);
         let mut effect_delta = vec![];
         for (route, h) in entries.iter().filter(|(r, _)| *r != shadow_runtime::router::ROUTER) {
             let after = self.effects_of(h);
             let before = old_entries.get(route).map(|o| self.effects_of(o)).unwrap_or_default();
-            let not_granted: Vec<String> = granted_effects(&after).into_iter().filter(|e| !shadow_lang::core::grant_allows_code(&config.grants, e)).collect();
+            let not_granted: Vec<String> =
+                granted_effects(&after).iter().filter(|e| !shadow_lang::core::grant_allows_code(&config.grants, e)).map(|e| table_names.grant(e)).collect();
             if !not_granted.is_empty() {
                 blocked.push(format!("{route} needs {}, which {env} does not grant", not_granted.join(", ")));
             }
@@ -1717,9 +1719,10 @@ impl Environments {
         let before_roots: Vec<String> = old_entries.values().cloned().collect();
         let type_names = self.type_names(&ns);
         let store = self.store();
-        let (tables, tblocked) =
-            check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &|t| type_names.get(t).cloned()).await?;
-        blocked.extend(tblocked);
+        let type_name = |t: &str| type_names.get(t).cloned();
+        let found = check_tables(&mut self.cb, &*store, env, &before_roots, &roots, CheckKind::Promote, opts.one_way, &type_name, &table_names).await?;
+        blocked.extend(found.blocked);
+        let left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         ph.done("tables");
 
         // Queued jobs run what their function's name is in the version served when they run.
@@ -1753,9 +1756,10 @@ impl Environments {
         if !route_changes.is_empty() {
             evidence.routes = Some(route_changes);
         }
-        if !tables.is_empty() {
-            evidence.tables = Some(tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
+        if !found.tables.is_empty() {
+            evidence.tables = Some(found.tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
         }
+        evidence.left = left;
         if !libraries.is_empty() {
             evidence.libraries = Some(libraries);
         }
@@ -2445,13 +2449,24 @@ impl Environments {
         let store = self.store();
         let before: Vec<String> = cur.entries.values().cloned().collect();
         let after: Vec<String> = entries.values().cloned().collect();
-        let (tables, blocked) =
-            check_tables(&mut self.cb, &*store, &cur.env, &before, &after, CheckKind::Rollback, false, &|t| type_names.get(t).cloned()).await?;
-        evidence.blocked = blocked;
-        if !tables.is_empty() {
-            evidence.tables = Some(tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
+        let type_name = |t: &str| type_names.get(t).cloned();
+        let table_names = TableNames::new(&self.cb, &tns);
+        let found = check_tables(&mut self.cb, &*store, &cur.env, &before, &after, CheckKind::Rollback, false, &type_name, &table_names).await?;
+        evidence.blocked = found.blocked;
+        if !found.tables.is_empty() {
+            evidence.tables = Some(found.tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
         }
+        evidence.left = self.left_tables(cur.ns.as_deref(), found.left).await?;
         Ok(evidence)
+    }
+
+    /// The tables a change of version leaves, with what the version served now (`ns`) calls them.
+    async fn left_tables(&mut self, ns: Option<&str>, left: Vec<String>) -> Result<Vec<LeftTable>> {
+        let Some(ns) = ns.filter(|_| !left.is_empty()) else { return Ok(vec![]) };
+        let ns = self.cb.get_ns(ns).await?;
+        self.cb.load_ns(&ns).await?;
+        let names = TableNames::new(&self.cb, &ns);
+        Ok(left.into_iter().map(|table| LeftTable { called: Some(names.called(&table)).filter(|n| *n != table), table }).collect())
     }
 
     /// The version to promote to undo a rollback: `to`, one of those `env` was rolled back from

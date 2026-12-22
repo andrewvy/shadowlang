@@ -56,8 +56,13 @@ pub trait TypeEnv {
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None
     }
-    /// The storage name of the table a ref / bref names, if it names one.
+    /// The table a ref / bref names, if it names one, as the name it was made with (which is
+    /// how effects name it).
     fn table_name(&self, _e: &Expr) -> Option<String> {
+        None
+    }
+    /// What that table is called, for error messages.
+    fn table_called(&self, _made: &str) -> Option<String> {
         None
     }
 }
@@ -678,6 +683,9 @@ impl<'e> Checker<'e> {
             && shadow_core::hash::is_hash_like(h)
         {
             return format!("{base}<{}>", self.env.type_name(h));
+        }
+        if let Some(n) = crate::core::table_eff(e).and_then(|made| self.env.table_called(made)) {
+            return format!("Db<{n}>");
         }
         if is_local_eff(e) {
             let (h, args) = parse_local_eff(e);
@@ -1540,13 +1548,13 @@ impl<'e> Checker<'e> {
                 let s = suggest(name, &fields);
                 return Err(self.fail(
                     "S0303",
-                    format!("{} has no field {}", tick(&td.name), tick(name)),
+                    format!("{} has no field {}", tick(&self.env.type_name(h)), tick(name)),
                     DiagParts::default()
                         .label(format!("unknown field {}", tick(&format!(".{name}"))))
                         .notes(if fields.is_empty() {
-                            vec![format!("{} is a variant type; a field path names record fields only", tick(&td.name))]
+                            vec![format!("{} is a variant type; a field path names record fields only", tick(&self.env.type_name(h)))]
                         } else {
-                            vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&fields)))]
+                            vec![format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields)))]
                         })
                         .help(if s.is_empty() {
                             vec![]
@@ -1636,12 +1644,17 @@ impl<'e> Checker<'e> {
             ExprKind::Method { trait_, m: mname, .. } => {
                 let td = self.trait_def(trait_)?;
                 let Some(ft) = td.record.iter().flatten().find(|(n, _)| n == mname).map(|(_, t)| t.clone()) else {
-                    return Err(self.fail("S0201", format!("trait {} has no method {}", tick(&td.name), tick(mname)), DiagParts::default(), &[]));
+                    return Err(self.fail(
+                        "S0201",
+                        format!("trait {} has no method {}", tick(&self.env.type_name(trait_)), tick(mname)),
+                        DiagParts::default(),
+                        &[],
+                    ));
                 };
                 let mut m = HashMap::new();
                 let t = self.inst(&ft, &mut m);
                 let ty = self.param_var(&mut m, "p:0");
-                self.want(e, vec![WantItem { trait_: trait_.clone(), ty, given: None }], format!("{}.{mname}", td.name));
+                self.want(e, vec![WantItem { trait_: trait_.clone(), ty, given: None }], format!("{}.{mname}", self.env.type_name(trait_)));
                 Ok(t)
             }
             ExprKind::Dict { .. } | ExprKind::Derive { .. } => {
@@ -1833,7 +1846,7 @@ impl<'e> Checker<'e> {
                 let Some(want) = td.record.clone() else {
                     return Err(self.fail(
                         "S0303",
-                        format!("{} is not a record type", tick(&td.name)),
+                        format!("{} is not a record type", tick(&self.env.type_name(type_))),
                         DiagParts::default().label("a record literal needs a record type"),
                         &[],
                     ));
@@ -1862,10 +1875,10 @@ impl<'e> Checker<'e> {
                         let span = x.span.clone().or_else(|| self.at.clone());
                         return Err(self.fail(
                             "S0303",
-                            format!("{} has no field {}", tick(&td.name), tick(f)),
+                            format!("{} has no field {}", tick(&self.env.type_name(type_)), tick(f)),
                             DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
                                 .label(format!("the value given for {}", tick(f)))
-                                .notes(vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&names)))])
+                                .notes(vec![format!("{} has fields {}", tick(&self.env.type_name(type_)), list(&ticks(&names)))])
                                 .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a field with a similar name exists: {}", tick(&s[0])))] }),
                             &[],
                         ));
@@ -1873,7 +1886,7 @@ impl<'e> Checker<'e> {
                     let xt = self.infer(x, locals, &mut field_effs[i])?;
                     effs.extend(field_effs[i].iter().cloned());
                     let want_t = self.field_type(&ft, type_, &targs);
-                    self.expect(&xt, &want_t, Expectation::new(Some(x), format!("field {}", tick(&format!("{}.{f}", td.name)))))?;
+                    self.expect(&xt, &want_t, Expectation::new(Some(x), format!("field {}", tick(&format!("{}.{f}", self.env.type_name(type_))))))?;
                 }
                 if !by_name.is_sorted() {
                     self.field_effs.insert(key(e), field_effs);
@@ -1893,7 +1906,12 @@ impl<'e> Checker<'e> {
                     let first_field = fields.first().map_or("f".to_string(), |(n, _)| n.clone());
                     return Err(self.fail(
                         "S0304",
-                        format!("missing field{} {} in {} literal", if missing.len() > 1 { "s" } else { "" }, list(&ticks(&missing)), tick(&td.name)),
+                        format!(
+                            "missing field{} {} in {} literal",
+                            if missing.len() > 1 { "s" } else { "" },
+                            list(&ticks(&missing)),
+                            tick(&self.env.type_name(type_))
+                        ),
                         DiagParts::default().label(format!("{} field{} missing", missing.len(), if missing.len() > 1 { "s" } else { "" })).help(vec![
                             Help {
                                 message: "fill them with typed holes to keep going; the patch checks and the holes show as to-dos".into(),
@@ -1901,8 +1919,8 @@ impl<'e> Checker<'e> {
                                 applicability: Some(Applicability::Placeholder),
                             },
                             Help::msg(format!(
-                                "to change a few fields of a {} you already have, copy the rest with `..`: `{} {{ {first_field}: ..., ..other }}`",
-                                td.name, td.name
+                                "to change a few fields of a {0} you already have, copy the rest with `..`: `{0} {{ {first_field}: ..., ..other }}`",
+                                self.env.type_name(type_)
                             )),
                         ]),
                         &[],
@@ -1959,13 +1977,13 @@ impl<'e> Checker<'e> {
                     let ns = name_span.as_deref().map(span_of_node);
                     return Err(self.fail(
                         "S0303",
-                        format!("{} has no field {}", tick(&td.name), tick(name)),
+                        format!("{} has no field {}", tick(&self.env.type_name(h)), tick(name)),
                         DiagParts { span: ns, ..Default::default() }
                             .label("unknown field")
                             .notes(if fields.is_empty() {
-                                vec![format!("{} is a variant type; use `match` to read it", tick(&td.name))]
+                                vec![format!("{} is a variant type; use `match` to read it", tick(&self.env.type_name(h)))]
                             } else {
-                                vec![format!("{} has fields {}", tick(&td.name), list(&ticks(&fields)))]
+                                vec![format!("{} has fields {}", tick(&self.env.type_name(h)), list(&ticks(&fields)))]
                             })
                             .help(if s.is_empty() {
                                 vec![]
@@ -1991,7 +2009,12 @@ impl<'e> Checker<'e> {
                     let (td, targs) = self.inst_type(type_)?;
                     self.see_inside(type_, &td, "build", None)?;
                     let Some((_, vs)) = td.variants.iter().flatten().find(|(n, _)| n == ctor) else {
-                        return Err(self.fail("S0305", format!("{} has no constructor {}", tick(&td.name), tick(ctor)), DiagParts::default(), &[]));
+                        return Err(self.fail(
+                            "S0305",
+                            format!("{} has no constructor {}", tick(&self.env.type_name(type_)), tick(ctor)),
+                            DiagParts::default(),
+                            &[],
+                        ));
                     };
                     return Ok(Type::Fn {
                         params: vs.iter().map(|t| self.field_type(t, type_, &targs)).collect(),
@@ -2019,7 +2042,7 @@ impl<'e> Checker<'e> {
                     let names: Vec<String> = td.variants.iter().flatten().map(|(n, _)| tick(n)).collect();
                     return Err(self.fail(
                         "S0305",
-                        format!("{} has no constructor {}", tick(&td.name), tick(ctor)),
+                        format!("{} has no constructor {}", tick(&self.env.type_name(type_)), tick(ctor)),
                         DiagParts::default().notes(vec![format!("constructors: {}", list(&names))]),
                         &[],
                     ));
@@ -2039,7 +2062,7 @@ impl<'e> Checker<'e> {
                         DiagParts::default().label(format!("expected {}", vs.len())).notes(vec![format!(
                             "{} is a constructor of {}",
                             tick(&format!("{ctor}({})", shown.join(", "))),
-                            tick(&td.name)
+                            tick(&self.env.type_name(type_))
                         )]),
                         &[],
                     ));
@@ -2099,7 +2122,7 @@ impl<'e> Checker<'e> {
                 let td = self.type_def(eff)?;
                 let sig = td.record.iter().flatten().find(|(n, _)| n == op).map(|(_, t)| t.clone());
                 let Some(Type::Fn { params, ret, .. }) = sig.filter(|_| td.effect) else {
-                    return Err(self.fail("S0201", format!("{} has no operation {}", tick(&td.name), tick(op)), DiagParts::default(), &[]));
+                    return Err(self.fail("S0201", format!("{} has no operation {}", tick(&self.env.type_name(eff)), tick(op)), DiagParts::default(), &[]));
                 };
                 let args: Vec<Type> = td.params.iter().flatten().map(|_| self.fresh()).collect();
                 let r = if matches!(*ret, Type::Never) { self.fresh() } else { subst_params(&ret, &args) };
@@ -2116,7 +2139,7 @@ impl<'e> Checker<'e> {
                     if !td.effect {
                         return Err(self.fail(
                             "S0330",
-                            format!("{} is not a local effect", tick(&td.name)),
+                            format!("{} is not a local effect", tick(&self.env.type_name(eff))),
                             DiagParts::default().label("`handle` handles an effect declared with `effect`"),
                             &[],
                         ));
@@ -2125,7 +2148,7 @@ impl<'e> Checker<'e> {
                         Some(a) => a.clone(),
                         None => td.params.iter().flatten().map(|_| self.fresh()).collect(),
                     };
-                    (td.name.clone(), td.record.clone().unwrap_or_default(), args)
+                    (self.env.type_name(eff), td.record.clone().unwrap_or_default(), args)
                 };
                 self.clauses_fit(&name, &opsig, ops, wrap)?;
                 let st = match state {
@@ -3513,13 +3536,13 @@ impl<'e> Checker<'e> {
                     let s = suggest(ctor, &ctors);
                     return Err(self.fail(
                         "S0305",
-                        format!("{} has no constructor {}", tick(&td.name), tick(ctor)),
+                        format!("{} has no constructor {}", tick(&self.env.type_name(h)), tick(ctor)),
                         DiagParts::default()
-                            .label(format!("not a constructor of {}", tick(&td.name)))
+                            .label(format!("not a constructor of {}", tick(&self.env.type_name(h))))
                             .notes(if ctors.is_empty() {
-                                vec![format!("{} is a record; bind it to a name and read its fields", tick(&td.name))]
+                                vec![format!("{} is a record; bind it to a name and read its fields", tick(&self.env.type_name(h)))]
                             } else {
-                                vec![format!("{} has constructors {}", tick(&td.name), list(&ticks(&ctors)))]
+                                vec![format!("{} has constructors {}", tick(&self.env.type_name(h)), list(&ticks(&ctors)))]
                             })
                             .help(if s.is_empty() { vec![] } else { vec![Help::msg(format!("a constructor with a similar name exists: {}", tick(&s[0])))] }),
                         &[],

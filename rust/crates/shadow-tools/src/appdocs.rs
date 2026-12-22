@@ -7,8 +7,8 @@ use crate::docview::show_part;
 use crate::nav::served_name;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, DocMap, NsMap};
-use shadow_core::ast::{Def, Label, Type};
+use shadow_codebase::{Codebase, DocMap, NsMap, TableNames};
+use shadow_core::ast::{Def, Label, Type, plain_name};
 use shadow_core::error::ShadowError;
 use shadow_deploy::env::Environments;
 use shadow_lang::print::print_type;
@@ -161,12 +161,14 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     envs.cb.preload(rec.entries.values()).await?;
     let mut routes = vec![];
     let mut schedules = vec![];
+    let called = TableNames::new(&envs.cb, &ns);
+    let effects_as_called = |effects: &[String]| effects.iter().map(|e| called.effect(e)).collect::<Vec<_>>();
     for (route, hash) in &rec.entries {
         if route == router::ROUTER {
             continue;
         }
         let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
-        let effects = envs.effects_of(hash);
+        let effects = effects_as_called(&envs.effects_of(hash));
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         let d = envs.cb.get_def(hash).await?;
         let Def::Fn(t) = &*d else { continue };
@@ -234,7 +236,7 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         tables.push(TableDoc { name, hash, key, row, fields, migrations, summary: s });
     }
-    Ok(AppDocs { env: env.into(), ns: ns_hash, seq: rec.seq, grants: rec.config.grants.clone(), routes, schedules, tables })
+    Ok(AppDocs { env: env.into(), ns: ns_hash, seq: rec.seq, grants: effects_as_called(&rec.config.grants), routes, schedules, tables })
 }
 
 /// A JSON Schema for a type as the wire carries it (`to_wire_json`): records are objects,
@@ -259,9 +261,9 @@ fn schema(cb: &Codebase, t: &Type, depth: usize) -> Value {
                         props.insert(f.clone(), schema(cb, ft, depth + 1));
                     }
                     let req: Vec<&String> = rec.iter().filter(|(_, ft)| !matches!(ft, Type::Option { .. })).map(|(f, _)| f).collect();
-                    json!({ "type": "object", "title": td.name, "properties": props, "required": req })
+                    json!({ "type": "object", "title": plain_name(&td.name), "properties": props, "required": req })
                 } else {
-                    json!({ "title": td.name })
+                    json!({ "title": plain_name(&td.name) })
                 }
             }
             _ => json!({}),

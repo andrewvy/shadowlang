@@ -2,9 +2,9 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch};
-use crate::env::{Ctx, EnvBase, Lookups, NsNames, Pend, Pending, impl_index, table_type};
-use crate::names::{Came, Naming, Refs, Uses, by_name, hash_in};
-use crate::{BranchPtr, CbResult, Codebase, NsMap, Written, err, err_with, lib_alias_of, obj, store_err};
+use crate::env::{Ctx, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, table_type};
+use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
+use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -632,10 +632,42 @@ impl Codebase {
         ns: &'a NsMap,
         batch_terms: &'a IndexSet<String>,
         batch_types: &'a IndexMap<String, String>,
+        batch_tables: &'a IndexMap<String, String>,
         imports: &'a [Import],
         lookups: &'a Lookups,
     ) -> Ctx<'a> {
-        Ctx { cb: self, ns, batch_terms, batch_types, imports, lookups }
+        Ctx { cb: self, ns, batch_terms, batch_types, batch_tables, imports, lookups }
+    }
+
+    /// The names the types or tables declared here are made with (`TypeDef::name`,
+    /// `TableDef::name`), by the names they have in `ns`. One that is there already keeps its
+    /// own, whatever it is called now, so writing a renamed table again leaves it its rows. A
+    /// new one is made with the name it is given, unless another one here was made with that
+    /// and renamed since: then it is made as `name~2`, or the next number that is free, and so
+    /// is a type or table of its own.
+    fn made_as(&self, ns: &NsMap, kind: Kind, decls: &[&Decl]) -> IndexMap<String, String> {
+        let made = |h: &String| match self.try_def(h).as_deref() {
+            Some(Def::Type(t)) if kind == Kind::Type => Some(t.name.clone()),
+            Some(Def::Table(t)) if kind == Kind::Table => Some(t.name.clone()),
+            _ => None,
+        };
+        let mut holders: HashMap<String, Vec<&String>> = HashMap::new();
+        if !decls.is_empty() {
+            for (n, h) in ns.iter().filter(|(n, h)| self.kind_of(h) == Some(kind) && !self.is_pinned(ns, n)) {
+                if let Some(m) = made(h) {
+                    holders.entry(m).or_default().push(n);
+                }
+            }
+        }
+        let mut out = IndexMap::new();
+        for name in decls.iter().map(|d| d.name()) {
+            let taken = |m: &String| holders.get(m).is_some_and(|ns| ns.iter().any(|n| *n != name));
+            // Two names of one table (see `TableNames`): writing one again makes it its own.
+            let own = ns.get(name).and_then(made).filter(|m| kind == Kind::Type || !taken(m));
+            let new = || std::iter::once(name.to_string()).chain((2u32..).map(|i| format!("{name}~{i}"))).find(|m| !taken(m));
+            out.insert(name.to_string(), own.or_else(new).unwrap_or_else(|| name.to_string()));
+        }
+        out
     }
 
     fn guard(&self, base: &NsMap, name: &str, what: &str, pos: Option<shadow_core::error::Pos>) -> CbResult<()> {
@@ -814,6 +846,17 @@ impl Codebase {
                 if ns.contains_key(to) {
                     return Err(err("exists", format!("cannot name {} '{to}': name already in use", short_hash(&h))));
                 }
+                self.load_shallow([&h]).await?;
+                if let Def::Table(t) = &*self.def(&h)
+                    && let Some(now) = TableNames::new(self, &ns).of(&t.name).first()
+                {
+                    return Err(err_with(
+                        "exists",
+                        format!("cannot name {} '{to}': it is the table `{now}`, and a table has one name", short_hash(&h)),
+                        obj(&[("name", json!(now))]),
+                        DiagParts::default().help(vec![Help::msg(format!("to call the table something else: `shadow rename {now} {to}`"))]),
+                    ));
+                }
                 ns.insert(to.clone(), h.clone());
                 ops.push(PatchOp::Add { name: to.clone(), hash: h });
                 continue;
@@ -859,13 +902,16 @@ impl Codebase {
             let table_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Table { .. })).collect();
 
             // 1. Types, in dependency order.
+            let made_types = self.made_as(&ns, Kind::Type, &type_decls);
+            let made_tables = self.made_as(&ns, Kind::Table, &table_decls);
             let mut batch_types: IndexMap<String, String> = IndexMap::new();
             let none_terms: IndexSet<String> = IndexSet::new();
             for d in topo_types(&type_decls)? {
-                let td = match d {
+                let mut td = match d {
                     Decl::Type { name, asset: Some(path), pos, .. } => self.asset_decl(name, path, *pos, &req.assets).await?,
-                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &imports, &lookups))?,
+                    _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &lookups))?,
                 };
+                td.name = made_types[d.name()].clone();
                 written.insert(d.name().to_string(), lookups.types());
                 // An asset is a value, named like one: the type-name lint is not for it.
                 if !td.trait_ && td.asset.is_none() {
@@ -907,7 +953,7 @@ impl Codebase {
                 batch_tables.insert(d.name().to_string(), None);
             }
             for (n, h) in &ns {
-                if self.kind_of(h) != Some(crate::Kind::Table) || batch_tables.contains_key(n) || self.is_pinned(&ns, n) {
+                if self.kind_of(h) != Some(Kind::Table) || batch_tables.contains_key(n) || self.is_pinned(&ns, n) {
                     continue;
                 }
                 let d = self.def(h);
@@ -978,7 +1024,7 @@ impl Codebase {
             let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
             {
-                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &imports, &lookups);
+                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, &imports, &lookups);
                 // Resolve every definition before reporting, so one typo does not hide the next.
                 let mut unresolved: Vec<Box<ShadowError>> = vec![];
                 for d in term_decls.iter().filter(|_| !checked) {
@@ -1037,13 +1083,13 @@ impl Codebase {
 
             // Tables declared here: their types now, their hashes once their migrations are hashed.
             {
-                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &imports, &lookups);
+                let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &made_tables, &imports, &lookups);
                 for d in &table_decls {
                     let r = resolve_table_decl(d, &ctx);
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
                         Ok(t) => {
-                            resolved_tables.insert(d.name().to_string(), t);
+                            resolved_tables.insert(d.name().to_string(), ResolvedTable { name: made_tables[d.name()].clone(), ..t });
                         }
                         Err(mut e) => {
                             e.detail.entry("def").or_insert(json!(d.name()));
@@ -1052,16 +1098,16 @@ impl Codebase {
                     }
                 }
             }
-            let mut table_types: IndexMap<String, Type> = IndexMap::new();
+            let mut table_types = PendingTables::new();
             for (n, t) in &batch_tables {
-                let ty = match t {
-                    Some(t) => table_type(&t.key, &t.row),
+                let (made, key, row) = match t {
+                    Some(t) => (&t.name, &t.key, &t.row),
                     None => {
                         let r = &resolved_tables[n];
-                        table_type(&r.key, &r.row)
+                        (&r.name, &r.key, &r.row)
                     }
                 };
-                table_types.insert(n.clone(), ty);
+                table_types.insert(n.clone(), PendTable { ty: table_type(key, row), made: made.clone() });
             }
 
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
@@ -1268,7 +1314,7 @@ impl Codebase {
                         continue;
                     }
                     // A table names the functions of its migrations by hash: any name will do.
-                    let by_hash = info.kind == crate::Kind::Table && !self.is_type_hash(&x);
+                    let by_hash = info.kind == Kind::Table && !self.is_type_hash(&x);
                     let gone = |w: &Option<String>| w.as_ref().filter(|_| !by_hash).map_or(!live.contains(&x), |w| names.contains(&w));
                     if calls(n, &x).iter().any(gone) {
                         users.push(format!("{n} uses {}", short_hash(&x)));
@@ -1293,7 +1339,7 @@ impl Codebase {
                 let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
                 let pinned = self.is_pinned(&ns, n);
                 // Another library's code is not this codebase's to change after an upgrade.
-                if info.kind == crate::Kind::Lib || (pinned && unpinned.is_empty()) {
+                if info.kind == Kind::Lib || (pinned && unpinned.is_empty()) {
                     continue;
                 }
                 for x in &info.deps {
@@ -1411,7 +1457,7 @@ impl Codebase {
                 }
             };
             // A table doesn't follow its old shapes and migrations: any name that holds them will do.
-            if self.kind_of(h) == Some(crate::Kind::Table) {
+            if self.kind_of(h) == Some(Kind::Table) {
                 for (x, names) in &mut uses {
                     names.iter_mut().for_each(|w| *w = w.take().filter(|w| ns.get(w) == Some(x)));
                 }
@@ -1441,7 +1487,8 @@ impl Codebase {
         let mut batch = Batch::default();
         let mut types = TypesWritten::new();
         {
-            let ctx = self.name_ctx(ns, edited, batch_types, imports, lookups);
+            let no_tables = IndexMap::new();
+            let ctx = self.name_ctx(ns, edited, batch_types, &no_tables, imports, lookups);
             for d in term_decls {
                 let Ok((td, test)) = resolve_term_decl(d, &ctx) else { return Ok(None) };
                 types.insert(d.name().to_string(), lookups.types());
@@ -1450,7 +1497,7 @@ impl Codebase {
         }
         let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
-        let around = Around { cb: self, ns, tables: &IndexMap::new(), base: env_base, edited, source: req.source.as_deref() };
+        let around = Around { cb: self, ns, tables: &PendingTables::new(), base: env_base, edited, source: req.source.as_deref() };
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);

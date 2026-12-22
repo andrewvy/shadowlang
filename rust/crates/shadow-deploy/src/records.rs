@@ -521,8 +521,13 @@ pub struct Evidence {
     /// Secrets and settings that change (configure only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_change: Option<ConfigChange>,
+    /// What becomes of each table, as `shadow_runtime::tablecheck::TableEvidence` writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tables: Option<Vec<Value>>,
+    /// Tables the version served now uses and this one doesn't, with rows in the database that
+    /// stay there. Shown, not signed: what the database holds can change while a request waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<LeftTable>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<LibraryChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,6 +547,16 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_settings: Option<RouteSettingsMap>,
     pub time: String,
+}
+
+/// A table an environment stops using.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LeftTable {
+    /// The name it was made with, which its rows are kept under.
+    pub table: String,
+    /// What the version served now calls it, if that is another name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
 }
 
 /// A route whose handler's return type (or its `Result`'s `Ok` or `Err`) answers through an
@@ -603,6 +618,7 @@ impl Evidence {
             policy_change: None,
             config_change: None,
             tables: None,
+            left: vec![],
             libraries: None,
             approval: None,
             routed: None,

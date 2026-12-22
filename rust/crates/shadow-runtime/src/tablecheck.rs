@@ -4,7 +4,7 @@
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, TableNames};
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
@@ -22,7 +22,11 @@ fn store_err(e: impl std::fmt::Display) -> Box<ShadowError> {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TableEvidence {
+    /// The name the table was made with: its rows are kept under it, and grants name it.
     pub name: String,
+    /// What the new version calls it, if that is another name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub called: Option<String>,
     /// Row shape the new version reads and writes.
     pub row: String,
     /// Row shape the version served now uses, when it uses this table.
@@ -41,6 +45,19 @@ pub struct TableEvidence {
     /// for as long as the environment can go back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drops: Vec<String>,
+    /// The version served now doesn't use this table, and the database has it from before: the
+    /// new version finds the rows it held then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub back: Option<bool>,
+}
+
+/// What a change of version means for an environment's tables.
+pub struct TableCheck {
+    pub tables: Vec<TableEvidence>,
+    /// Tables in the database that the version served now uses and the new one doesn't, by the
+    /// names they were made with. Nothing removes their rows.
+    pub left: Vec<String>,
+    pub blocked: Vec<String>,
 }
 
 /// The fields of a row type, if it is a record that code reads by field.
@@ -165,7 +182,8 @@ pub async fn check_tables(
     kind: CheckKind,
     one_way: bool,
     type_name: &(dyn Fn(&str) -> Option<String> + Sync),
-) -> Result<(Vec<TableEvidence>, Vec<String>)> {
+    names: &TableNames,
+) -> Result<TableCheck> {
     let show = |tag: &str| match type_name(tag) {
         Some(n) => format!("{n} ({})", short_hash(tag)),
         None => short_hash(tag),
@@ -178,7 +196,19 @@ pub async fn check_tables(
     // Tables migrate when a server swaps versions, so the database holds exactly one shape
     // per table, which its engine reports here. None: no server has kept tables yet.
     let sql = read_sql_state(store, env).await?;
-    for (name, list) in &next {
+    let held = |made: &String| sql.as_ref().is_some_and(|s| s.tables.contains_key(made));
+    for (made, list) in &next {
+        // People know a table by what it is called, the database by the name it was made with.
+        let name = names.called(made);
+        let called = names.of(made);
+        if kind == CheckKind::Promote && called.len() > 1 {
+            let again = called.iter().find(|n| *n == made).unwrap_or(&called[0]);
+            blocked.push(format!(
+                "table {name}: {} are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view {again} | shadow edit -`), or delete the one that isn't used",
+                called.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" and ")
+            ));
+            continue;
+        }
         if list.len() > 1 {
             let hs: Vec<String> = list.iter().map(|(h, _)| short_hash(h)).collect();
             blocked.push(format!(
@@ -190,14 +220,14 @@ pub async fn check_tables(
         }
         let (shapes, held_edges, key_kind) = match &sql {
             Some(s) => {
-                let t = s.tables.get(name);
-                (t.map(|t| vec![t.shape.clone()]).unwrap_or_default(), s.edges.get(name).cloned().unwrap_or_default(), t.map(|t| t.key.clone()))
+                let t = s.tables.get(made);
+                (t.map(|t| vec![t.shape.clone()]).unwrap_or_default(), s.edges.get(made).cloned().unwrap_or_default(), t.map(|t| t.key.clone()))
             }
             None => (vec![], vec![], None),
         };
         let d = &list[0].1;
         let tag = row_tag(&d.row);
-        let was = old.get(name).and_then(|l| l.first()).map(|x| x.1.clone());
+        let was = old.get(made).and_then(|l| l.first()).map(|x| x.1.clone());
         // A shape's tags in other hash versions count as that shape: rows the same code wrote
         // when it was loaded in sh1 pass to its sh2 tags unchanged.
         let mut edges = table_edges_in(&cb.store, d).await;
@@ -206,7 +236,8 @@ pub async fn check_tables(
         }
         edges.extend(held_edges);
         let mut ev = TableEvidence {
-            name: name.clone(),
+            name: made.clone(),
+            called: (name != *made).then(|| name.clone()),
             row: tag.clone(),
             served: was.as_ref().map(|w| row_tag(&w.row)),
             row_name: None,
@@ -214,6 +245,7 @@ pub async fn check_tables(
             shapes: shapes.clone(),
             one_way: None,
             drops: vec![],
+            back: (was.is_none() && held(made)).then_some(true),
         };
         if let Some(w) = &was {
             let kept = fields(cb, &d.row);
@@ -257,7 +289,7 @@ pub async fn check_tables(
                 ));
             }
         }
-        if ways.contains(name) {
+        if ways.contains(made) {
             ev.one_way = Some(true);
             if !one_way && !unreadable {
                 let tail = match &sql {
@@ -272,7 +304,8 @@ pub async fn check_tables(
         }
         tables.push(ev);
     }
-    Ok((tables, blocked))
+    let left = old.keys().filter(|made| !next.contains_key(*made) && held(made)).cloned().collect();
+    Ok(TableCheck { tables, left, blocked })
 }
 
 /// The key type's name, its `t` tag ("Int" or "Text").

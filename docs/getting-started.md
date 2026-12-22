@@ -546,6 +546,8 @@ fn sumOfSquares(xs: List<Int>): Int {
 
 No hash changed, so nothing needs retesting or redeploying. Every place that used `square` now *shows* `math.square`, because names are looked up when code is displayed, not when it is stored.
 
+A type or a table you rename is still the same one. What you then declare under its old name is a new one, even if it looks the same.
+
 ### Replacing a definition
 
 To change a function, write the new version under the same name and `shadow edit` it. Make `High` print more calmly:
@@ -1323,6 +1325,12 @@ CREATE TABLE "todos" (
 ```
 
 `Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. Lists, variants, nested records and `Json` are kept as plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
+
+**Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. `promote` shows both names (`table tasks (kept as todos)`).
+
+A `todos` you declare after that is another table, and it starts empty. The database and the grants call it `todos~2`; your code never sees the number.
+
+A table that a new version no longer uses is not deleted: `promote` says so (`table todos is not used any more; its rows stay in the database`). It also tells you when a version brings such a table back, because then its old rows are back too.
 
 **Your own managed database.** To keep the rows in a Postgres you run or rent instead, give the server its connection:
 

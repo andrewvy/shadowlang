@@ -9,6 +9,8 @@ use shadow_db::driver::{DriverModule, SqlDriver, SqlValue, open_database};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::records::{Evidence, LeftTable};
+use shadow_deploy::review::format_evidence;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
 use shadow_runtime::value::Value;
@@ -59,7 +61,8 @@ fn routes() -> IndexMap<String, String> {
 }
 
 async fn edit(envs: &mut Environments, source: &str, renames: Vec<(String, String)>) {
-    let req = EditRequest { source: Some(source.into()), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let source = Some(source.to_string()).filter(|s| !s.is_empty());
+    let req = EditRequest { source, renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     envs.cb.edit("main", &req).await.unwrap();
 }
 
@@ -119,6 +122,10 @@ fn columns(url: &str, table: &str) -> Vec<String> {
 async fn text(c: &reqwest::Client, r: reqwest::RequestBuilder) -> String {
     let _ = c;
     r.send().await.unwrap().text().await.unwrap()
+}
+
+async fn refresh(c: &reqwest::Client, base: &str) {
+    c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
 }
 
 async fn json(r: reqwest::RequestBuilder) -> serde_json::Value {
@@ -208,4 +215,80 @@ async fn promote_checks_paths_against_what_the_database_holds_without_opening_it
     let (evidence, ..) = fx.envs.evaluate("prod", &h2, &PromoteOptions::default()).await.unwrap();
     let blocked = regex::Regex::new(r"table links: prod holds rows written as .*no migration leads").unwrap();
     assert!(evidence.blocked.iter().any(|b| blocked.is_match(b)), "{:?}", evidence.blocked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renamed_table_keeps_its_rows_and_what_is_made_under_its_old_name_has_none() {
+    let mut fx = setup().await;
+    let (srv, _, base) = start(&fx).await;
+    let c = reqwest::Client::new();
+    c.post(format!("{base}/links/a")).body("https://a").send().await.unwrap();
+
+    // Served under its new name: the same table, its rows and its grant.
+    fx.envs.configure("prod", None, Some(vec!["Db<links>".into()]), None, "human:morgan", None).await.unwrap();
+    edit(&mut fx.envs, &V1.replace("{Db}", "{Db<links>}"), vec![]).await;
+    edit(&mut fx.envs, "", vec![("links".into(), "archive".into())]).await;
+    let (h, _) = ns(&mut fx.envs).await;
+    let r = fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let tables = r.evidence.tables.clone().unwrap();
+    assert_eq!((tables.len(), &tables[0]["name"], &tables[0]["called"]), (1, &"links".into(), &"archive".into()));
+    assert!(format_evidence(&r.evidence).contains("  table archive (kept as links): rows Link "), "{}", format_evidence(&r.evidence));
+    refresh(&c, &base).await;
+    assert_eq!(json(c.get(format!("{base}/links/a"))).await, serde_json::json!({ "url": "https://a", "hits": 0 }));
+
+    // A new `links` needs a grant of its own, by a name of its own, and starts empty.
+    let counted = "table links: Table<Text, Link>\nfn count(): Int / {Db<links>} { Table.count(links) }";
+    edit(&mut fx.envs, counted, vec![]).await;
+    let (with_new, _) = ns(&mut fx.envs).await;
+    let e = fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.err().unwrap();
+    assert!(e.text.ends_with("GET /count needs Db<links~2> (the table `links`), which prod does not grant"), "{}", e.text);
+    let (evidence, ..) = fx.envs.evaluate("prod", &with_new, &PromoteOptions::default()).await.unwrap();
+    let said = format_evidence(&evidence);
+    assert!(said.contains("--grant <current grants>,Db<links~2>`"), "{said}");
+    assert!(said.contains("  effects POST /links/:code: {Db<links> (the table `archive`)}\n"), "{said}");
+    assert!(said.contains("  effects GET /count: {Db<links~2> (the table `links`)}  (+Db<links~2> -Db<links>)\n"), "{said}");
+    fx.envs.configure("prod", None, Some(vec!["Db<links>".into(), "Db<links~2>".into()]), None, "human:morgan", None).await.unwrap();
+    fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.unwrap();
+    refresh(&c, &base).await;
+    assert_eq!(text(&c, c.get(format!("{base}/count"))).await, "0");
+    assert_eq!(json(c.get(format!("{base}/links/a"))).await["url"], "https://a");
+
+    // A table that goes out of use is named, and so is one that comes back with its rows.
+    edit(&mut fx.envs, "fn count(): Int / {Db<archive>} { Table.count(archive) }", vec![]).await;
+    let (without, _) = ns(&mut fx.envs).await;
+    let r = fx.envs.promote("prod", &without, "human:morgan", PromoteOptions::default()).await.unwrap();
+    assert_eq!(r.evidence.left, [LeftTable { table: "links~2".into(), called: Some("links".into()) }]);
+    let said = format_evidence(&r.evidence);
+    assert!(said.contains("  table links (kept as links~2) is not used any more; its rows stay in the database"), "{said}");
+    let r = fx.envs.promote("prod", &with_new, "human:morgan", PromoteOptions::default()).await.unwrap();
+    assert!(r.evidence.left.is_empty());
+    let said = format_evidence(&r.evidence);
+    assert!(said.contains("  table links (kept as links~2): rows Link ") && said.contains(", used again with the rows it held before"), "{said}");
+    // A rollback says the same of the tables it changes between.
+    let (back, _) = fx.envs.get("prod").await.unwrap().unwrap();
+    fx.envs.rollback("prod", None, "human:morgan", None).await.unwrap();
+    let (now, _) = fx.envs.get("prod").await.unwrap().unwrap();
+    assert_ne!(now.ns, back.ns);
+    let body = fx.store.get(&format!("evidence/{}", now.evidence.unwrap())).await.unwrap().unwrap().body;
+    let evidence: Evidence = serde_json::from_str(&body).unwrap();
+    assert_eq!(evidence.left, [LeftTable { table: "links~2".into(), called: Some("links".into()) }]);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn one_table_under_two_names_is_not_promoted() {
+    // As older builds let it be, or two branches that each renamed the table.
+    let mut fx = setup().await;
+    let (_, mut m) = ns(&mut fx.envs).await;
+    let links = m["links"].clone();
+    m.insert("archive".into(), links);
+    let h = fx.envs.cb.put_ns(&m);
+    fx.envs.cb.flush().await.unwrap();
+    let (evidence, ..) = fx.envs.evaluate("prod", &h, &PromoteOptions::default()).await.unwrap();
+    assert_eq!(
+        evidence.blocked,
+        [
+            "table archive: `archive` and `links` are names of one table here, so what one writes the others read; save the one that should be a new, empty table again (`shadow view links | shadow edit -`), or delete the one that isn't used"
+        ]
+    );
 }

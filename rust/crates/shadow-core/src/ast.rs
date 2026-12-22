@@ -433,8 +433,20 @@ pub struct TermDef {
     pub spans: Option<Arc<DeclSpans>>,
 }
 
+/// The name people read for the one a type or table was made with (`TypeDef::name`,
+/// `TableDef::name`): `User` for `User~2`, the second one made as `User` on a branch that had
+/// renamed the first.
+pub fn plain_name(made: &str) -> &str {
+    match made.rsplit_once('~') {
+        Some((name, nth)) if !nth.is_empty() && nth.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => made,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypeDef {
+    /// The name the type was made with. It is part of what the type is, so two types with the
+    /// same fields are two types, and it stays when the type is renamed.
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<String>>,
@@ -482,6 +494,8 @@ pub struct Migration {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableDef {
+    /// The name the table was made with. Its rows are kept under it, and `Db<name>` grants name
+    /// the table by it, so it stays when the table is renamed.
     pub name: String,
     pub key: Type,
     pub row: Type,

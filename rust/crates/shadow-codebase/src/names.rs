@@ -17,13 +17,13 @@
 //! A library's code is nobody's to edit here. What it calls things is not kept either: it is
 //! read with the library's own names, never with this codebase's.
 
-use crate::{Codebase, NsMap};
+use crate::{Codebase, Kind, NsMap};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr, table_eff};
 use shadow_lang::print::{Imported, Names, print_def};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +71,60 @@ struct LibNames<'a> {
     any: HashMap<&'a str, &'a str>,
 }
 
+/// What the tables of a namespace are called. A table keeps the name it was made with when it
+/// is renamed: its rows are kept under that name, and effects and grants name the table by it.
+#[derive(Debug, Clone, Default)]
+pub struct TableNames {
+    /// The name a table was made with -> its names now, in order. Only one, but for branches
+    /// that made a table each under one name, or an older build that let two names have one.
+    called: HashMap<String, Vec<String>>,
+    names: HashSet<String>,
+}
+
+impl TableNames {
+    pub fn new(cb: &Codebase, ns: &NsMap) -> TableNames {
+        let mut out = TableNames::default();
+        for (n, h) in ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(Kind::Table)) {
+            if let Some(Def::Table(t)) = cb.try_def(h).as_deref() {
+                out.called.entry(t.name.clone()).or_default().push(n.clone());
+                out.names.insert(n.clone());
+            }
+        }
+        out.called.values_mut().for_each(|ns| ns.sort_by(|a, b| utf16_cmp(a, b)));
+        out
+    }
+
+    /// The names of the table made as `made`.
+    pub fn of(&self, made: &str) -> &[String] {
+        self.called.get(made).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// What the table made as `made` is called. One that is gone is called what it was made as,
+    /// with a number where another table has that name by now.
+    pub fn called(&self, made: &str) -> String {
+        match self.of(made).first() {
+            Some(n) => n.clone(),
+            None if self.names.contains(made) => format!("{made}~1"),
+            None => made.to_string(),
+        }
+    }
+
+    /// An effect as code that uses these tables writes it: `Db<memos>` for `Db<notes>`, once
+    /// `notes` was renamed to `memos`.
+    pub fn effect(&self, e: &str) -> String {
+        table_eff(e).map_or_else(|| e.to_string(), |made| format!("Db<{}>", self.called(made)))
+    }
+
+    /// An effect as an environment grants it, with the table it is for if that is called
+    /// something else now: "Db<notes> (the table `memos`)".
+    pub fn grant(&self, e: &str) -> String {
+        match table_eff(e).and_then(|made| self.of(made).first().filter(|n| *n != made)) {
+            Some(now) => format!("{e} (the table `{now}`)"),
+            None => e.to_string(),
+        }
+    }
+}
+
 /// What the definitions of a namespace call the hashes they refer to.
 pub struct Naming<'a> {
     pub(crate) ns: &'a NsMap,
@@ -79,6 +133,7 @@ pub struct Naming<'a> {
     /// The aliases of the libraries pinned here.
     libs: Vec<&'a str>,
     lib_names: OnceLock<LibNames<'a>>,
+    tables: OnceLock<TableNames>,
 }
 
 /// Keep the earlier of two names of one hash.
@@ -96,7 +151,7 @@ impl<'a> Naming<'a> {
             }
             earlier(&mut first, h, n);
         }
-        Naming { ns, first, libs, lib_names: OnceLock::new() }
+        Naming { ns, first, libs, lib_names: OnceLock::new(), tables: OnceLock::new() }
     }
 
     /// The alias of the library a name is mounted from.
@@ -343,9 +398,12 @@ impl Names for WrittenNames<'_, '_> {
             return Some(h.to_string());
         }
         match self.cb.try_def(h).as_deref() {
-            Some(Def::Type(t)) => Some(t.name.clone()),
+            Some(Def::Type(t)) => Some(plain_name(&t.name).to_string()),
             _ => None,
         }
+    }
+    fn table(&self, made: &str) -> Option<String> {
+        Some(self.naming.tables.get_or_init(|| TableNames::new(self.cb, self.naming.ns)).called(made))
     }
 }
 

@@ -13,6 +13,10 @@ use std::collections::HashMap;
 pub trait Names {
     fn term(&self, h: &str) -> Option<String>;
     fn type_(&self, h: &str) -> Option<String>;
+    /// What a table is called, by the name it was made with (which is how effects name it).
+    fn table(&self, _made: &str) -> Option<String> {
+        None
+    }
     /// How code that refers to a definition by name (rather than by hash) shows that name.
     fn written(&self, name: &str) -> String {
         name.to_string()
@@ -50,6 +54,9 @@ impl Names for Imported<'_> {
     }
     fn type_(&self, h: &str) -> Option<String> {
         self.names.type_(h).map(|n| shorten(&n, self.imports))
+    }
+    fn table(&self, made: &str) -> Option<String> {
+        self.names.table(made).map(|n| shorten(&n, self.imports))
     }
     fn written(&self, name: &str) -> String {
         shorten(&self.names.written(name), self.imports)
@@ -136,6 +143,9 @@ pub fn print_effect(x: &str, tparams: &[String], names: Option<&dyn Names>) -> S
         && shadow_core::hash::is_hash_like(h)
     {
         return format!("{base}<{}>", names.and_then(|n| n.type_(h)).unwrap_or_else(|| short_hash(h)));
+    }
+    if let Some(n) = crate::core::table_eff(x).and_then(|made| names?.table(made)) {
+        return format!("Db<{n}>");
     }
     if is_local_eff(x) {
         let (h, args) = parse_local_eff(x);

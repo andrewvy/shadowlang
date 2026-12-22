@@ -619,6 +619,7 @@ fn edits_match_the_corpus() {
             || newer_help(&got, &want)
             || std_name_now_unknown(&got, &want, &source)
             || email_was_closest(&got, &want)
+            || param_had_a_number(&got, &want)
         {
             ok += 1;
         } else {
@@ -651,7 +652,7 @@ fn edits_match_the_corpus() {
         }
         let got_v = json!({ "result": got_json, "diff": line_diff(source, &got.source, "input.shd") });
         let want = json!({ "result": f["result"], "diff": f["diff"] });
-        if got_v == want || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v)) {
+        if got_v == want || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v)) || param_had_a_number(&got_v, &want) {
             ok += 1;
         } else {
             bad += 1;
@@ -670,6 +671,13 @@ fn edits_match_the_corpus() {
     if only.is_none() {
         assert_eq!(removed, REMOVED_CASES, "cases and fixes skipped for calling a removed builtin");
     }
+}
+
+/// The lint for an unused effect named a type parameter as it is stored, `$0`; now as it is
+/// written, `e`.
+fn param_had_a_number(got: &Value, want: &Value) -> bool {
+    let want = serde_json::to_string(want).unwrap();
+    want.contains(" declares `$0`") && serde_json::from_str::<Value>(&want.replace("`$0`", "`e`")).unwrap() == *got
 }
 
 /// A misspelt library name (`std.Validate.reqired`) was "#94f5305453 is a library, not a value"

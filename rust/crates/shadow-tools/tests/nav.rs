@@ -111,6 +111,21 @@ async fn find_by_type_shape_matches_regardless_of_names_order_or_extra_parameter
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_type_takes_an_effect_for_what_it_covers() {
+    let (mut envs, _d) = setup().await;
+    let src = "table jots: Table<Text, Int>\nfn jots.of(id: Text): Option<Int> / {Db<jots>} { Table.get(jots, id) }";
+    edit(&mut envs.cb, src, "agent:a", "a table").await;
+    let rename = EditRequest { renames: vec![("jots".into(), "tallies".into())], author: "agent:a".into(), intent: "rename".into(), ..Default::default() };
+    envs.cb.edit("main", &rename).await.unwrap();
+    let ns = ns(&mut envs).await;
+    let found = |effects: &str| {
+        Navigator::find_by_type(&envs.cb, &ns, &format!("Text -> Option<Int> / {{{effects}}}"), 50).unwrap().iter().any(|h| h.name == "jots.of")
+    };
+    assert!(found("Db") && found("Db<tallies>") && found("Log, Db"), "by all of `Db`, or by the table as it is called");
+    assert!(!found("") && !found("Log") && !found("Db<notes>"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn find_by_effect_direct_and_through_whom() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
     let (mut envs, _d) = setup().await;

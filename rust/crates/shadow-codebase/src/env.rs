@@ -1,9 +1,9 @@
 //! What name resolution and the checker see of a namespace.
 
-use crate::{Codebase, NsMap, err, err_with, obj};
+use crate::{Codebase, NsMap, TableNames, err, err_with, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::json;
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
 use shadow_lang::core::is_builtin_typedef;
@@ -38,10 +38,22 @@ pub fn table_type(key: &Type, row: &Type) -> Type {
     Type::Named { h: "Table".into(), args: Some(vec![key.clone(), row.clone()]) }
 }
 
+/// A table of the patch being computed, not hashed yet.
+#[derive(Debug, Clone)]
+pub struct PendTable {
+    /// `Table<Key, Row>`.
+    pub ty: Type,
+    /// The name it is made with (`TableDef::name`).
+    pub made: String,
+}
+
+pub type PendingTables = IndexMap<String, PendTable>;
+
 /// Names for printing: the first name of each hash in a namespace.
 pub struct NsNames<'a> {
     cb: &'a Codebase,
     rev: Arc<HashMap<String, String>>,
+    tables: Arc<TableNames>,
 }
 
 impl<'a> NsNames<'a> {
@@ -53,7 +65,7 @@ impl<'a> NsNames<'a> {
         for (h, n) in extra {
             rev.insert(h.clone(), n.clone());
         }
-        NsNames { cb, rev: Arc::new(rev) }
+        NsNames { cb, rev: Arc::new(rev), tables: Arc::new(TableNames::new(cb, ns)) }
     }
 }
 
@@ -69,9 +81,12 @@ impl Names for NsNames<'_> {
             return Some(h.to_string());
         }
         match self.cb.try_def(h).as_deref() {
-            Some(Def::Type(t)) => Some(t.name.clone()),
+            Some(Def::Type(t)) => Some(plain_name(&t.name).to_string()),
             _ => None,
         }
+    }
+    fn table(&self, made: &str) -> Option<String> {
+        Some(self.tables.called(made))
     }
 }
 
@@ -112,6 +127,8 @@ pub struct Ctx<'a> {
     pub ns: &'a NsMap,
     pub batch_terms: &'a IndexSet<String>,
     pub batch_types: &'a IndexMap<String, String>,
+    /// The tables of the patch, each with the name it is made with.
+    pub batch_tables: &'a IndexMap<String, String>,
     /// The `use` lines of the file being edited.
     pub imports: &'a [shadow_lang::surface::Import],
     pub lookups: &'a Lookups,
@@ -235,9 +252,28 @@ impl NameCtx for Ctx<'_> {
             _ => None,
         }
     }
+    fn table(&self, name: &str) -> Option<String> {
+        self.table_direct(name).or_else(|| {
+            let t = self.expansions(name).iter().find_map(|f| self.table_direct(f));
+            if t.is_some() {
+                self.note(name);
+            }
+            t
+        })
+    }
 }
 
 impl Ctx<'_> {
+    /// The table with this full name, as the name it was made with.
+    fn table_direct(&self, name: &str) -> Option<String> {
+        if let Some(made) = self.batch_tables.get(name) {
+            return Some(made.clone());
+        }
+        match self.cb.try_def(self.ns.get(name)?).as_deref() {
+            Some(Def::Table(t)) => Some(t.name.clone()),
+            _ => None,
+        }
+    }
     /// A definition by its full name: a reference stays the name it was written with until the
     /// patch is hashed.
     fn term_direct(&self, name: &str) -> Option<Expr> {
@@ -379,7 +415,7 @@ pub struct Env<'a> {
     pub cb: &'a Codebase,
     pub ns: &'a NsMap,
     pub pending: &'a Pending,
-    pub tables: &'a IndexMap<String, Type>,
+    pub tables: &'a PendingTables,
     names: NsNames<'a>,
     sealed: Arc<HashMap<String, String>>,
     /// The namespace's trait impls (name, hash), in namespace order.
@@ -391,6 +427,7 @@ pub struct Env<'a> {
 /// out once for the many definitions an edit checks against the same namespace.
 pub struct EnvBase {
     rev: Arc<HashMap<String, String>>,
+    tables: Arc<TableNames>,
     sealed: Arc<HashMap<String, String>>,
     impls: Arc<Vec<(String, String)>>,
 }
@@ -409,7 +446,8 @@ impl EnvBase {
             }
         }
         let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
-        EnvBase { rev: NsNames::new(cb, ns, &[]).rev, sealed: Arc::new(sealed), impls: Arc::new(impls) }
+        let NsNames { rev, tables, .. } = NsNames::new(cb, ns, &[]);
+        EnvBase { rev, tables, sealed: Arc::new(sealed), impls: Arc::new(impls) }
     }
 
     /// The namespace's trait impls (name, hash), in namespace order.
@@ -419,18 +457,18 @@ impl EnvBase {
 }
 
 impl<'a> Env<'a> {
-    pub fn new(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a IndexMap<String, Type>) -> Env<'a> {
+    pub fn new(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a PendingTables) -> Env<'a> {
         Env::with_base(cb, ns, pending, tables, &EnvBase::new(cb, ns))
     }
 
     /// [`Env::new`] from parts already worked out for this namespace.
-    pub fn with_base(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a IndexMap<String, Type>, base: &EnvBase) -> Env<'a> {
+    pub fn with_base(cb: &'a Codebase, ns: &'a NsMap, pending: &'a Pending, tables: &'a PendingTables, base: &EnvBase) -> Env<'a> {
         Env {
             cb,
             ns,
             pending,
             tables,
-            names: NsNames { cb, rev: base.rev.clone() },
+            names: NsNames { cb, rev: base.rev.clone(), tables: base.tables.clone() },
             sealed: base.sealed.clone(),
             impls: base.impls.clone(),
             index: OnceCell::new(),
@@ -458,7 +496,7 @@ impl TypeEnv for Env<'_> {
     fn term_sig(&self, e: &Expr) -> TResult<Type> {
         if let ExprKind::BRef { name, .. } = &e.k {
             if let Some(t) = self.tables.get(name) {
-                return Ok(t.clone());
+                return Ok(t.ty.clone());
             }
             if let Some(p) = self.pending.get(name) {
                 return Ok(p.d.sig.clone());
@@ -525,13 +563,30 @@ impl TypeEnv for Env<'_> {
     }
     fn table_name(&self, e: &Expr) -> Option<String> {
         if let ExprKind::BRef { name, .. } = &e.k
-            && self.tables.contains_key(name)
+            && let Some(t) = self.tables.get(name)
         {
-            return Some(name.clone());
+            return Some(t.made.clone());
         }
         match &*self.cb.def(self.stored(e)?) {
             Def::Table(t) => Some(t.name.clone()),
             _ => None,
         }
+    }
+    fn table_called(&self, made: &str) -> Option<String> {
+        Names::table(self, made)
+    }
+}
+
+/// How the code being checked reads, for messages: the namespace's names, and the patch's own
+/// for the tables it makes.
+impl Names for Env<'_> {
+    fn term(&self, h: &str) -> Option<String> {
+        self.names.term(h)
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        self.names.type_(h)
+    }
+    fn table(&self, made: &str) -> Option<String> {
+        self.tables.iter().find(|(_, t)| t.made == made).map(|(n, _)| n.clone()).or_else(|| self.names.table(made))
     }
 }
