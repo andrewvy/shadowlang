@@ -6,6 +6,10 @@
 //!   Bool           -> bool   (INTEGER 0/1 / BOOLEAN)
 //!   Bytes          -> bytes  (BLOB / BYTEA)
 //!   Low | High     -> name   (TEXT): a constructor's name, of a type where none takes an argument
+//!   std's types    -> what stands for one: a Date is the text 2026-11-30, an Instant
+//!                     2026-11-30T09:00:00.000Z, a Duration its milliseconds, a Dec the number
+//!                     3.50 (TEXT / NUMERIC), and a digest or a public key its text
+//!   { raw: T }     -> T's column, for an opaque type around one value
 //!   Option<T>      -> T's column, nullable: None is NULL
 //!   anything else  -> json   (TEXT checked by json_valid / JSONB): lists, records, other
 //!                             variants and Json, written as plain JSON (below)
@@ -16,11 +20,13 @@
 //! Plain JSON, so other tools can read it: a record is an object of its fields,
 //! a list an array, None null, Some(x) x (or {"Some": x} when x could itself be
 //! null), a constructor with no arguments its name ("Open"), one with arguments
-//! {"Name": x} or {"Name": [x, y]}, Bytes base64, Json as is, Unit null.
+//! {"Name": x} or {"Name": [x, y]}, Bytes base64, Json as is, Unit null, a date or another of
+//! std's types as in a column of its own (a Dec is the text "3.50"), and an opaque type around one
+//! value that value: a Set is an array.
 //!
 //! Which columns a table has is kept beside it, so rows read back the way they were written. One
-//! that an earlier build wrote with other columns (it kept names as JSON) gets those of this build
-//! when a server prepares it.
+//! that an earlier build wrote with other columns (it kept names as JSON, and dates as JSON of
+//! what is inside them) gets those of this build when a server prepares it.
 
 use crate::driver::{ColumnSpec, Kind, SqlValue};
 use base64::Engine;
@@ -28,9 +34,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_core::ast::{Def, Type, TypeDef};
 use shadow_core::nested;
+use shadow_lang::column::{ColumnType, StandIn, StdType, stand_in};
+use shadow_runtime::cells::{self, Cell};
 use shadow_runtime::eval::{Defs, Error, check_data, rt_error};
 use shadow_runtime::value::{CtorVal, Fields, Value, json_int, stringify};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::sync::{Arc, RwLock};
 
 /// How a column keeps the values of its type. An earlier build that finds one it doesn't know
@@ -45,17 +55,28 @@ pub enum Keeps {
     Json,
     /// The name of a constructor.
     Name,
+    /// What stands for the value, in such a column: the text of a date, or what an opaque type is
+    /// around. In JSON, it is what stands for the values inside.
+    Of(Kind),
 }
 
 impl Keeps {
-    fn of(env: &TypeEnv, t: &Type) -> Keeps {
-        match t {
-            Type::Int => Keeps::Int,
-            Type::Text => Keeps::Text,
-            Type::Bool => Keeps::Bool,
-            Type::Named { h, .. } if h == "Bytes" => Keeps::Bytes,
-            Type::Named { h, .. } if env.def(h).names().is_some() => Keeps::Name,
-            _ => Keeps::Json,
+    fn values_of(env: &TypeEnv, t: &Type) -> Keeps {
+        match env.column_type(t) {
+            Some(c) => Keeps::those(&c),
+            None if env.stand_in_within(t) => Keeps::Of(Kind::Json),
+            None => Keeps::Json,
+        }
+    }
+
+    fn those(c: &ColumnType) -> Keeps {
+        match c {
+            ColumnType::Int => Keeps::Int,
+            ColumnType::Text => Keeps::Text,
+            ColumnType::Bool => Keeps::Bool,
+            ColumnType::Bytes => Keeps::Bytes,
+            ColumnType::Name(_) => Keeps::Name,
+            ColumnType::Std(_) | ColumnType::Around(..) => Keeps::Of(kind_of(c)),
         }
     }
 
@@ -67,6 +88,33 @@ impl Keeps {
             Keeps::Bool => Kind::Bool,
             Keeps::Bytes => Kind::Bytes,
             Keeps::Json => Kind::Json,
+            Keeps::Of(kind) => kind,
+        }
+    }
+}
+
+/// The kind of column that holds the values of a type.
+pub fn kind_of(c: &ColumnType) -> Kind {
+    match c {
+        ColumnType::Int | ColumnType::Std(StdType::Duration) => Kind::Int,
+        ColumnType::Text | ColumnType::Name(_) => Kind::Text,
+        ColumnType::Bool => Kind::Bool,
+        ColumnType::Bytes => Kind::Bytes,
+        ColumnType::Std(StdType::Dec) => Kind::Dec,
+        ColumnType::Std(_) => Kind::Text,
+        ColumnType::Around(_, c) => kind_of(c),
+    }
+}
+
+impl From<Cell> for SqlValue {
+    fn from(c: Cell) -> SqlValue {
+        match c {
+            Cell::None => SqlValue::Null,
+            Cell::Int(n) => SqlValue::Int(n),
+            Cell::Bool(b) => SqlValue::Bool(b),
+            Cell::Text(s) => SqlValue::Text(s),
+            Cell::Bytes(b) => SqlValue::Bytes(b),
+            Cell::Dec(d) => SqlValue::Text(d.to_string()),
         }
     }
 }
@@ -83,6 +131,16 @@ pub struct Column {
     pub nullable: bool,
     #[serde(rename = "type")]
     pub ty: Type,
+    /// What it holds for `ty`, unless that is JSON: seen from the type ([`Layout::known`]).
+    #[serde(skip)]
+    holds: Option<ColumnType>,
+}
+
+impl Column {
+    /// How its JSON writes what is inside.
+    fn inside(&self) -> Inside {
+        if self.keeps == Keeps::Json { Inside::AsMade } else { Inside::AsHeld }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +168,18 @@ impl Layout {
     pub fn writes_as(&self, other: &Layout) -> bool {
         let of = |l: &Layout| l.columns.iter().map(|c| (c.name.clone(), c.keeps, c.nullable)).collect::<Vec<_>>();
         self.key == other.key && of(self) == of(other)
+    }
+
+    /// This layout as the database says it, whose types are loaded, if this build knows how its
+    /// columns hold them.
+    pub fn known(mut self, env: &TypeEnv) -> Result<Layout, Error> {
+        for c in self.columns.iter_mut().filter(|c| c.keeps.kind() != Kind::Json) {
+            c.holds = env.column_type(&c.ty).filter(|t| Keeps::those(t) == c.keeps);
+            if c.holds.is_none() {
+                return Err(err(format!("column {} holds its values as this build doesn't know", c.name)));
+            }
+        }
+        Ok(self)
     }
 }
 
@@ -165,6 +235,38 @@ impl TypeEnv {
     pub fn def(&self, h: &str) -> Arc<TypeDef> {
         self.loaded.read().unwrap().get(h).cloned().unwrap_or_else(|| panic!("internal: type {h} not loaded"))
     }
+
+    fn column_type(&self, t: &Type) -> Option<ColumnType> {
+        let Ok(c) = ColumnType::of(t, &mut |h| Ok::<_, Infallible>(Some(self.def(h))));
+        c
+    }
+
+    /// Whether there can be a value inside one of `t` that another stands for.
+    fn stand_in_within(&self, t: &Type) -> bool {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut todo = vec![t.clone()];
+        while let Some(x) = todo.pop() {
+            match x {
+                Type::List { a } | Type::Option { a } => todo.push(*a),
+                Type::SelfRef { args } => todo.extend(args.into_iter().flatten()),
+                Type::Named { h, args } => {
+                    todo.extend(args.into_iter().flatten());
+                    if seen.contains(&h) {
+                        continue;
+                    }
+                    let d = self.def(&h);
+                    if stand_in(&h, &d, &[]).is_some() {
+                        return true;
+                    }
+                    let fields = d.record.iter().flatten().map(|(_, t)| t);
+                    todo.extend(fields.chain(d.variants.iter().flatten().flat_map(|(_, ts)| ts)).cloned());
+                    seen.insert(h);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 /// Replace type parameters with arguments, and `self` with the type being expanded, which
@@ -217,7 +319,7 @@ fn column(env: &TypeEnv, name: &str, field: Option<&str>, t: &Type) -> Column {
         Type::Option { a } if !matches!(**a, Type::Option { .. }) => (&**a, true),
         _ => (t, false),
     };
-    Column { name: name.into(), field: field.map(str::to_string), keeps: Keeps::of(env, t), nullable, ty: t.clone() }
+    Column { name: name.into(), field: field.map(str::to_string), keeps: Keeps::values_of(env, t), nullable, ty: t.clone(), holds: env.column_type(t) }
 }
 
 /// The columns a row type gets.
@@ -255,15 +357,46 @@ impl Layout {
 // ---------- values <-> plain JSON ----------
 
 /// Can the plain JSON of a value of this type be null? Then Some(x) needs a wrapper.
-fn can_be_null(t: &Type) -> bool {
-    matches!(t, Type::Option { .. } | Type::Unit | Type::Json)
+fn can_be_null(env: &TypeEnv, t: &Type, inside: Inside) -> bool {
+    let mut t = Cow::Borrowed(t);
+    // It has one either way, so a type that is around another of its kind without end may say yes.
+    for _ in 0..32 {
+        t = match &*t {
+            Type::Option { .. } | Type::Unit | Type::Json => return true,
+            Type::Named { h, .. } if inside == Inside::AsHeld => match stand_in(h, &env.def(h), args_of(&t)) {
+                Some(StandIn::Inner(_, of)) => Cow::Owned(of),
+                _ => return false,
+            },
+            _ => return false,
+        };
+    }
+    true
 }
 
 fn bad(what: &str, t: &Type) -> Error {
     err(format!("cannot store {what} as {}", type_name(t)))
 }
 
+/// How JSON writes a date, or an opaque type around one value.
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    /// By its structure: `{"year": 2026, "month": 11, "day": 30}`, `{"raw": "a@b.c"}`.
+    AsMade,
+    /// By what stands for it, as in a column of its own: `"2026-11-30"`, `"a@b.c"`.
+    AsHeld,
+}
+
+/// A value as JSON of its structure, whatever is inside.
 pub fn to_json(env: &TypeEnv, t: &Type, v: &Value) -> Result<Json, Error> {
+    write_json(env, t, v, Inside::AsMade)
+}
+
+/// The value that [`to_json`] wrote.
+pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
+    read_json(env, t, j, Inside::AsMade)
+}
+
+fn write_json(env: &TypeEnv, t: &Type, v: &Value, inside: Inside) -> Result<Json, Error> {
     Ok(match t {
         Type::Int => match v {
             Value::Int(n) => Json::from(*n),
@@ -283,14 +416,14 @@ pub fn to_json(env: &TypeEnv, t: &Type, v: &Value) -> Result<Json, Error> {
             _ => Json::Null,
         },
         Type::List { a } => match v {
-            Value::List(xs) => Json::Array(xs.iter().map(|x| to_json(env, a, x)).collect::<Result<_, _>>()?),
+            Value::List(xs) => Json::Array(xs.iter().map(|x| write_json(env, a, x, inside)).collect::<Result<_, _>>()?),
             _ => return Err(bad("a value", t)),
         },
         Type::Option { a } => match v {
             Value::Ctor(c) if &*c.c == "None" => Json::Null,
             Value::Ctor(c) if &*c.c == "Some" => {
-                let inner = to_json(env, a, c.a.first().unwrap_or(&Value::Unit))?;
-                if can_be_null(a) {
+                let inner = write_json(env, a, c.a.first().unwrap_or(&Value::Unit), inside)?;
+                if can_be_null(env, a, inside) {
                     let mut m = serde_json::Map::new();
                     m.insert("Some".into(), inner);
                     Json::Object(m)
@@ -316,23 +449,32 @@ pub fn to_json(env: &TypeEnv, t: &Type, v: &Value) -> Result<Json, Error> {
                     Value::Secret(x) => (**x).clone(),
                     _ => Value::Unit,
                 };
-                return to_json(env, &inner, &x);
+                return write_json(env, &inner, &x, inside);
             }
             let d = env.def(h);
+            if inside == Inside::AsHeld
+                && let Some(s) = stand_in(h, &d, args_of(t))
+            {
+                return match s {
+                    StandIn::Std(s) => Cell::of(&ColumnType::Std(s), v).map(|c| Ok(c.json())),
+                    StandIn::Inner(shell, of) => cells::inside(&shell, v).map(|x| write_json(env, &of, x, inside)),
+                }
+                .unwrap_or_else(|| Err(bad("a value", t)));
+            }
             let args = args_of(t);
             if let Some(rec) = &d.record {
                 let Value::Rec(f) = v else { return Err(bad("a value", t)) };
                 let mut out = serde_json::Map::new();
                 for (n, ft) in rec {
-                    out.insert(n.clone(), to_json(env, &subst(ft, args, t), f.get(n).unwrap_or(&Value::Unit))?);
+                    out.insert(n.clone(), write_json(env, &subst(ft, args, t), f.get(n).unwrap_or(&Value::Unit), inside)?);
                 }
                 return Ok(Json::Object(out));
             }
             if let Some(vs) = &d.variants {
                 let Value::Ctor(c) = v else { return Err(bad("a value", t)) };
                 let Some((_, ats)) = vs.iter().find(|(n, _)| *n == *c.c) else { return Err(bad(&format!("constructor {}", c.c), t)) };
-                let xs: Vec<Json> =
-                    ats.iter().enumerate().map(|(i, at)| to_json(env, &subst(at, args, t), c.a.get(i).unwrap_or(&Value::Unit))).collect::<Result<_, _>>()?;
+                let arg = |(i, at)| write_json(env, &subst(at, args, t), c.a.get(i).unwrap_or(&Value::Unit), inside);
+                let xs: Vec<Json> = ats.iter().enumerate().map(arg).collect::<Result<_, _>>()?;
                 return Ok(match xs.len() {
                     0 => Json::String(c.c.to_string()),
                     1 => single(&c.c, xs.into_iter().next().unwrap()),
@@ -355,7 +497,7 @@ fn some(v: Value) -> Value {
     Value::some(v)
 }
 
-pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
+fn read_json(env: &TypeEnv, t: &Type, j: &Json, inside: Inside) -> Result<Value, Error> {
     let wrong = || {
         let s: String = stringify(j).chars().take(80).collect();
         err(format!("stored JSON {s} is not a {}", type_name(t)))
@@ -376,20 +518,20 @@ pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
         Type::Unit => Value::Unit,
         Type::Json => Value::json(j.clone()),
         Type::List { a } => match j {
-            Json::Array(xs) => Value::list(xs.iter().map(|x| from_json(env, a, x)).collect::<Result<_, _>>()?),
+            Json::Array(xs) => Value::list(xs.iter().map(|x| read_json(env, a, x, inside)).collect::<Result<_, _>>()?),
             _ => return Err(wrong()),
         },
         Type::Option { a } => {
             if j.is_null() {
                 return Ok(Value::none());
             }
-            if can_be_null(a) {
+            if can_be_null(env, a, inside) {
                 match j.as_object().and_then(|o| o.get("Some")) {
-                    Some(x) => some(from_json(env, a, x)?),
+                    Some(x) => some(read_json(env, a, x, inside)?),
                     None => return Err(wrong()),
                 }
             } else {
-                some(from_json(env, a, j)?)
+                some(read_json(env, a, j, inside)?)
             }
         }
         Type::Named { h, .. } => {
@@ -400,15 +542,26 @@ pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
             }
             if h == "Secret" {
                 let inner = args_of(t).first().cloned().unwrap_or(Type::Json);
-                return Ok(Value::Secret(Arc::new(from_json(env, &inner, j)?)));
+                return Ok(Value::Secret(Arc::new(read_json(env, &inner, j, inside)?)));
             }
             let d = env.def(h);
+            if inside == Inside::AsHeld
+                && let Some(s) = stand_in(h, &d, args_of(t))
+            {
+                return match s {
+                    StandIn::Std(s) => {
+                        let c = ColumnType::Std(s);
+                        Cell::read(&c, j).and_then(|x| x.value(&c)).ok_or_else(wrong)
+                    }
+                    StandIn::Inner(shell, of) => Ok(cells::around(&shell, read_json(env, &of, j, inside)?)),
+                };
+            }
             let args = args_of(t);
             if let Some(rec) = &d.record {
                 let Json::Object(o) = j else { return Err(wrong()) };
                 let mut f = Fields::new();
                 for (n, ft) in rec {
-                    f.insert(n.as_str().into(), from_json(env, &subst(ft, args, t), o.get(n).unwrap_or(&Json::Null))?);
+                    f.insert(n.as_str().into(), read_json(env, &subst(ft, args, t), o.get(n).unwrap_or(&Json::Null), inside)?);
                 }
                 return Ok(Value::rec(f));
             }
@@ -431,7 +584,7 @@ pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
                     _ => return Err(wrong()),
                 };
                 let Some((_, ats)) = vs.iter().find(|(n, _)| *n == c).filter(|(_, ts)| ts.len() == xs.len()) else { return Err(wrong()) };
-                let a = ats.iter().zip(&xs).map(|(at, x)| from_json(env, &subst(at, args, t), x)).collect::<Result<Vec<_>, _>>()?;
+                let a = ats.iter().zip(&xs).map(|(at, x)| read_json(env, &subst(at, args, t), x, inside)).collect::<Result<Vec<_>, _>>()?;
                 return Ok(Value::Ctor(Arc::new(CtorVal { c: c.as_str().into(), a })));
             }
             return Err(wrong());
@@ -455,28 +608,17 @@ fn cell(env: &TypeEnv, c: &Column, v: &Value) -> Result<SqlValue, Error> {
             _ => return Err(bad("a value", &Type::Option { a: Box::new(c.ty.clone()) })),
         }
     }
-    Ok(match c.keeps {
-        Keeps::Int => SqlValue::Int(to_json(env, &c.ty, v)?.as_i64().unwrap_or_default()),
-        Keeps::Text | Keeps::Name => match to_json(env, &c.ty, v)? {
-            Json::String(s) => SqlValue::Text(s),
-            _ => return Err(bad("a value", &c.ty)),
-        },
-        Keeps::Bool => SqlValue::Bool(to_json(env, &c.ty, v)?.as_bool().unwrap_or_default()),
-        Keeps::Bytes => match v {
-            Value::Bytes(b) => SqlValue::Bytes((**b).clone()),
-            _ => return Err(bad("a value", &c.ty)),
-        },
-        Keeps::Json => {
-            let json = stringify(&to_json(env, &c.ty, v)?);
-            // Each level is two characters at least, so most rows needn't be looked through.
-            let levels = if json.len() > 2 * MAX_LEVELS { nested::nesting(&json) } else { 0 };
-            if levels > MAX_LEVELS {
-                let what = format!("column {} would nest {levels} levels of JSON, and a table keeps at most {MAX_LEVELS}", c.name);
-                return Err(rt_error("limit", what));
-            }
-            SqlValue::Text(json)
-        }
-    })
+    if let Some(t) = &c.holds {
+        return Cell::of(t, v).map(SqlValue::from).ok_or_else(|| bad("a value", &c.ty));
+    }
+    let json = stringify(&write_json(env, &c.ty, v, c.inside())?);
+    // Each level is two characters at least, so most rows needn't be looked through.
+    let levels = if json.len() > 2 * MAX_LEVELS { nested::nesting(&json) } else { 0 };
+    if levels > MAX_LEVELS {
+        let what = format!("column {} would nest {levels} levels of JSON, and a table keeps at most {MAX_LEVELS}", c.name);
+        return Err(rt_error("limit", what));
+    }
+    Ok(SqlValue::Text(json))
 }
 
 fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
@@ -486,44 +628,43 @@ fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
         }
         return Err(err(format!("column {} is NULL, and its type has no None", c.name)));
     }
-    let v = match c.keeps {
-        Keeps::Int => match x {
-            SqlValue::Int(n) => Value::Int(*n),
-            SqlValue::Real(f) => Value::Int(*f as i64),
-            SqlValue::Text(s) => Value::Int(s.parse().map_err(|_| err(format!("column {} holds {s:?}, not an Int", c.name)))?),
-            _ => return Err(err(format!("column {} does not hold an Int", c.name))),
-        },
-        Keeps::Text => Value::text(match x {
-            SqlValue::Text(s) => s.clone(),
-            SqlValue::Int(n) => n.to_string(),
-            SqlValue::Real(f) => serde_json::Number::from_f64(*f).map(|n| stringify(&Json::Number(n))).unwrap_or_default(),
-            SqlValue::Bool(b) => b.to_string(),
-            SqlValue::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+    let v = if let Some(t) = &c.holds {
+        held(c, x).and_then(|x| x.value(t)).ok_or_else(|| err(format!("column {} holds {x:?}, which is not of its type", c.name)))?
+    } else {
+        let j: Json = match x {
+            SqlValue::Text(s) => nested::from_str(s).map_err(|e| err(format!("column {} is not JSON ({e})", c.name)))?,
+            SqlValue::Int(n) => Json::from(*n),
+            SqlValue::Real(f) => serde_json::Number::from_f64(*f).map(Json::Number).unwrap_or(Json::Null),
+            SqlValue::Bool(b) => Json::Bool(*b),
+            SqlValue::Bytes(_) => return Err(err(format!("column {} holds bytes, not JSON", c.name))),
             SqlValue::Null => unreachable!(),
-        }),
-        Keeps::Name => match x {
-            SqlValue::Text(name) => from_json(env, &c.ty, &Json::String(name.clone()))?,
-            _ => return Err(err(format!("column {} does not hold the name of a constructor", c.name))),
-        },
-        Keeps::Bool => Value::Bool(matches!(x, SqlValue::Bool(true) | SqlValue::Int(1)) || matches!(x, SqlValue::Text(t) if t == "t")),
-        Keeps::Bytes => match x {
-            SqlValue::Bytes(b) => Value::Bytes(Arc::new(b.clone())),
-            SqlValue::Text(s) => Value::Bytes(Arc::new(s.as_bytes().to_vec())),
-            _ => return Err(err(format!("column {} does not hold Bytes", c.name))),
-        },
-        Keeps::Json => {
-            let j: Json = match x {
-                SqlValue::Text(s) => nested::from_str(s).map_err(|e| err(format!("column {} is not JSON ({e})", c.name)))?,
-                SqlValue::Int(n) => Json::from(*n),
-                SqlValue::Real(f) => serde_json::Number::from_f64(*f).map(Json::Number).unwrap_or(Json::Null),
-                SqlValue::Bool(b) => Json::Bool(*b),
-                SqlValue::Bytes(_) => return Err(err(format!("column {} holds bytes, not JSON", c.name))),
-                SqlValue::Null => unreachable!(),
-            };
-            from_json(env, &c.ty, &j)?
-        }
+        };
+        read_json(env, &c.ty, &j, c.inside())?
     };
     Ok(if c.nullable { some(v) } else { v })
+}
+
+/// What is in a column that holds no JSON. A database may give a value as another kind than the
+/// column's: SQLite has no Bool, and another tool may have written the row.
+fn held(c: &Column, x: &SqlValue) -> Option<Cell> {
+    Some(match (c.keeps.kind(), x) {
+        (Kind::Int, SqlValue::Int(n)) => Cell::Int(*n),
+        (Kind::Int, SqlValue::Real(f)) => Cell::Int(*f as i64),
+        (Kind::Int, SqlValue::Text(s)) => Cell::Int(s.parse().ok()?),
+        (Kind::Text, SqlValue::Text(s)) => Cell::Text(s.clone()),
+        (Kind::Text, SqlValue::Int(n)) => Cell::Text(n.to_string()),
+        (Kind::Text, SqlValue::Real(f)) => Cell::Text(serde_json::Number::from_f64(*f).map(|n| stringify(&Json::Number(n))).unwrap_or_default()),
+        (Kind::Text, SqlValue::Bool(b)) => Cell::Text(b.to_string()),
+        (Kind::Text, SqlValue::Bytes(b)) => Cell::Text(String::from_utf8_lossy(b).into_owned()),
+        (Kind::Bool, SqlValue::Bool(b)) => Cell::Bool(*b),
+        (Kind::Bool, SqlValue::Int(n)) => Cell::Bool(*n == 1),
+        (Kind::Bool, SqlValue::Text(t)) => Cell::Bool(t == "t"),
+        (Kind::Bool, _) => Cell::Bool(false),
+        (Kind::Bytes, SqlValue::Bytes(b)) => Cell::Bytes(b.clone()),
+        (Kind::Bytes, SqlValue::Text(s)) => Cell::Bytes(s.as_bytes().to_vec()),
+        (Kind::Dec, SqlValue::Text(s)) => Cell::Dec(s.parse().ok()?),
+        _ => return None,
+    })
 }
 
 /// The column values for a row, in layout order.

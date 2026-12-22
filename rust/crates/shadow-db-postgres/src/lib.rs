@@ -39,7 +39,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 6, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 7, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -244,6 +244,7 @@ fn kind(k: Kind) -> Value {
             Kind::Bool => "KBool",
             Kind::Bytes => "KBytes",
             Kind::Json => "KJson",
+            Kind::Dec => "KDec",
         },
         vec![],
     )

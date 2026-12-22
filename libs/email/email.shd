@@ -60,16 +60,17 @@ pub fn named(name: Text, address: Text): Text {
 
 /// What is wrong with a message, if anything: nobody to send it to, or an address that isn't
 /// exactly one. Providers ask this first, so an address someone typed can't bring others along
-/// (`ada@example.com, everyone@example.com`).
+/// (`ada@example.com, everyone@example.com`). The answer doesn't repeat the address, so it can be
+/// logged.
 ///
 /// ```shadow
-/// email.wrongWith(email.message("ada@example.com, bo@example.com", "Hi", "")) == Some("not one address: ada@example.com, bo@example.com")
+/// email.wrongWith(email.message("ada@example.com, bo@example.com", "Hi", "")) == Some("something that isn't exactly one address")
 /// ```
 pub fn wrongWith(m: Message): Option<Text> {
   let all = List.concat(List.concat(m.to, m.cc), m.bcc);
   let more = List.concat(match m.sender { Some(a) => [a], None => [] }, match m.replyTo { Some(a) => [a], None => [] });
   match std.List.find(List.concat(all, more), fn(a) => !internal.isOne(a)) {
-    Some(a) => Some("not one address: ${a}"),
+    Some(_) => Some("something that isn't exactly one address"),
     None => if List.isEmpty(m.to) { Some("nobody to send it to") } else { None },
   }
 }
@@ -85,13 +86,15 @@ fn internal.isOne(address: Text): Bool {
 // ---------- sending ----------
 
 /// Why a message wasn't taken. `Refused` won't get better by trying again (a bad address, a
-/// key that isn't valid); `TryLater` might (too many at once, no answer). The text is for logs.
+/// key that isn't valid); `TryLater` might (too many at once, no answer). The text is the
+/// provider's, and may repeat an address.
 pub type Problem = Refused(Text) | TryLater(Text)
 
 /// Sending mail. `send` gives the provider's id for the message, or why it wasn't taken. Taken is
-/// not delivered: a provider learns about a full inbox later.
+/// not delivered: a provider learns about a full inbox later. Mail is personal data, and so is
+/// what a provider says of it: neither can end up in a log by accident. [email.canRetry] can.
 pub effect Email {
-  fn send(m: Message): Result<Text, Problem>
+  fn send(m: Message @Personal): Result<Text, Problem> @Personal
 }
 
 /// Whether trying again might help.
@@ -99,7 +102,7 @@ pub fn canRetry(p: Problem): Bool {
   match p { TryLater(_) => true, Refused(_) => false }
 }
 
-/// What went wrong, in words, for a log.
+/// What went wrong, in words.
 pub fn problemText(p: Problem): Text {
   match p { TryLater(why) => why, Refused(why) => why }
 }
@@ -107,7 +110,7 @@ pub fn problemText(p: Problem): Text {
 // ---------- without a provider ----------
 
 /// What a function gave, and every message it sent, oldest first.
-pub type Outbox<a> = { value: a, sent: List<Message> }
+pub type Outbox<a> = { value: a, sent: List<Message> @Personal }
 
 /// Runs f and keeps its mail instead of sending it, for tests.
 ///

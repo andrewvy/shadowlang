@@ -6,6 +6,7 @@ pub mod atomic;
 pub mod background;
 pub mod builtins;
 pub mod bytes;
+pub mod cells;
 pub mod co;
 pub mod compile;
 mod cost;

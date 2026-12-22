@@ -8,7 +8,7 @@
 
 use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, effect_params, is_builtin_type, is_builtin_typedef, is_eff_param,
-    local_eff, normalize_origin, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
+    local_eff, normalize_origin, subst_params, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
 use crate::parser::parse_type;
@@ -625,11 +625,33 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
             out.push(eff_param(i));
             continue;
         }
+        // A definition's own set is looked at as the definition is checked.
+        if let Some(c) = ctx.filter(|_| set.is_none() && effect_info(e).is_none()) {
+            return Err(unknown_effect(e, pos, at, c));
+        }
         out.push(e.clone());
     }
     let mut out = dedup_keep_order(out);
     sort_effects(&mut out);
     Ok(out)
+}
+
+/// A type names an effect that there is none of.
+fn unknown_effect(name: &str, pos: Pos, at: Option<&SType>, ctx: &dyn NameCtx) -> Box<ShadowError> {
+    let granted: Vec<String> = tables().effects.iter().map(|(n, _)| n.clone()).collect();
+    let mut known = granted.clone();
+    known.extend(ctx.all_names().into_iter().filter(|n| effect_key_of(ctx, n).is_some()));
+    err(
+        "resolve",
+        format!("unknown effect `{name}`"),
+        Some(pos),
+        detail(&[("name", json!(name))]),
+        DiagParts { span: at.map(st_span), ..Default::default() }
+            .id("S0402")
+            .label("not an effect")
+            .note(format!("effects are {}, and those declared with `effect`", tick_list(&granted)))
+            .help(suggest(name, &known).first().map(|s| Help::msg(format!("an effect with a similar name exists: `{s}`"))).into_iter().collect()),
+    )
 }
 
 /// A granted effect narrowed to one target: `Db<links>` names a table, `Http<stripe>` an origin.
@@ -1043,7 +1065,7 @@ fn opaque_of(o: &Option<Vec<String>>) -> Option<Vec<String>> {
     })
 }
 
-/// The function type of a trait or impl method as written.
+/// The function type of a trait's method as written.
 fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RResult<Type> {
     for e in &m.effects {
         if is_effect_parameter(e) {
@@ -1056,8 +1078,7 @@ fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RRe
     }
     let params = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, tnames)).collect::<RResult<Vec<_>>>()?;
     let ret = resolve_declared(&m.ret, ctx, tnames)?;
-    let mut eff = dedup_keep_order(m.effects.clone());
-    sort_effects(&mut eff);
+    let eff = resolve_effects(&m.effects, tnames, m.pos, None, None, Some(ctx))?;
     Ok(Type::Fn { params, ret: Box::new(ret), eff })
 }
 
@@ -1094,8 +1115,16 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
     if !td.trait_ {
         return Err(fail(format!("`{trait_}` is not a trait"), pos, "not a trait", vec![]));
     }
-    if builtin_typedef(&tk).is_some() && td.record.iter().flatten().next().is_none() {
+    if tk == "Handler" {
         return Err(fail(format!("`{trait_}` takes no impl"), pos, "whether a type has it is seen from the type itself", vec![]));
+    }
+    if tk == "Column" && is_builtin_head(&head) {
+        return Err(fail(
+            format!("`{trait_}` is not for a builtin type"),
+            shead.pos(),
+            "a builtin type",
+            vec!["`Int`, `Text`, `Bool` and `Bytes` have it already, and a table keeps any other as JSON".into()],
+        ));
     }
     if builtin_typedef(&tk).is_some() && is_builtin_head(&head) {
         return Err(fail(
@@ -1147,7 +1176,9 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
                 vec![format!("`{trait_}` has {}", tick_list(methods.iter().map(|(n, _)| n)))],
             ));
         };
-        let Type::Fn { params: want_params, eff: want_eff, .. } = want else { unreachable!("method types are functions") };
+        let Type::Fn { params: want_params, eff: want_eff, .. } = subst_params(want, std::slice::from_ref(&head)) else {
+            unreachable!("method types are functions")
+        };
         if !given.insert(m.name.clone()) {
             return Err(fail(format!("method `{}` is given twice", m.name), m.pos, "second definition", vec![]));
         }
@@ -1159,7 +1190,13 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
                 vec![],
             ));
         }
-        let extra: Vec<&String> = m.effects.iter().filter(|e| !want_eff.contains(e)).collect();
+        let mut extra: Vec<&String> = vec![];
+        for e in &m.effects {
+            let is = resolve_effects(std::slice::from_ref(e), &tnames, m.pos, None, None, Some(ctx))?;
+            if is.iter().any(|x| !want_eff.contains(x)) {
+                extra.push(e);
+            }
+        }
         if !extra.is_empty() {
             return Err(fail(format!("`{trait_}.{}` may not perform {}", m.name, tick_list(&extra)), m.pos, "the trait's signature does not allow it", vec![]));
         }

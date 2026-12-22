@@ -28,7 +28,7 @@ fn shadow(work: &Path, args: &[&str]) -> String {
 }
 
 /// A running server and what it has logged.
-struct Srv {
+pub struct Srv {
     child: Child,
     base: String,
     log: Arc<Mutex<Vec<String>>>,
@@ -36,9 +36,13 @@ struct Srv {
 
 impl Srv {
     fn start(work: &Path, db: &str) -> Srv {
+        Srv::of("dev", work, db)
+    }
+
+    pub fn of(env: &str, work: &Path, db: &str) -> Srv {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
-            .args(["serve", "--port", &port, "--host", "127.0.0.1", "--db", db])
+            .args(["serve", env, "--port", &port, "--host", "127.0.0.1", "--db", db])
             .current_dir(work)
             .env("SHADOW_HOME", work.join(".shadow"))
             .env("NO_COLOR", "1")
@@ -51,7 +55,7 @@ impl Srv {
         let log = Arc::new(Mutex::new(vec![]));
         loop {
             let l = lines.next().expect("the server says where it listens").unwrap();
-            let ready = l.starts_with("serving dev on ");
+            let ready = l.starts_with(&format!("serving {env} on "));
             log.lock().unwrap().push(l);
             if ready {
                 break;
@@ -67,7 +71,7 @@ impl Srv {
         Srv { child, base: format!("http://127.0.0.1:{port}"), log }
     }
 
-    async fn get(&self, path: &str) -> String {
+    pub async fn get(&self, path: &str) -> String {
         reqwest::get(format!("{}{path}", self.base)).await.unwrap().text().await.unwrap()
     }
 
@@ -87,11 +91,11 @@ impl Srv {
         reqwest::Client::new().post(format!("{}{path}", self.base)).body(body.to_string()).send().await.unwrap().text().await.unwrap()
     }
 
-    fn logged(&self, what: &str) -> bool {
+    pub fn logged(&self, what: &str) -> bool {
         self.log.lock().unwrap().iter().any(|l| l.contains(what))
     }
 
-    fn stop(mut self) -> Vec<String> {
+    pub fn stop(mut self) -> Vec<String> {
         let _ = self.child.kill();
         let _ = self.child.wait();
         self.log.lock().unwrap().clone()

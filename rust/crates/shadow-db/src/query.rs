@@ -2,44 +2,40 @@
 //! from the layout, never from the plan, and values stay values. Each condition is written so
 //! it is true or false, never NULL, so `not` means what the plan says.
 
-use crate::columns::{Column, Keeps, Layout};
+use crate::columns::{Column, Keeps, Layout, kind_of};
 use crate::driver::{Cmp, Expr, Kind, Order, Place, SqlValue, Stmt};
+use shadow_lang::column::ColumnType;
+use shadow_runtime::cells::Cell;
 use shadow_runtime::eval::{Error, rt_error};
-use shadow_runtime::plan::{Cell, CmpOp, Col, Cond, Kind as Compared, Plan, TextOp};
+use shadow_runtime::plan::{CmpOp, Col, Cond, Plan, TextOp};
 
-/// The column that the field at the end of `path` is in, and the way from there: a field inside
-/// another is in the JSON of that one's column.
-fn field<'a, 'b>(l: &'a Layout, path: &'b [String]) -> Option<(&'a Column, &'b [String])> {
-    if let [c] = l.columns.as_slice()
-        && c.field.is_none()
-    {
-        return Some((c, path));
-    }
-    let (first, rest) = path.split_first()?;
-    Some((l.columns.iter().find(|c| c.field.as_ref() == Some(first))?, rest))
+/// The column that a field is in, and the way from there: a field inside another is in the JSON of
+/// that one's column. An earlier build kept the opaque types around it there too.
+fn field<'a, 'b>(l: &'a Layout, path: &'b [String], held: Option<&'b [String]>) -> Option<(&'a Column, &'b [String])> {
+    let at = |path: &'b [String]| match l.columns.as_slice() {
+        [c] if c.field.is_none() => Some((c, path)),
+        columns => {
+            let (first, rest) = path.split_first()?;
+            columns.iter().find(|c| c.field.as_deref() == Some(first)).map(|c| (c, rest))
+        }
+    };
+    at(path).filter(|(c, _)| c.keeps == Keeps::Json).or_else(|| at(held?))
 }
 
 /// Where a plan's column is, its kind and whether it can be NULL.
 fn col(l: &Layout, c: &Col) -> Result<(Place, Kind, bool), Error> {
     match c {
         Col::Key => Ok((l.key.name.as_str().into(), l.key.kind, false)),
-        Col::Field { path, is } => {
-            let (c, rest) = field(l, path).ok_or_else(|| rt_error("query", format!("no column for field {}", path.join("."))))?;
-            let kind = match is.kind {
-                Compared::Int => Kind::Int,
-                Compared::Text | Compared::Names(_) => Kind::Text,
-                Compared::Bool => Kind::Bool,
-                Compared::Bytes => Kind::Bytes,
-                Compared::Other => Kind::Json,
-            };
-            Ok((Place { col: c.name.clone(), path: rest.to_vec() }, kind, is.nullable))
+        Col::Field { path, held, of } => {
+            let (c, rest) = field(l, path, held.as_deref()).ok_or_else(|| rt_error("query", format!("no column for field {}", path.join("."))))?;
+            Ok((Place { col: c.name.clone(), path: rest.to_vec() }, kind_of(&of.is), of.nullable))
         }
     }
 }
 
 /// Whether a database can run the plan on these columns. It can't compare one that is kept as
-/// JSON, as an earlier build did with a type whose constructors take no arguments, and not the
-/// bytes inside one, which are base64 there.
+/// JSON, as an earlier build did with names and dates, and not the bytes inside one, which are
+/// base64 there.
 pub fn can_run(l: &Layout, plan: &Plan) -> bool {
     fn cond(c: &Cond, ok: &impl Fn(&Col) -> bool) -> bool {
         match c {
@@ -51,8 +47,9 @@ pub fn can_run(l: &Layout, plan: &Plan) -> bool {
     }
     let ok = |c: &Col| match c {
         Col::Key => true,
-        Col::Field { path, is } => field(l, path).is_some_and(|(c, rest)| match c.keeps {
-            Keeps::Json => !rest.is_empty() && is.kind != Compared::Bytes,
+        Col::Field { path, held, of } => field(l, path, held.as_deref()).is_some_and(|(c, rest)| match c.keeps {
+            Keeps::Json => !rest.is_empty() && !matches!(of.is, ColumnType::Bytes | ColumnType::Std(_) | ColumnType::Around(..)),
+            Keeps::Of(Kind::Json) => !rest.is_empty() && *of.is.inner() != ColumnType::Bytes,
             _ => rest.is_empty(),
         }),
     };
@@ -60,13 +57,7 @@ pub fn can_run(l: &Layout, plan: &Plan) -> bool {
 }
 
 fn value(v: &Cell) -> SqlValue {
-    match v {
-        Cell::None => SqlValue::Null,
-        Cell::Int(n) => SqlValue::Int(*n),
-        Cell::Bool(b) => SqlValue::Bool(*b),
-        Cell::Text(s) => SqlValue::Text(s.clone()),
-        Cell::Bytes(b) => SqlValue::Bytes(b.clone()),
-    }
+    v.clone().into()
 }
 
 /// A plan's condition as a condition on columns, true or false and never NULL: None comes
