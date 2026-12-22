@@ -227,7 +227,7 @@ fn help_for(cmd: &str) -> Option<String> {
     let mut on = false;
     for l in HELP.lines() {
         if let Some(entry) = l.strip_prefix("  shadow ") {
-            // One entry may hold several commands: `shadow ls | view <name> | deps <name>`.
+            // One entry may hold several commands: `shadow view <name> | deps <name>`.
             on = entry.split(" | ").any(|c| c.split_whitespace().next() == Some(cmd));
         } else if !l.starts_with("   ") {
             on = false;
@@ -3329,7 +3329,8 @@ mod tests {
         let edit = help_for("edit").unwrap();
         assert!(edit.starts_with("  shadow edit <file|->") && edit.contains("one edit per file") && !edit.contains("shadow rename"), "{edit}");
         // An entry may name several commands, and a command may have several entries.
-        assert_eq!(help_for("view"), help_for("ls"));
+        assert_eq!(help_for("view"), help_for("deps"));
+        assert!(help_for("ls").unwrap().contains("--long") && help_for("deps").is_some());
         let env = help_for("env").unwrap();
         assert!(env.contains("shadow env create") && env.contains("shadow env rm") && !env.contains("shadow secret"), "{env}");
         let hub = help_for("hub").unwrap();
