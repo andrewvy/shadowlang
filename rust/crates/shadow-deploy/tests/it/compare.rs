@@ -185,6 +185,49 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
 }
 
 #[tokio::test]
+async fn a_type_that_others_may_look_inside_has_changed() {
+    let mut cb = fresh().await;
+    let email = |friends: &str| format!("opaque type Email = {{ raw: Text }} for {friends}\n");
+    edit(&mut cb, "main", &format!("{}fn make(raw: Text): Email {{ Email {{ raw: raw }} }}\nfn show(e: Email): Text {{ e.raw }}", email("make, show")), "base")
+        .await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", &format!("fn host(e: Email): Text {{ Text.trim(e.raw) }}\n{}", email("make, show, host")), "Let host in").await;
+    open(&mut cb).await;
+    let o = outline(&mut cb, None, 100).await;
+    let was = |o: &Outline| {
+        let e = entry(o, "Email");
+        assert_eq!((e.kind.as_str(), e.added, e.removed, e.by.len()), ("type", 1, 1, 1));
+        assert_eq!(e.before, e.after, "the same type");
+    };
+    assert_eq!(names(&o), ["host", "Email"], "both were written, and nobody else changes");
+    assert!(o.follows.is_empty());
+    was(&o);
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    was(&outline(&mut cb, None, 100).await);
+
+    // Between two versions, whether or not patches lead from one to the other.
+    let offered = cb.ns_hash_of("main").await.unwrap();
+    let mut wrote = vec![];
+    for (id, p) in between(&cb, Some(&served), &offered).await.unwrap() {
+        wrote.push(Wrote::patch(&cb, &id, &p).await);
+    }
+    let (a, b) = (cb.get_ns(&served).await.unwrap(), cb.get_ns(&offered).await.unwrap());
+    let o = Comparison::new(&mut cb, a.clone(), b.clone(), &wrote).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["host", "Email"]);
+    let o = Comparison::new(&mut cb, b, a, &[]).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["Email", "host"]);
+
+    // Someone on the list with another name is no news about the type.
+    let renames = vec![("host".to_string(), "domain".to_string())];
+    let r = cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Say domain".into(), renames, ..Default::default() }).await.unwrap();
+    let patches = between(&cb, Some(&r.base), &r.result).await.unwrap();
+    let wrote = [Wrote::patch(&cb, &patches[0].0, &patches[0].1).await];
+    let (a, b) = (cb.get_ns(&r.base).await.unwrap(), cb.get_ns(&r.result).await.unwrap());
+    assert_eq!(names(&Comparison::new(&mut cb, a, b, &wrote).await.outline(&mut cb, 100, None).await), ["domain"]);
+}
+
+#[tokio::test]
 async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base").await;

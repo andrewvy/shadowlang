@@ -528,6 +528,10 @@ pub struct Evidence {
     /// stay there. Shown, not signed: what the database holds can change while a request waits.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<LeftTable>,
+    /// Who may look inside an opaque type that could not in the version served now, among the
+    /// definitions that entry points reach. It follows from the two versions, which are signed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inside: Vec<Inside>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<LibraryChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -557,6 +561,14 @@ pub struct LeftTable {
     /// What the version served now calls it, if that is another name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub called: Option<String>,
+}
+
+/// Definitions a version lets look inside an opaque type.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Inside {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub by: Vec<String>,
 }
 
 /// A route whose handler's return type (or its `Result`'s `Ok` or `Err`) answers through an
@@ -619,6 +631,7 @@ impl Evidence {
             config_change: None,
             tables: None,
             left: vec![],
+            inside: vec![],
             libraries: None,
             approval: None,
             routed: None,

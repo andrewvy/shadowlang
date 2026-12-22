@@ -132,7 +132,7 @@ impl Codebase {
     pub(crate) async fn moves_impls(&mut self, ns: &NsMap, applied: &[&Move], came: &Came) -> CbResult<bool> {
         let moved = applied.iter().filter_map(|m| match m {
             Move::Add { hash, .. } | Move::Delete { hash, .. } => Some(hash),
-            Move::Move { .. } | Move::Rename { .. } => None,
+            Move::Move { .. } | Move::Rename { .. } | Move::Open { .. } | Move::Close { .. } => None,
         });
         let gone = came.uses.iter().filter(|(_, n)| !ns.contains_key(*n)).map(|(h, _)| h);
         let impls: Vec<&String> = moved.chain(gone).collect();

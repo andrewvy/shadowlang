@@ -1692,7 +1692,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 
 ## 10. The safety net: approvals
 
-Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, holes still reachable from a route, and route changes. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
+Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, holes still reachable from a route, route changes, and which definitions may newly look inside an opaque type. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
 
 Shadowlang doesn't record or replay production traffic. For logs, metrics and request traces, use the observability tools you already have; `Log.info` writes to the server's log like any other program.
 
@@ -2071,6 +2071,8 @@ fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
 
 An `opaque type Token = { .. } for issue, spend` can be built, read and matched only by the definitions listed after `for`. `Secret<a>` is opaque to everyone. It has no `Show`, so a secret can't end up in text by accident. Read one with `declassify(s, "reason")`, which performs the irreversible `Declassify` effect.
+
+The list says whom you trust with the type, not what the type is, so letting one more definition in changes neither the type nor its callers. Declare the type again with the longer list: the edit says `+ peek may look inside Token`, and so does the next promote, if a route reaches `peek`. A definition can come off the list once it no longer looks inside. A library's types are open to that library only.
 
 ### Your own effects
 

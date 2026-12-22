@@ -400,3 +400,20 @@ async fn a_legacy_patch_written_over_a_set_joins_it() {
     let m3 = cb.materialize(&hs).await.unwrap();
     assert_eq!(cb.put_ns(&m3), ns(&mut cb, "main").await.0);
 }
+
+#[tokio::test]
+async fn an_edit_answers_every_change_that_left_the_name_as_it_is() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    for b in ["a", "b"] {
+        cb.fork("main", b).await.unwrap();
+        edit(&mut cb, b, "fn k(): Int { 4 }", b).await;
+        cb.merge(b, "main", "human:me").await.unwrap();
+    }
+    // Both wrote the same `k`; the next one replaces what both wrote.
+    edit(&mut cb, "main", "fn k(): Int { 5 }", "five").await;
+    edit(&mut cb, "b", "fn more(): Int { 1 }", "more").await;
+    let r = cb.merge("b", "main", "human:me").await.unwrap();
+    assert!(matches!(&r.ops[..], [PatchOp::Add { name, .. }] if name == "more"), "{:?}", r.ops);
+    assert!(cb.held("main").await.unwrap().is_empty());
+}

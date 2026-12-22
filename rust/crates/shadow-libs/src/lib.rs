@@ -453,10 +453,17 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
     let mut cb = Codebase::new(store.clone());
     cb.init().await?;
     for (file, text) in &sources {
-        cb.edit("main", &EditRequest { source: Some(text.clone()), author: "toolchain".into(), intent: file.clone(), ..Default::default() }).await?;
+        let req = EditRequest {
+            source: Some(text.clone()),
+            author: "toolchain".into(),
+            intent: file.clone(),
+            lists_in_types: STD_LISTS_IN_TYPES,
+            ..Default::default()
+        };
+        cb.edit("main", &req).await?;
     }
     let built = cb.get_ns(&cb.ns_hash_of("main").await?).await?;
-    if cb.put_ns(&built.names_only()) != ns {
+    if cb.put_ns(&built.for_release()) != ns {
         return Err(lib_error("S0902", "std's docs were built from other code than std", &[], &[]));
     }
     let map = cb.docs_ptr("main").await?.map(|(p, _)| p.map).unwrap_or_else(|| cb.put_doc_map(&Default::default()));
@@ -475,6 +482,9 @@ async fn build_std_docs(sources: Vec<(String, String)>, ns: String) -> Result<St
     Ok(StdDocs { map, objects, defs })
 }
 
+/// The releases of std so far say who may look inside an opaque type in the type itself.
+const STD_LISTS_IN_TYPES: bool = true;
+
 static STD: OnceLock<tokio::sync::OnceCell<Arc<StdRelease>>> = OnceLock::new();
 
 /// Build one release of std from its source files.
@@ -483,13 +493,17 @@ pub async fn build_std(sources: &[(&str, &str)], version: &str) -> Result<Arc<St
     let mut cb = Codebase::new(store.clone());
     cb.init().await?;
     for (file, text) in sources {
-        cb.edit(
-            "main",
-            &EditRequest { source: Some((*text).into()), author: "toolchain".into(), intent: (*file).into(), skip_docs: true, ..Default::default() },
-        )
-        .await?;
+        let req = EditRequest {
+            source: Some((*text).into()),
+            author: "toolchain".into(),
+            intent: (*file).into(),
+            skip_docs: true,
+            lists_in_types: STD_LISTS_IN_TYPES,
+            ..Default::default()
+        };
+        cb.edit("main", &req).await?;
     }
-    let ns = cb.get_ns(&cb.ns_hash_of("main").await?).await?.names_only();
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await?).await?.for_release();
     let ns_hash = cb.put_ns(&ns);
     cb.flush().await?;
     cb.load_ns(&ns).await?;
@@ -869,8 +883,15 @@ pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMa
         let from_deps: BTreeSet<String> = deps.iter().flat_map(|v| v.closure.iter().cloned()).collect();
         let owned: Vec<String> = closure.iter().filter(|x| !from_deps.contains(*x)).cloned().collect();
         let mut sealed: BTreeMap<String, String> = BTreeMap::new();
-        for v in &deps {
-            sealed.extend(v.sealed.clone());
+        for (x, owner) in deps.iter().flat_map(|v| &v.sealed) {
+            if let Some(other) = sealed.insert(x.clone(), owner.clone()).filter(|o| o != owner) {
+                return Err(lib_error(
+                    "S0903",
+                    format!("{who}: {other} and {owner}, which it depends on, both own the opaque type {}", short_hash(x)),
+                    &["do not install it"],
+                    &[],
+                ));
+            }
         }
         for x in &owned {
             if let Some(Def::Table(t)) = cb.try_def(x).as_deref() {

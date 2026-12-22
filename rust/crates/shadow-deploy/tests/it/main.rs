@@ -5,5 +5,6 @@
 mod agility;
 mod compare;
 mod fly;
+mod inside;
 mod platform;
 mod requests;

@@ -832,7 +832,7 @@ fn field_labels(fields: &[(String, SType)]) -> Option<BTreeMap<String, Label>> {
     (!labels.is_empty()).then_some(labels)
 }
 
-/// Who may see inside an opaque type: names, sorted, so the order written does not change the hash.
+/// Who may see inside an opaque type: names, sorted, so the order written makes no difference.
 fn opaque_of(o: &Option<Vec<String>>) -> Option<Vec<String>> {
     o.as_ref().map(|names| {
         let mut v = dedup_keep_order(names.clone());

@@ -140,7 +140,7 @@ fn format_edit_short(r: &EditResult) -> String {
     let name_of = |o: &PatchOp| -> Option<String> {
         match o {
             PatchOp::Add { name, .. } | PatchOp::Replace { name, .. } | PatchOp::Propagate { name, .. } | PatchOp::Delete { name, .. } => Some(name.clone()),
-            PatchOp::Rename { .. } => None,
+            PatchOp::Rename { .. } | PatchOp::Open { .. } | PatchOp::Close { .. } => None,
         }
     };
     let names: Vec<String> = r.ops.iter().filter_map(name_of).collect();

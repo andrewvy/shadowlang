@@ -12,7 +12,7 @@
 use crate::nav::{Error, Result};
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap, PatchOp};
+use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
 use shadow_core::error::Pos;
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::short_hash;
@@ -371,11 +371,7 @@ impl Conflict {
 
 async fn who_changed(cb: &mut Codebase, branch: &str, name: &str, from: Option<&str>) -> Result<Option<MovedBy>> {
     for p in cb.log(branch, 100).await? {
-        let hit = p.patch.ops.iter().any(|o| match o {
-            PatchOp::Add { name: n, .. } | PatchOp::Replace { name: n, .. } | PatchOp::Propagate { name: n, .. } | PatchOp::Delete { name: n, .. } => n == name,
-            PatchOp::Rename { from, to, .. } => from == name || to == name,
-        });
-        if hit {
+        if p.patch.ops.iter().any(|o| o.names().contains(&name)) {
             return Ok(Some(MovedBy { author: p.patch.author, intent: p.patch.intent, time: p.patch.time, patch: p.hash }));
         }
         if let Some(f) = from

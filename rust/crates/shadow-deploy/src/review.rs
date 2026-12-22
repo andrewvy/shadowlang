@@ -2,7 +2,7 @@
 //! signing. Shared by the command line, the editor, the agent tools and the approval page.
 
 use crate::env::Review;
-use crate::records::{Evidence, LeftTable, LibraryChange};
+use crate::records::{Evidence, Inside, LeftTable, LibraryChange};
 use regex::Regex;
 use serde_json::Value;
 use shadow_core::short_hash;
@@ -43,6 +43,10 @@ fn left_line(t: &LeftTable) -> String {
     format!("{} is not used any more; its rows stay in the database", table_words(&t.table, t.called.as_deref()))
 }
 
+fn inside_line(x: &Inside) -> String {
+    format!("{} may now look inside the opaque type {}", shadow_lang::typecheck::list(&x.by), x.ty)
+}
+
 /// Effects as an environment grants them, `Db<notes>`: a table by the name it was made with,
 /// and what the new version calls it where that is another name.
 fn effect_words(e: &Evidence, effects: &[String]) -> Vec<String> {
@@ -74,6 +78,7 @@ pub fn format_review(r: &Review) -> String {
         && e.libraries.is_none()
         && e.config_change.is_none()
         && e.left.is_empty()
+        && e.inside.is_empty()
         && back.is_empty()
     {
         out.push("  nothing new: no new effects, routes or grants".into());
@@ -104,6 +109,9 @@ pub fn format_review(r: &Review) -> String {
         if !g.removed.is_empty() {
             out.push(format!("  - grants removed: {}", g.removed.join(", ")));
         }
+    }
+    for x in &e.inside {
+        out.push(format!("  ! {}", inside_line(x)));
     }
     for t in &back {
         out.push(format!("  ! {t} is used again, with the rows it held before"));
@@ -364,6 +372,7 @@ pub fn format_evidence(e: &Evidence) -> String {
         lines.push(format!("  {table}: {change}{drops}{older}{back}{one_way}"));
     }
     lines.extend(e.left.iter().map(|t| format!("  {}", left_line(t))));
+    lines.extend(e.inside.iter().map(|x| format!("  {}", inside_line(x))));
     for l in e.libraries.iter().flatten() {
         lines.push(format!("  library {}: {}", l.alias, library_line(l)));
     }

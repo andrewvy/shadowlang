@@ -1677,15 +1677,17 @@ impl<'e> Checker<'e> {
             return Ok(());
         }
         let name = self.env.type_name(h);
-        let who = if opaque.is_empty() { "nothing may".to_string() } else { format!("only {} may", list(&ticks(opaque))) };
+        // A library's type names its functions as `acme/mail:Email.of`, or only the library.
+        let library = opaque.iter().find_map(|f| f.split_once(':')).map(|(lib, _)| tick(lib));
+        let who = match &library {
+            _ if opaque.is_empty() => "nothing may".to_string(),
+            Some(lib) if opaque.iter().all(|f| f.ends_with(':')) => format!("only the library {lib} may"),
+            _ => format!("only {} may", list(&ticks(opaque))),
+        };
         let help = if h == "Secret" {
             vec![]
-        } else if opaque.iter().any(|f| f.contains(':')) {
-            vec![Help::msg(format!(
-                "{} belongs to the library {}: use the functions it exports to build or read it",
-                tick(&name),
-                tick(opaque[0].split(':').next().unwrap_or(""))
-            ))]
+        } else if let Some(lib) = library {
+            vec![Help::msg(format!("{} belongs to the library {lib}: use the functions it exports to build or read it", tick(&name)))]
         } else {
             let mut all = opaque.clone();
             all.push(self.def_name.clone());

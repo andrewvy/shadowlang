@@ -81,6 +81,8 @@ fn ops(r: &EditResult) -> BTreeSet<String> {
         PatchOp::Propagate { name, .. } => format!("> {name}"),
         PatchOp::Rename { from, to, .. } => format!("{from} -> {to}"),
         PatchOp::Delete { name, .. } => format!("- {name}"),
+        PatchOp::Open { ty, by } => format!("+ {by} in {ty}"),
+        PatchOp::Close { ty, by } => format!("- {by} in {ty}"),
     };
     r.ops.iter().map(one).collect()
 }

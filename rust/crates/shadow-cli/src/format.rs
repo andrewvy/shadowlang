@@ -1,6 +1,7 @@
 //! Human-readable output, word for word as it has always printed.
 
-use shadow_codebase::{ChangeList, EditResult, Held, Move, PatchOp};
+use shadow_codebase::{ChangeList, EditResult, Held, Move};
+use shadow_core::ast::plain_name;
 use shadow_core::short_hash;
 use shadow_deploy::Trust;
 pub use shadow_deploy::review::{format_evidence, format_review};
@@ -23,16 +24,7 @@ pub fn format_edit(r: &EditResult) -> String {
     }
     let rebased = r.rebased_from.as_deref().map(|h| format!("  (auto-rebased from {})", short_hash(h))).unwrap_or_default();
     let mut lines = vec![format!("patch {}  {} -> {}{rebased}", short_hash(r.patch.as_deref().unwrap_or("")), short_hash(&r.base), short_hash(&r.result))];
-    for o in &r.ops {
-        lines.push(match o {
-            PatchOp::Add { name, hash } => format!("  + {name}  {}", short_hash(hash)),
-            PatchOp::Replace { name, from, to } if from == to => format!("  ~ {name}  calls things by other names  (hash unchanged)"),
-            PatchOp::Replace { name, from, to } => format!("  ~ {name}  {} -> {}", short_hash(from), short_hash(to)),
-            PatchOp::Propagate { name, from, to } => format!("  ↻ {name}  {} -> {}  (dependency changed)", short_hash(from), short_hash(to)),
-            PatchOp::Rename { from, to, .. } => format!("  → {from} renamed to {to}  (hash unchanged)"),
-            PatchOp::Delete { name, .. } => format!("  - {name}"),
-        });
-    }
+    lines.extend(r.ops.iter().map(|o| format!("  {}", o.line())));
     if !r.unchanged.is_empty() {
         lines.push(format!("  = unchanged: {}", r.unchanged.join(", ")));
     }
@@ -74,13 +66,14 @@ pub fn format_changes(l: &ChangeList) -> String {
     let mut lines = vec![];
     for c in &l.changes {
         let moves: Vec<String> = c
-            .moves
-            .iter()
+            .told()
             .map(|m| match m {
                 Move::Add { name, .. } => format!("+ {name}"),
                 Move::Move { name, .. } => format!("~ {name}"),
                 Move::Rename { from, to, .. } => format!("{from} → {to}"),
                 Move::Delete { name, .. } => format!("- {name}"),
+                Move::Open { ty, by } => format!("+ {by} may look inside {}", plain_name(ty)),
+                Move::Close { ty, by } => format!("- {by} may no longer look inside {}", plain_name(ty)),
             })
             .collect();
         let deps = match c.deps.len() {

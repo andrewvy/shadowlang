@@ -174,6 +174,7 @@ fn op_line(o: &PatchOp) -> String {
         PatchOp::Replace { name, .. } => format!("~ {name}"),
         PatchOp::Propagate { name, .. } => format!("↻ {name}"),
         PatchOp::Delete { name, .. } => format!("- {name}"),
+        PatchOp::Open { .. } | PatchOp::Close { .. } => o.line(),
     }
 }
 

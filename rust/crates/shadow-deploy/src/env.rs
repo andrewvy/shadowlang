@@ -28,7 +28,7 @@ use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
 use shadow_runtime::tablecheck::{CheckKind, check_tables, one_way_tables};
 use shadow_runtime::value::Value as RtValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// How many pure page functions promote runs looking for static recipes, and how many recipes it makes.
@@ -1762,6 +1762,8 @@ impl Environments {
         }
         let libraries = library_changes(&mut self.cb, (cur.ns.as_deref(), &old_entries), (Some(ns_hash), &entries)).await?;
         ph.done("routes and libraries");
+        let inside = self.let_inside(cur.ns.as_deref(), &ns, &roots).await?;
+        ph.done("opaque types");
 
         let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
         evidence.tests = tests;
@@ -1776,6 +1778,7 @@ impl Environments {
             evidence.tables = Some(found.tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
         }
         evidence.left = left;
+        evidence.inside = inside;
         if !libraries.is_empty() {
             evidence.libraries = Some(libraries);
         }
@@ -2300,10 +2303,11 @@ impl Environments {
         let b = self.cb.get_ns(to).await?;
         let mut names: Vec<String> = a.keys().chain(b.keys()).cloned().collect::<IndexSet<_>>().into_iter().collect();
         names.sort_by(|x, y| shadow_core::hash::utf16_cmp(x, y));
+        let relisted = if a.friends() == b.friends() { vec![] } else { self.cb.relisted(&a, &b).await? };
         let mut out = DefChanges::default();
         for n in names {
             match (a.get(&n), b.get(&n)) {
-                (x, y) if x == y => {}
+                (x, y) if x == y && !relisted.contains(&n) => {}
                 (None, _) => out.added.push(n),
                 (_, None) => out.removed.push(n),
                 _ => out.changed.push(n),
@@ -2462,7 +2466,34 @@ impl Environments {
             evidence.tables = Some(found.tables.iter().map(|t| serde_json::to_value(t).unwrap_or(Value::Null)).collect());
         }
         evidence.left = self.left_tables(cur.ns.as_deref(), found.left).await?;
+        evidence.inside = self.let_inside(cur.ns.as_deref(), &tns, &after).await?;
         Ok(evidence)
+    }
+
+    /// Who may look inside an opaque type in `next` and could not in the version served now
+    /// (`now`), among what `roots` reach. Types new in `next` are not in question, nor is code
+    /// that could before under another name.
+    async fn let_inside(&mut self, now: Option<&str>, next: &NsMap, roots: &[String]) -> Result<Vec<Inside>> {
+        let Some(now) = now else { return Ok(vec![]) };
+        let now = self.cb.get_ns(now).await?;
+        let (was, is) = (self.cb.load_opaque_types(&now).await?, self.cb.load_opaque_types(next).await?);
+        let mut out = vec![];
+        for (made, t) in is {
+            let Some(was) = was.get(&made) else { continue };
+            let could: HashSet<&String> = was.friends.iter().filter_map(|f| now.get(f)).collect();
+            let by: Vec<String> = t.friends.into_iter().filter(|f| !was.friends.contains(f) && next.get(f).is_some_and(|h| !could.contains(h))).collect();
+            if !by.is_empty() {
+                out.push(Inside { ty: t.name, by });
+            }
+        }
+        if !out.is_empty() {
+            let reached = self.cb.storage_closure(roots.iter()).await?;
+            for x in &mut out {
+                x.by.retain(|f| next.get(f).is_some_and(|h| reached.contains(h)));
+            }
+            out.retain(|x| !x.by.is_empty());
+        }
+        Ok(out)
     }
 
     /// The tables a change of version leaves, with what the version served now (`ns`) calls them.

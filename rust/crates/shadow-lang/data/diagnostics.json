@@ -785,6 +785,14 @@
    }
   ],
   [
+   "S0917",
+   {
+    "title": "a type that would have two owners",
+    "text": "An opaque type belongs to whoever declares it: only the definitions on its `for` list may build it or look inside. A library's opaque types stay the library's own wherever it is pinned.\n\nWhat a type is comes from its name and its shape. When two libraries, or a library and your own code, each declare an opaque type with the same name and the same fields, that is one type, and either side could build values the other takes for its own. A pin that would bring them together is refused.\n\nA type you declare after the pin is always one of your own.",
+    "next": "change the fields of your own type first, or pin only one of the two libraries"
+   }
+  ],
+  [
    "S1001",
    {
     "title": "a doc comment that documents nothing",

@@ -230,6 +230,7 @@ pub fn docs_ns(ns: &NsMap, alias: Option<&str>, skip: &dyn Fn(&str, &str) -> boo
         out.entry(n.clone()).or_insert_with(|| h.clone());
     }
     out.set_written(written);
+    out.friends = ns.friends().clone();
     out.alias = Some(a.to_string());
     out
 }
@@ -951,7 +952,7 @@ impl Codebase {
                         e.for_ = Some(to.clone());
                     }
                 }
-                PatchOp::Add { .. } | PatchOp::Replace { .. } => {}
+                PatchOp::Add { .. } | PatchOp::Replace { .. } | PatchOp::Open { .. } | PatchOp::Close { .. } => {}
             }
         }
         // A name this edit adds shows as added already; only a change to an existing name's

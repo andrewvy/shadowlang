@@ -8,6 +8,7 @@ mod cannot_run;
 mod changes;
 mod docs;
 mod effects;
+mod friends;
 mod history;
 mod impls;
 mod language;

@@ -823,3 +823,93 @@ async fn a_pin_remembers_its_registry_and_a_public_library_cannot_need_a_private
     // To the org's own registry it goes.
     publish(&mut lib, &private, &signer, "acme/greeter", "1.0.0").await.unwrap();
 }
+
+const MAIL: &str = "pub opaque type Email = { raw: Text } for Email.of, Email.text
+pub fn Email.of(raw: Text): Email { Email { raw: raw } }
+pub fn Email.text(e: Email): Text { e.raw }";
+
+/// Another library with an opaque type of the same name and fields.
+const POST: &str = "pub opaque type Email = { raw: Text } for forge
+pub fn forge(raw: Text): Email { Email { raw: raw } }";
+
+/// Point `main` at these names alone, as no edit would.
+async fn point_at(cb: &mut Codebase, names: shadow_codebase::NsMap) {
+    let names: indexmap::IndexMap<String, String> = names.into_iter().collect();
+    let ns = cb.put_ns(&names.into());
+    cb.flush().await.unwrap();
+    let (ptr, etag) = cb.get_branch("main").await.unwrap().unwrap();
+    let ptr = serde_json::to_string(&shadow_codebase::BranchPtr { ns, ..ptr }).unwrap();
+    cb.store.put_if_match("refs/ns/main", &ptr, Some(&etag)).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn only_a_library_says_who_looks_inside_its_opaque_types() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    let mut lib = fresh().await;
+    edit(&mut lib, MAIL).await;
+    publish(&mut lib, &reg, &signer, "acme/mail", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/mail", Some(&reg), &[])).await.unwrap();
+    edit(&mut app, "fn hello(): Text { mail.Email.text(mail.Email.of(\"a@b.c\")) }").await;
+    let refused = |e: Box<ShadowError>| e.to_json().to_string();
+    let source = |s: &str| EditRequest { source: Some(s.into()), author: "agent:a".into(), intent: "t".into(), ..Default::default() };
+    for bad in ["fn peek(e: mail.Email): Text { e.raw }", "fn forge(): mail.Email { mail.Email { raw: \"x\" } }"] {
+        let e = refused(app.edit("main", &source(bad)).await.unwrap_err());
+        assert!(e.contains("S0326") && e.contains("`mail.Email` is opaque: only the library `acme/mail` may"), "{e}");
+    }
+
+    // Letting another function in is no change of the type: whoever uses it stays as it is.
+    edit(&mut lib, "pub opaque type Email = { raw: Text } for Email.of, Email.text, Email.host\npub fn Email.host(e: Email): Text { e.raw }").await;
+    publish(&mut lib, &reg, &signer, "acme/mail", "1.1.0").await.unwrap();
+    let before = ns(&mut app).await;
+    upgrade_library(&mut app, &up("mail", &reg)).await.unwrap();
+    let after = ns(&mut app).await;
+    assert_eq!(moved(&before, &after), ["mail", "mail.Email.host"]);
+    assert!(verify_pins(&mut app, "main").await.unwrap().iter().all(|p| p.ok));
+
+    // The release says who may: without that, its own code does not check.
+    let stripped = ns(&mut lib).await;
+    point_at(&mut lib, stripped).await;
+    let r = publish(&mut lib, &reg, &signer, "acme/mail", "1.2.0").await;
+    let r = match r {
+        Ok(_) => id_of(upgrade_library(&mut app, &up("mail", &reg)).await),
+        Err(e) => id_of::<()>(Err(e)),
+    };
+    assert!(r.0 == "S0903" && r.1.contains("is opaque"), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_opaque_type_has_one_owner() {
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    for (name, source) in [("acme/mail", MAIL), ("acme/post", POST)] {
+        let mut lib = fresh().await;
+        edit(&mut lib, source).await;
+        publish(&mut lib, &reg, &signer, name, "1.0.0").await.unwrap();
+    }
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/mail", Some(&reg), &[])).await.unwrap();
+    let (id, msg) = id_of(add_library(&mut app, add("acme/post", Some(&reg), &[])).await);
+    assert_eq!(
+        (id.as_str(), msg.as_str()),
+        ("S0917", "`post` cannot be pinned: acme/post's opaque type `Email` is the same type as one of acme/mail's\npin only one of the two libraries")
+    );
+    // One declared beside the library's is another type, though it reads the same.
+    edit(&mut app, "opaque type Email = { raw: Text } for forge\nfn forge(raw: Text): Email { Email { raw: raw } }").await;
+    let n = ns(&mut app).await;
+    assert_ne!(n["Email"], n["mail.Email"]);
+    let source = EditRequest {
+        source: Some("fn bad(): Text { mail.Email.text(forge(\"x\")) }".into()),
+        author: "agent:a".into(),
+        intent: "t".into(),
+        ..Default::default()
+    };
+    assert!(app.edit("main", &source).await.is_err());
+
+    // One that was there first has to change before the library can be pinned.
+    let mut app = fresh().await;
+    edit(&mut app, "opaque type Email = { raw: Text } for forge\nfn forge(raw: Text): Email { Email { raw: raw } }").await;
+    let e = add_library(&mut app, add("acme/mail", Some(&reg), &[])).await.err().unwrap().to_json().to_string();
+    assert!(e.contains("S0917") && e.contains("the same type as this codebase's own `Email`") && e.contains("change the fields of `Email` first"), "{e}");
+    edit(&mut app, "opaque type Email = { raw: Text, at: Int } for forge\nfn forge(raw: Text): Email { Email { raw: raw, at: 0 } }").await;
+    add_library(&mut app, add("acme/mail", Some(&reg), &[])).await.unwrap();
+}
