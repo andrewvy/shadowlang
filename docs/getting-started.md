@@ -358,7 +358,7 @@ not a number: abc
 
 ## 5. Tests and typed holes
 
-Tests are definitions too. Each one is a block that returns `Bool`. Save [`examples/tutorial/04-tests.shd`](../examples/tutorial/04-tests.shd):
+Tests are definitions too. Each one is a block that returns `Bool`. A test may perform any effect without saying so, so no other code can call one (S0408): what a test and a function both need goes in a function. Save [`examples/tutorial/04-tests.shd`](../examples/tutorial/04-tests.shd):
 
 ```shadow
 test squareOfThree {

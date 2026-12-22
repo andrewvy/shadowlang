@@ -4,6 +4,7 @@
 
 mod agility;
 mod compare;
+mod entries;
 mod fly;
 mod inside;
 mod lineage;

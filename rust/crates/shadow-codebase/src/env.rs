@@ -638,6 +638,13 @@ impl TypeEnv for Env<'_> {
     fn table_called(&self, made: &str) -> Option<String> {
         Names::table(self, made)
     }
+    fn is_test(&self, e: &Expr) -> bool {
+        match (&e.k, self.stored(e)) {
+            (_, Some(h)) => self.cb.kind_of(h) == Some(crate::Kind::Test),
+            (ExprKind::BRef { name, .. }, None) => self.pending.get(name).is_some_and(|p| p.test),
+            _ => false,
+        }
+    }
 }
 
 /// How the code being checked reads, for messages: the namespace's names, and the patch's own

@@ -285,3 +285,33 @@ async fn an_effect_in_a_type_has_to_exist() {
         assert!(e.contains("S0402") && e.contains("unknown effect `Asks`") && e.contains("a similar name exists: `Ask`"), "{src}\n{e}");
     }
 }
+
+/// A test may perform any effect, and its type doesn't say so.
+#[tokio::test]
+async fn code_cannot_use_a_test() {
+    let mut cb = codebase().await;
+    let base = "test notes.saves { Db.put(\"k\", \"v\"); true }
+fn run<e>(f: fn() -> Bool / {e}): Bool / {e} { f() }
+fn fine(): Bool { true }
+fn uses(): Bool { fine() }";
+    edit(&mut cb, base).await.unwrap();
+    for (src, test) in [
+        ("fn quiet(): Bool { notes.saves() }", "notes.saves"),
+        ("fn quiet(): Bool { run(notes.saves) }", "notes.saves"),
+        ("fn quiet(): fn() -> Bool { notes.saves }", "notes.saves"),
+        ("use notes.{saves}\nfn quiet(): List<fn() -> Bool> { [saves] }", "notes.saves"),
+        ("test again { notes.saves() }", "notes.saves"),
+        ("test loud { Db.put(\"k\", \"v\"); true }\nfn quiet(): Bool { loud() }", "loud"),
+        ("test loops { loops() }", "loops"),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains("S0408") && e.contains(&format!("`{test}` is a test, and code can't use one")), "{src}\ngot {e}");
+    }
+
+    // What called a function that becomes a test keeps the function.
+    let req =
+        EditRequest { source: Some("test fine { Db.put(\"k\", \"v\"); true }".into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let r = cb.edit("main", &req).await.unwrap();
+    let left: Vec<(&str, String)> = r.todos.iter().map(|t| (t.name.as_str(), t.error.to_string())).collect();
+    assert!(matches!(&left[..], [("uses", why)] if why.contains("`fine` is a test")), "{left:?}");
+}

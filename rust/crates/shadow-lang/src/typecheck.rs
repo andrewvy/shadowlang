@@ -79,6 +79,10 @@ pub trait TypeEnv {
     fn table_called(&self, _made: &str) -> Option<String> {
         None
     }
+    /// Whether a ref / bref names a test.
+    fn is_test(&self, _e: &Expr) -> bool {
+        false
+    }
 }
 
 /// The key impls are indexed by: a named type's hash, or the builtin type's name.
@@ -2122,6 +2126,15 @@ impl<'e> Checker<'e> {
         }
     }
 
+    /// A test may perform any effect, and its type doesn't say which.
+    fn uses_test(&self, name: &str) -> CErr {
+        let parts = DiagParts::default()
+            .label("a test")
+            .notes(vec!["a test may perform any effect, and has no signature to say so: only `shadow test` and a promote run it".into()])
+            .help(vec![Help::msg(format!("write a function with what {} does, and call that here and in the test", tick(name)))]);
+        self.fail("S0408", format!("{} is a test, and code can't use one", tick(name)), parts, &[("name", json!(name))])
+    }
+
     fn infer_inner(&mut self, e: &Expr, locals: &[Type], effs: &mut Effs) -> CR<Type> {
         match &e.k {
             ExprKind::FieldPath { names } => {
@@ -2147,6 +2160,9 @@ impl<'e> Checker<'e> {
                 None => Err(self.fail("S0201", "this code uses a variable that is not in scope", DiagParts::default(), &[])),
             },
             ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
+                if self.env.is_test(e) {
+                    return Err(self.uses_test(&self.callee_name(e)));
+                }
                 let (mut m, mut em) = (HashMap::new(), HashMap::new());
                 let sig = self.env.term_sig(e)?;
                 if self.env.table_name(e).is_some()

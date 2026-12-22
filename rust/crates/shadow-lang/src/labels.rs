@@ -493,6 +493,9 @@ impl TypeEnv for Accepted<'_> {
     fn table_called(&self, made: &str) -> Option<String> {
         self.env.table_called(made)
     }
+    fn is_test(&self, e: &Expr) -> bool {
+        self.env.is_test(e)
+    }
 }
 
 /// How sensitive what the program's own impl of `trait_` for the type `head` gives out is. None if
