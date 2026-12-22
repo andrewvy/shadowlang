@@ -156,7 +156,7 @@ fn api_of(d: &Def) -> String {
             if let Some(l) = &t.labels {
                 let l = serde_json::to_value(l).unwrap_or(Value::Null);
                 let mut lo = serde_json::Map::new();
-                for k in ["params", "ret", "sinks", "flows"] {
+                for k in ["params", "ret", "inside", "sinks", "flows", "later", "under"] {
                     if let Some(v) = l.get(k).filter(|v| !v.is_null()) {
                         lo.insert(k.into(), v.clone());
                     }

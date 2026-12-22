@@ -5,6 +5,7 @@
 
 pub mod core;
 pub mod diagnostics;
+pub mod flows;
 pub mod kept;
 pub mod labels;
 pub mod later;
@@ -13,6 +14,7 @@ pub mod lint;
 pub mod mark;
 pub mod parser;
 pub mod print;
+pub mod reach;
 pub mod regions;
 pub mod resolve;
 pub mod surface;

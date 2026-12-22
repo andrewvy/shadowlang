@@ -11,7 +11,7 @@ use crate::core::{
     table_of, tables, wrappable_ops, written_as_json,
 };
 use crate::parser::parse_type;
-use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl};
+use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
 use crate::typecheck::each_set;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{
@@ -515,6 +515,7 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
             }),
         ));
     }
+    args.iter().try_for_each(|a| no_label(a, NoLabel::Effect))?;
     Ok(Some(args.iter().map(|a| resolve_type(a, ctx, None, params)).collect::<RResult<_>>()?))
 }
 
@@ -821,7 +822,9 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 record.push((m.name.clone(), Type::Fn { params: ps, ret: Box::new(ret), eff: vec![] }));
             }
             sort_by_name(&mut record);
-            Ok(TypeDef { params: (!tnames.is_empty()).then_some(tnames), effect: true, record: Some(record), ..blank(name) })
+            let params = methods.iter().flat_map(|m| m.params.iter().enumerate().map(|(i, p)| (format!("{}({i})", m.name), &p.ty)));
+            let labels = declared_labels(params.chain(methods.iter().map(|m| (format!("{}()", m.name), &m.ret))));
+            Ok(TypeDef { params: (!tnames.is_empty()).then_some(tnames), effect: true, record: Some(record), labels, ..blank(name) })
         }
         Decl::Trait { name, param, methods, .. } => {
             let mut seen = HashSet::new();
@@ -830,6 +833,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 if !seen.insert(m.name.clone()) {
                     return Err(rerr(format!("method `{}` is declared twice", m.name), m.pos, DiagParts::default().id("S0205").label("second declaration")));
                 }
+                m.params.iter().map(|p| &p.ty).chain([&m.ret]).try_for_each(|t| no_label(t, NoLabel::Trait))?;
                 record.push((m.name.clone(), method_type(m, ctx, std::slice::from_ref(param))?));
             }
             sort_by_name(&mut record);
@@ -851,7 +855,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 params: params.clone().filter(|p| !p.is_empty()),
                 record: Some(record),
                 opaque: opaque_of(opaque),
-                labels: field_labels(fields),
+                labels: declared_labels(fields.iter().map(|(f, t)| (f.clone(), t))),
                 ..blank(name)
             })
         }
@@ -864,6 +868,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                     DiagParts::default().id("S0205").label("in this type").help(vec![Help::msg("rename or remove one of the two")]),
                 ));
             }
+            variants.iter().flatten().flat_map(|(_, ts)| ts).try_for_each(|t| no_label(t, NoLabel::Ctor))?;
             let ps = params.clone().unwrap_or_default();
             let kinds = type_params(params, &variants.iter().flatten().flat_map(|(_, ts)| ts).collect::<Vec<_>>(), *pos)?;
             let self_ty = Some((name.as_str(), &kinds[..]));
@@ -886,36 +891,92 @@ fn label_of(s: &str) -> Label {
     }
 }
 
-/// The highest label written anywhere in a type (`List<Text @Personal>` is Personal), or None.
-pub fn written_label(st: &SType) -> Option<Label> {
-    fn walk(t: &SType, out: &mut Option<Label>) {
-        match t {
-            SType::Fn { params, ret, .. } => {
-                for p in params {
-                    walk(p, out);
-                }
-                walk(ret, out);
-            }
-            SType::Name { label, args, .. } => {
-                if let Some(l) = label {
-                    *out = Some(out.unwrap_or(Label::Public).max(label_of(l)));
-                }
-                for a in args {
-                    walk(a, out);
+/// The highest label written in a type outside its function types: `List<Text @Personal>` is
+/// Personal. Those inside a function type say what the function takes and gives back. They go into
+/// `inside` by where they are (`TermLabels::inside`), and `at` is where the type is.
+fn labels_in(st: &SType, at: &str, inside: &mut BTreeMap<String, Label>) -> Label {
+    match st {
+        SType::Fn { params, ret, .. } => {
+            let parts = params.iter().enumerate().map(|(i, p)| (format!("{at}({i})"), p)).chain([(format!("{at}()"), &**ret)]);
+            for (at, t) in parts {
+                let l = labels_in(t, &at, inside);
+                if l != Label::Public {
+                    inside.insert(at, l);
                 }
             }
-            SType::Effects { .. } => {}
+            Label::Public
         }
+        SType::Name { label, args, .. } => {
+            let own = label.as_deref().map_or(Label::Public, label_of);
+            args.iter().enumerate().fold(own, |l, (i, a)| l.max(labels_in(a, &format!("{at}<{i}>"), inside)))
+        }
+        SType::Effects { .. } => Label::Public,
     }
-    let mut out = None;
-    walk(st, &mut out);
-    out
 }
 
-/// Record field labels as written, without the Public ones.
-fn field_labels(fields: &[(String, SType)]) -> Option<BTreeMap<String, Label>> {
-    let labels: BTreeMap<String, Label> = fields.iter().filter_map(|(f, t)| written_label(t).filter(|l| *l != Label::Public).map(|l| (f.clone(), l))).collect();
+/// The labels of a record's fields or an effect's operations, each by its name or where it is in
+/// one, without the Public ones.
+fn declared_labels<'a>(parts: impl IntoIterator<Item = (String, &'a SType)>) -> Option<BTreeMap<String, Label>> {
+    let mut labels = BTreeMap::new();
+    for (at, t) in parts {
+        let l = labels_in(t, &at, &mut labels);
+        if l != Label::Public {
+            labels.insert(at, l);
+        }
+    }
     (!labels.is_empty()).then_some(labels)
+}
+
+/// Where a label would do nothing. It would look as if the data had one there.
+#[derive(Clone, Copy)]
+pub(crate) enum NoLabel {
+    Trait,
+    Impl,
+    Ctor,
+    Lambda,
+    Let,
+    State,
+    Table,
+    Effect,
+}
+
+/// Refuse a label where it does nothing (S0344).
+pub(crate) fn no_label(st: &SType, place: NoLabel) -> RResult<()> {
+    fn labelled(t: &SType) -> Option<(&SType, &str)> {
+        match t {
+            SType::Fn { params, ret, .. } => params.iter().chain([&**ret]).find_map(labelled),
+            SType::Name { label: Some(l), .. } if label_of(l) != Label::Public => Some((t, l)),
+            SType::Name { args, .. } => args.iter().find_map(labelled),
+            SType::Effects { .. } => None,
+        }
+    }
+    let Some((t, l)) = labelled(st) else { return Ok(()) };
+    let (on, note, help) = match place {
+        NoLabel::Trait | NoLabel::Impl => (
+            if matches!(place, NoLabel::Trait) { "on a trait's method" } else { "on an impl's method" },
+            "a method is for the values of many types: what it returns has the labels of what it is given",
+            None,
+        ),
+        NoLabel::Ctor => (
+            "on what a constructor holds",
+            "labels are for the parameters and results of functions and operations, and for the fields of records",
+            Some("give the constructor a record that has a labelled field"),
+        ),
+        NoLabel::Lambda => ("on a lambda's parameter", "a lambda's parameter has the label of what the lambda is called with", None),
+        NoLabel::Let => ("on a variable", "a variable has the label of its value", None),
+        NoLabel::State => ("on a handler's state", "the state has the label of its value", None),
+        NoLabel::Table => ("in a table's type", "a table's rows have the labels of their fields", Some("label the field in the type of the row")),
+        NoLabel::Effect => ("on what an effect is for", "an operation takes and gives back what the effect's declaration says", None),
+    };
+    let help = match help {
+        Some(h) => Help::msg(h),
+        None => Help::fix("leave the label out", vec![Edit { span: st_span(t), text: s_type_text(t) }], Applicability::Maybe),
+    };
+    Err(rerr(
+        format!("`@{l}` does nothing {on}"),
+        t.pos(),
+        DiagParts::default().id("S0344").span(st_span(t)).label("this label does nothing").note(note).help(vec![help]),
+    ))
 }
 
 /// Who may see inside an opaque type: names, sorted, so the order written makes no difference.
@@ -966,6 +1027,7 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
     let td = trait_def_of(ctx, &tk).expect("trait");
     let tparams = tparam_kinds(stps.as_deref().unwrap_or_default(), &[shead], &[], Some(ctx))?;
     let tnames: Vec<String> = tparams.iter().map(|p| p.n.clone()).collect();
+    no_label(shead, NoLabel::Impl)?;
     let head = resolve_type(shead, ctx, None, &tnames)?;
     let fail = |msg: String, p: Pos, label: &str, notes: Vec<String>| -> Box<ShadowError> {
         err("resolve", msg, Some(p), detail(&[("def", json!(name))]), DiagParts::default().id("S0323").span(Span::start(p)).label(label).notes(notes))
@@ -1043,6 +1105,7 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
         if !extra.is_empty() {
             return Err(fail(format!("`{trait_}.{}` may not perform {}", m.name, tick_list(&extra)), m.pos, "the trait's signature does not allow it", vec![]));
         }
+        m.params.iter().map(|p| &p.ty).chain([&m.ret]).try_for_each(|t| no_label(t, NoLabel::Impl))?;
         let ps = m
             .params
             .iter()
@@ -1110,6 +1173,7 @@ pub struct ResolvedMigration {
 
 pub fn resolve_table_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<ResolvedTable> {
     let Decl::Table { name, ty, from, pos } = d else { unreachable!() };
+    [ty].into_iter().chain(from.iter().map(|m| &m.ty)).try_for_each(|t| no_label(t, NoLabel::Table))?;
     let t = resolve_type(ty, ctx, None, &[])?;
     let (key, row) = match &t {
         Type::Named { h, args: Some(a) } if h == "Table" && a.len() == 2 => (a[0].clone(), a[1].clone()),
@@ -1286,16 +1350,13 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
             let ret = resolve_type(&ret_t, ctx, None, &tnames)?;
             let eff = resolve_effects(effects, &tnames, *pos, None, *eff_span, Some(ctx))?;
             // Labels written in the signature. The checker adds what it finds (flows, sinks).
-            let pl: Vec<Option<Label>> = ptypes.iter().map(written_label).collect();
-            let rl = written_label(&ret_t);
-            let mut labels = TermLabels::default();
-            if pl.iter().any(|l| l.is_some_and(|l| l != Label::Public)) {
-                labels.params = Some(pl.iter().map(|l| l.filter(|l| *l != Label::Public)).collect());
-            }
-            if let Some(l) = rl.filter(|l| *l != Label::Public) {
-                labels.ret = Some(l);
-            }
-            let has_labels = labels.params.is_some() || labels.ret.is_some();
+            let (mut labels, mut inside) = (TermLabels::default(), BTreeMap::new());
+            let shown = |l: Label| (l != Label::Public).then_some(l);
+            let pl: Vec<Option<Label>> = ptypes.iter().enumerate().map(|(i, t)| shown(labels_in(t, &format!("({i})"), &mut inside))).collect();
+            labels.params = pl.iter().any(|l| l.is_some()).then_some(pl);
+            labels.ret = shown(labels_in(&ret_t, "()", &mut inside));
+            labels.inside = (!inside.is_empty()).then_some(inside);
+            let has_labels = labels.params.is_some() || labels.ret.is_some() || labels.inside.is_some();
             let spans = DeclSpans {
                 name: Span::start(*pos),
                 ret: st_span(&ret_t),
@@ -1669,6 +1730,7 @@ impl<'a> Resolver<'a> {
                     .iter()
                     .map(|p| {
                         // A parameter without a type gets a placeholder the checker replaces.
+                        no_label(&p.ty, NoLabel::Lambda)?;
                         let t = if p.inferred { Type::Var { id: shadow_core::ast::UNWRITTEN } } else { resolve_type(&p.ty, self.ctx, None, &self.tnames)? };
                         Ok(Param { n: p.name.clone(), t, inferred: p.inferred })
                     })
@@ -1921,7 +1983,10 @@ impl<'a> Resolver<'a> {
             Some(s) => {
                 let init = self.with_clause(false, |r| r.expr(&s.init, scope))?;
                 let t = match &s.ty {
-                    Some(t) => Some(resolve_type(t, self.ctx, None, &self.tnames)?),
+                    Some(t) => {
+                        no_label(t, NoLabel::State)?;
+                        Some(resolve_type(t, self.ctx, None, &self.tnames)?)
+                    }
                     None => None,
                 };
                 Some(HandleState { n: s.name.clone(), init: Box::new(init), t })
@@ -1945,6 +2010,7 @@ impl<'a> Resolver<'a> {
         };
         match s {
             SStmt::Let { name, ty, value, pos, name_pos, end } => {
+                ty.iter().try_for_each(|t| no_label(t, NoLabel::Let))?;
                 let t = ty.as_ref().map(|t| resolve_type(t, self.ctx, None, &self.tnames)).transpose()?;
                 let v = self.expr(value, scope)?;
                 let mut inner = scope.to_vec();

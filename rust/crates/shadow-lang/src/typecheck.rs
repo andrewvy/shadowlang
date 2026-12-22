@@ -13,8 +13,9 @@ use crate::core::{
     erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff,
     plain_encode, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
+use crate::flows::{facts_in, may_store_flows, worth_storing};
 use crate::kept::{Kept, SECRET, unkept};
-use crate::labels::{LabelContext, check_labels, worth_storing};
+use crate::labels::{self, LabelContext, check_labels};
 use crate::later::{self, Outlived};
 use crate::regions;
 use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
@@ -95,6 +96,15 @@ pub fn head_key(t: &Type) -> Option<String> {
         Type::Option { .. } => "Option".into(),
         Type::Never => "Never".into(),
     })
+}
+
+/// Whether the check of a definition follows the code into whatever it calls, for all of which
+/// `term_def` has to know the code then. Labelled data is followed there (`labels.rs`), and so are
+/// functions that run under a handler of a built-in effect (`later.rs`), and what goes into a
+/// result that is stored with a label (`flows.rs`).
+pub fn check_goes_on(d: &TermDef, env: &dyn TypeEnv) -> bool {
+    let def_of = |e: &Expr| env.term_def(e);
+    later::has_handlers(d, &def_of) || labels::matter(d, env) || may_store_flows(d, &def_of)
 }
 
 pub struct CheckResult {
@@ -637,7 +647,10 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
         )));
     }
     c.keep_apart(d).map_err(diag)?;
-    let labels = {
+    // Tests may do what they like with labelled data.
+    let labels = if is_test {
+        None
+    } else {
         let types = &c.types;
         let subst_view = &c;
         let cx = LabelContext {
@@ -646,8 +659,9 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
             type_of: &|e: &Expr| types.get(&key(e)).map(|t| subst_view.zonk_ro(t)),
             show: &|t: &Type| subst_view.show_ro(t),
         };
+        check_labels(d, &cx)?;
         let (later, under) = ((!later.is_empty()).then(|| later.into_iter().collect()), (!under.is_empty()).then_some(under));
-        check_labels(d, is_test, &cx)?.and_then(|l| worth_storing(TermLabels { later, under, ..l }))
+        worth_storing(TermLabels { later, under, ..facts_in(d, env) })
     };
     let body = c.elaborate(&d.body).map_err(diag)?;
     let mut def = d.clone();
