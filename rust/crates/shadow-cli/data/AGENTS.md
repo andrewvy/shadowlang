@@ -214,7 +214,7 @@ pattern  = Case | Case(pattern, ..) | name | _ | 12 | "text"     (every case mus
 comment  = "//" ..      and "///" above a definition for its docs
 ```
 
-There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `from` and `test` are keywords. Only top-level functions can call themselves.
+There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `test` is a keyword. Only top-level functions can call themselves.
 
 ## Functions
 

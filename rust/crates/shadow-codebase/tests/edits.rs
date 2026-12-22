@@ -393,6 +393,18 @@ fn pair_is_known(got: &Value) -> bool {
     !pair_was_unknown(got)
 }
 
+/// The corpus says of an unknown type that it takes no type arguments, where it is written with
+/// some: `Lis<Int>` says now that `Lis` is unknown, and that `List` is close. Such a case must say
+/// so, or the same as it did, of each type whose arguments it counted, and is not compared further.
+fn type_was_counted(got: &Value, want: &Value) -> bool {
+    const COUNTED: &str = "` takes 0 type arguments";
+    let (got, want) = (got.to_string(), want.to_string());
+    let Some((before, _)) = want.rsplit_once(COUNTED) else { return false };
+    let names: Vec<&str> = before.split(COUNTED).filter_map(|t| Some(t.rsplit_once('`')?.1)).collect();
+    let unknown = |t: &&&str| got.contains(&format!("unknown type `{t}`"));
+    names.iter().any(|t| unknown(&t)) && names.iter().all(|t| unknown(&t) || got.contains(&format!("`{t}{COUNTED}")))
+}
+
 /// Names of std that the corpus wrote without `std.` and reported as unknown.
 const STD_NAMES: &[&str] = &["List.repeat", "List.take", "Text.isBlank", "Text.endsWith", "Result.withDefault", "Int.clamp", "Int.sign"];
 
@@ -656,6 +668,7 @@ fn edits_match_the_corpus() {
             || email_was_closest(&got, &want)
             || param_had_a_number(&got, &want)
             || trait_was_elsewhere(&got, &want)
+            || type_was_counted(&got, &want)
         {
             ok += 1;
         } else {
@@ -688,7 +701,11 @@ fn edits_match_the_corpus() {
         }
         let got_v = json!({ "result": got_json, "diff": line_diff(source, &got.source, "input.shd") });
         let want = json!({ "result": f["result"], "diff": f["diff"] });
-        if got_v == want || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v)) || param_had_a_number(&got_v, &want) {
+        if got_v == want
+            || (pair_was_unknown(&want) && !source.contains("type Pair") && pair_is_known(&got_v))
+            || param_had_a_number(&got_v, &want)
+            || type_was_counted(&got_v, &want)
+        {
             ok += 1;
         } else {
             bad += 1;

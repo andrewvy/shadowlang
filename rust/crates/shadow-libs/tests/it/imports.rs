@@ -62,6 +62,20 @@ async fn imports_never_change_a_hash() {
     assert!(again.ops.is_empty(), "{:?}", again.ops);
 }
 
+/// The library of queries has a function `from`, which other languages start their imports with.
+#[tokio::test(flavor = "multi_thread")]
+async fn from_is_a_name_like_any_other() {
+    let mut cb = codebase().await;
+    cb.edit("main", &req("fn q.from(xs: List<Int>): List<Int> { xs }\nfn q.where(xs: List<Int>): List<Int> { xs }")).await.unwrap();
+    cb.edit("main", &req("use q.{from, where}\nfn im.some(): List<Int> { from([1]); where(from([1, 2])) }")).await.unwrap();
+    let trip = "type Trip = { from: Int, to: Int }
+        fn im.trip(from: Int): Trip { let to = from + 1; Trip { from, to } }
+        fn im.length(t: Trip): Int { let from = t.from; t.to - from }";
+    cb.edit("main", &req(trip)).await.unwrap();
+    // At the top of a file, it is still what other languages write there.
+    assert_eq!(fails(&mut cb, "from std import List").await, "S0102");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_import_must_name_something() {
     let mut cb = codebase().await;
