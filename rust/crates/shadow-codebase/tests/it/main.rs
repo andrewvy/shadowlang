@@ -2,6 +2,7 @@
 //! 7. Tests that change process-wide state (the hash version written, environment
 //! variables) stay in binaries of their own next to this folder.
 
+mod batch;
 mod cache;
 mod changes;
 mod docs;

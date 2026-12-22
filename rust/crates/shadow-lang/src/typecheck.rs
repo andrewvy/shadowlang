@@ -48,6 +48,10 @@ pub trait TypeEnv {
             _ => None,
         }
     }
+    /// The parameters that flow into the result of a bref without label facts, once they are known.
+    fn flows(&self, _e: &Expr) -> Option<Vec<u32>> {
+        None
+    }
     /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None

@@ -19,6 +19,16 @@ use std::sync::{Arc, Mutex};
 pub struct Pend {
     pub d: Arc<TermDef>,
     pub test: bool,
+    /// The parameters that flow into its result, once that is worked out, for when it has no label
+    /// facts to say so.
+    pub flows: Option<Vec<u32>>,
+}
+
+impl Pend {
+    /// A definition as resolved, or as stored, that is still to be checked.
+    pub fn new(d: TermDef, test: bool) -> Pend {
+        Pend { d: Arc::new(d), test, flows: None }
+    }
 }
 
 pub type Pending = IndexMap<String, Pend>;
@@ -312,6 +322,16 @@ pub fn impl_index(cb: &Codebase, ns: &NsMap, pending: &Pending, strict: bool) ->
     impl_index_of(cb, ns.iter(), pending, strict)
 }
 
+/// What a canonical impl is for, `trait|head`. None for a named impl, which only `using` picks,
+/// and for anything else.
+pub(crate) fn impl_key(d: &TermDef) -> Option<String> {
+    let im = d.impl_.as_ref().filter(|im| !im.named)?;
+    let Type::Fn { ret, .. } = &d.sig else { return None };
+    let Type::Named { args: Some(args), .. } = &**ret else { return None };
+    let head = args.first().and_then(head_key)?;
+    Some(format!("{}|{}", im.trait_, head))
+}
+
 /// [`impl_index`] over the namespace entries that may be impls (`ns_impls`, in namespace order).
 fn impl_index_of<'n>(
     cb: &Codebase,
@@ -321,14 +341,7 @@ fn impl_index_of<'n>(
 ) -> TResult<HashMap<String, ImplEntry>> {
     let mut index: HashMap<String, ImplEntry> = HashMap::new();
     let mut add = |name: &str, d: Arc<TermDef>| -> TResult<()> {
-        let Some(im) = &d.impl_ else { return Ok(()) };
-        if im.named {
-            return Ok(());
-        }
-        let Type::Fn { ret, .. } = &d.sig else { return Ok(()) };
-        let Type::Named { args: Some(args), .. } = &**ret else { return Ok(()) };
-        let Some(head) = args.first().and_then(head_key) else { return Ok(()) };
-        let key = format!("{}|{}", im.trait_, head);
+        let Some(key) = impl_key(&d) else { return Ok(()) };
         if strict && let Some(prev) = index.get(&key) {
             let short = name.split('.').next().unwrap_or(name).to_lowercase();
             return Err(err_with(
@@ -397,6 +410,11 @@ impl EnvBase {
         }
         let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
         EnvBase { rev: NsNames::new(cb, ns, &[]).rev, sealed: Arc::new(sealed), impls: Arc::new(impls) }
+    }
+
+    /// The namespace's trait impls (name, hash), in namespace order.
+    pub(crate) fn impls(&self) -> &[(String, String)] {
+        &self.impls
     }
 }
 
@@ -496,6 +514,10 @@ impl TypeEnv for Env<'_> {
             ExprKind::BRef { name, .. } if self.pending.contains_key(name) => self.pending.get(name).map(|p| p.d.clone()),
             _ => self.cb.term(self.stored(e)?),
         }
+    }
+    fn flows(&self, e: &Expr) -> Option<Vec<u32>> {
+        let ExprKind::BRef { name, .. } = &e.k else { return None };
+        self.pending.get(name)?.flows.clone()
     }
     fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
         let index = self.index.get_or_init(|| impl_index_of(self.cb, self.impls.iter().map(|(n, h)| (n, h)), self.pending, false).unwrap_or_default());

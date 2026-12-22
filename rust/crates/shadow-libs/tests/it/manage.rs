@@ -100,6 +100,26 @@ async fn a_published_library_installs_and_mounts_only_its_exports() {
     assert_eq!(id_of(add_library(&mut app, add("acme/text", Some(&reg), &[])).await).0, "S0910");
 }
 
+/// Installing checks a library's code again, one definition at a time, and asks for what was
+/// published. That includes which parameters a function logs, wherever that function is written.
+#[tokio::test]
+async fn a_library_installs_however_its_source_is_ordered() {
+    let mut lib = fresh().await;
+    let source = "pub fn greet(name: Text): Unit / {Log} { say(\"hello \" ++ name, 2) }
+fn say(t: Text, times: Int): Unit / {Log} { if times == 0 { () } else { line(t, pad(t, 3)); say(t, times - 1) } }
+fn line(t: Text, before: Text): Unit / {Log} { Log.info(before ++ t) }
+fn pad(t: Text, n: Int): Text { if n == 0 { \"\" } else { \" \" ++ pad(t, n - 1) } }";
+    edit(&mut lib, source).await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/greet", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/greet", Some(&reg), &["Log"])).await.unwrap();
+    let source = "type User = { email: Text @Personal }\nfn hello(u: User): Unit / {Log} { greet.greet(u.email) }";
+    let r = app.edit("main", &EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() }).await;
+    assert_eq!(id_of(r).0, "S0340");
+}
+
 #[tokio::test]
 async fn versions_are_immutable_and_their_numbers_must_match_the_api_change() {
     let mut lib = fresh().await;
