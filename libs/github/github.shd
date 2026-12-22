@@ -10,7 +10,7 @@ pub origin Api = "https://api.github.com"
 /// GitHub, for the client id and secret of an OAuth app. It asks only who someone is. To use
 /// GitHub's API for them too, add scopes:
 /// `oauth.Service { scopes: ["user:email", "..."], ..github.service(id, secret) }`.
-pub fn service(client: Text, secret: Secret<Text>): oauth.Service<{Net<Site>, Net<Api>}> {
+pub fn service<e>(client: Text, secret: Secret<Text>): oauth.Service<{Net<Site>, Net<Api>, e}> {
   oauth.Service {
     id: "github", name: "GitHub", page: "https://github.com/login/oauth/authorize", client,
     scopes: ["user:email"], extra: [], issuer: None,

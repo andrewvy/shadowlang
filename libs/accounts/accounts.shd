@@ -113,7 +113,8 @@ fn internal.token(): Text / {Random} { std.Bytes.base64url(Random.bytes(32)) }
 /// [accounts.allow] or [accounts.invite]. People who have an account can always sign in.
 pub type Who = Anyone | Invited(List<Text>)
 
-/// How accounts work in an app. Start from [accounts.setup].
+/// How accounts work in an app. Start from [accounts.setup]. `services` are other places people
+/// can sign in with, such as `google.service(..)`: see the README.
 pub type Setup<e> = {
   site: Text,
   origin: Text,
@@ -575,7 +576,7 @@ fn internal.signinHtml<e>(s: Setup<{e}>, next: Text, address: Text, problem: Tex
     <form live live-passkey="signin" live-done={next} action="/account/passkey/signin/begin" method="post">
       <button class={internal.wide(ui.Secondary)}>Use a passkey</button>
     </form>
-    {if List.isEmpty(s.services) { ui.none() } else { <div class={ui.styles.stack()}>{List.map(s.services, fn(v) => <a class={internal.wide(ui.Secondary)} href={"/account/with/${v.id}?next=" ++ std.Url.encodeQueryValue(next)}>Continue with {v.name}</a>)}</div> }}
+    {List.map(s.services, fn(v) => <a class={internal.wide(ui.Secondary)} href={"/account/with/${v.id}?next=" ++ std.Url.encodeQueryValue(next)}>Continue with {v.name}</a>)}
   </>))
 }
 
@@ -742,7 +743,7 @@ fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, tied
       <h2>Other ways to sign in</h2>
       {if List.isEmpty(tied) { ui.none() } else { ui.table(["Service", "Added", "Last used", ""], <>{List.map(tied, fn(l) => <tr><td>{l.second.name}</td><td>{day(std.Time.fromMs(l.second.created))}</td><td>{day(std.Time.fromMs(l.second.used))}</td><td>
         <form method="post" action="/account/with/remove"><input type="hidden" name="id" value={l.first} />{small("Remove", "Remove " ++ l.second.name)}</form></td></tr>)}</>) }}
-      <div class={ui.styles.row()}>{List.map(s.services, fn(v) => <a class={ui.buttonStyle(ui.Secondary)} href={"/account/with/${v.id}?next=%2Faccount"}>Add {v.name}</a>)}</div>
+      <div class={ui.styles.row()}>{List.map(List.filter(s.services, fn(v) => !std.List.any(tied, fn(l) => Text.startsWith(l.first, v.id ++ ":"))), fn(v) => <a class={ui.buttonStyle(ui.Secondary)} href={"/account/with/${v.id}?next=%2Faccount"}>Add {v.name}</a>)}</div>
     </section> }}
     <section class={ui.styles.section()}>
       <h2>Where you are signed in</h2>

@@ -1,12 +1,18 @@
-// An app that people sign in to. The accounts library brings the tables and the pages; the app
-// says how mail goes out and what needs someone signed in. Its router is members.router.
+// An app that people sign in to, with a code by mail, a passkey, Google or GitHub. The accounts
+// library brings the tables and the pages; the app says how mail goes out and what needs someone
+// signed in. Its router is members.router.
 
 fn members.mail(m: email.Message @Personal): Result<Text, email.Problem> @Personal / {Net<resend.Api>, Secrets} {
   resend.with(Secrets.get("resend"), "hi@example.com", fn() => email.Email.send(m))
 }
 
-fn members.accounts(_req: Request): Result<accounts.Setup<{Net<resend.Api>, Secrets}>, HttpError> / {Config} {
-  Ok(accounts.setup("Acme", Option.withDefault(Config.get("publicUrl"), "http://localhost:8080"), members.mail))
+// Google and GitHub are offered where the environment has a client id for them.
+fn members.accounts(_req: Request): Result<accounts.Setup<{Net<resend.Api>, Net<google.Api>, Net<github.Site>, Net<github.Api>, Secrets}>, HttpError> / {Config, Secrets} {
+  let services = std.List.filterMap([
+    Option.map(Config.get("googleClient"), fn(id: Text) => google.service(id, Secrets.get("google"))),
+    Option.map(Config.get("githubClient"), fn(id: Text) => github.service(id, Secrets.get("github"))),
+  ], fn(s) => s);
+  Ok(accounts.Setup { services, ..accounts.setup("Acme", Option.withDefault(Config.get("publicUrl"), "http://localhost:8080"), members.mail) })
 }
 
 fn members.home(me: accounts.User, _req: Request): Response {

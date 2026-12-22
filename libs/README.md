@@ -25,7 +25,9 @@ and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 | [`shadowlang/ai`](ai/ai.shd) | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
 | [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
 | [`shadowlang/stripe`](stripe/stripe.shd) | | Payments and subscriptions through Stripe: `stripe.checkout`, `stripe.billing`, `stripe.refund`, `stripe.event` for what Stripe reports, checked by its signature, and `stripe.scripted` for tests. It may reach its own host and no other: `shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'` |
-| [`shadowlang/accounts`](accounts/accounts.shd) | email, passkeys, ui | People who sign in, with a code by email or a passkey: `accounts.routes()` brings the pages, `Route.with(accounts.signedIn, ..)` gives your handlers the person, and the library keeps its own tables. Also sign-up by invitation, and ending sessions: `shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'` |
+| [`shadowlang/oauth`](oauth/oauth.shd) | | Another service says who someone is, or lets you use it for them, with OAuth 2: `oauth.leave(..)` sends them there and `oauth.arrive(..)` gives the tokens, with state, PKCE and ID token checks. A service is a record, so your own fits too. Add it with `--allow 'Clock,Random'` |
+| [`shadowlang/google`](google/google.shd), [`shadowlang/github`](github/github.shd) | oauth | Those two services: `google.service(client, secret)`, `google.workspace(..)` for one company's people, `github.service(client, secret)` |
+| [`shadowlang/accounts`](accounts/accounts.shd) | email, oauth, passkeys, ui | People who sign in, with a code by email, a passkey, or Google, GitHub and the like: `accounts.routes()` brings the pages, `Route.with(accounts.signedIn, ..)` gives your handlers the person, and the library keeps its own tables. Also sign-up by invitation, and ending sessions: `shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'` |
 | [`shadowlang/token`](token/token.shd) | db | What you hand out that works once or for a while: invitations, links, API keys. `token.give`, `token.look`, `token.take` (one of two at the same time gets it), `token.bearer` as a guard, and a list to end them from. Keeps their hashes in its own table: `shadow lib add shadowlang/token --allow 'Clock,Random'` |
 
 Two more are about databases:
@@ -40,7 +42,7 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 [`example/queries.shd`](example/queries.shd) queries its own tables,
 [`example/assistant.shd`](example/assistant.shd) asks a model,
 [`example/shop.shd`](example/shop.shd) takes a payment,
-[`example/members.shd`](example/members.shd) has people sign in,
+[`example/members.shd`](example/members.shd) has people sign in, also with Google and GitHub,
 [`example/invites.shd`](example/invites.shd) hands out invitations and API keys,
 [`example/stock.shd`](example/stock.shd) lists and edits a table, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.

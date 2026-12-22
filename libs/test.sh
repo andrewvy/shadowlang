@@ -33,7 +33,10 @@ LIBS=(
   "ai:"
   "anthropic:ai"
   "stripe:"
-  "accounts:email,passkeys,ui"
+  "oauth:"
+  "google:oauth"
+  "github:oauth"
+  "accounts:email,passkeys,ui,oauth"
   "token:db"
 )
 fail=0
@@ -42,7 +45,10 @@ for entry in "${LIBS[@]}"; do
   [ -d $HERE/$name ] || continue
   W=$ROOT/$name; mkdir -p $W; cd $W
   $S init >/dev/null 2>&1
-  for d in ${deps//,/ }; do $S lib add shadowlang/$d >/dev/null; done
+  for d in ${deps//,/ }; do
+    case $d in oauth) allow='Clock,Random' ;; *) allow= ;; esac
+    $S lib add shadowlang/$d ${allow:+--allow "$allow"} >/dev/null
+  done
   # Named first, so its docs' examples write its names as its users do (css.px(4)).
   $S lib name shadowlang/$name >/dev/null
   # Its code, then its docs (the guides, then the README that links them): one edit per file,
@@ -69,6 +75,8 @@ app() {
       anthropic) allow='Net<https://api.anthropic.com>' ;;
       stripe) allow='Net<https://api.stripe.com>,Secrets,Clock' ;;
       token) allow='Clock,Random' ;;
+      google) allow='Net<https://oauth2.googleapis.com>,Clock,Random' ;;
+      github) allow='Net<https://github.com>,Net<https://api.github.com>,Clock,Random' ;;
       accounts) allow='Clock,Log,Random,RateLimit,Test' ;;
       *) allow= ;;
     esac
@@ -81,7 +89,7 @@ app() {
   echo "$res" | grep -v '^✓' && fail=1
   return 0
 }
-app example $HERE/example ui form highlight markdown format parts db token records resend anthropic stripe accounts
+app example $HERE/example ui form highlight markdown format parts db token records resend anthropic stripe google github accounts
 app booking $HERE/../examples/booking ui form access format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail

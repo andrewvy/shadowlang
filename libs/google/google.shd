@@ -7,7 +7,7 @@ pub origin Api = "https://oauth2.googleapis.com"
 /// Google, for the client id and secret from the Google Cloud console. It asks only who someone
 /// is. To use one of Google's APIs for them too, add scopes:
 /// `oauth.Service { scopes: ["openid", "email", "profile", "..."], ..google.service(id, secret) }`.
-pub fn service(client: Text, secret: Secret<Text>): oauth.Service<{Net<Api>}> {
+pub fn service<e>(client: Text, secret: Secret<Text>): oauth.Service<{Net<Api>, e}> {
   oauth.Service {
     id: "google", name: "Google", page: "https://accounts.google.com/o/oauth2/v2/auth", client,
     scopes: ["openid", "email", "profile"], extra: [Pair { first: "prompt", second: "select_account" }], issuer: Some("https://accounts.google.com"),
@@ -17,7 +17,7 @@ pub fn service(client: Text, secret: Secret<Text>): oauth.Service<{Net<Api>}> {
 }
 
 /// Google, for the people of one Google Workspace domain only, such as `acme.example`.
-pub fn workspace(client: Text, secret: Secret<Text>, domain: Text): oauth.Service<{Net<Api>}> {
+pub fn workspace<e>(client: Text, secret: Secret<Text>, domain: Text): oauth.Service<{Net<Api>, e}> {
   oauth.Service {
     extra: [Pair { first: "hd", second: domain }],
     person: fn(t: oauth.Tokens) => if internal.said(t.claims, "hd") == Some(domain) { internal.person(t.claims) } else { Err("That Google account isn't one of ${domain}.") },
