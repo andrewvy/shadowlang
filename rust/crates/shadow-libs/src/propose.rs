@@ -105,13 +105,26 @@ pub async fn check_newest(reg: &Registry, release: &Value) -> Result<Option<(Str
     Ok(newest)
 }
 
+/// Refuse a signed release that doesn't come next: it follows the newest release, and its publisher
+/// is that one's or was handed the library by it. A key that handed a library over is done with it.
+pub async fn check_continues(reg: &Registry, signed: &Value) -> Result<()> {
+    let r = Release(signed["release"].clone());
+    let Some((v, h)) = check_newest(reg, &r.0).await? else { return Ok(()) };
+    let newest = load_release(reg.store.as_ref(), &h).await?;
+    if !follows(signed, &newest) {
+        let now = Release(newest["release"].clone()).publisher();
+        return Err(lib_error("S0902", format!("{} {v} was published by {now}, and nothing hands the library to {}", r.name(), r.publisher()), &[], &[]));
+    }
+    Ok(())
+}
+
 /// Write a release that a person signed into a registry: what it points at, the record, then the
 /// version. The version is written last and once, so it never names a release that isn't there.
 pub async fn publish_signed(reg: &Registry, signed: &Value, objects: &BTreeMap<String, String>) -> Result<String> {
     let release = &signed["release"];
     let r = Release(release.clone());
     check_release_signature(signed).map_err(|e| lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &[], &[]))?;
-    check_newest(reg, release).await?;
+    check_continues(reg, signed).await?;
     if let Some(now) = reg.owner(r.name()).await?
         && !handed_over(reg.store.as_ref(), signed, &now).await
     {

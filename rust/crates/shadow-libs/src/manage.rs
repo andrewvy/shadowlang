@@ -374,7 +374,9 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
             &[],
         ));
     }
-    let d = draft_release(cb, &DraftOptions { branch: o.branch, name: o.name, version: o.version, registry: reg, time: o.time.clone(), notes: o.notes.clone() }).await?;
+    let d =
+        draft_release(cb, &DraftOptions { branch: o.branch, name: o.name, version: o.version, registry: reg, time: o.time.clone(), notes: o.notes.clone() })
+            .await?;
     let mut release = d.release;
     release["publisher"] = json!({ "keyId": o.signer.key_id(), "publicKey": o.signer.public_key() });
     if let Some(h) = o.handoff
@@ -597,9 +599,7 @@ pub(crate) fn explain_own_code(mut e: Error, name: &str, version: &str) -> Error
     // Its own code, which is in the branch as an earlier Shadowlang saved it.
     if e.detail.contains_key("definition") && e.message().starts_with(&format!("{name} {version}: ")) {
         let (note, help) = match e.detail.get("how").and_then(Value::as_str) {
-            Some("left") => {
-                ("it was left as it was when something that it uses changed", "change it with `shadow edit` to fit what it uses now, then publish")
-            }
+            Some("left") => ("it was left as it was when something that it uses changed", "change it with `shadow edit` to fit what it uses now, then publish"),
             Some("moved") => (
                 "its text means something else than when it was saved, as when an `impl` was written since for a type that it uses",
                 "save it again as it is with `shadow edit`, then publish",

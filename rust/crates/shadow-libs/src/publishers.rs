@@ -164,7 +164,12 @@ pub fn check_kept_handoff(key: &str, handoff: &Value) -> std::result::Result<(),
 pub async fn hand_over(reg: &Registry, name: &str, from: &dyn Sign, to: &[WebAuthnCredential]) -> Result<()> {
     check_lib_name(name)?;
     let Some(now) = reg.publisher_now(name).await? else {
-        return Err(lib_error("S0906", format!("no library `{name}` in the registry at {}", reg.r#where), &["only a published library needs handing over"], &[]));
+        return Err(lib_error(
+            "S0906",
+            format!("no library `{name}` in the registry at {}", reg.r#where),
+            &["only a published library needs handing over"],
+            &[],
+        ));
     };
     if now.key_id() != from.key_id() {
         return Err(lib_error(

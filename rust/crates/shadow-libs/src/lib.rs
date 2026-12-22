@@ -854,9 +854,8 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
         }
         let signed = load_release(cb.store.as_ref(), h).await?;
         let r = Release(signed["release"].clone());
-        let human = check_release_signature(&signed).map_err(|e| {
-            lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &["do not install it; ask the publisher where it came from"], &[])
-        })?;
+        let human = check_release_signature(&signed)
+            .map_err(|e| lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &["do not install it; ask the publisher where it came from"], &[]))?;
         read_record(cb, h, r, human, memo, recheck).await
     })
 }
