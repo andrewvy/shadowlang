@@ -497,6 +497,14 @@
    }
   ],
   [
+   "S0408",
+   {
+    "title": "a test is not a function to call",
+    "text": "A test has no signature: it may perform any effect, on the fakes that `shadow test` gives it, and it may look at labelled data. So nothing says what a call of one would do, and only `shadow test` and a promote run tests. No code can call one, another test included, and no route or schedule can point at one:\n\n    test saves { save(\"a\"); loaded(\"a\") }\n    fn check(): Bool { saves() }                               // S0408\n\nPut what both need in a function, whose signature says what it performs:\n\n    fn savesAndLoads(): Bool / {Db<notes>} { save(\"a\"); loaded(\"a\") }\n    test saves { savesAndLoads() }\n    fn check(): Bool / {Db<notes>} { savesAndLoads() }",
+    "next": "write a function with what the test does, and call that here and in the test"
+   }
+  ],
+  [
    "S0501",
    {
     "title": "stale base",

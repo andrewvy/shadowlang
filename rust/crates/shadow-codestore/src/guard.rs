@@ -964,6 +964,30 @@ impl ObjectStore for GuardedStore {
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> R<Option<String>> {
         self.put_if_match_as(key, body, etag, None).await
     }
+    /// Code goes to the store in one go, all of it checked before any of it is written: a merge
+    /// makes every caller of what it changes anew, thousands at times, and a write of its own for
+    /// each is a wait for each.
+    async fn put_many(&self, items: &[(String, String)]) -> R<Vec<bool>> {
+        let addressed = |key: &str| ADDRESSED.iter().any(|(prefix, _)| key.starts_with(prefix));
+        let (code, rest): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(|i| addressed(&items[*i].0));
+        let mut together = Vec::with_capacity(code.len());
+        for i in &code {
+            let (key, body) = &items[*i];
+            self.check(key, body, None, true, None).await?;
+            together.push((key.clone(), body.clone()));
+        }
+        let mut out = vec![false; items.len()];
+        for (i, written) in code.into_iter().zip(self.inner.put_many(&together).await?) {
+            if written {
+                self.landed(&items[i].0, &items[i].1);
+            }
+            out[i] = written;
+        }
+        for i in rest {
+            out[i] = self.put_if_absent(&items[i].0, &items[i].1).await?;
+        }
+        Ok(out)
+    }
     async fn list(&self, prefix: &str) -> R<Vec<String>> {
         self.inner.list(prefix).await
     }

@@ -368,6 +368,8 @@ impl ObjectStore for Counted {
 struct Lossy {
     inner: MemoryStore,
     lose: AtomicBool,
+    /// Never answer at all.
+    silent: AtomicBool,
     /// Say that the condition of the next compare-and-swap failed: after it landed (true), or
     /// without trying.
     refuse: Mutex<Option<bool>>,
@@ -400,6 +402,9 @@ impl ObjectStore for Lossy {
             self.inner.put_if_match(k, &lease, e).await?;
         }
         let r = self.answer(self.inner.put_if_match(k, b, e).await);
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if refuse.is_some() { Ok(None) } else { r }
     }
     async fn put_bytes_if_absent(&self, k: &str, b: &[u8]) -> shadow_store::Result<bool> {
@@ -432,6 +437,16 @@ async fn the_hubs_memory_forgets_a_write_whose_answer_was_lost() {
     assert_eq!(a.get("tables/t/gone").await.unwrap(), None);
     // A compare-and-swap against the old tag is refused, as the bucket would.
     assert_eq!(a.put_if_match("tables/t/k", "3", Some(&t1)).await.unwrap(), None);
+    // Nor when whoever writes gave up waiting for the answer.
+    let t2 = a.get("tables/t/k").await.unwrap().unwrap().etag;
+    assert_eq!(a.get("tables/t/later").await.unwrap(), None);
+    bucket.silent.store(true, Ordering::SeqCst);
+    let moment = std::time::Duration::from_millis(20);
+    assert!(tokio::time::timeout(moment, a.put_if_match("tables/t/k", "4", Some(&t2))).await.is_err());
+    assert!(tokio::time::timeout(moment, a.put_many(&[("tables/t/later".into(), "l".into())])).await.is_err());
+    bucket.silent.store(false, Ordering::SeqCst);
+    assert_eq!(a.get("tables/t/k").await.unwrap().unwrap().body, "4");
+    assert_eq!(a.get("tables/t/later").await.unwrap().unwrap().body, "l");
     a.stop().await;
 }
 
