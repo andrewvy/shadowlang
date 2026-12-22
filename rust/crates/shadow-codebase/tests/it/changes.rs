@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.clock = crate::ticking;
     cb.init().await.unwrap();
     cb
 }
@@ -227,6 +228,109 @@ async fn a_same_name_edit_is_held_until_a_change_resolves_it() {
     cb.merge("main", "b2", "human:me").await.unwrap();
     assert!(cb.held("b2").await.unwrap().is_empty());
     assert_eq!(ns(&mut cb, "b2").await.0, ns(&mut cb, "main").await.0);
+}
+
+/// Two branches that made these edits of `BASE`, both merged into a third one, `m`.
+async fn conflicted(a: &str, b: &str) -> Codebase {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    for (branch, src) in [("a", a), ("b", b)] {
+        cb.fork("main", branch).await.unwrap();
+        match src.strip_prefix("- ") {
+            Some(gone) => {
+                let req = EditRequest { deletes: vec![gone.into()], source: Some("fn c(): Int { 2 }".into()), author: "agent:a".into(), ..Default::default() };
+                cb.edit(branch, &req).await.unwrap();
+            }
+            None => {
+                edit(&mut cb, branch, src, branch).await;
+            }
+        }
+    }
+    cb.fork("a", "m").await.unwrap();
+    cb.merge("b", "m", "human:me").await.unwrap();
+    cb
+}
+
+async fn held_names(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    cb.held(branch).await.unwrap().into_iter().map(|h| h.name).collect()
+}
+
+/// What the branch's changes give, applied from nothing, is what it has.
+async fn adds_up(cb: &mut Codebase, branch: &str) {
+    let heads = heads(cb, branch).await;
+    let made = cb.materialize(&heads).await.unwrap();
+    assert_eq!(cb.put_ns(&made), ns(cb, branch).await.0);
+}
+
+#[tokio::test]
+async fn a_conflict_can_be_settled_on_either_version() {
+    let (ten, twenty) = ("fn f(): Int { 10 }", "fn f(): Int { 20 }");
+    for keep in [ten, twenty] {
+        let mut cb = conflicted(ten, twenty).await;
+        assert_eq!(held_names(&mut cb, "m").await, ["f"]);
+        let r = edit(&mut cb, "m", keep, "settle").await;
+        assert!(!r.noop && r.held.is_empty() && r.unchanged.is_empty(), "{r:?}");
+        assert!(held_names(&mut cb, "m").await.is_empty(), "settled on {keep}");
+        let m = ns(&mut cb, "m").await.1;
+        assert_eq!(cb.view(&m, "f").await.unwrap(), format!("fn f(): Int {{\n  {}\n}}", &keep[14..16]));
+        adds_up(&mut cb, "m").await;
+        // It is settled for everyone it reaches.
+        for b in ["a", "b"] {
+            cb.merge("m", b, "human:me").await.unwrap();
+            assert!(held_names(&mut cb, b).await.is_empty());
+            assert_eq!(ns(&mut cb, b).await.0, ns(&mut cb, "m").await.0);
+        }
+        // Saving it once more does nothing.
+        assert!(edit(&mut cb, "m", keep, "again").await.noop);
+    }
+}
+
+#[tokio::test]
+async fn a_file_saved_for_something_else_settles_no_conflict() {
+    let mut cb = conflicted("fn f(): Int { 10 }", "fn f(): Int { 20 }").await;
+    let m = ns(&mut cb, "m").await.1;
+    let f = cb.view(&m, "f").await.unwrap();
+    let r = edit(&mut cb, "m", &format!("{f}\nfn k(): Int {{ 4 }}"), "k is four").await;
+    assert_eq!((r.unchanged, r.held), (vec!["f".to_string()], vec!["f".to_string()]), "it says that f is still in conflict");
+    let r = edit(&mut cb, "m", &format!("/// Four.\nfn k(): Int {{ 4 }}\n{f}"), "say so").await;
+    assert_eq!((r.docs, r.held), (vec!["k".to_string()], vec!["f".to_string()]));
+    assert_eq!(held_names(&mut cb, "m").await, ["f"]);
+    let r = edit(&mut cb, "m", &f, "settle").await;
+    assert!(r.held.is_empty());
+    assert!(held_names(&mut cb, "m").await.is_empty());
+    adds_up(&mut cb, "m").await;
+}
+
+#[tokio::test]
+async fn a_conflict_with_a_deletion_can_be_settled_either_way() {
+    for (a, b) in [("- f", "fn f(): Int { 20 }"), ("fn f(): Int { 20 }", "- f")] {
+        for delete in [true, false] {
+            let mut cb = conflicted(a, b).await;
+            assert_eq!(held_names(&mut cb, "m").await, ["f"]);
+            let req = EditRequest { author: "agent:a".into(), intent: "settle".into(), ..Default::default() };
+            let req = if delete { EditRequest { deletes: vec!["f".into()], ..req } } else { EditRequest { source: Some("fn f(): Int { 20 }".into()), ..req } };
+            cb.edit("m", &req).await.unwrap();
+            assert!(held_names(&mut cb, "m").await.is_empty());
+            assert_eq!(ns(&mut cb, "m").await.1.contains_key("f"), !delete);
+            adds_up(&mut cb, "m").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn renaming_a_name_in_conflict_settles_it_on_the_version_there() {
+    let mut cb = conflicted("fn f(): Int { 10 }", "fn f(): Int { 20 }").await;
+    let m = ns(&mut cb, "m").await.1;
+    let req = EditRequest { renames: vec![("f".into(), "e".into())], author: "agent:a".into(), intent: "call it e".into(), ..Default::default() };
+    let r = cb.edit("m", &req).await.unwrap();
+    assert!(held_names(&mut cb, "m").await.is_empty());
+    let after = ns(&mut cb, "m").await.1;
+    assert_eq!(after["e"], m["f"]);
+    assert_eq!(cb.view(&after, "c").await.unwrap(), "fn c(): Int {\n  e() + g()\n}");
+    adds_up(&mut cb, "m").await;
+    // Someone reading the change sees one move.
+    let c = change_of(&mut cb, &r).await;
+    assert_eq!(cb.get_change(&c).await.unwrap().told().count(), 1);
 }
 
 #[tokio::test]

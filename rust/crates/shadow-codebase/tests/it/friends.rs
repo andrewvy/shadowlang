@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.clock = crate::ticking;
     cb.init().await.unwrap();
     cb
 }
@@ -268,10 +269,12 @@ async fn peek_on_two_branches() -> Codebase {
 
 #[tokio::test]
 async fn taking_someone_off_and_an_edit_that_looks_inside_are_a_conflict() {
-    for (first, second) in [("a", "b"), ("b", "a")] {
+    // Whichever is made first, and whichever is merged first.
+    for (made, first, second) in [("a", "a", "b"), ("a", "b", "a"), ("b", "a", "b"), ("b", "b", "a")] {
         let mut cb = peek_on_two_branches().await;
-        edit_on(&mut cb, "a", &email("email.make, email.show")).await;
-        edit_on(&mut cb, "b", PEEK).await;
+        for branch in [made, if made == "a" { "b" } else { "a" }] {
+            edit_on(&mut cb, branch, &if branch == "a" { email("email.make, email.show") } else { PEEK.into() }).await;
+        }
         cb.merge(first, "main", "agent:a").await.unwrap();
         assert!(held(&mut cb, "main").await.is_empty());
         cb.merge(second, "main", "agent:a").await.unwrap();
@@ -293,17 +296,19 @@ async fn taking_someone_off_and_an_edit_that_looks_inside_are_a_conflict() {
 
 #[tokio::test]
 async fn a_conflict_is_not_settled_by_taking_its_name_off_a_list() {
-    let mut cb = peek_on_two_branches().await;
-    edit_on(&mut cb, "a", "fn email.peek(e: Email): Text { \"a\" }").await;
-    edit_on(&mut cb, "b", "fn email.peek(e: Email): Text { \"b\" }").await;
-    cb.merge("a", "main", "agent:a").await.unwrap();
-    cb.merge("b", "main", "agent:a").await.unwrap();
-    assert_eq!(held(&mut cb, "main").await, ["email.peek"]);
-    let e = refused(&mut cb, &email("email.make, email.show")).await;
-    assert!(e.contains("`email.peek` cannot be taken off the list of `Email`: it is held as a conflict"), "{e}");
-    edit(&mut cb, &format!("{}\nfn email.peek(e: Email): Text {{ \"both\" }}", email("email.make, email.show"))).await;
-    assert!(held(&mut cb, "main").await.is_empty());
-    adds_up(&mut cb, "main").await;
+    for settled in ["a", "b", "both"] {
+        let mut cb = peek_on_two_branches().await;
+        edit_on(&mut cb, "a", "fn email.peek(e: Email): Text { \"a\" }").await;
+        edit_on(&mut cb, "b", "fn email.peek(e: Email): Text { \"b\" }").await;
+        cb.merge("a", "main", "agent:a").await.unwrap();
+        cb.merge("b", "main", "agent:a").await.unwrap();
+        assert_eq!(held(&mut cb, "main").await, ["email.peek"]);
+        let e = refused(&mut cb, &email("email.make, email.show")).await;
+        assert!(e.contains("`email.peek` cannot be taken off the list of `Email`: it is held as a conflict"), "{e}");
+        edit(&mut cb, &format!("{}\nfn email.peek(e: Email): Text {{ \"{settled}\" }}", email("email.make, email.show"))).await;
+        assert!(held(&mut cb, "main").await.is_empty());
+        adds_up(&mut cb, "main").await;
+    }
 }
 
 #[tokio::test]

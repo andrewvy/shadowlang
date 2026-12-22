@@ -359,6 +359,9 @@ pub struct Codebase {
     whole: HashSet<String>,
     /// The last merges previewed, newest last: what was asked, and the answer.
     previews: Vec<(PreviewOf, Preview)>,
+    /// The time that changes are made at. Clocks differ, and one can give two changes the same
+    /// time, so nothing but the order of independent changes goes by it.
+    pub clock: fn() -> String,
 }
 
 /// What a preview depends on: the target's names, its head patch, and what would come in.
@@ -380,6 +383,7 @@ impl Codebase {
             typed: HashSet::new(),
             whole: HashSet::new(),
             previews: Vec::new(),
+            clock: edit::iso_now,
         };
         for (name, td) in &shadow_lang::core::tables().typedefs {
             cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));

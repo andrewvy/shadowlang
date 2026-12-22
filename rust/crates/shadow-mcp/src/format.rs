@@ -15,6 +15,9 @@ pub fn format_edit(r: &EditResult) -> String {
     if !r.unchanged.is_empty() {
         lines.push(format!("  = unchanged: {}", r.unchanged.join(", ")));
     }
+    if !r.held.is_empty() {
+        lines.push(format!("  ! still held as a conflict: {} (saved alone, it settles on the version here)", r.held.join(", ")));
+    }
     for t in &r.todos {
         lines.push(format!("  ! todo {} still uses the old version: {}", t.name, t.error));
     }
