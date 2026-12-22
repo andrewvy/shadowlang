@@ -432,3 +432,56 @@ fn dry(): List<Option<Text>> / {Db} {
         ],
     );
 }
+
+/// The same for functions inside a type that takes effects: its declaration says what they name.
+#[test]
+fn what_a_type_brings_is_left_alone_too() {
+    check(
+        r#"
+type Job<e> = { name: Text, run: fn() -> Int / {e} }
+fn mine(): Int / {Fail<Text>} { Fail.fail("mine") }
+
+fn orZero<e>(j: Job<{e}>): Int / {e} {
+  match catch(fn() => { let n = j.run(); if n < 0 { Fail.fail("negative") } else { n } }) { Ok(n) => n, Err(_) => 0 }
+}
+fn passesOn(): Result<Int, Text> { catch(fn() => orZero(Job { name: "a", run: mine })) }
+fn catchesItsOwn(): Int { orZero(Job { name: "a", run: fn() => 0 - 4 }) }
+
+// Named by the declaration, and so wanted.
+type Try<e> = { run: fn() -> Int / {Fail<Text>, e} }
+fn tried<e>(t: Try<{e}>): Result<Int, Text> / {e} { catch(t.run) }
+fn wanted(): Result<Result<Int, Text>, Text> { catch(fn() => tried(Try { run: mine })) }
+
+// What handles it for this one shows only in the declaration of `Try`.
+fn hidden<e>(f: fn() -> Int / {e}): Result<Int, Text> / {e} { tried(Try { run: f }) }
+fn stillPassesOn(): Result<Result<Int, Text>, Text> { catch(fn() => hidden(mine)) }
+
+// Further inside: in a variant, in a type's argument, in the type itself.
+type Tree<e> = Leaf(fn() -> Int / {e}) | Two(Tree<{e}>, Tree<{e}>)
+fn sum<e>(t: Tree<{e}>): Int / {e} {
+  match t { Leaf(f) => orZero(Job { name: "leaf", run: f }), Two(a, b) => sum(a) + sum(b) }
+}
+fn inATree(): Result<Int, Text> { catch(fn() => sum(Two(Leaf(fn() => 1), Leaf(mine)))) }
+fn treeOfNone(): Int { sum(Two(Leaf(fn() => 1), Leaf(fn() => 0 - 1))) }
+type In<a> = { x: a }
+fn each<e>(j: In<List<Job<{e}>>>): Int / {e} {
+  match catch(fn() => { let ns = List.map(j.x, fn(j) => j.run()); if List.length(ns) > 9 { Fail.fail("many") } else { List.length(ns) } }) { Ok(n) => n, Err(_) => 0 }
+}
+fn inAnArgument(): Result<Int, Text> { catch(fn() => each(In { x: [Job { name: "a", run: mine }] })) }
+
+// On its way out, a function made inside keeps what its own maker handles.
+fn quiet<e>(j: Job<{e}>): Job<{e}> { Job { name: "quiet", run: fn() => orZero(j) } }
+fn madeInside(): Result<Int, Text> { catch(fn() => quiet(Job { name: "a", run: mine }).run()) }
+"#,
+        &[
+            ("passesOn", "Err(\"mine\")"),
+            ("catchesItsOwn", "0"),
+            ("wanted", "Ok(Err(\"mine\"))"),
+            ("stillPassesOn", "Err(\"mine\")"),
+            ("inATree", "Err(\"mine\")"),
+            ("treeOfNone", "1"),
+            ("inAnArgument", "Err(\"mine\")"),
+            ("madeInside", "Err(\"mine\")"),
+        ],
+    );
+}

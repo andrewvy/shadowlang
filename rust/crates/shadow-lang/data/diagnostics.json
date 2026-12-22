@@ -228,7 +228,7 @@
    "S0311",
    {
     "title": "type parameter",
-    "text": "Lowercase names in a type are type parameters, declared after the function or type name:\n\n    fn first<a>(xs: List<a>): Option<a> { List.get(xs, 0) }\n    type Page<a> = { items: List<a>, next: Option<Text> }\n\nA parameter written inside `/ {..}` is an effect parameter and stands for a set of effects:\n\n    fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e} { ... }\n\nA parameter is either a type or an effect, not both, and it takes no type arguments of its own.",
+    "text": "Lowercase names in a type are type parameters, declared after the function or type name:\n\n    fn first<a>(xs: List<a>): Option<a> { List.get(xs, 0) }\n    type Page<a> = { items: List<a>, next: Option<Text> }\n\nA parameter written inside `/ {..}` is an effect parameter and stands for a set of effects:\n\n    fn map<a, b, e>(xs: List<a>, f: fn(a) -> b / {e}): List<b> / {e} { ... }\n\nA type that holds functions can take effects too. Where it is used, they are in braces:\n\n    type Mailer<e> = { deliver: fn(Text) -> Unit / {e} }\n    fn send<e>(m: Mailer<{e}>, to: Text): Unit / {e} { m.deliver(to) }\n    fn quiet(): Mailer<{}> { ... }\n\nA parameter is either a type or an effect, not both, and it takes no type arguments of its own.",
     "next": "declare the parameter after the name, or fix its use"
    }
   ],
@@ -436,7 +436,7 @@
    "S0403",
    {
     "title": "effects hidden in a function value",
-    "text": "A function value performs effects that the place it is passed to, stored in or returned as does not allow. Effects are part of a function's type, so a pure-looking helper cannot run an effectful callback without the effect showing in a signature:\n\n    fn apply(f: fn(Text) -> Unit, x: Text): Unit { f(x) }\n    apply(fn(t: Text) => Db.put(\"last\", t), to)             // rejected: `Db` would be hidden\n\nAllow the effect in the function type (`f: fn(Text) -> Unit / {Db}`), or make the helper generic in its effects (`fn apply<e>(f: fn(Text) -> Unit / {e}, x: Text): Unit / {e}`).",
+    "text": "A function value performs effects that the place it is passed to, stored in or returned as does not allow. Effects are part of a function's type, so a pure-looking helper cannot run an effectful callback without the effect showing in a signature:\n\n    fn apply(f: fn(Text) -> Unit, x: Text): Unit { f(x) }\n    apply(fn(t: Text) => Db.put(\"last\", t), to)             // rejected: `Db` would be hidden\n\nAllow the effect in the function type (`f: fn(Text) -> Unit / {Db}`), or make the helper generic in its effects (`fn apply<e>(f: fn(Text) -> Unit / {e}, x: Text): Unit / {e}`).\n\nThe same goes for a type that takes effects and for a table: a `Mailer<{Net<mail>}>` is no `Mailer<{}>`, and working on `todos` performs `Db<todos>`, so it is no `Table<Text, Todo, {}>`. Take one with any effects with a parameter: `fn send<e>(m: Mailer<{e}>): Unit / {e}`.",
     "next": "allow the effect in the expected function type, or make that type effect-polymorphic"
    }
   ],

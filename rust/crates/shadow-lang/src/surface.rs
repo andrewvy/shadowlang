@@ -26,17 +26,25 @@ pub enum SType {
         #[serde(skip_serializing_if = "Option::is_none")]
         end: Option<Pos>,
     },
+    /// A set of effects as a type argument: `Setup<{Db, e}>`.
+    #[serde(rename = "effects")]
+    Effects {
+        effects: Vec<String>,
+        pos: Pos,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        end: Option<Pos>,
+    },
 }
 
 impl SType {
     pub fn pos(&self) -> Pos {
         match self {
-            SType::Name { pos, .. } | SType::Fn { pos, .. } => *pos,
+            SType::Name { pos, .. } | SType::Fn { pos, .. } | SType::Effects { pos, .. } => *pos,
         }
     }
     pub fn end(&self) -> Option<Pos> {
         match self {
-            SType::Name { end, .. } | SType::Fn { end, .. } => *end,
+            SType::Name { end, .. } | SType::Fn { end, .. } | SType::Effects { end, .. } => *end,
         }
     }
 }
@@ -443,6 +451,7 @@ pub fn s_type_text(t: &SType) -> String {
                 format!("{name}<{}>", a.join(", "))
             }
         }
+        SType::Effects { effects, .. } => format!("{{{}}}", effects.join(", ")),
     }
 }
 

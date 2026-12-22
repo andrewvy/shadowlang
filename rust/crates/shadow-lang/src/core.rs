@@ -1,6 +1,9 @@
 //! Builtins, effects and generic walks over the core AST (the types live in
 //! `shadow_core::ast`).
 
+use crate::resolve::sort_effects;
+use crate::typecheck::each_set;
+use indexmap::IndexSet;
 use serde::Deserialize;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TParam, TermDef, Type, TypeDef};
 use shadow_core::hash::canonical;
@@ -438,12 +441,75 @@ pub fn walk_type(t: &Type, f: &mut dyn FnMut(&Type)) {
     f(t);
 }
 
-/// Replace type parameters by position.
+/// Replace the type parameters of a declaration by position: types, and sets of effects.
 pub fn subst_params(t: &Type, args: &[Type]) -> Type {
-    map_type(t.clone(), &mut |x| match x {
+    map_type(t.clone(), &mut |x| subst_param(x, args))
+}
+
+/// One node of `subst_params`.
+fn subst_param(x: Type, args: &[Type]) -> Type {
+    match x {
         Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
+        Type::Fn { params, ret, eff } if eff.iter().any(|e| is_eff_param(e)) => {
+            let mut out: IndexSet<String> = IndexSet::new();
+            for e in eff {
+                match args.get(eff_param_index(&e)).filter(|_| is_eff_param(&e)) {
+                    None => _ = out.insert(e),
+                    Some(a) => match a.as_effects() {
+                        Some(set) => out.extend(set.iter().cloned()),
+                        // Only stored code that no checker saw has a type here. No signature and
+                        // no grant covers this.
+                        None => _ = out.insert(NO_EFFECTS.into()),
+                    },
+                }
+            }
+            let mut eff: Vec<String> = out.into_iter().collect();
+            sort_effects(&mut eff);
+            Type::Fn { params, ret, eff }
+        }
         x => x,
-    })
+    }
+}
+
+/// Stands for the effects that a type argument should name, where it names none.
+const NO_EFFECTS: &str = "unknown effects";
+
+/// Which parameters of a type declaration stand for effects, by position: those its functions
+/// perform (`/ {e}`), or that it passes on to a type that takes effects (`Setup<{e}>`).
+pub fn effect_params(td: &TypeDef) -> Vec<bool> {
+    let mut out = vec![false; td.params.as_ref().map_or(0, Vec::len)];
+    let types = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+    for t in types.filter(|_| !out.is_empty()).collect::<Vec<_>>() {
+        each_set(t, &mut |set| {
+            for e in set.iter().filter(|e| is_eff_param(e)) {
+                if let Some(is) = out.get_mut(eff_param_index(e)) {
+                    *is = true;
+                }
+            }
+        });
+    }
+    out
+}
+
+/// The effects of the functions that work on a table of this type: `Table<k, r>` is short for
+/// `Table<k, r, {Db}>`, and a declared table has its own, `Table<k, r, {Db<links>}>`. None for
+/// another type.
+pub fn table_effects(t: &Type) -> Option<Vec<String>> {
+    match t {
+        Type::Named { h, args: Some(args) } if h == "Table" => {
+            Some(args.get(2).and_then(Type::as_effects).map_or_else(|| vec!["Db".into()], <[String]>::to_vec))
+        }
+        _ => None,
+    }
+}
+
+/// The type of a table with these effects, written the short way if it can be.
+pub fn table_of(key: Type, row: Type, eff: Vec<String>) -> Type {
+    let mut args = vec![key, row];
+    if eff != ["Db"] {
+        args.push(Type::of_effects(eff));
+    }
+    named_args("Table", args)
 }
 
 /// What a value of a named type is made of, by name, with the type's parameters replaced by its
@@ -460,9 +526,8 @@ impl FieldTypes {
         // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
         let fix = |t: &Type| {
             map_type(t.clone(), &mut |x| match x {
-                Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
                 Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
-                x => x,
+                x => subst_param(x, args),
             })
         };
         FieldTypes {

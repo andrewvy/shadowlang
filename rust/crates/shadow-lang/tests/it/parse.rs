@@ -83,6 +83,16 @@ fn field_path(case: &Value) -> bool {
     after.first().is_some_and(|c| c.is_alphabetic() || *c == '_')
 }
 
+/// A case the corpus refused at a `{` where a type's argument goes: that is a set of effects now
+/// (`Setup<{Db}>`).
+fn effects_argument(case: &Value) -> bool {
+    let e = &case["error"];
+    let (Some(line), Some(col)) = (e["pos"]["line"].as_u64(), e["pos"]["col"].as_u64()) else { return false };
+    let Some(l) = case["src"].as_str().and_then(|src| src.lines().nth(line as usize - 1)) else { return false };
+    let before: String = l.chars().take(col as usize - 1).collect();
+    e["label"].as_str() == Some("expected a type") && l.chars().nth(col as usize - 1) == Some('{') && before.trim_end().ends_with(['<', ','])
+}
+
 /// Our tree as the corpus read it, for source that writes `\r` in text:
 /// the old lexer kept the `r` and dropped the backslash, so each carriage return in a text literal
 /// goes back to `r`.
@@ -106,6 +116,9 @@ fn parser_matches_the_corpus() {
         let src = case["src"].as_str().expect("src");
         if keyword_field(case) || field_path(case) {
             keyword_fields += 1;
+            continue;
+        }
+        if effects_argument(case) {
             continue;
         }
         if std::env::var_os("PARSE_TRACE").is_some() {

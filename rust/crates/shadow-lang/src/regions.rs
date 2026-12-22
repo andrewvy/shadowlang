@@ -13,7 +13,9 @@
 //! This is the part the checker and the runtime share: which definitions have an edge, and what
 //! crosses it. The rest is in `shadow-runtime/src/regions.rs`.
 
-use crate::core::{builtin, builtin_typedef, effect_info, is_eff_param, is_local_eff, parse_local_eff, subst_params, walk_expr};
+use crate::core::{
+    FieldTypes, builtin, builtin_typedef, effect_info, is_eff_param, is_local_eff, parse_local_eff, subst_params, table_effects, walk_expr, walk_type,
+};
 use crate::typecheck::unself;
 use shadow_core::ast::{Expr, ExprKind, TermDef, Type, TypeDef};
 use std::collections::BTreeSet;
@@ -55,6 +57,8 @@ impl Cross {
         match t {
             Type::List { a } => Cross::of(a).map(|c| Cross::List(Box::new(c))),
             Type::Option { a } => Cross::of(a).map(|c| Cross::Option(Box::new(c))),
+            // A table is no function, whatever working on it performs.
+            t if table_effects(t).is_some() => None,
             Type::Named { args, .. } => args.iter().flatten().any(|a| Cross::of(a).is_some()).then(|| Cross::Named(t.clone())),
             Type::Fn { params, ret, eff } => {
                 let f = FnCross { params: params.iter().map(Cross::of).collect(), ret: Cross::of(ret), names: named(eff) };
@@ -66,14 +70,28 @@ impl Cross {
     }
 }
 
+/// Whether a type is larger than any that is written: one that a recursive type makes of its
+/// arguments can double in size each time around.
+pub(crate) fn too_large(t: &Type) -> bool {
+    let mut left = 20_000usize;
+    walk_type(t, &mut |x| {
+        let own = match x {
+            Type::Fn { eff, .. } => eff.iter().map(String::len).sum(),
+            _ => 0,
+        };
+        left = left.saturating_sub(own + 8);
+    });
+    left == 0
+}
+
 /// The local effects a set names, by their type's hash.
 fn named(eff: &[String]) -> Vec<String> {
     eff.iter().filter(|e| is_local_eff(e)).map(|e| parse_local_eff(e).0).collect()
 }
 
 /// The edge of a definition, if it has one. `sig_of` gives the signature of a definition its body
-/// names (a ref, bref or cref).
-pub fn edge(d: &TermDef, sig_of: &mut dyn FnMut(&Expr) -> Option<Type>) -> Option<Edge> {
+/// names (a ref, bref or cref), and `type_def` a type by its hash.
+pub fn edge(d: &TermDef, sig_of: &mut dyn FnMut(&Expr) -> Option<Type>, type_def: &mut dyn FnMut(&str) -> Option<TypeDef>) -> Option<Edge> {
     if !d.tparams.iter().flatten().any(|p| p.eff) {
         return None;
     }
@@ -82,25 +100,25 @@ pub fn edge(d: &TermDef, sig_of: &mut dyn FnMut(&Expr) -> Option<Type>) -> Optio
     if given.is_empty() {
         return None;
     }
-    let mut handled = BTreeSet::new();
-    let mut all_known = true;
+    let mut handled = Handled { type_def, effects: BTreeSet::new(), all_known: true, seen: vec![] };
     walk_expr(&d.body, &mut |e| match &e.k {
         ExprKind::Handle { eff, .. } if effect_info(eff).is_none() => {
-            handled.insert(eff.clone());
+            handled.effects.insert(eff.clone());
         }
         ExprKind::Builtin { name, .. } => {
             if let Some(b) = builtin(name) {
-                handled_by(&b.sig, &mut handled);
+                handled.by(&b.sig);
             }
         }
         // A trait's methods can't be generic in their effects, so they are given no `{e}`.
         ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => match sig_of(e) {
-            Some(sig) => handled_by(&sig, &mut handled),
-            None => all_known = false,
+            Some(sig) => handled.by(&sig),
+            None => handled.all_known = false,
         },
         _ => {}
     });
-    let handles = handled.into_iter().find(|h| given.iter().any(|set| !set.contains(h)));
+    let Handled { effects, all_known, .. } = handled;
+    let handles = effects.into_iter().find(|h| given.iter().any(|set| !set.contains(h)));
     if handles.is_none() && all_known {
         return None;
     }
@@ -127,9 +145,11 @@ impl Way {
 }
 
 /// For each function in `t` that comes in from the callers and may perform more than its type
-/// names, the local effects that it does name.
+/// names, the local effects that it does name. The functions inside a type that takes effects
+/// name at least those it is given, so its argument stands for them.
 fn given_sets(t: &Type, way: Way, out: &mut Vec<Vec<String>>) {
     match t {
+        t if table_effects(t).is_some() => {}
         Type::List { a } | Type::Option { a } => given_sets(a, way, out),
         Type::Named { args, .. } => args.iter().flatten().for_each(|a| given_sets(a, Way::Either, out)),
         Type::Fn { params, ret, eff } => {
@@ -146,29 +166,63 @@ fn given_sets(t: &Type, way: Way, out: &mut Vec<Vec<String>>) {
     }
 }
 
-/// The local effects that a function of this signature may handle for a function it is given that
-/// also performs effects it doesn't know, as `catch` does for `fn() -> a / {Fail<e>, ..}`.
-fn handled_by(sig: &Type, out: &mut BTreeSet<String>) {
-    fn walk(t: &Type, out: &mut BTreeSet<String>) {
+/// The local effects that a definition may handle.
+struct Handled<'a> {
+    type_def: &'a mut dyn FnMut(&str) -> Option<TypeDef>,
+    effects: BTreeSet<String>,
+    /// Whether all it uses could be read.
+    all_known: bool,
+    /// The types looked into so far.
+    seen: Vec<Type>,
+}
+
+impl Handled<'_> {
+    /// Add those that a function of this signature may handle for a function it is given that also
+    /// performs effects it doesn't know, as `catch` does for `fn() -> a / {Fail<e>, ..}`.
+    fn by(&mut self, sig: &Type) {
+        if let Type::Fn { params, ret, .. } = sig {
+            params.iter().for_each(|p| self.walk(p));
+            self.walk(ret);
+        }
+    }
+
+    fn walk(&mut self, t: &Type) {
         match t {
-            Type::List { a } | Type::Option { a } => walk(a, out),
-            Type::Named { args, .. } => args.iter().flatten().for_each(|a| walk(a, out)),
+            Type::List { a } | Type::Option { a } => self.walk(a),
+            Type::Named { h, args: Some(args) } if table_effects(t).is_none() => {
+                args.iter().for_each(|a| self.walk(a));
+                if args.iter().any(|a| a.as_effects().is_some_and(|set| set.iter().any(|e| is_eff_param(e)))) {
+                    self.look_into(t, h, args);
+                }
+            }
             Type::Fn { params, ret, eff } => {
                 if eff.iter().any(|e| is_eff_param(e)) {
-                    out.extend(named(eff));
+                    self.effects.extend(named(eff));
                 }
                 for e in eff.iter().filter(|e| is_local_eff(e)) {
-                    parse_local_eff(e).1.iter().for_each(|a| walk(a, out));
+                    parse_local_eff(e).1.iter().for_each(|a| self.walk(a));
                 }
-                params.iter().for_each(|p| walk(p, out));
-                walk(ret, out);
+                params.iter().for_each(|p| self.walk(p));
+                self.walk(ret);
             }
             _ => {}
         }
     }
-    if let Type::Fn { params, ret, .. } = sig {
-        params.iter().for_each(|p| walk(p, out));
-        walk(ret, out);
+
+    /// The functions in a type that takes effects may name more than those: in `type Setup<e> = {
+    /// send: fn(Text) -> Unit / {Fail<Text>, e} }`, `Fail` shows only here.
+    fn look_into(&mut self, t: &Type, h: &str, args: &[Type]) {
+        if self.seen.contains(t) {
+            return;
+        }
+        // A recursive type can come back as ever larger ones.
+        let td = if self.seen.len() < 200 && !too_large(t) { (self.type_def)(h) } else { None };
+        let Some(td) = td else {
+            self.all_known = false;
+            return;
+        };
+        self.seen.push(t.clone());
+        FieldTypes::of(&td, h, args).all().for_each(|f| self.walk(f));
     }
 }
 
@@ -201,6 +255,9 @@ fn unreachable_in(t: &Type, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &m
             // A recursive type comes back to itself, or to ever larger ones: enough is enough.
             if seen.contains(t) || seen.len() > 200 {
                 return None;
+            }
+            if too_large(t) {
+                return Some(Unreachable::Type(t.clone()));
             }
             seen.push(t.clone());
             let td = match builtin_typedef(h) {

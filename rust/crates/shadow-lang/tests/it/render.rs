@@ -84,6 +84,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0311: a type can take effects, which only a function could then.
+        if e[0] == "S0311" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0311: type parameter\n\n") || !got.contains("A type that holds functions can take effects too") {
+                bad.push(format!("explain S0311: got {got:?}"));
+            }
+            continue;
+        }
         // S0330, S0402 and S0403 named `Email` and `Payments` as examples of granted effects;
         // they are libraries now (on `Http.send`), so the texts name `Net` or `Db` instead.
         if ["S0330", "S0402", "S0403"].iter().any(|c| e[0] == *c) {
