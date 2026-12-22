@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest, LibChange};
 use shadow_core::ast::LibDef;
-use shadow_deploy::compare::{Comparison, Entry, Outline, Wrote, between};
+use shadow_deploy::compare::{Comparison, Entry, History, Outline, Wrote, between};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -96,12 +96,12 @@ async fn code_is_numbered_folded_and_marked() {
     edit(&mut cb, "next", &body("adding now"), "Say it better").await;
     open(&mut cb).await;
     let o = outline(&mut cb, None, 100).await;
-    assert_eq!(entry(&o, "sum").rows, 12, "11 lines and a fold");
+    assert_eq!(entry(&o, "sum").rows, 13, "the first line, a fold, and the 11 lines around the change");
     let v = json!(entry(&o, "sum").code);
     let runs = v.as_array().unwrap();
     assert_eq!(
         runs.iter().map(|r| (r["folded"] == true, r["lines"].as_array().unwrap().len(), r["more"].as_u64().unwrap())).collect::<Vec<_>>(),
-        [(true, 10, 0), (false, 11, 0)]
+        [(false, 1, 0), (true, 9, 0), (false, 11, 0)]
     );
     let lines: Vec<&Value> = runs.iter().flat_map(|r| r["lines"].as_array().unwrap()).collect();
     let find = |op: &str, text: &str| -> &Value {
@@ -239,4 +239,30 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let (intents, o) = compare(&mut cb, Some(&offered), &served).await;
     assert_eq!(intents, None);
     assert_eq!((names(&o), o.follows.clone()), (vec!["geo", "price", "zebra"], vec!["total".to_string(), "totalIsTen".to_string()]));
+}
+
+/// A version that a merge brought to main was made on the branch first: what it says is the merge.
+#[tokio::test]
+async fn a_version_says_the_merge_that_made_it() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    // A name before `main` in the alphabet, as an agent's branch has.
+    cb.fork("main", "agent/next").await.unwrap();
+    edit(&mut cb, "agent/next", "fn price(): Int { 6 }", "Six").await;
+    edit(&mut cb, "agent/next", "fn price(): Int { 7 }", "No, seven").await;
+    let o = Opening { source: "agent/next".into(), target: "main".into(), title: "Raise the price".into(), description: String::new() };
+    requests::open(&mut cb, &o, "human:ada", None).await.unwrap();
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let to = cb.ns_hash_of("main").await.unwrap();
+    assert_eq!(to, cb.ns_hash_of("agent/next").await.unwrap());
+    let said = async |cb: &Codebase, from: Option<&str>, to: &str| {
+        History::default().said(cb, from, to).await.iter().map(|c| c["intent"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
+    // An older version than its branch has now, and one that no history leads to from there.
+    edit(&mut cb, "main", "fn count(): Int { 3 }", "Three of them").await;
+    assert_eq!(said(&cb, Some(&served), &to).await, ["merge request #1: Raise the price"]);
+    assert_eq!(said(&cb, Some("sh2_elsewhere"), &to).await, ["merge request #1: Raise the price"]);
+    assert_eq!(said(&cb, None, &to).await, ["merge request #1: Raise the price", "base"]);
 }

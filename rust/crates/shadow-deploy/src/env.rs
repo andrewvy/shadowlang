@@ -2215,7 +2215,7 @@ impl Environments {
         let evidence = self.evidence_of(&cur, &req, true).await?;
         let core = evidence_core_hash(&evidence);
         let intents = match (&req.kind[..], &req.ns) {
-            ("promote", Some(ns)) => self.intents_between(req.from.as_deref(), ns).await?,
+            ("promote", Some(ns)) => crate::compare::History::default().said(&self.cb, req.from.as_deref(), ns).await,
             _ => vec![],
         };
         let defs = match &req.ns {
@@ -2290,24 +2290,6 @@ impl Environments {
         let body = serde_json::to_string(&a).map_err(|e| err("internal", e.to_string()))?;
         self.store().put_if_absent(&key, &body).await.map_err(store_err)?;
         Ok(a)
-    }
-
-    async fn intents_between(&mut self, from: Option<&str>, to: &str) -> Result<Vec<Value>> {
-        let mut out = vec![];
-        for b in self.cb.branches().await? {
-            let Some((ptr, _)) = self.cb.get_branch(&b).await? else { continue };
-            if ptr.ns != to {
-                continue;
-            }
-            for p in self.cb.log(&b, 50).await? {
-                if from.is_some_and(|f| p.patch.result == f) {
-                    break;
-                }
-                out.push(json!({"author": p.patch.author, "intent": p.patch.intent, "time": p.patch.time}));
-            }
-            break;
-        }
-        Ok(out)
     }
 
     async fn def_changes(&mut self, from: Option<&str>, to: &str) -> Result<DefChanges> {
