@@ -92,7 +92,7 @@ impl Own {
         let mut own = None;
         if needs_types(&d, env) {
             // It was accepted once. If it isn't any more, its types may be known all the same.
-            _ = check_and_look(hash, &d, false, &Accepted { env, name: hash }, &mut |cx| own = Some(Own::typed(&d, cx, &may)));
+            _ = check_and_look(hash, &d, false, &Accepted::stored(hash, &d, env), &mut |cx| own = Some(Own::typed(&d, cx, &may)));
             own.get_or_insert_with(|| Own::untyped(&d, &may));
         }
         let own = own.unwrap_or_else(|| Own::names(&d, &|_| vec![]));
