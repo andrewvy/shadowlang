@@ -113,6 +113,29 @@ async fn edit_err(cb: &mut Codebase, src: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_lambda_that_may_return_early_has_the_type_of_that() {
+    let mut cb = codebase().await;
+    let src = r#"
+fn never(): Never { never() }
+
+fn result(r: Result<Int, Text>): Result<Unit, Text> {
+  let f = fn(r: Result<Int, Text>) => { r?; never() };
+  f(r)
+}
+
+fn option(n: Option<Int>): Option<Unit> { let f = fn(n: Option<Int>) => { n?; never() }; f(n) }
+
+fn neither(): Int { let f = fn(n: Int) => never(); f(1) + 1 }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["result", "option", "neither"]).await;
+    for (takes, found) in [("Result<Int, Text>", "Result<_, Text>"), ("Option<Int>", "Option<_>")] {
+        let e = edit_err(&mut cb, &format!("fn f(x: {takes}): Int {{ let f = fn(x: {takes}) => {{ x?; never() }}; f(x) }}")).await;
+        assert!(e.contains(&format!("expected `Int`, found `{found}`")), "{e}");
+    }
+}
+
+#[tokio::test]
 async fn http_error_is_a_record_and_question_mark_says_how_to_reach_it() {
     let mut cb = codebase().await;
     // Built and read like any record; Result handlers use it with `?`.

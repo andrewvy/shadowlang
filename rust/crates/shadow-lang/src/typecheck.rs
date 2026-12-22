@@ -1661,7 +1661,9 @@ impl<'e> Checker<'e> {
                     }
                     let mut eff: Vec<String> = inner.iter().cloned().collect();
                     sort_effects(&mut eff);
-                    Ok(Type::Fn { params: ps.clone(), ret: Box::new(ret), eff })
+                    // What an inner one gives is `r`, also when its body never ends: it may return
+                    // early through `?`.
+                    Ok(Type::Fn { params: ps.clone(), ret: Box::new(if top { ret } else { r.clone() }), eff })
                 })();
                 self.returns = saved_ret;
                 if let Ok(t) = &res {
