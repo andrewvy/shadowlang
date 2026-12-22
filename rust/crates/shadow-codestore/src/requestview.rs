@@ -2,7 +2,7 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
+//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last (`revision` is its number) and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
 //! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
@@ -11,7 +11,7 @@
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names}` |
 //! | `POST /v1/requests` | opens one |
-//! | `POST /v1/requests/<n>/<comment\|looks-good\|revise\|close\|reopen\|merge>` | |
+//! | `POST /v1/requests/<n>/<comment\|looks-good\|ask-changes\|reject\|revise\|close\|reopen\|merge>` | `comment` takes `{text}`, and `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says); `ask-changes` takes the same, `reject` and `reopen` a `text` they can do without |
 //!
 //! `since=<revision>`, on an outline and its names, compares with what that revision of the
 //! request would have given instead of with the target: what changed since someone read it.
@@ -24,7 +24,8 @@
 //! comments only say how they begin, as one line of plain text (`cut`).
 //!
 //! Reading needs read scope; the rest needs write or admin. A request's `author` is the
-//! token's principal and `responsible` the person answerable for it, whatever the body says.
+//! token's principal and `responsible` the person answerable for it, whatever the body says. Only
+//! an agent that uses a person's token can name itself (`as`): it may do less than the person.
 //! The records and their rules are shadow_deploy::requests; the guard checks raw writes to
 //! `requests/` the same way, so a client writing them itself can't do more than these can.
 //!
@@ -32,11 +33,12 @@
 //! (`mergeapprovals/<n>/..`, written through the store API, which checks each signature, or
 //! by the store's approval page).
 
-use crate::service::{Body, ProjectService, TokenRecord, json_res};
+use crate::service::{Body, ProjectService, TokenRecord, json_res, named};
 use hyper::Response;
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
+use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between, json_size};
 use shadow_deploy::env::Environments;
 use shadow_deploy::requests::{self, Opening, Request};
@@ -62,7 +64,7 @@ const MAX_ANSWER: usize = 1_000_000;
 /// Longest body accepted.
 const MAX_BODY: usize = 64 * 1024;
 
-fn may_write(tok: &TokenRecord) -> bool {
+pub(crate) fn may_write(tok: &TokenRecord) -> bool {
     tok.scopes.iter().any(|s| s == "write" || s == "admin")
 }
 
@@ -74,6 +76,36 @@ fn text(b: &Value, k: &str) -> String {
     b.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+/// The body of a call that changes something.
+pub(crate) fn read_json(body: &str) -> R<Value> {
+    if body.len() > MAX_BODY {
+        return Err(err("usage", "the body is too long"));
+    }
+    if body.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str(body).map_err(|e| err("usage", e.to_string())) }
+}
+
+/// Who makes a call: the token's principal, or the agent that the body names (`as`) where that is a
+/// person, for one at work in their terminal. What only a person may do, it may not.
+pub(crate) fn caller(tok: &TokenRecord, b: &Value) -> String {
+    let agent = Some(text(b, "as")).filter(|a| a.starts_with("agent:") && named(a) && is_person(&tok.principal));
+    agent.unwrap_or_else(|| tok.principal.clone())
+}
+
+/// What a caller says: `{text}`, and what it is about, `{name, hash, line, quote}`. A form sends
+/// a line as text.
+pub(crate) fn said(tok: &TokenRecord, b: &Value) -> R<Comment> {
+    let some = |k: &str| Some(text(b, k)).filter(|t| !t.is_empty());
+    let line = match &b["line"] {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.parse::<u32>().map_err(|_| err("usage", "line is a number"))?),
+        v => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| err("usage", "line is a number"))?),
+    };
+    let about = Comment { name: some("name"), hash: some("hash"), line, quote: some("quote").filter(|_| line.is_some()), ..Default::default() };
+    let by = Comment::by(&caller(tok, b), Some(tok.responsible()), &text(b, "text"));
+    Ok(Comment { author: by.author, responsible: by.responsible, text: by.text, at: by.at, ..about })
+}
+
 /// A number in the query, when it is there.
 fn count(query: &HashMap<String, String>, k: &str) -> R<Option<usize>> {
     match query.get(k).filter(|v| !v.is_empty()) {
@@ -83,7 +115,7 @@ fn count(query: &HashMap<String, String>, k: &str) -> R<Option<usize>> {
 }
 
 /// The names (or the ids of comments) in `of`, separated by commas.
-fn names_of(query: &HashMap<String, String>) -> R<Vec<&str>> {
+pub(crate) fn names_of(query: &HashMap<String, String>) -> R<Vec<&str>> {
     let names: Vec<&str> = query.get("of").map(|v| v.split(',').filter(|n| !n.is_empty()).collect()).unwrap_or_default();
     match names.len() {
         0 => Err(err("usage", "of=<name>,<name>.. says which")),
@@ -121,6 +153,7 @@ async fn held_json(cb: &Codebase, v: &requests::View) -> Value {
 /// A request in a list: without what can be long and only its own page shows.
 fn listed(r: &Request) -> Value {
     let mut v = json!(r);
+    v["revision"] = json!(r.revisions.len());
     v["revisions"] = json!(r.revisions.last().into_iter().collect::<Vec<_>>());
     v.as_object_mut().expect("a request is an object").remove("description");
     if let Some(m) = v.get_mut("merged").and_then(Value::as_object_mut) {
@@ -280,11 +313,8 @@ pub(crate) async fn handle(
     if !may_write(tok) {
         return Err(err("guard", format!("token {} may not change requests", tok.principal)));
     }
-    if body.len() > MAX_BODY {
-        return Err(err("usage", "the body is too long"));
-    }
-    let b: Value = if body.trim().is_empty() { json!({}) } else { serde_json::from_str(body).map_err(|e| err("usage", e.to_string()))? };
-    let who = tok.principal.clone();
+    let b = read_json(body)?;
+    let who = caller(tok, &b);
     let responsible = tok.responsible().to_string();
     let mut envs = svc.envs.lock().await;
     let trust = envs.trust().await?;
@@ -301,16 +331,20 @@ pub(crate) async fn handle(
         }
         [n, op] => {
             let n = number(n)?;
+            let said = || said(tok, &b);
             match *op {
-                "comment" => {
-                    let (name, hash) = (text(&b, "name"), text(&b, "hash"));
-                    let about = (!name.is_empty()).then_some((name.as_str(), hash.as_str()));
-                    json!(requests::comment(cb.store.as_ref(), n, &who, Some(&responsible), &text(&b, "text"), about).await?)
+                "comment" | "ask-changes" => {
+                    let c = comments::quoted(cb, &About::Request(n), said()?).await?;
+                    match *op {
+                        "comment" => json!(requests::comment(cb.store.as_ref(), n, c).await?),
+                        _ => json!(requests::ask_changes(cb.store.as_ref(), n, c).await?),
+                    }
                 }
+                "reject" => json!(requests::reject(cb.store.as_ref(), n, said()?).await?),
                 "looks-good" => json!(requests::looks_good(cb.store.as_ref(), n, &who).await?),
                 "revise" => json!(requests::revise(cb, n, &who).await?),
                 "close" => json!(requests::close(cb.store.as_ref(), n, &who).await?),
-                "reopen" => json!(requests::reopen(cb.store.as_ref(), n).await?),
+                "reopen" => json!(requests::reopen(cb.store.as_ref(), n, said()?).await?),
                 "merge" => {
                     let (r, e) = requests::merge(cb, trust.as_deref(), n, &who).await?;
                     json!({ "request": r, "merge": e })

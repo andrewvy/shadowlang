@@ -43,6 +43,15 @@ const closed=x=>{const n=x&&x.name;return n==="NotAllowedError"?"the passkey pro
 document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-copy]");if(!b)return;
 const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
 try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
+// `live-put="id"`: a button that puts the form with this id right under the row it stands in, with its own value in the field it names and the cursor in the first field to fill in. Pressed again, or on Escape, the form goes back where it was, with what was typed; so it does on a reset, and once it was sent.
+const back=f=>{const h=f&&f.__home;if(!h)return false;f.__home=null;h.replaceWith(f);f.__by.focus({preventScroll:true});return true};
+document.addEventListener("click",e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-put]"),f=b&&document.getElementById(b.getAttribute("live-put"));if(!f)return;e.preventDefault();
+const row=b.parentElement,here=row.nextElementSibling===f;back(f);if(here)return;f.__by=b;f.replaceWith(f.__home=document.createComment(""));row.after(f);
+for(const c of f.elements)if(b.name&&c.name===b.name)c.value=b.value;const first=f.querySelector("textarea,select,input:not([type=hidden])");if(first)first.focus()});
+document.addEventListener("reset",e=>{back(e.target)});
+document.addEventListener("keydown",e=>{const f=e.key==="Escape"&&!e.isComposing&&e.target&&e.target.closest&&e.target.closest("form");if(back(f))e.preventDefault()});
+// Ctrl+Enter or ⌘+Enter sends the form whose text someone is writing.
+document.addEventListener("keydown",e=>{const f=e.key==="Enter"&&(e.ctrlKey||e.metaKey)&&!e.isComposing&&e.target&&e.target.tagName==="TEXTAREA"&&e.target.form;if(f&&f.hasAttribute("live")){e.preventDefault();f.requestSubmit()}});
 // `live-into="id"`: a form that asks (method get) while it is typed in. That element shows the newest answer; the arrow keys go from the field to the links in it, and Escape leaves.
 const into=f=>{const id=f&&f.getAttribute&&f.getAttribute("live-into");return id?document.getElementById(id):null};
 async function ask(f,el){const to=same(f.action);if(!to)return;const u=new URL(to),n=f.__asked=(f.__asked||0)+1;u.search=new URLSearchParams([...new FormData(f)].filter(p=>typeof p[1]==="string"&&p[1]!==""));
@@ -54,6 +63,8 @@ if(i<0)continue;if(d){e.preventDefault();to[Math.max(0,Math.min(i+d,to.length-1)
 // `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
 document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||step(e)||typing(e.target))return;
 for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
+// The window (a dialog or a popover) that a form was sent from closes, where the page stays.
+const shut=f=>{const w=f.closest("dialog[open],[popover]");try{if(w)w.tagName==="DIALOG"?w.close():w.hidePopover()}catch(x){}};
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
 // `live="parts"`: a form or a link that changes parts of this page. The request is the one the browser makes without this script, plus `x-live: 1`. The answer
@@ -107,7 +118,7 @@ const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>
 try{let r=await fetch(action,{method,headers,body,credentials:"same-origin"});let text=await r.text();
 if(mode==="parts"){const all=pieces(text);if(!all.length){if(!r.ok)say(f,/html/.test(r.headers.get("content-type"))?r.status+" "+r.statusText:why(text,r));else{sent=true;go(r.redirected?same(r.url):null)}return}
 const inside=all.some(t=>{const el=document.getElementById(t.getAttribute("live-to"));return el&&el.contains(f)});putAll(all);if(!r.ok)return;sent=true;
-if(!f.__again){if(auto&&!inside)keep(f);else f.reset()}const box=f.closest("dialog[open]");if(box)box.close();return}
+if(!f.__again){if(auto&&!inside)keep(f);else f.reset()}shut(f);return}
 if(!r.ok){say(f,why(text,r));return}
 const pk=f.getAttribute("live-passkey");
 if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}
@@ -128,9 +139,9 @@ const val=k=>data[k]==null?"":String(data[k]);
 // `live-show="id"`: that element shows what the server answered, each `live-value="key"` in it one value. For what is seen once and belongs in no address.
 const show=attr("live-show"),box=show&&document.getElementById(show);if(box){for(const el of box.querySelectorAll("[live-value]"))el.textContent=val(el.getAttribute("live-value"));box.hidden=false}
 // `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
-const parts=attr("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
-const done=attr("live-done");if(done!==null){go(same(done));return}
-const then=attr("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
+const after=sub&&["live-refresh","live-done","live-then"].some(n=>sub.hasAttribute(n))?sub:f,parts=after.getAttribute("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();shut(f);for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
+const done=after.getAttribute("live-done");if(done!==null){go(same(done));return}
+const then=after.getAttribute("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
 const whole=/^\{(\w+)\}$/.exec(then);
 go(same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k)))))}
 catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;

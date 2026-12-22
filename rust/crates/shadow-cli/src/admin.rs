@@ -6,9 +6,8 @@ use crate::workspace::{R, err};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
-use shadow_core::hash_of;
 use shadow_deploy::sigs::parse_public;
-use shadow_deploy::trust::Trust;
+use shadow_deploy::trust::{self, Trust, change_id};
 use shadow_deploy::util::iso_now;
 use shadow_deploy::{EnvRule, NS_TRUST, Sign, SignedEntry, TrustKey, append_trust, sign_payload, write_trust_root};
 use shadow_store::ObjectStore;
@@ -66,10 +65,6 @@ pub async fn trust_init(store: &dyn ObjectStore, holders: &[&dyn Sign], dev: boo
     write_trust_root(store, SignedEntry { entry, sigs }).await
 }
 
-pub fn pending_trust_id(entry: &Value) -> String {
-    hash_of(entry)[4..28].to_string()
-}
-
 pub async fn load_pending_trust(store: &dyn ObjectStore, id: &str) -> R<Option<(SignedEntry, String)>> {
     let Some(o) = store.get(&format!("pendingtrust/{id}")).await.map_err(|e| err("store", e.to_string()))? else { return Ok(None) };
     let se: SignedEntry = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("pendingtrust/{id} is not readable: {e}")))?;
@@ -105,8 +100,9 @@ pub struct Landed {
 
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
-pub async fn sign_and_land(store: &dyn ObjectStore, trust: &Trust, entry: Value, signers: &[&dyn Sign]) -> R<Landed> {
-    let id = pending_trust_id(&entry);
+pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> R<Landed> {
+    trust::refuse_rejected(store, &entry).await?;
+    let id = change_id(&entry);
     let existing = load_pending_trust(store, &id).await?;
     let etag = existing.as_ref().map(|(_, e)| e.clone());
     let mut se = existing.map(|(s, _)| s).unwrap_or(SignedEntry { entry: entry.clone(), sigs: vec![] });
@@ -116,8 +112,8 @@ pub async fn sign_and_land(store: &dyn ObjectStore, trust: &Trust, entry: Value,
         }
         se.sigs.push(sign_payload(*s, &entry, NS_TRUST)?.to_value());
     }
-    let mut copy = Trust::load(store, Some(&trust.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
-    let mut probe = Trust::load(store, Some(&trust.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
+    let mut copy = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
+    let mut probe = Trust::load(store, Some(&log.root)).await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     if let Err(e) = probe.apply(se.clone()) {
         let msg = e.message();
         let wait = Regex::new(r"needs \d+ human signature|must sign its own").unwrap();

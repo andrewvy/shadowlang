@@ -23,6 +23,7 @@ use shadow_codebase::{EditRequest, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::{FsStore, check_object, nested, short_hash};
+use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
@@ -70,9 +71,11 @@ Codebase
   shadow back-out <change> [--on main] [--with-dependents]   remove one change; later work stays
   shadow diff <nsA|branch> <nsB|branch>
   shadow request open <branch> [--into main] --title .. [--description ..]   offer a branch's changes
-  shadow request ls [--state open|merged|closed|all] | show <n> [name..] [--all]   what a request changes: every diff
+  shadow request ls [--state open|merged|closed|all] | [show] <n> [name..] [--all]   what a request changes: every diff
                                             of a small one, an outline of a large one; or the diffs of these names
-  shadow request comment <n> <text> [--about <name>] | looks-good <n> | revise <n> | merge <n> | close <n> | reopen <n>
+  shadow request comment <n> <text> [--about <name>[:<line>]] | looks-good <n> | revise <n> | merge <n> | close <n>
+  shadow request ask <n> <what should change> [--about ..]   no agent can merge it until you say it looks good
+  shadow request reject <n> [why] | reopen <n>
   shadow request approve <n> [--key <security key>]   sign off on what it offers (on a Hub without a key: a passkey link)
 
 Environments
@@ -121,6 +124,8 @@ Environments
 
 Approvals and trust
   shadow requests [env] | approve <request> [--env ..] [--key ~/.ssh/id_ed25519_sk]
+  shadow comment <request> <text> | reject <request> [why] | reopen <request>   a promotion, a trust change or a
+                                            merge request's number; a rejected one can't land until it is reopened
   shadow key use <human:you> <key handle>
   shadow trust init --human human:you --key <handle> [--key ..] [--threshold N] | --dev
   shadow trust show | pending | sign <id> | add-key <human:name> --key <handle> | revoke <keyId>
@@ -335,7 +340,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("pick", &["<change>"], 1),
     ("back-out", &["<change>"], 1),
     ("diff", &["<nsA|branch>", "<nsB|branch>"], 2),
-    ("request", &["open|ls|show|comment|looks-good|approve|revise|merge|close|reopen"], 1),
+    ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen"], 1),
     ("env", &["create|set|show|ls|rm|finish", "<env>"], 1),
     ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
     ("check", &["[env]"], 0),
@@ -354,6 +359,9 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("agent", &["enroll", "<principal>"], 2),
     ("key", &["use", "<human:you>", "<key handle>"], 3),
     ("approve", &["<request>"], 1),
+    ("comment", &["<request>", "<text>"], 2),
+    ("reject", &["<request>", "[why]"], 1),
+    ("reopen", &["<request>"], 1),
     ("fix", &["<file>"], 1),
     ("lib", &["ls|add|show|diff|upgrade|remove|test|verify|publish|search"], 0),
 ];
@@ -496,6 +504,13 @@ async fn run_main(argv: &[String]) -> R<u8> {
                     let known = ws.envs.cb.branches().await.unwrap_or_default();
                     add_close_matches(&mut e, "branch", &known);
                 }
+            }
+            Err(e)
+        }
+        Err(mut e) if e.code == "rejected" => {
+            if let Some(id) = ["request", "trust"].iter().find_map(|k| e.detail.get(*k)) {
+                let id = id.as_str().map_or_else(|| id.to_string(), str::to_string);
+                e.help.push(Help::msg(format!("a person opens it again with `shadow reopen {id}`")));
             }
             Err(e)
         }
@@ -1168,14 +1183,21 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     if by.is_empty() { String::new() } else { format!(", approved by {}", by.join(", ")) },
                     r.needs.reasons.join("; ")
                 ));
+                let said = comments::read(ws.store.as_ref(), &About::promotion(&r.env, &r.id)).await?;
+                lines.extend(said.iter().map(|c| format!("    {}", requestcli::comment(c))));
                 let mut v = to_v(&r);
                 v["approvedBy"] = json!(by);
+                v["comments"] = to_v(&said);
                 rows.push(v);
             }
             out(json, &if lines.is_empty() { "(no changes are waiting for approval)".into() } else { lines.join("\n") }, json!(rows));
             Ok(0)
         }
         "approve" => approve_command(ws, a, json).await,
+        verb @ ("comment" | "reject" | "reopen") => {
+            let about = requestcli::named(ws, a, p(1)).await?;
+            requestcli::say(ws, a, verb, &about, &pos[2.min(pos.len())..].join(" "), json).await
+        }
         "request" => request_command(ws, a, json).await,
         "key" => {
             if p(1) != "use" || p(2).is_empty() || p(3).is_empty() {
@@ -1888,11 +1910,11 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     use shadow_deploy::requests;
     let pos = &a.pos;
     let p = |i: usize| pos.get(i).map(String::as_str).unwrap_or("");
-    let num = |i: usize| -> R<u64> {
-        p(i).trim_start_matches('#').parse::<u64>().map_err(|_| err("usage", format!("`shadow request {}` needs a request number", p(1))))
-    };
+    let number = |i: usize| p(i).trim_start_matches('#').parse::<u64>().ok();
+    let num = |i: usize| number(i).ok_or_else(|| err("usage", format!("`shadow request {}` needs a request number", p(1))));
+    let after = |i: usize| &pos[i.min(pos.len())..];
     let who = ws.identity.clone();
-    let line = |r: &requests::Request| format!("#{:<4} {:<7} {} -> {}  {}  by {}", r.n, r.state, r.source, r.target, r.title, r.author);
+    let line = requestcli::line;
     match p(1) {
         "open" => {
             if p(2).is_empty() {
@@ -1919,33 +1941,8 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(json, &text, to_v(&list));
             Ok(0)
         }
-        "show" => requestcli::show(ws, a, num(2)?, &line, json).await,
-        "comment" => {
-            let n = num(2)?;
-            let on = a.flag("about").map(str::to_string);
-            let about = match &on {
-                Some(name) => {
-                    let (r, _) = requests::get(ws.envs.cb.store.as_ref(), n).await?.ok_or_else(|| err("missing", format!("no request #{n}")))?;
-                    let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-                    let pv = ws.envs.cb.preview(&r.target, &heads).await?;
-                    let h =
-                        pv.ns.get(name).or_else(|| pv.before.get(name)).cloned().ok_or_else(|| err("missing", format!("request #{n} doesn't have {name}")))?;
-                    Some((name.clone(), h))
-                }
-                None => None,
-            };
-            let c = requests::comment(
-                ws.envs.cb.store.as_ref(),
-                n,
-                &who,
-                None,
-                &pos[3.min(pos.len())..].join(" "),
-                about.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
-            )
-            .await?;
-            out(json, &format!("commented on #{n}"), to_v(&c));
-            Ok(0)
-        }
+        "show" => requestcli::show(ws, a, num(2)?, after(3), json).await,
+        verb @ ("comment" | "ask" | "reject" | "reopen") => requestcli::say(ws, a, verb, &About::Request(num(2)?), &after(3).join(" "), json).await,
         "approve" => {
             let n = num(2)?;
             let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust log, so merges need no approval"))?;
@@ -1981,14 +1978,15 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(json, &format!("approved #{n} as {}. Merge with: shadow request merge {n}", ap.principal), to_v(&ap));
             Ok(0)
         }
-        "looks-good" | "revise" | "close" | "reopen" | "merge" => {
+        "looks-good" | "revise" | "close" | "merge" => {
             let n = num(2)?;
             let trust = ws.envs.trust().await?;
             if p(1) == "merge"
                 && let Some(hub) = ws.envs.remote()
             {
-                // On a Hub, the Hub checks the approvals and moves the branch.
-                let v = hub.call(&format!("/v1/requests/{n}/merge"), json!({})).await?;
+                // On a Hub, the Hub checks the approvals and moves the branch. An agent signed in
+                // as the person whose computer it is on says who it is.
+                let v = hub.call(&format!("/v1/requests/{n}/merge"), json!({ "as": who })).await?;
                 let r: requests::Request =
                     serde_json::from_value(v["request"].clone()).map_err(|e| err("store", format!("the Hub's answer is unreadable: {e}")))?;
                 out(json, &line(&r), v);
@@ -1999,7 +1997,6 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 "looks-good" => (requests::looks_good(cb.store.as_ref(), n, &who).await?, Value::Null),
                 "revise" => (requests::revise(cb, n, &who).await?, Value::Null),
                 "close" => (requests::close(cb.store.as_ref(), n, &who).await?, Value::Null),
-                "reopen" => (requests::reopen(cb.store.as_ref(), n).await?, Value::Null),
                 _ => {
                     let (r, e) = requests::merge(cb, trust.as_deref(), n, &who).await?;
                     (r, to_v(&e))
@@ -2012,7 +2009,11 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(json, &line(&r), v);
             Ok(0)
         }
-        other => Err(err("usage", format!("shadow request {other}: expected open, ls, show, comment, looks-good, approve, revise, merge, close or reopen"))),
+        _ if let Some(n) = number(1) => requestcli::show(ws, a, n, after(2), json).await,
+        other => Err(err(
+            "usage",
+            format!("shadow request {other}: expected open, ls, show, comment, ask, looks-good, approve, revise, merge, reject, close or reopen"),
+        )),
     }
 }
 
@@ -2833,14 +2834,20 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         }
         Some("pending") => {
             let list = list_pending_trust(ws.store.as_ref(), &trust).await?;
-            let lines: Vec<String> = list
-                .iter()
-                .map(|x| {
-                    let e = &x.se.entry;
-                    let what = trust.describe_change(e).into_iter().next().unwrap_or_default();
-                    format!("{}  {what} ({}) by {}, {} signature(s)", x.id, e["op"].as_str().unwrap_or(""), e["by"].as_str().unwrap_or(""), x.se.sigs.len())
-                })
-                .collect();
+            let mut lines = vec![];
+            for x in &list {
+                let e = &x.se.entry;
+                let what = trust.describe_change(e).into_iter().next().unwrap_or_default();
+                lines.push(format!(
+                    "{}  {what} ({}) by {}, {} signature(s)",
+                    x.id,
+                    e["op"].as_str().unwrap_or(""),
+                    e["by"].as_str().unwrap_or(""),
+                    x.se.sigs.len()
+                ));
+                let said = comments::read(ws.store.as_ref(), &About::Trust(x.id.clone())).await?;
+                lines.extend(said.iter().map(|c| format!("    {}", requestcli::comment(c))));
+            }
             out(json, &if lines.is_empty() { "(nothing waiting)".into() } else { lines.join("\n") }, to_v(&list));
             Ok(0)
         }

@@ -1,9 +1,9 @@
 // Runs data/live.js against a stub browser and checks what happens without a page load: parts
 // that load when they are seen (`live-when="seen"`) or when the reader comes back to the window
 // (`live-when="back"`), forms that refresh parts of the page (`live-refresh`), show what the
-// server answered (`live-show`), send themselves when a field changes (`live-auto`) or lead to a
-// part of the same page, buttons that copy (`live-copy`), forms that ask while they are typed in
-// (`live-into`), and keys (`live-key`).
+// server answered (`live-show`), are sent when a field changes (`live-auto`) or on Ctrl+Enter,
+// close the window they are in, or lead to a part of the same page, buttons that copy
+// (`live-copy`), forms that ask while they are typed in (`live-into`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -19,6 +19,7 @@ class El {
   hasAttribute(n) { return n in this.attrs; }
   setAttribute(n, v) { this.attrs[n] = v; }
   removeAttribute(n) { delete this.attrs[n]; }
+  closest(q) { return q === "dialog[open],[popover]" ? this.window || null : null; }
 }
 class HTMLFormElement extends El {
   constructor(attrs, box) {
@@ -46,7 +47,7 @@ const g = {
   HTMLFormElement,
   document: {
     readyState: "complete", documentElement: {},
-    addEventListener(t, f) { const was = on[t]; on[t] = was ? e => { was(e); return f(e); } : f; },
+    addEventListener(t, f) { const was = on[t]; on[t] = was ? e => Promise.all([was(e), f(e)]) : f; },
     querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : q === "form[live-into]" ? finders : []),
     getElementById: id => ({ count, made, command, found })[id] || null,
     createElement: () => new El({}),
@@ -117,6 +118,25 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   calls.length = 0; answers = [{ 0: 200, 1: "{}", wait: new Promise(r => { go = r; }) }];
   say.requestSubmit(); say.requestSubmit(); go(); await settle();
   assert.deepStrictEqual(calls.map(c => c[0]), ["/say", "/count"]);
+  // Sent from a window, it closes that, unless the server refused.
+  let shut = 0; say.window = { tagName: "DIV", hidePopover() { shut++; } };
+  answers = [[400, '{"error":{"message":"say something"}}']]; say.requestSubmit(); await settle();
+  assert.deepStrictEqual([shut, say.said.textContent], [0, "say something"]);
+  say.requestSubmit(); await settle(); assert.strictEqual(shut, 1);
+  say.window = { tagName: "DIALOG", close() { shut++; } }; say.requestSubmit(); await settle();
+  say.window = { tagName: "DIV", hidePopover() { throw new Error("closed already"); } }; say.requestSubmit(); await settle();
+  assert.deepStrictEqual([shut, say.said.textContent], [2, ""]); say.window = null;
+  // What one of its buttons says comes next stands in place of what the form says.
+  const other = new El({ "live-then": "{next}", formaction: "/ask" }); other.formAction = "https://app.test/ask";
+  calls.length = 0; answers = [[200, '{"next":"/asked"}']]; await on.submit({ target: say, submitter: other, preventDefault() {} });
+  assert.deepStrictEqual([calls.map(c => c[0]), gone.splice(0), reloads], [["/ask"], ["https://app.test/asked"], 0]);
+  // Ctrl+Enter or ⌘+Enter in its text sends it.
+  const text = { tagName: "TEXTAREA", form: say }; let sent = 0;
+  const enter = more => on.keydown({ key: "Enter", target: text, preventDefault() { sent++; }, ...more });
+  calls.length = 0;
+  for (const more of [{}, { ctrlKey: true, isComposing: true }, { metaKey: true, target: { tagName: "INPUT", form: say } }, { ctrlKey: true, target: { tagName: "TEXTAREA", form: new El({}) } }]) enter(more);
+  await settle(); assert.deepStrictEqual([sent, calls.length], [0, 0]);
+  enter({ metaKey: true }); await settle(); assert.deepStrictEqual([sent, calls.map(c => c[0])], [1, ["/say", "/count"]]);
   // An answer that is seen once: shown in the page, in no address, and the parts it names load again.
   const token = new HTMLFormElement({ live: "", "live-show": "made", "live-refresh": "count", action: "/tokens" }, { type: "text" });
   calls.length = 0; answers = [[200, '{"token":"tok_1 <b>","who":"agent:ada","next":"/x"}']]; token.requestSubmit(); await settle();
