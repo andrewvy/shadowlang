@@ -120,6 +120,7 @@ fn timeless(entry: &Value) -> Value {
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> R<Landed> {
     let mut entry = asked_before(store, log, &entry).await?.unwrap_or(entry);
+    trust::known_entry(&entry)?;
     trust::refuse_over(store, &entry).await?;
     if !signers.is_empty() {
         entry = renew::as_of_now(store, &entry).await?;

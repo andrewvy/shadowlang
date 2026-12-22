@@ -619,6 +619,11 @@ impl Def {
     }
 }
 
+/// The form of stored definitions that this version writes, and the newest it reads. A definition
+/// that says something in a way older versions can't read, such as with a kind of expression of its
+/// own, is to be stored with a higher `v`: they then refuse it as newer. The hash leaves `v` out.
+pub const DEF_FORM: u32 = 1;
+
 /// What `defs/<hash>` holds: one definition, or the members of a cycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]

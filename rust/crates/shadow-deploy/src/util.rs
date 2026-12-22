@@ -156,6 +156,11 @@ pub fn iso_now() -> String {
     iso(now_ms())
 }
 
+/// The field that a type which denies unknown ones could not read (`serde(deny_unknown_fields)`).
+pub(crate) fn unknown_field(e: &serde_json::Error) -> Option<String> {
+    Some(e.to_string().strip_prefix("unknown field `")?.split_once('`')?.0.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

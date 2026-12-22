@@ -182,6 +182,7 @@ pub async fn load_release(store: &dyn ObjectStore, h: &str) -> Result<Value> {
             &["someone changed the record after it was published"],
         ));
     }
+    ShadowError::check_form(&v["release"], 1, format!("release {}", short_hash(h)))?;
     Ok(v)
 }
 

@@ -49,11 +49,11 @@ fn add(code: Text, url: Text): Bool / {Db} {
 
 const DRIVERS: [&DriverModule; 1] = [&shadow_db_sqlite::DRIVER];
 
-struct Fx {
-    store: Arc<dyn ObjectStore>,
+pub struct Fx {
+    pub store: Arc<dyn ObjectStore>,
     envs: Environments,
     url: String,
-    dir: tempfile::TempDir,
+    pub dir: tempfile::TempDir,
 }
 
 fn routes() -> IndexMap<String, String> {
@@ -72,7 +72,7 @@ async fn ns(envs: &mut Environments) -> (String, NsMap) {
     (h, m)
 }
 
-async fn setup() -> Fx {
+pub async fn setup() -> Fx {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
@@ -86,9 +86,9 @@ async fn setup() -> Fx {
     Fx { store, envs, url, dir }
 }
 
-type Logs = Arc<Mutex<Vec<String>>>;
+pub type Logs = Arc<Mutex<Vec<String>>>;
 
-async fn start(fx: &Fx) -> (Server, Logs, String) {
+pub async fn start(fx: &Fx) -> (Server, Logs, String) {
     let envs =
         Environments::new(Codebase::new(fx.store.clone()), Keyring::new(fx.dir.path().join("server-keys"), fx.store.clone()).unwrap(), EnvOptions::default());
     let logs: Logs = Arc::new(Mutex::new(vec![]));
@@ -119,7 +119,7 @@ fn columns(url: &str, table: &str) -> Vec<String> {
         .collect()
 }
 
-async fn text(c: &reqwest::Client, r: reqwest::RequestBuilder) -> String {
+pub async fn text(c: &reqwest::Client, r: reqwest::RequestBuilder) -> String {
     let _ = c;
     r.send().await.unwrap().text().await.unwrap()
 }
@@ -128,7 +128,7 @@ async fn refresh(c: &reqwest::Client, base: &str) {
     c.post(format!("{base}/.well-known/shadow/refresh")).send().await.unwrap();
 }
 
-async fn json(r: reqwest::RequestBuilder) -> serde_json::Value {
+pub async fn json(r: reqwest::RequestBuilder) -> serde_json::Value {
     serde_json::from_str(&r.send().await.unwrap().text().await.unwrap()).unwrap()
 }
 

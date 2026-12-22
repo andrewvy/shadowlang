@@ -185,6 +185,8 @@ pub(crate) struct State {
     migrating: tokio::sync::Mutex<()>,
     /// The last version whose tables failed to migrate: its record's etag, when, and why.
     pub(crate) migration_failed: Mutex<Option<(String, Instant, String)>>,
+    /// The etag of the newest record, while this server is too old for what that asks of it.
+    too_old: Mutex<Option<String>>,
     pub(crate) always_secure_cookies: bool,
     client_ip_header: Option<String>,
     pub(crate) assets: crate::assets::AssetCache,
@@ -219,13 +221,17 @@ impl State {
         self.held.borrow().clone()
     }
 
-    /// Load a version's code before any request runs on it.
-    async fn warm(&self, rec: &EnvRecord) {
+    /// Load a version's code before any request runs on it. Fails only when a newer version of
+    /// Shadowlang made that code, and this server can't run it.
+    async fn warm(&self, rec: &EnvRecord) -> Result<(), Error> {
         if rec.ns.is_none() {
-            return;
+            return Ok(());
         }
         let entries: Vec<String> = rec.entries.values().cloned().collect();
-        let warmed = self.defs.warm(&entries).await;
+        let warmed = match self.defs.warm(&entries).await {
+            Err(e) if e.code == "newer" => return Err(e),
+            r => r,
+        };
         // The outputs promote made for the version's static recipes: noted, and their files read
         // ahead of requests like the assets.
         let mut outputs = vec![];
@@ -270,6 +276,15 @@ impl State {
                 e.text
             )),
         }
+        Ok(())
+    }
+
+    /// This server is too old for the record with this etag, so it stays on what it serves.
+    fn too_old(&self, etag: &str, why: &Error) -> Read {
+        *self.too_old.lock().unwrap() = Some(etag.to_string());
+        let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |n| short_hash(&n));
+        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on} until it is updated", self.env, why.text));
+        Ok(self.current())
     }
 
     /// Migrate on swap: bring the SQL tables to the version's shapes before any request
@@ -336,13 +351,14 @@ impl State {
         let key = format!("refs/env/{}", self.env);
         let Some(o) = self.store.get(&key).await.map_err(|e| e.to_string())? else { return Ok(None) };
         let cur = self.current();
-        if let Some(h) = &cur
-            && h.etag == o.etag
-        {
+        if cur.as_ref().is_some_and(|h| h.etag == o.etag) || self.too_old.lock().unwrap().as_ref() == Some(&o.etag) {
             return Ok(cur);
         }
         // Verified: signature, and approvals for strict environments.
-        let got = self.envs.lock().await.get(&self.env).await.map_err(|e| e.text.clone())?;
+        let got = match self.envs.lock().await.get(&self.env).await {
+            Err(e) if e.code == "newer" => return self.too_old(&o.etag, &e),
+            r => r.map_err(|e| e.text.clone())?,
+        };
         let Some((rec, etag)) = got else { return Ok(None) };
         // Two reads can overlap; never go back to an older record.
         if let Some(h) = &cur
@@ -352,7 +368,9 @@ impl State {
         }
         let _one;
         if cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
-            self.warm(&rec).await;
+            if let Err(e) = self.warm(&rec).await {
+                return self.too_old(&etag, &e);
+            }
             // Reads that come during a long migration wait for it here, not on a database lock
             // that gives up on them, and find the version served.
             _one = self.migrating.lock().await;
@@ -394,6 +412,7 @@ impl State {
         {
             (self.log)(&format!("{}: keeping the record in the app's own store failed: {e}", self.env));
         }
+        *self.too_old.lock().unwrap() = None;
         let new = Held { etag, rec: Arc::new(rec) };
         self.held.send_if_modified(|h| match h {
             Some(x) if new.rec.seq < x.rec.seq => false,
@@ -1222,7 +1241,9 @@ impl State {
         let env = self.env.clone();
         let Some(mut held) = pin.take().filter(|p| p.rec.ns.is_some()) else {
             let failed = self.migration_failed.lock().unwrap().is_some();
-            let msg = if failed {
+            let msg = if self.too_old.lock().unwrap().is_some() {
+                format!("{env} cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)\n")
+            } else if failed {
                 format!("{env} cannot serve yet: migrating its tables failed (see the server log)\n")
             } else {
                 format!("{env} has nothing promoted yet\n")
@@ -1646,6 +1667,9 @@ fn health(st: &Arc<State>) -> Response<Body> {
     if let Some(t) = down {
         status.push_str(&format!(", Hub unreachable since {}", shadow_deploy::util::iso(t)));
     }
+    if st.too_old.lock().unwrap().is_some() {
+        status.push_str(", needs an update to serve the newest version");
+    }
     let body = serde_json::json!({
         "env": st.env,
         "ns": ns,
@@ -1667,6 +1691,9 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
             // Only whether a migration failed, never its message: that stays in the server log.
             if st.migration_failed.lock().unwrap().is_some() {
                 body["migrationFailed"] = serde_json::Value::Bool(true);
+            }
+            if st.too_old.lock().unwrap().is_some() {
+                body["serverTooOld"] = serde_json::Value::Bool(true);
             }
             let body = body.to_string() + "\n";
             response(200, &[h("content-type", "application/json"), h("cache-control", "no-store")], full(body))
@@ -2348,6 +2375,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             tables,
             migrating: tokio::sync::Mutex::new(()),
             migration_failed: Mutex::new(None),
+            too_old: Mutex::new(None),
             always_secure_cookies: opts.always_secure_cookies,
             client_ip_header: opts.client_ip_header.as_ref().map(|h| h.to_ascii_lowercase()),
             assets: Default::default(),

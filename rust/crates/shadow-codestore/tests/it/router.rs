@@ -288,6 +288,7 @@ impl RemoteEnvs for OlderHub {
         let missing = match op {
             "promote" => "Router",
             "configure" => "Respond",
+            "create" => return Err(Box::new(shadow_core::error::ShadowError::newer("definition #0a1b2c3d4e uses `Table.later`, which"))),
             _ => "#0a1b2c3d4e",
         };
         Err(Box::new(shadow_core::error::ShadowError::simple("missing", format!("definition {missing} is not in the store"))))
@@ -312,4 +313,9 @@ async fn an_older_hub_that_does_not_know_routers_is_named_as_the_cause() {
     // A definition that is really missing is reported as it was.
     let e = envs.rollback("live", None, "agent:a", None).await.err().unwrap();
     assert_eq!((e.code.as_str(), e.message().as_str()), ("missing", "definition #0a1b2c3d4e is not in the store"));
+    // A Hub that knows it is too old says so itself; the one to update is still the Hub.
+    let e = envs.create("live", None, None, None, "agent:a").await.err().unwrap();
+    assert_eq!(e.code, "hub");
+    assert!(e.text.starts_with("the Hub is older than this shadow (") && e.text.contains("uses `Table.later`, which this version"), "{e}");
+    assert!(e.help.len() == 1 && e.help[0].message.starts_with("upgrade the Hub"), "{:?}", e.help);
 }

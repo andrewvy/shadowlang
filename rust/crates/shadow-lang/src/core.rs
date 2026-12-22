@@ -268,7 +268,11 @@ pub fn object_prefix_ok(p: &str) -> bool {
 }
 /// Only the granted effects of a set: what environments grant and policy checks.
 pub fn granted_effects(eff: &[String]) -> Vec<String> {
-    eff.iter().filter(|e| e.chars().next().is_some_and(|c| c.is_ascii_uppercase())).cloned().collect()
+    eff.iter().filter(|e| is_granted(e)).cloned().collect()
+}
+
+fn is_granted(e: &str) -> bool {
+    e.starts_with(|c: char| c.is_ascii_uppercase())
 }
 
 /// An http(s) origin, normalized ("https://api.stripe.com"), or None if `u` is not exactly an origin.
@@ -1055,6 +1059,68 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
         }
     }
     (terms, types)
+}
+
+/// The builtin a chained route's definition calls. Promote writes these definitions: nobody can
+/// write a call of it, or of the next one.
+pub const ROUTER_SERVE: &str = "Router.serve";
+/// The builtin a route's definition calls to answer its handler's value through the program's
+/// `impl Respond` (when nothing is in front of the handler; `Router.serve` does it otherwise).
+pub const ROUTER_RESPOND: &str = "Router.respond";
+
+/// Built-ins that were taken away before 1.0. Code stored with them still loads, and says what is
+/// missing if it runs.
+const GONE: [&str; 13] = [
+    "Bytes.sha256",
+    "Email",
+    "Email.send",
+    "Http.fetch",
+    "Http.fetchAuth",
+    "Http.get",
+    "Http.sendAuth",
+    "Passkey",
+    "Passkey.verifyAssertion",
+    "Passkey.verifyRegistration",
+    "Payments",
+    "Payments.charge",
+    "Signal.called",
+];
+
+/// A built-in that this definition uses and no version of Shadowlang up to this one had: a
+/// function, a type, a trait or an effect. So a newer version made the definition.
+pub fn unknown_builtin(d: &Def) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut see = |name: &str, known: bool| {
+        if !known && found.is_none() && ![IMPLS_INSIDE, ROUTER_SERVE, ROUTER_RESPOND].contains(&name) && !GONE.contains(&name) {
+            found = Some(name.to_string());
+        }
+    };
+    // Everything else that has a name, and not a hash, is built in.
+    let in_type = |t: &Type, see: &mut dyn FnMut(&str, bool)| match t {
+        Type::Named { h, .. } => see(h, shadow_core::hash::has_hash_prefix(h) || is_builtin_typedef(h)),
+        Type::Fn { eff, .. } => eff.iter().filter(|e| is_granted(e)).for_each(|e| see(eff_base(e), effect_info(e).is_some())),
+        _ => {}
+    };
+    match d {
+        Def::Fn(t) | Def::Test(t) => {
+            walk_expr(&t.body, &mut |e| {
+                if let ExprKind::Builtin { name, .. } = &e.k {
+                    see(name, builtin(name).is_some());
+                }
+            });
+            walk_term_types(t, &mut |t| in_type(t, &mut see));
+        }
+        Def::Type(t) => {
+            let parts = t.record.iter().flatten().map(|(_, t)| t).chain(t.variants.iter().flatten().flat_map(|(_, ts)| ts)).chain(&t.signal);
+            parts.for_each(|t| walk_type(t, &mut |t| in_type(t, &mut see)));
+        }
+        Def::Table(t) => {
+            let moved = t.from.iter().flatten().flat_map(|m| [&m.from, &m.to]);
+            [&t.key, &t.row].into_iter().chain(moved).for_each(|t| walk_type(t, &mut |t| in_type(t, &mut see)));
+        }
+        Def::Lib(_) => {}
+    }
+    found
 }
 
 /// Every type [`map_type`] would pass to its function, visited in place.

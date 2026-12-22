@@ -23,7 +23,8 @@
 //! the environment can go back, or forward, to a version that uses it.
 //!
 //! What the database holds besides your tables:
-//!   _shadow_meta        the environment this database belongs to
+//!   _shadow_meta        the environment this database belongs to, and the form that these tables
+//!                       and the columns are in (`FORMAT`)
 //!   _shadow_jobs        jobs queued by transactions that went in, until the runner queues them
 //!   _shadow_tables      each table's current shape, key type, row type and columns
 //!   _shadow_edges       every migration a version declared, or that its optional fields needed
@@ -52,6 +53,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 use shadow_core::ast::{Def, TableDef, Type};
+use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
@@ -241,6 +243,9 @@ pub struct Migrated {
 }
 
 const META_PREFIX: &str = "_shadow";
+/// The form this build keeps a database in: its own tables, and how columns hold values. A build
+/// that changes either in a way that older ones would misread raises it, and they refuse.
+const FORMAT: u32 = 1;
 /// Rows read at a time when a table is rewritten.
 const PAGE: usize = 500;
 
@@ -443,11 +448,24 @@ fn rows(c: &mut Conn, s: Stmt) -> Result<Vec<SqlRow>, Error> {
     Ok(run(c, s)?.rows)
 }
 
-/// The engine's own tables.
-fn own_tables() -> Vec<Stmt> {
+/// What the database says of itself under this key, or `or`, which it says from now on.
+fn kept_meta(c: &mut Conn, key: &str, or: &str) -> Result<String, Error> {
+    let got = rows(c, select("_shadow_meta", strs(&["v"]), eq("k", Kind::Text, txt(key)), vec![]))?;
+    if let Some(r) = got.first() {
+        return Ok(text(r.get("v")));
+    }
+    run(
+        c,
+        Stmt::Insert { table: "_shadow_meta".into(), columns: strs(&["k", "v"]), values: vec![txt(key), txt(or)], key: strs(&["k"]), conflict: Conflict::Fail },
+    )?;
+    Ok(or.to_string())
+}
+
+/// The engine's own tables, first the one that says how the others are kept.
+fn own_tables() -> [Stmt; 7] {
     let t = |name: &str, cols: Vec<ColumnSpec>, key: &[&str]| Stmt::Create { table: name.into(), columns: cols, key: strs(key), if_missing: true };
     let text = |n: &str| spec(n, Kind::Text, false);
-    vec![
+    [
         t("_shadow_meta", vec![text("k"), text("v")], &["k"]),
         t("_shadow_tables", vec![text("name"), text("shape"), text("def"), text("key_kind"), text("row_type"), text("layout"), text("updated")], &["name"]),
         // Jobs queued by transactions that went in, until the background runner hands them to the queue.
@@ -482,30 +500,19 @@ impl SqlTables {
         };
         let mut c = t.conn()?;
         t.migrate(&mut c, Lock::Setup, |c| {
-            for s in own_tables() {
+            let [meta, rest @ ..] = own_tables();
+            run(c, meta)?;
+            let holds = kept_meta(c, "format", &FORMAT.to_string())?;
+            if holds.parse().is_ok_and(|f: u32| f > FORMAT) {
+                return Err(Box::new(ShadowError::newer(format!("{} is in a form that", t.where_))));
+            }
+            for s in rest {
                 run(c, s)?;
             }
-            let got = rows(c, select("_shadow_meta", strs(&["v"]), eq("k", Kind::Text, txt("env")), vec![]))?;
-            match got.first() {
-                None => {
-                    run(
-                        c,
-                        Stmt::Insert {
-                            table: "_shadow_meta".into(),
-                            columns: strs(&["k", "v"]),
-                            values: vec![txt("env"), txt(env)],
-                            key: strs(&["k"]),
-                            conflict: Conflict::Fail,
-                        },
-                    )?;
-                }
-                Some(r) if text(r.get("v")) != env => {
-                    return Err(rt_error(
-                        "config",
-                        format!("{} holds the tables of environment {}, not {env}; give each environment its own database", t.where_, text(r.get("v"))),
-                    ));
-                }
-                Some(_) => {}
+            let of = kept_meta(c, "env", env)?;
+            if of != env {
+                let why = format!("{} holds the tables of environment {of}, not {env}; give each environment its own database", t.where_);
+                return Err(rt_error("config", why));
             }
             Ok(())
         })?;
