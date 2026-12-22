@@ -98,8 +98,8 @@ impl Codebase {
         Ok(Some(format!("{}; {settle} settles it", said.join(" or "))))
     }
 
-    /// Put the names of the libraries that these `moves` are of in order, now that `ns` has them
-    /// all: under each alias, what the pin there exports. False if they were.
+    /// Put the names under the aliases that `moves` touch in order, now that `ns` has all of these:
+    /// under each alias, what the pin there exports. False if they were.
     pub(crate) async fn remount(&mut self, before: &NsMap, ns: &mut NsMap, moves: &[&Move], held: &[Held]) -> CbResult<bool> {
         // What each alias was: here, and as each of the moves left it.
         let mut was: IndexMap<&str, Vec<&String>> = IndexMap::new();

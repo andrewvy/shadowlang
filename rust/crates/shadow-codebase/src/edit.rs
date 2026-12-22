@@ -251,9 +251,9 @@ pub struct Edited {
     /// Definitions that changes left with something that has no name here any more.
     pub(crate) stranded: Vec<Stranded>,
     /// Of one that only takes changes back: which.
-    pub undo: Option<Undo>,
+    pub(crate) undo: Option<Undo>,
     /// Changes that it comes after, whatever it writes.
-    pub on: Vec<String>,
+    pub(crate) on: Vec<String>,
 }
 
 /// A definition that refers to something by a name that is gone.

@@ -617,8 +617,8 @@ impl Codebase {
         let on: BTreeSet<usize> = t.all().chain(words).collect();
         let on = s.ids(s.last(on.into_iter().collect()));
         let open = |n: &String| given.moved.by.get(n).and_then(|c| s.g.nodes[c].touches().swap_remove(n)?.1);
-        let mut kept: IndexMap<String, Option<String>> =
-            touched.into_iter().map(|n| (if is_pair(&n) { open(&n) } else { after.get(&n).cloned() }, n)).map(|(h, n)| (n, h)).collect();
+        let holds = |n: &String| if is_pair(n) { open(n) } else { after.get(n).cloned() };
+        let mut kept: IndexMap<String, Option<String>> = touched.iter().map(|n| (n.clone(), holds(n))).collect();
         kept.sort_by(|a, _, b, _| utf16_cmp(a, b));
         let undo = Undo { change: s.order[about].id.clone(), out: s.ids(t.out.iter().copied()), back: s.ids(t.back.iter().copied()), kept };
         let (title, time) = (s.title(about, t), (self.clock)());
