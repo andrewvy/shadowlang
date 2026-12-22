@@ -236,6 +236,30 @@ async fn bad_decodes_say_what_to_write() {
 }
 
 #[tokio::test]
+async fn a_declared_type_has_no_parameter_for_effects() {
+    let mut cb = codebase().await;
+    for src in [
+        "type Box<e> = { run: fn() -> Int / {e} }",
+        "type Box<a, e> = Full(a, List<fn(a) -> Int / {Db, e}>) | Empty",
+        "type Box<e> = { run: fn() -> Int / {Fail<fn() -> Int / {e}>} }",
+        "type Box<a, e> = { x: a, next: Option<Box<fn() -> Int / {e}, a>> }",
+        "effect Run<e> { fn run(f: fn() -> Int / {e}): Int }",
+        "effect Run<e> { fn next(): fn() -> Int / {e} }",
+        "trait Go<e> { fn go(x: Int, f: fn() -> Int / {e}): Int }",
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(e.contains("S0311") && e.contains("`e` can't stand for effects here"), "{src}: {e}");
+    }
+    // The type arguments of a local effect are types.
+    let src = r#"
+type Step<a, x> = { run: fn(a) -> a / {Fail<x>} }
+
+fn go(s: Step<Int, Text>): Int / {Fail<Text>} { s.run(1) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+}
+
+#[tokio::test]
 async fn routers_are_values_whose_handlers_guards_and_layers_have_a_routers_shape() {
     let mut cb = codebase().await;
     let src = r#"
