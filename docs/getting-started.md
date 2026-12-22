@@ -590,6 +590,8 @@ patch #06a6e9892a  #f5ba15fdfb -> #d30d0c5166
 
 Nothing is broken. `sumOfSquares` keeps calling the *old* `square` by its hash, so `shadow run sumOfSquares "[1,2,3]"` still prints `14`. You get a to-do list instead of a red build, and you can fix the callers when you're ready by editing them.
 
+New code in the same patch is checked against the version it will really call. If it passes a value of a changed type to a function that stays on the old one, the patch is refused (`S0507`), and the error names the function to change along with it.
+
 ### History
 
 Every patch is kept, with who made it and why:
@@ -2044,7 +2046,7 @@ fn describeAll<a: Describe>(xs: List<a>): Text {
 
 `<a: Describe>` is a **bound**: `describeAll` takes a list of anything that has a `Describe` impl, and the checker refuses a call with a type that has none (`S0321`).
 
-Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so adding an impl somewhere later never changes what existing code does. For another way of doing it, write a **named impl** and ask for it with `using`:
+Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so adding an impl somewhere later never changes what existing code does. When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
 
 ```shadow
 impl byName: Order<Planet> {

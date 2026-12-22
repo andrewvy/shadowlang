@@ -6,6 +6,7 @@
 //! synchronously over the in-memory definitions. Content-addressed writes are
 //! held back and sent together by `flush`, always before a branch pointer moves.
 
+mod batch;
 pub mod changes;
 pub mod docs;
 mod edit;

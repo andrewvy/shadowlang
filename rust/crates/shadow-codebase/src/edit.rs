@@ -1,7 +1,8 @@
 //! Edits: hash, check and store a patch's definitions, propagate them to
 //! dependents, and move a branch with compare-and-swap.
 
-use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, Pending, impl_index, table_type};
+use crate::batch::{Around, Batch};
+use crate::env::{Ctx, EnvBase, Lookups, NsNames, Pend, Pending, impl_index, table_type};
 use crate::names::{Came, Naming, Refs, Uses, by_name, hash_in};
 use crate::{BranchPtr, CbResult, Codebase, NsMap, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -12,12 +13,11 @@ use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::core::{def_hash, direct_deps, map_expr, map_term_types, map_type, walk_expr, walk_term_types, walk_type};
-use shadow_lang::lint::{Finding, LintConfig, LintEnv, apply_levels, lint_term, lint_type};
+use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::Import;
 use shadow_lang::surface::{Decl, SType};
-use shadow_lang::typecheck::check_term;
 use shadow_lang::{parse_program, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -293,7 +293,7 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
 }
 
 /// Tarjan's SCC algorithm; components come out dependencies-first, each sorted.
-fn tarjan(nodes: &[String], edges: &HashMap<String, IndexSet<String>>) -> Vec<Vec<String>> {
+pub(crate) fn tarjan(nodes: &[String], edges: &HashMap<String, IndexSet<String>>) -> Vec<Vec<String>> {
     struct T<'a> {
         edges: &'a HashMap<String, IndexSet<String>>,
         index: usize,
@@ -391,10 +391,8 @@ type TypesWritten = HashMap<String, HashMap<String, String>>;
 /// A plain term edit checked and hashed ahead of its callers (see `early_cutoff`).
 struct Early {
     /// The edited terms, checked.
-    pending: Pending,
+    batch: Batch,
     types: TypesWritten,
-    holes: Vec<Hole>,
-    findings: Vec<(String, Finding)>,
     /// The edited names whose hash moved (or that are new).
     changed: IndexSet<String>,
 }
@@ -953,7 +951,7 @@ impl Codebase {
             // batch: back to treating every edited term as moved.
             if let Some(e) = &early {
                 let mut hit = false;
-                for p in e.pending.values() {
+                for p in e.batch.pending.values() {
                     walk_expr(&p.d.body, &mut |x| {
                         if let ExprKind::BRef { name, .. } = &x.k
                             && s.contains(name)
@@ -971,22 +969,24 @@ impl Codebase {
             // 4. One pending batch: edited terms (from text) plus dependents (converted back to by-name refs).
             self.load_shallow(s.iter().map(|n| ns[n].clone()).collect::<Vec<_>>()).await?;
             let batch_names: IndexSet<String> = edited.iter().chain(s.iter()).chain(batch_tables.keys()).cloned().collect();
-            let mut pending: Pending = IndexMap::new();
+            let checked = early.is_some();
+            let mut batch = Batch::default();
+            if let Some(e) = early {
+                batch = e.batch;
+                written.extend(e.types);
+            }
+            let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
             {
                 let ctx = self.name_ctx(&ns, &batch_names, &batch_types, &imports, &lookups);
                 // Resolve every definition before reporting, so one typo does not hide the next.
                 let mut unresolved: Vec<Box<ShadowError>> = vec![];
-                if let Some(e) = &early {
-                    pending = e.pending.clone();
-                    written.extend(e.types.clone());
-                }
-                for d in term_decls.iter().filter(|_| early.is_none()) {
+                for d in term_decls.iter().filter(|_| !checked) {
                     let r = resolve_term_decl(d, &ctx);
                     written.insert(d.name().to_string(), lookups.types());
                     match r {
                         Ok((td, test)) => {
-                            pending.insert(d.name().to_string(), Pend { d: Arc::new(td), test });
+                            pending.insert(d.name().to_string(), Pend::new(td, test));
                         }
                         Err(mut e) => {
                             e.detail.entry("def").or_insert(json!(d.name()));
@@ -1027,13 +1027,13 @@ impl Codebase {
                     x => x,
                 });
                 let d = by_name(&d, h, &mut |x, i| refs.follows(n, x, i).filter(|w| ns.contains_key(*w)).map(str::to_string));
-                pending.insert(n.clone(), Pend { d: Arc::new(d), test });
+                pending.insert(n.clone(), Pend::new(d, test));
             }
 
             // Each trait has at most one canonical impl per type on a branch.
             let to_check: Vec<Arc<TermDef>> = pending.values().map(|p| p.d.clone()).collect();
             self.load_callees(&ns, to_check.iter().map(|d| &**d)).await?;
-            impl_index(self, &ns, &pending, true)?;
+            impl_index(self, &ns, pending, true)?;
 
             // Tables declared here: their types now, their hashes once their migrations are hashed.
             {
@@ -1064,15 +1064,17 @@ impl Codebase {
                 table_types.insert(n.clone(), ty);
             }
 
-            // 5. Check. Edited definitions must check or the patch is rejected.
-            let errors: Vec<Value> = match early.take() {
-                Some(e) => {
-                    holes.extend(e.holes);
-                    findings.extend(e.findings);
-                    vec![]
-                }
-                None => self.check_edited(&edited, &mut pending, &ns, &table_types, &env_base, req, &mut findings, &mut holes),
-            };
+            // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
+            // doesn't stays on its old hash, which its name still holds.
+            let around = Around { cb: self, ns: &ns, tables: &table_types, base: &env_base, edited: &edited, source: req.source.as_deref() };
+            if !checked {
+                batch.check_edited(&around);
+            }
+            if !batch.hopeless() {
+                batch.check_dependents(&around);
+            }
+            let errors = batch.errors(&around);
+            batch.found(&around, &mut holes, &mut findings);
             // `unused_import`: a `use` line no name in the file went through.
             let used = lookups.imports();
             for i in imports.iter().filter(|i| !used.contains(&i.short)) {
@@ -1118,28 +1120,9 @@ impl Codebase {
                     DiagParts::default(),
                 ));
             }
-            // Dependents: a failure leaves that dependent on its old hash (which its name still
-            // holds), and that may break others.
-            let mut failed = true;
-            while failed {
-                failed = false;
-                for n in &s {
-                    let Some(p) = pending.get(n).cloned() else { continue };
-                    let r = {
-                        let env = Env::with_base(self, &ns, &pending, &table_types, &env_base);
-                        check_term(n, &p.d, p.test, &env)
-                    };
-                    match r {
-                        Ok(r) => {
-                            pending.insert(n.clone(), Pend { d: Arc::new(r.def), test: p.test });
-                        }
-                        Err(e) => {
-                            todos.push(Todo { name: n.clone(), hash: old_hash[n].clone(), error: e.message() });
-                            pending.shift_remove(n);
-                            failed = true;
-                        }
-                    }
-                }
+            let Batch { pending, reverted, .. } = batch;
+            for r in s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n)) {
+                todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
             }
 
             // 6. Hash everything and record the changes. Terms that use a table in this batch are
@@ -1441,63 +1424,6 @@ impl Codebase {
         Ok(out)
     }
 
-    /// Check the edited terms in `pending`, in order: each one that checks replaces its entry
-    /// with the checked definition, and adds its holes and lint findings. Returns the errors.
-    #[allow(clippy::too_many_arguments)]
-    fn check_edited(
-        &self,
-        edited: &IndexSet<String>,
-        pending: &mut Pending,
-        ns: &NsMap,
-        table_types: &IndexMap<String, Type>,
-        env_base: &EnvBase,
-        req: &EditRequest,
-        findings: &mut Vec<(String, Finding)>,
-        holes: &mut Vec<Hole>,
-    ) -> Vec<Value> {
-        let mut errors: Vec<Value> = vec![];
-        for n in edited {
-            let p = pending[n].clone();
-            let r = {
-                let env = Env::with_base(self, ns, pending, table_types, env_base);
-                check_term(n, &p.d, p.test, &env)
-            };
-            match r {
-                Ok(r) => {
-                    for (name, ty) in &r.holes {
-                        holes.push(Hole { def: n.clone(), name: name.clone(), ty: ty.clone() });
-                    }
-                    pending.insert(n.clone(), Pend { d: Arc::new(r.def), test: p.test });
-                    let effects_of = |f: &Expr| -> Option<Vec<String>> {
-                        let sig = match &f.k {
-                            ExprKind::BRef { name, .. } if pending.contains_key(name) => pending.get(name).map(|p| p.d.sig.clone()),
-                            ExprKind::BRef { name, .. } => ns.get(name).and_then(|h| self.term(h)).map(|t| t.sig.clone()),
-                            ExprKind::Ref { h, .. } => self.term(h).map(|t| t.sig.clone()),
-                            _ => None,
-                        };
-                        match sig {
-                            Some(Type::Fn { eff, .. }) => Some(eff),
-                            _ => None,
-                        }
-                    };
-                    let lenv = LintEnv { effects_of: &effects_of, source: req.source.as_deref(), performed: Some(&r.performed) };
-                    for f in lint_term(n, &p.d, p.test, &lenv) {
-                        findings.push((n.clone(), f));
-                    }
-                }
-                Err(e) => {
-                    let mut o = Map::new();
-                    o.insert("def".into(), json!(n));
-                    if let Value::Object(j) = e.to_json() {
-                        o.extend(j);
-                    }
-                    errors.push(Value::Object(o));
-                }
-            }
-        }
-        errors
-    }
-
     /// Resolve, check and hash a plain term edit's definitions ahead of their callers, to learn
     /// which of them really change. None when anything fails: the full edit then reports it.
     #[allow(clippy::too_many_arguments)]
@@ -1512,26 +1438,26 @@ impl Codebase {
         env_base: &EnvBase,
         req: &EditRequest,
     ) -> CbResult<Option<Early>> {
-        let mut pending: Pending = IndexMap::new();
+        let mut batch = Batch::default();
         let mut types = TypesWritten::new();
         {
             let ctx = self.name_ctx(ns, edited, batch_types, imports, lookups);
             for d in term_decls {
                 let Ok((td, test)) = resolve_term_decl(d, &ctx) else { return Ok(None) };
                 types.insert(d.name().to_string(), lookups.types());
-                pending.insert(d.name().to_string(), Pend { d: Arc::new(td), test });
+                batch.pending.insert(d.name().to_string(), Pend::new(td, test));
             }
         }
-        let to_check: Vec<Arc<TermDef>> = pending.values().map(|p| p.d.clone()).collect();
+        let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
-        let (mut findings, mut holes) = (vec![], vec![]);
-        let errors = self.check_edited(edited, &mut pending, ns, &IndexMap::new(), env_base, req, &mut findings, &mut holes);
-        if !errors.is_empty() {
+        let around = Around { cb: self, ns, tables: &IndexMap::new(), base: env_base, edited, source: req.source.as_deref() };
+        batch.check_edited(&around);
+        if !batch.errors(&around).is_empty() {
             return Ok(None);
         }
-        let hashes = self.hash_terms_with(&pending, &IndexMap::new(), ns, false)?;
+        let hashes = self.hash_terms_with(&batch.pending, &IndexMap::new(), ns, false)?;
         let changed = edited.iter().filter(|n| ns.get(*n) != hashes.get(*n)).cloned().collect();
-        Ok(Some(Early { pending, types, holes, findings, changed }))
+        Ok(Some(Early { batch, types, changed }))
     }
 
     /// Hash pending term definitions, whose references are by name: to each other, to what is

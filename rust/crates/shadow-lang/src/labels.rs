@@ -11,8 +11,9 @@ use crate::typecheck::{TResult, TypeEnv};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, Label, Pat, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, ShadowError};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// A value's label: a known level, joined with the labels of the caller's arguments for these parameters.
 #[derive(Clone, Debug)]
@@ -102,14 +103,8 @@ pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Op
         return Ok(None);
     }
     let declared = d.labels.clone().unwrap_or_default();
-    let ExprKind::Lam { params: lam_params, body } = &d.body.k else { return Ok(None) };
-    let params: Vec<L> = (0..lam_params.len())
-        .map(|i| match declared.params.as_ref().and_then(|p| p.get(i).copied().flatten()) {
-            Some(l) => at(l),
-            None => L { level: Label::Public, params: [i].into_iter().collect() },
-        })
-        .collect();
-    let mut a = Analysis { sinks: BTreeSet::new(), cx, resumes: Vec::new() };
+    let ExprKind::Lam { params, body } = &d.body.k else { return Ok(None) };
+    let mut a = Analysis { sinks: BTreeSet::new(), cx, resumes: Vec::new(), group: None };
     if d.impl_.is_some() {
         // An impl's methods are called through the trait, whose signatures carry no labels.
         if let ExprKind::Record { fields, .. } = &body.k {
@@ -130,9 +125,9 @@ pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Op
                 }
             }
         }
-        return Ok(if declared.params.is_some() || declared.ret.is_some() { Some(strip(&declared)) } else { None });
+        return Ok(worth_storing(strip(&declared)));
     }
-    let r = a.of(body, &params)?;
+    let r = a.of(body, &param_labels(&declared, params.len()))?;
     let allowed = declared.ret.unwrap_or(Label::Public);
     if r.level > allowed {
         let ret_t = match &d.sig {
@@ -153,18 +148,69 @@ pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Op
             vec![Help::msg(format!("label the result, as in {}", tick(&format!(": {ret_t} @{}", name(r.level)))))],
         ));
     }
-    let mut out = strip(&declared);
-    let flows: Vec<u32> = r.params.iter().map(|&i| i as u32).collect();
-    let sinks: Vec<u32> = a.sinks.iter().map(|&i| i as u32).collect();
-    if !sinks.is_empty() {
-        out.sinks = Some(sinks);
+    Ok(worth_storing(a.facts(&declared, &r)))
+}
+
+/// Label facts as a definition stores them. What flows is only stored alongside other facts: when
+/// there are none, callers work it out from the code.
+pub fn worth_storing(l: TermLabels) -> Option<TermLabels> {
+    (l.params.is_some() || l.ret.is_some() || l.sinks.is_some()).then_some(l)
+}
+
+/// Functions whose label facts are worked out together, because they may call each other.
+struct Group<'a> {
+    defs: &'a [Arc<TermDef>],
+    /// Which of them an expression refers to.
+    member: &'a dyn Fn(&Expr) -> Option<usize>,
+    /// What is known about each so far.
+    facts: Vec<TermLabels>,
+    /// Whether any of them refers to one.
+    asked: Cell<bool>,
+}
+
+/// What each of these functions does with its parameters: the label facts that `check_labels`
+/// finds, always with what flows into the result. It needs no types, which only matter for errors.
+///
+/// The functions may call each other: `member` says which of them an expression refers to. Each
+/// starts out with what it declares, and gets more until there is nothing new, so the answer is
+/// the least that fits them all, in whatever order they come.
+pub fn facts_of(defs: &[Arc<TermDef>], member: &dyn Fn(&Expr) -> Option<usize>, env: &dyn TypeEnv) -> Vec<TermLabels> {
+    let cx = LabelContext { def_name: String::new(), env, type_of: &|_| None, show: &|_| String::new() };
+    let function = |d: &TermDef| match &d.body.k {
+        ExprKind::Lam { params, .. } if d.impl_.is_none() => Some(params.len()),
+        _ => None,
+    };
+    let start = |d: &Arc<TermDef>| TermLabels { flows: function(d).map(|_| vec![]), ..strip(&d.labels.clone().unwrap_or_default()) };
+    let mut group = Group { defs, member, facts: defs.iter().map(start).collect(), asked: Cell::new(false) };
+    loop {
+        let mut news = false;
+        for (i, d) in defs.iter().enumerate() {
+            let (Some(n), ExprKind::Lam { body, .. }) = (function(d), &d.body.k) else { continue };
+            let declared = strip(&group.facts[i]);
+            let mut a = Analysis { sinks: BTreeSet::new(), cx: &cx, resumes: Vec::new(), group: Some(&group) };
+            let now = match a.of(body, &param_labels(&declared, n)) {
+                Ok(r) => a.facts(&declared, &r),
+                // It fails its check too. Until then, everything flows.
+                Err(_) => TermLabels { flows: Some((0..n as u32).collect()), ..declared },
+            };
+            if now != group.facts[i] {
+                group.facts[i] = now;
+                news = true;
+            }
+        }
+        if !news || !group.asked.get() {
+            return group.facts;
+        }
     }
-    if out.params.is_none() && out.ret.is_none() && out.sinks.is_none() {
-        return Ok(None);
-    }
-    // Stored only alongside other label facts; when absent, callers assume every parameter flows.
-    out.flows = Some(flows);
-    Ok(Some(out))
+}
+
+/// What a function's parameters carry: the labels they declare, or their own where they don't.
+fn param_labels(declared: &TermLabels, n: usize) -> Vec<L> {
+    let label = |i: usize| match declared.params.as_ref().and_then(|p| p.get(i).copied().flatten()) {
+        Some(l) => at(l),
+        None => L { level: Label::Public, params: [i].into_iter().collect() },
+    };
+    (0..n).map(label).collect()
 }
 
 fn strip(l: &TermLabels) -> TermLabels {
@@ -183,9 +229,29 @@ struct Analysis<'a, 'b> {
     cx: &'a LabelContext<'b>,
     /// For each `handle` being analysed, the labels of what it ends with: what `resume` gives a clause back.
     resumes: Vec<L>,
+    group: Option<&'a Group<'a>>,
 }
 
 impl Analysis<'_, '_> {
+    /// The label facts of a function whose signature declares `declared` and whose result carries `r`.
+    fn facts(&self, declared: &TermLabels, r: &L) -> TermLabels {
+        let sinks: Vec<u32> = self.sinks.iter().map(|&i| i as u32).collect();
+        TermLabels { flows: Some(r.params.iter().map(|&i| i as u32).collect()), sinks: (!sinks.is_empty()).then_some(sinks), ..strip(declared) }
+    }
+
+    /// The function `f` refers to, and its label facts.
+    fn callee(&self, f: &Expr) -> Option<(Arc<TermDef>, Option<TermLabels>)> {
+        if let Some(g) = self.group
+            && let Some(i) = (g.member)(f)
+        {
+            g.asked.set(true);
+            return Some((g.defs[i].clone(), Some(g.facts[i].clone())));
+        }
+        let def = self.cx.env.term_def(f)?;
+        let labels = def.labels.clone();
+        Some((def, labels))
+    }
+
     fn fail(&self, id: &str, node: &Expr, msg: String, label: &str, notes: Vec<String>, help: Vec<Help>) -> Box<ShadowError> {
         let mut detail = Map::new();
         detail.insert("def".into(), json!(self.cx.def_name));
@@ -407,15 +473,15 @@ impl Analysis<'_, '_> {
                 }
                 return Ok(join(&args));
             }
-            ExprKind::Ref { .. } | ExprKind::BRef { .. } => {
-                if let Some(def) = self.cx.env.term_def(f) {
-                    return self.call_def(f, args_e, &def, &args);
+            ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
+                if let Some((def, labels)) = self.callee(f) {
+                    return self.call_def(f, args_e, &def, labels.as_ref(), &args);
                 }
             }
             ExprKind::Method { trait_, m, .. } if (trait_ == "Eq" && m == "eq") || (trait_ == "Order" && m == "compare") => return Ok(public()),
             _ => {}
         }
-        // A local function value, an operation, a trait method, or a member of this cycle.
+        // A local function value, an operation or a trait method.
         let mut parts = vec![self.of(f, locals)?];
         parts.extend(args);
         Ok(join(&parts))
@@ -437,8 +503,8 @@ impl Analysis<'_, '_> {
                 }
                 ExprKind::Builtin { name, .. } if sinks_of(name).is_some() => self.sink(&data, x, &tick(name), sink_why(name))?,
                 ExprKind::Ref { .. } | ExprKind::BRef { .. } => {
-                    if let Some(def) = self.cx.env.term_def(x)
-                        && def.labels.as_ref().and_then(|l| l.sinks.as_ref()).is_some_and(|s| !s.is_empty())
+                    if let Some((_, Some(l))) = self.callee(x)
+                        && l.sinks.is_some_and(|s| !s.is_empty())
                     {
                         let n = self.cx.env.term_name(x).unwrap_or_else(|| "this function".into());
                         self.sink(&data, x, &format!("{}, which logs or publishes its parameter", tick(&n)), SINK_WHY_ANY)?;
@@ -450,9 +516,8 @@ impl Analysis<'_, '_> {
         Ok(())
     }
 
-    fn call_def(&mut self, f: &Expr, args_e: &[Expr], def: &TermDef, args: &[L]) -> TResult<L> {
+    fn call_def(&mut self, f: &Expr, args_e: &[Expr], def: &Arc<TermDef>, l: Option<&TermLabels>, args: &[L]) -> TResult<L> {
         let fname = self.cx.env.term_name(f).unwrap_or_else(|| "this function".into());
-        let l = def.labels.as_ref();
         for (i, a) in args.iter().enumerate() {
             if let Some(allowed) = l.and_then(|l| l.params.as_ref()).and_then(|p| p.get(i).copied().flatten())
                 && a.level > allowed
@@ -489,52 +554,54 @@ impl Analysis<'_, '_> {
             };
             self.sink(&full, &args_e[i], &format!("{}, which logs or publishes its parameter {}", tick(&fname), i + 1), SINK_WHY_ANY)?;
         }
-        let flows: Vec<usize> = match l.and_then(|l| l.flows.as_ref()) {
-            Some(fl) => fl.iter().map(|&i| i as usize).collect(),
-            None => self.cx.env.stored_hash(f).and_then(|h| infer_flows(&h, def, self.cx)).unwrap_or_else(|| (0..args.len()).collect()),
+        let flows = match (l.and_then(|l| l.flows.clone()), self.cx.env.stored_hash(f)) {
+            (Some(fl), _) => Some(fl),
+            (None, Some(h)) => infer_flows(&h, def, self.cx.env),
+            (None, None) => self.cx.env.flows(f),
         };
         let mut parts = vec![at(l.and_then(|l| l.ret).unwrap_or(Label::Public))];
-        parts.extend(flows.iter().filter_map(|&i| args.get(i).cloned()));
+        match flows {
+            Some(fl) => parts.extend(fl.iter().filter_map(|&i| args.get(i as usize).cloned())),
+            None => parts.extend(args.iter().cloned()),
+        }
         Ok(join(&parts))
     }
 }
 
 thread_local! {
     /// Which parameters flow into the result of a stored function with no label facts, by hash.
-    static FLOWS: RefCell<HashMap<String, Option<Vec<usize>>>> = RefCell::new(HashMap::new());
+    static FLOWS: RefCell<HashMap<String, Option<Vec<u32>>>> = RefCell::new(HashMap::new());
 }
 
-/// Which parameters flow into the result of a stored function that has no label facts.
-/// A hash fixes the body, so the answer is worked out once and kept. None when it cannot be
-/// worked out: callers then assume every parameter flows.
-fn infer_flows(h: &str, def: &TermDef, cx: &LabelContext) -> Option<Vec<usize>> {
+/// Which parameters flow into the result of a stored function that has no label facts. A hash
+/// fixes the body, so the answer is worked out once and kept. None when it cannot be worked out:
+/// callers then assume every parameter flows.
+fn infer_flows(h: &str, def: &Arc<TermDef>, env: &dyn TypeEnv) -> Option<Vec<u32>> {
     if let Some(v) = FLOWS.with(|f| f.borrow().get(h).cloned()) {
         return v;
     }
-    if def.impl_.is_some() {
-        return None;
-    }
-    // A cycle back to this function is answered conservatively.
-    FLOWS.with(|f| f.borrow_mut().insert(h.to_string(), None));
-    let mut out = None;
-    if let ExprKind::Lam { params, body } = &def.body.k {
-        let ps: Vec<L> = (0..params.len()).map(|i| L { level: Label::Public, params: [i].into_iter().collect() }).collect();
-        let none = |_: &Expr| None;
-        let sub = LabelContext {
-            def_name: cx.env.term_name(&Expr::new(ExprKind::Ref { h: h.to_string(), d: None })).unwrap_or_else(|| h.to_string()),
-            env: cx.env,
-            type_of: &none,
-            show: cx.show,
-        };
-        let mut a = Analysis { sinks: BTreeSet::new(), cx: &sub, resumes: Vec::new() };
-        if let Ok(r) = a.of(body, &ps)
-            && r.level == Label::Public
-        {
-            out = Some(r.params.into_iter().collect());
-        }
-    }
-    FLOWS.with(|f| f.borrow_mut().insert(h.to_string(), out.clone()));
-    out
+    let (hashes, defs): (Vec<String>, Vec<Arc<TermDef>>) = match h.rsplit_once('.') {
+        // The definitions of its cycle, which refer to each other by their place in it.
+        Some((cycle, _)) => (0..)
+            .map_while(|i| {
+                let h = format!("{cycle}.{i}");
+                let def = env.term_def(&Expr::new(ExprKind::Ref { h: h.clone(), d: None }))?;
+                Some((h, def))
+            })
+            .unzip(),
+        None => (vec![h.to_string()], vec![def.clone()]),
+    };
+    let member = |e: &Expr| match &e.k {
+        ExprKind::CRef { i, .. } => usize::try_from(*i).ok().filter(|i| *i < defs.len()),
+        _ => None,
+    };
+    let facts = facts_of(&defs, &member, env);
+    let flows = |l: TermLabels| l.flows;
+    FLOWS.with(|f| {
+        let mut f = f.borrow_mut();
+        f.extend(hashes.into_iter().zip(facts.into_iter().map(flows)));
+        f.entry(h.to_string()).or_insert(None).clone()
+    })
 }
 
 fn mentions_param(t: Option<&Type>) -> bool {
