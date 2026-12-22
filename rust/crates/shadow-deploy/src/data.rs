@@ -53,7 +53,8 @@ pub async fn gone(cb: &mut Codebase, (was, old): (&NsMap, &Entries), new: &Entri
 /// Whether code that does this may write a table of a rule ([`is_table`]).
 pub fn writes(does: &Uses, rule: &str) -> bool {
     does.writes.iter().any(|e| match table_eff(e) {
-        Some(made) => is_table(made, rule),
+        // Code that is given one of a library's tables may only say that it writes some of them.
+        Some(made) => is_table(made, rule) || is_table(rule, made),
         None => e == "Db" || is_eff_param(e),
     })
 }
