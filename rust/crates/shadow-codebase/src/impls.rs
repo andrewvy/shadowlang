@@ -139,7 +139,7 @@ impl Codebase {
                 // Only a check says which types it compares by their structure. Code of an earlier
                 // version may not pass: that compared all types so.
                 let env = (Pending::default(), PendingTables::default());
-                match check_term(n, &by_hash(h, &d), false, &Env::new(self, ns, &env.0, &env.1)) {
+                match check_term(n, &by_hash(h, &d), self.kind_of(h) == Some(Kind::Test), &Env::new(self, ns, &env.0, &env.1)) {
                     Ok(r) => find(&|k| r.plain.iter().any(|(trait_, ty, _)| self.goes_by_structure(trait_, ty, &[], k.iter().copied()))),
                     Err(_) => Some(may),
                 }
