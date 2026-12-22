@@ -7,7 +7,7 @@ use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::{Type, plain_name};
 use shadow_core::hash::utf16_cmp;
-use shadow_lang::core::{builtin_typedef, subst_params};
+use shadow_lang::core::{builtin_typedef, erase_effect_args, subst_params};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -248,6 +248,7 @@ impl<'a> S<'a> {
 
     /// The dictionary of the type's own impl, if `t` is one of the types inside that have one.
     fn own(&self, t: &Type) -> R<Option<Value>> {
+        let t = &erase_effect_args(t.clone());
         let mut sub = Vec::new();
         let Some(i) = self.with.impls.iter().find(|i| {
             sub.clear();
@@ -262,6 +263,7 @@ impl<'a> S<'a> {
     /// The dictionary of `trait_` for `t`, a type inside, that an impl needs.
     fn dict(&self, trait_: &str, t: &Type) -> R<Value> {
         if trait_ != self.trait_ {
+            let t = &erase_effect_args(t.clone());
             let other = self.with.others.iter().find(|(tr, ty, _)| tr == trait_ && ty == t);
             return other.map_or_else(|| fail("runtime", format!("no {trait_} for a type inside")), |(.., d)| Ok(d.clone()));
         }

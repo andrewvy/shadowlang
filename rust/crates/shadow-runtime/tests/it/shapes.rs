@@ -495,3 +495,40 @@ fn rows_of_another_type_are_refused() {
         ],
     );
 }
+
+#[test]
+fn a_type_with_effects_keeps_its_own_impl_inside_another() {
+    check(
+        r#"
+opaque type Conn<e> = { send: fn(Text) -> Int / {e}, key: Text } for conn, connName
+fn conn<e>(key: Text, send: fn(Text) -> Int / {e}): Conn<{e}> { Conn { send: send, key: key } }
+fn connName<e>(_c: Conn<{e}>): Text { "conn" }
+impl<e> Show<Conn<{e}>> { fn show(c: Conn<{e}>): Text { connName(c) } }
+impl<e> Encode<Conn<{e}>> { fn encode(c: Conn<{e}>): Json { Json.from(connName(c)) } }
+impl<e> Eq<Conn<{e}>> { fn eq(a: Conn<{e}>, b: Conn<{e}>): Bool { connName(a) == connName(b) } }
+impl<e> Order<Conn<{e}>> { fn compare(a: Conn<{e}>, b: Conn<{e}>): Ordering { Order.compare(connName(a), connName(b)) } }
+impl<e> Hash<Conn<{e}>> { fn hash(a: Conn<{e}>): Int { Hash.hash(connName(a)) } }
+table links: Table<Text, Int>
+fn count(_t: Text): Int / {Db<links>} { Table.count(links) }
+
+// The effects are written in the type around it, given to it, or both.
+type App = { c: Conn<{Db<links>}>, n: Int }
+type Of<e> = { a: Conn<{e}>, b: List<Conn<{Db<links>}>> }
+type Box<a> = { x: a }
+impl<a: Eq> Show<Box<a>> { fn show(b: Box<a>): Text { if Eq.eq(b.x, b.x) { "same" } else { "other" } } }
+type Boxed = { x: Box<Conn<{Db<links>}>>, y: Int }
+fn app(): App { App { c: conn("hunter2", count), n: 1 } }
+fn of(): Of<{}> { Of { a: conn("hunter2", fn(_t) => 1), b: [conn("hunter3", count)] } }
+fn boxed(): Boxed { Boxed { x: Box { x: conn("hunter2", count) }, y: 2 } }
+
+fn shown(): List<Text> { [Show.show(app()), Show.show(of()), Show.show(boxed()), Show.show([conn("hunter2", count)])] }
+fn written(): List<Text> { [Json.encode(app()), Json.encode(of())] }
+fn compared(): List<Bool> { [Eq.eq(app(), app()), Eq.eq(of(), of()), Order.compare(app(), app()) == Equal, Hash.hash(app()) == Hash.hash(app())] }
+"#,
+        &[
+            ("shown", r#"["App { c: conn, n: 1 }", "Of { a: conn, b: [conn] }", "Boxed { x: same, y: 2 }", "[conn]"]"#),
+            ("written", r#"["{\"c\":\"conn\",\"n\":1}", "{\"a\":\"conn\",\"b\":[\"conn\"]}"]"#),
+            ("compared", "[true, true, true, true]"),
+        ],
+    );
+}
