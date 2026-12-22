@@ -21,6 +21,7 @@ mod rehash;
 mod saved;
 mod secrets;
 mod serve;
+mod short_lists;
 mod sql;
 mod std_upgrade;
 mod trust_rules;

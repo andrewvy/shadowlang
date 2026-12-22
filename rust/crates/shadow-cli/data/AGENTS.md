@@ -7,7 +7,8 @@ Look the rest up by name instead of guessing: `shadow doc Table` (any function, 
 ## Work loop
 
 ```sh
-shadow ls                        # what is there; shadow view name.. prints code, shadow callers name who uses it
+shadow ls                        # what is there; shadow ls text finds names and types that have the text
+shadow view name other           # prints code; shadow callers name says who uses it
 shadow env set dev --router app.router --grant "Db,Clock,Random,Events,Jobs,Net<https://hooks.example.com>"   # once
 shadow edit app.shd --promote    # check and save the file's definitions, run the tests, serve them on dev
 shadow serve dev --port 8080     # serves dev, and picks up each promote by itself

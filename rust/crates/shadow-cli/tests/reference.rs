@@ -71,7 +71,7 @@ fn script() -> Vec<Vec<&'static str>> {
         vec!["edit", "app.shd"],
         vec!["test"],
         vec!["ls"],
-        vec!["ls", "--all"],
+        vec!["ls", "--all", "--long"],
         vec!["view", "api.hello", "greet"],
         vec!["deps", "api.hello"],
         vec!["callers", "greet"],
