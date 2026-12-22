@@ -165,7 +165,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             "Bytes.find" => {
                 let (b, needle) = (bytes_of(&a[0])?, bytes_of(&a[1])?);
                 let from = clamp(int(2), b.len());
-                let at = if needle.is_empty() { Some(from) } else { b[from..].windows(needle.len()).position(|w| w == needle).map(|i| i + from) };
+                let at = memchr::memmem::find(&b[from..], needle).map(|i| i + from);
                 Ok(Value::opt(at.map(|i| Value::Int(i as i64))))
             }
             _ => fail("runtime", format!("unknown builtin {name}")),

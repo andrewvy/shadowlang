@@ -332,9 +332,9 @@ pub struct Code {
     pub(crate) nparams: u32,
     pub(crate) consts: Vec<Value>,
     pub(crate) names: Vec<Str>,
-    /// For each name, the builtin group that answers it once a call has found out (only
-    /// CallBuiltin uses this), so later calls go straight there.
-    pub(crate) groups: Vec<OnceLock<u8>>,
+    /// For each name, what answers the builtin once a call has found out (only CallBuiltin uses
+    /// this), so later calls go straight there.
+    pub(crate) known: Vec<OnceLock<crate::builtins::Answers>>,
     /// For each name, the record shape a Field instruction last found it in and its position
     /// there, so the next record of that shape skips the search. Only a hint: a hit is checked
     /// against the name at that position, so a reused address can't give a wrong field.
@@ -514,7 +514,7 @@ impl Code {
             nparams: self.nparams,
             consts: self.consts.iter().map(fresh).collect(),
             names: self.names.iter().map(|n| Arc::from(&**n)).collect(),
-            groups: self.names.iter().map(|_| OnceLock::new()).collect(),
+            known: self.names.iter().map(|_| OnceLock::new()).collect(),
             slots: self.names.iter().map(|_| FieldSlot::default()).collect(),
             lits: self.lits.clone(),
             shapes: self.shapes.clone(),
@@ -657,7 +657,7 @@ fn compile_body(n: u32, body: &Expr, owner: &Arc<Def>, comp: &Str, outer: Vec<Lo
         nregs: cx.max,
         nparams: n,
         consts: cx.consts,
-        groups: cx.names.iter().map(|_| OnceLock::new()).collect(),
+        known: cx.names.iter().map(|_| OnceLock::new()).collect(),
         slots: cx.names.iter().map(|_| FieldSlot::default()).collect(),
         names: cx.names,
         lits: cx.lits,
@@ -1426,7 +1426,7 @@ impl Runtime {
                         };
                         let v = match v {
                             Some(v) => v,
-                            None => self.op2_slow(*op, x.clone(), y.clone())?,
+                            None => self.op2_slow(*op, x, y)?,
                         };
                         put!((*dst), v);
                     }
@@ -1434,7 +1434,7 @@ impl Runtime {
                         let (x, y) = (src!(*a), src!(*b));
                         let holds = match (x, y) {
                             (Value::Int(x), Value::Int(y)) => op.holds(*x, *y),
-                            _ => self.op2_slow(*op, x.clone(), y.clone())?.truthy(),
+                            _ => self.op2_slow(*op, x, y)?.truthy(),
                         };
                         if !holds {
                             pc = *to as usize;
@@ -1449,7 +1449,7 @@ impl Runtime {
                         };
                         let v = match v {
                             Some(v) => v,
-                            None => self.op2_slow(*op, x.clone(), y.clone())?,
+                            None => self.op2_slow(*op, x, y)?,
                         };
                         put!((*dst), v);
                         // Past the Op2 this one stands for (`verify` checked it is there).
@@ -1460,29 +1460,26 @@ impl Runtime {
                         let (x, y) = (src!(*a), src!(*b));
                         let holds = match (x, y) {
                             (Value::Int(x), Value::Int(y)) => op.holds(*x, *y),
-                            _ => self.op2_slow(*op, x.clone(), y.clone())?.truthy(),
+                            _ => self.op2_slow(*op, x, y)?.truthy(),
                         };
                         pc = if holds { pc + 1 } else { *to as usize };
                     }
                     Ins::CallBuiltin { dst, name, args, n } => {
                         let (k, at) = (*name as usize, *args as usize);
                         let nm = &code.names[k];
-                        if let Some(&g) = code.groups[k].get() {
+                        if let Some(&g) = code.known[k].get() {
                             // The arguments are read where they are. SAFETY: `verify` checked
                             // that they lie inside the frame; nothing below touches this stack.
                             let a = unsafe { std::slice::from_raw_parts(regs.add(at), *n as usize) };
-                            if let Some(r) = crate::builtins::run_group(self, g, nm, a, &[]) {
+                            if let Some(r) = crate::builtins::answer(self, g, nm, a, &[]) {
                                 put!((*dst), r?);
                                 continue;
                             }
                         }
                         let a = take!(at, *n);
                         let v = self.builtin(nm, a, &[])?;
-                        // Operators (two characters at most) are pure builtins.
-                        let g =
-                            crate::builtins::fast_of(nm).or_else(|| if nm.len() <= 2 { Some(crate::builtins::PURE) } else { crate::builtins::group_of(nm) });
-                        if let Some(g) = g {
-                            let _ = code.groups[k].set(g);
+                        if let Some(g) = crate::builtins::answers_of(nm) {
+                            let _ = code.known[k].set(g);
                         }
                         put!((*dst), v);
                     }
@@ -1768,9 +1765,14 @@ impl Runtime {
     /// An operator on anything but two Ints (and Int overflow or division by zero), as the
     /// builtin answers it.
     #[cold]
-    fn op2_slow(&self, op: Op2, x: Value, y: Value) -> R<Value> {
-        let pair = [x, y];
-        match crate::builtins::operator(op.name(), &pair) {
+    fn op2_slow(&self, op: Op2, x: &Value, y: &Value) -> R<Value> {
+        match op {
+            Op2::Eq => return Ok(Value::Bool(self.equal(x, y)?)),
+            Op2::Ne => return Ok(Value::Bool(!self.equal(x, y)?)),
+            _ => {}
+        }
+        let pair = [x.clone(), y.clone()];
+        match crate::builtins::operator(self, op.name(), &pair) {
             Some(r) => r,
             None => self.builtin(op.name(), pair.to_vec(), &[]),
         }

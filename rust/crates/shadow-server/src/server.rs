@@ -36,10 +36,10 @@ use shadow_db::{Database, SqlTables};
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
 use shadow_runtime::co::co_await;
-use shadow_runtime::eval::{Defs, EffectHandler, Error, READ_OPS, Runtime, RuntimeOptions, rt_error};
+use shadow_runtime::eval::{Deadline, Defs, EffectHandler, Error, READ_OPS, REQUEST_MS, Runtime, RuntimeOptions, TIMEOUT, rt_error};
 use shadow_runtime::html::live_page;
 use shadow_runtime::http::{Answers, answers, make_request, type_tag_of};
-use shadow_runtime::router::Routing;
+use shadow_runtime::router::{Routing, timed_out};
 use shadow_runtime::value::{Fields, Value};
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
@@ -109,6 +109,8 @@ pub struct ServeOptions {
     /// (`shadow serve --request-memory`); None for no limit. Counted only in a program whose
     /// allocator is `shadow_runtime::memory::Counting`, as `shadow` is.
     pub request_memory: Option<usize>,
+    /// How long a request may run where no `Layer.timeout` says otherwise, in ms.
+    pub request_ms: i64,
 }
 
 /// What a request's code may hold unless `--request-memory` says otherwise: 256 MiB.
@@ -137,6 +139,7 @@ impl Default for ServeOptions {
             master_key: None,
             env_key: None,
             request_memory: Some(DEFAULT_REQUEST_MEMORY),
+            request_ms: REQUEST_MS,
         }
     }
 }
@@ -185,6 +188,7 @@ pub(crate) struct State {
     pub(crate) resources: Arc<shadow_runtime::resources::Resources>,
     env_key: Option<String>,
     request_memory: Option<usize>,
+    request_ms: i64,
     /// The secrets fingerprint that last failed to open, so the reason is logged once.
     secrets_failed: Mutex<Option<String>>,
 }
@@ -805,6 +809,23 @@ fn fail_500(st: &State, route: &str, hash: &str, e: &Error, base: &[(String, Str
     plain(500, &format!("internal error (error {id})\n"), hs)
 }
 
+/// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
+/// has, as a `Layer.timeout` answers, else 500.
+fn failed(st: &State, rt: &Runtime, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
+    if e.code == TIMEOUT && rt.late() {
+        rt.set_deadline(None);
+        if let Ok(r) = timed_out(rt, st.request_ms, 0)
+            && let Ok(r) = render(&r)
+        {
+            (st.log)(&format!("{} {} took longer than {} ms and was stopped (Layer.timeout sets another limit)", st.env, m.route, st.request_ms));
+            let mut headers = base.to_vec();
+            headers.extend(r.headers);
+            return Outcome::Plain { status: r.status, headers, body: Bytes::from(r.body) };
+        }
+    }
+    fail_500(st, &m.route, &m.hash, e, base)
+}
+
 /// Run the route for one request and decide the answer (in an evaluation coroutine).
 fn evaluate(j: Job) -> EvalOut {
     let st = j.st.clone();
@@ -879,6 +900,7 @@ fn evaluate(j: Job) -> EvalOut {
         moved: Mutex::new(None),
     });
     let rt = runtime(&st, gated.clone(), &rec);
+    rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(st.request_ms.max(0) as u64), default: true }));
     let out = match rt.call(&j.m.hash, args) {
         Ok(v) => v,
         Err(e) => {
@@ -887,7 +909,7 @@ fn evaluate(j: Job) -> EvalOut {
             {
                 return EvalOut::Restart(now);
             }
-            return EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base));
+            return EvalOut::Done(failed(&st, &rt, &j.m, &e, &base));
         }
     };
     // A Result or HttpError the handler declared answers by its type: Err is the error's answer.
@@ -920,7 +942,7 @@ fn evaluate(j: Job) -> EvalOut {
                     headers.extend(p.headers);
                     EvalOut::Done(Outcome::Plain { status: 200, headers, body: Bytes::from(p.body) })
                 }
-                Err(e) => EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base)),
+                Err(e) => EvalOut::Done(failed(&st, &rt, &j.m, &e, &base)),
             }
         }
         Some(StreamSpec::Socket { .. }) if !j.upgrade => {
@@ -2120,6 +2142,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             resources: Arc::new(shadow_runtime::resources::Resources::new()),
             env_key: opts.env_key.clone(),
             request_memory: opts.request_memory,
+            request_ms: opts.request_ms,
             secrets_failed: Mutex::new(None),
         }
     });

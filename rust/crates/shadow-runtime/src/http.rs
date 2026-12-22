@@ -646,8 +646,8 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();
     let txt = |i: usize| a.get(i).and_then(|v| v.as_str()).unwrap_or_default().to_string();
     let j = |i: usize| match a.get(i) {
-        Some(Value::Json(j)) => (**j).clone(),
-        _ => serde_json::Value::Null,
+        Some(Value::Json(j)) => &**j,
+        _ => &serde_json::Value::Null,
     };
     let plain = "text/plain; charset=utf-8";
     let r = arg(0);
@@ -758,12 +758,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             }))
         }
         "Response.headerNames" => {
-            let mut names: Vec<String> = vec![];
-            for (k, _) in headers_of(&r) {
-                if !names.contains(&k) {
-                    names.push(k);
-                }
-            }
+            let names: indexmap::IndexSet<String> = headers_of(&r).into_iter().map(|(k, _)| k).collect();
             Ok(Value::list(names.into_iter().map(Value::text).collect()))
         }
         "Response.headerValues" => {
@@ -945,12 +940,12 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         })),
         "Json.text" => Ok(Value::opt(j(0).as_str().map(Value::text))),
         "Json.int" => Ok(Value::opt(match j(0) {
-            serde_json::Value::Number(n) => json_int(&n).filter(|x| x.unsigned_abs() < (1 << 53)).map(Value::Int),
+            serde_json::Value::Number(n) => json_int(n).filter(|x| x.unsigned_abs() < (1 << 53)).map(Value::Int),
             _ => None,
         })),
         "Json.bool" => Ok(Value::opt(j(0).as_bool().map(Value::Bool))),
         "Json.list" => Ok(Value::opt(match j(0) {
-            serde_json::Value::Array(xs) => Some(Value::list(xs.into_iter().map(Value::json).collect())),
+            serde_json::Value::Array(xs) => Some(Value::list(xs.iter().cloned().map(Value::json).collect())),
             _ => None,
         })),
         "Json.keys" => Ok(Value::list(match j(0) {

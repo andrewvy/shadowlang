@@ -2988,6 +2988,7 @@ dependencies = [
  "hmac",
  "image",
  "indexmap",
+ "memchr",
  "p256",
  "percent-encoding",
  "ravif",

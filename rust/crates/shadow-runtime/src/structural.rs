@@ -1,50 +1,115 @@
 //! Structural (derived) Show, Eq, Order, Hash, Render, AttributeValue and Form
-//! dictionaries: they walk a value by its type.
+//! dictionaries: they walk a value by its type, and take steps for what they visit (cost.rs).
 
-use crate::eval::{FieldTypes, MAX_TEXT, R, Runtime, deeper, fail, field_types, sized, type_tag};
+use crate::cost::{STEP, written};
+use crate::eval::{MAX_TEXT, R, Runtime, Shape, deeper, fail, sized, text_too_long, type_tag};
 use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::Type;
 use shadow_core::hash::utf16_cmp;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-struct S<'a> {
+/// What the walks of one call share: the work not yet charged, and the types met so far.
+pub(crate) struct Visits<'a> {
     rt: &'a Runtime,
+    /// Units of work since the last whole step (less than [STEP]).
+    units: Cell<usize>,
+    /// Shapes by the address of the type that names them. Every type a walk meets outlives it:
+    /// it is part of the dictionary walked by, or of a shape kept here.
+    shapes: RefCell<Vec<(usize, Rc<Shape>)>>,
+}
+
+impl<'a> Visits<'a> {
+    pub(crate) fn new(rt: &'a Runtime) -> Visits<'a> {
+        Visits { rt, units: Cell::new(0), shapes: RefCell::new(Vec::new()) }
+    }
+
+    #[inline]
+    fn pay(&self, units: usize) -> R<()> {
+        let n = self.units.get() + units;
+        self.units.set(n % STEP);
+        if n < STEP { Ok(()) } else { self.rt.charge_steps((n / STEP) as i64) }
+    }
+
+    fn shape(&self, t: &Type, h: &str, args: &Option<Vec<Type>>) -> R<Rc<Shape>> {
+        let at = std::ptr::from_ref(t) as usize;
+        if let Some((_, s)) = self.shapes.borrow().iter().find(|(x, _)| *x == at) {
+            return Ok(s.clone());
+        }
+        let s = self.rt.shape_of(h, args.as_deref().unwrap_or(&[]))?;
+        self.shapes.borrow_mut().push((at, s.clone()));
+        Ok(s)
+    }
+}
+
+/// Units a pair of values takes to compare.
+const PAIR: usize = 8;
+
+/// One level of a walk that recurses as deep as its value nests, so it goes through `deeper`
+/// unless a value of type `t` holds no others.
+#[inline]
+fn level<T>(t: &Type, f: impl FnOnce() -> R<T>) -> R<T> {
+    match t {
+        Type::Int | Type::Text | Type::Bool | Type::Unit | Type::Json => f(),
+        _ => deeper(f),
+    }
+}
+
+/// A walk by one structural dictionary.
+#[derive(Clone, Copy)]
+struct S<'a> {
+    seen: &'a Visits<'a>,
     dicts: &'a [Value],
 }
 
-impl S<'_> {
+impl<'a> S<'a> {
     fn slot(&self, i: u32, m: &str, xs: Vec<Value>) -> R<Value> {
         let d = self.dicts.get(i as usize).cloned().unwrap_or_default();
-        self.rt.call_method(&d, m, xs)
+        self.seen.rt.call_method(&d, m, xs)
     }
 
-    fn fields(&self, h: &str, args: &Option<Vec<Type>>) -> R<(std::sync::Arc<shadow_core::ast::TypeDef>, FieldTypes)> {
-        let td = self.rt.type_def_of(h)?;
-        let ft = field_types(&td, h, args.as_deref().unwrap_or(&[]));
-        Ok((td, ft))
+    /// Method `m` of slot `i`, when that one is structural too: walked from here, as part of this walk.
+    fn inner(&self, i: u32, m: &str) -> Option<(S<'a>, &'a Type)> {
+        match self.dicts.get(i as usize)?.field(m)? {
+            Value::Sd(f) if f.m == m => Some((S { seen: self.seen, dicts: &f.dicts }, &f.ty)),
+            _ => None,
+        }
     }
 
-    // A derived method walks a value as deep as it nests, so each level goes through `deeper`.
+    fn pay(&self, units: usize) -> R<()> {
+        self.seen.pay(units)
+    }
 
     /// Write `v` onto `out`, which holds the whole text: each level appends its own part, so the
     /// time is linear in the result.
     fn show(&self, v: &Value, t: &Type, out: &mut String) -> R<()> {
-        deeper(|| self.show_at(v, t, out))
+        level(t, || self.show_at(v, t, out))
     }
 
     fn show_at(&self, v: &Value, t: &Type, out: &mut String) -> R<()> {
-        // Past this no result is a Text of at most MAX_TEXT units.
+        self.pay(32)?;
+        // Text of this many UTF-16 units is never more bytes than this.
         if out.len() > 3 * MAX_TEXT {
-            return fail("limit", format!("a Text grew past {MAX_TEXT} characters"));
+            return text_too_long();
         }
         match t {
-            Type::Param { i } => out.push_str(self.slot(*i, "show", vec![v.clone()])?.as_str().unwrap_or_default()),
-            Type::Text => out.push_str(&quote(v.as_str().unwrap_or_default())),
+            Type::Param { i } => match self.inner(*i, "show") {
+                Some((s, t)) => s.show(v, t, out)?,
+                None => out.push_str(self.slot(*i, "show", vec![v.clone()])?.as_str().unwrap_or_default()),
+            },
+            Type::Text => {
+                let x = v.as_str().unwrap_or_default();
+                self.pay(x.len().saturating_mul(2))?;
+                out.push_str(&quote(x));
+            }
             Type::Unit => out.push_str("()"),
             Type::Json => {
                 if let Value::Json(j) = v {
-                    out.push_str(&stringify(j));
+                    self.pay(written(v))?;
+                    write_json(j, out);
                 }
             }
             Type::List { a } => {
@@ -66,9 +131,9 @@ impl S<'_> {
                 _ => out.push_str("None"),
             },
             Type::Named { h, args } => {
-                let (td, ft) = self.fields(h, args)?;
-                if let Some(rec) = &ft.record {
-                    out.push_str(&td.name);
+                let sh = self.seen.shape(t, h, args)?;
+                if let Some(rec) = &sh.fields.record {
+                    out.push_str(&sh.td.name);
                     out.push_str(" { ");
                     for (i, (n, x)) in rec.iter().enumerate() {
                         if i > 0 {
@@ -77,7 +142,7 @@ impl S<'_> {
                         out.push_str(n);
                         out.push_str(": ");
                         // A labelled field never reaches text through a derived Show.
-                        if td.labels.as_ref().is_some_and(|l| l.contains_key(n)) {
+                        if sh.td.labels.as_ref().is_some_and(|l| l.contains_key(n)) {
                             out.push_str("<masked>");
                         } else {
                             self.show(v.field(n).unwrap_or(&Value::Unit), x, out)?;
@@ -87,45 +152,54 @@ impl S<'_> {
                     return Ok(());
                 }
                 let Value::Ctor(c) = v else { return fail("runtime", "expected a variant") };
-                let ts = variant_types(&ft, &c.c)?;
+                let ts = sh.variant(&c.c)?;
                 out.push_str(&c.c);
-                if !ts.is_empty() {
-                    out.push('(');
-                    for (i, x) in ts.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        self.show(&c.a[i], x, out)?;
-                    }
-                    out.push(')');
+                if ts.is_empty() {
+                    return Ok(());
                 }
+                out.push('(');
+                for (i, x) in ts.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.show(&c.a[i], x, out)?;
+                }
+                out.push(')');
             }
-            _ => out.push_str(&js_string(v)),
+            _ => match v {
+                Value::Int(n) => out.push_str(&n.to_string()),
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::Text(s) => out.push_str(s),
+                Value::Unit => out.push_str("null"),
+                _ => out.push_str("[object Object]"),
+            },
         }
         Ok(())
     }
 
     fn cmp(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
-        deeper(|| self.cmp_at(a, b, t))
+        level(t, || self.cmp_at(a, b, t))
     }
 
     fn cmp_at(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
+        self.pay(PAIR)?;
         Ok(match t {
-            Type::Param { i } => {
-                let o = self.slot(*i, "compare", vec![a.clone(), b.clone()])?;
-                if o.is_ctor("Less") {
-                    -1
-                } else if o.is_ctor("Greater") {
-                    1
-                } else {
-                    0
-                }
-            }
+            Type::Param { i } => match self.inner(*i, "compare") {
+                Some((s, t)) => s.cmp(a, b, t)?,
+                None => order_of(&self.slot(*i, "compare", vec![a.clone(), b.clone()])?),
+            },
             Type::Int => ord(a.as_int().cmp(&b.as_int())),
-            Type::Text => ord(crate::value::text_cmp(a.as_str().unwrap_or_default(), b.as_str().unwrap_or_default())),
+            Type::Text => {
+                let (x, y) = (a.as_str().unwrap_or_default(), b.as_str().unwrap_or_default());
+                self.pay(x.len().min(y.len()) / 4)?;
+                ord(text_cmp(x, y))
+            }
             Type::Bool => (a.truthy() as i32) - (b.truthy() as i32),
             Type::Unit => 0,
-            Type::Json => ord(utf16_cmp(&json_text(a), &json_text(b))),
+            Type::Json => {
+                self.pay(written(a).saturating_add(written(b)))?;
+                ord(utf16_cmp(&json_text(a), &json_text(b)))
+            }
             Type::List { a: et } => {
                 let xs = a.as_list().unwrap_or_default();
                 let ys = b.as_list().unwrap_or_default();
@@ -145,8 +219,8 @@ impl S<'_> {
                 if &*x.c == "Some" { self.cmp(&x.a[0], &y.a[0], et)? } else { 0 }
             }
             Type::Named { h, args } => {
-                let (_, ft) = self.fields(h, args)?;
-                if let Some(rec) = &ft.record {
+                let sh = self.seen.shape(t, h, args)?;
+                if let Some(rec) = &sh.fields.record {
                     for (n, x) in rec {
                         let c = self.cmp(a.field(n).unwrap_or(&Value::Unit), b.field(n).unwrap_or(&Value::Unit), x)?;
                         if c != 0 {
@@ -156,7 +230,7 @@ impl S<'_> {
                     return Ok(0);
                 }
                 let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return fail("runtime", "expected variants") };
-                let vs = ft.variants.as_deref().unwrap_or_default();
+                let vs = sh.fields.variants.as_deref().unwrap_or_default();
                 let ix = vs.iter().position(|(n, _)| *n == *x.c);
                 let iy = vs.iter().position(|(n, _)| *n == *y.c);
                 if ix != iy {
@@ -176,15 +250,29 @@ impl S<'_> {
     }
 
     fn hash(&self, v: &Value, t: &Type) -> R<i32> {
-        deeper(|| self.hash_at(v, t))
+        level(t, || self.hash_at(v, t))
     }
 
     fn hash_at(&self, v: &Value, t: &Type) -> R<i32> {
+        self.pay(32)?;
+        let leaf = |tag: &str| -> R<i32> {
+            let s = js_string(v);
+            self.pay(s.len().saturating_mul(2))?;
+            Ok(fnv(&format!("{tag}:{s}")))
+        };
         Ok(match t {
-            Type::Param { i } => self.slot(*i, "hash", vec![v.clone()])?.as_int().unwrap_or(0) as i32,
-            Type::Int | Type::Text | Type::Bool => fnv(&format!("{}:{}", type_tag(t), js_string(v))),
+            Type::Param { i } => match self.inner(*i, "hash") {
+                Some((s, t)) => s.hash(v, t)?,
+                None => self.slot(*i, "hash", vec![v.clone()])?.as_int().unwrap_or(0) as i32,
+            },
+            Type::Int => leaf("Int")?,
+            Type::Text => leaf("Text")?,
+            Type::Bool => leaf("Bool")?,
             Type::Unit => 1,
-            Type::Json => fnv(&format!("Json:{}", json_text(v))),
+            Type::Json => {
+                self.pay(written(v).saturating_mul(2))?;
+                fnv(&format!("Json:{}", json_text(v)))
+            }
             Type::List { a } => {
                 let mut h = fnv("List");
                 for x in v.as_list().unwrap_or_default() {
@@ -197,16 +285,16 @@ impl S<'_> {
                 _ => fnv("None"),
             },
             Type::Named { h: th, args } => {
-                let (td, ft) = self.fields(th, args)?;
-                if let Some(rec) = &ft.record {
-                    let mut h = fnv(&td.name);
+                let sh = self.seen.shape(t, th, args)?;
+                if let Some(rec) = &sh.fields.record {
+                    let mut h = fnv(&sh.td.name);
                     for (n, x) in rec {
                         h = mix(mix(h, fnv(n)), self.hash(v.field(n).unwrap_or(&Value::Unit), x)?);
                     }
                     return Ok(h);
                 }
                 let Value::Ctor(c) = v else { return fail("runtime", "expected a variant") };
-                let ts = variant_types(&ft, &c.c)?;
+                let ts = sh.variant(&c.c)?;
                 let mut h = fnv(&c.c);
                 for (i, x) in ts.iter().enumerate() {
                     h = mix(h, self.hash(&c.a[i], x)?);
@@ -217,108 +305,166 @@ impl S<'_> {
         })
     }
 
-    fn eq(&self, a: &Value, b: &Value, t: &Type) -> R<bool> {
-        if let Type::Param { i } = t {
-            return Ok(self.slot(*i, "eq", vec![a.clone(), b.clone()])?.truthy());
-        }
-        Ok(self.cmp_eq(a, b, t)? == 0)
+    /// Feed `h` what makes `v` differ from other values of type `t`: values that `same` finds
+    /// equal always feed it the same. What it can't tell apart this way (secrets, HTML, a
+    /// hand-written Eq) feeds nothing, so those values need comparing.
+    fn key(&self, v: &Value, t: &Type, h: &mut impl Hasher) -> R<()> {
+        level(t, || self.key_at(v, t, h))
     }
 
-    // Equality walks like compare, but uses the slots' own `eq`.
-    fn cmp_eq(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
-        deeper(|| self.cmp_eq_at(a, b, t))
-    }
-
-    fn cmp_eq_at(&self, a: &Value, b: &Value, t: &Type) -> R<i32> {
-        Ok(match t {
+    fn key_at(&self, v: &Value, t: &Type, h: &mut impl Hasher) -> R<()> {
+        self.pay(2 * PAIR)?;
+        match t {
             Type::Param { i } => {
-                if self.slot(*i, "eq", vec![a.clone(), b.clone()])?.truthy() {
-                    0
-                } else {
-                    1
+                if let Some((s, t)) = self.inner(*i, "eq") {
+                    s.key(v, t, h)?;
                 }
             }
+            Type::List { a } => {
+                let xs = v.as_list().unwrap_or_default();
+                xs.len().hash(h);
+                for x in xs {
+                    self.key(x, a, h)?;
+                }
+            }
+            Type::Option { a } => {
+                if let Value::Ctor(c) = v {
+                    c.c.hash(h);
+                    if &*c.c == "Some" {
+                        self.key(&c.a[0], a, h)?;
+                    }
+                }
+            }
+            Type::Named { h: th, args } => {
+                if th == "Html" || th == "Attribute" || th == "Secret" {
+                    return Ok(());
+                }
+                if let Value::Bytes(b) = v {
+                    self.pay(b.len())?;
+                    b.hash(h);
+                    return Ok(());
+                }
+                let sh = self.seen.shape(t, th, args)?;
+                if let Some(rec) = &sh.fields.record {
+                    for (n, x) in rec {
+                        self.key(v.field(n).unwrap_or(&Value::Unit), x, h)?;
+                    }
+                } else if let Value::Ctor(c) = v {
+                    c.c.hash(h);
+                    for (i, x) in sh.variant(&c.c)?.iter().enumerate() {
+                        self.key(&c.a[i], x, h)?;
+                    }
+                }
+            }
+            Type::Json => {
+                self.pay(written(v))?;
+                json_text(v).hash(h);
+            }
+            _ => match v {
+                Value::Int(n) => n.hash(h),
+                Value::Bool(b) => b.hash(h),
+                Value::Text(s) => {
+                    self.pay(s.len())?;
+                    s.as_str().hash(h);
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    /// Whether two values are equal: like `cmp`, but through the slots' own `eq`.
+    fn same(&self, a: &Value, b: &Value, t: &Type) -> R<bool> {
+        level(t, || self.same_at(a, b, t))
+    }
+
+    fn same_at(&self, a: &Value, b: &Value, t: &Type) -> R<bool> {
+        self.pay(PAIR)?;
+        Ok(match t {
+            Type::Param { i } => match self.inner(*i, "eq") {
+                Some((s, t)) => s.same(a, b, t)?,
+                None => self.slot(*i, "eq", vec![a.clone(), b.clone()])?.truthy(),
+            },
             Type::List { a: et } => {
                 let xs = a.as_list().unwrap_or_default();
                 let ys = b.as_list().unwrap_or_default();
                 if xs.len() != ys.len() {
-                    return Ok(1);
+                    return Ok(false);
                 }
-                for i in 0..xs.len() {
-                    if self.cmp_eq(&xs[i], &ys[i], et)? != 0 {
-                        return Ok(1);
+                for (x, y) in xs.iter().zip(ys) {
+                    if !self.same(x, y, et)? {
+                        return Ok(false);
                     }
                 }
-                0
+                true
             }
             Type::Option { a: et } => {
-                let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return Ok(1) };
-                if x.c != y.c {
-                    return Ok(1);
-                }
-                if &*x.c == "Some" { self.cmp_eq(&x.a[0], &y.a[0], et)? } else { 0 }
+                let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return Ok(false) };
+                x.c == y.c && (&*x.c != "Some" || self.same(&x.a[0], &y.a[0], et)?)
             }
             Type::Named { h, args } => {
                 if h == "Html" || h == "Attribute" || h == "Bytes" {
-                    return Ok(if value_equals(a, b) { 0 } else { 1 });
+                    return self.seen.rt.equal(a, b);
                 }
                 if h == "Secret" {
-                    let (Value::Secret(x), Value::Secret(y)) = (a, b) else { return Ok(1) };
+                    let (Value::Secret(x), Value::Secret(y)) = (a, b) else { return Ok(false) };
                     if let (Value::Text(p), Value::Text(q)) = (&**x, &**y) {
-                        return Ok(if constant_time_eq(p, q) { 0 } else { 1 });
+                        self.pay(p.len().max(q.len()))?;
+                        return Ok(constant_time_eq(p, q));
                     }
-                    let inner = args.as_ref().and_then(|a| a.first()).cloned().unwrap_or(Type::Unit);
-                    return self.cmp_eq(x, y, &inner);
+                    return self.same(x, y, args.as_ref().and_then(|a| a.first()).unwrap_or(&Type::Unit));
                 }
-                let (_, ft) = self.fields(h, args)?;
-                if let Some(rec) = &ft.record {
+                let sh = self.seen.shape(t, h, args)?;
+                if let Some(rec) = &sh.fields.record {
                     for (n, x) in rec {
-                        if self.cmp_eq(a.field(n).unwrap_or(&Value::Unit), b.field(n).unwrap_or(&Value::Unit), x)? != 0 {
-                            return Ok(1);
+                        if !self.same(a.field(n).unwrap_or(&Value::Unit), b.field(n).unwrap_or(&Value::Unit), x)? {
+                            return Ok(false);
                         }
                     }
-                    return Ok(0);
+                    return Ok(true);
                 }
-                let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return Ok(1) };
+                let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return Ok(false) };
                 if x.c != y.c {
-                    return Ok(1);
+                    return Ok(false);
                 }
-                let ts = variant_types(&ft, &x.c)?;
-                for (i, et) in ts.iter().enumerate() {
-                    if self.cmp_eq(&x.a[i], &y.a[i], et)? != 0 {
-                        return Ok(1);
+                for (i, et) in sh.variant(&x.c)?.iter().enumerate() {
+                    if !self.same(&x.a[i], &y.a[i], et)? {
+                        return Ok(false);
                     }
                 }
-                0
+                true
             }
-            Type::Json => {
-                if json_text(a) == json_text(b) {
-                    0
-                } else {
-                    1
+            Type::Json => match (a, b) {
+                (Value::Json(_), Value::Json(_)) => self.seen.rt.equal(a, b)?,
+                _ => json_text(a) == json_text(b),
+            },
+            _ => match (a, b) {
+                (Value::Unit, Value::Unit) => true,
+                (Value::Bool(x), Value::Bool(y)) => x == y,
+                (Value::Int(x), Value::Int(y)) => x == y,
+                (Value::Text(x), Value::Text(y)) => {
+                    if x.len() == y.len() {
+                        self.pay(x.len() / 4)?;
+                    }
+                    x == y
                 }
-            }
-            _ => {
-                let same = match (a, b) {
-                    (Value::Unit, Value::Unit) => true,
-                    (Value::Bool(x), Value::Bool(y)) => x == y,
-                    (Value::Int(x), Value::Int(y)) => x == y,
-                    (Value::Text(x), Value::Text(y)) => x == y,
-                    _ => false,
-                };
-                if same { 0 } else { 1 }
-            }
+                _ => false,
+            },
         })
     }
 
     // Render and AttributeValue: only leaf types, lists and options (the checker made sure).
     fn render(&self, v: &Value, t: &Type) -> R<Value> {
-        deeper(|| self.render_at(v, t))
+        level(t, || self.render_at(v, t))
     }
 
     fn render_at(&self, v: &Value, t: &Type) -> R<Value> {
+        self.pay(32)?;
         Ok(match t {
-            Type::Param { i } => self.slot(*i, "render", vec![v.clone()])?.field("n").cloned().unwrap_or_default(),
+            Type::Param { i } => match self.inner(*i, "render") {
+                Some((s, t)) => s.render(v, t)?,
+                None => self.slot(*i, "render", vec![v.clone()])?.field("n").cloned().unwrap_or_default(),
+            },
             Type::Text => v.clone(),
             Type::Int => Value::text(js_string(v)),
             Type::List { a } => {
@@ -338,7 +484,7 @@ impl S<'_> {
     }
 
     /// ToText: a `${value}` in text. Text as it is, Int as written, Bool as true or false.
-    fn to_text(&self, v: &Value, t: &Type) -> R<Value> {
+    fn text_of(&self, v: &Value, t: &Type) -> R<Value> {
         Ok(match t {
             Type::Param { i } => self.slot(*i, "toText", vec![v.clone()])?,
             Type::Text => v.clone(),
@@ -369,7 +515,7 @@ impl S<'_> {
             // A recipe for an asset is its URL too: made ahead (or on first ask), served by key.
             Type::Named { h, args } if h == "Derived" && matches!(args.as_deref(), Some([Type::Named { h, .. }]) if h == "Asset") => match v {
                 Value::Derived(d) => {
-                    self.rt.link(d);
+                    self.seen.rt.link(d);
                     Some(format!("/_shadow/d/{}", d.hex()))
                 }
                 _ => return fail("runtime", "expected a recipe"),
@@ -384,7 +530,7 @@ impl S<'_> {
         let (Type::Named { h, args }, serde_json::Value::Object(got)) = (t, fields) else {
             return Ok(err("the form sent no fields".into()));
         };
-        let (_, ft) = self.fields(h, args)?;
+        let sh = self.seen.shape(t, h, args)?;
         let int = |n: &str, s: &str| -> Result<i64, String> {
             let t = js_trim(s);
             let digits = t.strip_prefix('-').unwrap_or(t);
@@ -397,8 +543,9 @@ impl S<'_> {
             Err(format!("{n} must be a whole number"))
         };
         let mut f = Fields::new();
-        for (n, ty) in ft.record.iter().flatten() {
+        for (n, ty) in sh.fields.record.iter().flatten() {
             let raw = got.get(n).and_then(|x| x.as_str());
+            self.pay(STEP + raw.map_or(0, str::len))?;
             match ty {
                 Type::Bool => {
                     f.insert(n.as_str().into(), Value::Bool(raw.is_some_and(|r| r != "false")));
@@ -448,9 +595,31 @@ fn found(j: &serde_json::Value) -> String {
     }
 }
 
-/// `path: message`, or the message alone at the top.
-fn at_path(path: &str, msg: &str) -> String {
-    if path.is_empty() { msg.to_string() } else { format!("{path}: {msg}") }
+/// Where in the JSON a walk is: written out (`owner.scopes[1]`) only when something is wrong there.
+#[derive(Clone, Copy)]
+enum At<'p> {
+    Top,
+    Field(&'p At<'p>, &'p str),
+    Item(&'p At<'p>, usize),
+}
+
+impl At<'_> {
+    fn path(&self) -> String {
+        match self {
+            At::Top => String::new(),
+            At::Field(At::Top, n) => n.to_string(),
+            At::Field(p, n) => format!("{}.{n}", p.path()),
+            At::Item(p, i) => format!("{}[{i}]", p.path()),
+        }
+    }
+
+    /// `path: message`, or the message alone at the top.
+    fn says(&self, msg: &str) -> String {
+        match self {
+            At::Top => msg.to_string(),
+            _ => format!("{}: {msg}", self.path()),
+        }
+    }
 }
 
 impl S<'_> {
@@ -458,28 +627,36 @@ impl S<'_> {
     /// message that names where it went wrong (`scopes[1]: expected Text, found 7`).
     /// The inverse of `Json.from`: records are objects (extra fields ignored, Option fields
     /// may be missing or null), variants are `"Name"` or `{"tag": "Name", "values": [...]}`.
-    fn decode(&self, j: &serde_json::Value, t: &Type, path: &str) -> R<Result<Value, String>> {
+    fn decode(&self, j: &serde_json::Value, t: &Type, at: At) -> R<Result<Value, String>> {
         use serde_json::Value as J;
-        let expected = |what: &str| Ok(Err(at_path(path, &format!("expected {what}, found {}", found(j)))));
+        self.pay(STEP)?;
+        let expected = |what: &str| Ok(Err(at.says(&format!("expected {what}, found {}", found(j)))));
         Ok(Ok(match t {
             Type::Param { i } => {
+                if let Some((s, t)) = self.inner(*i, "decode") {
+                    // Its messages name the place from here, as a call of its own would have them.
+                    return Ok(s.decode(j, t, At::Top)?.map_err(|m| at.says(&m)));
+                }
                 let r = self.slot(*i, "decode", vec![Value::json(j.clone())])?;
                 return Ok(match r {
                     Value::Ctor(c) if &*c.c == "Ok" => Ok(c.a.first().cloned().unwrap_or_default()),
-                    Value::Ctor(c) => Err(at_path(path, c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid"))),
-                    _ => Err(at_path(path, "not valid")),
+                    Value::Ctor(c) => Err(at.says(c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid"))),
+                    _ => Err(at.says("not valid")),
                 });
             }
             Type::Int => match j {
                 J::Number(n) => match n.as_i64().or_else(|| json_int(n)) {
                     Some(x) => Value::Int(x),
-                    None if n.as_f64().is_some_and(|f| f.fract() == 0.0) => return Ok(Err(at_path(path, "expected Int, found a number too big for Int"))),
+                    None if n.as_f64().is_some_and(|f| f.fract() == 0.0) => return Ok(Err(at.says("expected Int, found a number too big for Int"))),
                     None => return expected("Int (a whole number)"),
                 },
                 _ => return expected("Int"),
             },
             Type::Text => match j {
-                J::String(s) => Value::text(s),
+                J::String(s) => {
+                    self.pay(s.len())?;
+                    Value::text(s)
+                }
                 _ => return expected("Text"),
             },
             Type::Bool => match j {
@@ -490,10 +667,14 @@ impl S<'_> {
                 J::Null => Value::Unit,
                 _ => return expected("null"),
             },
-            Type::Json => Value::json(j.clone()),
+            Type::Json => {
+                let v = Value::json(j.clone());
+                self.pay(written(&v).saturating_mul(4))?;
+                v
+            }
             Type::Option { a } => match j {
                 J::Null => Value::none(),
-                _ => match self.decode(j, a, path)? {
+                _ => match self.decode(j, a, at)? {
                     Ok(v) => Value::some(v),
                     Err(m) => return Ok(Err(m)),
                 },
@@ -502,7 +683,7 @@ impl S<'_> {
                 let J::Array(xs) = j else { return expected("a list") };
                 let mut out = Vec::with_capacity(xs.len());
                 for (i, x) in xs.iter().enumerate() {
-                    match self.decode(x, a, &format!("{path}[{i}]"))? {
+                    match self.decode(x, a, At::Item(&at, i))? {
                         Ok(v) => out.push(v),
                         Err(m) => return Ok(Err(m)),
                     }
@@ -511,6 +692,7 @@ impl S<'_> {
             }
             Type::Named { h, .. } if h == "Bytes" => {
                 let J::String(s) = j else { return expected("base64 text") };
+                self.pay(s.len().saturating_mul(8))?;
                 match crate::bytes::call("Bytes.fromBase64", &[Value::text(s)]) {
                     Some(Ok(Value::Ctor(c))) if &*c.c == "Some" => c.a[0].clone(),
                     Some(Err(e)) => return Err(e),
@@ -518,16 +700,16 @@ impl S<'_> {
                 }
             }
             Type::Named { h, args } => {
-                let (td, ft) = self.fields(h, args)?;
-                if let Some(rec) = &ft.record {
-                    let J::Object(o) = j else { return expected(&format!("an object ({})", td.name)) };
-                    let mut f = Fields::new();
+                let sh = self.seen.shape(t, h, args)?;
+                if let Some(rec) = &sh.fields.record {
+                    let J::Object(o) = j else { return expected(&format!("an object ({})", sh.td.name)) };
+                    let mut f = Fields::with_capacity(rec.len());
                     for (n, x) in rec {
-                        let p = sub(path, n);
+                        let p = At::Field(&at, n);
                         let v = match o.get(n) {
                             None if matches!(x, Type::Option { .. }) => Value::none(),
-                            None => return Ok(Err(format!("{p}: missing (expected {})", type_word(x)))),
-                            Some(fj) => match self.decode(fj, x, &p)? {
+                            None => return Ok(Err(p.says(&format!("missing (expected {})", type_word(x))))),
+                            Some(fj) => match self.decode(fj, x, p)? {
                                 Ok(v) => v,
                                 Err(m) => return Ok(Err(m)),
                             },
@@ -536,7 +718,7 @@ impl S<'_> {
                     }
                     Value::rec(f)
                 } else {
-                    let vs = ft.variants.as_deref().unwrap_or_default();
+                    let vs = sh.fields.variants.as_deref().unwrap_or_default();
                     let names = || {
                         vs.iter().map(|(n, ts)| if ts.is_empty() { quote(n) } else { format!("{{\"tag\": {}, ...}}", quote(n)) }).collect::<Vec<_>>().join(", ")
                     };
@@ -550,17 +732,18 @@ impl S<'_> {
                     };
                     let Some((c, ts)) = vs.iter().find(|(n, _)| n == tag) else { return expected(&format!("one of {}", names())) };
                     let empty = vec![];
+                    let inside = At::Field(&at, "values");
                     let xs = match values {
                         None | Some(J::Null) => &empty,
                         Some(J::Array(xs)) => xs,
-                        Some(other) => return Ok(Err(at_path(&sub(path, "values"), &format!("expected a list, found {}", found(other))))),
+                        Some(other) => return Ok(Err(inside.says(&format!("expected a list, found {}", found(other))))),
                     };
                     if xs.len() != ts.len() {
-                        return Ok(Err(at_path(path, &format!("{c} takes {} value(s), found {}", ts.len(), xs.len()))));
+                        return Ok(Err(at.says(&format!("{c} takes {} value(s), found {}", ts.len(), xs.len()))));
                     }
                     let mut a = Vec::with_capacity(ts.len());
                     for (i, (x, et)) in xs.iter().zip(ts).enumerate() {
-                        match self.decode(x, et, &format!("{}[{i}]", sub(path, "values")))? {
+                        match self.decode(x, et, At::Item(&inside, i))? {
                             Ok(v) => a.push(v),
                             Err(m) => return Ok(Err(m)),
                         }
@@ -571,11 +754,6 @@ impl S<'_> {
             other => return fail("runtime", format!("cannot decode a value of type {}", type_tag(other))),
         }))
     }
-}
-
-/// The path to a field: `owner.name`, or `name` at the top.
-fn sub(path: &str, field: &str) -> String {
-    if path.is_empty() { field.to_string() } else { format!("{path}.{field}") }
 }
 
 /// A type as a decoding message names it.
@@ -591,60 +769,90 @@ fn type_word(t: &Type) -> String {
     }
 }
 
-pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
-    let s = S { rt, dicts: &f.dicts };
-    let t = &f.ty;
-    let a0 = args.first().cloned().unwrap_or_default();
-    let a1 = args.get(1).cloned().unwrap_or_default();
-    match (f.trait_.as_str(), f.m.as_str()) {
-        ("Decode", "decode") => {
-            let j = match &a0 {
-                Value::Json(j) => (**j).clone(),
-                _ => serde_json::Value::Null,
-            };
-            Ok(match s.decode(&j, t, "")? {
-                Ok(v) => Value::ctor("Ok", vec![v]),
-                Err(m) => Value::ctor("Err", vec![Value::text(m)]),
-            })
+/// Comparing by the structure of a type, for a builtin that does it many times (ordered.rs):
+/// what calling the dictionary's method each time would answer, without the calls.
+#[derive(Clone, Copy)]
+pub(crate) struct Compare<'a> {
+    s: S<'a>,
+    t: &'a Type,
+}
+
+impl<'a> Compare<'a> {
+    /// By this method of a dictionary (`compare` of an Order, `eq` of an Eq), if it is a derived one.
+    pub(crate) fn by(seen: &'a Visits<'a>, method: &'a Value) -> Option<Compare<'a>> {
+        match method {
+            Value::Sd(f) if matches!((f.trait_.as_str(), f.m.as_str()), ("Order", "compare") | ("Eq", "eq")) => {
+                Some(Compare { s: S { seen, dicts: &f.dicts }, t: &f.ty })
+            }
+            _ => None,
         }
-        ("Form", "fromForm") => {
-            let fields = match &a0 {
-                Value::Json(j) => (**j).clone(),
-                _ => serde_json::Value::Null,
-            };
-            s.read_form(&fields, t)
-        }
-        ("Render", "render") => Ok(html(s.render(&a0, t)?)),
-        ("ToText", "toText") => s.to_text(&a0, t),
-        ("AttributeValue", "attributeValue") => Ok(Value::opt(s.attr_value(&a0, t)?.map(Value::text))),
-        ("Show", "show") => {
-            let mut out = String::new();
-            s.show(&a0, t, &mut out)?;
-            sized(Value::text(out))
-        }
-        ("Eq", "eq") => Ok(Value::Bool(s.eq(&a0, &a1, t)?)),
-        ("Order", "compare") => {
-            let c = s.cmp(&a0, &a1, t)?;
-            Ok(Value::ctor(
-                if c < 0 {
-                    "Less"
-                } else if c > 0 {
-                    "Greater"
-                } else {
-                    "Equal"
-                },
-                vec![],
-            ))
-        }
-        ("Hash", "hash") => Ok(Value::Int(s.hash(&a0, t)? as i64)),
-        _ => fail("runtime", format!("no structural {}.{}", f.trait_, f.m)),
+    }
+
+    /// Less than 0, 0 or more, as `a` comes before, with or after `b`.
+    pub(crate) fn order(&self, a: &Value, b: &Value) -> R<i32> {
+        self.s.cmp(a, b, self.t)
+    }
+
+    pub(crate) fn same(&self, a: &Value, b: &Value) -> R<bool> {
+        self.s.same(a, b, self.t)
+    }
+
+    /// A hash that is the same for values that are the `same`.
+    pub(crate) fn key(&self, v: &Value) -> R<u64> {
+        // The same on every machine, so that a run takes the same steps on each. A program that
+        // made many values collide would only pay for comparing them.
+        let mut h = std::hash::DefaultHasher::new();
+        self.s.key(v, self.t, &mut h)?;
+        Ok(h.finish())
     }
 }
 
-fn variant_types(ft: &FieldTypes, c: &str) -> R<Vec<Type>> {
-    match ft.variants.as_ref().and_then(|vs| vs.iter().find(|(n, _)| n == c)) {
-        Some((_, ts)) => Ok(ts.clone()),
-        None => fail("runtime", format!("no variant {c}")),
+/// What a `compare` answered: -1, 0 or 1.
+pub(crate) fn order_of(v: &Value) -> i32 {
+    if v.is_ctor("Less") {
+        -1
+    } else if v.is_ctor("Greater") {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
+    let seen = Visits::new(rt);
+    let s = S { seen: &seen, dicts: &f.dicts };
+    let t = &f.ty;
+    let a0 = args.first().unwrap_or(&Value::Unit);
+    let a1 = args.get(1).unwrap_or(&Value::Unit);
+    let json = || match a0 {
+        Value::Json(j) => &**j,
+        _ => &serde_json::Value::Null,
+    };
+    match (f.trait_.as_str(), f.m.as_str()) {
+        ("Decode", "decode") => Ok(match s.decode(json(), t, At::Top)? {
+            Ok(v) => Value::ctor("Ok", vec![v]),
+            Err(m) => Value::ctor("Err", vec![Value::text(m)]),
+        }),
+        ("Form", "fromForm") => s.read_form(json(), t),
+        ("Render", "render") => Ok(html(s.render(a0, t)?)),
+        ("ToText", "toText") => s.text_of(a0, t),
+        ("AttributeValue", "attributeValue") => Ok(Value::opt(s.attr_value(a0, t)?.map(Value::text))),
+        ("Show", "show") => {
+            let mut out = String::new();
+            s.show(a0, t, &mut out)?;
+            sized(Value::text(out))
+        }
+        ("Eq", "eq") => Ok(Value::Bool(s.same(a0, a1, t)?)),
+        ("Order", "compare") => Ok(Value::ctor(
+            match s.cmp(a0, a1, t)? {
+                ..0 => "Less",
+                0 => "Equal",
+                1.. => "Greater",
+            },
+            vec![],
+        )),
+        ("Hash", "hash") => Ok(Value::Int(s.hash(a0, t)? as i64)),
+        _ => fail("runtime", format!("no structural {}.{}", f.trait_, f.m)),
     }
 }
 

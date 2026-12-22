@@ -13,7 +13,7 @@
 //! - `Crypto.equal(a, b): Bool`: constant time for equal lengths.
 //!
 //! Each charges fuel in proportion to its work, so the answer and the fuel never depend on the
-//! machine: one step per 64 bytes hashed, and a fixed cost per signature scheme.
+//! machine: one step per 64 bytes hashed (16 for SHA-3), and a fixed cost per signature scheme.
 
 use crate::bytes::bytes_value;
 use crate::eval::{R, Runtime, fail};
@@ -37,17 +37,17 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
     Some((|| -> R<Value> {
         match name {
             "Crypto.hash" => {
-                let data = bytes_of(a.get(1))?;
-                rt.charge(shadow_crypto::hash_cost(data.len()) as usize)?;
-                match shadow_crypto::hash(text_of(a.first()), data) {
+                let (alg, data) = (text_of(a.first()), bytes_of(a.get(1))?);
+                rt.charge(shadow_crypto::hash_cost(alg, data.len()) as usize)?;
+                match shadow_crypto::hash(alg, data) {
                     Some(d) => Ok(Value::opt(Some(bytes_value(d)?))),
                     None => Ok(Value::none()),
                 }
             }
             "Crypto.hmac" => {
-                let (key, data) = (bytes_of(a.get(1))?, bytes_of(a.get(2))?);
-                rt.charge((shadow_crypto::hash_cost(key.len()) + shadow_crypto::hash_cost(data.len()) + 2) as usize)?;
-                match shadow_crypto::hmac(text_of(a.first()), key, data) {
+                let (alg, key, data) = (text_of(a.first()), bytes_of(a.get(1))?, bytes_of(a.get(2))?);
+                rt.charge((shadow_crypto::hash_cost(alg, key.len()) + shadow_crypto::hash_cost(alg, data.len()) + 2) as usize)?;
+                match shadow_crypto::hmac(alg, key, data) {
                     Some(d) => Ok(Value::opt(Some(bytes_value(d)?))),
                     None => Ok(Value::none()),
                 }
@@ -60,7 +60,7 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             "Crypto.checkKey" => {
                 let key = bytes_of(a.get(1))?;
-                rt.charge(shadow_crypto::hash_cost(key.len()) as usize)?;
+                rt.charge(key.len() / 64 + 1)?;
                 Ok(match shadow_crypto::check_key(text_of(a.first()), key) {
                     Ok(()) => Value::ctor("Ok", vec![Value::Unit]),
                     Err(why) => Value::ctor("Err", vec![Value::text(why)]),

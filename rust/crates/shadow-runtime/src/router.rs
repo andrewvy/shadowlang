@@ -9,11 +9,12 @@
 //! `{$: "route", method, pattern, handler, chain: [[kind, f]]}`, outermost step first. The
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
-use crate::eval::{Ctl, R, READ_OPS, Runtime, TIMEOUT, fail};
+use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
 use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as};
 use crate::value::*;
 use shadow_core::ast::Type;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The route key of a router's fallback in an environment's table.
 pub const FALLBACK: &str = "FALLBACK";
@@ -391,9 +392,9 @@ fn refused(rt: &Runtime, e: &Value, wait: i64) -> R<Value> {
 
 /// `Layer.timeout(ms)`: run what comes next with a deadline `ms` from now (or the deadline of a
 /// timeout around this one, if that is sooner), checked by the evaluator with its fuel. When it
-/// passes, the answer is `503 timeout`. Effects already performed are not undone (a timeout is
-/// not a transaction): when the run had changed something (an effect other than a read), the
-/// message says so and there is no `retry-after`; when it had only read, `retry-after: 1`.
+/// passes, the answer is `503 timeout` ([timed_out]). The server's own limit on a request
+/// ([REQUEST_MS](crate::eval::REQUEST_MS)) gives way to the layer's, shorter or longer: it
+/// stands still until the layer is done.
 ///
 /// A run that does not keep time (tests, `shadow run`, promote) has no deadline: the layer
 /// only runs what it wraps, so those stay a function of their inputs.
@@ -401,36 +402,45 @@ fn timeout(rt: &Runtime, ms: i64, req: Value, next: Value) -> R<Value> {
     if !rt.keeps_time() {
         return rt.apply(&next, vec![req]);
     }
-    let outer = rt.deadline();
-    let mine = std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64);
-    let ours = outer.is_none_or(|o| mine <= o);
+    let (outer, from) = (rt.deadline(), Instant::now());
+    let mine = Deadline { at: from + Duration::from_millis(ms.max(0) as u64), default: false };
+    let ours = outer.is_none_or(|o| o.default || mine.at <= o.at);
+    if ours {
+        rt.set_deadline(Some(mine));
+    }
     let before = rt.events().len();
-    rt.set_deadline(Some(if ours { mine } else { outer.unwrap_or(mine) }));
     let out = rt.apply(&next, vec![req]);
-    rt.set_deadline(outer);
+    // The deadline that passed is this layer's; an outer one answers for its own.
+    let late = ours && rt.late();
+    rt.set_deadline(outer.map(|o| if o.default { Deadline { at: o.at + from.elapsed(), ..o } } else { o }));
     match out {
-        // The deadline that passed is this layer's; an outer one answers for its own.
-        Err(Ctl::Err(e)) if e.code == TIMEOUT && ours => {
-            let changed = rt.events()[before..].iter().any(|ev| !READ_OPS.contains(&ev.op.as_str()));
-            let mut f = Fields::new();
-            f.insert("code".into(), Value::text(TIMEOUT));
-            f.insert(
-                "message".into(),
-                Value::text(format!(
-                    "this request took longer than {ms} ms and was stopped{}",
-                    if changed { " after it had already changed something, which is not undone" } else { "" }
-                )),
-            );
-            f.insert("status".into(), Value::Int(503));
-            let res = error_to_response(&Value::rec(f))?;
-            if changed {
-                return Ok(res);
-            }
-            let with = Value::Builtin(Arc::new(BuiltinVal { name: "Response.withHeader".into(), dicts: None }));
-            rt.apply(&with, vec![res, Value::text("retry-after"), Value::text("1")])
-        }
+        Err(Ctl::Err(e)) if e.code == TIMEOUT && late => timed_out(rt, ms, before),
         other => other,
     }
+}
+
+/// The answer to a request stopped after `ms`: `503 timeout`. Effects already performed are not
+/// undone (a timeout is not a transaction): when the run had changed something since its event
+/// number `since` (an effect other than a read), the message says so and there is no
+/// `retry-after`; when it had only read, `retry-after: 1`.
+pub fn timed_out(rt: &Runtime, ms: i64, since: usize) -> R<Value> {
+    let changed = rt.events()[since..].iter().any(|ev| !READ_OPS.contains(&ev.op.as_str()));
+    let mut f = Fields::new();
+    f.insert("code".into(), Value::text(TIMEOUT));
+    f.insert(
+        "message".into(),
+        Value::text(format!(
+            "this request took longer than {ms} ms and was stopped{}",
+            if changed { " after it had already changed something, which is not undone" } else { "" }
+        )),
+    );
+    f.insert("status".into(), Value::Int(503));
+    let res = error_to_response(&Value::rec(f))?;
+    if changed {
+        return Ok(res);
+    }
+    let with = Value::Builtin(Arc::new(BuiltinVal { name: "Response.withHeader".into(), dicts: None }));
+    rt.apply(&with, vec![res, Value::text("retry-after"), Value::text("1")])
 }
 
 /// The parameters and return type of a named function value.
@@ -1166,6 +1176,7 @@ fn etag(rt: &Runtime, req: Value, next: Value) -> R<Value> {
         None => {
             use sha2::Digest;
             let body = res.field("body").and_then(|b| b.as_str()).unwrap_or_default();
+            rt.work(crate::cost::hashed(body.len()))?;
             format!("\"{}\"", hex::encode(sha2::Sha256::digest(body.as_bytes())))
         }
     };

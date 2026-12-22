@@ -1196,6 +1196,15 @@ pub fn js_key_order(j: serde_json::Value) -> serde_json::Value {
 
 // ---------- size ----------
 
+/// How large a value is written out, counting a value every time it appears.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Written {
+    /// About how many bytes it takes.
+    pub bytes: usize,
+    /// How many values those hold.
+    pub values: usize,
+}
+
 /// Which limit writing a value out would pass.
 #[derive(Debug, PartialEq)]
 pub enum Excess {
@@ -1203,29 +1212,37 @@ pub enum Excess {
     Depth,
 }
 
-/// Whether writing `v` out would take more than about `limit` bytes; see [excess].
+/// Whether writing `v` out would take more than about `limit` bytes; see [written_size].
 pub fn larger_than(v: &Value, limit: usize) -> bool {
     excess(v, limit, usize::MAX).is_some()
 }
 
-/// Whether writing `v` out (as JSON, HTML or a stored row) would take more than about `limit`
-/// bytes, counting a value every time it appears, or nest more than `max_depth` values inside
-/// each other. Sharing makes a value cheap to build and huge to write, so encoders ask this
-/// first. It stops as soon as the answer is yes, and keeps its own list of what is left to look
-/// at, so a deeply nested value costs no stack.
+/// The limit that writing `v` out would pass, if any; see [written_size].
 pub fn excess(v: &Value, limit: usize, max_depth: usize) -> Option<Excess> {
+    written_size(v, limit, max_depth).err()
+}
+
+/// How large `v` is written out (as JSON, HTML or a stored row), if that is at most about `limit`
+/// bytes, counting a value every time it appears, and no more than `max_depth` values inside
+/// each other. Sharing makes a value cheap to build and huge to write, so encoders ask this
+/// first. It stops as soon as it is past a limit, and keeps its own list of what is left to look
+/// at, so a deeply nested value costs no stack.
+pub fn written_size(v: &Value, limit: usize, max_depth: usize) -> Result<Written, Excess> {
     enum Part<'a> {
         V(&'a Value),
         J(&'a serde_json::Value),
     }
     // What one value takes besides its own text: brackets, commas, quotes.
     const EACH: usize = 8;
-    let mut left = limit;
-    let mut todo = vec![(Part::V(v), 0usize)];
-    while let Some((part, depth)) = todo.pop() {
+    let (mut left, mut values) = (limit, 0);
+    let mut todo = Vec::new();
+    // Most values asked about are small, so the first one needs no list.
+    let mut next = Some((Part::V(v), 0usize));
+    while let Some((part, depth)) = next.take().or_else(|| todo.pop()) {
         if depth > max_depth {
-            return Some(Excess::Depth);
+            return Err(Excess::Depth);
         }
+        let part = if let Part::V(Value::Json(j)) = part { Part::J(j) } else { part };
         // The text of this value or of its names, and how many values are inside it.
         let (own, inside) = match part {
             Part::V(Value::Text(s)) => (s.len(), 0),
@@ -1242,10 +1259,11 @@ pub fn excess(v: &Value, limit: usize, max_depth: usize) -> Option<Excess> {
             Part::J(serde_json::Value::Object(m)) => (m.keys().map(String::len).sum(), m.len()),
             _ => (0, 0),
         };
+        values += 1;
         // Paid for before they are queued, so the list of what is left stays within the limit.
         match left.checked_sub(own.saturating_add(inside.saturating_mul(EACH))) {
             Some(l) => left = l,
-            None => return Some(Excess::Size),
+            None => return Err(Excess::Size),
         }
         let d = depth + 1;
         let value = |x| (Part::V(x), d);
@@ -1258,13 +1276,12 @@ pub fn excess(v: &Value, limit: usize, max_depth: usize) -> Option<Excess> {
             Part::V(Value::Secret(x)) => todo.push(value(x)),
             Part::V(Value::Derived(x)) => todo.push(value(&x.input)),
             Part::V(Value::Resume(r)) => todo.extend(std::iter::once(&r.v).chain(r.s.as_ref()).map(value)),
-            Part::V(Value::Json(j)) => todo.push(json(j)),
             Part::J(serde_json::Value::Array(xs)) => todo.extend(xs.iter().map(json)),
             Part::J(serde_json::Value::Object(m)) => todo.extend(m.values().map(json)),
             _ => {}
         }
     }
-    None
+    Ok(Written { bytes: limit - left, values })
 }
 
 // ---------- equality and display ----------
@@ -1275,8 +1292,10 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
     equals_within(a, b, &mut left) == Some(true)
 }
 
-/// [value_equals] for a caller that pays as it goes: each pair of values takes 1 from `left`, a
-/// Text, Bytes or Json its length / 32 more, and the answer is None once `left` is used up.
+/// [value_equals] for a caller that pays as it goes: each pair of values takes 1 from `left`, and
+/// two Texts, Bytes or names in Json that are as long as each other a 32nd of their length more.
+/// The answer is None once `left` is used up. What it takes depends on what the values hold, never
+/// on whether they share memory.
 pub fn equals_within(a: &Value, b: &Value, left: &mut usize) -> Option<bool> {
     let mut eq = Equality { left, later: Vec::new() };
     if !eq.pair(a, b, false, 0)? {
@@ -1300,11 +1319,6 @@ struct Equality<'a, 'l> {
 }
 
 impl<'a> Equality<'a, '_> {
-    fn pay(&mut self, bytes: usize) -> Option<()> {
-        *self.left = self.left.checked_sub(1 + bytes / 32)?;
-        Some(())
-    }
-
     fn all(&mut self, pairs: impl Iterator<Item = (&'a Value, &'a Value)>, json: bool, depth: u32) -> Option<bool> {
         for (a, b) in pairs {
             if !self.pair(a, b, json, depth)? {
@@ -1329,17 +1343,13 @@ impl<'a> Equality<'a, '_> {
             self.later.push((a, b, json));
             return Some(true);
         }
-        self.pay(match a {
-            V::Text(s) => s.len(),
-            V::Bytes(x) => x.len(),
-            _ => 0,
-        })?;
+        pay(self.left, 1)?;
         let d = depth + 1;
         Some(match (a, b) {
             (V::Unit, V::Unit) => true,
             (V::Bool(x), V::Bool(y)) => x == y,
             (V::Int(x), V::Int(y)) => x == y,
-            (V::Text(x), V::Text(y)) => x == y,
+            (V::Text(x), V::Text(y)) => same_bytes(x.as_bytes(), y.as_bytes(), self.left)?,
             (V::List(x), V::List(y)) => x.len() == y.len() && self.all(x.iter().zip(y.iter()), json, d)?,
             (V::Rec(x), V::Rec(y)) if json => x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), json, d)?,
             (V::Rec(x), V::Rec(y)) => {
@@ -1357,21 +1367,14 @@ impl<'a> Equality<'a, '_> {
             (V::Ctor(x), V::Ctor(y)) => x.c == y.c && x.a.len() == y.a.len() && self.all(x.a.iter().zip(y.a.iter()), json, d)?,
             (V::Fn(x), V::Fn(y)) => x.h == y.h && (!json || self.dicts(&x.dicts, &y.dicts, d)?),
             (V::Secret(x), V::Secret(y)) => self.pair(x, y, json, d)?,
-            (V::Bytes(x), V::Bytes(y)) => x == y,
+            (V::Bytes(x), V::Bytes(y)) => same_bytes(x, y, self.left)?,
             (V::Builtin(x), V::Builtin(y)) => x.name == y.name && (!json || self.dicts(&x.dicts, &y.dicts, d)?),
-            (V::Json(x), V::Json(y)) => {
-                let x = stringify(x);
-                self.pay(x.len())?;
-                x == stringify(y)
-            }
+            (V::Json(x), V::Json(y)) => json_equals_within(x, y, self.left)?,
             (V::Obj(x), V::Obj(y)) => {
                 if !json {
-                    if Arc::ptr_eq(x, y) {
-                        return Some(true);
-                    }
                     let tag = x.get("$").and_then(|t| t.as_str());
                     if tag.is_none() || tag != y.get("$").and_then(|t| t.as_str()) {
-                        return Some(false);
+                        return Some(Arc::ptr_eq(x, y));
                     }
                 }
                 x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), true, d)?
@@ -1395,6 +1398,64 @@ impl<'a> Equality<'a, '_> {
             _ => false,
         })
     }
+}
+
+fn pay(left: &mut usize, n: usize) -> Option<()> {
+    *left = left.checked_sub(n)?;
+    Some(())
+}
+
+/// Whether two runs of bytes are the same, counted as in [equals_within].
+fn same_bytes(a: &[u8], b: &[u8], left: &mut usize) -> Option<bool> {
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    pay(left, a.len() / 32)?;
+    Some(a == b)
+}
+
+/// Whether two JSON values are written the same (`stringify`), counted as in [equals_within].
+fn json_equals_within(a: &serde_json::Value, b: &serde_json::Value, left: &mut usize) -> Option<bool> {
+    use serde_json::Value as J;
+    pay(left, 1)?;
+    Some(match (a, b) {
+        (J::Null, J::Null) => true,
+        (J::Bool(x), J::Bool(y)) => x == y,
+        // 1 and 1.0 are written the same.
+        (J::Number(x), J::Number(y)) => {
+            x == y || {
+                let (mut p, mut q) = (String::new(), String::new());
+                write_number(x, &mut p);
+                write_number(y, &mut q);
+                p == q
+            }
+        }
+        (J::String(x), J::String(y)) => same_bytes(x.as_bytes(), y.as_bytes(), left)?,
+        (J::Array(x), J::Array(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for (p, q) in x.iter().zip(y) {
+                if !json_equals_within(p, q, left)? {
+                    return Some(false);
+                }
+            }
+            true
+        }
+        // The names count in the order they are written.
+        (J::Object(x), J::Object(y)) => {
+            if x.len() != y.len() {
+                return Some(false);
+            }
+            for ((k, p), (l, q)) in x.iter().zip(y) {
+                if !same_bytes(k.as_bytes(), l.as_bytes(), left)? || !json_equals_within(p, q, left)? {
+                    return Some(false);
+                }
+            }
+            true
+        }
+        _ => false,
+    })
 }
 
 /// The longest a value reads in a message: one shared in many places is written once per use.

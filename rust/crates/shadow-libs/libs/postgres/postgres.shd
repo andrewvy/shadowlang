@@ -58,8 +58,10 @@ pub fn pg.msg(tag: Text, body: Bytes): Bytes {
 pub fn pg.send(c: pg.Conn, b: Bytes): Result<Unit, Text> / {Net} { Net.send(c.socket, b) }
 
 // How far a scan of the buffer got: the whole messages before `at`, and whether `stop` chose
-// the last of them (done) or the next one is not all here yet (blocked).
-pub type pg.Scan = { at: Int, msgs: List<pg.Msg>, done: Bool, blocked: Bool }
+// the last of them (done) or the next one is not all here yet (blocked). The newest messages are
+// in `msgs` and the ones before in `full`, 64 to a list: adding a message copies a few others,
+// however long the result is.
+pub type pg.Scan = { at: Int, full: List<List<pg.Msg>>, msgs: List<pg.Msg>, done: Bool, blocked: Bool }
 
 // Scan on from `s.at`, up to 256 messages per round, until done or blocked.
 pub fn pg.scan(buf: Bytes, s: pg.Scan, stop: fn(pg.Msg) -> Bool): pg.Scan {
@@ -74,22 +76,38 @@ pub fn pg.scan(buf: Bytes, s: pg.Scan, stop: fn(pg.Msg) -> Bool): pg.Scan {
         pg.Scan { blocked: true, ..s }
       } else {
         let m = pg.Msg { tag: Option.withDefault(Bytes.get(buf, s.at), 0), body: Bytes.slice(buf, s.at + 5, end) };
-        pg.Scan { at: end, msgs: List.append(s.msgs, m), done: stop(m), blocked: false }
+        let msgs = List.append(s.msgs, m);
+        if List.length(msgs) < 64 {
+          pg.Scan { at: end, msgs: msgs, done: stop(m), ..s }
+        } else {
+          pg.Scan { at: end, full: List.append(s.full, msgs), msgs: [], done: stop(m), ..s }
+        }
       }
     }
   });
   if r.done || r.blocked { r } else { pg.scan(buf, r, stop) }
 }
 
+// The lists from `start` up to `end` as one, joined by halves so that each is copied a few times.
+pub fn pg.joined(lists: List<List<pg.Msg>>, start: Int, end: Int): List<pg.Msg> {
+  if end - start < 2 {
+    Option.withDefault(List.get(lists, start), [])
+  } else {
+    let mid = (start + end) / 2;
+    List.concat(pg.joined(lists, start, mid), pg.joined(lists, mid, end))
+  }
+}
+
 // Read messages until `stop` picks one; they come back in order, ending with that one.
 pub fn pg.readUntil(c: pg.Conn, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
-  pg.readMore(c, pg.Scan { at: 0, msgs: [], done: false, blocked: false }, stop)
+  pg.readMore(c, pg.Scan { at: 0, full: [], msgs: [], done: false, blocked: false }, stop)
 }
 
 pub fn pg.readMore(c: pg.Conn, seen: pg.Scan, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
   let s = pg.scan(c.buf, pg.Scan { blocked: false, ..seen }, stop);
   if s.done {
-    Ok(pg.Got { conn: pg.Conn { buf: Bytes.slice(c.buf, s.at, Bytes.size(c.buf)), ..c }, value: s.msgs })
+    let all = List.append(s.full, s.msgs);
+    Ok(pg.Got { conn: pg.Conn { buf: Bytes.slice(c.buf, s.at, Bytes.size(c.buf)), ..c }, value: pg.joined(all, 0, List.length(all)) })
   } else {
     let more = Net.recv(c.socket, 262144)?;
     if Bytes.size(more) == 0 {
@@ -312,15 +330,12 @@ pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Go
 }
 
 pub fn pg.rows(msgs: List<pg.Msg>): pg.Rows {
-  List.fold(msgs, pg.Rows { columns: [], rows: [], tag: "" }, fn(r, m) => {
+  let rows = List.map(List.filter(msgs, fn(m) => m.tag == 68), fn(m) => pg.dataRow(m.body));
+  List.fold(List.filter(msgs, fn(m) => m.tag != 68), pg.Rows { columns: [], rows: rows, tag: "" }, fn(r, m) => {
     if m.tag == 84 {
       pg.Rows { columns: pg.columns(m.body), ..r }
     } else {
-      if m.tag == 68 {
-        pg.Rows { rows: List.append(r.rows, pg.dataRow(m.body)), ..r }
-      } else {
-        if m.tag == 67 { pg.Rows { tag: pg.str(m.body, 0).text, ..r } } else { r }
-      }
+      if m.tag == 67 { pg.Rows { tag: pg.str(m.body, 0).text, ..r } } else { r }
     }
   })
 }

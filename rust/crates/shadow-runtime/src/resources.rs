@@ -14,7 +14,7 @@
 //! server's request, `co::run`), since driver code waits on I/O there.
 
 use crate::co::{co_await, in_coroutine};
-use crate::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, rt_error};
+use crate::eval::{Deadline, Defs, EffectHandler, Error, Runtime, RuntimeOptions, rt_error};
 use crate::value::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -140,7 +140,7 @@ impl Pool {
             RuntimeOptions { handler: self.handler.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(self.spec.fuel) },
         )
         .keeping_time();
-        rt.set_deadline(Some(Instant::now() + Duration::from_millis(self.spec.call_ms)));
+        rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(self.spec.call_ms), default: false }));
         rt.call_value(f, args)
     }
 

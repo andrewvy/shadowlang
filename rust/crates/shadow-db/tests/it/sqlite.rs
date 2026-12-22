@@ -374,6 +374,23 @@ async fn a_database_belongs_to_one_environment() {
     }
 }
 
+/// A long result is read in one pass. One too long for the driver's steps is an error, and the
+/// connection it was cut off on, where the rest of that result still arrives, isn't asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_postgres_driver_reads_long_results_and_leaves_a_connection_it_stopped_on() {
+    let Some(url) = common::postgres_url() else { return common::skipped() };
+    let db = open_database(&url, &DRIVERS, None, None).unwrap();
+    let mut c = db.connect().unwrap();
+    let got = c.inspect("SELECT g AS n, 'row ' || g AS t FROM generate_series(1, 20000) g").unwrap();
+    assert_eq!((got.len(), &got[0]["n"], &got[19_999]["t"]), (20_000, &SqlValue::Int(1), &txt("row 20000")));
+    let e = c.inspect("SELECT g AS n FROM generate_series(1, 1000000) g").unwrap_err();
+    assert!(e.contains("ran out of fuel"), "{e}");
+    let e = c.run(&Stmt::Rollback).unwrap_err();
+    assert!(e.contains("stopped in an earlier statement"), "{e}");
+    drop(c);
+    assert_eq!(db.connect().unwrap().inspect("SELECT 1 AS n").unwrap().len(), 1);
+}
+
 #[test]
 fn drivers_are_separate_crates_behind_a_versioned_interface() {
     let d = load_driver("sqlite:x.db", &DRIVERS, None, None).unwrap();

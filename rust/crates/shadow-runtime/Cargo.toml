@@ -24,6 +24,8 @@ sha1 = "0.10"
 base64.workspace = true
 url.workspace = true
 percent-encoding = "2"
+# Finding bytes in bytes in time proportional to both.
+memchr = "2"
 futures.workspace = true
 tokio = { workspace = true, features = ["net"] }
 # The Net effect: TLS done by the runtime, against the web's root certificates.

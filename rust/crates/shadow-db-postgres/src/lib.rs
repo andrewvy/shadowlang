@@ -424,11 +424,20 @@ struct Conn {
     lease: Lease,
     c: &'static Compiled,
     in_tx: bool,
+    /// The driver stopped part way through a call (out of steps or time). What the server still
+    /// sends answers that call, so nothing more can be asked here.
+    stopped: bool,
 }
 
 impl Conn {
     fn call(&mut self, f: &str, arg: Value) -> Result<Answer, String> {
-        let out = self.lease.call(&Value::fn_ref(f), vec![arg]).map_err(|e| format!("the Postgres driver stopped: {}", e.message()))?;
+        if self.stopped {
+            return Err("the Postgres driver stopped in an earlier statement of this connection".into());
+        }
+        let out = self.lease.call(&Value::fn_ref(f), vec![arg]).map_err(|e| {
+            self.stopped = true;
+            format!("the Postgres driver stopped: {}", e.message())
+        })?;
         let got = result(out)?;
         if let Some(conn) = got.field("conn") {
             self.lease.replace(conn.clone());
@@ -477,7 +486,7 @@ impl Database for Server {
     }
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String> {
         let lease = self.pool.borrow(None).map_err(|e| format!("{}: {}", self.where_, e.message()))?;
-        Ok(Box::new(Conn { lease, c: self.c, in_tx: false }))
+        Ok(Box::new(Conn { lease, c: self.c, in_tx: false, stopped: false }))
     }
     fn close(&self) -> Result<(), String> {
         self.pool.close();

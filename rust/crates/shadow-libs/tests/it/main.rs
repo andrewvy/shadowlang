@@ -6,6 +6,7 @@
 mod common;
 mod compile_bench;
 mod constants;
+mod costs;
 mod crypto_builtins;
 mod deep_values;
 mod imports;

@@ -3,13 +3,14 @@
 //! A definition is its hash, so a runtime that knows a hash's meaning may run it natively. A
 //! jet answers exactly what the definition answers (the same value, the same error, the same
 //! callback calls in the same order, so the same effects); only the time it takes and the fuel it
-//! charges differ. Fuel stays deterministic: a jet charges one step per call plus one per item it
-//! touches. A definition whose hash is not listed here runs as written, and a new std release
-//! (new hashes) runs as written until its jets are listed.
+//! charges differ. Fuel stays deterministic: a jet pays for the data it goes through as a builtin
+//! does (cost.rs), and a step for each callback call. A definition whose hash is not listed here
+//! runs as written, and a new std release (new hashes) runs as written until its jets are listed.
 //!
-//! `shadow-libs/tests/jets.rs` checks that every hash below is the std definition it names, and
+//! `shadow-libs/tests/it/jets.rs` checks that every hash below is the std definition it names, and
 //! that each jet answers as its definition does over a corpus of inputs.
 
+use crate::cost::{chars, copied, items, pairs, pieces, repeated};
 use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, repeated_size, sized};
 use crate::value::Value;
 use shadow_core::text;
@@ -124,7 +125,7 @@ fn native(name: &str) -> Jet {
             let xs = list(a, 0);
             let from = int(a, 1).max(0);
             let from = if from as u64 >= xs.len() as u64 { xs.len() } else { from as usize };
-            rt.charge(xs.len() - from)?;
+            rt.work(items(xs.len() - from))?;
             Ok(Value::list(xs[from..].to_vec()))
         },
         "std.List.filterMap" => |rt, a| {
@@ -173,61 +174,61 @@ fn native(name: &str) -> Jet {
                     return fail("limit", format!("a List grew past {MAX_LIST} items"));
                 }
             }
+            rt.work(items(out.len()))?;
             Ok(Value::list(out))
         },
         "std.List.flatten" => |rt, a| {
-            let xss = list(a, 0);
-            rt.charge(xss.len())?;
-            let mut out: Vec<Value> = Vec::new();
-            for xs in xss {
-                out.extend_from_slice(xs.as_list().unwrap_or_default());
-                if out.len() > MAX_LIST {
-                    return fail("limit", format!("a List grew past {MAX_LIST} items"));
-                }
-            }
-            Ok(Value::list(out))
+            let xss: Vec<&[Value]> = list(a, 0).iter().map(|xs| xs.as_list().unwrap_or_default()).collect();
+            let n = xss.iter().fold(0usize, |n, xs| n.saturating_add(xs.len()));
+            rt.work(items(xss.len().saturating_add(n)))?;
+            fits(n)?;
+            Ok(Value::list(xss.concat()))
         },
         "std.List.indexed" => |rt, a| {
             let xs = list(a, 0);
-            rt.charge(xs.len())?;
+            rt.work(pairs(xs.len()))?;
             Ok(Value::list(xs.iter().enumerate().map(|(i, x)| pair(Value::Int(i as i64), x.clone())).collect()))
         },
         "std.List.last" => |_, a| Ok(Value::opt(list(a, 0).last().cloned())),
         "std.List.repeat" => |rt, a| {
             let n = repeat_count(int(a, 1))?;
-            rt.charge(n)?;
+            rt.work(items(n))?;
             Ok(Value::list(vec![arg(a, 0).clone(); n]))
         },
         "std.List.take" => |rt, a| {
             let xs = list(a, 0);
             let n = int(a, 1).clamp(0, xs.len() as i64) as usize;
-            rt.charge(n)?;
+            rt.work(items(n))?;
             Ok(Value::list(xs[..n].to_vec()))
         },
         "std.List.zip" => |rt, a| {
             let (xs, ys) = (list(a, 0), list(a, 1));
-            rt.charge(xs.len().min(ys.len()))?;
+            rt.work(pairs(xs.len().min(ys.len())))?;
             Ok(Value::list(xs.iter().zip(ys.iter()).map(|(x, y)| pair(x.clone(), y.clone())).collect()))
         },
         // The Text jets cut and count characters (grapheme clusters) with `shadow_core::text`,
         // as the builtins their definitions call do.
         "std.Text.endsWith" => |rt, a| {
             let (t, s) = (text(a, 0), text(a, 1));
-            rt.charge(s.len())?;
+            rt.work(chars(t).saturating_add(chars(s)))?;
             let (n, m) = (text::count(t), text::count(s));
             if m > n {
                 return Ok(Value::Bool(false));
             }
             fits(n)?;
+            if t.is_ascii() {
+                return Ok(Value::Bool(t.ends_with(s)));
+            }
             let cs = text::chars(t);
             Ok(Value::Bool(Value::text(cs[n - m..].concat()).as_str() == Some(s)))
         },
         "std.Text.lines" => |rt, a| {
             let t = text(a, 0);
-            rt.charge(t.len())?;
-            let t = replace(t, "\r\n", "\n")?;
+            rt.work(chars(t))?;
+            let t = replace(rt, t, "\r\n", "\n")?;
             let ls = text::split(t.as_str().unwrap_or_default(), "\n");
             fits(ls.len())?;
+            rt.work(pieces(ls.len()))?;
             Ok(Value::list(ls.into_iter().map(Value::text).collect()))
         },
         "std.Text.padEnd" => |rt, a| {
@@ -248,8 +249,8 @@ fn native(name: &str) -> Jet {
         },
         "std.Text.repeat" => |rt, a| {
             let (t, n) = (text(a, 0), repeat_count(int(a, 1))?);
-            rt.charge(n)?;
             repeated_size(t, n)?;
+            rt.work(repeated(t, n))?;
             sized(Value::text(t.repeat(n)))
         },
         "std.Text.replace" => |rt, a| {
@@ -257,27 +258,27 @@ fn native(name: &str) -> Jet {
             if target.is_empty() {
                 return Ok(Value::text(t));
             }
-            rt.charge(t.len())?;
-            sized(replace(t, target, with)?)
+            sized(replace(rt, t, target, with)?)
         },
         "std.Text.truncate" => |rt, a| {
             let (t, n) = (text(a, 0), int(a, 1));
+            rt.work(chars(t).saturating_mul(2))?;
             let len = text::count(t);
             if (len as i64) <= n {
                 return Ok(Value::text(t));
             }
             fits(len)?;
             let keep = (n.max(3) - 3) as usize;
-            rt.charge(keep)?;
             sized(Value::text(format!("{}...", text::chars(t)[..keep.min(len)].concat())))
         },
         "std.Text.words" => |rt, a| {
             let t = text(a, 0);
-            rt.charge(t.len())?;
-            let t = replace(t, "\n", " ")?;
-            let t = replace(t.as_str().unwrap_or_default(), "\t", " ")?;
+            rt.work(chars(t))?;
+            let t = replace(rt, t, "\n", " ")?;
+            let t = replace(rt, t.as_str().unwrap_or_default(), "\t", " ")?;
             let ws = text::split(t.as_str().unwrap_or_default(), " ");
             fits(ws.len())?;
+            rt.work(pieces(ws.len()))?;
             Ok(Value::list(ws.into_iter().filter(|w| !w.is_empty()).map(Value::text).collect()))
         },
         other => unreachable!("no jet for {other}"),
@@ -333,21 +334,25 @@ fn repeat_count(n: i64) -> R<usize> {
 fn padding(rt: &Runtime, t: &str, width: i64, fill: &str) -> R<String> {
     let n = repeat_count(width)?;
     repeated_size(fill, n)?;
-    let repeated = sized(Value::text(fill.repeat(n)))?;
-    let cs = text::chars(repeated.as_str().unwrap_or_default());
+    rt.work(repeated(fill, n).saturating_mul(8).saturating_add(chars(t)))?;
+    let all = sized(Value::text(fill.repeat(n)))?;
+    let cs = text::chars(all.as_str().unwrap_or_default());
     if !cs.is_empty() {
         fits(cs.len())?;
     }
     let need = width.saturating_sub(text::count(t) as i64).max(0) as usize;
-    rt.charge(need)?;
     Ok(cs[..need.min(cs.len())].concat())
 }
 
 /// std.Text.replace as written: `Text.join(Text.split(t, target), with)`, with `target` not
 /// empty. The split's List must fit.
-fn replace(t: &str, target: &str, with: &str) -> R<Value> {
+fn replace(rt: &Runtime, t: &str, target: &str, with: &str) -> R<Value> {
+    rt.work(chars(t))?;
     let parts = text::split(t, target);
     fits(parts.len())?;
     joined_size(parts.iter().copied(), with)?;
-    Ok(Value::text(parts.join(with)))
+    rt.work(pieces(parts.len()))?;
+    let out = Value::text(parts.join(with));
+    rt.work(copied(out.as_str().unwrap_or_default()))?;
+    Ok(out)
 }

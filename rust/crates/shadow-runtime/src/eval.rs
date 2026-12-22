@@ -10,7 +10,8 @@
 //! Evaluation is synchronous. A server runs it on a blocking thread and its
 //! handler waits for the store or the network there.
 //!
-//! A run may also have a wall-clock deadline (`Layer.timeout`), checked with the fuel. Only a
+//! A run may also have a wall-clock deadline (a server's own for each request, or
+//! `Layer.timeout`), checked with the fuel. Only a
 //! server's runs keep time (`Runtime::keeping_time`): tests, `shadow run` and promote never
 //! set a deadline, so what they compute does not depend on how fast the machine is.
 
@@ -115,6 +116,17 @@ pub const MAX_LIST: usize = 2_000_000;
 pub const DEADLINE_STEPS: i64 = 1024;
 /// The error code of a run whose deadline passed.
 pub const TIMEOUT: &str = "timeout";
+/// How long a server lets a request run where no `Layer.timeout` says otherwise, in ms. An
+/// outbound call may wait 30 s, and proxies commonly give up on an answer after 60 s.
+pub const REQUEST_MS: i64 = 60_000;
+
+/// When a run is out of time.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    pub at: Instant,
+    /// The server's own limit on a request ([REQUEST_MS]): a `Layer.timeout` takes its place.
+    pub default: bool,
+}
 /// Effect operations that change nothing outside the run (reads, the clock, randomness, a log
 /// line): a request that performed only these can be retried or restarted safely.
 pub const READ_OPS: [&str; 16] = [
@@ -239,7 +251,7 @@ pub(crate) struct Own {
     /// own that is handled there (its state would depend on timing).
     boundary: Handlers,
     in_branch: bool,
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
     depth: u32,
     pub(crate) stop: Option<Rc<Stop>>,
     pub(crate) wait: Wait,
@@ -270,6 +282,8 @@ pub struct Runtime {
     derived: RefCell<CodeMap<usize, (Vec<Value>, Value)>>,
     /// Definitions this run has called, with their cycle's hash.
     def_cache: RefCell<CodeMap<String, Called>>,
+    /// Shapes of the named types this run has walked values by, by hash (one per arguments).
+    shapes: RefCell<CodeMap<String, Vec<Rc<Shape>>>>,
     /// Whether std definitions with a jet run natively (see jets.rs). Always, except in the
     /// tests that compare each jet with its definition.
     jets: bool,
@@ -280,8 +294,8 @@ pub struct Runtime {
     keeps_time: bool,
     /// The most memory a call may hold, when the program counts it (memory.rs).
     memory_limit: Option<usize>,
-    /// When the innermost `Layer.timeout` running now gives up, if one is.
-    deadline: Cell<Option<Instant>>,
+    /// When the innermost `Layer.timeout` running now gives up, or the server does.
+    deadline: Cell<Option<Deadline>>,
     /// The request id `Layer.requestId` gave the request running now: the prefix of its `Log` lines.
     log_prefix: RefCell<Option<String>>,
     /// The request ids this run numbered (`req-1`, ...) when it does not keep time.
@@ -357,6 +371,7 @@ impl Runtime {
             impl_cache: RefCell::new(CodeMap::default()),
             derived: RefCell::new(CodeMap::default()),
             def_cache: RefCell::new(CodeMap::default()),
+            shapes: RefCell::new(CodeMap::default()),
             jets: true,
             no_dicts: Arc::from(Vec::new()),
             next_id: Cell::new(1),
@@ -443,13 +458,41 @@ impl Runtime {
         let f = before - n;
         self.fuel.set(f);
         if f < 0 {
-            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+            return self.out_of_fuel();
         }
         self.check_memory()?;
         if before / DEADLINE_STEPS != f / DEADLINE_STEPS {
             self.between_steps()?;
         }
         Ok(())
+    }
+
+    /// Take the steps that `units` of a builtin's work are worth, beside its call's own (cost.rs).
+    #[inline]
+    pub(crate) fn work(&self, units: usize) -> R<()> {
+        if units < crate::cost::STEP {
+            return Ok(());
+        }
+        self.charge_steps((units / crate::cost::STEP) as i64)
+    }
+
+    #[cold]
+    fn out_of_fuel<T>(&self) -> R<T> {
+        self.fuel.set(-1);
+        fail("fuel", "evaluation ran out of fuel: an endless loop, or too much data for one run")
+    }
+
+    /// `a == b`: a step for every eight pairs of values it compares, and it stops with the run.
+    pub(crate) fn equal(&self, a: &Value, b: &Value) -> R<bool> {
+        const PAIRS: usize = 8;
+        let most = (self.fuel.get().max(0) as usize).saturating_mul(PAIRS).saturating_add(PAIRS - 1);
+        let mut left = most;
+        let Some(same) = equals_within(a, b, &mut left) else { return self.out_of_fuel() };
+        let steps = (most - left) / PAIRS;
+        if steps > 0 {
+            self.charge_steps(steps as i64)?;
+        }
+        Ok(same)
     }
 
     pub(crate) fn no_dicts(&self) -> Arc<[Value]> {
@@ -554,14 +597,10 @@ impl Runtime {
         self.eval(e, env, &Frame { comp: comp.clone(), dicts: dicts.clone(), owner: Some(owner.clone()) })
     }
 
-    /// Take `n` more steps of fuel (a jet's work), failing as evaluation does when it runs out.
+    /// Take `n` more steps of fuel (a jet's work) and one for the call, failing as evaluation
+    /// does when it runs out.
     pub(crate) fn charge(&self, n: usize) -> R<()> {
-        let f = self.fuel.get().saturating_sub(1 + n.min(i64::MAX as usize) as i64);
-        self.fuel.set(f);
-        if f < 0 {
-            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
-        }
-        self.check_memory()
+        self.charge_steps(n.min(i64::MAX as usize - 1) as i64 + 1)
     }
 
     /// May this run perform `effect`? Every effect, when the run grants all (a test).
@@ -574,15 +613,24 @@ impl Runtime {
     }
 
     /// The deadline in force, if any.
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self) -> Option<Deadline> {
         self.deadline.get()
     }
 
     /// Set (or clear) the deadline. Ignored by a run that does not keep time.
-    pub fn set_deadline(&self, d: Option<Instant>) {
+    pub fn set_deadline(&self, d: Option<Deadline>) {
         if self.keeps_time {
             self.deadline.set(d);
         }
+    }
+
+    /// Whether the deadline in force has passed.
+    pub fn late(&self) -> bool {
+        self.deadline.get().is_some_and(|d| Instant::now() >= d.at)
+    }
+
+    fn check_time(&self) -> R<()> {
+        if self.late() { fail(TIMEOUT, "the request ran out of time") } else { Ok(()) }
     }
 
     /// Set (or clear) the request id that prefixes `Log` lines; returns the one it replaces.
@@ -813,11 +861,7 @@ impl Runtime {
         const CONSTANTS_MAX: usize = 4096;
         let known = CONSTANTS.with(|c| c.borrow()[usize::from(self.jets)].get(h).cloned());
         if let Some((v, used)) = known {
-            let f = self.fuel.get().saturating_sub(used);
-            self.fuel.set(f);
-            if f < 0 {
-                return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
-            }
+            self.charge_steps(used)?;
             return Ok(v);
         }
         let before = self.fuel.get();
@@ -858,7 +902,7 @@ impl Runtime {
     pub(crate) fn builtin(&self, name: &str, args: Vec<Value>, dicts: &[Value]) -> R<Value> {
         // Operators (`+`, `==`, `++`, ..: every builtin name this short) are pure: straight there.
         if name.len() <= 2
-            && let Some(r) = builtins::operator(name, &args)
+            && let Some(r) = builtins::operator(self, name, &args)
         {
             return r;
         }
@@ -920,9 +964,10 @@ impl Runtime {
     }
 
     fn perform(&self, op: &str, args: Vec<Value>) -> R<Value> {
-        // A stopped branch starts no new effect; one it has started finishes (or, if it changes
-        // nothing, may be dropped while it waits: task.rs).
+        // A stopped branch, or a run out of time, starts no new effect; one it has started
+        // finishes (or, if it changes nothing, may be dropped while it waits: task.rs).
         self.check_stop()?;
+        self.check_time()?;
         let w = self.wait.replace(if changes_nothing(op) { Wait::Read } else { Wait::Write });
         let r = crate::profile::time(
             || format!("effect {op}"),
@@ -945,6 +990,12 @@ impl Runtime {
     }
 
     fn perform_now(&self, op: &str, mut args: Vec<Value>, key: Option<&str>) -> R<Value> {
+        // These don't wait: the handler hashes what it is given.
+        if op.starts_with("Secrets.")
+            && let Some(units) = crate::cost::of(op).before
+        {
+            self.work(units(&args))?;
+        }
         if op == "Log.info"
             && let Some(p) = self.log_prefix.borrow().as_deref()
             && let Some(t) = args.first().and_then(|a| a.as_str())
@@ -1859,13 +1910,14 @@ impl Runtime {
         let f = self.fuel.get() - 1;
         self.fuel.set(f);
         if f < 0 {
-            return fail("fuel", "evaluation ran out of fuel (possible infinite loop)");
+            return self.out_of_fuel();
         }
         // What the last step built is checked here, so a run stops soon after it passes its
         // limit, by no more than one step's work.
         self.check_memory()?;
-        // The one place a run stops for time, as for fuel: between steps, so an effect call in
-        // progress finishes first (it may be a write; cutting it off would not undo it).
+        // A run stops for time as it does for fuel: here, between steps, or before its next
+        // effect (`perform`), so an effect call in progress finishes first (it may be a write;
+        // cutting it off would not undo it).
         if f % DEADLINE_STEPS == 0 {
             self.between_steps()?;
         }
@@ -1894,11 +1946,7 @@ impl Runtime {
         if let Some(limit) = self.memory_limit {
             crate::memory::cap(limit);
         }
-        if let Some(d) = self.deadline.get()
-            && Instant::now() >= d
-        {
-            return fail(TIMEOUT, "the request ran out of time");
-        }
+        self.check_time()?;
         self.check_stop()?;
         crate::co::tick_maybe();
         Ok(())
@@ -2080,15 +2128,21 @@ impl Runtime {
 
     // ---------- structural Eq, Order, Show, Hash, Render and forms ----------
 
-    pub(crate) fn type_def_of(&self, h: &str) -> R<Arc<TypeDef>> {
-        if let Some(td) = builtin_typedef(h) {
-            return Ok(Arc::new(td.clone()));
+    /// The shape of the named type `h<args>`, found once per run.
+    pub(crate) fn shape_of(&self, h: &str, args: &[Type]) -> R<Rc<Shape>> {
+        if let Some(s) = self.shapes.borrow().get(h).and_then(|ss| ss.iter().find(|s| s.args == args)) {
+            return Ok(s.clone());
         }
-        let d = self.defs.get(h)?;
-        match &*d {
-            Def::Type(td) => Ok(Arc::new(td.clone())),
-            _ => fail("runtime", format!("{} is not a type", short_hash(h))),
-        }
+        let td = match builtin_typedef(h) {
+            Some(td) => td.clone(),
+            None => match &*self.defs.get(h)? {
+                Def::Type(td) => td.clone(),
+                _ => return fail("runtime", format!("{} is not a type", short_hash(h))),
+            },
+        };
+        let s = Rc::new(Shape { args: args.to_vec(), fields: field_types(&td, h, args), td });
+        self.shapes.borrow_mut().entry(h.to_string()).or_default().push(s.clone());
+        Ok(s)
     }
 
     fn structural(&self, f: &Structural, args: &[Value]) -> R<Value> {
@@ -2180,13 +2234,30 @@ pub(crate) fn unself_to(t: &Type, this: &Type) -> Type {
     }
 }
 
+/// A named type with its arguments, as the structural walks use it.
+pub(crate) struct Shape {
+    pub td: TypeDef,
+    args: Vec<Type>,
+    pub fields: FieldTypes,
+}
+
+impl Shape {
+    /// The types of what variant `c` holds.
+    pub(crate) fn variant(&self, c: &str) -> R<&[Type]> {
+        match self.fields.variants.as_ref().and_then(|vs| vs.iter().find(|(n, _)| n == c)) {
+            Some((_, ts)) => Ok(ts),
+            None => fail("runtime", format!("no variant {c}")),
+        }
+    }
+}
+
 /// Field types of a value of named type h<args>, with the type's parameters replaced by args.
 pub(crate) struct FieldTypes {
     pub record: Option<Vec<(String, Type)>>,
     pub variants: Option<Vec<(String, Vec<Type>)>>,
 }
 
-pub(crate) fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
+fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
     let this = if args.is_empty() { Type::Named { h: h.into(), args: None } } else { Type::Named { h: h.into(), args: Some(args.to_vec()) } };
     let fix = |t: &Type| subst_params(&unself_to(t, &this), args);
     FieldTypes {
@@ -2195,7 +2266,6 @@ pub(crate) fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
     }
 }
 
-/// The `t` tag of a type, as messages name it.
 /// One more level of a walk that recurses over a value, guarded as `eval` is: a coroutine's
 /// stack is a large reservation, so stop before it runs out; elsewhere the stack grows.
 pub(crate) fn deeper<T>(f: impl FnOnce() -> R<T>) -> R<T> {
@@ -2208,6 +2278,7 @@ pub(crate) fn deeper<T>(f: impl FnOnce() -> R<T>) -> R<T> {
     stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, f)
 }
 
+/// The `t` tag of a type, as messages name it.
 pub(crate) fn type_tag(t: &Type) -> String {
     serde_json::to_value(t).ok().and_then(|v| v.get("t").and_then(|x| x.as_str()).map(String::from)).unwrap_or_default()
 }
@@ -2216,7 +2287,7 @@ pub(crate) fn type_tag(t: &Type) -> String {
 /// shared in many places is written out each time, so a small value can encode to a huge one.
 pub const MAX_ENCODED: usize = 64 * 1024 * 1024;
 
-fn text_too_long<T>() -> R<T> {
+pub(crate) fn text_too_long<T>() -> R<T> {
     fail("limit", format!("a Text grew past {MAX_TEXT} characters"))
 }
 
