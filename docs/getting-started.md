@@ -1327,9 +1327,11 @@ CREATE TABLE "todos" (
 ) STRICT;
 ```
 
-`Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. A type whose constructors take no arguments, such as `type Priority = Low | High`, is kept as their names (`High`). Lists, records, other variants and `Json` are plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
+`Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. A type whose constructors take no arguments, such as `type Priority = Low | High`, is kept as their names (`High`). std's dates and numbers are what they are in JSON: a `Date` is the text `2026-11-30`, an `Instant` `2026-12-20T09:00:00.000Z`, a `Duration` its milliseconds, and a `Dec` `3.50` (a `NUMERIC` in Postgres, and text in SQLite, which has no exact decimals). An opaque type around one value is kept as that value: an `Email` with an `address` inside is just `ada@example.com`, and a `std.Set` is a list. Lists, records, other variants and `Json` are plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
 
 A query (the library `shadowlang/db`) compares and sorts by every field that isn't kept as JSON, and by those inside a record, such as `.address.city`. Code that asks it for one of the others is refused when you save it (`S0321`).
+
+A database compares what is in the column and can't ask your type's `Eq` and `Order`. For an opaque type they may say something else, as an `Email` that ignores capitals does. So a query takes one only if its own module says that they go by the value inside: `impl Column<Email> {}`, with `Column.Email` in the type's `for` list. That also lets anyone who has an `Email` read this value, as a query has to, so leave it out for a type that hides what it holds.
 
 **Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. `promote` shows both names (`table tasks (kept as todos)`).
 
@@ -2684,6 +2686,7 @@ fn total<k, r, e>(t: Table<k, r, {e}>): Int / {e} { Table.count(t) }   // any ta
 trait Describe<a> { fn describe(x: a): Text }        // trait
 impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl everyone gets
 impl Encode<Token> { fn encode(t: Token): Text { t.raw } }          // how an opaque type is written as JSON
+impl Column<Email> {}                                // a query may compare emails by the value inside them
 impl byName: Order<Planet> { ... }                   // named impl: List.sort(xs, using byName)
 impl Eq<Email> { fn eq(x: Email, y: Email): Bool { ... } }   // what == goes by, as < goes by Order
 fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
@@ -2730,7 +2733,7 @@ Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `
 
 `Int`, `Text`, `Bool`, `Unit`, `List<T>`, `Option<T>`, `Result<T, E>`, `Secret<T>`, `Ordering` (`Less`, `Equal`, `Greater`), `Request`, `Response`, `Json`, `Table<K, R>`, `Bytes`, `SocketMessage` (`TextMessage`, `BinaryMessage`), `Html<msg>`, `Attribute<msg>` (bare `Html` in a signature: any message type; elsewhere: none), `Sub<msg>`, `Never`, your own record and variant types (generic or not), and function types like `fn(Int, Int) -> Int` or `fn(Text) -> Unit / {Log}`. Any type can carry a label: `Text @Personal`, `Text @Secret`.
 
-Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, `Respond` for your own types a handler returns, and `Column` for the types of the fields that a query can compare. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
+Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, `Respond` for your own types a handler returns, and `Column` for the types of the fields that a query can compare (an opaque type gets it with `impl Column<Email> {}`). Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
 
 ### Built-in functions
 

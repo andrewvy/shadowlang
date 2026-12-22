@@ -4,7 +4,7 @@
 // parameter; names are quoted. Nothing here runs a statement the engine didn't describe.
 
 // How a column keeps its values.
-pub type pg.Kind = KInt | KText | KBool | KBytes | KJson
+pub type pg.Kind = KInt | KText | KBool | KBytes | KJson | KDec
 
 pub type pg.Op = OpEq | OpNe | OpLt | OpLe | OpGt | OpGe
 
@@ -80,6 +80,7 @@ pub fn pg.typeOf(k: pg.Kind): Text {
     KBool => "BOOLEAN",
     KBytes => "BYTEA",
     KJson => "JSONB",
+    KDec => "NUMERIC",
   }
 }
 
@@ -110,6 +111,7 @@ pub fn pg.at(p: pg.Place, k: pg.Kind): Text {
     match k {
       KInt => inside ++ "::bigint",
       KBool => inside ++ "::boolean",
+      KDec => inside ++ "::numeric",
       _ => inside,
     }
   }
@@ -275,6 +277,7 @@ pub fn pg.arrayOf(k: pg.Kind): Text {
     KBool => "BOOLEAN[]",
     KBytes => "BYTEA[]",
     KJson => "JSONB[]",
+    KDec => "NUMERIC[]",
   }
 }
 
