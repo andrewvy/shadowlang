@@ -6,6 +6,8 @@ use crate::core::{eff_param_index, is_builtin_typedef, is_eff_param, is_local_ef
 use serde_json::Value;
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// Names for hashes, at view time.
 pub trait Names {
@@ -249,7 +251,7 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
 /// An impl, as written: each method's declared return type is the annotation the resolver wrapped its body in.
 fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
     let tps = tps_of(d);
-    let p = Printer { names, comp: comp_of(h).to_string(), tps: tps.clone() };
+    let p = Printer::new(names, h, &tps);
     let Type::Fn { ret, .. } = &d.sig else { return String::new() };
     let Type::Named { h: th, args } = &**ret else { return String::new() };
     let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, &tps)).unwrap_or_default();
@@ -371,7 +373,7 @@ fn implicit_msg_param(d: &TermDef) -> Option<usize> {
 
 fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -> String {
     let tps = tps_of(d);
-    let p = Printer { names, comp: comp_of(h).to_string(), tps: tps.clone() };
+    let p = Printer::new(names, h, &tps);
     let ExprKind::Lam { params, body } = &d.body.k else { return String::new() };
     let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
     let text = p.block_body(body, &scope, 1);
@@ -402,10 +404,25 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
     )
 }
 
-/// A markup child: text, a `{hole}`, or a nested element.
+/// An Html.el or Html.fragment call as markup writes it. A fragment has no tag.
+struct Markup<'e> {
+    tag: &'e str,
+    attrs: Vec<Attr<'e>>,
+    kids: Vec<Kid<'e>>,
+}
+
+enum Attr<'e> {
+    /// `hidden`
+    Flag(&'e str),
+    /// `class="note"`
+    Text(&'e str, &'e str),
+    /// `class={c}`, or an event: `on:click={msg}`.
+    Hole(String, &'e Expr),
+}
+
 enum Kid<'e> {
-    Text(String),
-    Hole(String),
+    Text(&'e str),
+    Hole(&'e Expr),
     El(&'e Expr),
 }
 
@@ -417,7 +434,30 @@ struct Printer<'a> {
     names: &'a dyn Names,
     comp: String,
     tps: Vec<String>,
+    line: Cell<Line>,
+    /// What goes in `${...}`, by the expression and how far it is indented. Whether the text around
+    /// it can print as one is only known afterwards, and printing it again for each text around it
+    /// would take twice as long at every level.
+    parts: RefCell<HashMap<(*const Expr, usize), String>>,
 }
+
+/// Markup prints on one line where it fits. It is tried on one, and given up as soon as it is too
+/// long: printing all of it to see would take longer with every element around it.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    /// Nothing is being tried, and lines break where they need to.
+    Any,
+    /// What prints now goes on one line, with room for this many characters.
+    One(usize),
+    /// It didn't fit. What prints now is not used.
+    Full,
+}
+
+/// Markup goes on one line if that is at most this long.
+const WIDTH: usize = 100;
+
+/// The most levels that code is indented. Further in, a line would be more indent than code.
+const MAX_INDENT: usize = WIDTH / 2;
 
 fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
     match &x.k {
@@ -429,6 +469,13 @@ fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
 fn str_of(x: Option<&Expr>) -> Option<&str> {
     match x.map(|x| &x.k) {
         Some(ExprKind::Lit { v: Value::String(s), .. }) => Some(s),
+        _ => None,
+    }
+}
+
+fn list_of(x: Option<&Expr>) -> Option<&[Expr]> {
+    match x.map(|x| &x.k) {
+        Some(ExprKind::List { items }) => Some(items),
         _ => None,
     }
 }
@@ -447,9 +494,96 @@ fn is_attr_name(s: &str) -> bool {
     cs.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == ':') && cs.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))
 }
 
-impl Printer<'_> {
+/// `a` as markup writes it, if that would parse to the same attribute.
+fn attr_of(a: &Expr) -> Option<Attr<'_>> {
+    // Events: `on:click={msg}`, `on:input={f}`, `on:submit={f}`.
+    let ev = call_of(a, "Html.on")
+        .map(|x| (x, "msg"))
+        .or_else(|| call_of(a, "Html.onText").map(|x| (x, "text")))
+        .or_else(|| call_of(a, "Html.onSubmit").map(|x| (x, "form")));
+    if let Some((ev, want)) = ev {
+        let en = if want == "form" { "submit" } else { str_of(ev.first())? };
+        let kind = crate::parser::MARKUP_EVENTS.iter().find(|(k, _)| *k == en).map(|(_, v)| *v);
+        if kind != Some(want) || ev.len() != if want == "form" { 1 } else { 2 } {
+            return None;
+        }
+        return Some(Attr::Hole(format!("on:{en}"), &ev[ev.len() - 1]));
+    }
+    let c = call_of(a, "Html.attr")?;
+    let n = str_of(c.first())?;
+    if !is_attr_name(n) || n.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
+        return None;
+    }
+    let v = c.get(1)?;
+    Some(match str_of(Some(v)) {
+        _ if matches!(&v.k, ExprKind::Lit { v: Value::Bool(true), .. }) => Attr::Flag(n),
+        Some(t) => Attr::Text(n, t),
+        None => Attr::Hole(n.to_string(), v),
+    })
+}
+
+fn kid_of(k: &Expr) -> Option<Kid<'_>> {
+    if let Some(t) = call_of(k, "Html.text") {
+        return str_of(t.first()).filter(|v| !v.is_empty() && !v.contains(['\r', '\n'])).map(Kid::Text);
+    }
+    if let Some([x]) = call_of(k, "Html.of") {
+        return Some(Kid::Hole(x));
+    }
+    (call_of(k, "Html.el").is_some() || call_of(k, "Html.fragment").is_some()).then_some(Kid::El(k))
+}
+
+/// `e` as markup writes it, if that would parse to the same call. The elements inside it may
+/// still have no markup: see [`is_markup`].
+fn markup_of(e: &Expr) -> Option<Markup<'_>> {
+    let (tag, attrs, kids) = match call_of(e, "Html.el") {
+        Some(el) => (str_of(el.first()).filter(|t| is_tag(t))?, list_of(el.get(1))?, el.get(2)),
+        None => ("", &[][..], call_of(e, "Html.fragment")?.first()),
+    };
+    let attrs = attrs.iter().map(attr_of).collect::<Option<_>>()?;
+    let kids = list_of(kids)?.iter().map(kid_of).collect::<Option<Vec<_>>>()?;
+    // Two texts in a row would lex as one.
+    let texts = kids.windows(2).any(|w| matches!((&w[0], &w[1]), (Kid::Text(_), Kid::Text(_))));
+    (!texts).then_some(Markup { tag, attrs, kids })
+}
+
+/// Whether `e` and every element in it have markup.
+fn is_markup(e: &Expr) -> bool {
+    markup_of(e).is_some_and(|m| m.kids.iter().all(|k| if let Kid::El(x) = k { is_markup(x) } else { true }))
+}
+
+/// Whether a call written as a pipe prints back as one. A function that is itself a call
+/// (`x |> make()(y)`) has no pipe form.
+fn is_pipe(e: &Expr) -> bool {
+    matches!(&e.k, ExprKind::Call { f, args, pipe: true, .. } if !args.is_empty() && !matches!(f.k, ExprKind::Call { .. }))
+}
+
+impl<'a> Printer<'a> {
+    fn new(names: &'a dyn Names, h: &str, tps: &[String]) -> Printer<'a> {
+        Printer { names, comp: comp_of(h).to_string(), tps: tps.to_vec(), line: Cell::new(Line::Any), parts: RefCell::default() }
+    }
+
     fn ind(&self, n: usize) -> String {
-        "  ".repeat(n)
+        "  ".repeat(n.min(MAX_INDENT))
+    }
+
+    /// Whether there is room for `s` on the line that is being tried, if one is. `s` then takes
+    /// its place there if it is not part of something that will.
+    fn fits(&self, s: &str, place: bool) {
+        if let Line::One(room) = self.line.get() {
+            self.line.set(match room.checked_sub(js_len(s)) {
+                Some(left) if !s.contains('\n') => Line::One(if place { left } else { room }),
+                _ => Line::Full,
+            });
+        }
+    }
+
+    /// Whether a line is being tried, which is full now, as what comes next has several.
+    fn breaks_line(&self) -> bool {
+        let trying = self.line.get() != Line::Any;
+        if trying {
+            self.line.set(Line::Full);
+        }
+        trying
     }
 
     fn block_body(&self, e: &Expr, scope: &[String], depth: usize) -> String {
@@ -505,46 +639,14 @@ impl Printer<'_> {
         lines.join("\n")
     }
 
-    fn kids_of<'e>(&self, list: Option<&'e Expr>, scope: &[String], depth: usize) -> Option<Vec<Kid<'e>>> {
-        let ExprKind::List { items } = &list?.k else { return None };
-        let mut out: Vec<Kid> = vec![];
-        for k in items {
-            if let Some(t) = call_of(k, "Html.text") {
-                let v = str_of(t.first())?;
-                if v.is_empty() || v.contains(['\r', '\n']) {
-                    return None;
-                }
-                out.push(Kid::Text(v.to_string()));
-                continue;
-            }
-            if let Some(o) = call_of(k, "Html.of")
-                && o.len() == 1
-            {
-                out.push(Kid::Hole(self.expr(&o[0], scope, depth + 1)));
-                continue;
-            }
-            if call_of(k, "Html.el").is_some() || call_of(k, "Html.fragment").is_some() {
-                self.markup(k, scope, depth + 1)?;
-                out.push(Kid::El(k));
-                continue;
-            }
-            return None;
-        }
-        // Two texts in a row would lex as one.
-        if out.windows(2).any(|w| matches!((&w[0], &w[1]), (Kid::Text(_), Kid::Text(_)))) {
-            return None;
-        }
-        Some(out)
-    }
-
     /// A call written as a pipe prints back as one: `x |> f(a)`, or `x |> f` when nothing else is
-    /// passed. A function that is itself a call (`x |> make()(y)`) has no pipe form.
+    /// passed.
     fn pipe(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
-        let ExprKind::Call { f, args, using, pipe: true } = &e.k else { return None };
-        let first = args.first()?;
-        if matches!(f.k, ExprKind::Call { .. }) {
+        let ExprKind::Call { f, args, using, .. } = &e.k else { return None };
+        if !is_pipe(e) {
             return None;
         }
+        let first = &args[0];
         let left = match &first.k {
             ExprKind::Call { pipe: true, .. } => self.expr(first, scope, depth),
             _ => {
@@ -599,7 +701,7 @@ impl Printer<'_> {
                 if a.len() != 1 {
                     return None;
                 }
-                let inner = self.expr(&a[0], scope, depth);
+                let inner = self.part(&a[0], scope, depth);
                 if inner.contains(['\n', '\r']) || inner.starts_with('<') {
                     return None;
                 }
@@ -626,92 +728,109 @@ impl Printer<'_> {
         Some(out)
     }
 
+    /// What `${e}` holds, printed once.
+    fn part(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        let at = (std::ptr::from_ref(e), depth);
+        if let Some(s) = self.parts.borrow().get(&at) {
+            return s.clone();
+        }
+        let s = self.expr(e, scope, depth);
+        if self.line.get() != Line::Full {
+            self.parts.borrow_mut().insert(at, s.clone());
+        }
+        s
+    }
+
     /// Html.el and Html.fragment calls print back as the markup they came from, when
-    /// the markup would parse to exactly the same calls; otherwise as calls.
-    fn markup(&self, e: &Expr, scope: &[String], depth: usize) -> Option<String> {
-        let (mut open, close, kids);
-        if let Some(el) = call_of(e, "Html.el") {
-            let tag = str_of(el.first())?;
-            let attrs = el.get(1)?;
-            let ExprKind::List { items: attrs } = &attrs.k else { return None };
-            if !is_tag(tag) {
-                return None;
-            }
-            let mut as_: Vec<String> = vec![];
-            for a in attrs {
-                // Events: `on:click={msg}`, `on:input={f}`, `on:submit={f}`.
-                let ev = call_of(a, "Html.on")
-                    .map(|x| (x, "msg"))
-                    .or_else(|| call_of(a, "Html.onText").map(|x| (x, "text")))
-                    .or_else(|| call_of(a, "Html.onSubmit").map(|x| (x, "form")));
-                if let Some((ev, want)) = ev {
-                    let en = if want == "form" { Some("submit") } else { str_of(ev.first()) };
-                    let en = en?;
-                    let kind = crate::parser::MARKUP_EVENTS.iter().find(|(k, _)| *k == en).map(|(_, v)| *v);
-                    if kind != Some(want) || ev.len() != if want == "form" { 1 } else { 2 } {
-                        return None;
-                    }
-                    as_.push(format!("on:{en}={{{}}}", self.expr(&ev[ev.len() - 1], scope, depth + 1)));
-                    continue;
-                }
-                let c = call_of(a, "Html.attr")?;
-                let n = str_of(c.first())?;
-                if !is_attr_name(n) || n.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
-                    return None;
-                }
-                let v = c.get(1)?;
-                if matches!(&v.k, ExprKind::Lit { v: Value::Bool(true), .. }) {
-                    as_.push(n.to_string());
-                } else if let Some(s) = str_of(Some(v)) {
-                    as_.push(format!("{n}=\"{}\"", markup_escape(s).replace('"', "&quot;")));
-                } else {
-                    as_.push(format!("{n}={{{}}}", self.expr(v, scope, depth + 1)));
-                }
-            }
-            kids = self.kids_of(el.get(2), scope, depth)?;
-            open = format!("<{tag}{}", as_.iter().map(|a| format!(" {a}")).collect::<String>());
-            if kids.is_empty() {
-                return Some(format!("{open} />"));
-            }
-            open.push('>');
-            close = format!("</{tag}>");
-        } else {
-            let f = call_of(e, "Html.fragment")?;
-            kids = self.kids_of(f.first(), scope, depth)?;
-            open = "<>".into();
-            close = "</>".into();
-        }
-        let one = |k: &Kid, d: usize| -> String {
-            match k {
-                Kid::Text(t) => markup_escape(t).replace('{', "&#123;").replace('}', "&#125;"),
-                Kid::Hole(h) => format!("{{{h}}}"),
-                Kid::El(x) => self.markup(x, scope, d).unwrap_or_default(),
-            }
+    /// the markup would parse to exactly the same calls ([`is_markup`]); otherwise as calls.
+    fn markup(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        let Some(m) = markup_of(e) else { return String::new() };
+        let close = if m.kids.is_empty() && !m.tag.is_empty() { " />".into() } else { format!("</{}>", m.tag) };
+        // On one line, unless it is too long for that or something in it takes several.
+        let trying = self.line.get();
+        let room = match trying {
+            Line::Any => WIDTH.checked_sub(depth * 2),
+            Line::One(room) => WIDTH.checked_sub(depth * 2).map(|w| w.min(room)),
+            Line::Full => return String::new(),
         };
-        let inline = format!("{open}{}{close}", kids.iter().map(|k| one(k, depth)).collect::<String>());
-        if !inline.contains('\n') && js_len(&inline) + depth * 2 <= 100 {
-            return Some(inline);
+        if m.kids.is_empty() {
+            let s = self.open(&m, scope, depth) + &close;
+            self.fits(&s, false);
+            return s;
         }
+        if let Some(room) = room {
+            self.line.set(Line::One(room));
+            self.fits(&close, true);
+            let mut s = self.open(&m, scope, depth);
+            self.fits(&s, true);
+            for k in &m.kids {
+                if self.line.get() == Line::Full {
+                    break;
+                }
+                let kid = self.kid(k, scope, depth, depth);
+                self.fits(&kid, true);
+                s += &kid;
+            }
+            if self.line.get() != Line::Full {
+                self.line.set(trying);
+                return s + &close;
+            }
+        }
+        if trying != Line::Any {
+            self.line.set(Line::Full);
+            return String::new();
+        }
+        self.line.set(Line::Any);
         // One child per line, where a line break does not change the text: JSX trims
         // whitespace next to line breaks, so a text that starts or ends with a space
         // stays on the line of its neighbour.
+        let open = self.open(&m, scope, depth);
         let lead = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().next().is_some_and(js_space));
         let trail = |k: &Kid| matches!(k, Kid::Text(t) if t.chars().last().is_some_and(js_space));
+        let kids = &m.kids;
         if lead(&kids[0]) || trail(&kids[kids.len() - 1]) {
-            return Some(inline);
-        }
-        let mut groups: Vec<Vec<&Kid>> = vec![vec![&kids[0]]];
-        for i in 1..kids.len() {
-            let (a, b) = (&kids[i - 1], &kids[i]);
-            if trail(a) || lead(b) || (!matches!(a, Kid::El(_)) && !matches!(b, Kid::El(_))) {
-                groups.last_mut().unwrap().push(b);
-            } else {
-                groups.push(vec![b]);
-            }
+            return format!("{open}{}{close}", kids.iter().map(|k| self.kid(k, scope, depth, depth)).collect::<String>());
         }
         let pad = self.ind(depth + 1);
-        let lines: Vec<String> = groups.iter().map(|g| format!("{pad}{}", g.iter().map(|k| one(k, depth + 1)).collect::<String>())).collect();
-        Some(format!("{open}\n{}\n{}{close}", lines.join("\n"), self.ind(depth)))
+        let mut out = open;
+        for (i, k) in kids.iter().enumerate() {
+            let together = i > 0 && {
+                let before = &kids[i - 1];
+                trail(before) || lead(k) || (!matches!(before, Kid::El(_)) && !matches!(k, Kid::El(_)))
+            };
+            if !together {
+                out += "\n";
+                out += &pad;
+            }
+            out += &self.kid(k, scope, depth, depth + 1);
+        }
+        format!("{out}\n{}{close}", self.ind(depth))
+    }
+
+    /// The tag that opens `m`. One with nothing inside still needs its ` />`.
+    fn open(&self, m: &Markup, scope: &[String], depth: usize) -> String {
+        let mut s = format!("<{}", m.tag);
+        for a in &m.attrs {
+            s.push(' ');
+            match a {
+                Attr::Flag(n) => s += n,
+                Attr::Text(n, t) => s += &format!("{n}=\"{}\"", markup_escape(t).replace('"', "&quot;")),
+                Attr::Hole(n, x) => s += &format!("{n}={{{}}}", self.expr(x, scope, depth + 1)),
+            }
+        }
+        if !m.kids.is_empty() || m.tag.is_empty() {
+            s.push('>');
+        }
+        s
+    }
+
+    /// A child of markup at `depth`, which prints at `at` if it is an element.
+    fn kid(&self, k: &Kid, scope: &[String], depth: usize, at: usize) -> String {
+        match k {
+            Kid::Text(t) => markup_escape(t).replace('{', "&#123;").replace('}', "&#125;"),
+            Kid::Hole(x) => format!("{{{}}}", self.expr(x, scope, depth + 1)),
+            Kid::El(x) => self.markup(x, scope, at),
+        }
     }
 
     /// Raw text as written: on one line, or with each line at the indent of the closing quotes.
@@ -725,6 +844,9 @@ impl Printer<'_> {
     }
 
     fn block(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        if self.breaks_line() {
+            return String::new();
+        }
         format!("{{\n{}\n{}}}", self.block_body(e, scope, depth + 1), self.ind(depth))
     }
 
@@ -754,6 +876,15 @@ impl Printer<'_> {
     }
 
     fn expr(&self, e: &Expr, scope: &[String], depth: usize) -> String {
+        if self.line.get() == Line::Full {
+            return String::new();
+        }
+        let s = self.expr_inner(e, scope, depth);
+        self.fits(&s, false);
+        s
+    }
+
+    fn expr_inner(&self, e: &Expr, scope: &[String], depth: usize) -> String {
         // Parenthesize an operand only when precedence requires it.
         let sub = |x: &Expr, parent: u8, right: bool| {
             if let Some(t) = self.interpolation(x, scope, depth) {
@@ -761,7 +892,7 @@ impl Printer<'_> {
             }
             let s = self.expr(x, scope, depth);
             let p = match &x.k {
-                ExprKind::Call { pipe: true, .. } if self.pipe(x, scope, depth).is_some() => 0,
+                ExprKind::Call { .. } if is_pipe(x) => 0,
                 ExprKind::Call { f, .. } => match &f.k {
                     ExprKind::Builtin { name, .. } => prec(name).unwrap_or(99),
                     _ => 99,
@@ -808,10 +939,13 @@ impl Printer<'_> {
                     if name == "!" {
                         return format!("!{}", sub(&args[0], 98, false));
                     }
-                    if (name == "Html.el" || name == "Html.fragment")
-                        && let Some(m) = self.markup(e, scope, depth)
+                    if (name == "Html.el" || name == "Html.fragment") && is_markup(e) {
+                        return self.markup(e, scope, depth);
+                    }
+                    if name == "Text.of"
+                        && let ([x], None) = (args.as_slice(), using)
                     {
-                        return m;
+                        return format!("Text.of({})", self.part(x, scope, depth));
                     }
                 }
                 let mut parts = all(args, scope, depth);
@@ -853,6 +987,9 @@ impl Printer<'_> {
                 if matches!(el.k, ExprKind::If { .. }) { self.expr(el, scope, depth) } else { self.block(el, scope, depth) }
             ),
             ExprKind::Match { scrut, cases, .. } => {
+                if self.breaks_line() {
+                    return String::new();
+                }
                 let arms: Vec<String> = cases
                     .iter()
                     .map(|c| {
@@ -916,6 +1053,9 @@ impl Printer<'_> {
                 format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
             }
             ExprKind::Handle { eff, args, state, body, ops, ret } => {
+                if self.breaks_line() {
+                    return String::new();
+                }
                 let st: Vec<String> = state.iter().map(|s| if s.n.is_empty() { "s".to_string() } else { s.n.clone() }).collect();
                 let targs = match args {
                     Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(|t| print_type(t, self.names, None, &self.tps)).collect::<Vec<_>>().join(", ")),

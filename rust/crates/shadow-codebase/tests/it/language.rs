@@ -455,3 +455,21 @@ async fn reading_inside_a_secret_with_your_own_function_is_declassifying() {
     // Picking a field of sealed JSON runs no program code, so it needs nothing.
     assert_eq!(edit(&mut cb, "fn pick(s: Secret<Text>): Bool { Secret.equals(Secret.pick(s, \"token\"), \"t\") }").await, Ok(false));
 }
+
+/// Printing one of these once took two or three times as long with every level.
+#[tokio::test]
+async fn code_inside_code_of_its_kind_prints_in_time() {
+    let mut cb = codebase().await;
+    let inside = |open: &str, middle: &str, close: &str| format!("{}{middle}{}", open.repeat(28), close.repeat(28));
+    let shapes = [
+        ("elements", "Html", inside("<div>", "hi", "</div>")),
+        ("holes", "Html", inside("<p><b>{", "<i>hi</i>", "}</b></p>")),
+        ("texts", "Text", inside("\"${match x { 1 => ", "\"a\"", ", _ => \"b\" }}\"")),
+        ("sums", "Int", inside("(", "x", " |> keep()) + 1")),
+    ];
+    assert_eq!(edit(&mut cb, "fn keep(x: Int): Int { x }").await, Ok(false));
+    for (name, ty, code) in &shapes {
+        assert_eq!(edit(&mut cb, &format!("fn {name}(x: Int): {ty} {{ {code} }}")).await, Ok(false), "{name}");
+    }
+    round_trips(&mut cb, &shapes.map(|(name, ..)| name)).await;
+}
