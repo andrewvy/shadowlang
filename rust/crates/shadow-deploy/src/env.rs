@@ -1021,7 +1021,7 @@ impl Environments {
             // Every step is a named function, so the evidence can name it and its hash is its own.
             let mut problems = vec![];
             let mut named = |role: &str, v: &RtValue| -> Option<String> {
-                match v {
+                match v.bare() {
                     RtValue::Fn(f) if f.dicts.is_none() => Some(f.h.clone()),
                     RtValue::Fn(_) => {
                         problems.push(format!("{key} in {name}: its {role} has trait bounds; a router's functions must be concrete"));
@@ -1051,7 +1051,7 @@ impl Environments {
                         let mut shown = vec![];
                         let mut uses = vec![];
                         for a in &args {
-                            match a {
+                            match a.bare() {
                                 RtValue::Fn(_) | RtValue::Clo(_) => {
                                     let h = named(&format!("{b}'s function"), a).unwrap_or_default();
                                     exprs.push(ref_to(&h));

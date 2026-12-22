@@ -300,7 +300,7 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
             return Ok(Type::Fn {
                 params: ps.iter().map(|p| resolve_type(p, ctx, self_ty, params)).collect::<RResult<_>>()?,
                 ret: Box::new(resolve_type(ret, ctx, self_ty, params)?),
-                eff: resolve_effects(effects, params, *pos, Some(st), Some(ctx))?,
+                eff: resolve_effects(effects, params, *pos, Some(st), None, Some(ctx))?,
             });
         }
         SType::Name { name, args, pos, .. } => (name.as_str(), args, *pos),
@@ -429,6 +429,9 @@ pub fn resolve_type(st: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[St
     ))
 }
 
+/// Why an effect set may not hold `Fail<Int>` and `Fail<Text>` (S0333).
+pub(crate) const ONE_TYPE_EACH: &str = "an effect set names each effect once, so that a handler knows the type of what it is given";
+
 /// Type arguments for a local effect, checked against its arity.
 fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &[String], pos: Pos, optional: bool) -> RResult<Option<Vec<Type>>> {
     let n = effect_def_of(ctx, h).and_then(|t| t.params).map_or(0, |p| p.len());
@@ -450,9 +453,12 @@ fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &
 }
 
 /// Effect names as written: granted effects stay names, lowercase names are effect
-/// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms.
-fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&SType>, ctx: Option<&dyn NameCtx>) -> RResult<Vec<String>> {
+/// parameters, and local effects (`Fail<Text>`) become "#<hash>[args]" atoms. `set` is where
+/// the set is written, when it is a definition's own.
+fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&SType>, set: Option<Span>, ctx: Option<&dyn NameCtx>) -> RResult<Vec<String>> {
     let mut out = Vec::new();
+    // The local effects so far: their type's hash, their atom, and how they are written.
+    let mut local: Vec<(String, String, &str)> = Vec::new();
     for e in effects {
         if let Some((base, arg)) = indexed(e)
             && is_effect_name(base)
@@ -478,7 +484,20 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
                 ));
             };
             let a = effect_args(c, &h, name, args, params, pos, false)?;
-            out.push(local_eff(&h, a.as_deref()));
+            let atom = local_eff(&h, a.as_deref());
+            if let Some((_, _, first)) = local.iter().find(|(o, was, _)| *o == h && *was != atom) {
+                return Err(rerr(
+                    format!("`{first}` and `{e}` in one effect set"),
+                    pos,
+                    DiagParts { span: set.or(at.map(st_span)), ..Default::default() }
+                        .id("S0333")
+                        .label(format!("this names `{name}` twice"))
+                        .note(ONE_TYPE_EACH)
+                        .help(vec![Help::msg("use one type for both, such as a variant with a constructor for each")]),
+                ));
+            }
+            local.push((h, atom.clone(), e));
+            out.push(atom);
             continue;
         }
         if starts_lower(e) {
@@ -1104,7 +1123,7 @@ pub fn resolve_term_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<(TermDef, bool)
             let scope: Vec<String> = sparams.iter().map(|p| p.name.clone()).collect();
             let body = r.expr(body, &scope)?;
             let ret = resolve_type(&ret_t, ctx, None, &tnames)?;
-            let eff = resolve_effects(effects, &tnames, *pos, None, Some(ctx))?;
+            let eff = resolve_effects(effects, &tnames, *pos, None, *eff_span, Some(ctx))?;
             // Labels written in the signature. The checker adds what it finds (flows, sinks).
             let pl: Vec<Option<Label>> = ptypes.iter().map(written_label).collect();
             let rl = written_label(&ret_t);

@@ -250,7 +250,7 @@ const MAX_RATE: i64 = 1_000_000;
 /// A layer that takes no settings (`Layer.etag`) is the builtin itself: its arguments are None,
 /// and it is written back as a reference, not a call.
 pub fn builtin_layer(v: &Value) -> Option<(&'static str, Option<Vec<Value>>)> {
-    let Value::Builtin(b) = v else { return None };
+    let Value::Builtin(b) = v.bare() else { return None };
     match &*b.name {
         "Layer.requestId" if b.dicts.is_none() => return Some(("Layer.requestId", None)),
         "Layer.etag" if b.dicts.is_none() => return Some(("Layer.etag", None)),
@@ -445,7 +445,7 @@ pub fn timed_out(rt: &Runtime, ms: i64, since: usize) -> R<Value> {
 
 /// The parameters and return type of a named function value.
 fn sig_of(rt: &Runtime, f: &Value) -> R<(Vec<Type>, Type)> {
-    let Value::Fn(fv) = f else { return fail("runtime", "a route's handler, guard or layer must be a named function") };
+    let Value::Fn(fv) = f.bare() else { return fail("runtime", "a route's handler, guard or layer must be a named function") };
     let d = rt.defs().get(&fv.h)?;
     match d.as_term().map(|t| &t.sig) {
         Some(Type::Fn { params, ret, .. }) => Ok((params.clone(), (**ret).clone())),

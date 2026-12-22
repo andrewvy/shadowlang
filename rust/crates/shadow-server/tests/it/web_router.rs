@@ -167,6 +167,37 @@ async fn the_tutorials_notes_router_answers_as_the_guide_says() {
     assert_eq!((s, v), (405, err("method_not_allowed", "/notes does not take PUT; it takes GET, HEAD, POST, OPTIONS")));
 }
 
+const MOUNTED: &str = r#"
+fn mnt.hello(req: Request): Text { "hello from " ++ Request.path(req) }
+fn mnt.stamped<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {e} { Response.withHeader(next(req), "x-stamp", "mounted") }
+
+fn mnt.mount<e>(
+  path: Text,
+  page: fn(Request) -> Text / {e},
+  layers: List<fn(Request, fn(Request) -> Response / {e}) -> Response / {e}>,
+): Router / {e} {
+  let at = match catch(fn() => if Text.startsWith(path, "/") { path } else { Fail.fail("no slash") }) { Ok(p) => p, Err(_) => "/" ++ path };
+  List.fold(layers, Router.routes([Route.get(at, page)]), fn(r, l) => Router.layer(r, l))
+}
+fn mnt.router(): Router { mnt.mount("hi", mnt.hello, [mnt.stamped, Layer.requireHeader("X-Page", "1")]) }
+"#;
+
+/// A helper that handles an effect of its own may build the routes: the functions it is given
+/// are still the named ones that the evidence shows and that serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_with_a_handler_of_its_own_can_build_the_routes() {
+    let (srv, _dir) = web::serve_app(MOUNTED, &[("ROUTER", "mnt.router")], web::local()).await;
+    let c = reqwest::Client::new();
+    let url = format!("http://{}/hi", srv.addr);
+    assert_eq!(parts(c.get(&url).header("x-page", "1").send().await.unwrap()).await, (200, "mounted".into(), json!("hello from /hi")));
+    assert_eq!(parts(c.get(&url).send().await.unwrap()).await, (403, String::new(), err("forbidden", "this request needs the header x-page: 1")));
+    srv.stop().await;
+    let (mut envs, h, _dir) = env_with(MOUNTED, &[("ROUTER", "mnt.router")], &[]).await;
+    let p = envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let route = p.evidence.routed.as_ref().unwrap().iter().find(|r| r.route == "GET /hi").unwrap();
+    assert_eq!(route.chain, ["layer Layer.requireHeader(\"x-page\", \"1\")", "layer mnt.stamped"]);
+}
+
 const LIMITED: &str = r#"
 fn lim.key(req: Request): Text { "ip:" ++ Request.clientIp(req) }
 fn lim.hello(_req: Request): Text { "hi" }

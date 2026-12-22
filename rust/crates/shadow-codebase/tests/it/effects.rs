@@ -97,3 +97,101 @@ fn both(): Unit / {Db} { runAll(collect(fn() => { Put.put(lift(fn() => Db.put("k
     let e = refused(&mut cb, "fn hidden(): Unit { let f: fn() -> Unit = fn() => Put.put(1); f() }").await;
     assert!(e.contains("a function that performs `Put<Int>` is used where `fn() -> Unit` is expected"), "{e}");
 }
+
+#[tokio::test]
+async fn an_effect_has_one_type_in_a_set() {
+    let mut cb = codebase().await;
+    edit(
+        &mut cb,
+        "effect Ask<a> { fn ask(): a }
+fn number(): Int / {Ask<Int>} { Ask.ask() }
+fn text(): Text / {Ask<Text>} { Ask.ask() }
+fn fails(x: Text): Unit / {Fail<Text>} { Fail.fail(x) }
+fn catchInt<e>(f: fn() -> Unit / {Fail<Int>, e}): Result<Unit, Int> / {e} { catch(f) }",
+    )
+    .await
+    .unwrap();
+    for (src, first, second, label) in [
+        // Written together.
+        ("fn go(x: Int): Unit / {Fail<Int>, Fail<Text>} { Fail.fail(x) }", "Fail<Int>", "Fail<Text>", "this names `Fail` twice"),
+        ("fn go(f: fn() -> Unit / {Fail<Int>, Fail<Text>}): Int { 1 }", "Fail<Int>", "Fail<Text>", "this names `Fail` twice"),
+        // Performed by one body, in the order they are written.
+        ("fn go(b: Bool): Unit / {Fail<Text>} { if b { Fail.fail(\"a\") } else { Fail.fail(1) } }", "Fail<Text>", "Fail<Int>", "this performs `Fail<Int>`"),
+        ("fn go(): Text / {Ask<Text>} { let n = number(); let t = text(); \"${n} ${t}\" }", "Ask<Int>", "Ask<Text>", "this performs `Ask<Text>`"),
+        // Also when a handler around both would take them.
+        (
+            "fn go(b: Bool): Bool { match catch(fn() => if b { Fail.fail(\"a\") } else { Fail.fail(1) }) { Ok(_) => true, Err(_) => false } }",
+            "Fail<Text>",
+            "Fail<Int>",
+            "this performs `Fail<Int>`",
+        ),
+        // Brought together by a function and the one that it is given.
+        (
+            "fn go(): Result<Unit, Text> { match catch(fn() => catchInt(fn() => fails(\"hi\"))) { Ok(_) => Ok(()), Err(t) => Err(t) } }",
+            "Fail<Int>",
+            "Fail<Text>",
+            "`catchInt` is given both here",
+        ),
+    ] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains("\"S0333\"") && e.contains(&format!("`{first}` and `{second}` in one effect set")) && e.contains(label), "{src}\n{e}");
+    }
+    for src in [
+        // The same type twice, some of it found only here.
+        "fn one(b: Bool): Unit / {Fail<List<Int>>} { if b { Fail.fail([]) } else { Fail.fail([1]) } }",
+        // One handled before the other joins it.
+        "fn two(): Unit / {Fail<Text>} { match catch(fn() => Fail.fail(1)) { Ok(_) => fails(\"a\"), Err(n) => Fail.fail(\"bad number ${n}\") } }",
+        "fn three(): Result<Unit, Int> / {Fail<Text>} { let r = catchInt(fn() => Fail.fail(1)); fails(\"a\"); r }",
+        // A handler inside, for a function that may fail with anything.
+        "fn four<e>(f: fn() -> Int / {e}): Int / {e} { match catch(fn() => { let n = f(); if n < 0 { Fail.fail(n) } else { n } }) { Ok(n) => n, Err(n) => 0 - n } }",
+    ] {
+        edit(&mut cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_handler_needs_something_to_handle() {
+    let mut cb = codebase().await;
+    let e = refused(&mut cb, "fn safe<e>(f: fn() -> Unit / {e}): Result<Unit, Text> / {e} { catch(f) }").await;
+    assert!(e.contains("\"S0334\"") && e.contains("this `catch` can never catch anything"), "{e}");
+    assert!(e.contains("name it in the type of the function that performs it, as in `f: fn() -> Unit / {Fail<Text>, e}`"), "{e}");
+    edit(&mut cb, "fn safe<e>(f: fn() -> Unit / {Fail<Text>, e}): Result<Unit, Text> / {e} { catch(f) }").await.unwrap();
+
+    let logged = |eff: &str| {
+        format!(
+            "effect Note {{ fn note(s: Text): Unit }}
+fn quiet<e>(f: fn() -> Int / {{{eff}}}): Int / {{e}} {{ handle f() with Note {{ note(_) => resume(()) }} }}"
+        )
+    };
+    let e = refused(&mut cb, &logged("e")).await;
+    assert!(e.contains("\"S0334\"") && e.contains("this handler of `Note` can never run") && e.contains("as in `f: fn() -> Unit / {Note, e}`"), "{e}");
+    edit(&mut cb, &logged("Note, e")).await.unwrap();
+    // A handler whose body performs nothing at all is only unused.
+    edit(&mut cb, "fn none(): Int { handle 1 with Note { note(_) => resume(()) } }").await.unwrap();
+}
+
+#[tokio::test]
+async fn handlers_stay_apart_from_functions_only_where_they_can() {
+    let mut cb = codebase().await;
+    edit(&mut cb, "effect Ask<a> { fn ask(): a }\ntype Hook<f> = { name: Text, run: f }").await.unwrap();
+    // `f` may fail too, and this must not catch it.
+    let own = "match catch(fn() => { let n = f(); if n > 1 { Fail.fail(\"big\") } else { n } }) { Ok(n) => n, Err(_) => 0 }";
+    for (params, eff, shown) in [
+        ("page: Html<fn() -> Unit / {e}>, f: fn() -> Int / {e}", "e", "Html<fn() -> Unit / {e}>"),
+        ("f: fn() -> Int / {e}", "Ask<fn() -> Unit / {e}>, e", "Ask<fn() -> Unit / {e}>"),
+    ] {
+        let e = refused(&mut cb, &format!("fn run<e>({params}): Int / {{{eff}}} {{ {own} }}")).await;
+        assert!(e.contains("\"S0335\"") && e.contains(&format!("a function inside `{shown}` can't be kept apart from the handlers of `run`")), "{e}");
+        assert!(e.contains("`run` handles `Fail` itself"), "{e}");
+        // Without a handler of its own there is nothing to keep apart.
+        edit(&mut cb, &format!("fn run<e>({params}): Int / {{{eff}}} {{ f() }}")).await.unwrap();
+    }
+    for params in [
+        "page: Html<Int>, f: fn() -> Int / {e}",
+        "page: Html<fn() -> Unit / {Db}>, f: fn() -> Int / {e}",
+        "hooks: List<Hook<fn() -> Int / {e}>>, other: Option<fn() -> Unit / {e}>, f: fn() -> Int / {e}",
+        "page: Html<fn() -> Unit / {Fail<Text>}>, f: fn() -> Int / {Fail<Text>, e}",
+    ] {
+        edit(&mut cb, &format!("fn run<e>({params}): Int / {{e}} {{ {own} }}")).await.unwrap_or_else(|e| panic!("{params}\n{e}"));
+    }
+}
