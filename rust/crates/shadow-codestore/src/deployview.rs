@@ -6,7 +6,8 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}], behind: {count, changes: [{author, intent, time}]}}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when none within reach did); `behind` is what `main` has that the environment doesn't: how many changes, and the newest few (null when `main` never was what it serves); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
+//! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}`; `evidence` of an open one of any kind, `outcome` of a closed one, as in the list |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
@@ -26,6 +27,7 @@ use shadow_core::nested;
 use shadow_deploy::Trust;
 use shadow_deploy::compare::History;
 use shadow_deploy::env::Environments;
+use shadow_deploy::lineage::{self, Line, Stand, Step};
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
 use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::util::iso;
@@ -48,8 +50,13 @@ const MAX_LOG: usize = 200;
 const NEXT_RUNS: usize = 3;
 /// How many patches, over all branches, are read to order the versions environments served.
 const MAX_ORDER_PATCHES: usize = 300;
-/// Changes named, of those `main` has and an environment doesn't.
-const MAX_BEHIND: usize = 5;
+/// Changes of a branch sent at once: when nobody says how many, and at most.
+const LINE_ROOM: usize = 50;
+const MAX_LINE_ROOM: usize = 200;
+/// Changes named, of those an environment has and the branch doesn't.
+const MAX_AHEAD: usize = 5;
+/// Other branches listed, the ones that changed last.
+const MAX_BRANCHES: usize = 50;
 
 fn err(code: &str, m: impl Into<String>) -> Fail {
     Box::new(ShadowError::simple(code, m))
@@ -78,6 +85,7 @@ pub(crate) async fn handle(
     }
     let v = match p {
         "/v1/deploy/envs" => env_views(store, tok, only.as_deref()).await?,
+        "/v1/deploy/line" => line_view(store, tok, query).await?,
         "/v1/deploy/requests" => requests(store, tok, only.as_deref(), query.get("state").map(String::as_str) == Some("closed")).await?,
         "/v1/deploy/review" => {
             let id = query.get("id").cloned().unwrap_or_default();
@@ -152,29 +160,25 @@ fn approvers(a: Option<&Vec<Approval>>) -> Vec<String> {
 
 // ---------- environments ----------
 
-async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
-    let names: Vec<String> = store
-        .list("refs/env/")
-        .await
-        .map_err(store_fail)?
-        .into_iter()
-        .map(|k| k["refs/env/".len()..].to_string())
-        .filter(|e| sees(tok, e) && only.is_none_or(|o| o == e))
-        .take(MAX_ENVS)
-        .collect();
-    let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
-    let s: Arc<dyn ObjectStore> = store.clone();
-    let mut cb = Codebase::new(s);
-    let mut out = vec![];
+/// The environments a token sees, with their records.
+async fn env_records(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Vec<(String, EnvRecord)>> {
     let mut recs = vec![];
-    for env in names {
+    let names = store.list("refs/env/").await.map_err(store_fail)?.into_iter().map(|k| k["refs/env/".len()..].to_string());
+    for env in names.filter(|e| sees(tok, e) && only.is_none_or(|o| o == e)).take(MAX_ENVS) {
         if let Some(rec) = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await? {
             recs.push((env, rec));
         }
     }
+    Ok(recs)
+}
+
+async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
+    let recs = env_records(store, tok, only).await?;
+    let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let mut cb = Codebase::new(s);
+    let mut out = vec![];
     let made = made_by(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
-    let main = cb.get_branch("main").await.ok().flatten().map(|(ptr, _)| ptr.ns);
-    let mut past = History::default();
     for (env, rec) in recs {
         // Handler names: a --route table names them; a router's come from the evidence.
         let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -214,19 +218,111 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "history": history,
             "rolledBack": rec.rolled_back.iter().rev().collect::<Vec<_>>(),
             "versions": in_order(&rec, &made),
-            "behind": behind(&cb, &mut past, rec.ns.as_deref(), main.as_deref()).await,
         }));
     }
     Ok(json!({ "envs": out }))
 }
 
-/// What `main` has that an environment doesn't: how many changes, and the newest few. Null when it
-/// serves nothing, or a version `main` never was within reach: there is nothing to count from.
-async fn behind(cb: &Codebase, past: &mut History, ns: Option<&str>, main: Option<&str>) -> Value {
-    let (Some(ns), Some(main)) = (ns, main) else { return Value::Null };
-    let Some(since) = past.between(cb, Some(ns), main).await else { return Value::Null };
-    let newest = since.iter().rev().take(MAX_BEHIND);
-    json!({ "count": since.len(), "changes": newest.map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect::<Vec<_>>() })
+fn change_view((id, p): &Step) -> Value {
+    json!({ "id": id, "base": p.base, "ns": p.result, "author": p.author, "intent": p.intent, "time": p.time })
+}
+
+/// Where something stands beside a branch's changes: on which branch, up to which change it has
+/// everything, how many it lacks and how many it has of its own.
+fn stand_view(line: &Line, s: &Stand) -> Map<String, Value> {
+    let v = json!({ "branch": s.branch, "at": s.at.map(|i| &line.steps[i].0), "behind": s.behind, "ahead": s.ahead.as_ref().map(Vec::len) });
+    let Value::Object(m) = v else { unreachable!("an object") };
+    m
+}
+
+/// A branch's changes, and where the environments stand on them (the table above has the parts).
+async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap<String, String>) -> R<Value> {
+    let asked = |k: &str| query.get(k).filter(|v| !v.is_empty());
+    let name = asked("branch").map_or("main", String::as_str);
+    let room = asked("room").and_then(|r| r.parse().ok()).unwrap_or(LINE_ROOM).clamp(1, MAX_LINE_ROOM);
+    let envs = env_records(store, tok, None).await?;
+    let s: Arc<dyn ObjectStore> = store.clone();
+    let cb = Codebase::new(s);
+    let mut past = History::default();
+    if let Some(id) = asked("before") {
+        if !shadow_core::hash::is_hash(id) {
+            return Err(err("usage", "before takes the id of a change"));
+        }
+        let from = cb.get_patch(id).await?.parent;
+        let mut line = Line::new(name, from);
+        line.read(&cb, &mut past, room).await;
+        let place = |ns: &Option<String>| line.steps.iter().find(|(_, p)| Some(&p.result) == ns.as_ref());
+        let seen: Vec<Value> =
+            envs.iter().filter_map(|(env, rec)| place(&rec.ns).map(|(id, _)| json!({ "env": env, "ns": rec.ns, "branch": name, "at": id }))).collect();
+        return Ok(json!({ "branch": name, "changes": line.steps.iter().map(change_view).collect::<Vec<_>>(), "more": line.more(), "envs": seen }));
+    }
+    let mut line = Line::new(name, cb.get_branch(name).await?.and_then(|(ptr, _)| ptr.head));
+    line.read(&cb, &mut past, room).await;
+    let one = asked("env").and_then(|e| envs.iter().find(|(env, _)| env == e)).map(|(_, rec)| rec);
+    let ran: HashSet<&String> = envs.iter().filter_map(|(_, rec)| rec.ns.as_ref()).chain(one.into_iter().flat_map(versions)).collect();
+    let ran: Vec<String> = ran.into_iter().filter(|ns| !ns.is_empty()).cloned().collect();
+    let stands = lineage::stands(&cb, &mut past, &mut line, &ran).await?;
+    let stand = |ns: &Value| {
+        let s = ns.as_str().and_then(|ns| stands.get(ns)).cloned().unwrap_or_default();
+        let mut v = stand_view(&line, &s);
+        v.insert("ns".into(), ns.clone());
+        v.insert("changes".into(), s.ahead.iter().flatten().take(MAX_AHEAD).map(change_view).collect());
+        v
+    };
+    let on: Vec<Value> = envs
+        .iter()
+        .map(|(env, rec)| {
+            let mut v = stand(&json!(rec.ns));
+            v.insert("env".into(), json!(env));
+            Value::Object(v)
+        })
+        .collect();
+    let mut shown: Vec<usize> = (0..line.steps.len().min(room)).chain(stands.values().filter_map(|s| s.at)).collect();
+    shown.sort_unstable();
+    shown.dedup();
+    let changes: Vec<Value> = shown
+        .iter()
+        .enumerate()
+        .map(|(i, at)| {
+            let mut v = change_view(&line.steps[*at]);
+            v["skipped"] = json!(at - if i == 0 { 0 } else { shown[i - 1] + 1 });
+            v
+        })
+        .collect();
+    let more = line.more() || shown.last().is_some_and(|l| l + 1 < line.steps.len());
+    let mut out = json!({ "branch": name, "changes": changes, "more": more, "envs": on });
+    if let Some(rec) = one {
+        let made = made_by(&cb, versions(rec).cloned().collect()).await;
+        out["versions"] = in_order(rec, &made).iter().map(|v| Value::Object(stand(&v["ns"]))).collect();
+    }
+    if asked("branches").is_some() {
+        out["branches"] = other_branches(&cb, &mut past, &mut line).await?;
+    }
+    Ok(out)
+}
+
+/// The branches besides the one shown, the one that changed last first, with where each stands.
+async fn other_branches(cb: &Codebase, past: &mut History, line: &mut Line) -> R<Value> {
+    let mut heads = vec![];
+    for b in lineage::branches(cb).await?.into_iter().filter(|(b, _)| *b != line.branch) {
+        let made = match &b.1.head {
+            Some(h) => past.patch(cb, h).await,
+            None => None,
+        };
+        heads.push((made, b));
+    }
+    heads.sort_by(|a, b| b.0.as_ref().map(|p| &p.time).cmp(&a.0.as_ref().map(|p| &p.time)));
+    heads.truncate(MAX_BRANCHES);
+    let some: Vec<lineage::Branch> = heads.iter().map(|(_, b)| b.clone()).collect();
+    let stands = lineage::branches_stand(cb, past, line, &some).await;
+    let rows = heads.iter().zip(&stands).map(|((made, (b, ptr)), s)| {
+        let mut v = stand_view(line, s);
+        v.insert("name".into(), json!(b));
+        v.insert("ns".into(), json!(ptr.ns));
+        v.insert("change".into(), json!(made.as_ref().map(|p| json!({ "author": p.author, "intent": p.intent, "time": p.time }))));
+        Value::Object(v)
+    });
+    Ok(rows.collect())
 }
 
 /// How many versions of a branch are read back to find a merge.

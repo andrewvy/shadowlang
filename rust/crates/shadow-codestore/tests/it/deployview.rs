@@ -109,7 +109,7 @@ async fn project() -> (Served, PathBuf, FakePasskey, Environments, String, Strin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pages_read_environments_requests_reviews_and_the_trust_log() {
-    let (svc, dir, _pk, _envs, ns2, id) = project().await;
+    let (svc, dir, _pk, mut envs_, ns2, id) = project().await;
     let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
 
     // Environments: version, routes with handlers and effects, history, strictness.
@@ -127,9 +127,8 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(bye["effects"], json!(["Log"]));
     assert_eq!(dev["history"].as_array().unwrap().len(), 1, "{dev}");
     assert_eq!(dev["history"][0]["routes"], json!(1));
-    assert_eq!(dev["behind"], json!({ "count": 0, "changes": [] }), "dev serves what main has");
+    assert_eq!(dev["versions"][0]["change"]["intent"], json!("Say goodbye too"));
     let prod = &envs[1];
-    assert_eq!((&prod["behind"]["count"], &prod["behind"]["changes"][0]["intent"]), (&json!(1), &json!("Say goodbye too")), "{prod}");
     assert_eq!(prod["strict"], json!(true));
     assert_eq!(prod["rule"]["min"], json!(1));
     assert_eq!(prod["approvedBy"], json!(["human:morgan"]));
@@ -187,6 +186,53 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(t["log"][1]["signedBy"], json!(["human:morgan"]));
     assert_eq!(t["log"][2]["op"], json!("root"));
 
+    // main's changes, newest first, and where each environment stands on them.
+    let line = async |q: &str| api(&svc.url, &reader, "GET", &format!("/v1/deploy/line{q}"), None).await.1;
+    let v = line("").await;
+    let said = |v: &Value| v["changes"].as_array().unwrap().iter().map(|c| format!("{} {}", c["skipped"], c["intent"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!((&v["branch"], &v["more"], said(&v)), (&json!("main"), &json!(false), vec!["0 Say goodbye too".into(), "0 Say hello".into()]), "{v}");
+    let (newest, first) = (&v["changes"][0], &v["changes"][1]);
+    assert_eq!((&newest["ns"], &newest["base"], &newest["author"]), (&json!(ns2), &first["ns"], &json!("agent:claude")));
+    assert_eq!(v["envs"][0], json!({ "env": "dev", "ns": ns2, "branch": "main", "at": newest["id"], "behind": 0, "ahead": 0, "changes": [] }));
+    assert_eq!((&v["envs"][1]["env"], &v["envs"][1]["at"], &v["envs"][1]["behind"]), (&json!("prod"), &first["id"], &json!(1)));
+    assert!(v.get("branches").is_none());
+    // A page of older changes, with who runs one of them.
+    let v = line(&format!("?before={}", newest["id"].as_str().unwrap())).await;
+    assert_eq!((said(&v).len(), &v["envs"][0]["env"], &v["envs"][0]["at"], v["envs"].as_array().unwrap().len()), (1, &json!("prod"), &first["id"], 1), "{v}");
+
+    // Another branch, which dev tries out while main moves on.
+    let edit = async |envs: &mut Environments, branch: &str, src: &str, intent: &str| {
+        let req = EditRequest { source: Some(src.into()), author: "agent:claude".into(), intent: intent.into(), ..Default::default() };
+        envs.cb.edit(branch, &req).await.unwrap().result
+    };
+    envs_.cb.fork("main", "agent/ciao").await.unwrap();
+    let ciao = edit(&mut envs_, "agent/ciao", "fn api.ciao(): Text { \"Ciao\" }", "Say ciao").await;
+    envs_.promote("dev", &ciao, "agent:claude", PromoteOptions::default()).await.unwrap();
+    for n in 1..=3 {
+        edit(&mut envs_, "main", &format!("fn api.count(): Int {{ {n} }}"), &format!("Count {n}")).await;
+    }
+    // Only the newest change is asked for; the ones environments stand on come too, with how many lie between.
+    let v = line("?room=1&branches=1").await;
+    assert_eq!((said(&v), &v["more"]), (vec!["0 Count 3".into(), "2 Say goodbye too".into(), "0 Say hello".into()], &json!(false)), "{v}");
+    let (dev, prod) = (&v["envs"][0], &v["envs"][1]);
+    assert_eq!((&dev["branch"], &dev["at"], &dev["behind"], &dev["ahead"]), (&json!("agent/ciao"), &newest["id"], &json!(3), &json!(1)), "{dev}");
+    assert_eq!((&dev["changes"][0]["intent"], &dev["changes"][0]["ns"]), (&json!("Say ciao"), &json!(ciao)));
+    assert_eq!((&prod["branch"], &prod["at"], &prod["behind"]), (&json!("main"), &first["id"], &json!(4)));
+    let b = &v["branches"][0];
+    assert_eq!((&b["name"], &b["change"]["intent"], &b["ahead"], &b["behind"]), (&json!("agent/ciao"), &json!("Say ciao"), &json!(1), &json!(3)), "{v}");
+    // One environment's versions, those of the branch and those main had, in the order `envs` gives them.
+    assert!(v.get("versions").is_none());
+    let v = line("?room=1&env=dev").await;
+    let ran: Vec<(&Value, &Value, &Value)> = v["versions"].as_array().unwrap().iter().map(|x| (&x["ns"], &x["branch"], &x["at"])).collect();
+    assert_eq!(ran[0], (&json!(ciao), &json!("agent/ciao"), &newest["id"]), "{v}");
+    assert_eq!(ran[1], (&json!(ns2), &json!("main"), &newest["id"]), "{v}");
+    let (_, seen) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=dev", None).await;
+    assert_eq!(seen["envs"][0]["versions"].as_array().unwrap().iter().map(|x| &x["ns"]).collect::<Vec<_>>(), ran.iter().map(|x| x.0).collect::<Vec<_>>());
+    // The branch's own line goes on through what it was made from; a branch nobody made has none.
+    assert_eq!(said(&line("?branch=agent/ciao").await), ["0 Say ciao", "0 Say goodbye too", "0 Say hello"]);
+    assert_eq!(line("?branch=nobody").await["changes"], json!([]));
+    assert_eq!(api(&svc.url, &reader, "GET", "/v1/deploy/line?before=main", None).await.0, 400);
+
     // Unknown views are 404s; nothing here writes.
     let (st, _) = api(&svc.url, &reader, "GET", "/v1/deploy/nope", None).await;
     assert_eq!(st, 404);
@@ -204,6 +250,8 @@ async fn a_token_for_some_environments_sees_only_theirs() {
     assert_eq!(names, vec!["dev"]);
     let (_, v) = api(&svc.url, &dev_only, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(v["envs"], json!([]));
+    let (_, v) = api(&svc.url, &dev_only, "GET", "/v1/deploy/line", None).await;
+    assert_eq!((v["envs"].as_array().unwrap().len(), &v["envs"][0]["env"]), (1, &json!("dev")), "{v}");
     let (_, v) = api(&svc.url, &dev_only, "GET", "/v1/deploy/requests", None).await;
     assert_eq!(v["requests"], json!([]));
     let (st, _) = api(&svc.url, &dev_only, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
