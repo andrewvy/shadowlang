@@ -9,7 +9,7 @@ use shadow_core::ast::Def;
 use shadow_db::columns::{TypeEnv, layout_of};
 
 use common::DRIVERS;
-use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
+use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, Order, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
@@ -318,18 +318,25 @@ fn postgres_finds_a_text_key_through_its_index() {
     let n = ns(&fx.defs);
     fx.call(&n["add"], vec![t("a"), t("https://a")]);
     let mut db = fx.peek();
-    let by_key = |op: Cmp| Stmt::Select {
+    let read = |op: Cmp, order: Vec<Order>| Stmt::Select {
         table: "links".into(),
         columns: vec!["url".into()],
         cond: Expr::Cmp { col: "key".into(), kind: Kind::Text, op, value: txt("a") },
-        order: vec![],
+        order,
         limit: None,
         offset: 0,
         lock: false,
     };
+    let by_key = |op: Cmp| read(op, vec![]);
     for (op, want) in [(Cmp::Eq, "Index Cond: (key = 'a'::text)"), (Cmp::Ge, "Index Cond: (key >= 'a'::text)")] {
         let plan = pg_plan(&mut db, &by_key(op));
         assert!(plan.contains(want), "{plan}");
+    }
+    // In key order, as a migration and `db.after` read a page at a time: the index has that order.
+    db.inspect("SET enable_sort = off").unwrap();
+    for desc in [false, true] {
+        let plan = pg_plan(&mut db, &read(Cmp::Gt, vec![Order { col: "key".into(), kind: Kind::Text, desc, nullable: false }]));
+        assert!(plan.contains("Index Scan") && !plan.contains("Sort"), "{plan}");
     }
     // A table made by an older driver has its key in the database's own collation.
     db.inspect("ALTER TABLE links ALTER COLUMN key TYPE TEXT").unwrap();

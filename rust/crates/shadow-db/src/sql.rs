@@ -65,7 +65,13 @@ impl W<'_> {
     }
 
     fn order(&self, o: &Order) -> String {
-        format!("{} {}", self.col(&o.col, o.kind), if o.desc { "DESC NULLS LAST" } else { "ASC NULLS FIRST" })
+        let how = match (o.desc, o.nullable) {
+            (false, false) => "ASC",
+            (false, true) => "ASC NULLS FIRST",
+            (true, false) => "DESC",
+            (true, true) => "DESC NULLS LAST",
+        };
+        format!("{} {how}", self.col(&o.col, o.kind))
     }
 }
 
@@ -73,7 +79,7 @@ fn names(cols: &[String]) -> String {
     cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ")
 }
 
-/// The SQL for a statement: usually one, more for a transaction that takes a lock.
+/// The SQL for a statement: usually one, more for a transaction that takes a lock or for many rows.
 pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
     let one = |t: String| vec![(t, vec![])];
     let mut w = W { d, params: vec![] };
@@ -138,6 +144,12 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
                 Conflict::Ignore | Conflict::Update => t.push_str(&format!(" ON CONFLICT{target} DO NOTHING")),
             }
             t
+        }
+        Stmt::InsertMany { table, columns, rows } => {
+            let cols: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+            let ps: Vec<String> = (1..=cols.len()).map(d.param).collect();
+            let t = format!("INSERT INTO {} ({}) VALUES ({})", quote(table), names(&cols), ps.join(", "));
+            return rows.iter().map(|r| (t.clone(), r.clone())).collect();
         }
         Stmt::Delete { table, cond } => {
             let wher = w.expr(cond);

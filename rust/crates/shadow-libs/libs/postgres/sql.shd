@@ -17,7 +17,7 @@ pub type pg.Expr = ETrue | EFalse | ECmp(Text, pg.Kind, pg.Op, pg.V) | EIsNull(T
 pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
 
 // Ascending puts NULLs first, descending last: None comes before every value.
-pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind }
+pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind, nullable: Bool }
 
 pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
 
@@ -30,7 +30,10 @@ pub type pg.Select = { columns: List<Text>, cond: pg.Expr, limit: Option<Int>, l
 
 pub type pg.Insert = { columns: List<Text>, conflict: pg.Conflict, key: List<Text>, table: Text, values: List<pg.V> }
 
-pub type pg.Stmt = SBegin(pg.Lock) | SCommit | SRollback | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SDelete(Text, pg.Expr)
+// One column of the rows to insert, a value for each row.
+pub type pg.ColumnValues = { kind: pg.Kind, name: Text, values: List<pg.V> }
+
+pub type pg.Stmt = SBegin(pg.Lock) | SCommit | SRollback | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr)
 
 // One statement as Postgres runs it.
 pub type pg.Sql = { params: List<Option<Text>>, text: Text }
@@ -159,8 +162,11 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
   }
 }
 
+// Where NULLs go is said only of a column that can hold one: Postgres's own default is the other
+// way around, and it sorts by an index (such as the key's) only if the two agree.
 pub fn pg.order(o: pg.Order): Text {
-  pg.col(o.col, o.kind) ++ if o.desc { " DESC NULLS LAST" } else { " ASC NULLS FIRST" }
+  let nulls = if !o.nullable { "" } else { if o.desc { " NULLS LAST" } else { " NULLS FIRST" } };
+  pg.col(o.col, o.kind) ++ (if o.desc { " DESC" } else { " ASC" }) ++ nulls
 }
 
 pub fn pg.plain(t: Text): pg.Sql { pg.Sql { params: [], text: t } }
@@ -217,6 +223,38 @@ pub fn pg.insertSql(i: pg.Insert): pg.Sql {
   pg.Sql { params: vs.params, text: base ++ tail }
 }
 
+pub fn pg.arrayOf(k: pg.Kind): Text {
+  match k {
+    KInt => "BIGINT[]",
+    KText => "TEXT[]",
+    KBool => "BOOLEAN[]",
+    KBytes => "BYTEA[]",
+    KJson => "JSONB[]",
+  }
+}
+
+pub fn pg.escaped(t: Text, c: Text): Text { Text.join(Text.split(t, c), "\\" ++ c) }
+
+// Values as Postgres reads an array: each in double quotes, NULL without.
+pub fn pg.array(vs: List<pg.V>): Text {
+  let each = List.map(vs, fn(v) => match pg.encode(v) {
+    None => "NULL",
+    Some(t) => "\"" ++ pg.escaped(pg.escaped(t, "\\"), "\"") ++ "\"",
+  });
+  "{" ++ Text.join(each, ",") ++ "}"
+}
+
+// Many rows in one statement: an array for each column, so its text and its number of
+// parameters don't grow with the rows.
+pub fn pg.insertManySql(table: Text, cols: List<pg.ColumnValues>): pg.Sql {
+  let r = List.fold(cols, pg.Part { params: [], text: "" }, fn(acc, c) => {
+    let p = pg.param(VText(pg.array(c.values)), acc.params);
+    let one = p.text ++ "::" ++ pg.arrayOf(c.kind);
+    pg.Part { params: p.params, text: if acc.text == "" { one } else { acc.text ++ ", " ++ one } }
+  });
+  pg.Sql { params: r.params, text: "INSERT INTO " ++ pg.quote(table) ++ " (" ++ pg.names(List.map(cols, fn(c) => c.name)) ++ ") SELECT * FROM unnest(" ++ r.text ++ ")" }
+}
+
 // The SQL for a statement: one, or two for a transaction that takes its lock.
 pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
   match s {
@@ -238,6 +276,7 @@ pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
       [pg.Sql { params: w.params, text: "SELECT COUNT(*) AS n FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
     },
     SInsert(i) => [pg.insertSql(i)],
+    SInsertMany(t, cols) => [pg.insertManySql(t, cols)],
     SDelete(t, cond) => {
       let w = pg.expr(cond, []);
       [pg.Sql { params: w.params, text: "DELETE FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]

@@ -25,7 +25,7 @@ use shadow_runtime::{Defs, EffectHandler, Value, rt_error};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 /// The driver's Shadowlang source: the wire protocol, then the SQL.
 pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/postgres.shd"), include_str!("../../shadow-libs/libs/postgres/sql.shd")];
@@ -37,7 +37,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 2, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 3, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -279,7 +279,7 @@ fn column(c: &ColumnSpec) -> Value {
 }
 
 fn order(o: &Order) -> Value {
-    rec(vec![("col", Value::text(&o.col)), ("desc", Value::Bool(o.desc)), ("kind", kind(o.kind))])
+    rec(vec![("col", Value::text(&o.col)), ("desc", Value::Bool(o.desc)), ("kind", kind(o.kind)), ("nullable", Value::Bool(o.nullable))])
 }
 
 /// A statement as the library's `pg.Stmt`.
@@ -332,6 +332,13 @@ pub fn stmt(s: &Stmt) -> Value {
                 ("values", Value::list(values.iter().map(val).collect())),
             ])],
         ),
+        Stmt::InsertMany { table, columns, rows } => {
+            let column = |(i, c): (usize, &ColumnSpec)| {
+                let values = rows.iter().map(|r| r.get(i).map_or_else(|| val(&SqlValue::Null), val)).collect();
+                rec(vec![("kind", kind(c.kind)), ("name", Value::text(&c.name)), ("values", Value::list(values))])
+            };
+            Value::ctor("SInsertMany", vec![Value::text(table), Value::list(columns.iter().enumerate().map(column).collect())])
+        }
         Stmt::Delete { table, cond } => Value::ctor("SDelete", vec![Value::text(table), expr(cond)]),
     }
 }

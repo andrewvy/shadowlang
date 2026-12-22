@@ -40,7 +40,7 @@ pub static DIALECT: Dialect = Dialect {
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 2, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 3, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -93,9 +93,9 @@ impl Sqlite {
         for (sql, params) in shadow_db::sql::render(&DIALECT, s) {
             match s {
                 Stmt::Select { .. } | Stmt::Count { .. } => out.rows = self.all(&sql, &params)?,
-                Stmt::Insert { .. } | Stmt::Delete { .. } => {
+                Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } => {
                     let mut st = self.db.prepare_cached(&sql).map_err(|e| e.to_string())?;
-                    out.changed = st.execute(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())?;
+                    out.changed += st.execute(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())?;
                 }
                 _ => {
                     self.db.execute_batch(&sql).map_err(|e| e.to_string())?;

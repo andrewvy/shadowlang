@@ -126,8 +126,8 @@ pub fn select(l: &Layout, table: &str, columns: Vec<String>, plan: &Plan, count:
     }
     let mut order = vec![];
     for o in &plan.order {
-        let (c, kind, _) = col(l, &o.col)?;
-        order.push(Order { col: c, kind, desc: o.desc });
+        let (c, kind, nullable) = col(l, &o.col)?;
+        order.push(Order { col: c, kind, desc: o.desc, nullable });
     }
     Ok(Stmt::Select { table: table.into(), columns, cond, order, limit: plan.limit, offset: plan.offset, lock: false })
 }
