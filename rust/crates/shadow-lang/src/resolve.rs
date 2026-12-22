@@ -127,6 +127,12 @@ fn starts_lower(s: &str) -> bool {
     s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
 }
 
+/// Whether a name in a set of effects is an effect parameter, `e`. A name with a dot is not: it is
+/// an effect declared in a module or a library, `mail.Post`.
+fn is_effect_parameter(e: &str) -> bool {
+    starts_lower(e) && !e.contains('.')
+}
+
 fn starts_upper(s: &str) -> bool {
     s.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
 }
@@ -534,7 +540,7 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
             out.push(indexed_effect(base, arg, pos, set.or(at.map(st_span)), ctx)?);
             continue;
         }
-        let local_named = ctx.is_some_and(|c| crate::core::effect_info(e).is_none() && !starts_lower(e) && effect_key_of(c, e).is_some());
+        let local_named = ctx.is_some_and(|c| crate::core::effect_info(e).is_none() && !is_effect_parameter(e) && effect_key_of(c, e).is_some());
         if e.contains('<') || local_named {
             let st = parse_type(e)?;
             let SType::Name { name, args, .. } = &st else { unreachable!("effect parses as a name") };
@@ -568,7 +574,7 @@ fn resolve_effects(effects: &[String], params: &[String], pos: Pos, at: Option<&
             out.push(atom);
             continue;
         }
-        if starts_lower(e) {
+        if is_effect_parameter(e) {
             let Some(i) = params.iter().position(|p| p == e) else {
                 return Err(err(
                     "resolve",
@@ -1005,7 +1011,7 @@ fn opaque_of(o: &Option<Vec<String>>) -> Option<Vec<String>> {
 /// The function type of a trait or impl method as written.
 fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RResult<Type> {
     for e in &m.effects {
-        if starts_lower(e) {
+        if is_effect_parameter(e) {
             return Err(rerr(
                 "trait methods cannot be generic in their effects",
                 m.pos,
