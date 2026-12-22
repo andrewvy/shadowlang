@@ -33,6 +33,14 @@ if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentia
 const c=await navigator.credentials.create({publicKey:pk});return{registration:{credentialId:b64u(c.rawId),attestationObject:b64u(c.response.attestationObject),clientDataJSON:b64u(c.response.clientDataJSON)}}}
 pk.allowCredentials=creds(k.allowCredentials);const c=await navigator.credentials.get({publicKey:pk});
 return{assertion:{credentialId:b64u(c.rawId),authenticatorData:b64u(c.response.authenticatorData),clientDataJSON:b64u(c.response.clientDataJSON),signature:b64u(c.response.signature)}}}
+const closed=x=>{const n=x&&x.name;return n==="NotAllowedError"?"the passkey prompt was closed":n==="InvalidStateError"?"that passkey is already on this account":"the passkey did not answer"};
+// `live-copy="id"`: a button that copies the text of that element, or of the one before it when it names none.
+document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-copy]");if(!b)return;
+const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
+try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
+// `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
+document.addEventListener("keydown",e=>{const t=e.target;if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))return;
+for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
 // `live-auto`: sent whenever one of its fields changes; what changes while it is being sent goes next.
@@ -50,24 +58,26 @@ if(!r.ok){say(f,why(text,r));return}
 const pk=f.getAttribute("live-passkey");
 if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}
 const kind=/^(signup|create|register)$/.test(pk)?"create":"get";let answer;
-try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,closed(x));return}
 const o=hashed(f);for(const[k,v]of fd)if(typeof v==="string"&&v!=="")o[k]=v;
 const finish=f.getAttribute("live-finish")||action.replace(/\/begin(?=$|\?)/,"/finish");
 r=await fetch(finish,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...answer}),credentials:"same-origin"});text=await r.text();
 if(!r.ok){say(f,why(text,r));return}
 const next=f.getAttribute("live-next");if(next!==null){const nu=same(next);if(!nu){say(f,"live-next is not on this site");return}let d={};try{d=JSON.parse(text)||{}}catch(x){}
 while(d.request&&d.done!==true){if(typeof d.message==="string")say(f,d.message);let more;
-try{more=await passkey("get",d.request)}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+try{more=await passkey("get",d.request)}catch(x){say(f,closed(x));return}
 r=await fetch(nu,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...more}),credentials:"same-origin"});text=await r.text();
 if(!r.ok){say(f,why(text,r));return}try{d=JSON.parse(text)||{}}catch(x){d={}}}
 if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet");return}}}
-sent=true;
+sent=true;let data={};try{data=JSON.parse(text)||{}}catch(x){}
+const val=k=>data[k]==null?"":String(data[k]);
+// `live-show="id"`: that element shows what the server answered, each `live-value="key"` in it one value. For what is seen once and belongs in no address.
+const show=attr("live-show"),box=show&&document.getElementById(show);if(box){for(const el of box.querySelectorAll("[live-value]"))el.textContent=val(el.getAttribute("live-value"));box.hidden=false}
 // `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
 const parts=attr("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
 const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
-const then=attr("live-then");if(!then){location.reload();return}
-let data={};try{data=JSON.parse(text)||{}}catch(x){}
-const val=k=>data[k]==null?"":String(data[k]),whole=/^\{(\w+)\}$/.exec(then);
+const then=attr("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
+const whole=/^\{(\w+)\}$/.exec(then);
 const u=same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k))));
 if(u)location.assign(u);else location.reload()}
 catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;

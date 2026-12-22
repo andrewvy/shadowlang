@@ -1,6 +1,7 @@
 // Runs data/live.js against a stub browser and checks what happens without a page load: parts
 // that load when they are seen (`live-when="seen"`), forms that refresh parts of the page
-// (`live-refresh`), and forms that send themselves when a field changes (`live-auto`).
+// (`live-refresh`), show what the server answered (`live-show`) or send themselves when a field
+// changes (`live-auto`), buttons that copy (`live-copy`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -30,13 +31,19 @@ class HTMLFormElement extends El {
 }
 const later = new El({ "live-src": "/later", "live-when": "seen" });
 const count = new El({ "live-src": "/count", id: "count" });
+// What a new token's form shows: the token and whose it is, hidden until there is one.
+const values = [new El({ "live-value": "token" }), new El({ "live-value": "who" }), new El({ "live-value": "none" })];
+const made = new El({ id: "made" }); made.hidden = true; made.querySelectorAll = () => values;
+const command = new El({ id: "command" }); command.textContent = "shadow hub login";
+const keyed = [], copied = [], selected = [];
+let clipboard = { writeText: async t => { copied.push(t); } };
 const g = {
   HTMLFormElement,
   document: {
     readyState: "complete", documentElement: {},
     addEventListener(t, f) { on[t] = f; },
-    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : []),
-    getElementById: id => (id === "count" ? count : null),
+    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-key]" ? keyed : []),
+    getElementById: id => ({ count, made, command })[id] || null,
     createElement: () => new El({}),
   },
   MutationObserver: class { observe() {} },
@@ -55,6 +62,7 @@ const g = {
   },
   setTimeout: f => { timers.push(f); return timers.length; }, clearTimeout() {},
   location: { href: "https://app.test/", origin: "https://app.test", hash: "", assign() {}, reload() { reloads++; } },
+  navigator: { get clipboard() { return clipboard; } }, getSelection: () => ({ selectAllChildren(el) { selected.push(el); } }),
   URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener() {}, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
@@ -97,7 +105,37 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   calls.length = 0; answers = [{ 0: 200, 1: "{}", wait: new Promise(r => { go = r; }) }];
   say.requestSubmit(); say.requestSubmit(); go(); await settle();
   assert.deepStrictEqual(calls.map(c => c[0]), ["/say", "/count"]);
-  // Without either attribute, the page loads again.
+  // An answer that is seen once: shown in the page, in no address, and the parts it names load again.
+  const token = new HTMLFormElement({ live: "", "live-show": "made", "live-refresh": "count", action: "/tokens" }, { type: "text" });
+  calls.length = 0; answers = [[200, '{"token":"tok_1 <b>","who":"agent:ada","next":"/x"}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([values.map(v => v.textContent), made.hidden, token.resets, reloads], [["tok_1 <b>", "agent:ada", ""], false, 1, 0]);
+  assert.deepStrictEqual(calls.map(c => c[0]), ["/tokens", "/count"]);
+  made.hidden = true; delete token.attrs["live-refresh"]; answers = [[200, '{"token":"tok_2"}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([values[0].textContent, made.hidden, token.resets, reloads], ["tok_2", false, 2, 0]);
+  made.hidden = true; answers = [[403, '{"error":{"message":"only admins"}}']]; token.requestSubmit(); await settle();
+  assert.deepStrictEqual([token.said.textContent, made.hidden, token.resets], ["only admins", true, 2]);
+
+  // A copy button: the element it names, or the one before it. It says so for a moment, and
+  // selects the text where the clipboard is out of reach.
+  const press = async b => { await on.click({ target: { closest: q => (q === "[live-copy]" ? b : null) }, preventDefault() {} }); };
+  const named = new El({ "live-copy": "command" }), beside = new El({ "live-copy": "" });
+  beside.previousElementSibling = values[0];
+  timers.length = 0; await press(named); await press(beside); await press(null);
+  assert.deepStrictEqual([copied, named.hasAttribute("live-copied"), timers.length], [["shadow hub login", "tok_2"], true, 2]);
+  timers.shift()(); assert.ok(!named.hasAttribute("live-copied"));
+  clipboard = undefined; await press(named);
+  assert.deepStrictEqual([selected, named.hasAttribute("live-copied")], [[command], false]);
+
+  // A key goes to a field or presses a link, but not while something is typed or with a modifier.
+  let stopped = 0; const went = [];
+  const key = (k, more) => on.keydown({ key: k, target: { tagName: "BODY" }, preventDefault() { stopped++; }, ...more });
+  const search = new El({ "live-key": "/" }), next = new El({ "live-key": "n" });
+  Object.assign(search, { tagName: "INPUT", focus() { went.push("search"); } }); Object.assign(next, { tagName: "A", click() { went.push("next"); } });
+  keyed.push(search, next);
+  key("/"); key("n"); key("x"); key("/", { ctrlKey: true }); key("n", { target: { tagName: "INPUT" } }); key("n", { target: { tagName: "P", isContentEditable: true } });
+  assert.deepStrictEqual([went, stopped], [["search", "next"], 2]);
+
+  // Without any of these, the page loads again.
   const plain = new HTMLFormElement({ live: "", action: "/plain" }, { type: "text" });
   plain.requestSubmit(); await settle();
   assert.strictEqual(reloads, 1);
