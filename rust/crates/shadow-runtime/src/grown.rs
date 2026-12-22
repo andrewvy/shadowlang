@@ -152,11 +152,14 @@ impl Growing<'_> {
         let fields = |a: &[(String, Type)], b: &[(String, Type)], seen: &mut _| {
             a.len() == b.len() && a.iter().all(|(f, t)| b.iter().any(|(f2, t2)| f2 == f && self.alike(t, t2, seen)))
         };
+        // In the same order, which is how values compare: a `Map` in a row is kept in its keys' order.
         let variants = |a: &[(String, Vec<Type>)], b: &[(String, Vec<Type>)], seen: &mut _| {
-            a.len() == b.len() && a.iter().all(|(c, ts)| b.iter().any(|(c2, ts2)| c2 == c && self.all_alike(ts, ts2, seen)))
+            a.len() == b.len() && a.iter().zip(b).all(|((c, ts), (c2, ts2))| c == c2 && self.all_alike(ts, ts2, seen))
         };
         same_name(was, now)
             && was.opaque.is_some() == now.opaque.is_some()
+            // Another opaque type that has this one's name by now lets in other values.
+            && (was.opaque.is_none() || was.name == now.name)
             && match (&was.record, &now.record, &was.variants, &now.variants) {
                 (Some(a), Some(b), None, None) => fields(a, b, seen),
                 (None, None, Some(a), Some(b)) => variants(a, b, seen),
@@ -290,6 +293,23 @@ mod tests {
         let (plain, hidden) = (serde_json::Value::Null, label("raw", "Secret"));
         assert_eq!(moves(&[("old", token(Some(&[]), plain.clone())), ("new", token(Some(&["token.make"]), hidden.clone()))]), stay, "an opaque type");
         assert_eq!(moves(&[("old", token(None, plain)), ("new", token(Some(&[]), hidden))]), None, "a type that became opaque");
+    }
+
+    #[test]
+    fn types_that_order_or_allow_other_values_are_more_than_a_label_apart() {
+        let row = |h: &str| json!({ "name": "Row", "record": [["of", named(h)]] });
+        let level = |names: &[&str], label: &str| {
+            let variants: Vec<_> = names.iter().map(|n| json!([n, [Type::Int]])).collect();
+            json!({ "name": "Level", "variants": variants, "labels": { "Low.0": label } })
+        };
+        let moved = |was, now| moves(&[("old", row("t1")), ("new", row("t2")), ("t1", was), ("t2", now)]);
+        assert!(moved(level(&["Low", "High"], "Personal"), level(&["Low", "High"], "Secret")).is_some());
+        assert_eq!(moved(level(&["Low", "High"], "Personal"), level(&["High", "Low"], "Personal")), None, "constructors in another order");
+
+        // `Email~2` was made as `Email` too, once the first had another name.
+        let email = |made: &str, opaque: bool| json!({ "name": made, "record": [["raw", Type::Text]], "opaque": opaque.then_some([(); 0]) });
+        assert_eq!(moved(email("Email", true), email("Email~2", true)), None, "another opaque type");
+        assert!(moved(email("Email", false), email("Email~2", false)).is_some(), "whoever has a text can make either");
     }
 
     #[test]
