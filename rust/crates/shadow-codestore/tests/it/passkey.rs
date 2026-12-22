@@ -79,7 +79,7 @@ async fn a_hub_on_another_machine_tokens_passkey_setup_approval_page_and_a_runti
     let e = agent.put_if_absent("trust/000000", "{}").await.unwrap_err().to_string();
     assert!(e.to_lowercase().contains("root"), "{e}");
     let s: Arc<dyn ObjectStore> = agent.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let _ = envs.cb.init().await;
     let trust = envs.trust().await.unwrap().unwrap();
     assert_eq!(trust.human_principals()[0], "human:morgan");
@@ -316,7 +316,7 @@ async fn a_strict_environment_cant_be_deleted_even_by_an_admin() {
     setup(&svc, &mut pk).await;
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
     let s: Arc<dyn ObjectStore> = agent.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let _ = envs.cb.init().await;
     let trust = envs.trust().await.unwrap().unwrap();
     let entry = env_entry(&trust, "prod");
