@@ -24,6 +24,7 @@ mod orders;
 mod packed;
 mod partial;
 mod reread;
+mod shelf;
 mod signals;
 mod unnamed;
 

@@ -367,7 +367,7 @@ impl Codebase {
     /// Read these docs together, so that [`Codebase::get_doc`] finds them in memory: a page of a
     /// library shows one for each name. One that can't be read is left for `get_doc` to report.
     pub async fn preload_docs(&mut self, hashes: Vec<String>) {
-        let missing: BTreeSet<String> = hashes.into_iter().map(|h| format!("docs/{h}")).filter(|k| !self.doc_cache.contains_key(k)).collect();
+        let missing: BTreeSet<String> = hashes.into_iter().map(|h| format!("docs/{h}")).filter(|k| self.known_doc(k).is_none()).collect();
         let keys: Vec<String> = missing.into_iter().collect();
         for (key, body) in keys.iter().zip(self.store.get_bodies(&keys).await) {
             if let Ok(Some(body)) = body
@@ -390,8 +390,13 @@ impl Codebase {
         out
     }
 
+    /// A doc object or doc map that is in memory.
+    fn known_doc(&self, key: &str) -> Option<&Value> {
+        self.doc_cache.get(key).or_else(|| self.on_shelf(|s| s.docs.get(key)))
+    }
+
     async fn get_content(&mut self, key: &str, h: &str, what: &str) -> CbResult<Value> {
-        if let Some(v) = self.doc_cache.get(key) {
+        if let Some(v) = self.known_doc(key) {
             return Ok(v.clone());
         }
         let o = self.store.get(key).await.map_err(store_err)?;
@@ -457,7 +462,7 @@ impl Codebase {
     }
 
     /// A pinned library's doc map, by its alias (`ui`).
-    pub async fn lib_map_of(&mut self, ns: &NsMap, alias: &str) -> CbResult<Option<DocMap>> {
+    pub async fn lib_map_of(&mut self, ns: &NsMap, alias: &str) -> CbResult<Option<Arc<DocMap>>> {
         let Some(h) = ns.get(alias).cloned() else { return Ok(None) };
         let release = match &*self.get_def(&h).await? {
             Def::Lib(l) => l.release.clone(),
@@ -478,67 +483,30 @@ impl Codebase {
             Def::Lib(l) => l.release.clone(),
             _ => return Ok(None),
         };
-        self.load_lib_docs(&release).await?;
-        Ok(self.lib_docs.get(&release).and_then(|m| m.as_ref()?.names.get(rest).cloned()))
+        Ok(self.lib_doc_map(&release).await?.and_then(|m| m.names.get(rest).cloned()))
     }
 
-    /// A library release's doc map: the one it was given in this process (the toolchain's
-    /// std), else the one its release record names.
-    pub async fn lib_doc_map(&mut self, release: &str) -> CbResult<Option<DocMap>> {
-        self.load_lib_docs(release).await?;
-        Ok(self.lib_docs.get(release).cloned().flatten().map(Arc::unwrap_or_clone))
-    }
-
-    async fn load_lib_docs(&mut self, release: &str) -> CbResult<()> {
-        if self.lib_docs.contains_key(release) {
-            return Ok(());
+    /// A library release's doc map: the one this process has for it (the toolchain's std),
+    /// else the one its release record names.
+    pub async fn lib_doc_map(&mut self, release: &str) -> CbResult<Option<Arc<DocMap>>> {
+        if let Some(m) = self.on_shelf(|s| s.lib_docs.get(release)) {
+            return Ok(Some(m.clone()));
+        }
+        if let Some(m) = self.lib_docs.get(release) {
+            return Ok(m.clone());
         }
         let m = match self.store.get(&format!("releases/{release}")).await.map_err(store_err)? {
             Some(o) => {
                 let v: Value = serde_json::from_str(&o.body).unwrap_or(Value::Null);
                 match v["release"]["docs"].as_str() {
-                    Some(d) if shadow_core::hash::hashes_to(release, &v["release"]) => Some(self.get_doc_map(d).await?),
+                    Some(d) if shadow_core::hash::hashes_to(release, &v["release"]) => Some(Arc::new(self.get_doc_map(d).await?)),
                     _ => None,
                 }
             }
             None => None,
         };
-        self.lib_docs.insert(release.to_string(), m.map(Arc::new));
-        Ok(())
-    }
-
-    /// Are this release's docs known? One the store has no docs of can still be given them.
-    pub fn has_lib_docs(&self, release: &str) -> bool {
-        matches!(self.lib_docs.get(release), Some(Some(_)))
-    }
-
-    /// Give a release its docs from objects held elsewhere (the toolchain's own store): each
-    /// object is checked against its hash before it is kept.
-    pub fn set_lib_docs(&mut self, release: &str, map: &str, objects: &[(String, Value)]) -> CbResult<()> {
-        for (key, v) in objects {
-            let h = key.rsplit('/').next().unwrap_or_default();
-            if !shadow_core::hash::hashes_to(h, v) {
-                return Err(err("integrity", format!("doc object {key} does not hash to its key")));
-            }
-            self.doc_cache.insert(key.clone(), v.clone());
-        }
-        let m = self.get_doc_map_cached(map)?;
-        self.lib_docs.insert(release.to_string(), Some(Arc::new(m)));
-        Ok(())
-    }
-
-    /// Show the docs of one release for another of the same library, whose own can't be found any
-    /// more. A doc is marked where the code it was written for is not the code in that release.
-    pub fn share_lib_docs(&mut self, from: &str, with: &str) {
-        if let Some(Some(m)) = self.lib_docs.get(from) {
-            let m = m.clone();
-            self.lib_docs.insert(with.to_string(), Some(m));
-        }
-    }
-
-    fn get_doc_map_cached(&self, h: &str) -> CbResult<DocMap> {
-        let v = self.doc_cache.get(&format!("docmaps/{h}")).ok_or_else(|| err("missing", format!("doc map {} was not given", short_hash(h))))?;
-        serde_json::from_value(v.clone()).map_err(|e| err("integrity", format!("doc map {} is unreadable: {e}", short_hash(h))))
+        self.lib_docs.insert(release.to_string(), m.clone());
+        Ok(m)
     }
 
     /// Every object a doc map needs, as (key, JSON): the map itself, its docs, and the

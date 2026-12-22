@@ -304,7 +304,7 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
             if r.record.is_toolchain() {
                 docview::use_toolchain_docs(&mut envs.cb).await?;
             }
-            let mut m = envs.cb.lib_doc_map(&r.hash).await?.unwrap_or_default();
+            let mut m = envs.cb.lib_doc_map(&r.hash).await?.map(Arc::unwrap_or_clone).unwrap_or_default();
             m.lib = Some(r.record.name().to_string());
             m
         }
