@@ -3467,7 +3467,7 @@ mod tests {
         let env = help_for("env").unwrap();
         assert!(env.contains("shadow env create") && env.contains("shadow env rm") && !env.contains("shadow secret"), "{env}");
         let hub = help_for("hub").unwrap();
-        assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow hub serve"), "{hub}");
+        assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow serve"), "{hub}");
         assert_eq!(help_for("nothing"), None);
         for c in crate::commands() {
             assert!(help_for(&c).is_some(), "`shadow help all` leaves out `shadow {c}`");
