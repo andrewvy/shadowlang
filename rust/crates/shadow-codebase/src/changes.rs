@@ -916,8 +916,8 @@ fn ns_ops(before: &NsMap, after: &NsMap, written: &HashSet<String>, reworded: im
 
 /// Do these moves leave every other definition as it is? They do when no name they put in place
 /// held something else, nothing that they took away has no name now, every name their definitions
-/// use holds what it held for the author, and no hash they touch or use has two names (so nothing
-/// needs to say which one code was written with), nor does anything that is said about them.
+/// use holds what it held for the author, no hash they touch or use has two names (so nothing
+/// needs to say which one code was written with), and nothing is kept of what code calls them.
 fn settled(before: &NsMap, after: &NsMap, applied: &[&Move], renamed: &IndexMap<String, String>, came: &Came) -> bool {
     let differs = |was: &str, is: &str| before.get(was).is_some_and(|b| after.get(is).is_some_and(|a| a != b));
     let moved = |m: &&Move| m.names().iter().any(|n| differs(n, n));
