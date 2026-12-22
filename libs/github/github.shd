@@ -1,0 +1,55 @@
+// shadowlang/github: signing in with GitHub, for shadowlang/oauth and shadowlang/accounts.
+// https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
+
+/// Where GitHub trades a code for a token. An app names it in its effects: `Net<github.Site>`.
+pub origin Site = "https://github.com"
+
+/// GitHub's API, which says who someone is: `Net<github.Api>`.
+pub origin Api = "https://api.github.com"
+
+/// GitHub, for the client id and secret of an OAuth app. It asks only who someone is. To use
+/// GitHub's API for them too, add scopes:
+/// `oauth.Service { scopes: ["user:email", "..."], ..github.service(id, secret) }`.
+pub fn service(client: Text, secret: Secret<Text>): oauth.Service<{Net<Site>, Net<Api>}> {
+  oauth.Service {
+    id: "github", name: "GitHub", page: "https://github.com/login/oauth/authorize", client,
+    scopes: ["user:email"], extra: [], issuer: None,
+    path: "/login/oauth/access_token", trade: fn(req: Request) => Http.send(Site, Request.withAuth(req, Auth.basic(client, secret))),
+    person: internal.person,
+  }
+}
+
+fn internal.ask(path: Text, t: oauth.Tokens): Result<Json, Text> / {Net<Api>} {
+  let req = Request.get(path) |> Request.withAuth(Auth.bearer(t.access)) |> Request.withHeader("accept", "application/vnd.github+json") |> Request.withHeader("x-github-api-version", "2026-03-10") |> Request.withHeader("user-agent", "shadowlang-github");
+  match Http.send(Api, req) {
+    Err(_) => Err("GitHub could not be reached."),
+    Ok(r) => if Response.status(r) == 200 { std.Option.okOr(Json.parse(Response.body(r)), "GitHub's answer can't be read.") } else { Err("GitHub answered ${Response.status(r)}.") },
+  }
+}
+
+fn internal.person(t: oauth.Tokens): Result<oauth.Person, Text> @Personal / {Net<Api>} {
+  internal.read(internal.ask("/user", t)?, internal.ask("/user/emails?per_page=100", t)?)
+}
+
+// GitHub runs nobody's mailbox: it only checked, once, that the address was theirs.
+fn internal.read(user: Json, emails: Json): Result<oauth.Person, Text> @Personal {
+  let text = fn(j: Json, name: Text) => Option.andThen(Json.get(j, name), Json.text);
+  let yes = fn(j: Json, name: Text) => Option.andThen(Json.get(j, name), Json.bool) == Some(true);
+  match Option.andThen(Json.get(user, "id"), Json.int) {
+    None => Err("GitHub didn't say who that is."),
+    Some(id) => {
+      let main = std.List.find(Option.withDefault(Json.list(emails), []), fn(e) => yes(e, "primary") && yes(e, "verified"));
+      let login = Option.withDefault(text(user, "login"), "");
+      Ok(oauth.Person { id: Int.toText(id), name: Option.withDefault(text(user, "name"), login), email: Option.andThen(main, fn(e) => text(e, "email")), hosted: false })
+    },
+  }
+}
+
+test takesTheMainAddressIfItWasChecked {
+  let j = fn(t: Text) => Option.withDefault(Json.parse(t), Json.from(()));
+  let read = fn(emails: Text) => match internal.read(j("""{"id":7,"login":"ada","name":null}"""), j(emails)) { Ok(p) => "${p.id} ${p.name} ${Option.withDefault(p.email, "none")} ${p.hosted}", Err(why) => why };
+  [
+    read("""[{"email":"old@home.example","primary":false,"verified":true},{"email":"ada@home.example","primary":true,"verified":true}]"""),
+    read("""[{"email":"old@home.example","primary":false,"verified":true},{"email":"ada@home.example","primary":true,"verified":false}]"""), read("[]"),
+  ] == ["7 ada ada@home.example false", "7 ada none false", "7 ada none false"]
+}

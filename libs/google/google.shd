@@ -1,0 +1,57 @@
+// shadowlang/google: signing in with Google, for shadowlang/oauth and shadowlang/accounts.
+// https://developers.google.com/identity/openid-connect/openid-connect
+
+/// Where Google trades a code for tokens. An app names it in its effects: `Net<google.Api>`.
+pub origin Api = "https://oauth2.googleapis.com"
+
+/// Google, for the client id and secret from the Google Cloud console. It asks only who someone
+/// is. To use one of Google's APIs for them too, add scopes:
+/// `oauth.Service { scopes: ["openid", "email", "profile", "..."], ..google.service(id, secret) }`.
+pub fn service(client: Text, secret: Secret<Text>): oauth.Service<{Net<Api>}> {
+  oauth.Service {
+    id: "google", name: "Google", page: "https://accounts.google.com/o/oauth2/v2/auth", client,
+    scopes: ["openid", "email", "profile"], extra: [Pair { first: "prompt", second: "select_account" }], issuer: Some("https://accounts.google.com"),
+    path: "/token", trade: fn(req: Request) => Http.send(Api, Request.withAuth(req, Auth.basic(client, secret))),
+    person: fn(t: oauth.Tokens) => internal.person(t.claims),
+  }
+}
+
+/// Google, for the people of one Google Workspace domain only, such as `acme.example`.
+pub fn workspace(client: Text, secret: Secret<Text>, domain: Text): oauth.Service<{Net<Api>}> {
+  oauth.Service {
+    extra: [Pair { first: "hd", second: domain }],
+    person: fn(t: oauth.Tokens) => if internal.said(t.claims, "hd") == Some(domain) { internal.person(t.claims) } else { Err("That Google account isn't one of ${domain}.") },
+    ..service(client, secret)
+  }
+}
+
+fn internal.said(j: Json, name: Text): Option<Text> { Option.andThen(Json.get(j, name), Json.text) }
+
+// Google runs the mailboxes at gmail.com and those of a Workspace domain (`hd`). Any other
+// address was checked once, when the account was made.
+fn internal.person(j: Json): Result<oauth.Person, Text> @Personal {
+  match internal.said(j, "sub") {
+    None => Err("Google didn't say who that is."),
+    Some(id) => {
+      let email = if Option.andThen(Json.get(j, "email_verified"), Json.bool) == Some(true) { internal.said(j, "email") } else { None };
+      let hosted = Option.isSome(internal.said(j, "hd")) || Text.endsWith(Text.lower(Option.withDefault(email, "")), "@gmail.com");
+      Ok(oauth.Person { id, name: Option.withDefault(internal.said(j, "name"), ""), email, hosted: Option.isSome(email) && hosted })
+    },
+  }
+}
+
+fn internal.testJson(t: Text): Json { Option.withDefault(Json.parse(t), Json.from(())) }
+
+test knowsWhichAddressesGoogleRuns {
+  let read = fn(t: Text) => match internal.person(internal.testJson(t)) { Ok(p) => "${Option.withDefault(p.email, "none")} ${p.hosted}", Err(why) => why };
+  [
+    read("""{"sub":"1","email":"ada@gmail.com","email_verified":true,"name":"Ada"}"""), read("""{"sub":"1","email":"ada@acme.example","email_verified":true,"hd":"acme.example"}"""),
+    read("""{"sub":"1","email":"ada@home.example","email_verified":true}"""), read("""{"sub":"1","email":"ada@gmail.com","email_verified":false}"""), read("{}"),
+  ] == ["ada@gmail.com true", "ada@acme.example true", "ada@home.example false", "none false", "Google didn't say who that is."]
+}
+
+test aDomainIsForItsPeople {
+  let s = workspace("c", Secrets.get("google"), "acme.example");
+  let good = fn(claims: Text) => std.Result.isOk(s.person(oauth.Tokens { access: Secrets.get("t"), scopes: [], claims: internal.testJson(claims) }));
+  good("""{"sub":"1","hd":"acme.example"}""") && !good("""{"sub":"1","hd":"evil.example"}""") && !good("""{"sub":"1","email":"ada@acme.example","email_verified":true}""")
+}

@@ -1,0 +1,211 @@
+// shadowlang/oauth: asks another service who someone is, or for leave to use it for them, with
+// OAuth 2's code flow. shadowlang/google and shadowlang/github each describe a service, and
+// shadowlang/accounts signs people in with them.
+//
+// What must be remembered while someone is away at the service (a random state, the PKCE
+// verifier and where to go next) is in a cookie of the browser that left, so there is no table.
+
+/// A service that people have an account with. A library such as shadowlang/google makes one.
+pub type Service<e> = {
+  /// A short name for addresses and rows, such as `google`. It never changes.
+  id: Text,
+  /// The name people know it by.
+  name: Text,
+  /// The page where it asks people, a full address.
+  page: Text,
+  /// What it calls your app: the client id it gave you.
+  client: Text,
+  /// What to ask leave for.
+  scopes: List<Text>,
+  /// Anything else its page takes, such as `prompt`.
+  extra: List<Pair<Text, Text>>,
+  /// Who it says it is in its ID tokens and answers, if it says.
+  issuer: Option<Text>,
+  /// Where on its API a code is traded for tokens: a path.
+  path: Text,
+  /// Sends that request there, with your client's secret.
+  trade: fn(Request) -> Result<Response, HttpFailure> / {e},
+  /// Who the tokens are about.
+  person: fn(Tokens) -> Result<Person, Text> @Personal / {e},
+}
+
+/// What a service gave. `access` goes with requests to its API: `Auth.bearer(tokens.access)`.
+/// `scopes` is what they agreed to, which can be less than you asked for. `claims` is what an ID
+/// token says, `null` without one.
+pub type Tokens = { access: Secret<Text>, scopes: List<Text>, claims: Json }
+
+/// Someone, as a service knows them. `id` never changes; their address can. `email` is only an
+/// address they once showed the service to be theirs. `hosted` says that the service runs that
+/// mailbox itself, so that it is theirs today too.
+pub type Person = { id: Text, name: Text @Personal, email: Option<Text> @Personal, hosted: Bool }
+
+/// Why someone came back without tokens. `Declined`: they said no. `Lost`: this browser didn't
+/// leave from here, or took over 10 minutes: let them start again. `Failed`: the service or its
+/// settings are at fault, with what to put in a log.
+pub type Problem = Declined | Lost | Failed(Text)
+
+/// Someone who came back, and the path they were to go to next.
+pub type Back = { tokens: Tokens, next: Text }
+
+fn internal.cookie(req: Request, id: Text): Text {
+  let host = Option.withDefault(Request.header(req, "host"), "");
+  let near = std.List.any(["localhost", "127.0.0.1", "[::1]"], fn(h) => host == h || Text.startsWith(host, h ++ ":"));
+  if near { "oauth-" ++ id } else { "__Host-oauth-" ++ id }
+}
+
+fn internal.sha(t: Text): Text { std.Bytes.base64url(std.Crypto.Digest.bytes(std.Crypto.sha256(Bytes.fromText(t)))) }
+
+/// Sends the browser to a service's page, from a link or a GET route. `back` is the full address
+/// it comes back to, which the service must know, and `next` the path to go to after that.
+///
+/// A redirect after a form does nothing, since a page's security policy keeps its forms on its
+/// own site: use a link.
+pub fn leave<e>(s: Service<{e}>, req: Request, back: Text, next: Text): Response / {Random} {
+  let state = std.Bytes.base64url(Random.bytes(32));
+  let verifier = std.Bytes.base64url(Random.bytes(32));
+  let ask = std.List.flatten([
+    [
+      Pair { first: "response_type", second: "code" }, Pair { first: "client_id", second: s.client }, Pair { first: "redirect_uri", second: back },
+      Pair { first: "scope", second: Text.join(s.scopes, " ") }, Pair { first: "state", second: state },
+      Pair { first: "code_challenge", second: internal.sha(verifier) }, Pair { first: "code_challenge_method", second: "S256" },
+    ],
+    if List.contains(s.scopes, "openid") { [Pair { first: "nonce", second: internal.sha(state) }] } else { [] },
+    s.extra,
+  ]);
+  let kept = Text.join([state, verifier, std.Bytes.base64url(Bytes.fromText(next))], ".");
+  Response.redirect(s.page ++ "?" ++ std.Url.query(ask)) |> Response.withHeader("cache-control", "no-store") |> Response.withCookieFor(internal.cookie(req, s.id), kept, 600)
+}
+
+type Kept = { state: Text, verifier: Text, next: Text }
+
+fn internal.kept(t: Text): Option<Kept> {
+  let parts = Text.split(t, ".");
+  let next = Bytes.toText(std.Bytes.fromBase64url(List.get(parts, 2)?)?)?;
+  Some(Kept { state: List.get(parts, 0)?, verifier: List.get(parts, 1)?, next })
+}
+
+/// Reads the request that a service sends the browser back with, and trades its code for tokens.
+/// `back` is the address given to [leave]. Answer with [done], so that the code can't be tried
+/// again from this browser.
+pub fn arrive<e>(s: Service<{e}>, req: Request, back: Text): Result<Back, Problem> / {Clock, e} {
+  let k = match Option.andThen(Request.cookie(req, internal.cookie(req, s.id)), internal.kept) { Some(x) => Ok(x), None => Err(Lost) }?;
+  let said = fn(name: Text) => Option.withDefault(Request.query(req, name), "");
+  if k.state == "" || said("state") != k.state { Err(Lost) }
+  else if Option.isSome(s.issuer) && Option.isSome(Request.query(req, "iss")) && Request.query(req, "iss") != s.issuer { Err(Failed("the answer came from ${said("iss")}")) }
+  else if said("error") == "access_denied" { Err(Declined) }
+  else if said("error") != "" { Err(Failed("${s.name} answered ${said("error")}: ${said("error_description")}")) }
+  else if said("code") == "" { Err(Failed("${s.name} sent no code")) }
+  else {
+    let fields = [Pair { first: "grant_type", second: "authorization_code" }, Pair { first: "code", second: said("code") }, Pair { first: "redirect_uri", second: back }, Pair { first: "code_verifier", second: k.verifier }];
+    let j = internal.traded(s, fields)?;
+    let tokens = internal.tokens(s, j, internal.sha(k.state), Clock.now())?;
+    Ok(Back { tokens, next: k.next })
+  }
+}
+
+/// An answer after [arrive], with this browser's cookie for the service taken away.
+pub fn done<e>(s: Service<{e}>, req: Request, res: Response): Response {
+  Response.withHeader(Response.expireCookie(res, internal.cookie(req, s.id)), "cache-control", "no-store")
+}
+
+fn internal.traded<e>(s: Service<{e}>, fields: List<Pair<Text, Text>>): Result<Json, Problem> / {e} {
+  let req = Request.post(s.path) |> Request.withBody(std.Url.query(fields)) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") |> Request.withHeader("accept", "application/json");
+  match s.trade(req) {
+    Err(_why) => Err(Failed("${s.name} could not be reached")),
+    Ok(res) => {
+      let j = Option.withDefault(Json.parse(Response.body(res)), Json.from(()));
+      let text = fn(name: Text) => Option.withDefault(Option.andThen(Json.get(j, name), Json.text), "");
+      // GitHub says what is wrong with status 200.
+      if text("error") != "" { Err(Failed("${s.name} answered ${text("error")}: ${text("error_description")}")) }
+      else if Response.status(res) != 200 || text("access_token") == "" { Err(Failed("${s.name} answered ${Response.status(res)} without a token")) }
+      else { Ok(j) }
+    },
+  }
+}
+
+fn internal.tokens<e>(s: Service<{e}>, j: Json, nonce: Text, now: Int): Result<Tokens, Problem> {
+  let text = fn(name: Text) => Option.withDefault(Option.andThen(Json.get(j, name), Json.text), "");
+  // A service that leaves the scopes out gave all that was asked for. GitHub puts commas between.
+  let scopes = if text("scope") == "" { s.scopes } else { List.filter(Text.split(std.Text.replace(text("scope"), ",", " "), " "), fn(x) => x != "") };
+  let claims = if text("id_token") == "" { Ok(Json.from(())) } else { internal.claims(s, text("id_token"), nonce, now) }?;
+  Ok(Tokens { access: Secret.wrap(text("access_token")), scopes, claims })
+}
+
+// What an ID token says. It came straight from the service over TLS, in answer to our secret, so
+// its signature adds nothing (OpenID Connect Core, 3.1.3.7); whom it is for and when still count.
+fn internal.claims<e>(s: Service<{e}>, token: Text, nonce: Text, now: Int): Result<Json, Problem> {
+  let read = fn() => Json.parse(Bytes.toText(std.Bytes.fromBase64url(List.get(Text.split(token, "."), 1)?)?)?);
+  match read() {
+    None => Err(Failed("${s.name}'s ID token can't be read")),
+    Some(c) => {
+      let is = fn(name: Text, want: Text) => Option.andThen(Json.get(c, name), Json.text) == Some(want);
+      let fresh = Option.withDefault(Option.andThen(Json.get(c, "exp"), Json.int), 0) * 1000 > now;
+      let theirs = match s.issuer { Some(i) => is("iss", i), None => true };
+      if theirs && is("aud", s.client) && is("nonce", nonce) && fresh { Ok(c) } else { Err(Failed("${s.name}'s ID token is not for this sign-in")) }
+    },
+  }
+}
+
+// ---------- in tests ----------
+
+fn internal.testClaims(claims: Text): Text { "e30." ++ std.Bytes.base64url(Bytes.fromText(claims)) ++ ".c2ln" }
+
+fn internal.testService(answer: fn(Request) -> Result<Response, HttpFailure>): Service<{}> {
+  Service { id: "acme", name: "Acme", page: "https://acme.example/ask", client: "app-1", scopes: ["openid", "email"], extra: [Pair { first: "prompt", second: "select_account" }], issuer: Some("https://acme.example"), path: "/token", trade: answer, person: fn(_t) => Ok(Person { id: "1", name: "Ada", email: None, hosted: false }) }
+}
+
+fn internal.testBack(): Text { "https://app.example/back" }
+
+// The browser that left, back with this query. "STATE" in it is the state it left with.
+fn internal.testReturn(left: Response, query: Text): Request {
+  let cookie = Option.withDefault(List.get(Text.split(Option.withDefault(Response.header(left, "set-cookie"), ""), ";"), 0), "");
+  let value = Option.withDefault(List.get(Text.split(cookie, "="), 1), "");
+  let state = Option.withDefault(List.get(Text.split(value, "."), 0), "");
+  Request.new("GET", "/back?" ++ std.Text.replace(query, "STATE", state), "") |> Request.withCookie("__Host-oauth-acme", value)
+}
+
+fn internal.testLeave(s: Service<{}>): Response / {Random} { leave(s, Request.new("GET", "/go", ""), internal.testBack(), "/notes?x=1") }
+
+test leavesWithWhatTheServiceNeeds {
+  let r = internal.testLeave(internal.testService(fn(_r) => Ok(Response.ok(""))));
+  let to = Option.withDefault(Response.header(r, "location"), "");
+  let q = std.Url.parseQuery(Option.withDefault(List.get(Text.split(to, "?"), 1), ""));
+  let has = fn(k: Text) => Option.map(std.List.find(q, fn(p) => p.first == k), fn(p) => p.second);
+  let long = fn(k: Text) => Option.map(has(k), Text.length) == Some(43);
+  Text.startsWith(to, "https://acme.example/ask?") && has("client_id") == Some("app-1") && has("redirect_uri") == Some(internal.testBack()) && has("scope") == Some("openid email") && has("code_challenge_method") == Some("S256") && has("prompt") == Some("select_account")
+    && long("state") && long("code_challenge") && long("nonce") && has("code_challenge") != has("nonce")
+}
+
+test comesBackWithTokens {
+  let sent = fn(r: Request) => Request.path(r) == "/token" && Request.form(r, "code") == Some("c1") && Request.form(r, "grant_type") == Some("authorization_code") && Request.form(r, "redirect_uri") == Some(internal.testBack()) && Option.isSome(Request.form(r, "code_verifier"));
+  let s = internal.testService(fn(r) => if sent(r) { Ok(Response.text(200, """{"access_token":"t1","scope":"email,profile"}""")) } else { Ok(Response.text(400, "")) });
+  match arrive(s, internal.testReturn(internal.testLeave(s), "code=c1&state=STATE&iss=https%3A%2F%2Facme.example"), internal.testBack()) {
+    Ok(b) => b.next == "/notes?x=1" && Secret.equals(b.tokens.access, "t1") && b.tokens.scopes == ["email", "profile"],
+    Err(_) => false,
+  }
+}
+
+fn internal.testWhy(answer: Text, query: Text): Text / {Random, Clock} {
+  let s = internal.testService(fn(_r) => Ok(Response.text(200, answer)));
+  match arrive(s, internal.testReturn(internal.testLeave(s), query), internal.testBack()) { Ok(_) => "ok", Err(p) => match p { Declined => "declined", Lost => "lost", Failed(why) => why } }
+}
+
+test saysWhyNot {
+  let good = """{"access_token":"t1"}""";
+  [
+    internal.testWhy(good, "code=c1&state=STATE"), internal.testWhy(good, "code=c1&state=other"), internal.testWhy(good, "code=c1"), internal.testWhy(good, "error=access_denied&state=STATE"),
+    internal.testWhy(good, "code=c1&state=STATE&iss=https%3A%2F%2Fevil.example"), internal.testWhy("""{"error":"bad_verification_code","error_description":"It expired."}""", "code=c1&state=STATE"), internal.testWhy("oops", "code=c1&state=STATE"),
+  ] == ["ok", "lost", "lost", "declined", "the answer came from https://evil.example", "Acme answered bad_verification_code: It expired.", "Acme answered 200 without a token"]
+}
+
+test anotherBrowserIsLost {
+  let s = internal.testService(fn(_r) => Ok(Response.text(200, """{"access_token":"t1"}""")));
+  match arrive(s, Request.new("GET", "/back?code=c1&state=", ""), internal.testBack()) { Err(Lost) => true, _ => false }
+}
+
+test idTokensAreForThisSignIn {
+  let s = internal.testService(fn(_r) => Ok(Response.ok("")));
+  let good = fn(iss: Text, aud: Text, nonce: Text, exp: Int) => match internal.claims(s, internal.testClaims(Json.encode(Json.object(["iss", "aud", "nonce", "exp"], [Json.from(iss), Json.from(aud), Json.from(nonce), Json.from(exp)]))), "n1", 1000000) { Ok(_) => true, Err(_) => false };
+  let us = "https://acme.example";
+  [good(us, "app-1", "n1", 1001), good("https://evil.example", "app-1", "n1", 1001), good(us, "app-2", "n1", 1001), good(us, "app-1", "n2", 1001), good(us, "app-1", "n1", 1000)] == [true, false, false, false, false]
+}

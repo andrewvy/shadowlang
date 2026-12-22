@@ -1,4 +1,5 @@
-// shadowlang/accounts: people who sign in to an app, with a code sent by email or a passkey.
+// shadowlang/accounts: people who sign in to an app, with a code sent by email, a passkey, or
+// their account at another service.
 //
 // The library keeps its own tables and brings its own pages under /account. An app mounts the
 // routes, says who may sign up and how mail goes out, and guards its own routes with `signedIn`.
@@ -16,8 +17,9 @@ pub table users: Table<Text, User>
 // The id of the person with an address.
 table addresses: Table<Text, Text>
 
-// What a person has, so theirs are found without reading everyone's.
-type Held = { sessions: List<Text>, passkeys: List<Text> }
+// What a person has, so theirs are found without reading everyone's. `unproven` says that only
+// another service vouched for their address so far: see internal.proven.
+type Held = { sessions: List<Text>, passkeys: List<Text>, links: Option<List<Text>>, unproven: Option<Bool> }
 table held: Table<Text, Held>
 
 // A browser that is signed in, by the hash of its token.
@@ -26,7 +28,8 @@ table sessions: Table<Text, Session>
 
 // A sign-in under way, by the hash of its browser's token. The code is hashed with that token,
 // so the rows alone say neither.
-type Attempt = { email: Text, code: Text, tries: Int, next: Text, expires: Int }
+// `link` is the account at another service that the right code also ties to theirs.
+type Attempt = { email: Text, code: Text, tries: Int, next: Text, expires: Int, link: Option<Text> }
 table attempts: Table<Text, Attempt>
 
 // How much mail an address was sent since a moment.
@@ -39,6 +42,10 @@ table keys: Table<Text, Key>
 // A challenge a passkey must sign, once. `user` is who is adding a passkey, None to sign in.
 type Challenge = { user: Option<Text>, expires: Int }
 table challenges: Table<Text, Challenge>
+
+// Whose an account at another service is, by the service's id, a colon and its id for them.
+type Link = { user: Text, name: Text, created: Int, used: Int }
+table links: Table<Text, Link>
 
 // Addresses that may sign up when not everyone may.
 type Invite = { at: Int }
@@ -58,15 +65,16 @@ pub fn rename(id: Text, name: Text): Option<User> / {Db<users>} {
   Table.update(users, id, fn(u: Option<User>) => Option.map(u, fn(x: User) => User { name: short, ..x }))
 }
 
-/// Deletes a person's account: their row, their passkeys, and every browser they are signed in
+/// Deletes a person's account: their row, their passkeys, their ties to other services, and every browser they are signed in
 /// on. What the app keeps about them is the app's to delete.
-pub fn remove(id: Text): Bool / {Db<users>, Db<addresses>, Db<held>, Db<sessions>, Db<keys>, Db<invites>} {
+pub fn remove(id: Text): Bool / {Db<users>, Db<addresses>, Db<held>, Db<sessions>, Db<keys>, Db<links>, Db<invites>} {
   internal.together(fn() => match Table.get(users, id) {
     None => false,
     Some(u) => {
       let h = internal.heldBy(id);
       let _ = List.map(h.sessions, fn(s) => Table.delete(sessions, s));
       let _ = List.map(h.passkeys, fn(k) => Table.delete(keys, k));
+      let _ = List.map(internal.linksIn(h), fn(k) => Table.delete(links, k));
       let _ = Table.delete(held, id);
       let _ = Table.delete(addresses, u.email);
       let _ = Table.delete(invites, u.email);
@@ -77,8 +85,10 @@ pub fn remove(id: Text): Bool / {Db<users>, Db<addresses>, Db<held>, Db<sessions
 }
 
 fn internal.heldBy(id: Text): Held / {Db<held>} {
-  Option.withDefault(Table.get(held, id), Held { sessions: [], passkeys: [] })
+  Option.withDefault(Table.get(held, id), Held { sessions: [], passkeys: [], links: None, unproven: None })
 }
+
+fn internal.linksIn(h: Held): List<Text> { Option.withDefault(h.links, []) }
 
 // A transaction. When others keep getting in its way it tries on, until the request runs out.
 fn internal.together<a, e>(f: fn() -> a / {e}): a / {e} {
@@ -111,6 +121,7 @@ pub type Setup<e> = {
   home: Text,
   page: fn(Text, Html @Personal) -> Html,
   deliver: fn(email.Message @Personal) -> Result<Text, email.Problem> @Personal / {e},
+  services: List<oauth.Service<{e}>>,
 }
 
 /// A setup where anyone may sign up, with this library's own pages.
@@ -122,7 +133,7 @@ pub fn setup<e>(
   /// Sends one message: a function of yours that calls a provider's library.
   deliver: fn(email.Message @Personal) -> Result<Text, email.Problem> @Personal / {e},
 ): Setup<{e}> {
-  Setup { site, origin, who: Anyone, home: "/", page: fn(title: Text, body: Html) => ui.page("${title} · ${site}", ui.topBar(ui.bar(site)), ui.noHead(), body), deliver }
+  Setup { site, origin, who: Anyone, home: "/", page: fn(title: Text, body: Html) => ui.page("${title} · ${site}", ui.topBar(ui.bar(site)), ui.noHead(), body), deliver, services: [] }
 }
 
 // Passkeys belong to the host's name, without the scheme and port.
@@ -183,10 +194,10 @@ fn internal.spaced(code: Text): Text { Text.substring(code, 0, 4) ++ " " ++ Text
 
 type Begun = { token: Text, code: Text }
 
-fn internal.begin(a: Text, next: Text): Begun / {Db<attempts>, Random, Clock} {
+fn internal.begin(a: Text, next: Text, link: Option<Text>): Begun / {Db<attempts>, Random, Clock} {
   let token = internal.token();
   let code = std.Text.padStart(Int.toText(Random.int(100000000)), 8, "0");
-  Table.put(attempts, internal.hash(token), Attempt { email: a, code: internal.hash(token ++ ":" ++ code), tries: 0, next, expires: Clock.now() + 10 * internal.minute() });
+  Table.put(attempts, internal.hash(token), Attempt { email: a, code: internal.hash(token ++ ":" ++ code), tries: 0, next, expires: Clock.now() + 10 * internal.minute(), link });
   Begun { token, code }
 }
 
@@ -196,8 +207,8 @@ fn internal.mayJoin(who: Who, a: Text): Bool / {Db<addresses>, Db<invites>} {
 }
 
 // Every address is answered alike and gets a mail, so the page tells nobody who has an account.
-fn internal.ask<e>(s: Setup<{e}>, a: Text, next: Text): Result<Text, Text> / {Db<attempts>, Db<addresses>, Db<invites>, Db<mailed>, Random, Clock, Log, e} {
-  let b = internal.begin(a, next);
+fn internal.ask<e>(s: Setup<{e}>, a: Text, next: Text, link: Option<Text>): Result<Text, Text> / {Db<attempts>, Db<addresses>, Db<invites>, Db<mailed>, Random, Clock, Log, e} {
+  let b = internal.begin(a, next, link);
   let m = if internal.mayJoin(s.who, a) {
     email.message(a, "${internal.spaced(b.code)} is your ${s.site} code", "${internal.spaced(b.code)}\n\nEnter this code to sign in to ${s.site}. It works for 10 minutes, in the browser you asked from.\n\nIf you didn't ask for it, you can ignore this mail. Don't give the code to anyone.\n")
   } else {
@@ -234,6 +245,21 @@ fn internal.join(a: Text): User / {Db<addresses>, Db<users>, Random, Clock} {
   internal.together(fn() => match find(a) {
     Some(u) => u,
     None => { Table.put(users, fresh.id, fresh); Table.put(addresses, a, fresh.id); fresh }
+  })
+}
+
+// Someone just showed that an address is theirs. If only another service had vouched for it, the
+// account may be from someone who had the address before, so all ways in from before end here.
+fn internal.proven(user: Text): Unit / {Db<held>, Db<sessions>, Db<keys>, Db<links>} {
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    if h.unproven != Some(true) { () } else {
+      let _ = List.map(h.sessions, fn(x) => Table.delete(sessions, x));
+      let _ = List.map(h.passkeys, fn(x) => Table.delete(keys, x));
+      let _ = List.map(internal.linksIn(h), fn(x) => Table.delete(links, x));
+      let _ = Table.delete(held, user);
+      ()
+    }
   })
 }
 
@@ -419,6 +445,66 @@ fn internal.checkPasskey<e>(s: Setup<{e}>, answer: Json): Result<Text, Text> / {
   })
 }
 
+// ---------- other services ----------
+
+fn internal.service<e>(s: Setup<{e}>, req: Request): Option<oauth.Service<{e}>> {
+  std.List.find(s.services, fn(x) => Some(x.id) == Request.param(req, "service"))
+}
+
+fn internal.returnTo<e, x>(s: Setup<{e}>, v: oauth.Service<{x}>): Text { "${s.origin}/account/with/${v.id}/back" }
+
+// Ties an account at another service to a person. False when it is someone else's already.
+fn internal.tie(link: Text, user: Text, name: Text): Bool / {Db<links>, Db<held>, Clock} {
+  let now = Clock.now();
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    match Table.get(links, link) {
+      Some(l) => l.user == user,
+      None => if List.length(internal.linksIn(h)) >= 20 { false } else {
+        Table.put(links, link, Link { user, name, created: now, used: now });
+        Table.put(held, user, Held { links: Some(List.append(internal.linksIn(h), link)), ..h });
+        true
+      },
+    }
+  })
+}
+
+fn internal.untie(user: Text, link: Text): Unit / {Db<links>, Db<held>} {
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    if !List.contains(internal.linksIn(h), link) { () } else {
+      Table.put(held, user, Held { links: Some(List.filter(internal.linksIn(h), fn(x) => x != link)), ..h });
+      let _ = Table.delete(links, link);
+      ()
+    }
+  })
+}
+
+type Met = In(Text) | Prove(Text) | Uninvited | NoAddress
+
+// Who someone from another service is here. A service that runs the mailbox proves the address.
+// Any other one checked it once, perhaps long ago: that is enough to start an account, and not
+// to get into one that is there.
+fn internal.meet<e>(s: Setup<{e}>, link: Text, service: Text, p: oauth.Person @Personal): Met @Personal / {Db<links>, Db<held>, Db<users>, Db<addresses>, Db<invites>, Db<sessions>, Db<keys>, Random, Clock} {
+  let now = Clock.now();
+  match Table.get(links, link) {
+    Some(l) => { Table.put(links, link, Link { used: now, ..l }); In(l.user) },
+    None => match Option.andThen(p.email, internal.address) {
+      None => NoAddress,
+      Some(a) => if !internal.mayJoin(s.who, a) { Uninvited } else {
+        let isNew = std.Option.isNone(find(a));
+        if !isNew && !p.hosted { Prove(a) } else {
+          let u = internal.join(a);
+          let _ = if isNew && !std.Text.isBlank(p.name) { rename(u.id, p.name) } else { None };
+          if p.hosted { internal.proven(u.id) } else { Table.put(held, u.id, Held { unproven: Some(true), ..internal.heldBy(u.id) }) };
+          let _ = internal.tie(link, u.id, service);
+          In(u.id)
+        }
+      },
+    },
+  }
+}
+
 // ---------- the pages ----------
 
 /// The library's routes, all under /account. Mount them behind a guard that gives your
@@ -434,6 +520,8 @@ pub fn routes<e>(): Router<Setup<{e}>> {
     Route.post("/account/code", internal.codeSent),
     Route.post("/account/passkey/signin/begin", internal.passkeyBegin),
     Route.post("/account/passkey/signin/finish", internal.passkeyFinish),
+    Route.get("/account/with/:service", internal.withService),
+    Route.get("/account/with/:service/back", internal.fromService),
     Route.get("/account", internal.accountPage),
     Route.post("/account/name", internal.nameSent),
     Route.post("/account/signout", internal.signout),
@@ -441,6 +529,7 @@ pub fn routes<e>(): Router<Setup<{e}>> {
     Route.post("/account/passkeys/begin", internal.addBegin),
     Route.post("/account/passkeys/finish", internal.addFinish),
     Route.post("/account/passkeys/remove", internal.removeSent),
+    Route.post("/account/with/remove", internal.untieSent),
   ]))])
 }
 
@@ -486,6 +575,7 @@ fn internal.signinHtml<e>(s: Setup<{e}>, next: Text, address: Text, problem: Tex
     <form live live-passkey="signin" live-done={next} action="/account/passkey/signin/begin" method="post">
       <button class={internal.wide(ui.Secondary)}>Use a passkey</button>
     </form>
+    {if List.isEmpty(s.services) { ui.none() } else { <div class={ui.styles.stack()}>{List.map(s.services, fn(v) => <a class={internal.wide(ui.Secondary)} href={"/account/with/${v.id}?next=" ++ std.Url.encodeQueryValue(next)}>Continue with {v.name}</a>)}</div> }}
   </>))
 }
 
@@ -499,7 +589,7 @@ fn internal.signinSent<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>
   let typed = Option.withDefault(Request.form(req, "email"), "");
   internal.slowed(req, "mail", 10, fn() => match internal.address(typed) {
     None => internal.html(422, internal.signinHtml(s, next, typed, "That isn't an email address.")),
-    Some(a) => match internal.ask(s, a, next) {
+    Some(a) => match internal.ask(s, a, next, None) {
       Err(why) => internal.html(503, internal.signinHtml(s, next, typed, why)),
       Ok(token) => Response.withCookieFor(Response.redirect("/account/code"), internal.cookie(req, "signin"), token, 600),
     },
@@ -525,16 +615,86 @@ fn internal.codePage<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, 
   }
 }
 
-fn internal.codeSent<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, Db<addresses>, Db<users>, Db<invites>, Db<sessions>, Db<held>, Random, Clock, RateLimit} {
+fn internal.codeSent<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, Db<addresses>, Db<users>, Db<invites>, Db<sessions>, Db<held>, Db<keys>, Db<links>, Random, Clock, RateLimit} {
   let token = Option.withDefault(Request.cookie(req, internal.cookie(req, "signin")), "");
   let over = fn() => internal.html(422, internal.signinHtml(s, s.home, "", "That code has run out. Ask for a new one."));
   internal.slowed(req, "try", 60, fn() => match internal.tryCode(token, Option.withDefault(Request.form(req, "code"), "")) {
     Over => over(),
     Wrong(t) => internal.html(422, internal.codeHtml(s, t, "That isn't the code.")),
     Right(t) => if !internal.mayJoin(s.who, t.email) { over() } else {
-      Response.expireCookie(internal.enter(req, internal.join(t.email).id, Response.redirect(t.next)), internal.cookie(req, "signin"))
+      let id = internal.join(t.email).id;
+      internal.proven(id);
+      let _ = match t.link { Some(l) => internal.tie(l, id, internal.nameOf(s, l)), None => true };
+      Response.expireCookie(internal.enter(req, id, Response.redirect(t.next)), internal.cookie(req, "signin"))
     },
   })
+}
+
+fn internal.nameOf<e>(s: Setup<{e}>, link: Text): Text {
+  match std.List.find(s.services, fn(v) => Text.startsWith(link, v.id ++ ":")) { Some(v) => v.name, None => "" }
+}
+
+// Off to another service, to sign in or, for someone who is, to tie it to their account.
+fn internal.withService<e>(s: Setup<{e}>, req: Request): Response / {Random, RateLimit} {
+  internal.slowed(req, "try", 60, fn() => match internal.service(s, req) {
+    None => Response.error(404, "no such service"),
+    Some(v) => oauth.leave(v, req, internal.returnTo(s, v), internal.next(s, Request.query(req, "next"))),
+  })
+}
+
+fn internal.fromService<e>(s: Setup<{e}>, req: Request): Response @Personal / {Db<attempts>, Db<addresses>, Db<users>, Db<invites>, Db<mailed>, Db<sessions>, Db<held>, Db<keys>, Db<links>, Random, Clock, Log, RateLimit, e} {
+  internal.slowed(req, "try", 60, fn() => match internal.service(s, req) {
+    None => Response.error(404, "no such service"),
+    Some(v) => oauth.done(v, req, internal.arrived(s, v, req)),
+  })
+}
+
+fn internal.arrived<e>(s: Setup<{e}>, v: oauth.Service<{e}>, req: Request): Response @Personal / {Db<attempts>, Db<addresses>, Db<users>, Db<invites>, Db<mailed>, Db<sessions>, Db<held>, Db<keys>, Db<links>, Random, Clock, Log, e} {
+  let here = internal.here(req);
+  // What went wrong, on the page they left from.
+  let sorry = fn(status: Int, why: Text) => match here {
+    Some(h) => internal.html(status, internal.accountOf(s, req, h, why)),
+    None => internal.html(status, internal.signinHtml(s, s.home, "", why)),
+  };
+  match oauth.arrive(v, req, internal.returnTo(s, v)) {
+    Err(p) => match p {
+      Declined => Response.redirect(if Option.isSome(here) { "/account" } else { "/account/signin" }),
+      Lost => sorry(422, "That took too long, or began in another browser. Try again."),
+      Failed(why) => { Log.info("accounts: " ++ why); sorry(502, "${v.name} didn't let you in. Try again, or use another way.") },
+    },
+    Ok(b) => match v.person(b.tokens) {
+      Err(why) => sorry(422, why),
+      Ok(p) => {
+        let link = v.id ++ ":" ++ p.id;
+        match here {
+          Some(h) => internal.tieHere(s, v.name, link, h, req),
+          None => match internal.meet(s, link, v.name, p) {
+            In(user) => internal.enter(req, user, Response.redirect(b.next)),
+            Uninvited => sorry(403, "New people need an invitation here, and the address you have at ${v.name} has none."),
+            NoAddress => sorry(422, "${v.name} has no address of yours that it checked. Sign in with a code instead."),
+            Prove(a) => match internal.ask(s, a, b.next, Some(link)) {
+              Err(why) => sorry(503, why),
+              Ok(token) => Response.withCookieFor(Response.redirect("/account/code"), internal.cookie(req, "signin"), token, 600),
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+// Whoever ties a service to an account can sign in with it, so the person is told by mail.
+fn internal.tieHere<e>(s: Setup<{e}>, name: Text, link: Text, h: Here, req: Request): Response @Personal / {Db<links>, Db<held>, Db<sessions>, Db<keys>, Clock, Log, e} {
+  if List.contains(internal.linksIn(internal.heldBy(h.user.id)), link) { Response.redirect("/account") }
+  else if !internal.tie(link, h.user.id, name) { internal.html(409, internal.accountOf(s, req, h, "That ${name} account belongs to another account here.")) }
+  else {
+    let _ = internal.sendNow(s, email.message(h.user.email, "${name} was added to your ${s.site} account", "A ${name} account can now sign in to your ${s.site} account. It was added from ${internal.client(req)}.\n\nIf that wasn't you, remove it and sign out everywhere else:\n\n${s.origin}/account\n"));
+    Response.redirect("/account")
+  }
+}
+
+fn internal.untieSent<e>(_s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Db<held>, Db<links>, Clock} {
+  internal.mine(req, fn(h) => { internal.untie(h.user.id, Option.withDefault(Request.form(req, "id"), "")); Response.redirect("/account") })
 }
 
 fn internal.passkeyBegin<e>(s: Setup<{e}>, req: Request): Response / {Db<challenges>, Random, Clock, RateLimit} {
@@ -561,11 +721,12 @@ fn internal.mine<e>(req: Request, f: fn(Here) -> Response / {e}): Response / {Db
   }
 }
 
-fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, on: List<Device>): Html @Personal {
+fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, tied: List<Pair<Text, Link>>, on: List<Device>, problem: Text): Html @Personal {
   let day = fn(t: std.Instant) => Text.substring(std.Time.iso(t), 0, 10);
   let small = fn(label: Text, about: Text) => <button class={ui.buttonStyle(ui.Secondary)} aria-label={about}>{label}</button>;
   s.page("Your account", <div class={css.all([ui.styles.stack(), ui.styles.form()])}>
     <h1>Your account</h1>
+    {internal.wrong(problem)}
     <form class={ui.styles.form()} method="post" action="/account/name">
       {ui.field("Name", <input name="name" value={me.name} maxlength="80" autocomplete="name" required />, "You sign in as ${me.email}.")}
       <div>{ui.button(ui.Secondary, "Save")}</div>
@@ -577,6 +738,12 @@ fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, on: 
         <form method="post" action="/account/passkeys/remove"><input type="hidden" name="id" value={k.id} />{small("Remove", "Remove " ++ k.name)}</form></td></tr>)}</>) }}
       <form live live-passkey="create" action="/account/passkeys/begin" method="post">{ui.button(ui.Secondary, "Add a passkey")}</form>
     </section>
+    {if List.isEmpty(s.services) && List.isEmpty(tied) { ui.none() } else { <section class={ui.styles.section()}>
+      <h2>Other ways to sign in</h2>
+      {if List.isEmpty(tied) { ui.none() } else { ui.table(["Service", "Added", "Last used", ""], <>{List.map(tied, fn(l) => <tr><td>{l.second.name}</td><td>{day(std.Time.fromMs(l.second.created))}</td><td>{day(std.Time.fromMs(l.second.used))}</td><td>
+        <form method="post" action="/account/with/remove"><input type="hidden" name="id" value={l.first} />{small("Remove", "Remove " ++ l.second.name)}</form></td></tr>)}</>) }}
+      <div class={ui.styles.row()}>{List.map(s.services, fn(v) => <a class={ui.buttonStyle(ui.Secondary)} href={"/account/with/${v.id}?next=%2Faccount"}>Add {v.name}</a>)}</div>
+    </section> }}
     <section class={ui.styles.section()}>
       <h2>Where you are signed in</h2>
       {ui.table(["Browser", "Since", "Last seen", ""], <>{List.map(on, fn(d) => <tr><td>{d.client}</td><td>{day(d.since)}</td><td>{day(d.seen)}</td><td>
@@ -589,8 +756,14 @@ fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, on: 
   </div>)
 }
 
-fn internal.accountPage<e>(s: Setup<{e}>, req: Request): Response @Personal / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Clock} {
-  internal.mine(req, fn(h) => internal.html(200, internal.accountHtml(s, h.user, passkeysOf(h.user.id), devices(req, h.user.id))))
+fn internal.accountOf<e>(s: Setup<{e}>, req: Request, h: Here, problem: Text): Html @Personal / {Db<sessions>, Db<held>, Db<keys>, Db<links>, Clock} {
+  let ids = internal.linksIn(internal.heldBy(h.user.id));
+  let tied = std.List.filterMap(std.List.zip(ids, Table.getMany(links, ids)), fn(p) => Option.map(p.second, fn(l: Link) => Pair { first: p.first, second: l }));
+  internal.accountHtml(s, h.user, passkeysOf(h.user.id), tied, devices(req, h.user.id), problem)
+}
+
+fn internal.accountPage<e>(s: Setup<{e}>, req: Request): Response @Personal / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Db<links>, Clock} {
+  internal.mine(req, fn(h) => internal.html(200, internal.accountOf(s, req, h, "")))
 }
 
 fn internal.nameSent<e>(_s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Clock} {
@@ -693,7 +866,7 @@ test aCodeNeedsItsBrowser {
 }
 
 test fiveWrongCodesEndIt {
-  let b = internal.begin("ada@example.com", "/");
+  let b = internal.begin("ada@example.com", "/", None);
   let wrong = if b.code == "00000000" { "11111111" } else { "00000000" };
   let tried = List.map(List.range(0, 5), fn(_n) => match internal.tryCode(b.token, wrong) { Wrong(_) => "wrong", Over => "over", Right(_) => "right" });
   tried == ["wrong", "wrong", "wrong", "wrong", "over"] && match internal.tryCode(b.token, b.code) { Over => true, _ => false }
@@ -744,8 +917,9 @@ test sessionsEnd {
 test removingLeavesNothing {
   let req = asUser(Request.new("GET", "/", ""), "ada@example.com");
   let id = Option.withDefault(Option.map(who(req), fn(u) => u.id), "");
+  let _ = internal.tie("acorn:7", id, "Acorn");
   let gone = remove(id);
-  gone && !remove(id) && std.Option.isNone(who(req)) && std.Option.isNone(find("ada@example.com")) && Table.count(sessions) + Table.count(held) + Table.count(addresses) == 0
+  gone && !remove(id) && std.Option.isNone(who(req)) && std.Option.isNone(find("ada@example.com")) && Table.count(sessions) + Table.count(held) + Table.count(addresses) + Table.count(links) == 0
 }
 
 test formsFromOtherSitesAreRefused {
@@ -767,10 +941,90 @@ test aChallengeIsSpentOnce {
   std.Option.isNone(toSignIn) && std.Option.isNone(again) && Option.isSome(internal.spend(next, None)) && std.Option.isNone(internal.spend(next, None))
 }
 
+// A service whose code says who comes back: "7 ada@example.com hosted".
+fn internal.testService(): oauth.Service<{Db}> {
+  oauth.Service {
+    id: "acorn", name: "Acorn", page: "https://acorn.example/ask", client: "app-1", scopes: ["who"], extra: [], issuer: None, path: "/token",
+    trade: fn(r) => Ok(Response.json(200, Json.object(["access_token", "scope"], [Json.from("t"), Json.from(Option.withDefault(Request.form(r, "code"), ""))]))),
+    person: fn(t: oauth.Tokens) => Ok(oauth.Person { id: Option.withDefault(List.get(t.scopes, 0), ""), name: "Ada L", email: List.get(t.scopes, 1), hosted: List.contains(t.scopes, "hosted") }),
+  }
+}
+fn internal.testServed(_req: Request): Result<Setup<{Db}>, HttpError> { Ok(Setup { services: [internal.testService()], ..setup("Acme", "https://acme.example", internal.testMail) }) }
+fn internal.testPicky(_req: Request): Result<Setup<{Db}>, HttpError> { Ok(Setup { who: Invited([]), services: [internal.testService()], ..setup("Acme", "https://acme.example", internal.testMail) }) }
+fn internal.testServing(): Router { Router.routes([Route.with(internal.testServed, routes())]) }
+
+// Someone goes to the service and comes back, in the browser that `at` is a request of.
+fn internal.testVia(app: Router, at: Request, code: Text): Response / {Test} {
+  let open = fn(path: Text) => { let r = Request.new("GET", path, ""); match Request.cookie(at, "__Host-session") { Some(c) => Request.withCookie(r, "__Host-session", c), None => r } };
+  let left = Router.handle(app, open("/account/with/acorn?next=%2Fnotes"));
+  let state = Option.withDefault(List.get(Text.split(Option.withDefault(List.get(Text.split(Option.withDefault(Response.header(left, "location"), ""), "state="), 1), ""), "&"), 0), "");
+  Router.handle(app, internal.carry(open("/account/with/acorn/back?state=${state}&code=${std.Url.encodeForm(code)}"), "oauth-acorn", left))
+}
+fn internal.testNew(): Request { Request.new("GET", "/", "") }
+fn internal.testWho(res: Response): Text / {Db<sessions>, Db<users>, Clock} {
+  Option.withDefault(Option.map(who(internal.carry(internal.testNew(), "session", res)), fn(u) => u.name), "nobody")
+}
+
+test aServiceSignsPeopleIn {
+  let app = internal.testServing();
+  let first = internal.testVia(app, internal.testNew(), "7 ada@example.com");
+  let again = internal.testVia(app, internal.testNew(), "7 other@example.com");
+  Response.header(first, "location") == Some("/notes") && internal.testWho(first) == "Ada L" && internal.testWho(again) == "Ada L" && Table.count(users) == 1 && internal.testSent() == ""
+}
+
+test anAccountNeedsMoreThanAnOldCheck {
+  let app = internal.testServing();
+  let _ada = asUser(internal.testNew(), "ada@example.com");
+  let asked = internal.testVia(app, internal.testNew(), "7 ada@example.com");
+  let code = Text.substring(internal.testSent(), 0, 9);
+  let proved = Router.handle(app, internal.carry(internal.testCode(code), "signin", asked));
+  let after = internal.testVia(app, internal.testNew(), "7 ada@example.com");
+  let run = internal.testVia(app, internal.testNew(), "8 ada@example.com hosted");
+  Response.header(asked, "location") == Some("/account/code") && internal.testWho(asked) == "nobody" && Response.header(proved, "location") == Some("/notes") && internal.testWho(after) == "ada" && internal.testWho(run) == "ada" && Table.count(users) == 1
+}
+
+test provingAnAddressEndsWhatCameBefore {
+  let app = internal.testServing();
+  let squatter = internal.testVia(app, internal.testNew(), "7 ada@example.com");
+  let _more = internal.testVia(app, internal.carry(internal.testNew(), "session", squatter), "9 eve@example.com hosted");
+  let two = Table.count(links);
+  let asked = Router.handle(app, internal.testAsk("ada@example.com"));
+  let sent = Option.withDefault(List.get(List.reverse(Text.split(internal.testSent(), "\n")), 1), "");
+  let ada = Router.handle(app, internal.carry(internal.testCode(Text.substring(sent, 0, 9)), "signin", asked));
+  two == 2 && internal.testWho(ada) == "Ada L" && internal.testWho(squatter) == "nobody" && Table.count(links) == 0
+}
+
+test aServiceIsTiedToWhoIsSignedIn {
+  let app = internal.testServing();
+  let ada = asUser(internal.testNew(), "ada@example.com");
+  let bo = asUser(internal.testNew(), "bo@example.com");
+  let tied = internal.testVia(app, ada, "7 else@example.com");
+  let taken = internal.testVia(app, bo, "7 else@example.com");
+  let id = Option.withDefault(Option.map(who(ada), fn(u) => u.id), "");
+  let was = internal.testWho(internal.testVia(app, internal.testNew(), "7"));
+  internal.untie("someone", "acorn:7");
+  let kept = Table.count(links);
+  internal.untie(id, "acorn:7");
+  Response.header(tied, "location") == Some("/account") && internal.testSent() == "Acorn was added to your Acme account\n" && Response.status(taken) == 409 && was == "ada" && kept == 1 && Table.count(links) == 0
+}
+
+test aServiceLetsInOnlyTheInvited {
+  let app = Router.routes([Route.with(internal.testPicky, routes())]);
+  let before = internal.testVia(app, internal.testNew(), "7 ada@example.com hosted");
+  let none = internal.testVia(app, internal.testNew(), "7");
+  let _ = allow("ada@example.com");
+  Response.status(before) == 403 && Response.status(none) == 422 && internal.testWho(internal.testVia(app, internal.testNew(), "7 ada@example.com hosted")) == "Ada L"
+}
+
+test comingBackNeedsTheBrowserThatLeft {
+  let res = Router.handle(internal.testServing(), Request.new("GET", "/account/with/acorn/back?state=x&code=7", ""));
+  Response.status(res) == 422 && Response.status(Router.handle(internal.testServing(), Request.new("GET", "/account/with/other", ""))) == 404
+}
+
 test tidyKeepsWhatIsGood {
   let req = asUser(Request.new("GET", "/", ""), "ada@example.com");
-  let b = internal.begin("ada@example.com", "/");
-  Table.put(attempts, "old", Attempt { email: "x@example.com", code: "", tries: 0, next: "/", expires: Clock.now() - 1 });
+  let b = internal.begin("ada@example.com", "/", None);
+  Table.put(attempts, "old", Attempt { email: "x@example.com", code: "", tries: 0, next: "/", expires: Clock.now() - 1, link: None });
   Table.put(sessions, "old", Session { user: "nobody", client: "", created: 0, seen: 0 });
   tidy();
   Option.isSome(who(req)) && Option.isSome(internal.attempt(b.token)) && Table.count(attempts) == 1
