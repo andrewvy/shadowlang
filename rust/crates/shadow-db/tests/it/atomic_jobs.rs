@@ -60,7 +60,48 @@ fn mailInside(): Result<Int, Text> / {Db, Net} {
 fn plain(): Unit / {Jobs, Net} { Jobs.enqueue(notify, "dee") }
 
 fn owners(): List<Text> / {Db} { List.map(Table.rows(accounts), fn(a) => a.owner) }
+
+// A handler of writes gets a job as a change: it passes the job on, leaves it out, or keeps it for later.
+fn passedOn(): Unit / {Db, Jobs, Net} { handle Jobs.enqueue(notify, "eve") with Db { write(cs) => resume(Db.write(cs)) } }
+fn leftOut(): Unit / {Db, Jobs, Net} { handle Jobs.enqueue(notify, "eve") with Db { write(cs) => resume(true) } }
+fn kept(): Unit / {Db, Jobs, Net} {
+  handle { Jobs.enqueueOnce("k", notify, "a"); Table.put(accounts, "eve", Account { owner: "Eve", balance: 0 }); Jobs.enqueueOnce("k", notify, "b"); }
+  with Db(all: List<DbChange> = []) { write(cs) => resume(true, List.concat(all, cs)), return(v) => { Db.write(all); v } }
+}
+// The first try expects an account that is not there.
+fn secondTry(): List<Bool> / {Db, Jobs, Net} {
+  let missing = DbChange { table: Table.ref(accounts), key: Json.from("nobody"), expect: ExpectRow(Json.from(1)), then: ThenKeep };
+  handle { Jobs.enqueue(notify, "eve"); [] } with Db(tries: List<Bool> = []) {
+    write(cs) => { let first = Db.write(List.append(cs, missing)); let second = Db.write(cs); resume(true, [first, second]) },
+    return(_) => tries,
+  }
+}
+// It can't say what runs, or with what.
+fn change(f: fn(DbChange) -> DbChange): Unit / {Db, Jobs, Net} {
+  handle Jobs.enqueue(notify, "eve") with Db { write(cs) => resume(Db.write(List.map(cs, f))) }
+}
+fn changedJob(): Unit / {Db, Jobs, Net} {
+  change(fn(c) => DbChange { table: c.table, key: c.key, expect: c.expect, then: ThenPut(Json.from("{\"f\":\"sh2_0\",\"arg\":41}")) })
+}
+fn changedKey(): Unit / {Db, Jobs, Net} { change(fn(c) => DbChange { table: c.table, key: Json.from("job:1"), expect: c.expect, then: c.then }) }
+fn droppedJob(): Unit / {Db, Jobs, Net} { change(fn(c) => DbChange { table: c.table, key: c.key, expect: c.expect, then: ThenDelete }) }
 "#;
+
+/// The answer, and the jobs the run queued.
+type Ran = (Result<serde_json::Value, String>, usize);
+
+/// What the functions above answer, and how many jobs each queues.
+fn jobs_through_a_handler(c: &dyn Fn(&str) -> Ran) {
+    let unit = Ok(serde_json::json!(null));
+    assert_eq!(c("passedOn"), (unit.clone(), 1));
+    assert_eq!(c("leftOut"), (unit.clone(), 0));
+    assert_eq!(c("kept"), (unit, 1));
+    assert_eq!(c("secondTry"), (Ok(serde_json::json!([false, true])), 1));
+    for name in ["changedJob", "changedKey", "droppedJob"] {
+        let (r, jobs) = c(name);
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("a handler of Db.write changed a job")) && jobs == 0, "{name}: {r:?}");
+    }
+}
 
 fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
     let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap();
@@ -75,8 +116,8 @@ fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
     (CodebaseDefs::new(cb), ns)
 }
 
-/// The answer, and the jobs the run queued (by the effect events the runtime records).
-fn call(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap, name: &str, compiled: bool) -> (Result<serde_json::Value, String>, usize) {
+/// Run a function. The jobs are counted by the effect events the runtime records.
+fn call(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &NsMap, name: &str, compiled: bool) -> Ran {
     let granted = HashSet::from(["Db<accounts>".to_string(), "Jobs".to_string(), "Net".to_string()]);
     let rt = Runtime::new(defs.clone(), RuntimeOptions { handler, granted: Some(granted), fuel: Some(5_000_000) }).compiled(compiled);
     let r = rt.call(&ns[name], vec![]).map(|v| to_json(&v)).map_err(|e| e.message().to_string());
@@ -131,6 +172,11 @@ fn jobs_in_the_transaction(url: String, compiled: bool) {
             tables.forget_job(id).unwrap();
         }
         assert!(tables.queued_jobs(10).unwrap().is_empty());
+
+        jobs_through_a_handler(&c);
+        let mut args: Vec<String> = tables.queued_jobs(10).unwrap().iter().map(|(_, j)| serde_json::from_str::<JobEntry>(j).unwrap().arg.to_string()).collect();
+        args.sort();
+        assert_eq!(args, ["\"b\"", "\"eve\"", "\"eve\""]);
     }
 }
 
@@ -147,5 +193,6 @@ fn jobs_are_queued_after_the_writes_with_store_tables() {
         assert!(r.is_err() && jobs == 0, "{r:?}");
         assert_eq!(c("owners").0, Ok(serde_json::json!(["Ada"])));
         assert_eq!(c("plain"), (Ok(serde_json::json!(null)), 1));
+        jobs_through_a_handler(&c);
     }
 }

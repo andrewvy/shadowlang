@@ -19,7 +19,6 @@ use shadow_core::short_hash;
 use shadow_lang::lexer::lex;
 use shadow_lang::lint::LintConfig;
 use shadow_lang::parser::parse_program;
-use shadow_lang::print::print_def;
 use shadow_lang::surface::Decl;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -219,12 +218,11 @@ pub fn fingerprint(text: &str) -> String {
 // ---------- rendering ----------
 
 pub fn render_def(cb: &Codebase, ns: &NsMap, name: &str, hash: &str) -> String {
-    print_def(name, &cb.def(hash), hash, &cb.names(ns))
+    render_def_checked(cb, ns, name, hash, &[]).unwrap_or_else(|| panic!("definition {hash} is not loaded"))
 }
 
 fn render_def_checked(cb: &Codebase, ns: &NsMap, name: &str, hash: &str, imports: &[shadow_lang::surface::Import]) -> Option<String> {
-    let names = cb.names(ns);
-    cb.try_def(hash).map(|d| print_def(name, &d, hash, &shadow_lang::print::Imported { names: &names, imports }))
+    cb.print(&cb.naming(ns), name, hash, imports)
 }
 
 /// The text of a one-definition document, as an editor opens it.

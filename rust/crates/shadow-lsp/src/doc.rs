@@ -2,7 +2,7 @@
 //! out: name lookup and reference sites for a
 //! document, and `checkWorkbench`, a dry run of a save over an overlay store.
 
-use crate::sites::{Site, SiteLookup, decl_sites};
+use crate::sites::{Site, SiteLookup, Target, decl_sites};
 use crate::util::index_of;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -75,28 +75,33 @@ impl<'a> DocLookup<'a> {
         out
     }
 
-    fn is_type(&self, h: &str) -> Option<bool> {
-        self.cb.try_def(h).map(|d| matches!(*d, Def::Type(_)))
+    /// The first of a name's full names the namespace has, if it is a type (or is not).
+    fn stored(&self, name: &str, is_type: bool) -> Option<Target> {
+        self.full_names(name).into_iter().find_map(|n| {
+            let h = self.ns.get(&n)?;
+            let typed = self.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Type(_)));
+            (typed == is_type).then(|| Target::Stored(n, h.clone()))
+        })
     }
 }
 
 impl SiteLookup for DocLookup<'_> {
-    fn term(&self, name: &str) -> Option<String> {
+    fn term(&self, name: &str) -> Option<Target> {
         if self.doc_terms.contains(name) {
-            return Some(format!("doc:{name}"));
+            return Some(Target::Doc(name.to_string()));
         }
-        self.full_names(name).iter().find_map(|n| self.ns.get(n).filter(|h| self.is_type(h) != Some(true)).cloned())
+        self.stored(name, false)
     }
-    fn type_(&self, name: &str) -> Option<String> {
+    fn type_(&self, name: &str) -> Option<Target> {
         if self.doc_types.iter().any(|(n, _)| n == name) {
-            return Some(format!("doc:{name}"));
+            return Some(Target::Doc(name.to_string()));
         }
-        self.full_names(name).iter().find_map(|n| self.ns.get(n).filter(|h| self.is_type(h) == Some(true)).cloned())
+        self.stored(name, true)
     }
-    fn ctor(&self, name: &str) -> Option<String> {
+    fn ctor(&self, name: &str) -> Option<Target> {
         for (tn, ctors) in &self.doc_types {
             if ctors.iter().any(|c| name == c || name == format!("{tn}.{c}")) {
-                return Some(format!("doc:{tn}"));
+                return Some(Target::Doc(tn.clone()));
             }
         }
         let names = self.full_names(name);
@@ -104,7 +109,7 @@ impl SiteLookup for DocLookup<'_> {
             let Some(d) = self.cb.try_def(h) else { continue };
             let Def::Type(t) = &*d else { continue };
             if t.variants.iter().flatten().any(|(c, _)| names.iter().any(|n| n == c || *n == format!("{tn}.{c}"))) {
-                return Some(h.clone());
+                return Some(Target::Stored(tn.clone(), h.clone()));
             }
         }
         None

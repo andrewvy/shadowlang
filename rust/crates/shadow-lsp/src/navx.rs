@@ -12,6 +12,7 @@ use shadow_core::short_hash;
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::core::direct_deps;
+use shadow_tools::nav::{Navigator, served_name};
 use std::collections::HashMap;
 
 /// hash -> names of the tests whose dependency closure reaches it.
@@ -91,18 +92,8 @@ async fn route_rows(envs: &mut Environments, rec: &EnvRecord) -> R<Vec<RouteRow>
         .collect())
 }
 
-async fn reach_names(envs: &mut Environments, hash: &str, ns: &NsMap) -> R<Vec<String>> {
-    use shadow_lang::print::Names;
-    let closure = envs.cb.closure(&[hash.to_string()]).await?;
-    let names = envs.cb.names(ns);
-    let mut out: Vec<String> = closure.iter().map(|h| names.term(h).unwrap_or_else(|| short_hash(h).to_string())).collect();
-    js_sort(&mut out);
-    Ok(out)
-}
-
 /// Every route in every environment: the handler, whether it is live, and what it reaches (as JSON, in a fixed key order).
 pub async fn routes(envs: &mut Environments, branch: &str) -> R<Vec<Map<String, Value>>> {
-    use shadow_lang::print::Names;
     let h = envs.cb.ns_hash_of(branch).await?;
     let branch_ns = envs.cb.get_ns(&h).await?;
     envs.cb.load_ns(&branch_ns).await?;
@@ -117,11 +108,11 @@ pub async fn routes(envs: &mut Environments, branch: &str) -> R<Vec<Map<String, 
         for row in route_rows(envs, &rec).await? {
             let hash = row.pinned.clone().or_else(|| branch_ns.get(&row.name).cloned());
             let shown = match &row.pinned {
-                Some(p) => envs.cb.names(&env_ns).term(p).unwrap_or_else(|| row.name.clone()),
+                Some(p) => served_name(&envs.cb, &env_ns, &row.name, p),
                 None => row.name.clone(),
             };
             let reaches = match &hash {
-                Some(h) => reach_names(envs, h, if row.pinned.is_some() { &env_ns } else { &branch_ns }).await?,
+                Some(h) => Navigator::new(envs).reach_names(if row.pinned.is_some() { &env_ns } else { &branch_ns }, &shown, h).await?,
                 None => vec![],
             };
             let current = hash.is_some() && branch_ns.get(&shown) == hash.as_ref();

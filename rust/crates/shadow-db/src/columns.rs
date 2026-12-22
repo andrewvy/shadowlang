@@ -120,10 +120,15 @@ impl TypeEnv {
     }
 }
 
-/// Replace type parameters with arguments, and `self` with the type being expanded.
+/// Replace type parameters with arguments, and `self` with the type being expanded, which
+/// may have other arguments inside itself.
 fn subst(t: &Type, args: &[Type], this: &Type) -> Type {
     match t {
         Type::Param { i } => args.get(*i as usize).cloned().unwrap_or(Type::Json),
+        Type::SelfRef { args: Some(own) } if !own.is_empty() => {
+            let own = own.iter().map(|a| subst(a, args, this)).collect();
+            if let Type::Named { h, .. } = this { Type::Named { h: h.clone(), args: Some(own) } } else { this.clone() }
+        }
         Type::SelfRef { .. } => this.clone(),
         Type::List { a } => Type::List { a: Box::new(subst(a, args, this)) },
         Type::Option { a } => Type::Option { a: Box::new(subst(a, args, this)) },

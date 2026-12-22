@@ -19,10 +19,11 @@ use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
 use crate::regions::{HNode, Handlers, Mark};
 use crate::value::*;
+use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, subst_params};
+use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, map_type};
 use shadow_lang::regions::Edge;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -283,6 +284,10 @@ enum Called {
     Jet(crate::jets::Jet),
 }
 
+/// A queued job's operation and its arguments, by the key and the row that a handler of `Db.write`
+/// is given for it.
+type QueuedJobs = std::collections::HashMap<(String, String), (String, Vec<Value>)>;
+
 pub struct Runtime {
     defs: Arc<dyn Defs>,
     handler: Arc<dyn EffectHandler>,
@@ -342,8 +347,8 @@ pub struct Runtime {
     pub(crate) branches: Cell<usize>,
     /// A workflow's journal (durable.rs): with one, every granted effect is answered from it or recorded in it.
     journal: Option<Arc<dyn crate::durable::Journal>>,
-    /// Jobs a transaction queued, by their id in it, until its batch is written (`job_via_core`).
-    queued: RefCell<std::collections::HashMap<String, (String, Vec<Value>)>>,
+    /// Jobs queued where a handler in the program wraps Db.write, until it writes them (`job_via_core`).
+    queued: RefCell<QueuedJobs>,
     /// Where `Stream.write` sends, while the body of a `Response.stream` runs (`run_stream_body`).
     sink: RefCell<Option<Sink>>,
 }
@@ -1197,8 +1202,9 @@ impl Runtime {
             "Db.write" => {
                 let changes = core_changes(args.first().unwrap_or(&Value::Unit)).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
                 let n = changes.len();
-                let table_of = |c: &Value| c.as_list().and_then(|l| l.first().cloned()).unwrap_or_default();
-                let (jobs, rows): (Vec<Value>, Vec<Value>) = changes.iter().cloned().partition(|c| is_jobs_table(&table_of(c)));
+                let part = |c: &Value, i: usize| c.as_list().and_then(|l| l.get(i)).cloned().unwrap_or_default();
+                let (jobs, rows): (Vec<Value>, Vec<Value>) = changes.iter().cloned().partition(|c| is_jobs_table(&part(c, 0)));
+                let jobs = self.queued_jobs(jobs.iter().map(|c| (part(c, 1), part(c, 3))))?;
                 // Where jobs are kept apart from the tables, the jobs are queued once the rows are in.
                 let later = !jobs.is_empty() && !self.handler.jobs_with_tables();
                 let result = if !later {
@@ -1209,11 +1215,9 @@ impl Runtime {
                     self.tables("Table.write", &[Value::list(rows)])?
                 };
                 self.record(op, vec![Value::Int(n as i64)], result.clone());
-                let mut queued = std::mem::take(&mut *self.queued.borrow_mut());
-                for c in &jobs {
-                    let id = c.as_list().and_then(|l| l.get(1).and_then(|k| k.as_str()).map(str::to_string)).unwrap_or_default();
-                    let Some((jop, jargs)) = queued.remove(&id) else { continue };
-                    if result.truthy() {
+                if result.truthy() {
+                    for (id, (jop, jargs)) in jobs {
+                        self.queued.borrow_mut().retain(|(q, _), _| *q != id);
                         if let Some(a) = &transaction {
                             a.after(Some(id), &jop, jargs, !later);
                         } else if later {
@@ -1224,8 +1228,6 @@ impl Runtime {
                         }
                     }
                 }
-                // Jobs of a transaction still running (one inside another) wait for theirs.
-                self.queued.borrow_mut().extend(queued);
                 Ok(result)
             }
             "Net.connect" => {
@@ -1645,7 +1647,7 @@ impl Runtime {
         self.wrapper_at("Db.write")?;
         Some((|| -> R<Value> {
             let (id, body) = job_entry(op, args)?;
-            self.queued.borrow_mut().insert(id.clone(), (op.to_string(), args.to_vec()));
+            self.queued.borrow_mut().insert((id.clone(), body.clone()), (op.to_string(), args.to_vec()));
             let mut fs = crate::value::Fields::new();
             fs.insert("expect".into(), Value::ctor("ExpectAny", vec![]));
             fs.insert("key".into(), Value::json(serde_json::Value::String(id)));
@@ -1655,6 +1657,25 @@ impl Runtime {
             // Whether a job with this key is waiting already shows only once the changes are in.
             Ok(if op == "Jobs.enqueueOnce" { Value::Bool(true) } else { Value::Unit })
         })())
+    }
+
+    /// The jobs that changes to `JOBS_TABLE` stand for, given their keys and rows; of two with one
+    /// key, the last. A handler may leave a job out, but what runs is what `Jobs.enqueue` was
+    /// given: its caller has the job's effects, and its argument the type the job takes.
+    fn queued_jobs(&self, changes: impl Iterator<Item = (Value, Value)>) -> R<IndexMap<String, (String, Vec<Value>)>> {
+        let mut out = IndexMap::new();
+        for (id, row) in changes {
+            let entry = match &row {
+                Value::Ctor(c) if &*c.c == "Some" => c.a.first().and_then(|x| x.as_str()),
+                _ => None,
+            };
+            let named = (id.as_str().unwrap_or_default().to_string(), entry.unwrap_or_default().to_string());
+            let Some(job) = self.queued.borrow().get(&named).cloned() else {
+                return fail("runtime", "a handler of Db.write changed a job on its way to the queue: pass the change on once, as it is, or leave it out");
+            };
+            out.insert(named.0, job);
+        }
+        Ok(out)
     }
 
     /// A table operation as the Db core's Db.read or Db.write, when a handler in the program
@@ -2325,17 +2346,6 @@ fn match_pat(p: &Pat, v: &Value, binds: &mut Vec<Value>) -> bool {
     }
 }
 
-/// Replace {t:"self"} in a type declaration's field with the type itself.
-pub(crate) fn unself_to(t: &Type, this: &Type) -> Type {
-    match t {
-        Type::SelfRef { .. } => this.clone(),
-        Type::List { a } => Type::List { a: Box::new(unself_to(a, this)) },
-        Type::Option { a } => Type::Option { a: Box::new(unself_to(a, this)) },
-        Type::Named { h, args: Some(args) } if !args.is_empty() => Type::Named { h: h.clone(), args: Some(args.iter().map(|a| unself_to(a, this)).collect()) },
-        other => other.clone(),
-    }
-}
-
 /// A named type with its arguments, as the structural walks use it.
 pub(crate) struct Shape {
     pub td: TypeDef,
@@ -2360,8 +2370,15 @@ pub(crate) struct FieldTypes {
 }
 
 fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
-    let this = if args.is_empty() { Type::Named { h: h.into(), args: None } } else { Type::Named { h: h.into(), args: Some(args.to_vec()) } };
-    let fix = |t: &Type| subst_params(&unself_to(t, &this), args);
+    let named = |args: &[Type]| Type::Named { h: h.into(), args: (!args.is_empty()).then(|| args.to_vec()) };
+    // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
+    let fix = |t: &Type| {
+        map_type(t.clone(), &mut |x| match x {
+            Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
+            Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
+            x => x,
+        })
+    };
     FieldTypes {
         record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
         variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),

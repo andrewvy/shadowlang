@@ -13,6 +13,10 @@ use std::collections::HashMap;
 pub trait Names {
     fn term(&self, h: &str) -> Option<String>;
     fn type_(&self, h: &str) -> Option<String>;
+    /// How code that refers to a definition by name (rather than by hash) shows that name.
+    fn written(&self, name: &str) -> String {
+        name.to_string()
+    }
 }
 
 /// Names as a file with these `use` lines writes them: `ui.page` prints `page` under
@@ -46,6 +50,9 @@ impl Names for Imported<'_> {
     }
     fn type_(&self, h: &str) -> Option<String> {
         self.names.type_(h).map(|n| shorten(&n, self.imports))
+    }
+    fn written(&self, name: &str) -> String {
+        shorten(&self.names.written(name), self.imports)
     }
 }
 
@@ -345,11 +352,17 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
     }
     let tps: Vec<String> = d.params.clone().unwrap_or_default();
-    let head = format!("type {name}{}", print_tparams(&tps, None, None));
+    // Who may see inside is part of the type: printed without it, the type would be read back open.
+    let (opaque, friends) = match d.opaque.as_deref() {
+        None => ("", String::new()),
+        Some([]) => ("opaque ", String::new()),
+        Some(names) => ("opaque ", format!(" for {}", names.join(", "))),
+    };
+    let head = format!("{opaque}type {name}{}", print_tparams(&tps, None, None));
     if let Some(rec) = &d.record {
         let fs: Vec<String> =
             rec.iter().map(|(f, t)| format!("  {f}: {}{}", print_type(t, names, Some(name), &tps), lab(d.labels.as_ref().and_then(|l| l.get(f))))).collect();
-        return format!("{head} = {{\n{}\n}}", fs.join(",\n"));
+        return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
     }
     let vs: Vec<String> = d
         .variants
@@ -359,7 +372,7 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
             if ts.is_empty() { c.clone() } else { format!("{c}({})", ts.iter().map(|t| print_type(t, names, Some(name), &tps)).collect::<Vec<_>>().join(", ")) }
         })
         .collect();
-    format!("{head} =\n  | {}", vs.join("\n  | "))
+    format!("{head} =\n  | {}{friends}", vs.join("\n  | "))
 }
 
 /// The last type parameter, when it is only ever an argument of Html/Attribute in the signature, with no bounds.
@@ -922,7 +935,7 @@ impl<'a> Printer<'a> {
             ExprKind::Ref { h, .. } => self.ref_name(h),
             ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
             ExprKind::CRef { i, .. } => self.ref_name(&format!("{}.{i}", self.comp)),
-            ExprKind::BRef { name, .. } => name.clone(),
+            ExprKind::BRef { name, .. } => self.names.written(name),
             ExprKind::Builtin { name, .. } => crate::core::unversioned(name).to_string(),
             ExprKind::Call { f, args, using, pipe } => {
                 if *pipe && let Some(t) = self.pipe(e, scope, depth) {

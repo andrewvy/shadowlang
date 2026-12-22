@@ -11,8 +11,8 @@ use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, head_key};
 use std::cell::OnceCell;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 /// A definition of the patch being computed, not hashed yet.
 #[derive(Debug, Clone)]
@@ -69,6 +69,33 @@ fn is_type(cb: &Codebase, h: &str) -> bool {
     cb.is_type_hash(h)
 }
 
+/// What resolving a file's names went through.
+#[derive(Debug, Default)]
+pub struct Lookups {
+    /// The short names of the imports used (for the `unused_import` lint).
+    imports: Mutex<HashSet<String>>,
+    /// The full names each type was found by, since [`Lookups::types`] was last asked.
+    types: Mutex<HashMap<String, IndexSet<String>>>,
+}
+
+impl Lookups {
+    pub fn imports(&self) -> HashSet<String> {
+        self.imports.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    /// The name each type went by since this was last asked, for the types that went by one.
+    pub fn types(&self) -> HashMap<String, String> {
+        let found = self.types.lock().map(|mut t| std::mem::take(&mut *t)).unwrap_or_default();
+        found.into_iter().filter(|(_, names)| names.len() == 1).filter_map(|(h, mut names)| Some((h, names.pop()?))).collect()
+    }
+
+    fn type_by(&self, h: &str, name: &str) {
+        if let Ok(mut t) = self.types.lock() {
+            t.entry(h.to_string()).or_default().insert(name.to_string());
+        }
+    }
+}
+
 /// Name resolution's view: the namespace plus the patch's own terms and types.
 pub struct Ctx<'a> {
     pub cb: &'a Codebase,
@@ -77,8 +104,7 @@ pub struct Ctx<'a> {
     pub batch_types: &'a IndexMap<String, String>,
     /// The `use` lines of the file being edited.
     pub imports: &'a [shadow_lang::surface::Import],
-    /// The short names of the imports a lookup went through (for the `unused_import` lint).
-    pub used: Option<&'a std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub lookups: &'a Lookups,
 }
 
 impl Ctx<'_> {
@@ -103,8 +129,7 @@ impl Ctx<'_> {
 
     /// Note the imports a name went through.
     fn note(&self, name: &str) {
-        let Some(used) = self.used else { return };
-        let Ok(mut used) = used.lock() else { return };
+        let Ok(mut used) = self.lookups.imports.lock() else { return };
         for i in self.imports {
             if name == i.short || name.strip_prefix(i.short.as_str()).is_some_and(|r| r.starts_with('.')) {
                 used.insert(i.short.clone());
@@ -114,7 +139,7 @@ impl Ctx<'_> {
 
     /// Does a full name exist on its own (a definition on the branch or in the patch, or a prelude name)?
     fn exists_direct(&self, name: &str) -> bool {
-        self.term_direct(name).is_some() || self.type_direct(name).is_some()
+        self.term_direct(name).is_some() || self.type_named(name).is_some()
     }
 
     /// Is this name mounted from a pinned library (`std.Dec.Rounding` under the pin `std`)?
@@ -203,37 +228,45 @@ impl NameCtx for Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    /// A definition by its full name: a reference stays the name it was written with until the
+    /// patch is hashed.
     fn term_direct(&self, name: &str) -> Option<Expr> {
+        let named = |n: String| Some(Expr::new(ExprKind::BRef { name: n, d: None }));
         if self.batch_terms.contains(name) {
-            return Some(Expr::new(ExprKind::BRef { name: name.to_string(), d: None }));
+            return named(name.to_string());
         }
         let Some(h) = self.ns.get(name) else {
             // `Pair.of` for `std.Pair.of`, unless the branch has a `Pair` of its own.
             let (full, ty) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name != *ty)?;
-            if self.own_type(ty) {
+            if self.own_type(ty) || is_type(self.cb, self.ns.get(&full)?) {
                 return None;
             }
-            let h = self.ns.get(&full)?;
-            return (!is_type(self.cb, h)).then(|| Expr::new(ExprKind::Ref { h: h.clone(), d: None }));
+            return named(full);
         };
         if is_type(self.cb, h) {
             return None;
         }
-        Some(Expr::new(ExprKind::Ref { h: h.clone(), d: None }))
+        named(name.to_string())
     }
-    fn type_direct(&self, name: &str) -> Option<String> {
+    /// A type by its full name: that name, and the type's hash.
+    fn type_named(&self, name: &str) -> Option<(String, &String)> {
         if let Some(h) = self.batch_types.get(name) {
-            return Some(h.clone());
+            return Some((name.to_string(), h));
         }
         match self.ns.get(name) {
-            Some(h) => is_type(self.cb, h).then(|| h.clone()),
+            Some(h) => is_type(self.cb, h).then(|| (name.to_string(), h)),
             // `Pair` for `std.Pair`: a few library types every file sees unqualified.
             None => {
                 let (full, _) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name == *ty)?;
                 let h = self.ns.get(&full)?;
-                is_type(self.cb, h).then(|| h.clone())
+                is_type(self.cb, h).then_some((full, h))
             }
         }
+    }
+    fn type_direct(&self, name: &str) -> Option<String> {
+        let (full, h) = self.type_named(name)?;
+        self.lookups.type_by(h, &full);
+        Some(h.clone())
     }
     fn ctors_direct(&self, name: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = vec![];
@@ -250,7 +283,11 @@ impl Ctx<'_> {
                 let in_space = space.is_some_and(|ns| {
                     name.len() == ns.len() + 1 + c.len() && name.starts_with(ns) && name[ns.len()..].starts_with('.') && name.ends_with(c.as_str())
                 });
-                if (name == c || name == format!("{tn}.{c}") || in_space) && !out.iter().any(|(ty, _)| ty == h) {
+                let in_type = name == format!("{tn}.{c}");
+                if in_type {
+                    self.lookups.type_by(h, tn);
+                }
+                if (name == c || in_type || in_space) && !out.iter().any(|(ty, _)| ty == h) {
                     out.push((h.clone(), c.clone()));
                     from_lib.push(self.is_lib_name(tn));
                 }
@@ -266,7 +303,7 @@ impl Ctx<'_> {
     }
 }
 
-/// A canonical impl: how to refer to it, its definition, and its name.
+/// A canonical impl: how to refer to it (by name), its definition, and its name.
 pub type ImplEntry = (Expr, Arc<TermDef>, String);
 
 /// The canonical impls visible to a patch, by `trait|head`. Definitions in the patch replace the
@@ -283,7 +320,7 @@ fn impl_index_of<'n>(
     strict: bool,
 ) -> TResult<HashMap<String, ImplEntry>> {
     let mut index: HashMap<String, ImplEntry> = HashMap::new();
-    let mut add = |name: &str, r: Expr, d: Arc<TermDef>| -> TResult<()> {
+    let mut add = |name: &str, d: Arc<TermDef>| -> TResult<()> {
         let Some(im) = &d.impl_ else { return Ok(()) };
         if im.named {
             return Ok(());
@@ -304,7 +341,7 @@ fn impl_index_of<'n>(
                     .help(vec![Help::msg(format!("delete one, or name one and pass it with `using`: `impl {short}Alt: ...`"))]),
             ));
         }
-        index.insert(key, (r, d, name.to_string()));
+        index.insert(key, (Expr::new(ExprKind::BRef { name: name.to_string(), d: None }), d, name.to_string()));
         Ok(())
     };
     for (n, h) in ns_impls {
@@ -312,17 +349,19 @@ fn impl_index_of<'n>(
             continue;
         }
         if let Some(t) = cb.term(h) {
-            add(n, Expr::new(ExprKind::Ref { h: h.clone(), d: None }), t)?;
+            add(n, t)?;
         }
     }
     for (n, p) in pending {
-        add(n, Expr::new(ExprKind::BRef { name: n.clone(), d: None }), p.d.clone())?;
+        add(n, p.d.clone())?;
     }
     Ok(index)
 }
 
-/// The checker's view of a namespace. Sealed opaque types of pinned libraries have their
-/// friend lists renamed `library:friend`, which no definition here can be.
+/// The checker's view of a namespace. Code being checked refers to things by name: a table of
+/// the patch, a term of the patch, or what the namespace holds under the name now. Sealed
+/// opaque types of pinned libraries have their friend lists renamed `library:friend`, which no
+/// definition here can be.
 pub struct Env<'a> {
     pub cb: &'a Codebase,
     pub ns: &'a NsMap,
@@ -385,21 +424,30 @@ impl<'a> Env<'a> {
         Arc::make_mut(&mut self.sealed).extend(extra);
         self
     }
+
+    /// The stored definition a reference stands for: by hash, or by a name that nothing in the
+    /// patch has.
+    fn stored<'e>(&'e self, e: &'e Expr) -> Option<&'e str> {
+        match &e.k {
+            ExprKind::Ref { h, .. } => Some(h),
+            ExprKind::BRef { name, .. } if !self.tables.contains_key(name) && !self.pending.contains_key(name) => self.ns.get(name).map(String::as_str),
+            _ => None,
+        }
+    }
 }
 
 impl TypeEnv for Env<'_> {
     fn term_sig(&self, e: &Expr) -> TResult<Type> {
-        match &e.k {
-            ExprKind::BRef { name, .. } => {
-                if let Some(t) = self.tables.get(name) {
-                    return Ok(t.clone());
-                }
-                match self.pending.get(name) {
-                    Some(p) => Ok(p.d.sig.clone()),
-                    None => Err(err("internal", format!("internal: {name} is not pending"))),
-                }
+        if let ExprKind::BRef { name, .. } = &e.k {
+            if let Some(t) = self.tables.get(name) {
+                return Ok(t.clone());
             }
-            ExprKind::Ref { h, .. } => match &*self.cb.def(h) {
+            if let Some(p) = self.pending.get(name) {
+                return Ok(p.d.sig.clone());
+            }
+        }
+        match self.stored(e) {
+            Some(h) => match &*self.cb.def(h) {
                 Def::Type(_) => Err(err("type", format!("{} is a type, not a value", short_hash(h)))),
                 Def::Table(t) => Ok(table_type(&t.key, &t.row)),
                 Def::Lib(l) => Err(err(
@@ -412,8 +460,14 @@ impl TypeEnv for Env<'_> {
                 )),
                 Def::Fn(t) | Def::Test(t) => Ok(t.sig.clone()),
             },
-            _ => Err(err("internal", "internal: unexpected cref during check")),
+            None => Err(match &e.k {
+                ExprKind::BRef { name, .. } => err("internal", format!("internal: no definition named {name}")),
+                _ => err("internal", "internal: unexpected cref during check"),
+            }),
         }
+    }
+    fn stored_hash(&self, e: &Expr) -> Option<String> {
+        self.stored(e).map(str::to_string)
     }
     fn type_def(&self, h: &str) -> Option<TypeDef> {
         let d = self.cb.try_def(h)?;
@@ -439,9 +493,8 @@ impl TypeEnv for Env<'_> {
     }
     fn term_def(&self, e: &Expr) -> Option<Arc<TermDef>> {
         match &e.k {
-            ExprKind::BRef { name, .. } => self.pending.get(name).map(|p| p.d.clone()),
-            ExprKind::Ref { h, .. } => self.cb.term(h),
-            _ => None,
+            ExprKind::BRef { name, .. } if self.pending.contains_key(name) => self.pending.get(name).map(|p| p.d.clone()),
+            _ => self.cb.term(self.stored(e)?),
         }
     }
     fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
@@ -449,12 +502,13 @@ impl TypeEnv for Env<'_> {
         index.get(&format!("{trait_}|{head}")).map(|(r, d, _)| (r.clone(), d.clone()))
     }
     fn table_name(&self, e: &Expr) -> Option<String> {
-        match &e.k {
-            ExprKind::BRef { name, .. } => self.tables.contains_key(name).then(|| name.clone()),
-            ExprKind::Ref { h, .. } => match &*self.cb.def(h) {
-                Def::Table(t) => Some(t.name.clone()),
-                _ => None,
-            },
+        if let ExprKind::BRef { name, .. } = &e.k
+            && self.tables.contains_key(name)
+        {
+            return Some(name.clone());
+        }
+        match &*self.cb.def(self.stored(e)?) {
+            Def::Table(t) => Some(t.name.clone()),
             _ => None,
         }
     }

@@ -40,6 +40,14 @@ pub trait TypeEnv {
     fn term_def(&self, _e: &Expr) -> Option<Arc<TermDef>> {
         None
     }
+    /// The hash of the stored definition a ref / bref stands for. None for one of the patch
+    /// being checked, which has no hash yet.
+    fn stored_hash(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::Ref { h, .. } => Some(h.clone()),
+            _ => None,
+        }
+    }
     /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None
@@ -1585,7 +1593,11 @@ impl<'e> Checker<'e> {
                 Value::String(_) => Type::Text,
                 _ => Type::Bool,
             }),
-            ExprKind::Local { i } => Ok(locals.get(locals.len().wrapping_sub(1 + *i as usize)).cloned().unwrap_or(Type::Var { id: u32::MAX })),
+            ExprKind::Local { i } => match locals.len().checked_sub(1 + *i as usize) {
+                Some(at) => Ok(locals[at].clone()),
+                // Code from source never does this; stored code could.
+                None => Err(self.fail("S0201", "this code uses a variable that is not in scope", DiagParts::default(), &[])),
+            },
             ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
                 let mut m = HashMap::new();
                 let sig = self.env.term_sig(e)?;
@@ -2087,6 +2099,7 @@ impl<'e> Checker<'e> {
                     };
                     (td.name.clone(), td.record.clone().unwrap_or_default(), args)
                 };
+                self.clauses_fit(&name, &opsig, ops, wrap)?;
                 let st = match state {
                     Some(s) => {
                         let it = self.infer(&s.init, locals, effs)?;
@@ -2120,9 +2133,7 @@ impl<'e> Checker<'e> {
                     None => bt.clone(),
                 };
                 for c in ops {
-                    let Some((_, Type::Fn { params: sp, ret: sr, .. })) = opsig.iter().find(|(n, _)| *n == c.op) else {
-                        return Err(self.fail("S0331", format!("{} has no operation {}", tick(&name), tick(&c.op)), DiagParts::default(), &[]));
-                    };
+                    let Some((_, Type::Fn { params: sp, ret: sr, .. })) = opsig.iter().find(|(n, _)| *n == c.op) else { continue };
                     let never = matches!(**sr, Type::Never);
                     self.resume_tail(&c.body, true, &c.op, never)?;
                     self.clauses.push(ClauseCx {
@@ -2498,6 +2509,27 @@ impl<'e> Checker<'e> {
             return eff.iter().map(|x| if x == base { format!("{base}<{target}>") } else { x.clone() }).collect();
         }
         eff.to_vec()
+    }
+
+    /// A handler has one clause per operation, each with one name per parameter (S0331). Source is
+    /// checked for this when it is read; a stored handler is checked here, because its effect may
+    /// have changed since, and its clauses' variables are counted from these names.
+    fn clauses_fit(&self, name: &str, sigs: &[(String, Type)], clauses: &[HandleClause], wrap: bool) -> CR<()> {
+        let bad = |msg: String| Err(self.fail("S0331", msg, DiagParts::default(), &[]));
+        for (i, c) in clauses.iter().enumerate() {
+            let Some((_, Type::Fn { params, .. })) = sigs.iter().find(|(n, _)| *n == c.op) else {
+                return bad(format!("{} has no operation {}", tick(name), tick(&c.op)));
+            };
+            if clauses[..i].iter().any(|b| b.op == c.op) {
+                return bad(format!("{} is handled twice", tick(&c.op)));
+            }
+            if c.names.len() != params.len() {
+                let s = if params.len() == 1 { "" } else { "s" };
+                return bad(format!("{} takes {} parameter{s}, the clause names {}", tick(&c.op), params.len(), c.names.len()));
+            }
+        }
+        let missing: Vec<String> = sigs.iter().filter(|(n, _)| !wrap && !clauses.iter().any(|c| c.op == *n)).map(|(n, _)| tick(n)).collect();
+        if missing.is_empty() { Ok(()) } else { bad(format!("the handler does not handle {}", list(&missing))) }
     }
 
     /// Where `resume` may go in an operation clause: as its last step, or as the value of a

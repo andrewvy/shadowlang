@@ -3,6 +3,7 @@
 
 use crate::edit::{PatchObj, PatchOp};
 use crate::env::{Env, Pending, table_type};
+use crate::names::Naming;
 use crate::{CbResult, Codebase, NsMap, err, err_with, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
@@ -11,7 +12,7 @@ use shadow_core::error::{DiagParts, Help};
 use shadow_core::{nested, short_hash};
 use shadow_lang::core::{direct_deps, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_term, lint_type};
-use shadow_lang::print::{Names, print_def, print_effect, print_sig, print_type};
+use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::typecheck::check_term;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -231,15 +232,15 @@ impl Codebase {
         self.load_ns(ns).await?;
         let (name, hash) = self.lookup(ns, name_or_hash).await?;
         self.preload([&hash]).await?;
-        let d = self.def(&hash);
-        Ok(print_def(&name, &d, &hash, &self.names(ns)))
+        self.print(&self.naming(ns), &name, &hash, &[]).ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(&hash))))
     }
 
     pub async fn signature(&mut self, ns: &NsMap, name: &str) -> CbResult<String> {
         self.load_ns(ns).await?;
         let h = ns.get(name).cloned().unwrap_or_default();
         let d = self.def(&h);
-        let names = self.names(ns);
+        let naming = self.naming(ns);
+        let names = naming.of(self, name);
         Ok(match &*d {
             Def::Type(_) => format!("type {name}"),
             Def::Test(_) => format!("test {name}"),
@@ -251,13 +252,13 @@ impl Codebase {
 
     pub async fn ls(&mut self, ns: &NsMap) -> CbResult<Vec<Listed>> {
         self.load_ns(ns).await?;
-        let names = self.names(ns);
-        Ok(ns.iter().map(|(name, hash)| self.listed_row(&names, name, hash)).collect())
+        let naming = self.naming(ns);
+        Ok(ns.iter().map(|(name, hash)| self.listed_row(&naming.of(self, name), name, hash)).collect())
     }
 
     /// One `ls` row for a loaded definition, its types named as in `ns`.
     pub fn listed(&self, ns: &NsMap, name: &str, hash: &str) -> Listed {
-        self.listed_row(&self.names(ns), name, hash)
+        self.listed_row(&self.naming(ns).of(self, name), name, hash)
     }
 
     fn listed_row(&self, names: &dyn Names, name: &str, hash: &str) -> Listed {
@@ -338,13 +339,23 @@ impl Codebase {
     /// Direct dependencies of a definition, by name where possible.
     pub async fn deps(&mut self, ns: &NsMap, name: &str) -> CbResult<Vec<String>> {
         self.load_ns(ns).await?;
-        let (_, hash) = self.lookup(ns, name).await?;
+        let (name, hash) = self.lookup(ns, name).await?;
         self.preload([&hash]).await?;
-        let (terms, types) = direct_deps(&self.def(&hash));
-        let n = self.names(ns);
-        let mut out: Vec<String> = terms.iter().chain(types.iter()).map(|h| n.term(h).or_else(|| n.type_(h)).unwrap_or_else(|| short_hash(h))).collect();
+        let mut out: Vec<String> = self.calls(&self.naming(ns), &name, &hash).into_iter().map(|(n, _)| n).collect();
         out.sort();
+        out.dedup();
         Ok(out)
+    }
+
+    /// What `name` at `hash` refers to directly, each by the name it goes by there: its hash
+    /// (or, for a type, the name it was made with) where no name holds it.
+    fn calls(&self, naming: &Naming, name: &str, hash: &str) -> Vec<(String, String)> {
+        let nameless = |h: &str| naming.of(self, "").type_(h).unwrap_or_else(|| short_hash(h));
+        let mut out = vec![];
+        for (h, names) in self.refers(naming, name, hash) {
+            out.extend(names.into_iter().map(|n| (n.map_or_else(|| nameless(&h), str::to_string), h.clone())));
+        }
+        out
     }
 
     /// A function's type (`(a: Int) -> Int / {Db}`, generics first) and the effects it allows,
@@ -354,7 +365,8 @@ impl Codebase {
         let Some(h) = ns.get(name).cloned() else { return Ok(None) };
         self.preload([&h]).await?;
         let d = self.def(&h);
-        let names = self.names(ns);
+        let naming = self.naming(ns);
+        let names = naming.of(self, name);
         Ok(match &*d {
             Def::Fn(t) | Def::Test(t) => {
                 let tps: Vec<String> =
@@ -408,36 +420,34 @@ impl Codebase {
         Ok(out)
     }
 
-    /// Who refers to this definition directly.
+    /// Who refers to this definition directly. Asked for by its name, only the code that calls
+    /// it that: another name may hold the same code.
     pub async fn callers(&mut self, ns: &NsMap, name: &str) -> CbResult<Vec<String>> {
         self.load_ns(ns).await?;
         let (_, hash) = self.lookup(ns, name).await?;
-        let comp = hash.rfind('.').map(|i| hash[..i].to_string());
-        let mut out = Vec::new();
-        for (n, h) in ns {
-            let d = self.def(h);
-            let (terms, types) = direct_deps(&d);
-            let mut hit = terms.contains(&hash) || types.contains(&hash);
-            if !hit
-                && let Some(c) = &comp
-                && h.starts_with(&format!("{c}."))
-                && *h != hash
-                && let Def::Fn(t) | Def::Test(t) = &*d
-            {
-                walk_expr(&t.body, &mut |e| {
-                    if let ExprKind::CRef { i, .. } = &e.k
-                        && format!("{c}.{i}") == hash
-                    {
-                        hit = true;
-                    }
-                });
-            }
-            if hit {
-                out.push(n.clone());
-            }
-        }
+        let mut out = self.callers_of(&self.naming(ns), ns.contains_key(name).then_some(name), &hash);
         out.sort();
         Ok(out)
+    }
+
+    /// `name` at `hash` and everything it refers to, directly and through others, nearest first:
+    /// each definition by the name the code calls it by, with its hash.
+    pub async fn reach(&mut self, ns: &NsMap, name: &str, hash: &str) -> CbResult<Vec<(String, String)>> {
+        self.load_ns(ns).await?;
+        let mut order = IndexSet::new();
+        let mut frontier = vec![(name.to_string(), hash.to_string())];
+        while !frontier.is_empty() {
+            self.preload(frontier.iter().map(|(_, h)| h)).await?;
+            let naming = self.naming(ns);
+            let mut next = Vec::new();
+            for (n, h) in frontier {
+                if order.insert((n.clone(), h.clone())) {
+                    next.extend(self.calls(&naming, &n, &h));
+                }
+            }
+            frontier = next;
+        }
+        Ok(order.into_iter().collect())
     }
 
     /// Transitive closure of term hashes reachable from `roots` (including the roots).
@@ -488,30 +498,13 @@ impl Codebase {
     /// first, cut off at a character budget.
     pub async fn context_pack(&mut self, ns: &NsMap, name: &str, budget: usize) -> CbResult<String> {
         self.load_ns(ns).await?;
-        let (_, hash) = self.lookup(ns, name).await?;
-        let mut order = Vec::new();
-        let mut seen = HashSet::new();
-        let mut frontier = vec![hash];
-        while !frontier.is_empty() {
-            let mut next = Vec::new();
-            for h in frontier {
-                if !seen.insert(h.clone()) {
-                    continue;
-                }
-                self.preload([&h]).await?;
-                let (terms, types) = direct_deps(&self.def(&h));
-                order.push(h);
-                next.extend(terms);
-                next.extend(types);
-            }
-            frontier = next;
-        }
-        let names = self.names(ns);
+        let (name, hash) = self.lookup(ns, name).await?;
+        let order = self.reach(ns, &name, &hash).await?;
+        let naming = self.naming(ns);
         let mut out = String::new();
         let mut omitted = 0;
-        for h in &order {
-            let n = names.term(h).or_else(|| names.type_(h)).unwrap_or_else(|| short_hash(h));
-            let text = format!("// {}\n{}\n\n", short_hash(h), print_def(&n, &self.def(h), h, &names));
+        for (n, h) in &order {
+            let text = format!("// {}\n{}\n\n", short_hash(h), self.print(&naming, n, h, &[]).unwrap_or_default());
             let len = |s: &str| s.encode_utf16().count();
             if len(&out) + len(&text) > budget {
                 omitted += 1;

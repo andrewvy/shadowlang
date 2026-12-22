@@ -208,6 +208,110 @@ async fn an_upgrade_moves_callers_and_leaves_todos_for_what_no_longer_checks() {
     assert!(upgrade_library(&mut app, &up("text", &reg)).await.unwrap().1.is_none());
 }
 
+/// The names that hold other code than before.
+fn moved(before: &shadow_codebase::NsMap, after: &shadow_codebase::NsMap) -> Vec<String> {
+    after.iter().filter(|(n, h)| before.get(*n) != Some(h)).map(|(n, _)| n.clone()).collect()
+}
+
+/// A function that happens to have a library function's body is still the workspace's own: an
+/// edit of it moves its callers, and neither the library nor the callers of the library's.
+#[tokio::test]
+async fn an_own_function_with_a_librarys_body_is_not_the_librarys() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let reg = registry();
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/text", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/text", Some(&reg), &[])).await.unwrap();
+    // One with a name before the library's, one with a name after them.
+    edit(
+        &mut app,
+        r#"
+fn loud(t: Text): Text { Text.upper(t) ++ "!" }
+fn yell(t: Text): Text { Text.upper(t) ++ "!" }
+fn a.mine(t: Text): Text { loud(t) }
+fn b.mine(t: Text): Text { yell(t) }
+fn theirs(t: Text): Text { text.shout(t) }
+"#,
+    )
+    .await;
+    let before = ns(&mut app).await;
+    assert!(["loud", "yell"].iter().all(|n| before[*n] == before["text.shout"]));
+    for (name, calls) in [("a.mine", "loud"), ("b.mine", "yell"), ("theirs", "text.shout")] {
+        let code = app.view(&before, name).await.unwrap();
+        assert!(code.contains(&format!("  {calls}(t)\n")), "{code}");
+        let callers = app.callers(&before, calls).await.unwrap();
+        assert_eq!(callers.iter().filter(|n| !n.starts_with("text")).collect::<Vec<_>>(), [name]);
+    }
+    edit(&mut app, "fn loud(t: Text): Text { Text.upper(t) }").await;
+    edit(&mut app, "fn yell(t: Text): Text { t }").await;
+    assert_eq!(moved(&before, &ns(&mut app).await), ["a.mine", "b.mine", "loud", "yell"]);
+    let pins = verify_pins(&mut app, "main").await.unwrap();
+    assert_eq!(pins.iter().map(|p| p.ok).collect::<Vec<_>>(), [true], "{pins:?}");
+}
+
+/// Two libraries with some code in common: upgrading one moves its callers, and leaves the
+/// other library and the callers of that alone.
+#[tokio::test]
+async fn an_upgrade_leaves_the_same_code_in_another_library_alone() {
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    for name in ["acme/signs", "acme/text"] {
+        let mut lib = fresh().await;
+        edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) }\npub fn banner(t: Text): Text { \"* \" ++ shout(t) }").await;
+        publish(&mut lib, &reg, &signer, name, "1.0.0").await.unwrap();
+        edit(&mut lib, "pub fn shout(t: Text): Text { Text.upper(t) ++ \"!\" }").await;
+        publish(&mut lib, &reg, &signer, name, "1.0.1").await.unwrap();
+    }
+    // Whichever of the two has the first names.
+    for (up_, other) in [("signs", "text"), ("text", "signs")] {
+        let mut app = fresh().await;
+        for name in ["acme/signs", "acme/text"] {
+            add_library(&mut app, AddOptions { version: Some("1.0.0"), ..add(name, Some(&reg), &[]) }).await.unwrap();
+        }
+        edit(&mut app, "fn a(t: Text): Text { signs.banner(t) }\nfn b(t: Text): Text { text.banner(t) }").await;
+        let before = ns(&mut app).await;
+        assert_eq!(before["signs.banner"], before["text.banner"]);
+        upgrade_library(&mut app, &up(up_, &reg)).await.unwrap();
+        let after = ns(&mut app).await;
+        let caller = if up_ == "signs" { "a" } else { "b" };
+        assert_eq!(moved(&before, &after), [caller, up_, &format!("{up_}.banner"), &format!("{up_}.shout")], "{other} stays");
+        let pins = verify_pins(&mut app, "main").await.unwrap();
+        assert!(pins.len() == 2 && pins.iter().all(|p| p.ok), "{pins:?}");
+    }
+}
+
+/// A library's docs name what its author wrote, also where two of its names hold the same code
+/// and where the workspace has that code under a name of its own.
+#[tokio::test]
+async fn a_librarys_docs_keep_the_names_they_were_written_with() {
+    let mut lib = fresh().await;
+    let sizes = "pub fn a.size(): Int { 2 }\npub fn b.size(): Int { 2 }\nfn c.size(): Int { 2 }\n";
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    let about = "/// Not [a.size] but [b.size], nor [d.size].\npub fn about(): Int { 1 }\nfn d.size(): Int { 4 }\n";
+    edit(&mut lib, &format!("{about}{sizes}")).await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    // Now that the library has a name, its docs may say its own names under it.
+    edit(&mut lib, &about.replace('[', "[text.")).await;
+    publish(&mut lib, &reg, &signer, "acme/text", "1.0.1").await.unwrap();
+    for (version, alias) in [("1.0.0", "text"), ("1.0.0", "words"), ("1.0.1", "text"), ("1.0.1", "words")] {
+        let mut app = fresh().await;
+        add_library(&mut app, AddOptions { version: Some(version), alias: Some(alias), ..add("acme/text", Some(&reg), &[]) }).await.unwrap();
+        edit(&mut app, "fn a.size(): Int { 2 }\nfn b.size(): Int { 3 }\nfn d.size(): Int { 4 }\n").await;
+        let n = ns(&mut app).await;
+        let map = app.doc_map("main").await.unwrap();
+        let (text, _) = app.doc_source(&n, &map, &format!("{alias}.about")).await.unwrap().unwrap();
+        let private = if version == "1.0.0" { "d.size" } else { "text.d.size" };
+        assert_eq!(text.trim(), format!("Not [{alias}.a.size] but [{alias}.b.size], nor [{private}]."), "{version} as {alias}");
+        // What the library keeps to itself is not taken for the workspace's own.
+        let links = app.find_doc(&n, &map, &format!("{alias}.about")).await.unwrap().unwrap().obj.part.links.clone();
+        let rev = shadow_codebase::docs::reverse(&n);
+        let shown: Vec<Option<String>> = links.iter().map(|l| app.link_name(&n, &rev, &format!("{alias}.about"), l)).collect();
+        assert_eq!(shown, [Some(format!("{alias}.a.size")), Some(format!("{alias}.b.size")), None]);
+    }
+}
+
 #[tokio::test]
 async fn an_upgrade_that_brings_a_new_effect_is_refused_until_it_is_allowed() {
     let mut lib = fresh().await;

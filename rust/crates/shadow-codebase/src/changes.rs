@@ -16,9 +16,12 @@
 //!  "deps":["sh1_…"]}
 //! ```
 //!
-//! Callers are not part of a change. Wherever a change is applied, the definitions that reach a
-//! hash it moved away from (or a hash its new definitions use whose name now holds another) are
-//! re-derived against the result, exactly as an edit propagates to its dependents. So two
+//! Names can share a hash, so a change also says what its definitions call one (`written`:
+//! definition -> hash -> name) where that is not the name in `uses`.
+//!
+//! Callers are not part of a change. Wherever a change is applied, the definitions written with
+//! a name it moved, and its own new definitions where a name they use holds another hash there,
+//! are re-derived against the result, exactly as an edit propagates to its dependents. So two
 //! changes commute when their moves touch different names (a rename touches both of its names):
 //! in either order they give the same names, and the derived callers come from those names.
 //!
@@ -39,8 +42,9 @@
 //! namespace holds the one made first (by time, then id), and a later change that touches the
 //! name depends on both and so resolves it.
 
-use crate::edit::{PatchObj, PatchOp, Todo, iso_now};
-use crate::{BranchPtr, CbResult, Codebase, EditResult, NsMap, err, err_with, key_of, obj, store_err};
+use crate::edit::{Arrived, PatchObj, PatchOp, Todo, iso_now};
+use crate::names::Came;
+use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Naming, NsMap, Written, err, err_with, key_of, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -111,6 +115,10 @@ pub struct ChangeRecord {
     /// Hashes the new definitions refer to, each with the name that held it when they were written.
     #[serde(default)]
     pub uses: IndexMap<String, String>,
+    /// What a new definition calls a hash, where that is another name than the one `uses` (or
+    /// the change itself, for a hash it writes) has for it.
+    #[serde(default, skip_serializing_if = "Written::is_empty")]
+    pub written: Written,
     /// Ids of the changes this one depends on, in UTF-16 order.
     #[serde(default)]
     pub deps: Vec<String>,
@@ -127,6 +135,8 @@ pub struct Change {
     pub time: String,
     pub moves: Vec<Move>,
     pub uses: IndexMap<String, String>,
+    #[serde(skip_serializing_if = "Written::is_empty")]
+    pub written: Written,
     pub deps: Vec<String>,
     /// For a patch from before change sets: the namespace it left, which names what it uses.
     #[serde(skip)]
@@ -138,7 +148,8 @@ pub type Effect = (Option<String>, Option<String>);
 
 impl Change {
     fn from_record(id: String, r: ChangeRecord) -> Change {
-        Change { id, legacy: false, author: r.author, intent: r.intent, time: r.time, moves: r.moves, uses: r.uses, deps: r.deps, result: None }
+        let ChangeRecord { author, intent, time, moves, uses, written, deps, .. } = r;
+        Change { id, legacy: false, author, intent, time, moves, uses, written, deps, result: None }
     }
 
     /// Each name the change touches, in the order its moves touch them, with its effect.
@@ -390,6 +401,22 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// The name a change's definitions are taken to call each hash by: the one in `uses`, or for a
+/// hash the change writes, the first name (in UTF-16 order) it puts it in.
+fn names_in(moves: &[Move], uses: &IndexMap<String, String>) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for m in moves {
+        if let (Some(h), Some(n)) = (m.new_hash(), m.names().first()) {
+            let e = out.entry(h.to_string()).or_insert_with(|| n.to_string());
+            if utf16_cmp(n, e).is_lt() {
+                *e = n.to_string();
+            }
+        }
+    }
+    out.extend(uses.iter().map(|(h, n)| (h.clone(), n.clone())));
+    out
+}
+
 fn is_record(v: &Value) -> bool {
     v.get("kind").and_then(Value::as_str) == Some("change")
 }
@@ -450,10 +477,37 @@ fn ns_ops(before: &NsMap, after: &NsMap, written: &HashSet<String>) -> Vec<Patch
             }
             (None, Some(a)) => ops.push(PatchOp::Add { name: n.clone(), hash: a.clone() }),
             (Some(b), None) => ops.push(PatchOp::Delete { name: n.clone(), hash: b.clone() }),
+            // The same code by other names.
+            (Some(b), Some(_)) if written.contains(n) && before.written().get(n) != after.written().get(n) => {
+                ops.push(PatchOp::Replace { name: n.clone(), from: b.clone(), to: b.clone() });
+            }
             _ => {}
         }
     }
     ops
+}
+
+/// Do these moves leave every other definition as it is? They do when no name they put in place
+/// held something else, every name their definitions use holds what it held for the author, and
+/// no hash they touch has two names (so nothing needs to say which one code was written with).
+fn settled(before: &NsMap, after: &NsMap, applied: &[&Move], came: &Came) -> bool {
+    let moved = |m: &&Move| m.names().iter().any(|n| before.get(*n).is_some_and(|b| after.get(*n).is_some_and(|a| a != b)));
+    let behind = |(h, n): (&String, &String)| after.get(n).is_some_and(|now| now != h);
+    if !before.written().is_empty() || !came.written.is_empty() || applied.iter().any(moved) || came.uses.iter().any(behind) {
+        return false;
+    }
+    let touched: HashSet<&str> = applied
+        .iter()
+        .flat_map(|m| match m {
+            Move::Add { hash, .. } | Move::Rename { hash, .. } | Move::Delete { hash, .. } => vec![hash.as_str()],
+            Move::Move { from, to, .. } => vec![from.as_str(), to.as_str()],
+        })
+        .collect();
+    let alone = |ns: &NsMap| {
+        let mut seen = HashSet::new();
+        ns.values().filter(|h| touched.contains(h.as_str())).all(|h| seen.insert(h))
+    };
+    alone(before) && alone(after)
 }
 
 /// A page of a branch's changes, newest first.
@@ -513,6 +567,7 @@ impl Codebase {
             time: p.time,
             moves: p.ops.iter().filter_map(Move::from_op).collect(),
             uses: IndexMap::new(),
+            written: Written::new(),
             deps,
             result: Some(p.result),
         })
@@ -624,6 +679,33 @@ impl Codebase {
         Ok(out)
     }
 
+    /// What the new definitions of these moves call a hash, as `ns` (which they left) has it,
+    /// where a reader of the change would take it for another name.
+    fn written_in(&self, moves: &[Move], uses: &IndexMap<String, String>, ns: &NsMap) -> Written {
+        let naming = Naming::new(self, ns);
+        let taken = names_in(moves, uses);
+        let mut out = Written::new();
+        for m in moves {
+            let (Some(h), Some(n)) = (m.new_hash(), m.names().first().copied()) else { continue };
+            if naming.is_library(n) {
+                continue;
+            }
+            let (terms, types) = direct_deps(&self.def(h));
+            for x in terms.into_iter().chain(types).chain(self.members_used(h)) {
+                let names: Option<Vec<String>> = naming.called(n, &x).into_iter().map(|w| w.map(str::to_string)).collect();
+                let Some(mut names) = names else { continue };
+                if taken.get(&x).is_some_and(|t| names.iter().all(|w| w == t)) {
+                    continue;
+                }
+                let called = if names.iter().all(|w| *w == names[0]) { Called::By(names.swap_remove(0)) } else { Called::Each(names) };
+                out.entry(n.to_string()).or_default().insert(x, called);
+            }
+        }
+        out.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        out.values_mut().for_each(|m| m.sort_by(|a, _, b, _| utf16_cmp(a, b)));
+        out
+    }
+
     /// Record what an edit wrote as a change on top of the branch's set. Returns the set after
     /// it; the change record and the `by` map go out with the next `flush`.
     pub(crate) async fn record_change(
@@ -638,10 +720,13 @@ impl Codebase {
         let set = self.branch_set(cur).await?;
         let moves = authored_moves(&r.ops);
         let uses = self.uses_of(&moves, &[&r.ns, cur_ns]).await?;
-        let mut rec = ChangeRecord { v: 1, kind: "change".into(), author: author.into(), intent: intent.into(), time: time.into(), moves, uses, deps: vec![] };
+        let written = self.written_in(&moves, &uses, &r.ns);
+        let (author, intent, time) = (author.to_string(), intent.to_string(), time.to_string());
+        let mut rec = ChangeRecord { v: 1, kind: "change".into(), author, intent, time, moves, uses, written, deps: vec![] };
         let touched: Vec<String> = Change::from_record(String::new(), rec.clone()).touches().into_keys().collect();
         let mut deps: Vec<String> = Vec::new();
-        for n in touched.iter().chain(rec.uses.values()) {
+        let named = rec.written.values().flat_map(|m| m.values()).flat_map(Called::names);
+        for n in touched.iter().chain(rec.uses.values()).chain(named) {
             deps.extend(set.last_moved(n));
         }
         rec.deps = sorted(deps);
@@ -698,28 +783,19 @@ impl Codebase {
                 }
                 applied.push(m);
             }
-            let mut rebind: IndexMap<String, String> = IndexMap::new();
-            let mut follow = |old: &str, name: &str, ns: &NsMap| {
-                if let Some(now) = ns.get(name)
-                    && now != old
-                {
-                    rebind.entry(old.to_string()).or_insert(now.clone());
-                }
+            let came = Came {
+                defs: applied.iter().filter(|m| m.new_hash().is_some()).flat_map(|m| m.names()).map(str::to_string).collect(),
+                uses: names_in(&c.moves, &uses),
+                written: c.written.clone(),
             };
-            for m in &applied {
-                if let Move::Move { name, from, .. } = m {
-                    follow(from, name, &ns);
-                }
-                for n in m.names() {
-                    if let Some(b) = before.get(n) {
-                        follow(b, n, &ns);
-                    }
-                }
+            if settled(&before, &ns, &applied, &came) {
+                continue;
             }
-            for (x, n) in &uses {
-                follow(x, n, &ns);
-            }
-            let e = self.derive_callers(&ns, &rebind).await?;
+            let renames = applied.iter().filter_map(|m| match m {
+                Move::Rename { from, to, .. } => Some((from.clone(), to.clone())),
+                _ => None,
+            });
+            let e = self.derive_callers(&ns, Arrived { before: &before, renames: renames.collect(), came }).await?;
             ns = e.ns;
             todos.extend(e.todos);
         }

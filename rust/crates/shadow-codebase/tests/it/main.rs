@@ -8,6 +8,7 @@ mod docs;
 mod effects;
 mod history;
 mod language;
+mod names;
 mod nesting;
 mod packed;
 mod partial;
