@@ -100,6 +100,8 @@ pub struct CodeStoreRequest {
     /// None: a store that doesn't exist, answered the way a real one's pages and errors are.
     pub store: Option<CodeStoreRef>,
     pub caller: Option<CodeStoreCaller>,
+    /// The address it came from (`Request.clientIp`).
+    pub client_ip: String,
 }
 
 /// What serves CodeStore: crate shadow-codestore's store service, or a stand-in in tests.
@@ -261,7 +263,8 @@ pub fn request_of(args: &[Value]) -> Result<CodeStoreRequest, Error> {
         Some(Value::Bytes(b)) if Value::text(String::from_utf8_lossy(b)).as_str() == Some(body.as_str()) => b.to_vec(),
         _ => body.into_bytes(),
     };
-    Ok(CodeStoreRequest { method: text(req.field("method")), path, headers: pairs(req.field("headers")), body, store, caller })
+    let client_ip = text(req.field("clientIp"));
+    Ok(CodeStoreRequest { method: text(req.field("method")), path, headers: pairs(req.field("headers")), body, store, caller, client_ip })
 }
 
 /// The host's answer as a Response value: its body inline when it is whole, else kept in `streams`.

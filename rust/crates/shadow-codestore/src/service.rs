@@ -738,7 +738,7 @@ impl ProjectService {
                 }
                 if method == "GET" {
                     if let Some(env) = key.strip_prefix("refs/env/") {
-                        self.servers.note(env, &tok.principal, hdr(SERVING).as_deref());
+                        self.servers.note(env, &tok.principal, hdr(SERVING).as_deref(), req.extensions().get());
                     }
                     let Some(got) = self.guarded.get(&key).await.map_err(store_fail)? else { return Ok(empty(404)) };
                     let mut r = Response::new(full(got.body));

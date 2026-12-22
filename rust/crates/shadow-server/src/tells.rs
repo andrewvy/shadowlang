@@ -42,24 +42,54 @@ pub fn address(scheme: &str, ip: IpAddr, port: u16) -> String {
     }
 }
 
+/// Where a server that listens `on` an address is for a Hub that is `there`, on a machine that is
+/// `here` for it. Its port alone (`http://*:8080`) when a translation of addresses stands between
+/// the two: only the Hub sees the address that this machine has outside. None: not reachable.
+fn seen_from(there: Option<IpAddr>, on: &SocketAddr, here: Option<IpAddr>, scheme: &str) -> Option<String> {
+    let ip = if on.ip().is_unspecified() { here } else { Some(on.ip()) };
+    match ip {
+        Some(ip) if ip.is_loopback() && !there.is_some_and(|t| t.is_loopback()) => None,
+        Some(ip) if is_public(ip) || !there.is_none_or(is_public) => Some(address(scheme, ip, on.port())),
+        _ => Some(format!("{scheme}://*:{}", on.port())),
+    }
+}
+
 /// From now on `st` says what it serves with each read of its environment's record.
 pub(crate) async fn start(st: &Arc<State>, t: Tells, scheme: &'static str) {
     let url = t.hub.url.clone();
     let own = tokio::task::spawn_blocking(move || own_address(&url)).await.ok().flatten();
-    let same_machine = own.is_some_and(|(_, there)| there.is_loopback());
-    // Between a private address here and a public one there is a translation nobody here knows.
-    let own = own.filter(|(here, there)| is_public(*here) || !is_public(*there)).map(|(here, _)| here);
+    let (here, there) = own.unzip();
     let at = t.at.as_deref().and_then(|u| url::Url::parse(u).ok()).filter(|u| matches!(u.scheme(), "http" | "https")).map(|u| u.to_string());
     let st: Weak<State> = Arc::downgrade(st);
     t.hub.say(move || {
         let st = st.upgrade()?;
-        let at = at.clone().or_else(|| {
-            let on = st.listens.get()?;
-            let ip = if on.ip().is_unspecified() { own? } else { on.ip() };
-            (same_machine || !ip.is_loopback()).then(|| address(scheme, ip, on.port()))
-        });
+        let at = at.clone().or_else(|| st.listens.get().and_then(|on| seen_from(there, on, here, scheme)));
         let ns = st.current().and_then(|h| h.rec.ns.clone());
         let says = json!({ "host": t.host, "ns": ns, "at": at, "shared": t.shared, "stays": st.stays() }).to_string();
         says.is_ascii().then_some(says)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_names_an_address_that_its_hub_can_reach() {
+        let at = |there: &str, on: &str, here: &str| {
+            let ip = |s: &str| s.parse().ok();
+            seen_from(ip(there), &on.parse().unwrap(), ip(here), "http").unwrap_or_else(|| "none".into())
+        };
+        // Both on the internet, both in one network, both on one machine.
+        assert_eq!(at("1.1.1.1", "[::]:8080", "1.2.3.4"), "http://1.2.3.4:8080");
+        assert_eq!(at("10.0.0.2", "[::]:8080", "10.0.0.7"), "http://10.0.0.7:8080");
+        assert_eq!(at("127.0.0.1", "127.0.0.1:8080", "127.0.0.1"), "http://localhost:8080");
+        // A cloud's machine has a private address, and only the outside knows the public one.
+        assert_eq!(at("1.1.1.1", "[::]:8080", "10.0.0.7"), "http://*:8080");
+        assert_eq!(at("1.1.1.1", "10.0.0.7:8080", "10.0.0.7"), "http://*:8080");
+        assert_eq!(at("1.1.1.1", "[2606:4700::1111]:8080", "10.0.0.7"), "http://[2606:4700::1111]:8080");
+        // Behind a proxy on its own machine nobody else reaches it. And no way to the Hub was found.
+        assert_eq!(at("1.1.1.1", "127.0.0.1:8080", "1.2.3.4"), "none");
+        assert_eq!(at("", "[::]:8080", ""), "http://*:8080");
+    }
 }

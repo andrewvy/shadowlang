@@ -1,16 +1,20 @@
 //! What runs an environment: its servers say so themselves, with each read of its record.
 
 use crate::common::{api, tmp};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_codestore::storehost::StorePlug;
+use shadow_codestore::tenancy::{HubOptions, StoreHost, StoreProject};
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::keys::Keyring;
 use shadow_deploy::secrets;
+use shadow_server::codestore::{CodeStoreCaller, CodeStoreHost, CodeStoreRequest};
 use shadow_server::tells::Tells;
 use shadow_server::{ServeOptions, serve};
 use shadow_store::ObjectStore;
-use shadow_store::http::HttpStore;
+use shadow_store::http::{HttpStore, SERVING};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,4 +85,31 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     assert_eq!(api(&svc.url, &dev, "GET", "/v1/deploy/servers?env=prod", None).await.0, 403);
     srv.stop().await;
     svc.close().await;
+}
+
+/// As the Hub has it: a program in front, which knows where a request comes from.
+#[tokio::test]
+async fn a_server_in_a_cloud_is_listed_with_the_address_its_hub_sees() {
+    let host = Arc::new(StoreHost::open(HubOptions { dir: tmp(), public_url: Some("http://hub.test".into()), ..Default::default() }).await.unwrap());
+    let store = StoreProject { id: "0123456789abcdef0123456789abcdef".into(), org: "acme".into(), name: "app".into(), ..Default::default() }.store();
+    host.create(&store).await.unwrap();
+    let plug = StorePlug(host.clone());
+    let get = async |path: &str, who: &str, scope: &str, headers: Vec<(String, String)>| {
+        let caller = CodeStoreCaller { principal: who.into(), scopes: vec![scope.into()], ..Default::default() };
+        let req = CodeStoreRequest {
+            method: "GET".into(),
+            path: path.into(),
+            headers,
+            store: Some(store.clone()),
+            caller: Some(caller),
+            client_ip: "1.2.3.4".into(),
+            ..Default::default()
+        };
+        plug.serve(req).await.into_body().collect().await.unwrap().to_bytes()
+    };
+    let says = json!({ "host": "vm", "at": "http://*:8080", "shared": true }).to_string();
+    get("/v1/o/refs/env/prod", "runtime:web1", "runtime", vec![(SERVING.into(), says)]).await;
+    let all: Value = serde_json::from_slice(&get("/v1/deploy/servers?env=prod", "human:morgan", "read", vec![]).await).unwrap();
+    assert_eq!(all["servers"][0]["at"], json!("http://1.2.3.4:8080"), "{all}");
+    host.close().await;
 }
