@@ -179,3 +179,12 @@ async fn nothing_else_becomes_part_of_a_set() {
         refused(&mut cb, src(s), says).await;
     }
 }
+
+#[tokio::test]
+async fn an_impl_for_a_set_is_for_its_tables() {
+    let mut cb = codebase(&[]).await;
+    let base = "type Note = { text: Text }\ntables Store { a: Table<Text, Note>, b: Table<Text, Note> }\ntables acct: Store\ntable other: Table<Text, Note>\ntrait Size<s> { fn size(x: s): Int / {Db<acct.*>} }\nimpl Size<Table<Text, Note, {Db<acct.*>}>> { fn size(t: Table<Text, Note, {Db<acct.*>}>): Int / {Db<acct.*>} { Table.count(t) } }\nfn all(): Int / {Db<acct.*>} { Size.size(acct.a) + Size.size(acct.b) }";
+    edit(&mut cb, base).await.unwrap();
+    let e = edit(&mut cb, "fn no(): Int / {Db<acct.*>} { Size.size(other) }").await.unwrap_err();
+    assert!(e.contains("S0321"), "{e}");
+}

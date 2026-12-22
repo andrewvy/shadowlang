@@ -57,7 +57,8 @@ async fn seed_into(store: Arc<dyn ObjectStore>) {
     let mut cb = Codebase::new(store.clone());
     cb.init().await.expect("init");
     shadow_libs::add_std(&mut cb, "main", "human:bench").await.expect("std");
-    shadow_libs::blessed::pin_in_memory(&mut cb, "main", "human:bench").await.expect("blessed libraries");
+    let passkeys = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/passkeys/passkeys.shd")).expect("libs/passkeys");
+    shadow_libs::blessed::pin_source(&mut cb, "main", "human:bench", "shadowlang/passkeys", "1.0.0", &passkeys, &[]).await.expect("passkeys");
     for path in bench_files() {
         let f = path.display().to_string();
         let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{f}: {e}"));

@@ -65,15 +65,11 @@ fn staleBatch(): List<Bool> / {Db} {
 }
 "#;
 
-fn source() -> String {
-    let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap();
-    format!("{lib}\n{APP}\n")
-}
-
 fn codebase() -> (Arc<CodebaseDefs>, NsMap) {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     block_on(cb.init()).unwrap();
-    let req = EditRequest { source: Some(source()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    common::pin_db(&mut cb);
+    let req = EditRequest { source: Some(APP.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     if let Err(e) = block_on(cb.edit("main", &req)) {
         panic!("{e}");
     }

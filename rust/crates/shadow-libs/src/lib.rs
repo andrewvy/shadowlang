@@ -669,13 +669,17 @@ pub fn is_earlier_std(version: &str) -> bool {
 }
 
 /// Give a codebase the docs of the standard library this toolchain builds, so names under a
-/// std pin (`std.List.take`) show them.
+/// std pin (`std.List.take`) show them. A branch that pins an earlier std sees them too: that
+/// one's docs were in the toolchain that built it, and most of its code is still the same.
 pub async fn use_toolchain_docs(cb: &mut Codebase) -> Result<()> {
     let std = std_release().await?;
     if !cb.has_lib_docs(&std.hash) {
         let d = std.docs().await?;
         cb.set_lib_docs(&std.hash, &d.map, &d.objects)?;
         cb.adopt_defs(&d.defs)?;
+        for (_, earlier) in KNOWN_STD {
+            cb.share_lib_docs(&std.hash, earlier);
+        }
     }
     Ok(())
 }

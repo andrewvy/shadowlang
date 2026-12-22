@@ -349,7 +349,7 @@ pub struct Codebase {
     /// Doc objects and doc maps by key, as read or written.
     doc_cache: HashMap<String, Value>,
     /// Library doc maps by release hash (None: the release has no docs).
-    lib_docs: HashMap<String, Option<docs::DocMap>>,
+    lib_docs: HashMap<String, Option<Arc<docs::DocMap>>>,
     /// Kinds and direct dependencies of definitions not necessarily loaded (see `index`).
     info: HashMap<String, Arc<index::Info>>,
     /// Where namespace indexes are kept; None: every edit loads its whole namespace.

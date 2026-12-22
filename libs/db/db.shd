@@ -16,22 +16,22 @@
 // ---------- plans: what the runtime reads ----------
 
 // One condition of a plan. Every op uses the same record; members an op doesn't read stay empty.
-pub type db.Node = { op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<db.Node> }
+type internal.Node = { op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<internal.Node> }
 
-pub type db.SortJ = { path: List<Text>, desc: Bool }
+type internal.SortBy = { path: List<Text>, desc: Bool }
 
-pub type db.After = { values: List<Json>, key: Json }
+type internal.After = { values: List<Json>, key: Json }
 
-pub type db.Plan = { cond: db.Node, order: List<db.SortJ>, after: Option<db.After>, limit: Option<Int>, offset: Int }
+type internal.Plan = { cond: internal.Node, order: List<internal.SortBy>, after: Option<internal.After>, limit: Option<Int>, offset: Int }
 
-pub fn db.node(op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<db.Node>): db.Node {
-  db.Node { op, path, value, values, args }
+fn internal.node(op: Text, path: List<Text>, value: Json, values: List<Json>, args: List<internal.Node>): internal.Node {
+  internal.Node { op, path, value, values, args }
 }
 
 // ---------- the order of values ----------
 
 // Two plan values in a field's order: None first, false before true, text by code point.
-pub fn db.cmp(a: Json, b: Json): Ordering {
+fn internal.cmp(a: Json, b: Json): Ordering {
   if Json.isNull(a) {
     if Json.isNull(b) { Equal } else { Less }
   } else {
@@ -41,206 +41,228 @@ pub fn db.cmp(a: Json, b: Json): Ordering {
       match Json.int(a) {
         Some(x) => Order.compare(x, Option.withDefault(Json.int(b), 0)),
         None => match Json.bool(a) {
-          Some(x) => db.cmpBool(x, Option.withDefault(Json.bool(b), false)),
-          None => db.cmpText(Option.withDefault(Json.text(a), ""), Option.withDefault(Json.text(b), "")),
+          Some(x) => internal.cmpBool(x, Option.withDefault(Json.bool(b), false)),
+          None => internal.cmpText(Option.withDefault(Json.text(a), ""), Option.withDefault(Json.text(b), "")),
         },
       }
     }
   }
 }
 
-pub fn db.cmpBool(x: Bool, y: Bool): Ordering {
+fn internal.cmpBool(x: Bool, y: Bool): Ordering {
   if x == y { Equal } else { if x { Greater } else { Less } }
 }
 
 // By code point: UTF-8 bytes order the same way. (Text's own Order compares UTF-16 units,
 // which differs only between characters above U+FFFF and those from U+E000 to U+FFFF.)
-pub fn db.cmpText(x: Text, y: Text): Ordering {
+fn internal.cmpText(x: Text, y: Text): Ordering {
   Order.compare(Bytes.toList(Bytes.fromText(x)), Bytes.toList(Bytes.fromText(y)))
 }
 
 // ---------- conditions ----------
 
-pub opaque type db.Cond<r> = { node: db.Node, test: fn(r) -> Bool } for db.compareWith, db.isIn, db.contains, db.startsWith, db.and, db.or, db.not, db.always, db.holds, db.condNode
+/// A condition on a row: a comparison ([db.eq], [db.lt], ...), or others put together with [db.and],
+/// [db.or] and [db.not].
+pub opaque type Cond<r> = { node: internal.Node, test: fn(r) -> Bool } for internal.compareWith, isIn, contains, startsWith, and, or, not, always, internal.holds, internal.condNode
 
-pub fn db.compareWith<r, a: Encode>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): db.Cond<r> {
+fn internal.compareWith<r, a: Encode>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): Cond<r> {
   let j = Json.from(v);
-  db.Cond { node: db.node(op, Field.path(f), j, [], []), test: fn(x: r) => keep(db.cmp(Json.from(Field.get(f, x)), j)) }
+  Cond { node: internal.node(op, Field.path(f), j, [], []), test: fn(x: r) => keep(internal.cmp(Json.from(Field.get(f, x)), j)) }
 }
 
-// The field equals the value. Comparing an Option field with None finds the rows without one.
-pub fn db.eq<r, a: Eq + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("eq", f, v, fn(o) => o == Equal) }
+/// The field equals the value. Comparing an Option field with None finds the rows without one.
+pub fn eq<r, a: Eq + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("eq", f, v, fn(o) => o == Equal) }
 
-pub fn db.ne<r, a: Eq + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ne", f, v, fn(o) => o != Equal) }
+/// The field is anything but the value.
+pub fn ne<r, a: Eq + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ne", f, v, fn(o) => o != Equal) }
 
-pub fn db.lt<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("lt", f, v, fn(o) => o == Less) }
+/// The field comes before the value. None comes before every Some.
+pub fn lt<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("lt", f, v, fn(o) => o == Less) }
 
-pub fn db.le<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("le", f, v, fn(o) => o != Greater) }
+/// The field comes before the value or equals it.
+pub fn le<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("le", f, v, fn(o) => o != Greater) }
 
-pub fn db.gt<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("gt", f, v, fn(o) => o == Greater) }
+/// The field comes after the value.
+pub fn gt<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("gt", f, v, fn(o) => o == Greater) }
 
-pub fn db.ge<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ge", f, v, fn(o) => o != Less) }
+/// The field comes after the value or equals it.
+pub fn ge<r, a: Order + Encode>(f: Field<r, a>, v: a): Cond<r> { internal.compareWith("ge", f, v, fn(o) => o != Less) }
 
-// The field is one of the values (at most 1,000).
-pub fn db.isIn<r, a: Eq + Encode>(f: Field<r, a>, vs: List<a>): db.Cond<r> {
-  let js = List.map(vs, fn(v) => Json.from(v));
-  db.Cond {
-    node: db.node("in", Field.path(f), Json.from(()), js, []),
+/// The field is one of the values (at most 1,000).
+pub fn isIn<r, a: Eq + Encode>(f: Field<r, a>, vs: List<a>): Cond<r> {
+  let js = List.map(vs, Json.from);
+  Cond {
+    node: internal.node("in", Field.path(f), Json.from(()), js, []),
     test: fn(x: r) => {
       let here = Json.from(Field.get(f, x));
-      !List.isEmpty(List.filter(js, fn(j) => db.cmp(here, j) == Equal))
+      !List.isEmpty(List.filter(js, fn(j) => internal.cmp(here, j) == Equal))
     },
   }
 }
 
-// The text field contains the text, letter case and all.
-pub fn db.contains<r>(f: Field<r, Text>, t: Text): db.Cond<r> {
-  db.Cond { node: db.node("contains", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.contains(Field.get(f, x), t) }
+/// The text field contains the text, letter case and all.
+pub fn contains<r>(f: Field<r, Text>, t: Text): Cond<r> {
+  Cond { node: internal.node("contains", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.contains(Field.get(f, x), t) }
 }
 
-pub fn db.startsWith<r>(f: Field<r, Text>, t: Text): db.Cond<r> {
-  db.Cond { node: db.node("startsWith", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.startsWith(Field.get(f, x), t) }
+/// The text field begins with the text, letter case and all.
+pub fn startsWith<r>(f: Field<r, Text>, t: Text): Cond<r> {
+  Cond { node: internal.node("startsWith", Field.path(f), Json.from(t), [], []), test: fn(x: r) => Text.startsWith(Field.get(f, x), t) }
 }
 
-pub fn db.and<r>(a: db.Cond<r>, b: db.Cond<r>): db.Cond<r> {
-  db.Cond { node: db.node("and", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) && b.test(x) }
+/// Both conditions hold.
+pub fn and<r>(a: Cond<r>, b: Cond<r>): Cond<r> {
+  Cond { node: internal.node("and", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) && b.test(x) }
 }
 
-pub fn db.or<r>(a: db.Cond<r>, b: db.Cond<r>): db.Cond<r> {
-  db.Cond { node: db.node("or", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) || b.test(x) }
+/// At least one of the conditions holds.
+pub fn or<r>(a: Cond<r>, b: Cond<r>): Cond<r> {
+  Cond { node: internal.node("or", [], Json.from(()), [], [a.node, b.node]), test: fn(x: r) => a.test(x) || b.test(x) }
 }
 
-pub fn db.not<r>(a: db.Cond<r>): db.Cond<r> {
-  db.Cond { node: db.node("not", [], Json.from(()), [], [a.node]), test: fn(x: r) => !a.test(x) }
+/// The condition doesn't hold.
+pub fn not<r>(a: Cond<r>): Cond<r> {
+  Cond { node: internal.node("not", [], Json.from(()), [], [a.node]), test: fn(x: r) => !a.test(x) }
 }
 
-// Every row.
-pub fn db.always<r>(): db.Cond<r> { db.Cond { node: db.node("all", [], Json.from(()), [], []), test: fn(x: r) => true } }
+/// Every row.
+pub fn always<r>(): Cond<r> { Cond { node: internal.node("all", [], Json.from(()), [], []), test: fn(_x: r) => true } }
 
-pub fn db.holds<r>(c: db.Cond<r>, x: r): Bool { c.test(x) }
+fn internal.holds<r>(c: Cond<r>, x: r): Bool { c.test(x) }
 
-pub fn db.condNode<r>(c: db.Cond<r>): db.Node { c.node }
+fn internal.condNode<r>(c: Cond<r>): internal.Node { c.node }
 
 // ---------- order ----------
 
-pub opaque type db.Sort<r> = { sort: db.SortJ, cell: fn(r) -> Json } for db.asc, db.desc, db.sortJ, db.sortCell, db.isDesc
+/// One field to sort by, from [db.asc] or [db.desc].
+pub opaque type Sort<r> = { sort: internal.SortBy, cell: fn(r) -> Json } for asc, desc, internal.sortBy, internal.sortCell, internal.isDesc
 
-pub fn db.asc<r, a: Order + Encode>(f: Field<r, a>): db.Sort<r> {
-  db.Sort { sort: db.SortJ { path: Field.path(f), desc: false }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
+/// Smallest first: None, then false, then text by code point.
+pub fn asc<r, a: Order + Encode>(f: Field<r, a>): Sort<r> {
+  Sort { sort: internal.SortBy { path: Field.path(f), desc: false }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
 }
 
-pub fn db.desc<r, a: Order + Encode>(f: Field<r, a>): db.Sort<r> {
-  db.Sort { sort: db.SortJ { path: Field.path(f), desc: true }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
+/// Largest first.
+pub fn desc<r, a: Order + Encode>(f: Field<r, a>): Sort<r> {
+  Sort { sort: internal.SortBy { path: Field.path(f), desc: true }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
 }
 
-pub fn db.sortJ<r>(s: db.Sort<r>): db.SortJ { s.sort }
+fn internal.sortBy<r>(s: Sort<r>): internal.SortBy { s.sort }
 
-pub fn db.sortCell<r>(s: db.Sort<r>, x: r): Json { s.cell(x) }
+fn internal.sortCell<r>(s: Sort<r>, x: r): Json { s.cell(x) }
 
-pub fn db.isDesc<r>(s: db.Sort<r>): Bool { s.sort.desc }
+fn internal.isDesc<r>(s: Sort<r>): Bool { s.sort.desc }
 
 // ---------- queries ----------
 
-pub opaque type db.Query<k, r> = { table: Table<k, r>, conds: List<db.Cond<r>>, sorts: List<db.Sort<r>>, limit: Option<Int>, offset: Int, after: Option<db.After> } for db.from, db.where, db.orderBy, db.limit, db.offset, db.plan, db.all, db.rows, db.first, db.count, db.page, db.eval
+/// A query over one table: what to keep, in which order, and how much of it. It reads nothing until
+/// one of [db.all], [db.rows], [db.first], [db.count] or [db.page] runs it.
+pub opaque type Query<k, r> = { table: Table<k, r>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, page, eval
 
-// Every query starts from one table.
-pub fn db.from<k, r>(t: Table<k, r>): db.Query<k, r> {
-  db.Query { table: t, conds: [], sorts: [], limit: None, offset: 0, after: None }
+/// Every query starts from one table, and keeps every row until told otherwise.
+pub fn from<k, r>(t: Table<k, r>): Query<k, r> {
+  Query { table: t, conds: [], sorts: [], limit: None, offset: 0, after: None }
 }
 
-// Keep the rows the condition holds for. Several `where`s must all hold.
-pub fn db.where<k, r>(q: db.Query<k, r>, c: db.Cond<r>): db.Query<k, r> {
-  db.Query { conds: List.append(q.conds, c), ..q }
+/// Keep the rows the condition holds for. Several `where`s must all hold.
+pub fn where<k, r>(q: Query<k, r>, c: Cond<r>): Query<k, r> {
+  Query { conds: List.append(q.conds, c), ..q }
 }
 
-// Sort by a field; call again to break ties by another. The key always breaks the last tie.
-pub fn db.orderBy<k, r>(q: db.Query<k, r>, s: db.Sort<r>): db.Query<k, r> {
-  db.Query { sorts: List.append(q.sorts, s), ..q }
+/// Sort by a field; call again to break ties by another. The key always breaks the last tie.
+pub fn orderBy<k, r>(q: Query<k, r>, s: Sort<r>): Query<k, r> {
+  Query { sorts: List.append(q.sorts, s), ..q }
 }
 
-// At most n rows (n at most 10,000).
-pub fn db.limit<k, r>(q: db.Query<k, r>, n: Int): db.Query<k, r> { db.Query { limit: Some(n), ..q } }
+/// At most n rows (n at most 10,000).
+pub fn limit<k, r>(q: Query<k, r>, n: Int): Query<k, r> { Query { limit: Some(n), ..q } }
 
-pub fn db.offset<k, r>(q: db.Query<k, r>, n: Int): db.Query<k, r> { db.Query { offset: n, ..q } }
+/// Leave out the first n rows. To show pages, [db.page] is faster and misses no row when others are
+/// added meanwhile.
+pub fn offset<k, r>(q: Query<k, r>, n: Int): Query<k, r> { Query { offset: n, ..q } }
 
-pub fn db.condOf<r>(cs: List<db.Cond<r>>): db.Node {
-  if List.isEmpty(cs) { db.condNode(db.always()) } else { db.node("and", [], Json.from(()), [], List.map(cs, fn(c) => db.condNode(c))) }
+fn internal.condOf<r>(cs: List<Cond<r>>): internal.Node {
+  if List.isEmpty(cs) { internal.condNode(always()) } else { internal.node("and", [], Json.from(()), [], List.map(cs, internal.condNode)) }
 }
 
-// The plan the runtime gets: plain JSON, never SQL.
-pub fn db.plan<k, r>(q: db.Query<k, r>): Json {
-  Json.from(db.Plan { cond: db.condOf(q.conds), order: List.map(q.sorts, fn(s) => db.sortJ(s)), after: q.after, limit: q.limit, offset: q.offset })
+/// The plan the runtime gets: plain JSON, never SQL.
+pub fn plan<k, r>(q: Query<k, r>): Json {
+  Json.from(internal.Plan { cond: internal.condOf(q.conds), order: List.map(q.sorts, internal.sortBy), after: q.after, limit: q.limit, offset: q.offset })
 }
 
-pub fn db.all<k, r>(q: db.Query<k, r>): List<r> / {Db} {
-  List.map(Table.query(q.table, db.plan(q)), fn(row) => row.value)
+/// The rows, without their keys.
+pub fn all<k, r>(q: Query<k, r>): List<r> / {Db} {
+  List.map(Table.query(q.table, plan(q)), fn(row) => row.value)
 }
 
-// Rows with their keys.
-pub fn db.rows<k, r>(q: db.Query<k, r>): List<TableRow<k, r>> / {Db} { Table.query(q.table, db.plan(q)) }
+/// Rows with their keys.
+pub fn rows<k, r>(q: Query<k, r>): List<TableRow<k, r>> / {Db} { Table.query(q.table, plan(q)) }
 
-pub fn db.first<k, r>(q: db.Query<k, r>): Option<r> / {Db} { List.get(db.all(db.limit(q, 1)), 0) }
+/// The first row, if there is one.
+pub fn first<k, r>(q: Query<k, r>): Option<r> / {Db} { List.get(all(limit(q, 1)), 0) }
 
-// How many rows the conditions keep (order, limit and offset don't count).
-pub fn db.count<k, r>(q: db.Query<k, r>): Int / {Db} { Table.queryCount(q.table, db.plan(q)) }
+/// How many rows the conditions keep (order, limit and offset don't count).
+pub fn count<k, r>(q: Query<k, r>): Int / {Db} { Table.queryCount(q.table, plan(q)) }
 
 // ---------- paging ----------
 
-// Where a page ended: opaque text, safe to hand to a client and take back.
-pub opaque type db.Cursor = { at: db.After } for db.page, db.cursorText, db.cursorFrom
+/// Where a page ended: opaque text, safe to hand to a client and take back.
+pub opaque type Cursor = { at: internal.After } for page, cursorText, cursorFrom
 
-pub type db.Page<r> = { rows: List<r>, next: Option<db.Cursor> }
+/// One page: its rows, and where the next one starts if there are more.
+pub type Page<r> = { rows: List<r>, next: Option<Cursor> }
 
-// One page of n rows after the cursor (the first page with None), in the query's order.
-// Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
-pub fn db.page<k: Encode, r>(q: db.Query<k, r>, n: Int, after: Option<db.Cursor>): db.Page<r> / {Db} {
+/// One page of n rows after the cursor (the first page with None), in the query's order.
+/// Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
+pub fn page<k: Encode, r>(q: Query<k, r>, n: Int, after: Option<Cursor>): Page<r> / {Db} {
   let at = Option.map(after, fn(c) => c.at);
-  let got = Table.query(q.table, db.plan(db.Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
-  let rows = db.take(got, n);
+  let got = Table.query(q.table, plan(Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
+  let rows = std.List.take(got, n);
   let next = if List.length(got) > n {
-    Option.map(List.get(rows, List.length(rows) - 1), fn(row) => db.Cursor { at: db.After { values: List.map(q.sorts, fn(s) => db.sortCell(s, row.value)), key: Json.from(row.key) } })
+    Option.map(List.get(rows, List.length(rows) - 1), fn(row) => Cursor { at: internal.After { values: List.map(q.sorts, fn(s) => internal.sortCell(s, row.value)), key: Json.from(row.key) } })
   } else {
     None
   };
-  db.Page { rows: List.map(rows, fn(row) => row.value), next }
+  Page { rows: List.map(rows, fn(row) => row.value), next }
 }
 
-pub fn db.cursorText(c: db.Cursor): Text { Bytes.base64(Bytes.fromText(Json.encode(c.at))) }
+/// A cursor as text, for a link or a client.
+pub fn cursorText(c: Cursor): Text { Bytes.base64(Bytes.fromText(Json.encode(c.at))) }
 
-// A cursor back from its text, or None when the text is not one.
-pub fn db.cursorFrom(t: Text): Option<db.Cursor> {
+/// A cursor back from its text, or None when the text is not one.
+pub fn cursorFrom(t: Text): Option<Cursor> {
   let Some(b) = Bytes.fromBase64(t) else { None };
   let Some(s) = Bytes.toText(b) else { None };
   let Some(j) = Json.parse(s) else { None };
-  let Some(vs) = Option.andThen(Json.get(j, "values"), fn(v) => Json.list(v)) else { None };
+  let Some(vs) = Option.andThen(Json.get(j, "values"), Json.list) else { None };
   let Some(key) = Json.get(j, "key") else { None };
-  Some(db.Cursor { at: db.After { values: vs, key } })
+  Some(Cursor { at: internal.After { values: vs, key } })
 }
 
 // ---------- the reference answer ----------
 
-// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
-// for tables they hold in a list, and every driver must answer the same.
-pub fn db.eval<k: Encode, r>(q: db.Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
-  let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !db.holds(c, row.value))) && db.isAfter(q.sorts, q.after, row));
-  let sorted = db.sortWith(kept, fn(a, b) => db.cmpRows(q.sorts, a, b));
-  let skipped = db.drop(sorted, q.offset);
+/// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
+/// for tables they hold in a list, and every driver must answer the same.
+pub fn eval<k: Encode, r>(q: Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+  let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !internal.holds(c, row.value))) && internal.isAfter(q.sorts, q.after, row));
+  let sorted = internal.sortWith(kept, fn(a, b) => internal.cmpRows(q.sorts, a, b));
+  let skipped = std.List.drop(sorted, q.offset);
   match q.limit {
-    Some(n) => db.take(skipped, n),
+    Some(n) => std.List.take(skipped, n),
     None => skipped,
   }
 }
 
-pub fn db.cmpRows<k: Encode, r>(sorts: List<db.Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
-  let byKey = db.cmp(Json.from(a.key), Json.from(b.key));
+fn internal.cmpRows<k: Encode, r>(sorts: List<Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
+  let byKey = internal.cmp(Json.from(a.key), Json.from(b.key));
   List.fold(List.reverse(sorts), byKey, fn(later, s) => {
-    let o = db.cmp(db.sortCell(s, a.value), db.sortCell(s, b.value));
-    let o2 = if db.isDesc(s) { db.flip(o) } else { o };
+    let o = internal.cmp(internal.sortCell(s, a.value), internal.sortCell(s, b.value));
+    let o2 = if internal.isDesc(s) { internal.flip(o) } else { o };
     if o2 == Equal { later } else { o2 }
   })
 }
 
-pub fn db.flip(o: Ordering): Ordering {
+fn internal.flip(o: Ordering): Ordering {
   match o {
     Less => Greater,
     Greater => Less,
@@ -249,20 +271,20 @@ pub fn db.flip(o: Ordering): Ordering {
 }
 
 // Whether a row comes after the cursor position in the order.
-pub fn db.isAfter<k: Encode, r>(sorts: List<db.Sort<r>>, after: Option<db.After>, row: TableRow<k, r>): Bool {
+fn internal.isAfter<k: Encode, r>(sorts: List<Sort<r>>, after: Option<internal.After>, row: TableRow<k, r>): Bool {
   match after {
     None => true,
-    Some(at) => db.afterFrom(sorts, at.values, at.key, row),
+    Some(at) => internal.afterFrom(sorts, at.values, at.key, row),
   }
 }
 
 // The row's position against the cursor's, field by field, then by key.
-pub fn db.afterFrom<k: Encode, r>(sorts: List<db.Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
-  let byKey = db.cmp(Json.from(row.key), key);
+fn internal.afterFrom<k: Encode, r>(sorts: List<Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
+  let byKey = internal.cmp(Json.from(row.key), key);
   let o = List.fold(List.reverse(List.range(0, List.length(sorts))), byKey, fn(later, i) => match List.get(sorts, i) {
     Some(s) => {
-      let c = db.cmp(db.sortCell(s, row.value), Option.withDefault(List.get(vals, i), Json.from(())));
-      let c2 = if db.isDesc(s) { db.flip(c) } else { c };
+      let c = internal.cmp(internal.sortCell(s, row.value), Option.withDefault(List.get(vals, i), Json.from(())));
+      let c2 = if internal.isDesc(s) { internal.flip(c) } else { c };
       if c2 == Equal { later } else { c2 }
     },
     None => later,
@@ -271,7 +293,7 @@ pub fn db.afterFrom<k: Encode, r>(sorts: List<db.Sort<r>>, vals: List<Json>, key
 }
 
 // A stable insertion sort with a comparison.
-pub fn db.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
+fn internal.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
   List.fold(xs, [], fn(sorted, x) => {
     let before = List.filter(sorted, fn(y) => cmp(y, x) != Greater);
     let after = List.filter(sorted, fn(y) => cmp(y, x) == Greater);
@@ -279,31 +301,28 @@ pub fn db.sortWith<a>(xs: List<a>, cmp: fn(a, a) -> Ordering): List<a> {
   })
 }
 
-// The first n items.
-pub fn db.take<a>(xs: List<a>, n: Int): List<a> {
-  List.fold(xs, [], fn(acc, x) => if List.length(acc) < n { List.append(acc, x) } else { acc })
-}
-
-// All but the first n items.
-pub fn db.drop<a>(xs: List<a>, n: Int): List<a> {
-  let keep = List.length(xs) - n;
-  if keep <= 0 { [] } else { List.reverse(db.take(List.reverse(xs), keep)) }
-}
-
 // ---------- transactions ----------
 
-// db.atomic(f) runs f so that all it does to tables goes in together or not at all, as if
-// nothing else had run meanwhile. If f fails (Fail.fail), nothing is written. f reads the rows
-// as of one moment, and its own writes; when another transaction gets in its way (both book the
-// last seat), it runs again from its start, up to 20 times.
-// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go in.
-// What can't be taken back is refused inside f: requests to other services, key-value writes
-// and saved files. Do those before or after, or in a job that f queues.
-// A db.atomic inside another is part of it: if it fails, only what it did itself is taken back.
-// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
-pub fn db.atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
+/// db.atomic(f) runs f so that all it does to tables goes in together or not at all, as if
+/// nothing else had run meanwhile. If f fails (Fail.fail), nothing is written. f reads the rows
+/// as of one moment, and its own writes; when another transaction gets in its way (both book the
+/// last seat), it runs again from its start, up to 20 times.
+/// Jobs f queues (Jobs.enqueue) go in with its writes: queued once, and only if the writes go in.
+/// What can't be taken back is refused inside f: requests to other services, key-value writes
+/// and saved files. Do those before or after, or in a job that f queues.
+/// A db.atomic inside another is part of it: if it fails, only what it did itself is taken back.
+/// Keep f short. SQLite runs one transaction at a time, so everyone else waits for f to end.
+pub fn atomic<a, e>(f: fn() -> a / {e}): a / {Fail<Text>, e} {
   match Table.atomic(f) {
     Some(v) => v,
     None => Fail.fail("db.atomic gave up: others kept changing what it read (20 tries)"),
   }
 }
+
+test everyFieldHasOneOrder {
+  let before = fn(a: Json, b: Json) => internal.cmp(a, b) == Less && internal.cmp(b, a) == Greater;
+  let none: Option<Int> = None;
+  before(Json.from(none), Json.from(0)) && before(Json.from(false), Json.from(true)) && before(Json.from(-2), Json.from(1)) && before(Json.from("Z"), Json.from("a")) && before(Json.from("\u{ffff}"), Json.from("\u{1f600}"))
+}
+
+test aCursorIsNotAnyText { std.List.all(["", "nonsense", "e30="], fn(t: Text) => cursorFrom(t) == None) }

@@ -24,7 +24,9 @@ use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_lang::core::{DerivedDict, FieldTypes, builtin_typedef, effect_of_op, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op, table_core};
+use shadow_lang::core::{
+    DerivedDict, FieldTypes, builtin_typedef, effect_of_op, erase_effect_args, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op, table_core,
+};
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use std::cell::{Cell, RefCell};
@@ -861,7 +863,7 @@ impl Runtime {
         };
         let Type::Named { args: Some(head), .. } = &**ret else { return fail("runtime", format!("{} is not an impl", short_hash(&h))) };
         let bounds = flat_bounds(tparams.as_deref()).into_iter().map(|(i, t)| (i as u32, t)).collect();
-        Ok(Impl { head: head.first().cloned().unwrap_or(Type::Unit), bounds, h })
+        Ok(Impl { head: erase_effect_args(head.first().cloned().unwrap_or(Type::Unit)), bounds, h })
     }
 
     /// The dictionary that the impl `h` makes from those it needs.
