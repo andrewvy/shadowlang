@@ -2784,6 +2784,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     // Behind a proxy on this machine that browsers reach over HTTPS (the Hub in front of its
     // site program): cookies stay Secure though this server sees plain HTTP from loopback.
     opts.always_secure_cookies = a.on("secure-cookies");
+    opts.explain = env == DEV_ENV;
     if a.on("no-background") {
         opts.background_ms = 0;
     }
