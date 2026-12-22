@@ -40,6 +40,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     (
         "env",
         &[
+            "like",
             "grant",
             "route",
             "unroute",

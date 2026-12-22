@@ -12,6 +12,7 @@ mod changes;
 mod changes_rehash;
 mod edit_files;
 mod effects;
+mod env_like;
 mod env_rm;
 mod flags;
 mod guide;

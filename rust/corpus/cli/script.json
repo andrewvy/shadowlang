@@ -81,7 +81,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 4 route(s)\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stdout": "created prod: grants {Db, Log}, 4 routes\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
     "stderr": ""
   },
   {
@@ -292,7 +292,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0602]: no environment prd\nhelp: an environment with a similar name exists: `prod`\nhelp: create it with `shadow env create prd --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
+    "stderr": "error[S0602]: no environment prd\nhelp: an environment with a similar name exists: `prod`\nhelp: create it with `shadow env create prd --like dev`\n\nFor more information about this error, try `shadow explain S0602`.\n"
   },
   {
     "code": 1,
@@ -392,7 +392,7 @@
   {
     "code": 1,
     "stdout": "",
-    "stderr": "error[S0602]: no environment nope\n  = note: environments: dev, prod\nhelp: create it with `shadow env create nope --grant Db,Log --route \"GET /path=handler\"`\n\nFor more information about this error, try `shadow explain S0602`.\n"
+    "stderr": "error[S0602]: no environment nope\n  = note: environments: dev, prod\nhelp: create it with `shadow env create nope --like dev`\n\nFor more information about this error, try `shadow explain S0602`.\n"
   },
   {
     "code": 1,

@@ -278,7 +278,9 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         "shadow/env/create" => {
             let env = arg(p, "env");
             let r = ws.envs.create(&env, Some(routes_of(p, "routes")), Some(grants_of(p.get("grants")).unwrap_or_default()), None, &me).await?;
-            Ok(json!({ "message": format!("created {env}: grants {{{}}}, {} route(s)", r.config.grants.join(", "), r.config.routes.len()) }))
+            Ok(
+                json!({ "message": format!("created {env}: grants {{{}}}, {} route{}", r.config.grants.join(", "), r.config.routes.len(), if r.config.routes.len() == 1 { "" } else { "s" }) }),
+            )
         }
         "shadow/env/set" => {
             let env = arg(p, "env");
