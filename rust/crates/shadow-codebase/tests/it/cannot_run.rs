@@ -1,0 +1,165 @@
+//! Code that could only fail once it runs is refused when it is saved.
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_store::MemoryStore;
+use std::sync::Arc;
+
+const TYPES: &str = "type One = { a: Int }
+type Hidden = { name: Text, run: List<Option<fn(Int) -> Int>> }
+type Nest<a> = Leaf(a) | More(Nest<fn() -> a>)
+type Page = { title: Text, body: Html<Never> }
+table ones: Table<Int, One>
+effect Ask { fn ask(): Int }
+effect Quit { fn quit(): Never }";
+
+async fn codebase() -> Codebase {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    edit(&mut cb, TYPES).await.unwrap();
+    cb
+}
+
+/// Save `src`: the error of an edit that fails to check, as JSON (message, label, notes, help).
+async fn edit(cb: &mut Codebase, src: &str) -> Result<(), String> {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    cb.edit("main", &req).await.map(|_| ()).map_err(|e| e.to_json().to_string())
+}
+
+/// Each source is refused, with an error that says all of this.
+async fn all_refused(cases: &[(&str, &[&str])]) {
+    let mut cb = codebase().await;
+    for (src, says) in cases {
+        let e = match edit(&mut cb, src).await {
+            Ok(()) => panic!("expected this to be refused:\n{src}"),
+            Err(e) => e,
+        };
+        for part in *says {
+            assert!(e.contains(part), "{src}\nwants {part}\ngot {e}");
+        }
+    }
+}
+
+async fn all_fine(sources: &[&str]) {
+    let mut cb = codebase().await;
+    for src in sources {
+        edit(&mut cb, src).await.unwrap_or_else(|e| panic!("{src}\n{e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_match_on_a_record_needs_an_arm() {
+    all_refused(&[("fn f(o: One): Int { match o { } }", &["S0306", "a match on `One` needs a `_` arm"])]).await;
+    all_fine(&["fn f(o: One): Int { match o { x => x.a } }"]).await;
+}
+
+#[tokio::test]
+async fn tables_and_field_paths_have_only_eq() {
+    all_refused(&[
+        ("fn f(): Text { Show.show(ones) }", &["S0321", "`Table` has no `Show`"]),
+        ("fn f(): Int { Hash.hash([ones]) }", &["S0321", "`Table` has no `Hash`"]),
+        ("fn f(a: Field<One, Int>): Ordering { Order.compare(a, .a) }", &["S0321", "`Field` has no `Order`"]),
+        ("type At = { by: Field<One, Int> }\nfn f(j: Json): Result<At, HttpError> { Json.decode(j) }", &["S0321", "`Field` has no `Decode`"]),
+    ])
+    .await;
+    all_fine(&["type At = { on: Table<Int, One>, by: Field<One, Int> }\nfn f(x: At, y: At): Bool { Eq.eq(x, y) }"]).await;
+}
+
+#[tokio::test]
+async fn rows_hold_only_what_a_table_can() {
+    all_refused(&[
+        ("table t: Table<Int, Hidden>", &["rows are data, and Hidden holds a function, which cannot be stored"]),
+        ("table t: Table<Int, Nest<Int>>", &["holds a function"]),
+        ("table t: Table<Int, Page>", &["rows are data, and Page holds markup, which cannot be stored"]),
+        ("type Held = Held(Table<Int, One>)\ntable t: Table<Int, Held>", &["holds a table"]),
+        ("table t: Table<Int, List<Field<One, Int>>>", &["holds a field path"]),
+        ("table t: Table<Int, Option<Derived<Text>>>", &["holds a recipe"]),
+        ("type Seen = { req: Request }\ntable t: Table<Int, Seen>", &["holds a request"]),
+    ])
+    .await;
+    all_fine(&["type Kept = { a: Bytes, b: Json, c: Option<List<One>>, d: Result<Int, Text>, e: Both<Unit, Bool> }\ntable t: Table<Text, Kept>"]).await;
+}
+
+#[tokio::test]
+async fn recipes_are_named_and_hold_only_data() {
+    all_refused(&[
+        (
+            "fn work(h: Hidden): Int { 1 }\nfn f(h: Hidden): Derived<Int> { Derived.of(work, h) }",
+            &["S0407", "a recipe's input must be plain data", "holds a function"],
+        ),
+        (
+            "fn work(n: Int): Page { Page { title: \"\", body: <b>x</b> } }\nfn f(): Derived<Page> { Derived.of(work, 1) }",
+            &["S0407", "a recipe's output must be plain data", "holds markup"],
+        ),
+        // What the input is made of can be known only later.
+        (
+            "fn work<a>(xs: List<a>): Int { 1 }\nfn f(g: fn(Int) -> Int): Int { let xs = []; let r = Derived.of(work, xs); List.length(List.append(xs, g)) }",
+            &["S0407", "holds a function"],
+        ),
+        (
+            "fn work<a: Show>(x: a): Text { Show.show(x) }\nfn f(): Derived<Text> { Derived.of(work, 1) }",
+            &["S0407", "`Derived.of` needs a function without trait bounds", "any type with `Show`"],
+        ),
+        ("fn f(): Derived<Int> { let of = Derived.of; of(fn(n: Int) => n, 1) }", &["S0407", "`Derived.of` can only be called"]),
+    ])
+    .await;
+    all_fine(&["type In = { src: Asset<Image>, also: List<Derived<Asset<Image>>>, raw: Bytes }\nfn work(i: In): Asset<Image> { i.src }\nfn f(i: In): Derived<Asset<Image>> { Derived.of(work, i) }"]).await;
+}
+
+#[tokio::test]
+async fn jobs_and_workflows_are_named_and_carry_only_data() {
+    all_refused(&[
+        ("fn work<a: Show>(x: a): Unit { () }\nfn f(): Unit / {Jobs} { Jobs.enqueue(work, 1) }", &["S0406", "`Jobs.enqueue` needs a function without trait bounds"]),
+        ("fn work<a: Eq>(x: a): Unit / {Durable} { Durable.sleep(1) }\nfn f(): Text / {Workflows} { Workflows.start(work, 1) }", &["S0406", "`Workflows.start` needs a function without trait bounds", "a workflow is kept by"]),
+        ("fn f(): Unit / {Jobs} { let later = Jobs.enqueue; later(fn(n: Int) => (), 1) }", &["S0406", "`Jobs.enqueue` can only be called"]),
+        ("fn f(go: fn(fn(Int) -> Unit, Int) -> Text / {Workflows}): Text / {Workflows} { go(fn(n) => (), 1) }\nfn g(): Text / {Workflows} { f(Workflows.start) }", &["S0406", "`Workflows.start` can only be called"]),
+        ("fn work(h: Html<Int>): Unit { () }\nfn f(h: Html<Int>): Unit / {Jobs} { Jobs.enqueueAt(5, work, h) }", &["S0406", "a job's argument must be plain data", "holds markup"]),
+        ("fn f(s: Signal<Html<Int>>, h: Html<Int>): Bool / {Workflows} { Workflows.signal(\"wf\", s, h) }", &["S0406", "a signal's value must be plain data"]),
+    ])
+    .await;
+    all_fine(&[
+        "fn work<a>(x: a): Unit { () }\nfn f(): Unit / {Jobs} { Jobs.enqueue(work, 1); Jobs.enqueue(work, ones) }",
+        "fn send(n: Int): Unit { () }\nfn f(ns: List<Int>): List<Unit> / {Jobs} { List.map(ns, fn(n) => Jobs.enqueue(send, n)) }",
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_task_branch_handles_what_has_an_answer() {
+    all_refused(&[
+        (
+            "fn f(): Int { handle Task.both(fn() => Ask.ask(), fn() => 2).first with Ask { ask() => resume(40) } }",
+            &["S0336", "a branch of `Task.both` performs `Ask` for a handler outside it", "this performs `Ask`", "handle `Ask` inside the branch"],
+        ),
+        // Whoever calls it would have to handle it outside the branch.
+        ("fn f(xs: List<Int>, g: fn(Int) -> Int / {Ask}): List<Int> / {Ask} { Task.map(xs, g) }", &["S0336", "a branch of `Task.map` performs `Ask`"]),
+        ("fn f(fs: List<fn() -> Int / {Ask}>): List<Int> / {Ask} { let all = Task.all; all(fs) }", &["S0336", "`Task.all`"]),
+        ("fn f(): Option<Int> / {Durable, Clock} { Durable.sleep(5); Task.timeout(5, fn() => 1) }", &["S0336", "`Task.timeout` can't run in a workflow"]),
+    ])
+    .await;
+    all_fine(&[
+        "fn f(): Int { Task.both(fn() => handle Ask.ask() with Ask { ask() => resume(40) }, fn() => 2).first }",
+        "fn f(): Int { handle { let xs = Task.all([fn() => Quit.quit()]); 0 } with Quit { quit() => 1 } }",
+        "fn f(): Result<List<Int>, Text> { catch(fn() => Task.all([fn() => Fail.fail(\"no\")])) }",
+        "fn f<e>(g: fn() -> Int / {e}): Int / {e} { Task.race([g, g]) }",
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn keys_are_text_or_bytes_and_reasons_are_written() {
+    all_refused(&[
+        (
+            "fn f(b: Bytes): Bytes / {Secrets} { Secrets.hmac(\"sha256\", Secret.wrap(1), b) }",
+            &["S0302", "`Secrets.hmac` takes a key of text or bytes", "this is a `Secret<Int>`"],
+        ),
+        ("fn f<a>(k: Secret<a>, b: Bytes): Secret<Bytes> { Secrets.deriveHmac(\"sha256\", k, b, b) }", &["S0302", "this is a `Secret<a>`"]),
+        ("fn f(s: Secret<Text>, why: Text): Text / {Declassify} { let open = declassify; open(s, why) }", &["S0327", "`declassify` can only be called"]),
+        ("fn f(xs: List<Text>): List<Text> / {Declassify} { let g = asPublic; List.map(xs, fn(x) => g(x, x)) }", &["S0327", "`asPublic` can only be called"]),
+    ])
+    .await;
+    all_fine(&[
+        "fn f(k: Secret<Text>, b: Bytes): Bytes / {Secrets} { Secrets.hmac(\"sha256\", k, b) }",
+        "fn f(k: Secret<Bytes>, b: Bytes): Bytes / {Secrets} { let sign = Secrets.hmac; sign(\"sha256\", k, b) }",
+    ])
+    .await;
+}

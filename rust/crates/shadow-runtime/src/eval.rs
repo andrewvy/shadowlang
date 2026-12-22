@@ -169,6 +169,13 @@ pub enum Ctl {
         value: Value,
         early: bool,
     },
+    /// An operation that never returns, performed in a branch of a `Task` call for the `handle`
+    /// around the call: it ends the branch and the call, and its clause runs at the `handle`.
+    Raise {
+        id: u64,
+        op: String,
+        args: Vec<Value>,
+    },
     /// `?` on Err or None: the enclosing function returns the value.
     Early(Value),
 }
@@ -764,7 +771,7 @@ impl Runtime {
             Ok(v) => Ok(v),
             Err(Ctl::Err(e)) => Err(e),
             Err(Ctl::Early(v)) => Ok(v),
-            Err(Ctl::Abort { .. }) => Err(rt_error("runtime", "a handler ended outside its handle")),
+            Err(Ctl::Abort { .. } | Ctl::Raise { .. }) => Err(rt_error("runtime", "a handler ended outside its handle")),
         }
     }
 
@@ -1845,8 +1852,11 @@ impl Runtime {
     fn perform_local(&self, eff: &str, op: &str, args: Vec<Value>) -> R<Value> {
         let found = self.handler_for(eff);
         if let Some((node, true)) = &found
-            && !node.handler().is_some_and(|h| h.native)
+            && let Some(h) = node.handler().filter(|h| !h.native)
         {
+            if self.never_returns(eff, op)? {
+                return Err(Ctl::Raise { id: h.id, op: op.to_string(), args });
+            }
             let name = if is_builtin_typedef(eff) { eff.to_string() } else { short_hash(eff) };
             return Err(Ctl::Err(rt_error_with(
                 "runtime",
@@ -1866,6 +1876,15 @@ impl Runtime {
             )));
         };
         self.run_at(node, op, args)
+    }
+
+    /// Whether operation `op` of a local effect never returns: it can only end the `handle` it is for.
+    fn never_returns(&self, eff: &str, op: &str) -> R<bool> {
+        let of = |td: &TypeDef| td.record.iter().flatten().any(|(n, t)| n == op && matches!(t, Type::Fn { ret, .. } if matches!(**ret, Type::Never)));
+        Ok(match builtin_typedef(eff) {
+            Some(td) => of(td),
+            None => matches!(&*self.defs.get(eff)?, Def::Type(td) if of(td)),
+        })
     }
 
     /// The innermost handler that wraps the granted effect `op` belongs to with a clause for it.
@@ -2042,6 +2061,10 @@ impl Runtime {
         *self.handlers.borrow_mut() = HNode::push(Mark::Handler(h.clone()), &prev);
         let r = body();
         *self.handlers.borrow_mut() = prev;
+        let r = match r {
+            Err(Ctl::Raise { id, op, args }) if id == h.id => self.run_clause(h, &op, args).and_then(|value| Err(Ctl::Abort { id, value, early: false })),
+            r => r,
+        };
         match r {
             Ok(v) => Ok((true, v)),
             Err(Ctl::Abort { id, value, early }) if id == h.id => {

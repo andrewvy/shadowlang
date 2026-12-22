@@ -19,6 +19,9 @@ table t.notes: Table<Int, Text>
 effect Count {
   fn tick(): Int
 }
+effect Quit {
+  fn quit(code: Int): Never
+}
 
 fn t.get(ms: Int): Text / {Http<t.Site>} {
   match Http.read(t.Site, Request.get("/sleep/" ++ Int.toText(ms))) {
@@ -71,13 +74,26 @@ fn t.timeout(limit: Int, ms: Int): Text / {Clock, Http<t.Site>} {
 fn t.busy(n: Int): Int { if n == 0 { 0 } else { 1 + t.busy(n - 1) } }
 fn t.spin(): List<Int> { Task.all([fn() => t.busy(5000), fn() => t.busy(5000)]) }
 
-// A program's own effect: handled inside each branch it may be; around the Task call it may not.
+// A program's own effect: handled inside each branch it may be; around the Task call it may not,
+// which the checker can't see when another function makes the call.
 fn t.counted(): List<Int> {
   Task.all([fn() => handle Count.tick() with Count(n = 0) { tick() => resume(n, n + 1), }])
 }
+fn t.together<e>(f: fn() -> Int / {e}): List<Int> / {e} { Task.all([f]) }
 fn t.countedOutside(): List<Int> {
-  handle Task.all([fn() => Count.tick()]) with Count(n = 0) { tick() => resume(n, n + 1), }
+  handle t.together(fn() => Count.tick()) with Count(n = 0) { tick() => resume(n, n + 1), }
 }
+
+// An operation that never returns ends the whole call, so a handler around the call answers it.
+fn t.failHandled(): Text { handle Text.join(Task.all([fn() => "a", fn() => Fail.fail("boom")]), ",") with Fail<Text> { fail(e) => "handled " ++ e } }
+fn t.quits(): Int / {Http<t.Site>, Db} {
+  handle {
+    let both = Task.both(fn() => { let w = t.put("slow", "done"); t.put("after", "never") }, fn() => { let x = t.get(10); Quit.quit(7) });
+    0
+  } with Quit { quit(code) => { t.put("slow", "clause"); code } }
+}
+fn t.quitsNested(): Int { handle { let xs = Task.all([fn() => Task.all([fn() => Quit.quit(3)])]); 0 } with Quit { quit(code) => code } }
+fn t.quitLoses(): Text / {Http<t.Site>, Db} { handle Task.race([fn() => Quit.quit(1), fn() => t.get(20)]) with Quit { quit(_) => t.put("slow", "clause") } }
 
 // A handler wrapping a granted effect: inside each branch it may; around the Task call it may not.
 fn t.wrappedInside(): List<Option<Text>> / {Db} {
@@ -308,6 +324,28 @@ fn a_programs_own_effect_is_handled_inside_the_branch() {
     assert!(e.message().contains("ran in a branch of a Task call but is handled outside it"), "{}", e.message());
     let (r, _, _) = served(&f, "t.countedOutside", vec![]);
     assert!(r.unwrap_err().contains("handled outside it"));
+}
+
+#[test]
+fn an_operation_that_never_returns_ends_the_call_and_is_answered_outside_it() {
+    let f = fixture();
+    // The branch that was writing finishes that write and no more; only then does the clause run.
+    let (r, took, h) = served(&f, "t.quits", vec![]);
+    assert_eq!(r.unwrap(), "7");
+    assert_eq!(*h.log.lock().unwrap(), ["got 10", "wrote slow", "wrote slow"]);
+    assert!(took >= ms(290), "one write after the other: {took:?}");
+    // A race goes on: the handler hears of it only when no branch succeeds.
+    let (r, _, h) = served(&f, "t.quitLoses", vec![]);
+    assert_eq!(r.unwrap(), r#""slept 20""#);
+    assert_eq!(*h.log.lock().unwrap(), ["got 20"]);
+
+    let tokio = outside();
+    let _in = tokio.enter();
+    for (name, want) in [("t.failHandled", r#""handled boom""#), ("t.quits", "7"), ("t.quitsNested", "3"), ("t.quitLoses", r#""slept 20""#)] {
+        let (r, _, _) = served(&f, name, vec![]);
+        assert_eq!(r.unwrap(), want, "{name}");
+        assert_eq!(show(&runtime(&f, slow(&f)).call(&f.ns[name], vec![]).unwrap()), want, "{name}, in order");
+    }
 }
 
 #[test]
