@@ -9,10 +9,11 @@
 
 use crate::diff::{Line, line_diff};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, Kind, Move, NsMap, PatchObj};
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Names an outline lists at most.
 pub const MAX_OUTLINE: usize = 2_000;
@@ -109,34 +110,78 @@ impl Wrote {
 /// The patches that lead from one version to a later one, oldest first, each with its hash:
 /// found on the first branch that holds both (`main` before the others). None when no branch
 /// within reach does. From nothing, they are every patch before it that is within reach.
-pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, PatchObj)>> {
-    let mut branches = cb.branches().await.unwrap_or_default();
-    branches.sort_by_key(|b| b != "main");
-    let mut left = MAX_PATCHES;
-    for b in branches {
-        let mut at = cb.get_branch(&b).await.ok().flatten().and_then(|(ptr, _)| ptr.head);
-        let mut found: Vec<(String, PatchObj)> = vec![];
-        while left > 0 {
-            left -= 1;
-            let Some(h) = at else { break };
-            let Ok(p) = cb.get_patch(&h).await else { break };
-            at = p.parent.clone();
-            if found.is_empty() && p.result != to {
-                continue;
+pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, Arc<PatchObj>)>> {
+    History::default().between(cb, from, to).await
+}
+
+/// The branches' patches, each read once however many versions are asked about.
+#[derive(Default)]
+pub struct History {
+    heads: Option<Vec<String>>,
+    read: HashMap<String, Arc<PatchObj>>,
+}
+
+impl History {
+    async fn heads(&mut self, cb: &Codebase) -> Vec<String> {
+        if self.heads.is_none() {
+            let mut branches = cb.branches().await.unwrap_or_default();
+            branches.sort_by_key(|b| b != "main");
+            let mut heads = vec![];
+            for b in branches {
+                heads.extend(cb.get_branch(&b).await.ok().flatten().and_then(|(ptr, _)| ptr.head));
             }
-            let reached = from == Some(p.base.as_str());
-            found.push((h, p));
-            if reached {
+            self.heads = Some(heads);
+        }
+        self.heads.clone().unwrap_or_default()
+    }
+
+    async fn patch(&mut self, cb: &Codebase, h: &str) -> Option<Arc<PatchObj>> {
+        if let Some(p) = self.read.get(h) {
+            return Some(p.clone());
+        }
+        let p = Arc::new(cb.get_patch(h).await.ok()?);
+        self.read.insert(h.to_string(), p.clone());
+        Some(p)
+    }
+
+    /// See [`between`].
+    pub async fn between(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, Arc<PatchObj>)>> {
+        let mut left = MAX_PATCHES;
+        for head in self.heads(cb).await {
+            let mut at = Some(head);
+            let mut found: Vec<(String, Arc<PatchObj>)> = vec![];
+            while left > 0 {
+                left -= 1;
+                let Some(h) = at else { break };
+                let Some(p) = self.patch(cb, &h).await else { break };
+                at = p.parent.clone();
+                if found.is_empty() && p.result != to {
+                    continue;
+                }
+                let reached = from == Some(p.base.as_str());
+                found.push((h, p));
+                if reached {
+                    found.reverse();
+                    return Some(found);
+                }
+            }
+            if from.is_none() && !found.is_empty() {
                 found.reverse();
                 return Some(found);
             }
         }
-        if from.is_none() && !found.is_empty() {
-            found.reverse();
-            return Some(found);
-        }
+        None
     }
-    None
+
+    /// What the changes between two versions say, newest first. Where no branch has both: what
+    /// made the later one, alone.
+    pub async fn said(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Vec<Value> {
+        let brought = match self.between(cb, from, to).await {
+            Some(b) => b,
+            None => self.between(cb, None, to).await.and_then(|mut b| b.pop()).into_iter().collect(),
+        };
+        brought.iter().rev().map(|(_, p)| json!({ "author": p.author, "intent": p.intent, "time": p.time })).collect()
+    }
 }
 
 /// Two versions, and which names differ between them.
@@ -434,10 +479,11 @@ pub struct Bit {
     pub x: bool,
 }
 
-/// Which lines are near a change.
+/// Which lines are near a change; the first one too, as it says what the rest belongs to.
 fn near(lines: &[Line]) -> Vec<bool> {
     let mut out = vec![false; lines.len()];
     for (i, _) in lines.iter().enumerate().filter(|(_, l)| l.op != " ") {
+        out[0] = true;
         for x in &mut out[i.saturating_sub(CONTEXT)..(i + CONTEXT + 1).min(lines.len())] {
             *x = true;
         }

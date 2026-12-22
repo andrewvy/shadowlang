@@ -24,6 +24,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
 use shadow_deploy::Trust;
+use shadow_deploy::compare::History;
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
 use shadow_deploy::requests::{Merged, Request};
@@ -45,8 +46,6 @@ const MAX_ROUTES: usize = 500;
 const MAX_LOG: usize = 200;
 /// Planned runs shown for each schedule.
 const NEXT_RUNS: usize = 3;
-/// Patches walked to find a request's intents.
-const MAX_PATCHES: usize = 50;
 /// How many patches, over all branches, are read to order the versions environments served.
 const MAX_ORDER_PATCHES: usize = 300;
 
@@ -428,25 +427,6 @@ async fn schedule_changes(cb: &mut Codebase, cur: &EnvRecord, r: &PendingRequest
     out
 }
 
-/// The intents of the patches between `from` and `to` on the branch now at `to`, newest first.
-async fn intents(cb: &Codebase, from: Option<&str>, to: &str, limit: usize) -> Vec<Value> {
-    let mut out = vec![];
-    for b in cb.branches().await.unwrap_or_default() {
-        let Ok(Some((ptr, _))) = cb.get_branch(&b).await else { continue };
-        if ptr.ns != to {
-            continue;
-        }
-        for p in cb.log(&b, MAX_PATCHES).await.unwrap_or_default() {
-            if from.is_some_and(|f| p.patch.result == f) || out.len() >= limit {
-                break;
-            }
-            out.push(json!({ "author": p.patch.author, "intent": p.patch.intent, "time": p.patch.time }));
-        }
-        break;
-    }
-    out
-}
-
 /// The approvals given for a request: who, whether they still match it, and until when they count.
 async fn approvals(store: &GuardedStore, r: &PendingRequest) -> R<Vec<Value>> {
     let mut out = vec![];
@@ -534,12 +514,13 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
     // Newest first; closed lists keep the newest MAX_REQUESTS.
     found.sort_by(|a, b| b.0.created.cmp(&a.0.created));
     found.truncate(MAX_REQUESTS);
+    let mut history = History::default();
     for (r, cur) in found {
         let routes = route_changes(&cur.entries, &r.entries);
         let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
         let schedules = schedule_changes(&mut cb, &cur, &r).await;
         let brings = match (&r.kind[..], &r.ns) {
-            ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, MAX_PATCHES).await,
+            ("promote", Some(ns)) => history.said(&cb, r.from.as_deref(), ns).await,
             _ => vec![],
         };
         let given = approvals(store, &r).await?;
@@ -579,8 +560,8 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         Some(c) => schedule_changes(&mut cb, c, &r).await,
         None => vec![],
     };
-    let said = match (&r.kind[..], &r.ns) {
-        ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, MAX_PATCHES).await,
+    let intents = match (&r.kind[..], &r.ns) {
+        ("promote", Some(ns)) => History::default().said(&cb, r.from.as_deref(), ns).await,
         _ => vec![],
     };
     // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
@@ -606,7 +587,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         "matches": matches,
         "evidence": evidence,
         "evidenceError": evidence_error,
-        "intents": said,
+        "intents": intents,
         "defs": defs,
         "routes": routes,
         "schedules": schedules,
