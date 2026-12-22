@@ -82,6 +82,51 @@ test shellServesAPage { Response.status(page()) == 200 && size(<b>x</b>) == 8 }
 }
 
 #[tokio::test]
+async fn markup_keeps_the_messages_it_sends() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Counter = Set(Int) | Reset
+
+type Form = Rename(Text) | Clear
+
+type Boxed<a> = { v: a }
+
+impl<a: Render> Render<Boxed<a>> { fn render(b: Boxed<a>): Html { <p>{b.v}</p> } }
+
+effect Ask<a> { fn ask(): a }
+
+fn button(): Html<Counter> { <button on:click={Set(41)}>set</button> }
+
+fn card<a: Render>(x: a): Html { <div>{x}</div> }
+
+fn frame<m>(x: Html<m>): Html<m> { <div>{x}{[x]}{Some(x)}</div> }
+
+fn plain(): Html { card([card("a"), <b>b</b>]) }
+
+fn boxed(): Html<Form> { <div>{Boxed { v: <b>b</b> }}{card(3)}</div> }
+
+fn framed(): Html<Counter> { <div>{frame(button())}{Boxed { v: 1 }}</div> }
+
+fn asked(): Html<Counter> / {Ask<Html<Counter>>} { <div>{Ask.ask()}</div> }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for body in [
+        "Html<Form> { card(button()) }",
+        "Html<Counter> { card(button()) }",
+        "Html { card([Some(button())]) }",
+        "Html { Render.render(button()) }",
+        "List<Html<Form>> { List.map([button()], Html.of) }",
+        "Html<Counter> { <div>{Boxed { v: button() }}</div> }",
+    ] {
+        let e = edit_err(&mut cb, &format!("fn bad(): {body}")).await;
+        assert!(e.contains("S0321") && e.contains("`Html<Counter>` has no `Render` here"), "{body}: {e}");
+    }
+    // A type that only the signature's effects settle counts too.
+    let e = edit_err(&mut cb, "fn bad(): Html<Form> / {Ask<Html<Counter>>} { <div>{Ask.ask()}</div> }").await;
+    assert!(e.contains("S0302") && e.contains("Html<Counter>"), "{e}");
+}
+
+#[tokio::test]
 async fn a_let_annotation_prints_and_reads_back() {
     let mut cb = codebase().await;
     let src = r#"

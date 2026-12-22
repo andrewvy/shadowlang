@@ -209,6 +209,8 @@ struct Want {
     items: Vec<WantItem>,
     at: Option<Arc<NodeSpan>>,
     via: String,
+    /// For a `{x}` hole, the markup around it: that sends the messages x sends.
+    around: Option<Type>,
 }
 
 /// An inclusion to check once the effects of its variable are known.
@@ -496,7 +498,8 @@ impl<'e> Checker<'e> {
     }
 
     /// A `{x}` hole in markup renders x through Render, which forgets message types. When x is
-    /// itself Html (or a list or option of it), its messages must fit the markup around it.
+    /// itself Html (or a list or option of it), its messages must fit the markup around it. This
+    /// lets them decide its type; `keep_messages` looks again once all types are known.
     fn check_html_holes(&mut self) -> CR<()> {
         fn msg_of(c: &Checker, t0: &Type) -> Option<Type> {
             match c.resolve(t0) {
@@ -2398,6 +2401,9 @@ impl<'e> Checker<'e> {
         self.check_paths(false)?;
         if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Html.of") {
             self.html_holes.push((args.first().and_then(|a| a.span.clone()), arg_types.first().cloned().unwrap_or(Type::Unit), (**ret).clone()));
+            if let Some(w) = self.wants.get_mut(&key(f)) {
+                w.around = Some((**ret).clone());
+            }
         }
         let _ = e;
         Ok((**ret).clone())
@@ -2612,7 +2618,7 @@ impl<'e> Checker<'e> {
     }
 
     fn want(&mut self, node: &Expr, items: Vec<WantItem>, via: String) {
-        self.wants.insert(key(node), Want { items, at: self.at.clone(), via });
+        self.wants.insert(key(node), Want { items, at: self.at.clone(), via, around: None });
     }
 
     /// `f(x, using byPlan)`: a named impl fills the first matching bound of f.
@@ -2918,9 +2924,10 @@ impl<'e> Checker<'e> {
             return Ok(None);
         }
         let mut ds = Vec::new();
+        let inside = Want { around: None, ..w.clone() };
         for (i, tr) in flat_bounds(def.tparams.as_deref()) {
             let ty = sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
-            ds.push(self.dict_for(&tr, &ty, w)?);
+            ds.push(self.dict_for(&tr, &ty, &inside)?);
         }
         let k = match r.k {
             ExprKind::Ref { h, .. } => ExprKind::Ref { h, d: (!ds.is_empty()).then_some(ds) },
@@ -3101,11 +3108,37 @@ impl<'e> Checker<'e> {
                     return Ok(Type::Param { i: (d.len() - 1) as u32 });
                 }
                 if spec.leaves.contains(h) {
+                    if trait_ == "Render" {
+                        self.keep_messages(&x, w)?;
+                    }
                     return Ok(x);
                 }
                 Err(self.refuse_leaf(trait_, &x, w))
             }
             _ => Err(self.refuse_leaf(trait_, &x, w)),
+        }
+    }
+
+    /// `Render` forgets which messages markup sends, so markup goes through it only where the
+    /// markup around it sends them too (a `{x}` hole), or if it sends none.
+    fn keep_messages(&mut self, x: &Type, w: &Want) -> CR<()> {
+        if let Some(around) = &w.around {
+            return self.expect(x, around, Expectation::new(None, "the `{...}` in markup"));
+        }
+        match self.unify(x, &named_of("Html", vec![Type::Never]), 1) {
+            Err(CErr::Mismatch) => {
+                let shown = self.show(x);
+                Err(self.fail(
+                    "S0321",
+                    format!("{} has no `Render` here", tick(&shown)),
+                    DiagParts::default()
+                        .label(format!("{} needs {}", tick(&w.via), tick(&format!("Render<{shown}>"))))
+                        .note("`Render` gives markup that sends no messages, so the ones this markup sends would be forgotten")
+                        .help(vec![Help::msg("take the markup as `Html`, as in `fn card(body: Html): Html { <div>{body}</div> }`")]),
+                    &[],
+                ))
+            }
+            r => r,
         }
     }
 
