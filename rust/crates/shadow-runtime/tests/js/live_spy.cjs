@@ -1,6 +1,6 @@
 // Runs data/live.js against a stub page and checks that a `live-spy` list marks the link of the
-// part being read, and keeps that link in view where the list has a scrollbar of its own. A list of
-// pages shows the link of the page it stands on.
+// part being read, and keeps that link in view where the list has a scrollbar of its own, also when
+// the list goes on below the window. A list of pages shows the link of the page it stands on.
 // Usage: node live_spy.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -51,4 +51,12 @@ frame = null;
 page = links[4];
 new Function(...Object.keys(g), src)(...Object.values(g));
 assert.strictEqual(box.scrollTop, 100, "the list shows this page's link");
+
+// A list that goes on below the window: the link is in the part of it that shows.
+boxTop = 0;
+frame = null;
+g.innerHeight = 80;
+page = links[2];
+new Function(...Object.keys(g), src)(...Object.values(g));
+assert.strictEqual(box.scrollTop, 100, "the link is above the window's end");
 console.log("ok");

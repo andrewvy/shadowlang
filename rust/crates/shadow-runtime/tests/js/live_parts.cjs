@@ -158,14 +158,15 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   clipboard = undefined; await press(named);
   assert.deepStrictEqual([selected, named.hasAttribute("live-copied")], [[command], false]);
 
-  // A key goes to a field or presses a link, but not while something is typed or with a modifier.
+  // A key goes to a field, to write over what is in it, or presses a link, but not while something
+  // is typed or with a modifier.
   let stopped = 0; const went = [];
   const key = (k, more) => on.keydown({ key: k, target: { tagName: "BODY" }, preventDefault() { stopped++; }, ...more });
   const search = new El({ "live-key": "/" }), next = new El({ "live-key": "n" });
-  Object.assign(search, { tagName: "INPUT", focus() { went.push("search"); } }); Object.assign(next, { tagName: "A", click() { went.push("next"); } });
+  Object.assign(search, { tagName: "INPUT", focus() { went.push("search"); }, select() { went.push("all of it"); } }); Object.assign(next, { tagName: "A", click() { went.push("next"); } });
   keyed.push(search, next);
   key("/"); key("n"); key("x"); key("/", { ctrlKey: true }); key("n", { target: { tagName: "INPUT" } }); key("n", { target: { tagName: "P", isContentEditable: true } });
-  assert.deepStrictEqual([went, stopped], [["search", "next"], 2]);
+  assert.deepStrictEqual([went, stopped], [["search", "all of it", "next"], 2]);
 
   // A form that asks while it is typed in: once for several keys in a row, and an answer that comes
   // after a newer question's is left out.

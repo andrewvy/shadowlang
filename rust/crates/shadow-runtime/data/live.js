@@ -16,8 +16,8 @@ addEventListener("focus",()=>{const a=document.activeElement;for(const el of doc
 // `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself. In a list of other pages, the one marked as this page comes into view as the page opens.
 let spying=0;
 function inView(on){let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
-if(!box||box===document.body)return;const a=on.getBoundingClientRect(),b=box.getBoundingClientRect();
-if(a.top<b.top+40)box.scrollTop-=b.top+40-a.top;else if(a.bottom>b.bottom-40)box.scrollTop+=a.bottom-b.bottom+40}
+if(!box||box===document.body)return;const a=on.getBoundingClientRect(),b=box.getBoundingClientRect(),end=Math.min(b.bottom,innerHeight);
+if(a.top<b.top+40)box.scrollTop-=b.top+40-a.top;else if(a.bottom>end-40)box.scrollTop+=a.bottom-end+40}
 function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
 for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElementById(decodeURIComponent(a.hash.slice(1)));if(!t||t===last)continue;last=t;if(t.getBoundingClientRect().top<innerHeight/4)on=a}
 const was=list.querySelector("[aria-current=location]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");inView(on)}
@@ -60,9 +60,9 @@ document.addEventListener("input",e=>{const f=e.target&&e.target.form,el=into(f)
 const step=e=>{const d={ArrowDown:1,ArrowUp:-1,Escape:0}[e.key],at=document.activeElement;if(d===undefined||!at)return false;
 for(const f of document.querySelectorAll("form[live-into]")){const el=into(f);if(!el)continue;const to=[f.querySelector("input:not([type=hidden])"),...el.querySelectorAll("a[href]")],i=to.indexOf(at);
 if(i<0)continue;if(d){e.preventDefault();to[Math.max(0,Math.min(i+d,to.length-1))].focus()}else at.blur();return true}return false};
-// `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
+// `live-key="/"`: that key goes to the field, with what is in it selected, or presses the link or button, while nothing is being typed.
 document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||step(e)||typing(e.target))return;
-for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
+for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else{el.focus();if(el.tagName==="INPUT")el.select()}return}});
 // The window (a dialog or a popover) that a form was sent from closes, where the page stays.
 const shut=f=>{const w=f.closest("dialog[open],[popover]");try{if(w)w.tagName==="DIALOG"?w.close():w.hidePopover()}catch(x){}};
 // What a form holds now is what a reset goes back to.
