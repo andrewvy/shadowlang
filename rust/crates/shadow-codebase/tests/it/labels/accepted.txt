@@ -240,3 +240,77 @@ fn same<a>(x: a): a { x }
 fn going<e>(w: Way<{e}>, x: Text): Text @Personal / {e} { w.by(x) }
 fn go(u: User): Text @Personal { going(Way { by: same(fn(t: Text) => t) }, u.email) }
 fn way(f: fn(Text) -> Text): Way<{}> { Way { by: f } }
+
+=== personal data sent and answered
+origin crm = "https://crm.example.org"
+fn show(r: Request): Per { Per { id: 1, email: "a" } }
+fn sync(p: Per): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withJson(p) |> Request.withHeader("x-of", p.email)); () }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== a key that the code doesn't read
+origin crm = "https://crm.example.org"
+fn go(): Unit / {Net<crm>, Secrets} { Http.send(crm, Request.post("/users") |> Request.withAuth(Auth.bearer(Secrets.get("crmKey")))); () }
+
+=== secret that may leave
+origin crm = "https://crm.example.org"
+fn show(r: Request): Response / {Declassify} { asPublic(Response.json(200, User { id: 1, name: "a", email: "b", pin: "c" }), "shown once to its owner") }
+fn go(u: User): Unit / {Declassify, Net<crm>} { Http.send(crm, Request.post("/pin") |> Request.withBody(asPublic(u.pin, "the CRM checks it"))); () }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== answer about a secret
+fn show(r: Request): Text { let u = User { id: 1, name: "a", email: "b", pin: "c" }; "${Text.length(u.pin)} ${u.pin == "1234"}" }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Encode without it
+type Card = { name: Text, pin: Text @Secret }
+type Wallet = { cards: List<Card>, n: Int }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+fn show(r: Request): Result<Wallet, HttpError> / {Log} { Log.info(Json.encode(Card { name: "a", pin: "1" })); Ok(Wallet { cards: [], n: 0 }) }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Respond without it
+type Refused = { why: Text, detail: Text @Secret }
+impl Respond<Refused> { fn respond(r: Refused): Response { Response.text(403, r.why) } }
+fn who(r: Request): Result<Int, Refused> { Ok(1) }
+fn me(n: Int, r: Request): Result<Text, Refused> { Err(Refused { why: "a", detail: "b" }) }
+fn app(): Router { Router.routes([Route.with(who, Router.routes([Route.get("/me", me)]))]) }
+
+=== own Encode of types that hold each other
+type Tree = { name: Text, pin: Text @Secret, kids: List<Tree> }
+impl Encode<Tree> { fn encode(t: Tree): Json { Json.object(["name", "kids"], [Json.from(t.name), Json.from(t.kids)]) } }
+fn show(r: Request): Tree { Tree { name: "a", pin: "1", kids: [] } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Encode of an opaque type without it
+opaque type Mail = { at: Text @Personal } for mail
+fn mail(t: Text): Mail { Mail { at: t } }
+impl Encode<Mail> { fn encode(m: Mail): Text { "a mail" } }
+fn go(m: Mail): Unit / {Log} { Log.info(Json.encode(m)) }
+
+=== own Encode without it, through generic ones
+type Card = { name: Text, pin: Text @Secret }
+type Box<a> = { item: a, n: Int }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl<a: Encode> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(b.item) } }
+fn js<a: Encode>(x: a): Text { Json.encode(x) }
+fn created<a: Encode>(x: a): Response { Response.json(201, x) }
+fn go(c: Card): Unit / {Log} { Log.info(js(c)); Log.info(js([Box { item: c, n: 1 }])) }
+fn show(r: Request): Response { created(Box { item: Card { name: "a", pin: "1" }, n: 1 }) }
+fn at<h: Handler>(path: Text, x: h): Route { Route.get(path, x) }
+fn one(r: Request): Card { Card { name: "a", pin: "1" } }
+fn app(): Router { Router.routes([Route.get("/me", show), at("/one", one)]) }
+
+=== personal data streamed
+fn line(t: Text @Personal): Unit / {Stream} { Stream.write("${t}\n") }
+fn show(u: User): Response { Response.stream(200, "text/csv", fn() => { line(u.name); Stream.event("mail", u.email); Stream.write(u.email) }) }
+
+=== live view that keeps a secret
+type Step = Next
+fn page(r: Request): Response { Live.app("me", fn() => User { id: 1, name: "a", email: "b", pin: "c" }, fn(m: User, s: Step) => m, fn(m: User) => Html.el("p", [Html.on("click", Next)], [Html.text(m.name)])) }
+fn app(): Router { Router.routes([Route.get("/me", page)]) }
+
+=== messages of a page
+type Pick = All | One(User)
+fn row(u: User): Html<Pick> { Html.el("li", [Html.on("click", One(u))], [Html.text(u.name)]) }
+fn page(r: Request): Response { Live.app("all", fn() => All, fn(m: Pick, s: Pick) => s, fn(m: Pick) => row(User { id: 1, name: "a", email: "b", pin: "c" })) }
+fn app(): Router { Router.routes([Route.get("/me", page)]) }

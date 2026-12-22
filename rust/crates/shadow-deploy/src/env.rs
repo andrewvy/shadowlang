@@ -20,13 +20,14 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
 use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames};
-use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, Label, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{
     answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
     normalize_origin, plain_encode, subst_params,
 };
+use shadow_lang::labels;
 use shadow_lang::typecheck::TResult;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
@@ -1126,6 +1127,8 @@ impl Environments {
         let show = |t: &Type| shadow_lang::print::print_type(t, &names, None, &[]);
         let extract_impls = self.trait_impls(ns, "Extract");
         let base = EnvBase::new(&self.cb, ns);
+        let (pending, tables) = Default::default();
+        let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
         let mut routed = vec![];
         let mut built: Vec<(String, std::result::Result<String, Def>)> = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -1247,6 +1250,7 @@ impl Environments {
                 };
                 let (t, known) = after_guard(t, &ctx);
                 self.entry_problem(ns, &key, &fname, &t, &|i| kind == "layer" || known.contains(&i))?;
+                problems.extend(self.answers_secrets(&env, kind, &h).map(|m| format!("{key} in {name}: {m}")));
                 let Type::Fn { params, ret, eff } = &t.sig else { continue };
                 effects.extend(eff.iter().filter(|e| !shadow_lang::core::is_eff_param(e)).cloned());
                 if kind == "guard" {
@@ -1307,6 +1311,7 @@ impl Environments {
                     if classic && let Err(m) = takes(params, &ctx) {
                         problems.push(format!("{key} in {name}: the handler {hname} {m}"));
                     }
+                    problems.extend(self.answers_secrets(&env, "handler", &handler).map(|m| format!("{key} in {name}: {m}")));
                     let found = responders(ret, impls);
                     problems.extend(found.iter().filter(|(_, i)| i.bounded).map(|(_, i)| bounded_impl(&key, &i.name)));
                     if !found.iter().any(|(r, _)| *r == "err") {
@@ -1379,6 +1384,25 @@ impl Environments {
             }
         }
         problems
+    }
+
+    /// Why a route can't answer with what `h` gives back, its handler, or a guard or layer in front
+    /// of that: there is secret data in it. An edit refuses the same where code makes the route. This
+    /// is for a `--route`, and for an impl that was changed since.
+    fn answers_secrets(&self, env: &shadow_codebase::Env, kind: &str, h: &str) -> Option<String> {
+        let d = self.cb.try_def(h)?;
+        let t = d.as_term()?;
+        let Type::Fn { ret, .. } = &t.sig else { return None };
+        let why = if t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal) {
+            "its result is labelled @Secret".to_string()
+        } else {
+            let (what, held) = labels::answered(ret, kind == "guard", env).into_iter().find(|(_, held)| held.label > Label::Personal)?;
+            if held.own { format!("the impl for {what} gives it out") } else { format!("it holds {what}") }
+        };
+        let name = shadow_lang::print::Names::term(env, h).unwrap_or_else(|| short_hash(h));
+        Some(format!(
+            "the {kind} {name} answers with secret data: {why}; leave it out, or say why it may leave with asPublic(Response.json(200, value), \"reason\")"
+        ))
     }
 
     /// The dictionaries `Router.serve` fills a handler's parameters with, one per parameter, and
@@ -1514,7 +1538,9 @@ impl Environments {
         responds: &mut Vec<Responds>,
     ) -> Result<()> {
         let names = self.cb.names(ns);
-        let base = std::cell::LazyCell::new(|| EnvBase::new(&self.cb, ns));
+        let base = EnvBase::new(&self.cb, ns);
+        let (pending, tables) = Default::default();
+        let env = shadow_codebase::Env::with_base(&self.cb, ns, &pending, &tables, &base);
         let mut made = vec![];
         for (route, h) in entries.iter() {
             if route == shadow_runtime::router::ROUTER || shadow_runtime::schedule::is_schedule_key(route) {
@@ -1524,6 +1550,10 @@ impl Environments {
             // What a handler with type parameters returns is not known, and no route may have one.
             let Type::Fn { ret, .. } = &t.sig else { continue };
             if t.tparams.is_some() && answers_json(ret).is_some() {
+                continue;
+            }
+            if let Some(m) = self.answers_secrets(&env, "handler", h) {
+                blocked.push(format!("{route}: {m}"));
                 continue;
             }
             let found = responders(ret, impls);

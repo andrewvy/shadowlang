@@ -1,6 +1,7 @@
 //! Sensitivity labels: which values carry personal or secret data, and where that data may go.
 //!
-//! Data that reaches `Log.info` or `Events.publish` must be Public (S0340). A function's result may
+//! Data that reaches `Log.info` or `Events.publish` must be Public (S0340). What a route answers,
+//! and what goes to another server, may be Personal but not Secret (S0346). A function's result may
 //! carry its parameters' labels, but anything more sensitive must be declared on the result, so
 //! callers can see it (S0341). An argument may not be more sensitive than its parameter's label
 //! (S0342), nor may what a handler gives back be more than its operation's (S0343).
@@ -17,13 +18,16 @@
 //!
 //! Labels are in types. What is stored or sent keeps none but those of the fields it is read into.
 
-use crate::core::{FieldTypes, builtin, builtin_typedef, effect_info, is_local_eff, parse_local_eff, subst_params, walk_expr, walk_term_types, walk_type};
+use crate::core::{
+    FieldTypes, builtin, builtin_typedef, by_hash, effect_info, is_local_eff, parse_local_eff, subst_params, walk_expr, walk_term_types, walk_type,
+};
 use crate::reach::{self, def_of, name_of};
 use crate::regions::too_large;
-use crate::typecheck::{TResult, TypeEnv, tick, unself};
+use crate::typecheck::{TResult, TypeEnv, check_term, tick, unself};
 use serde_json::{Map, json};
 use shadow_core::ast::{Expr, ExprKind, HandleClause, Label, Param, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, ShadowError, Span};
+use shadow_core::nested;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::rc::Rc;
@@ -70,6 +74,28 @@ pub fn sinks_of(name: &str) -> Option<&'static [usize]> {
     match name {
         "Log.info" => Some(&[0]),
         "Events.publish" => Some(&[0, 1]),
+        _ => None,
+    }
+}
+
+/// Builtins that hand these arguments to another server, or to whoever asked (`How::Answered`).
+/// Both may get Personal data, but no Secret.
+fn leaves_by(name: &str) -> (How, &'static [usize]) {
+    match name {
+        "Http.send" | "Http.read" | "Http.forward" | "Http.sendStream" | "Http.readStream" | "Net.send" => (How::Sent, &[0, 1]),
+        "Net.connect" => (How::Sent, &[0]),
+        "Stream.write" | "Stream.writeBytes" => (How::Answered, &[0]),
+        "Stream.event" => (How::Answered, &[0, 1]),
+        _ => (How::Sent, &[]),
+    }
+}
+
+/// The argument of a built-in function that answers requests: a route's handler, a guard (where it
+/// refuses) or a layer. What that gives back goes to whoever asked.
+fn answers_by(name: &str) -> Option<usize> {
+    match name {
+        "Route.get" | "Route.post" | "Route.put" | "Route.patch" | "Route.delete" | "Route.any" | "Router.fallback" | "Router.layer" => Some(1),
+        "Route.with" => Some(0),
         _ => None,
     }
 }
@@ -322,6 +348,229 @@ fn field_says(td: &TypeDef, field: &str) -> (Label, Vec<Rc<Says>>) {
     part_says(field_type(td, field), field, td.labels.as_ref())
 }
 
+/// What has a label in a value that is turned into something else as a whole, such as JSON, by
+/// name: a field, as in `Member.email`, or a type whose own impl gives out more than Public data.
+pub type Labelled = BTreeMap<String, Held>;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Held {
+    pub label: Label,
+    /// It is what the type's own impl gives out.
+    pub own: bool,
+}
+
+/// The highest label in there.
+pub fn highest(found: &Labelled) -> Label {
+    found.values().map(|h| h.label).max().unwrap_or(Label::Public)
+}
+
+struct Inside<'e> {
+    env: &'e dyn TypeEnv,
+    /// The trait that turns it. Where the program has an impl of its own, what that gives out
+    /// counts instead of what is in the value.
+    by: Option<&'e str>,
+    seen: HashSet<String>,
+    found: Labelled,
+}
+
+impl<'e> Inside<'e> {
+    fn new(by: Option<&'e str>, env: &'e dyn TypeEnv) -> Inside<'e> {
+        Inside { env, by, seen: HashSet::new(), found: Labelled::new() }
+    }
+
+    /// Add what is in a value of type `t`. For a function, that is what is in what it gives back.
+    fn add(&mut self, t: &Type) {
+        match t {
+            Type::List { a } | Type::Option { a } => self.add(a),
+            Type::Fn { ret, .. } => self.add(ret),
+            // The messages of a page stay on the server.
+            Type::Named { h, .. } if h == "Html" => {}
+            Type::Named { h, args } => {
+                args.iter().flatten().for_each(|a| self.add(a));
+                if builtin_typedef(h).is_some() || !self.seen.insert(h.clone()) || !labelled(t, self.env) {
+                    return;
+                }
+                if let Some(l) = self.by.and_then(|trait_| given_by(trait_, h, self.env)) {
+                    if l > Label::Public {
+                        self.found.insert(self.env.type_name(h), Held { label: l, own: true });
+                    }
+                    return;
+                }
+                let Some(td) = self.env.type_def(h) else { return };
+                for (at, l) in td.labels.iter().flatten() {
+                    self.found.insert(format!("{}.{at}", self.env.type_name(h)), Held { label: *l, own: false });
+                }
+                let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+                parts.for_each(|t| self.add(&unself(t, h)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a route answers with that has a label, if its handler returns `ret`. `guard`: that is what
+/// a guard returns, which answers only where it refuses.
+pub fn answered(ret: &Type, guard: bool, env: &dyn TypeEnv) -> Labelled {
+    let mut found = Labelled::new();
+    let mut part = |t: &Type| {
+        let own = matches!(t, Type::Named { h, .. } if builtin_typedef(h).is_none() && env.impl_for("Respond", h).is_some());
+        let mut inside = Inside::new(Some(if own { "Respond" } else { "Encode" }), env);
+        inside.add(t);
+        found.append(&mut inside.found);
+    };
+    match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => a.iter().skip(usize::from(guard)).for_each(&mut part),
+        t if !guard => part(t),
+        _ => {}
+    }
+    found
+}
+
+thread_local! {
+    /// How sensitive what stored impls give out is, by hash.
+    static GIVEN: RefCell<HashMap<String, Label>> = RefCell::new(HashMap::new());
+    static LOOKING: RefCell<Looking> = RefCell::default();
+}
+
+/// The impls that are being looked at because one of them is, by trait and type. They may use each
+/// other. Then each starts out giving nothing, and all are gone through until there is nothing new.
+#[derive(Default)]
+struct Looking {
+    /// None: it has an error.
+    done: HashMap<String, Option<Label>>,
+    going: HashSet<String>,
+    /// What was found the last time.
+    before: HashMap<String, Option<Label>>,
+    /// Whether one was used before it was done.
+    early: bool,
+}
+
+/// How far impls are followed that use each other's. All that is in the value counts past that.
+const DEEPEST_IMPL: usize = 32;
+
+/// What the definition `name` sees, which was accepted before: it may look inside the opaque types
+/// that it needs. Whose they are is not asked again, as it can't be here for those of a library.
+struct Accepted<'e> {
+    env: &'e dyn TypeEnv,
+    name: &'e str,
+}
+
+impl TypeEnv for Accepted<'_> {
+    fn type_def(&self, h: &str) -> Option<TypeDef> {
+        let td = self.env.type_def(h)?;
+        Some(TypeDef { opaque: td.opaque.as_ref().map(|_| vec![self.name.to_string()]), ..td })
+    }
+    fn term_sig(&self, e: &Expr) -> TResult<Type> {
+        self.env.term_sig(e)
+    }
+    fn type_name(&self, h: &str) -> String {
+        self.env.type_name(h)
+    }
+    fn in_library(&self, h: &str) -> bool {
+        self.env.in_library(h)
+    }
+    fn outdated(&self, h: &str) -> Option<String> {
+        self.env.outdated(h)
+    }
+    fn term_name(&self, e: &Expr) -> Option<String> {
+        self.env.term_name(e)
+    }
+    fn term_def(&self, e: &Expr) -> Option<Arc<TermDef>> {
+        self.env.term_def(e)
+    }
+    fn stored_hash(&self, e: &Expr) -> Option<String> {
+        self.env.stored_hash(e)
+    }
+    fn flows(&self, e: &Expr) -> Option<Vec<u32>> {
+        self.env.flows(e)
+    }
+    fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
+        self.env.impl_for(trait_, head)
+    }
+    fn table_name(&self, e: &Expr) -> Option<String> {
+        self.env.table_name(e)
+    }
+    fn table_called(&self, made: &str) -> Option<String> {
+        self.env.table_called(made)
+    }
+}
+
+/// How sensitive what the program's own impl of `trait_` for the type `head` gives out is. None if
+/// there is none, or one with an error, or one for some uses of a generic type only.
+fn given_by(trait_: &str, head: &str, env: &dyn TypeEnv) -> Option<Label> {
+    let (e, def) = env.impl_for(trait_, head)?;
+    let mut params = HashSet::new();
+    let for_all = match &def.sig {
+        Type::Fn { ret, .. } => match &**ret {
+            Type::Named { args: Some(a), .. } => match a.first() {
+                Some(Type::Named { args, .. }) => args.iter().flatten().all(|a| matches!(a, Type::Param { i } if params.insert(*i))),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    };
+    if !for_all {
+        return None;
+    }
+    let stored = env.stored_hash(&e);
+    if let Some(l) = stored.as_ref().and_then(|h| GIVEN.with_borrow(|g| g.get(h).copied())) {
+        return Some(l);
+    }
+    let key = format!("{trait_}|{head}");
+    let known = LOOKING.with_borrow_mut(|k| {
+        if k.going.contains(&key) {
+            k.early = true;
+            return Some(k.before.get(&key).copied().unwrap_or(Some(Label::Public)));
+        }
+        k.done.get(&key).copied()
+    });
+    if let Some(l) = known {
+        return l;
+    }
+    let depth = LOOKING.with_borrow_mut(|k| {
+        k.going.insert(key.clone());
+        k.going.len()
+    });
+    let first = depth == 1;
+    let name = env.term_name(&e).unwrap_or_else(|| trait_.to_string());
+    let def = stored.as_ref().map_or_else(|| (*def).clone(), |h| by_hash(h, &def));
+    let gives = loop {
+        let gives = if depth > DEEPEST_IMPL {
+            None
+        } else {
+            // Its code may nest as deep as the code that is being checked.
+            nested::on_stack(nested::MAX_NESTING, || check_term(&name, &def, false, &Accepted { env, name: &name })).ok().map(|r| r.gives)
+        };
+        let again = LOOKING.with_borrow_mut(|k| {
+            k.done.insert(key.clone(), gives);
+            if !first {
+                k.going.remove(&key);
+                return false;
+            }
+            let done = std::mem::take(&mut k.done);
+            let news = std::mem::take(&mut k.early) && done != k.before;
+            k.before = done;
+            news
+        });
+        if !again {
+            break gives;
+        }
+    };
+    if first {
+        LOOKING.take();
+        if let (Some(h), Some(l)) = (stored, gives) {
+            GIVEN.with_borrow_mut(|g| {
+                if g.len() >= KEPT_MAX {
+                    g.clear();
+                }
+                g.insert(h, l);
+            });
+        }
+    }
+    gives
+}
+
 /// Whether a type names a type parameter.
 fn is_open(t: &Type) -> bool {
     let mut any = false;
@@ -374,6 +623,8 @@ struct Site<'a> {
     /// The arguments that hold nothing of a type parameter, as bits. The check itself knows the
     /// types instead.
     closed_args: u64,
+    /// The call names an impl, so the type's own one may not be what is used.
+    using: bool,
 }
 
 impl<'a> Site<'a> {
@@ -385,7 +636,7 @@ impl<'a> Site<'a> {
 
     /// Where something else calls `f`, of which no more is known.
     fn of(f: &'a Expr) -> Site<'a> {
-        Site { f, args: None, quiet: false, quiet_args: 0, closed_args: 0 }
+        Site { f, args: None, quiet: false, quiet_args: 0, closed_args: 0, using: false }
     }
 }
 
@@ -402,6 +653,10 @@ struct Why<'a> {
 enum What<'a> {
     /// The built-in function shows it to others.
     Shown(&'a str),
+    /// The built-in function sends it to another server, or to whoever asked.
+    Leaves(&'a str, How),
+    /// It is what a route's handler, guard or layer gives back: this one.
+    Answered(&'a Expr),
     /// Parameter `n` of the definition has a label.
     Labelled { f: &'a Expr, n: usize, allowed: Label },
     /// The definition does something with what it is given.
@@ -440,6 +695,8 @@ enum How {
     Resumed,
     Taken,
     Untold,
+    Answered,
+    Sent,
     Shown,
 }
 
@@ -447,6 +704,8 @@ impl What<'_> {
     fn how(&self) -> How {
         match self {
             What::Shown(_) => How::Shown,
+            What::Leaves(_, how) => *how,
+            What::Answered(_) => How::Answered,
             What::Passed { how, .. } => *how,
             What::Labelled { .. } | What::Gives { .. } => How::Taken,
             What::Untold { .. } => How::Untold,
@@ -533,6 +792,16 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     matter
 }
 
+/// Whether `d` is an impl that says what of a value with labelled fields goes into its JSON, say.
+/// Where such a value is written, the check looks into the impl's code (`given_by`).
+pub fn shows_labelled(d: &TermDef, env: &dyn TypeEnv) -> bool {
+    let mut any = false;
+    if d.impl_.as_ref().is_some_and(|i| takes_all(&i.trait_)) {
+        walk_type(&d.sig, &mut |t| any = any || labelled(t, env));
+    }
+    any
+}
+
 /// Whether the named type `t` has a label, or a type inside it. Its arguments are looked at on
 /// their own.
 fn labelled(t: &Type, env: &dyn TypeEnv) -> bool {
@@ -573,14 +842,15 @@ fn labelled(t: &Type, env: &dyn TypeEnv) -> bool {
     })
 }
 
-/// Check where the labelled data of a definition goes.
-pub fn check_labels(d: &TermDef, cx: &LabelContext) -> TResult<()> {
+/// Check where the labelled data of a definition goes. Gives how sensitive what the methods of an
+/// impl give out is.
+pub fn check_labels(d: &TermDef, cx: &LabelContext) -> TResult<Label> {
     if !matter(d, cx.env) {
-        return Ok(());
+        return Ok(Label::Public);
     }
     let known = reached(&d.body, cx.env);
     let mut w = Walk::new(cx.env, &known, None, d, Some(cx));
-    if d.impl_.is_some() { w.methods() } else { w.check() }
+    if d.impl_.is_some() { w.methods() } else { w.check().map(|()| Label::Public) }
 }
 
 // ---- going through the code ----
@@ -747,12 +1017,13 @@ impl<'a> Walk<'a> {
 
     /// Check the methods of an impl. They are called through the trait, whose signatures carry no
     /// labels: whoever does that can't tell which impl it is. Only what `takes_all` counts as all
-    /// that is in the value, so its impls may show that.
-    fn methods(&mut self) -> TResult<()> {
+    /// that is in the value, so its impls may show that. Gives the most that one does.
+    fn methods(&mut self) -> TResult<Label> {
+        let mut most = Label::Public;
         let shows_all = self.d.impl_.as_ref().is_some_and(|i| takes_all(&i.trait_));
-        let ExprKind::Lam { params, body } = &self.d.body.k else { return Ok(()) };
+        let ExprKind::Lam { params, body } = &self.d.body.k else { return Ok(most) };
         self.open(params);
-        let ExprKind::Record { fields, .. } = &body.k else { return Ok(()) };
+        let ExprKind::Record { fields, .. } = &body.k else { return Ok(most) };
         for (m, x) in fields {
             let ExprKind::Lam { params, body } = &x.k else { continue };
             let of = self.open(params);
@@ -765,8 +1036,10 @@ impl<'a> Walk<'a> {
             let r = self.of(body, &mut locals)?;
             let f = self.frames.pop().expect("the method's");
             let level = r.data.level.max(f.early.level);
-            let allowed = params.first().filter(|_| shows_all).map_or(Label::Public, |p| self.inside_type(&p.t, &mut HashSet::new()));
-            if level > allowed {
+            most = most.max(level);
+            let mut inside = Inside::new(None, self.env);
+            params.iter().take(usize::from(shows_all)).for_each(|p| inside.add(&p.t));
+            if level > highest(&inside.found) {
                 return Err(self.fail(
                     "S0341",
                     span_of(body),
@@ -792,7 +1065,7 @@ impl<'a> Walk<'a> {
                 ));
             }
         }
-        Ok(())
+        Ok(most)
     }
 
     fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
@@ -884,7 +1157,7 @@ impl<'a> Walk<'a> {
             }
             ExprKind::Resume { v, s } => self.resume(v, s.as_deref(), locals)?,
             ExprKind::Handle { .. } => self.handle(e, locals)?,
-            ExprKind::Call { f, args: xs, .. } => {
+            ExprKind::Call { f, args: xs, using, .. } => {
                 let mut args = Vec::with_capacity(xs.len());
                 let (mut quiet_args, mut closed_args) = (0, 0);
                 for (n, x) in xs.iter().enumerate() {
@@ -900,7 +1173,7 @@ impl<'a> Walk<'a> {
                     Some(Type::Fn { eff, .. }) => eff.is_empty(),
                     _ => self.quiet,
                 };
-                let site = Site { f, args: Some(xs), quiet, quiet_args, closed_args };
+                let site = Site { f, args: Some(xs), quiet, quiet_args, closed_args, using: using.is_some() };
                 match &f.k {
                     ExprKind::Ref { .. }
                     | ExprKind::CRef { .. }
@@ -973,8 +1246,8 @@ impl<'a> Walk<'a> {
     /// The name of a function, where it is not called.
     fn name(&mut self, e: &'a Expr) -> TResult<Value<'a>> {
         let data = match &e.k {
-            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |i| self.content(e, Some(i), 0)),
-            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Some(0), 0),
+            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |i| self.content(e, Some(i), Site::of(e))),
+            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Some(0), Site::of(e)),
             ExprKind::Method { .. } => Data::default(),
             ExprKind::FieldPath { .. } => Data::at(self.path_says(e).0),
             ExprKind::Op { eff, op } => self.op_result(eff, op).data,
@@ -982,7 +1255,7 @@ impl<'a> Walk<'a> {
                 let Some(def) = self.def_of(e) else { return Ok(Value::other(Data::default())) };
                 // Nobody gives it anything here. But whoever does gives it something of its type.
                 let known = self.known_of(e);
-                let typed = if known.typed() { self.content(e, None, 0) } else { Data::default() };
+                let typed = if known.typed() { self.content(e, None, Site::of(e)) } else { Data::default() };
                 let mut data = self.result(&def).data;
                 data.join(&known.gives.put(&|s| Some(if s == Sym::Typed { typed.clone() } else { Data::default() })));
                 for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| *s == Sym::Typed) {
@@ -1234,7 +1507,7 @@ impl<'a> Walk<'a> {
                     all.join(&a.data);
                 }
                 if takes_all(trait_) {
-                    all.join(&self.content(e, Some(0), site.closed_args));
+                    all.join(&self.content(e, Some(0), site));
                 }
                 Ok(Value::other(all))
             }
@@ -1275,7 +1548,7 @@ impl<'a> Walk<'a> {
         }
         // For a function that it is given, what that gives back when it is called with what it gets.
         let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
-        let typed = if known.typed() { self.content(e, None, site.closed_args) } else { Data::default() };
+        let typed = if known.typed() { self.content(e, None, site) } else { Data::default() };
         let put = |given: &[Data], d: &Data| {
             d.put(&|s| match s {
                 Sym::Param { n, .. } => given.get(n as usize).cloned(),
@@ -1326,6 +1599,13 @@ impl<'a> Walk<'a> {
                 self.keep(&args[n].data, Label::Public, self.why(What::Shown(name), site, n))?;
             }
         }
+        let (how, leave) = leaves_by(name);
+        for &n in leave {
+            self.keep(&args[n].data, Label::Personal, self.why(What::Leaves(name, how), site, n))?;
+        }
+        if let Some(n) = answers_by(name) {
+            self.answers(e, n, &args[n].data, site)?;
+        }
         if name == "asPublic" {
             return Ok(Value { data: Data::default(), funs: args[0].funs.clone() });
         }
@@ -1353,7 +1633,7 @@ impl<'a> Walk<'a> {
             flow.put(s.ret, &Value::default());
         }
         if serialize_arg(name).is_some() {
-            flow.all.join(&self.content(e, serialize_arg(name), site.closed_args));
+            flow.all.join(&self.content(e, serialize_arg(name), site));
         }
         let news = if calls_with_news(name) { Some(Data::default()) } else { None };
         loop {
@@ -1414,6 +1694,29 @@ impl<'a> Walk<'a> {
             }
         }
         v
+    }
+
+    /// What argument `n` of the built-in function `e` gives back goes to whoever asks: that is a
+    /// route's handler, a guard or a layer.
+    fn answers(&mut self, e: &'a Expr, n: usize, given: &Data, site: Site<'a>) -> TResult<()> {
+        let f = site.args.and_then(|a| a.get(n)).unwrap_or(site.f);
+        let why = self.why(What::Answered(f), site, n);
+        if let Some(Type::Fn { params, .. }) = self.cx.and_then(|cx| (cx.type_of)(e))
+            && let Some(Type::Fn { ret, .. }) = params.get(n)
+            && let Some((name, held)) =
+                answered(ret, builtin_sig(e).is_some_and(|b| b.0 == "Route.with"), self.env).iter().find(|(_, h)| h.label > Label::Personal)
+        {
+            let label = if held.own {
+                format!("the impl for {} gives out secret data", tick(name))
+            } else {
+                format!("what it answers holds {}, which is secret", tick(name))
+            };
+            return Err(self.leaves(&why, label));
+        }
+        // What is in a type parameter only a caller sees.
+        let open = Data { level: Label::Public, ..self.content(e, Some(n), site) };
+        self.keep(given, Label::Personal, why)?;
+        self.keep(&open, Label::Personal, why)
     }
 
     // ---- what is recorded ----
@@ -1619,25 +1922,42 @@ impl<'a> Walk<'a> {
     }
 
     /// What is inside a value that parameter `n` of `f` takes here, or that is of one of its type
-    /// parameters: the labels of all the fields. `closed` says which arguments hold nothing of a
-    /// type parameter, for where the types aren't known.
-    fn content(&self, f: &Expr, n: Option<usize>, closed: u64) -> Data {
-        let (mut level, mut open) = (Label::Public, false);
+    /// parameters: the labels of all that its impls of the traits give out that `f` turns it into
+    /// something else with. For where the types aren't known, the site says which arguments hold
+    /// nothing of a type parameter.
+    fn content(&self, f: &Expr, n: Option<usize>, site: Site<'a>) -> Data {
         let (def, t) = (self.def_of(f), self.cx.and_then(|cx| (cx.type_of)(f)));
-        let mut seen = HashSet::new();
-        let mut look = |t: &Type| {
-            level = level.max(self.inside_type(t, &mut seen));
-            open |= is_open(t);
+        let is_closed = |n: usize| n < 64 && site.closed_args & (1 << n) != 0;
+        let (mut level, mut open) = (Label::Public, false);
+        let inside = |t: &Type, by: Option<&str>| {
+            let mut inside = Inside::new(by.filter(|_| !site.using), self.env);
+            inside.add(t);
+            highest(&inside.found)
         };
         match (n, &t, &def) {
-            (Some(n), Some(Type::Fn { params, .. }), _) if n < params.len() => look(&params[n]),
-            (None, Some(t), Some(def)) => stands_for(&def.sig, t, &mut look),
-            (Some(n), None, _) => open = n >= 64 || closed & (1 << n) == 0,
+            (Some(n), Some(Type::Fn { params, .. }), _) if n < params.len() => {
+                let by = match &f.k {
+                    ExprKind::Builtin { .. } => Some("Encode"),
+                    ExprKind::Method { trait_, .. } => Some(&**trait_),
+                    _ => None,
+                };
+                (level, open) = (inside(&params[n], by), is_open(&params[n]));
+            }
+            (None, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
+                let bounds = def.tparams.iter().flatten().nth(i as usize).and_then(|p| p.bounds.as_deref()).unwrap_or_default();
+                let gives_all = bounds.iter().filter(|b| takes_all(b)).map(|b| inside(t, Some(b))).max();
+                level = level.max(match t {
+                    Type::Fn { ret, .. } if bounds.iter().any(|b| b == "Handler") => highest(&answered(ret, false, self.env)),
+                    t => gives_all.unwrap_or_else(|| inside(t, None)),
+                });
+                open |= is_open(t);
+            }),
+            (Some(n), None, _) => open = !is_closed(n),
             (None, None, Some(def)) => {
                 // Those of its type parameters that such an argument is for stand for nothing open.
                 let mut settled = HashSet::new();
                 if let Type::Fn { params, .. } = &def.sig {
-                    for (_, t) in params.iter().enumerate().filter(|(n, _)| *n < 64 && closed & (1 << n) != 0) {
+                    for (_, t) in params.iter().enumerate().filter(|(n, _)| is_closed(*n)) {
                         walk_type(t, &mut |t| {
                             if let Type::Param { i } = t {
                                 settled.insert(*i);
@@ -1650,28 +1970,6 @@ impl<'a> Walk<'a> {
             _ => open = true,
         }
         Data { level, from: if open && self.generic { Data::of(Sym::Typed).from } else { BTreeMap::new() } }
-    }
-
-    /// The highest label anywhere inside a value of type t: what serializing it would carry. For a
-    /// function, inside what it gives back.
-    fn inside_type(&self, t: &Type, seen: &mut HashSet<String>) -> Label {
-        match t {
-            Type::List { a } | Type::Option { a } => self.inside_type(a, seen),
-            Type::Fn { ret, .. } => self.inside_type(ret, seen),
-            Type::Named { h, args } => {
-                let mut out = args.iter().flatten().fold(Label::Public, |l, x| l.max(self.inside_type(x, seen)));
-                if builtin_typedef(h).is_some() || !seen.insert(h.clone()) {
-                    return out;
-                }
-                let Some(td) = self.env.type_def(h) else { return out };
-                for l in td.labels.iter().flat_map(|m| m.values()) {
-                    out = out.max(*l);
-                }
-                let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
-                parts.fold(out, |out, t| out.max(self.inside_type(t, seen)))
-            }
-            _ => Label::Public,
-        }
     }
 
     /// The label of what a field path (`.by.email`) leads to, where it is written, and what its
@@ -1725,6 +2023,10 @@ impl<'a> Walk<'a> {
                 let help = format!("send something that is not the data (an id, a count), or {SAY_WHY}");
                 self.fail("S0340", why.at, format!("{data} data reaches {what}"), this, notes, vec![Help::msg(help)])
             }
+            What::Leaves(..) | What::Passed { how: How::Sent, .. } => self.leaves(why, this),
+            What::Answered(_) | What::Passed { how: How::Answered, .. } => {
+                self.leaves(why, if why.direct && matches!(why.what, What::Answered(_)) { format!("what it answers is {data}") } else { this })
+            }
             What::Labelled { f, n, allowed } => {
                 let msg = format!("{data} data passed to {}, whose parameter {} is labelled {}", name(f), n + 1, written(allowed));
                 self.fail("S0342", why.at, msg, this, vec![], vec![])
@@ -1770,6 +2072,35 @@ impl<'a> Walk<'a> {
                 self.fail("S0342", why.at, msg, format!("it gives back {data} data"), vec![], vec![])
             }
         }
+    }
+
+    /// The error that secret data goes to another server, or to whoever asks for a page.
+    fn leaves(&self, why: &Why<'a>, label: String) -> Box<ShadowError> {
+        let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
+        let msg = match why.what {
+            What::Leaves(name, _) => format!("secret data reaches {}", tick(name)),
+            What::Answered(f) => format!("{} answers requests with secret data", name(f)),
+            What::Passed { f, what, how: How::Sent, .. } => {
+                format!("secret data passed to {}, which sends {} to another server", name(f), self.given_text(f, what))
+            }
+            What::Passed { f, what, .. } => format!("secret data passed to {}, which answers requests with {}", name(f), self.given_text(f, what)),
+            _ => unreachable!("nothing else leaves the server"),
+        };
+        let (note, help) = if why.what.how() == How::Sent {
+            (
+                "another server may get personal data, but no secrets",
+                vec![
+                    "leave it out of the request, or say why it may go there with `asPublic(value, \"reason\")`",
+                    "a key that the other server asks for is a `Secret`, which `Request.withAuth` sends without your code reading it",
+                ],
+            )
+        } else {
+            (
+                "what a route answers goes to whoever asks, who may get personal data, but no secrets",
+                vec!["answer with a type that leaves it out, or say why it may leave with `asPublic(Response.json(200, value), \"reason\")`"],
+            )
+        };
+        self.fail("S0346", why.at, msg, label, vec![note.into()], help.into_iter().map(Help::msg).collect())
     }
 
     /// How an error calls what a definition is given: for a function, it is what that gives back.
@@ -1865,16 +2196,17 @@ fn result_says(d: &TermDef) -> (Option<Label>, Vec<Rc<Says>>) {
 }
 
 /// The type that each type parameter in `sig` stands for in `t`, which is `sig` with those put in.
-fn stands_for(sig: &Type, t: &Type, f: &mut dyn FnMut(&Type)) {
+/// For those of an effect, all of what they stand for counts as a type parameter without a number.
+fn stands_for(sig: &Type, t: &Type, f: &mut dyn FnMut(u32, &Type)) {
     match (sig, t) {
-        (Type::Param { .. }, t) => f(t),
+        (Type::Param { i }, t) => f(*i, t),
         (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => stands_for(a, b, f),
         (Type::Named { args: Some(a), .. }, Type::Named { args: Some(b), .. }) => a.iter().zip(b).for_each(|(a, b)| stands_for(a, b, f)),
         (Type::Fn { params: a, ret: r, eff: e }, Type::Fn { params: b, ret: s, eff: g }) => {
             a.iter().zip(b).for_each(|(a, b)| stands_for(a, b, f));
             stands_for(r, s, f);
             if e.iter().filter(|e| is_local_eff(e)).any(|e| parse_local_eff(e).1.iter().any(is_open)) {
-                g.iter().filter(|e| is_local_eff(e)).flat_map(|e| parse_local_eff(e).1).for_each(|t| f(&t));
+                g.iter().filter(|e| is_local_eff(e)).flat_map(|e| parse_local_eff(e).1).for_each(|t| f(u32::MAX, &t));
             }
         }
         _ => {}

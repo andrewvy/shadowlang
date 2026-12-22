@@ -732,6 +732,19 @@ pub fn answers_json(ret: &Type) -> Option<(&'static str, &Type)> {
     }
 }
 
+/// The definition `h`, with what it says of the others in its cycle by their hashes instead of
+/// their places in it: to check it again.
+pub fn by_hash(h: &str, d: &TermDef) -> TermDef {
+    let mut d = d.clone();
+    if let Some((cycle, _)) = h.rsplit_once('.') {
+        d.body = map_expr(d.body, &mut |e| match e.k {
+            ExprKind::CRef { i, d } => Expr { k: ExprKind::Ref { h: format!("{cycle}.{i}"), d }, span: e.span },
+            k => Expr { k, span: e.span },
+        });
+    }
+    d
+}
+
 /// Rebuild `e` with `m` applied to each direct sub-expression (including dictionaries and `using`).
 pub fn map_children(e: Expr, m: &mut dyn FnMut(Expr) -> Expr) -> Expr {
     let span = e.span;
