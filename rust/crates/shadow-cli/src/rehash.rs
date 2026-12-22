@@ -1,5 +1,6 @@
 //! `shadow store rehash`: move a workspace's store to the hash version this build writes.
 
+use crate::approve::WAITS;
 use crate::workspace::{R, Workspace, err};
 use crate::{Args, out};
 use serde_json::{Value, json};
@@ -84,7 +85,7 @@ pub async fn rehash_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         &human.join("\n"),
         json!({ "to": target.name, "dryRun": dry_run, "written": rh.written, "branches": branches, "envs": envs, "waiting": waiting, "frozen": rh.frozen_count() }),
     );
-    Ok(if waiting.is_empty() { 0 } else { 2 })
+    Ok(if waiting.is_empty() { 0 } else { WAITS })
 }
 
 fn kind_word(kind: &str, n: usize) -> &'static str {

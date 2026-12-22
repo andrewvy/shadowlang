@@ -3,6 +3,16 @@
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
+/// "1 approval", "2 approvals".
+pub fn count(n: i64, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+/// "1 person", "2 people".
+pub fn people(n: i64) -> String {
+    if n == 1 { "1 person".into() } else { format!("{n} people") }
+}
+
 pub fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
@@ -114,6 +124,14 @@ pub fn parse_iso(s: &str) -> Option<i64> {
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The day of a time, in UTC: "21 January 2027".
+pub fn day(ms: i64) -> String {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let t = iso(ms);
+    let part = |a: usize, b: usize| t[a..b].parse::<usize>().unwrap_or(1);
+    format!("{} {} {}", part(8, 10), MONTHS[(part(5, 7) - 1).min(11)], &t[..4])
 }
 
 /// `new Date(ms).toISOString()`.

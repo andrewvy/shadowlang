@@ -15,6 +15,8 @@ shadow serve dev --port 8080     # serves dev, and picks up each promote by itse
 
 An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes. An error means nothing was saved, and comes with the fix. `! todo` lines name code that still uses the old version: change it in the next edit. `shadow delete name` removes a definition. Lint warnings don't block. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
 
+Exit code 3 means that a person has to approve the change first, for example one to `prod`. Give them the link the command printed, and run it again once they approved.
+
 ## A whole app
 
 ```shadow

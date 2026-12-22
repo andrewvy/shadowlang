@@ -303,7 +303,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         let s = finish.replace_all(&s, "Finish with: the same shadow env set command").to_string();
         // Branch rules came after it: a new trust root asks for a person's approval before an
         // agent's changes land on main, and describing the root says so.
-        let s = s.replace("  branch main: 1 human(s) approve an agent's changes\n", "").replace("  branch main: 1 human(s) approve an agent's changes\\n", "");
+        let s = s.replace("  branch main: 1 person approves an agent's changes\n", "").replace("  branch main: 1 person approves an agent's changes\\n", "");
         // Going forward again came after it: `env show` lists the versions a rollback left.
         let s = rolled_back.replace_all(&s, "").to_string();
         let s = under.replace_all(&s, |c: &regex::Captures| c[0].replace('\\', "/")).to_string();
@@ -516,7 +516,7 @@ fn a_strict_environment_moves_once_a_human_approves() {
     let r = run_steps(&work, &bin, &steps, &env);
     drop(hub);
     let show = |i: usize| format!("{}{}", r[i].stdout, r[i].stderr);
-    assert_eq!(r[0].code, 2, "{}", show(0));
+    assert_eq!(r[0].code, 3, "{}", show(0));
     assert!(r[0].stdout.contains("env prod: waiting for approval"), "{}", show(0));
     assert!(r[0].stdout.contains("branch main: "), "{}", show(0));
     assert_eq!(r[1].code, 0, "{}", show(1));

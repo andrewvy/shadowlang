@@ -31,12 +31,13 @@ use crate::compare::{Comparison, Outline, Wrote, is_zero};
 use crate::records::{Approval, TestResult, safe_key_id};
 use crate::review::data_news;
 use crate::trust::{BranchRule, NS_MERGE, Trust};
-use crate::util::{iso, iso_now, now_ms, parse_iso};
+use crate::util::{count, iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{BranchPtr, Change, Codebase, EditResult, Held, NsMap, Todo};
+use shadow_core::error::{DiagParts, ShadowError};
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::collections::{HashMap, HashSet};
 
@@ -763,7 +764,10 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
     let state = approval_state(trust, &r, &p.changes, &given, now_ms());
     if let Some(a) = state.as_ref().filter(|a| !a.covered) {
-        return Err(err("pending", format!("request #{n} can't merge yet: {}", waiting_for(&r, a))));
+        let detail = json!({ "request": n, "needs": { "min": a.needed, "notInitiator": a.not_initiator }, "approvedBy": a.approved_by });
+        let detail = detail.as_object().cloned().unwrap_or_default();
+        let text = format!("request #{n} can't merge yet: {}", waiting_for(&r, a));
+        return Err(Box::new(ShadowError::new("pending", text, None, detail, DiagParts::default())));
     }
     let approved_by = state.map(|a| a.approved_by).unwrap_or_default();
     let changes: Vec<String> = p.changes.iter().map(|c| c.id.clone()).collect();
@@ -800,7 +804,7 @@ pub fn review_text(v: &View) -> String {
     let r = &v.request;
     let mut t = vec![
         format!("#{} {}", r.n, r.title),
-        format!("{} brings {} change(s) from {} into {} (revision {})", r.author, v.changes.len(), r.source, r.target, r.revisions.len()),
+        format!("{} brings {} from {} into {} (revision {})", r.author, count(v.changes.len() as i64, "change"), r.source, r.target, r.revisions.len()),
     ];
     if let Some(who) = r.responsible.as_deref().filter(|w| *w != r.author) {
         t.push(format!("answered for by {who}"));
@@ -877,16 +881,13 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
 
 /// What an uncovered rule still needs, in words.
 pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
-    let left = (a.needed - a.approved_by.len() as i64).max(1);
-    let who = if a.when == "always" { "every change".to_string() } else { "an agent's changes".to_string() };
-    let mut s = format!("{} takes {who} with {} person's approval; {left} more needed: shadow request approve {}", r.target, a.needed, r.n);
-    if a.needed > 1 {
-        s = s.replace("person's", "people's");
+    let have = a.approved_by.len() as i64;
+    if a.not_initiator && have >= a.needed {
+        return format!("{} needs an approval from someone other than {}", r.target, r.responsible.as_deref().unwrap_or(&r.author));
     }
-    if a.not_initiator && a.approved_by.len() as i64 >= a.needed {
-        s = format!("{} needs an approval from someone other than {}", r.target, r.responsible.as_deref().unwrap_or(&r.author));
-    }
-    s
+    let what = if a.when == "always" { "every change" } else { "an agent's changes" };
+    let approval = if a.needed == 1 { "a person's approval".to_string() } else { format!("the approval of {} people ({have} so far)", a.needed) };
+    format!("{} takes {what} with {approval}: shadow request approve {}", r.target, r.n)
 }
 
 /// Everything a request's page shows, with the first MAX_NAMES names' whole sources.

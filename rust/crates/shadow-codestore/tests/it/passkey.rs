@@ -406,7 +406,7 @@ async fn main_takes_an_agents_changes_only_through_a_request_approved_with_a_pas
     assert!(post(&svc.url, "/ui/review-merge/1", "wrong-key-wrong-key-wrong-key-00", json!({})).await.is_err());
     let review = post(&svc.url, "/ui/review-merge/1", k, json!({})).await.unwrap();
     let screen = review["screen"].as_str().unwrap();
-    assert!(screen.contains("agent:claude brings 1 change(s) from ten into main") && screen.contains("~ f"), "{screen}");
+    assert!(screen.contains("agent:claude brings 1 change from ten into main") && screen.contains("~ f"), "{screen}");
     let done = post(&svc.url, "/ui/approve-merge/1", k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
     assert!(done["message"].as_str().unwrap().contains("Approved by human:morgan"), "{done}");
 

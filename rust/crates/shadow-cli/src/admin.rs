@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use shadow_deploy::sigs::parse_public;
 use shadow_deploy::trust::{self, Trust, change_id};
-use shadow_deploy::util::iso_now;
+use shadow_deploy::util::{iso_now, parse_iso};
 use shadow_deploy::{EnvRule, NS_TRUST, Sign, SignedEntry, TrustKey, append_trust, sign_payload, write_trust_root};
 use shadow_store::ObjectStore;
 
@@ -96,11 +96,34 @@ pub struct Landed {
     pub landed: bool,
     pub id: String,
     pub message: String,
+    /// The page where a person approves it with a passkey, while it waits in a Hub's store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The same change, when it waits already: asking for it again doesn't add another one.
+async fn asked_before(store: &dyn ObjectStore, log: &Trust, entry: &Value) -> R<Option<Value>> {
+    let what = timeless(entry);
+    Ok(list_pending_trust(store, log).await?.into_iter().map(|p| p.se.entry).find(|e| timeless(e) == what))
+}
+
+/// An entry without when it was made. An agent's key counts for as long, not until the same moment.
+fn timeless(entry: &Value) -> Value {
+    let mut e = entry.clone();
+    let made = e.get("time").and_then(Value::as_str).and_then(parse_iso);
+    if let Some(m) = e.as_object_mut() {
+        m.remove("time");
+    }
+    if let Some(x) = e.pointer_mut("/key/expires") {
+        *x = json!(x.as_str().and_then(parse_iso).zip(made).map(|(end, made)| (end - made + 30_000).div_euclid(60_000)));
+    }
+    e
 }
 
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> R<Landed> {
+    let entry = asked_before(store, log, &entry).await?.unwrap_or(entry);
     trust::refuse_rejected(store, &entry).await?;
     let id = change_id(&entry);
     let existing = load_pending_trust(store, &id).await?;
@@ -128,12 +151,13 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
             landed: false,
             id: id.clone(),
             message: format!("{msg}. Saved as pending trust change {id}; another enrolled human signs it with: shadow trust sign {id}"),
+            link: None,
         });
     }
     let seq = entry.get("seq").and_then(Value::as_i64).unwrap_or(0);
     let op = entry.get("op").and_then(Value::as_str).unwrap_or("").to_string();
     append_trust(store, &mut copy, se).await?;
-    Ok(Landed { landed: true, id, message: format!("trust entry {seq} ({op}) is in the log") })
+    Ok(Landed { landed: true, id, message: format!("trust entry {seq} ({op}) is in the log"), link: None })
 }
 
 pub struct RuleFlags {
@@ -173,10 +197,11 @@ pub fn env_rule(o: RuleFlags) -> R<EnvRule> {
 }
 
 pub fn parse_ttl(s: &str) -> R<i64> {
-    let re = Regex::new(r"^(\d+)\s*(m|h|d)$").unwrap();
+    let re = Regex::new(r"^(\d+)\s*(s|m|h|d)$").unwrap();
     let Some(m) = re.captures(s.trim()) else { return Err(err("usage", format!("bad duration '{s}' (use 30m, 12h or 7d)"))) };
     let n: i64 = m[1].parse().map_err(|_| err("usage", format!("bad duration '{s}'")))?;
     Ok(n * match &m[2] {
+        "s" => 1_000,
         "m" => 60_000,
         "h" => 3_600_000,
         _ => 86_400_000,

@@ -6,6 +6,7 @@ use shadow_core::short_hash;
 use shadow_deploy::Trust;
 pub use shadow_deploy::review::{format_evidence, format_review};
 use shadow_deploy::sshsig::parse_public_key;
+use shadow_deploy::util::people;
 use shadow_lang::lint::{From, GROUPS, LINTS, LintConfig, level_of};
 
 /// `s.padEnd(n)` counted in UTF-16 units, as JavaScript does.
@@ -103,10 +104,10 @@ pub fn describe_trust(t: &Trust) -> String {
     let mut lines = vec![
         format!("trust root {}{}", t.root, if t.dev { "  (DEVELOPMENT: software human keys, no presence check)" } else { "" }),
         format!(
-            "  {} entr{}; threshold {} human(s); {}",
+            "  {} entr{}; threshold {}; {}",
             t.seq + 1,
             if t.seq != 0 { "ies" } else { "y" },
-            t.policy.threshold,
+            people(t.policy.threshold),
             if t.policy.require_uv { "PIN or biometric required" } else { "touch required" }
         ),
     ];
@@ -147,9 +148,9 @@ pub fn describe_trust(t: &Trust) -> String {
     lines.push(if t.envs.is_empty() { "  strict environments: none".into() } else { "  strict environments:".into() });
     for (env, r) in &t.envs {
         lines.push(format!(
-            "    {env}: approve {}, {} human(s){}{}, rollback by {}",
+            "    {env}: approve {}, {}{}{}, rollback by {}",
             r.asks(),
-            r.min,
+            people(r.min),
             r.irreversible_min.filter(|n| *n != 0).map(|n| format!(", {n} for irreversible effects")).unwrap_or_default(),
             if r.not_initiator == Some(true) { ", not the initiator" } else { "" },
             r.rollback
@@ -157,8 +158,9 @@ pub fn describe_trust(t: &Trust) -> String {
     }
     for (b, r) in &t.branches {
         lines.push(format!(
-            "  branch {b}: {} human(s) approve {}{}",
-            r.min,
+            "  branch {b}: {} approve{} {}{}",
+            people(r.min),
+            if r.min == 1 { "s" } else { "" },
             if r.when == "always" { "every change" } else { "an agent's changes" },
             if r.not_initiator == Some(true) { ", not the initiator alone" } else { "" }
         ));
