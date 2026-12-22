@@ -13,7 +13,12 @@ class EventSource {
   addEventListener(t, f) { (this.on[t] ||= []).push(f); }
   emit(t, id) { (this.on[t] || []).forEach(f => f({ type: t, lastEventId: id, data: "{}" })); }
 }
-const el = (attrs) => ({ attrs, isConnected: true, innerHTML: "", getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; } });
+const el = (attrs) => ({
+  attrs, isConnected: true, innerHTML: "",
+  getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; },
+  setAttribute(n, v) { this.attrs[n] = v; },
+  removeAttribute(n) { delete this.attrs[n]; },
+});
 const issues = el({ "live-src": "/issues/list", "live-events": "/events", "live-topic": "issues" });
 const any = el({ "live-src": "/all", "live-events": "/events2" });
 const fetched = [];

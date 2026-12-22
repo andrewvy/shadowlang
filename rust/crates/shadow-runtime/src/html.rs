@@ -83,6 +83,7 @@ const BOOLEAN_ATTRS: &[&str] = &[
     "selected",
     "live",
     "live-app",
+    "live-auto",
     "live-prefetch",
 ];
 
