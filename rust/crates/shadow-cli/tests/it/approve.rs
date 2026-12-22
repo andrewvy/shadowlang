@@ -321,7 +321,8 @@ async fn a_wait_goes_on_after_another_change() {
     let said = format!("Something else landed since trust change {first} was made. It goes on as {now}.\n");
     assert!(approve.err.starts_with(&said), "{}", approve.err);
     w.approve(&rule.link).await;
-    assert!(rule.end().with(0).out.contains("(env) is in the log"));
+    let done = rule.end().with(0).out;
+    assert!(done.ends_with("Change the approvals for prod: trust entry 3 is in the log\n"), "{done}");
     assert!(approve.end().with(0).out.contains("It is in the trust log."));
     w.svc.close().await;
 }

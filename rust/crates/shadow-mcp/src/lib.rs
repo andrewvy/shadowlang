@@ -867,7 +867,7 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
         None => {
             let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
             let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, ..Default::default() };
-            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| format!("{}\npromoted {env}", format_evidence(&r.evidence)))
+            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| if r.changed() { format!("{}\n{}", format_evidence(&r.evidence), r.did()) } else { r.did() })
         }
     };
     match done {

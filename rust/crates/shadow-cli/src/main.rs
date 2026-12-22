@@ -13,6 +13,7 @@ mod hubmigrate;
 mod libcli;
 mod rehash;
 mod requestcli;
+mod standing;
 mod storecli;
 mod typed;
 mod vault;
@@ -113,7 +114,8 @@ const HELP: &str = "Codebase
                                             args: Text as written, others JSON; prints the answer (a Result's
                                             Ok; an Err fails the command)
   shadow test                               run tests, cached by hash
-  shadow log | branches | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
+  shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
+  shadow log | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
   shadow changes [branch] [--limit 20]      a branch's changes, newest first, and the conflicts it holds
   shadow pick <change> [--into main]        add a change, and what it depends on, to a branch
   shadow back-out <change> [--on main] [--with-dependents]   remove one change; later work stays
@@ -141,15 +143,16 @@ Environments
   shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
-  shadow env show <env> [--routes] | env ls  a long list of routes is counted, not printed, without --routes
-  shadow env finish <env> <request>          carry out an approved request, as it was asked for
-  shadow secret keygen <env> [--force]       make the environment's key pair; the private half stays on its servers
+  shadow env ls [--on main]                 what each environment serves, and how far that is behind main
+  shadow env show <env> [--routes]          one of them; a long list of routes is counted, not printed, without --routes
+  shadow env finish <env> <request>         carry out an approved request, as it was asked for
+  shadow secret keygen <env> [--force]      make the environment's key pair; the private half stays on its servers
   shadow secret set <env> <name> --for <origin|signing> ..   seal a value to <env>: typed when asked
                                              for it, or from a file (.. < key.pem)
                                              (a strict environment needs an approval for it)
   shadow secret ls <env> | rm <env> <name>   names, where each may go, who set it; never values
-  shadow env rm <env> [--force]                       delete one (not strict ones; --force if it serves code)
-  shadow schedules [<env>]                 when each schedule runs next, and how its last runs went
+  shadow env rm <env> [--force]             delete one (not strict ones; --force if it serves code)
+  shadow schedules [<env>]                  when each schedule runs next, and how its last runs went
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
   shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
@@ -457,7 +460,7 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("back-out", &["<change>"], 1),
     ("diff", &["<nsA|branch>", "<nsB|branch>"], 2),
     ("request", &["open|ls|show|comment|ask|looks-good|approve|revise|merge|reject|close|reopen", "<id>"], 0),
-    ("env", &["create|set|show|ls|rm|finish", "<env>"], 1),
+    ("env", &["ls|create|set|show|rm|finish", "<env>"], 0),
     ("secret", &["keygen|set|ls|rm", "<env>", "[name]"], 2),
     ("check", &["[env]"], 0),
     ("promote", &["[env]"], 0),
@@ -1199,18 +1202,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             out(json, &if lines.is_empty() { "(empty)".into() } else { lines.join("\n") }, to_v(&r));
             Ok(0)
         }
-        "branches" => {
-            let mut rows = vec![];
-            for b in ws.envs.cb.branches().await? {
-                if let Some((ptr, _)) = ws.envs.cb.get_branch(&b).await? {
-                    rows.push(json!({ "branch": b, "ns": ptr.ns }));
-                }
-            }
-            let text: Vec<String> =
-                rows.iter().map(|r| format!("{} {}", pad(r["branch"].as_str().unwrap_or(""), 24), short_hash(r["ns"].as_str().unwrap_or("")))).collect();
-            out(json, &text.join("\n"), json!(rows));
-            Ok(0)
-        }
+        "branches" => standing::branches(ws, a.flag("on"), json).await,
         "fork" => {
             let ptr = ws.envs.cb.fork(p(1), p(2)).await?;
             out(json, &format!("forked {} -> {} at {}", p(1), p(2), short_hash(&ptr.ns)), to_v(&ptr));
@@ -1297,9 +1289,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 out(json, &format_evidence(&evidence), to_v(&evidence));
                 return Ok(if evidence.blocked.is_empty() { 0 } else { 1 });
             }
-            let t0 = Instant::now();
             let who = ws.identity.clone();
-            let mut took = None;
             let promoted = match ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| Ok(ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await?.record);
@@ -1310,10 +1300,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         Change::Waits(code) => return Ok(code),
                     }
                 }
-                r => {
-                    took = Some(format!(" (pointer swap in {} ms incl. evidence)", t0.elapsed().as_millis()));
-                    r
-                }
+                r => r,
             };
             match promoted {
                 Ok(r) => {
@@ -1331,16 +1318,8 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         let (text, moved) = tables_moved(ws, &r.evidence).await;
                         (rows, data["moved"]) = (text, json!(moved));
                     }
-                    out(
-                        json,
-                        &format!(
-                            "{}\npromoted: {env} now serves {}{}{notified}{rows}",
-                            format_evidence(&r.evidence),
-                            short_hash(&ns_hash),
-                            took.unwrap_or_default()
-                        ),
-                        data,
-                    );
+                    let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
+                    out(json, &format!("{evidence}{}{notified}{rows}", r.did()), data);
                     Ok(0)
                 }
                 Err(e) if e.code == "blocked" => {
@@ -1359,9 +1338,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
         }
         "rollback" => {
-            let t0 = Instant::now();
             let who = ws.identity.clone();
-            let mut took = None;
             let back = match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
                 Err(e) if e.code == "pending" => {
                     let again = async |ws: &mut Workspace, _: &str| ws.envs.rollback(p(1), a.flag("to"), &who, None).await;
@@ -1370,10 +1347,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         Change::Waits(code) => return Ok(code),
                     }
                 }
-                r => {
-                    took = Some(format!(" in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
-                    r
-                }
+                r => r,
             };
             match back {
                 Ok(r) => {
@@ -1389,7 +1363,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let mut data = to_v(&r);
                     data["moved"] = json!(moved);
                     let to = short_hash(r.ns.as_deref().unwrap_or(""));
-                    out(json, &format!("rolled back {} to {to}{}{notified}{rows}", p(1), took.unwrap_or_default()), data);
+                    out(json, &format!("rolled back {} to {to}{notified}{rows}", p(1)), data);
                     Ok(0)
                 }
                 Err(e) => Err(e),
@@ -1996,7 +1970,10 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let r = ws.envs.create(&name, Some(routes), Some(grants), None, &who).await?;
             let strict = ws.envs.rule(&name).await?.is_some();
             let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
-                format!("\nnote: {name} is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).")
+                format!(
+                    "\nnote: anyone who works on this project can change {name}, agents too. To require a person's approval: shadow trust env {name} --strict{}",
+                    if ws.hub.is_some() { "" } else { " (needs a Hub)" }
+                )
             } else {
                 String::new()
             };
@@ -2103,12 +2080,10 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             };
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
             let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
-            out(json, &env_show(&name, &r, &signed_by, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
+            let on = if json || r.ns.is_none() { None } else { standing::of(ws, &name, a.flag("on")).await? };
+            out(json, &env_show(&name, &r, on, &signed_by, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
-        "ls" => {
-            let names = ws.envs.list().await?;
-            out(json, &names.join("\n"), json!(names));
-        }
+        "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
         "finish" => {
             let id = a.pos.get(3).cloned().unwrap_or_default();
             if name.is_empty() || id.is_empty() {
@@ -2175,9 +2150,11 @@ fn names_only(rows: &[(&str, &str)]) -> String {
     lines.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn env_show(
     name: &str,
     r: &EnvRecord,
+    on: Option<String>,
     signed_by: &str,
     rule: Option<&shadow_deploy::EnvRule>,
     routed: &[shadow_deploy::records::Routed],
@@ -2185,16 +2162,12 @@ fn env_show(
     all_routes: bool,
 ) -> String {
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
-    let mut lines = vec![
-        format!("{name}  seq {}  ns {}  signed by {signed_by}", r.seq, r.ns.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into())),
-        format!(
-            "  {}",
-            match rule {
-                Some(ru) => format!("strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
-                None => "relaxed: no human approval needed".into(),
-            }
-        ),
-    ];
+    let mut lines = vec![format!("{name}  seq {}  ns {}  signed by {signed_by}", r.seq, r.ns.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into()))];
+    lines.extend(on.map(|on| format!("  {on}")));
+    lines.push(match rule {
+        Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
+        None => "  relaxed: no human approval needed".into(),
+    });
     if let Some(ap) = r.approvals.as_ref().filter(|a| !a.is_empty()) {
         let who: indexmap::IndexSet<&str> = ap.iter().map(|a| a.principal.as_str()).collect();
         lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));

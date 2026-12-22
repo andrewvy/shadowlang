@@ -15,6 +15,17 @@ pub fn pad(s: &str, n: usize) -> String {
     if len >= n { s.to_string() } else { format!("{s}{}", " ".repeat(n - len)) }
 }
 
+/// Rows in columns, each as wide as its widest cell. A column that is empty in every row is left out.
+pub fn table(rows: &[Vec<String>]) -> String {
+    let wide = |i: usize| rows.iter().filter_map(|r| r.get(i)).map(|c| c.encode_utf16().count()).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..rows.iter().map(Vec::len).max().unwrap_or(0)).map(wide).collect();
+    let line = |r: &Vec<String>| {
+        let cells: Vec<String> = r.iter().zip(&widths).filter(|(_, w)| **w > 0).map(|(c, w)| pad(c, *w)).collect();
+        cells.join("  ").trim_end().to_string()
+    };
+    rows.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
 pub fn format_edit(r: &EditResult) -> String {
     if r.noop {
         let what = if r.unchanged.is_empty() { "nothing to do".to_string() } else { format!("{} hashed to the same definition(s)", r.unchanged.join(", ")) };

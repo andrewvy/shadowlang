@@ -84,6 +84,10 @@ pub trait RemoteEnvs: Send + Sync {
     async fn call(&self, path: &str, _body: Value) -> Result<Value> {
         Err(err("usage", format!("this store can't answer {path}")))
     }
+    /// GET one of them, such as `/v1/deploy/line`.
+    async fn ask(&self, path: &str) -> Result<Value> {
+        Err(err("usage", format!("this store can't answer {path}")))
+    }
 }
 
 #[derive(Default)]
@@ -116,6 +120,19 @@ pub struct Promoted {
     pub record: EnvRecord,
     pub evidence: Evidence,
     pub evidence_hash: String,
+}
+
+impl Promoted {
+    /// Whether it changed the environment, which can serve all of it already.
+    pub fn changed(&self) -> bool {
+        self.record.evidence.as_deref() == Some(self.evidence_hash.as_str())
+    }
+
+    /// What it did, in one line.
+    pub fn did(&self) -> String {
+        let (env, version) = (&self.record.env, short_hash(self.record.ns.as_deref().unwrap_or_default()));
+        if self.changed() { format!("promoted: {env} now serves {version}") } else { format!("{env} serves {version} already: nothing to promote") }
+    }
 }
 
 pub struct Review {
@@ -2246,6 +2263,11 @@ impl Environments {
         let (evidence, entries, cur, etag) = self.evaluate(env, ns_hash, &opts).await?;
         let ph = crate::timing::Phases::new("promote");
         let evidence_hash = evidence.hash();
+        let settings = evidence.route_settings.clone();
+        let differs = cur.ns.as_deref() != Some(ns_hash) || !same_json(&cur.entries, &entries) || !same_json(&cur.route_settings, &settings);
+        if !differs && !opts.fresh && evidence.blocked.is_empty() && evidence.grants.is_none() && self.has_what_it_makes(&cur, &evidence).await? {
+            return Ok(Promoted { record: cur, evidence, evidence_hash });
+        }
         self.put_evidence(&evidence_hash, &evidence).await?;
         ph.done("evidence written");
         if !evidence.blocked.is_empty() {
@@ -2263,9 +2285,7 @@ impl Environments {
                 DiagParts::default(),
             )));
         }
-        let settings = evidence.route_settings.clone();
-        let changed =
-            cur.ns.is_some() && (cur.ns.as_deref() != Some(ns_hash) || !same_json(&cur.entries, &entries) || !same_json(&cur.route_settings, &settings));
+        let changed = cur.ns.is_some() && differs;
         let eh = align_history(cur.history.len(), cur.entry_history.as_ref());
         let ah = align_history(cur.history.len(), cur.approval_history.as_ref());
         // Settings history is kept once any version has had settings, so rollback restores them.
@@ -2305,6 +2325,14 @@ impl Environments {
         ph.done("record written");
         ph.total();
         r
+    }
+
+    /// Whether the evidence that `rec` names has what a promote leaves in there for servers, as `e`
+    /// has it: what answers each route, and the outputs of recipes. That of an older build can lack some.
+    async fn has_what_it_makes(&self, rec: &EnvRecord, e: &Evidence) -> Result<bool> {
+        let Some(h) = &rec.evidence else { return Ok(false) };
+        let Some((had, _)) = get_json::<Evidence>(&self.cb, &format!("evidence/{h}")).await? else { return Ok(false) };
+        Ok(same_json(&(&had.routed, &had.responds, &had.outputs), &(&e.routed, &e.responds, &e.outputs)))
     }
 
     /// The outputs of the recipes a version's pages link with inputs fixed in the code, made now
@@ -3423,18 +3451,21 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
 #[async_trait::async_trait]
 impl RemoteEnvs for shadow_store::http::HttpStore {
     async fn env_call(&self, env: &str, op: &str, body: Value) -> Result<Value> {
-        match shadow_store::http::HttpStore::env_call(self, env, op, &body).await {
-            Ok(v) => Ok(v),
-            Err(Ok(h)) => Err(Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default()))),
-            Err(Err(e)) => Err(store_err(e)),
-        }
+        shadow_store::http::HttpStore::env_call(self, env, op, &body).await.map_err(refused)
     }
 
     async fn call(&self, path: &str, body: Value) -> Result<Value> {
-        match shadow_store::http::HttpStore::post_json(self, path, &body, path).await {
-            Ok(v) => Ok(v),
-            Err(Ok(h)) => Err(Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default()))),
-            Err(Err(e)) => Err(store_err(e)),
-        }
+        self.post_json(path, &body, path).await.map_err(refused)
+    }
+
+    async fn ask(&self, path: &str) -> Result<Value> {
+        self.get_json(path).await.map_err(refused)
+    }
+}
+
+fn refused(e: std::result::Result<shadow_store::http::HubError, shadow_store::StoreError>) -> crate::Error {
+    match e {
+        Ok(h) => Box::new(ShadowError::new(&h.code, h.message, None, h.detail, DiagParts::default())),
+        Err(e) => store_err(e),
     }
 }

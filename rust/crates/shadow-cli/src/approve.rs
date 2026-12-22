@@ -7,11 +7,12 @@ use crate::hubaccount::{bold, dim, green, open_browser, red};
 use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
-use shadow_core::error::ShadowError;
+use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::nested;
 use shadow_deploy::NS_TRUST;
 use shadow_deploy::comments::{self, About, Comment, is_person};
 use shadow_deploy::env::Promoted;
+use shadow_deploy::propose;
 use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is};
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
@@ -625,11 +626,7 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
         if done.landed { Ok(se) } else { Err(err("pending", done.message)) }
     };
     Ok(match settle(ws, patience, seen, look, again).await? {
-        Settled::Done(se) => {
-            let text = |k: &str| se.entry.get(k).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();
-            let message = format!("trust entry {} ({}) is in the log", text("seq"), text("op"));
-            Ok(Landed { landed: true, id: on.into_inner().what, message, link: r.link })
-        }
+        Settled::Done(se) => Ok(Landed { landed: true, id: on.into_inner().what, message: propose::landed(&trust, &se.entry), link: r.link }),
         Settled::Rejected(e) => Err(refused(*e, json)?),
         Settled::Stopped => Err(unsettled(true, later)),
         Settled::Over if json => {
@@ -709,7 +706,16 @@ pub async fn trust_log(ws: &mut Workspace, a: &Args, json: bool, who: &str) -> R
         return Ok(Ok(t));
     }
     let Some(h) = ws.hub.clone() else {
-        return Err(err("usage", "strict environments need a trust root first: shadow trust init (on a store behind 'shadow hub serve')"));
+        return Err(Box::new(ShadowError::new(
+            "usage",
+            "a Hub holds a change back until a person approves it, and this project is only on this computer",
+            None,
+            Map::new(),
+            DiagParts::default().help(vec![
+                Help::msg("`shadow hub login <address>`, then `shadow hub project create`, puts it on a Hub"),
+                Help::msg("`shadow hub serve` runs a store of your own that checks approvals; `shadow trust init` there says who can approve"),
+            ]),
+        )));
     };
     if !is_person(who) {
         return Err(err("usage", "nobody can approve changes here yet. A person sets that up with: shadow trust init"));

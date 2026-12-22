@@ -843,7 +843,7 @@ shadow promote prod
 
 ```
 created prod: grants {Db, Log}, 3 routes
-note: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a Hub).
+note: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)
 promote prod: (empty) -> #e99a7e9e2d
   tests: 4/4 pass (4 run, 0 cached by hash)
   effects POST /notes/:id: {Db, Log}  (+Db +Log)
@@ -852,10 +852,10 @@ promote prod: (empty) -> #e99a7e9e2d
     reads the key-value store
   effects GET /notes: {Db}  (+Db)
     reads the key-value store
-promoted: prod now serves #e99a7e9e2d (pointer swap in 15 ms incl. evidence)
+promoted: prod now serves #e99a7e9e2d
 ```
 
-Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
+Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note comes back in section 10: for now `prod` is an ordinary environment.
 
 The next environment doesn't have to be spelled out. `shadow env create staging --like prod` gives `staging` the routes and schedules of `prod`, and those of its grants that the code it serves uses. `--route` and `--grant +Clock` add to that.
 
@@ -895,6 +895,13 @@ shadow promote prod
 curl localhost:8080/notes/2                            # note 2 not found
 ```
 
+`shadow env ls` says what each environment serves and how far that is behind `main`. Only `prod` was promoted, so `dev` still has the version from before the edit:
+
+```
+dev   #e99a7e9e2d  main, 1 behind    Add notes.add and 3 more
+prod  #e5b7c43cf4  main, up to date  clearer missing-note message
+```
+
 The server never restarted. It reads the pointer again every second, so it was serving the new version before you finished typing. (A script that promotes and then calls the server at once can pass `--notify http://localhost:8080` to `promote`, which tells the server to look now.) A request that was already running when you promoted finishes on the version it started with, and a request never writes anything from a version older than the one live when it arrived.
 
 Changed your mind?
@@ -905,7 +912,7 @@ curl localhost:8080/notes/2                            # no note 2
 ```
 
 ```
-rolled back prod to #e99a7e9e2d in 4.5 ms
+rolled back prod to #e99a7e9e2d
 ```
 
 There is nothing to rebuild or reload. The old code is still in the store under its hash, so rollback is one pointer write. `shadow env show prod` shows what is live and which versions are in the rollback window.
@@ -1300,7 +1307,7 @@ table todos: Table<Text, Todo> {
 promote dev: #0ecdc767e6 -> #8e79472f3a
   ...
   table todos: rows TodoV1 (#b7faa7078c) -> Todo (#626d2df8a2)
-promoted: dev now serves #8e79472f3a (pointer swap in 16 ms incl. evidence)
+promoted: dev now serves #8e79472f3a
 ```
 
 Before serving the new version, the server migrated the table: in one transaction, every row went through `todoFromV1`, and no request ran on the new version until that had finished.
@@ -1320,7 +1327,7 @@ curl localhost:8080/todos       # [{"done":false,"title":"water plants"},{"done"
 The old `Todo` has no room for `due`, so the rows lose it, but the database doesn't. What a migration drops is kept beside the table. Had one of the two been due on Friday, `rollback` would say so:
 
 ```
-rolled back dev to #065073d7cd in 4.5 ms
+rolled back dev to #065073d7cd
   table todos: 2 rows back to Todo (#b7faa7078c); 1 had fields it has no room for (due), kept for `shadow forward dev`
 ```
 
@@ -1875,8 +1882,7 @@ shadow hub login hub.example.com
 ```
 Your one-time code: BXKD-TRMV
 
-Opened https://hub.example.com/device in your browser.
-Type the code there, then confirm with your passkey.
+Opened https://hub.example.com/device in your browser. Type the code there.
 
 ⠹ Waiting for you to confirm in your browser · 9:41 left · Ctrl-C to cancel
 ✓ Signed in to hub.example.com as you.
@@ -1919,7 +1925,7 @@ shadow trust env prod --strict
 
 ```
 prod already serves #e99a7e9e2d. Signing this also approves that version as it is; every change after it needs approval.
-trust entry 1 (env) is in the log
+Require approvals for prod: trust entry 1 is in the log
 ```
 
 Now the agent asks for its change, with the grant that it needs:
@@ -2944,8 +2950,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |
 | History | `shadow log`, `shadow diff a b` |
-| Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches`, `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
-| Environments | `shadow env create/set/show/ls`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
+| Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches` (what each has now, and how far that is ahead of `main` or behind it), `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
+| Environments | `shadow env ls` (what each serves, and how far that is behind `main`), `shadow env create/set/show`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
 | Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |

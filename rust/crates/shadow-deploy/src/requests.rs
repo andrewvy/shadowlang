@@ -826,7 +826,7 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
         // Already there (merged some other way): mark it merged.
         (None, p.base.clone(), p.base.clone(), None)
     } else {
-        let e = cb.merge_heads(&r.target, &heads, who, &format!("merge request #{n}: {}", r.title)).await?;
+        let e = cb.merge_heads(&r.target, &heads, who, &merged_as(n, &r.title)).await?;
         let (b, res, pa) = (e.base.clone(), e.result.clone(), e.patch.clone());
         (Some(e), b, res, pa)
     };
@@ -847,6 +847,17 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     })
     .await?;
     Ok((req, res))
+}
+
+/// What the change that merges a request says.
+fn merged_as(n: u64, title: &str) -> String {
+    format!("merge request #{n}: {title}")
+}
+
+/// What a change says that it does, in a line: of one that merged a request, the request's title.
+pub fn title_of(intent: &str) -> &str {
+    let line = intent.lines().next().unwrap_or_default().trim();
+    line.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(line, |(_, title)| title)
 }
 
 /// Merge request `n` wherever the store is, and what came of it. A Hub checks the approvals and

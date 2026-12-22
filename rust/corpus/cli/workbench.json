@@ -61,12 +61,12 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 2 routes\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stdout": "created prod: grants {Db, Log}, 2 routes\nnote: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n  routes: +GET /hello/:name, +GET /users/:id\npromoted: prod now serves #7390cde14a (pointer swap in 55 ms incl. evidence)\n",
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (2 run, 0 cached by hash)\n  effects GET /hello/:name: {}\n  effects GET /users/:id: {Db}  (+Db)\n  routes: +GET /hello/:name, +GET /users/:id\npromoted: prod now serves #7390cde14a\n",
     "stderr": ""
   },
   {

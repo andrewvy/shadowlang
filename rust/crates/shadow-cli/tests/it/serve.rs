@@ -240,9 +240,10 @@ async fn a_prepared_workspace_reuses_test_results_by_hash_and_still_checks_the_r
     let _ = child.wait();
 
     // A start: the same code over the rows, with no test run.
-    let (code, out) = shadow_status(&work, &["promote", "prod", "--data", data.to_str().unwrap()], None);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("tests: 2/2 pass (0 run, 2 cached by hash)"), "{out}");
+    let out = shadow(&work, &["promote", "prod", "--data", data.to_str().unwrap(), "--json"]);
+    let again: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let tests = again["evidence"]["tests"].as_array().unwrap();
+    assert!(tests.len() == 2 && tests.iter().all(|t| t["pass"] == true && t["cached"] == true), "{out}");
     // A changed definition: the test that reaches it runs again, the other stays cached.
     std::fs::write(work.join("label.shd"), LABEL_V2).unwrap();
     shadow(&work, &["edit", "label.shd"]);

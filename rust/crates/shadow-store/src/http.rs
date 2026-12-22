@@ -205,8 +205,23 @@ impl HttpStore {
 
     /// POST a JSON body to one of the Hub's calls (`path` from /v1/), and read its answer.
     pub async fn post_json(&self, path: &str, body: &Value, what: &str) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
-        let r =
-            self.req(reqwest::Method::POST, path, Some(body.to_string().into_bytes()), &[("content-type", "application/json".into())]).await.map_err(Err)?;
+        self.json(reqwest::Method::POST, path, Some(body), what).await
+    }
+
+    /// GET one of the Hub's calls (`path` from /v1/, with its query), and read its answer.
+    pub async fn get_json(&self, path: &str) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+        self.json(reqwest::Method::GET, path, None, path).await
+    }
+
+    async fn json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        what: &str,
+    ) -> std::result::Result<Value, std::result::Result<HubError, StoreError>> {
+        let headers: Vec<(&str, String)> = body.iter().map(|_| ("content-type", "application/json".into())).collect();
+        let r = self.req(method, path, body.map(|b| b.to_string().into_bytes()), &headers).await.map_err(Err)?;
         let status = r.status();
         let t = Self::text(r).await;
         let j: Option<Value> = serde_json::from_str(&t).ok();

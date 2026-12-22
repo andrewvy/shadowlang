@@ -21,7 +21,8 @@ fn fails(work: &Path, args: &[&str]) -> String {
 }
 
 fn envs(work: &Path) -> Vec<String> {
-    serde_json::from_str(&ok(work, &["env", "ls", "--json"])).unwrap()
+    let all: Vec<serde_json::Value> = serde_json::from_str(&ok(work, &["env", "ls", "--json"])).unwrap();
+    all.iter().map(|e| e["env"].as_str().unwrap().to_string()).collect()
 }
 
 #[test]

@@ -314,9 +314,7 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
             }
             let opts = PromoteOptions { one_way: truthy(p, "oneWay"), ..Default::default() };
             match ws.envs.promote(&env, &ns_hash, &me, opts).await {
-                Ok(r) => Ok(
-                    json!({ "status": "promoted", "message": format!("promoted: {env} now serves {}", short_hash(&ns_hash)), "text": format_evidence(&r.evidence) }),
-                ),
+                Ok(r) => Ok(json!({ "status": "promoted", "message": r.did(), "text": format_evidence(&r.evidence) })),
                 Err(e) if e.code == "blocked" => {
                     let h = js_string(e.detail.get("evidence"));
                     let o = ws

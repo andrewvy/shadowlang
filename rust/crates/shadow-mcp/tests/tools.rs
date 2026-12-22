@@ -87,7 +87,7 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     let tested = call(ws, "shadow_test", json!({})).await;
     assert!(matches(r"pass greetsByName", &tested), "{tested}");
     let promoted = call(ws, "shadow_request_promotion", json!({ "env": "prod" })).await;
-    assert!(matches(r"promoted prod", &promoted), "{promoted}");
+    assert!(matches(r"promoted: prod now serves #", &promoted), "{promoted}");
 }
 
 /// What an environment may do is for people to say: by approving it, or by hand where nobody
