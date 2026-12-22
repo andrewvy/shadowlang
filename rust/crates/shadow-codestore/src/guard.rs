@@ -54,6 +54,8 @@ pub const DELETED: &str = "deleted";
 /// State two guards over the same store share (the setup guard and the ordinary one).
 #[derive(Default)]
 pub struct Shared {
+    /// The trust root both pin: the one they were given, or the first one written.
+    pub root: Mutex<Option<String>>,
     pub high: Mutex<HashMap<String, HighWater>>,
     /// The trust log as far as this hub has seen it: the hash of each entry, by seq.
     pub seen: Mutex<Vec<String>>,
@@ -91,7 +93,7 @@ pub struct GuardOptions {
     pub state_file: Option<PathBuf>,
     /// Told the key of every write that landed (the hub's watch stream fans these out).
     pub on_write: Option<OnWrite>,
-    /// Share high-water marks and the trust log's with another guard over the same store.
+    /// Share the pinned root, the high-water marks and the trust log's with another guard over the same store.
     pub shared: Option<Arc<Shared>>,
     /// Accept a development root. Only local stores and tests want one.
     pub allow_dev_root: bool,
@@ -110,7 +112,6 @@ const ADDRESSED: [(&str, &str); 5] =
 pub struct GuardedStore {
     pub inner: Arc<dyn ObjectStore>,
     opts: GuardOptions,
-    root: Mutex<Option<String>>,
     shared: Arc<Shared>,
     trust_cache: Mutex<Option<Arc<Trust>>>,
     cb: tokio::sync::Mutex<Codebase>,
@@ -125,6 +126,7 @@ impl GuardedStore {
         let shared = opts.shared.clone().unwrap_or_default();
         if opts.shared.is_none() {
             *shared.keys.lock().unwrap() = HubKeys { current: opts.hub.clone(), next: opts.next_hub.clone(), previous: None };
+            *shared.root.lock().unwrap() = opts.trust_root.clone();
         }
         if opts.shared.is_none()
             && let Some(f) = &opts.state_file
@@ -143,14 +145,7 @@ impl GuardedStore {
                 *shared.seen.lock().unwrap() = t.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
             }
         }
-        GuardedStore {
-            root: Mutex::new(opts.trust_root.clone()),
-            cb: tokio::sync::Mutex::new(Codebase::new(inner.clone())),
-            inner,
-            opts,
-            shared,
-            trust_cache: Mutex::new(None),
-        }
+        GuardedStore { cb: tokio::sync::Mutex::new(Codebase::new(inner.clone())), inner, opts, shared, trust_cache: Mutex::new(None) }
     }
 
     /// The key this hub signs records with now.
@@ -221,7 +216,7 @@ impl GuardedStore {
     }
 
     pub fn pinned_root(&self) -> Option<String> {
-        self.root.lock().unwrap().clone()
+        self.shared.root.lock().unwrap().clone()
     }
 
     fn save_state(&self) {
@@ -446,12 +441,19 @@ impl GuardedStore {
         Ok(ok)
     }
 
-    /// A trust entry that names the next key moves this hub to it.
+    /// The first trust entry is the root this hub pins from now on. One that names the next key moves
+    /// this hub to it.
     async fn after_trust_entry(&self, key: &str, body: &str) -> R<()> {
-        let Some(next) = self.next_hub() else { return Ok(()) };
-        if parse_trust_key(key).is_none() {
-            return Ok(());
+        let Some(seq) = parse_trust_key(key) else { return Ok(()) };
+        if seq == 0
+            && let Some(t) = serde_json::from_str::<SignedEntry>(body).ok().and_then(|se| Trust::from_root(se).ok())
+        {
+            *self.shared.root.lock().unwrap() = Some(t.root.clone());
+            if let Some(f) = &self.opts.on_pin {
+                f(&t.root);
+            }
         }
+        let Some(next) = self.next_hub() else { return Ok(()) };
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Ok(()) };
         if v["entry"]["op"].as_str() == Some("hub") && v["entry"]["key"].as_str() == Some(next.public.as_str()) {
             self.move_to_next_key().await?;
@@ -740,10 +742,6 @@ impl GuardedStore {
                 return Err(guard(
                     "a development root (software keys that count as human) can't be made through a hub: make the root with a security key or a passkey",
                 ));
-            }
-            *self.root.lock().unwrap() = Some(t.root.clone());
-            if let Some(f) = &self.opts.on_pin {
-                f(&t.root);
             }
             return Ok(());
         }

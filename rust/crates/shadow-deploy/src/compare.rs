@@ -146,6 +146,9 @@ impl History {
 
     /// See [`between`].
     pub async fn between(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, Arc<PatchObj>)>> {
+        if from == Some(to) {
+            return Some(vec![]);
+        }
         let mut left = MAX_PATCHES;
         for head in self.heads(cb).await {
             let mut at = Some(head);
