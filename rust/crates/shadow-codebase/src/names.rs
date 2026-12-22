@@ -299,23 +299,26 @@ impl<'a> Naming<'a> {
     }
 }
 
-/// What the definitions a change wrote call the hashes they refer to.
+/// The definitions that changes wrote, by name, with what each calls the hashes it refers to.
 #[derive(Debug, Default)]
 pub(crate) struct Came {
-    /// The definitions, by name.
-    pub defs: HashSet<String>,
-    /// The name each hash goes by in them when `written` says nothing.
-    pub uses: HashMap<String, String>,
-    pub written: Written,
+    pub calls: HashMap<String, HashMap<String, Called>>,
 }
 
 impl Came {
     fn says(&self, of: &str, h: &str) -> &[String] {
-        match self.written.get(of).and_then(|m| m.get(h)) {
-            Some(c) => c.names(),
-            None => self.uses.get(h).map(std::slice::from_ref).unwrap_or_default(),
-        }
+        self.calls.get(of).and_then(|m| m.get(h)).map(Called::names).unwrap_or_default()
     }
+}
+
+/// Where names end up that are renamed in this order.
+pub(crate) fn renamed(renames: &[(String, String)]) -> IndexMap<String, String> {
+    let mut was: HashMap<&String, &String> = HashMap::new();
+    for (from, to) in renames {
+        let first = was.remove(from).unwrap_or(from);
+        was.insert(to, first);
+    }
+    was.into_iter().map(|(now, was)| (was.clone(), now.clone())).collect()
 }
 
 /// What code calls the hashes it refers to, as an edit finds it: what the namespace before the
@@ -323,21 +326,17 @@ impl Came {
 pub(crate) struct Refs<'a> {
     before: Naming<'a>,
     /// A name before the edit -> the name it has now, for the ones renamed.
-    now: HashMap<String, String>,
+    now: IndexMap<String, String>,
     /// A name now -> the one it had before.
     was: HashMap<String, String>,
-    /// Definitions that came with names of their own (a change being applied to a namespace).
+    /// Definitions that came with names of their own (changes being applied to a namespace).
     came: Came,
 }
 
 impl<'a> Refs<'a> {
-    pub(crate) fn new(before: Naming<'a>, renames: &[(String, String)], came: Came) -> Refs<'a> {
-        let mut was: HashMap<String, String> = HashMap::new();
-        for (from, to) in renames {
-            let first = was.remove(from).unwrap_or_else(|| from.clone());
-            was.insert(to.clone(), first);
-        }
-        let now = was.iter().map(|(now, was)| (was.clone(), now.clone())).collect();
+    /// `now`: the names that were renamed since `before`, each with its name now.
+    pub(crate) fn new(before: Naming<'a>, now: IndexMap<String, String>, came: Came) -> Refs<'a> {
+        let was = now.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
         Refs { before, now, was, came }
     }
 
@@ -370,11 +369,11 @@ impl<'a> Refs<'a> {
 
     /// Did this definition come with names of its own?
     pub(crate) fn came(&self, of: &str) -> bool {
-        self.came.defs.contains(of)
+        self.came.calls.contains_key(of)
     }
 
     pub(crate) fn any_came(&self) -> bool {
-        !self.came.defs.is_empty()
+        !self.came.calls.is_empty()
     }
 
     /// What the namespace before the edit keeps of what `of` calls things.
