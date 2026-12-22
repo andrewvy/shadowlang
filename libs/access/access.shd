@@ -1,0 +1,114 @@
+// shadowlang/access: who may do what, said once. Routes ask before they do something, pages ask
+// before they show its button, and both get the same answer from the same rules.
+
+/// One rule: some actions, who it is about in words, and when it holds for someone and a thing.
+pub opaque type Rule<who, act, on, e> = { acts: List<act>, words: Text, holds: fn(who, on) -> Bool / {e}, gives: Bool } for allow, never, decide
+
+/// Lets those do these actions for whom `holds`. `whom` names them, and is what others are told:
+/// "its editors" gives "Only its editors can do that".
+pub fn allow<who, act, on, e>(acts: List<act>, whom: Text, holds: fn(who, on) -> Bool / {e}): Rule<who, act, on, {e}> { Rule { acts, words: whom, holds, gives: true } }
+
+/// Refuses these actions whenever `holds`, whatever else allows them. `why` is what people are
+/// told, such as "The invoice is already sent".
+pub fn never<who, act, on, e>(acts: List<act>, why: Text, holds: fn(who, on) -> Bool / {e}): Rule<who, act, on, {e}> { Rule { acts, words: why, holds, gives: false } }
+
+/// All the rules about one kind of thing. What no rule allows is refused.
+pub opaque type Rules<who, act, on, e> = { see: act, all: List<Rule<who, act, on, {e}>> } for rules, decide, find
+
+/// The rules, and the action that means seeing the thing at all. Someone who may not even do that
+/// is told that there is no such thing.
+pub fn rules<who, act, on, e>(see: act, all: List<Rule<who, act, on, {e}>>): Rules<who, act, on, {e}> { Rules { see, all } }
+
+/// What the rules say, with the words of the rule that decided.
+pub type Decision = Allowed(Text) | Refused(Text)
+
+/// Whether someone may do something with a thing, and why.
+pub fn decide<who, act: Eq, on, e>(r: Rules<who, act, on, {e}>, who: who, act: act, on: on): Decision / {e} {
+  let about = List.filter(r.all, fn(x) => List.contains(x.acts, act));
+  match std.List.find(about, fn(x) => !x.gives && (x.holds)(who, on)) {
+    Some(x) => Refused(x.words),
+    None => match std.List.find(about, fn(x) => x.gives && (x.holds)(who, on)) {
+      Some(x) => Allowed(x.words),
+      None => Refused(internal.only(std.List.filterMap(about, fn(x) => if x.gives { Some(x.words) } else { None }))),
+    },
+  }
+}
+
+fn internal.only(whom: List<Text>): Text { if whom == [] { "Nobody can do that" } else { "Only ${Text.join(whom, " or ")} can do that" } }
+
+/// Whether someone may do something with a thing: for a page, to show the button or not.
+pub fn can<who, act: Eq, on, e>(r: Rules<who, act, on, {e}>, who: who, act: act, on: on): Bool / {e} {
+  match decide(r, who, act, on) { Allowed(_) => true, Refused(_) => false }
+}
+
+/// The thing, if there is one and this person may do that with it: for a route, before it does
+/// anything. The answer is a 404 when they may not see it, so nobody learns what exists, and a
+/// 403 with the reason when they may only not do this.
+///
+/// ```text
+/// let doc = access.find(rules(), me, Edit, Table.get(docs, path.value.id))?;
+/// ```
+pub fn find<who, act: Eq, on, e>(r: Rules<who, act, on, {e}>, who: who, act: act, on: Option<on>): Result<on, HttpError> / {e} {
+  match on {
+    None => Err(HttpError.notFound("Not found")),
+    Some(x) => match decide(r, who, act, x) {
+      Allowed(_) => Ok(x),
+      Refused(why) => Err(if can(r, who, r.see, x) { HttpError.forbidden(why) } else { HttpError.notFound("Not found") }),
+    },
+  }
+}
+
+/// Those of the things that someone may do this with.
+pub fn only<who, act: Eq, on, e>(r: Rules<who, act, on, {e}>, who: who, act: act, on: List<on>): List<on> / {e} { List.filter(on, fn(x) => can(r, who, act, x)) }
+
+/// Which of some actions someone may do with a thing: for a menu, and for tests of the rules.
+pub fn actions<who, act: Eq, on, e>(r: Rules<who, act, on, {e}>, who: who, of: List<act>, on: on): List<act> / {e} { List.filter(of, fn(a) => can(r, who, a, on)) }
+
+// ---------- tests ----------
+
+type testing.Person = { id: Text, admin: Bool }
+type testing.Act = See | Edit | Delete
+type testing.Doc = { owner: Text, public: Bool, editors: List<Text>, locked: Bool }
+
+fn testing.rules(): Rules<testing.Person, testing.Act, testing.Doc, {}> {
+  rules(See, [
+    allow([See], "everyone, once it is public", fn(_p: testing.Person, d: testing.Doc) => d.public),
+    allow([See, Edit], "its editors", fn(p: testing.Person, d: testing.Doc) => List.contains(d.editors, p.id)),
+    allow([See, Edit, Delete], "its owner", fn(p: testing.Person, d: testing.Doc) => d.owner == p.id),
+    allow([See, Delete], "an admin", fn(p: testing.Person, _d: testing.Doc) => p.admin),
+    never([Edit, Delete], "This document is locked", fn(_p: testing.Person, d: testing.Doc) => d.locked),
+  ])
+}
+
+fn testing.doc(): testing.Doc { testing.Doc { owner: "ada", public: false, editors: ["bo"], locked: false } }
+fn testing.who(id: Text): testing.Person { testing.Person { id, admin: id == "root" } }
+fn testing.may(id: Text, d: testing.Doc): List<testing.Act> { actions(testing.rules(), testing.who(id), [See, Edit, Delete], d) }
+
+test whoMayDoWhat {
+  let d = testing.doc();
+  testing.may("ada", d) == [See, Edit, Delete] && testing.may("bo", d) == [See, Edit] && testing.may("root", d) == [See, Delete] && testing.may("cy", d) == []
+    && testing.may("cy", testing.Doc { public: true, ..d }) == [See] && testing.may("ada", testing.Doc { locked: true, ..d }) == [See]
+}
+
+test theReasonIsTold {
+  let d = testing.doc();
+  decide(testing.rules(), testing.who("bo"), Delete, d) == Refused("Only its owner or an admin can do that")
+    && decide(testing.rules(), testing.who("bo"), Edit, testing.Doc { locked: true, ..d }) == Refused("This document is locked")
+    && decide(testing.rules(), testing.who("bo"), Edit, d) == Allowed("its editors")
+}
+
+test whatSomeoneMayNotSeeIsNotThere {
+  let status = fn(id: Text, act: testing.Act, d: Option<testing.Doc>) => match find(testing.rules(), testing.who(id), act, d) { Ok(_) => 200, Err(e) => e.status };
+  let d = testing.doc();
+  status("bo", Edit, Some(d)) == 200 && status("bo", Delete, Some(d)) == 403 && status("cy", Delete, Some(d)) == 404 && status("ada", See, None) == 404
+}
+
+test onlyTheirs {
+  let docs = [testing.doc(), testing.Doc { owner: "cy", ..testing.doc() }];
+  List.map(only(testing.rules(), testing.who("cy"), Edit, docs), fn(d) => d.owner) == ["cy"]
+}
+
+// A rule may look something up, and then asking performs what it performs.
+fn testing.untilNoon(): Rules<testing.Person, testing.Act, Int, {Clock}> { rules(See, [allow([See, Edit], "anyone, before noon", fn(_p: testing.Person, noon: Int) => Clock.now() < noon)]) }
+
+test aRuleMayLookThingsUp { can(testing.untilNoon(), testing.who("ada"), Edit, 1) && !can(testing.untilNoon(), testing.who("ada"), Edit, 0) }

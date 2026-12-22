@@ -343,12 +343,22 @@ fn booking.toPay(shop: booking.Shop, id: Text, b: booking.Booking, now: std.Inst
 
 type booking.IdPath = { id: Text }
 
-/// A booking of theirs, or any booking when they are the owner.
-fn booking.theirs(shop: booking.Shop, me: accounts.User, id: Text): Result<booking.Booking, HttpError> / {Db<booking.bookings>} {
-  match Table.get(booking.bookings, id) {
-    Some(b) => if b.user == me.id || booking.isOwner(shop, Some(me)) { Ok(b) } else { Err(HttpError.notFound("There is no such booking")) },
-    None => Err(HttpError.notFound("There is no such booking")),
-  }
+type booking.Act = See | Cancel
+
+/// Who asks, and when.
+type booking.Asking = { me: accounts.User, shop: booking.Shop, now: std.Instant }
+
+fn booking.asking(shop: booking.Shop, me: accounts.User): booking.Asking / {Clock} { booking.Asking { me, shop, now: booking.now() } }
+
+/// Who may do what with a booking. The pages and the routes both ask these.
+fn booking.rules(): access.Rules<booking.Asking, booking.Act, booking.Booking, {}> {
+  let theirs = fn(w: booking.Asking, b: booking.Booking) => b.user == w.me.id;
+  access.rules(See, [
+    access.allow([See, Cancel], "the shop", fn(w: booking.Asking, _b: booking.Booking) => booking.isOwner(w.shop, Some(w.me))),
+    access.allow([See], "whoever booked", theirs),
+    access.allow([Cancel], "whoever booked, until a day before,", fn(w: booking.Asking, b: booking.Booking) => theirs(w, b) && std.Time.sub(b.start, std.Duration.days(1)) > w.now),
+    access.never([Cancel], "This booking is over already", fn(w: booking.Asking, b: booking.Booking) => !booking.keeps(b, w.now)),
+  ])
 }
 
 fn booking.stateBadge(b: booking.Booking, now: std.Instant): Html {
@@ -367,20 +377,18 @@ fn booking.mine(me: accounts.User): Response @Personal / {Db, Config, Clock} {
   booking.page(shop, Some(me), "Your bookings", <><h1>Your bookings</h1>{if List.isEmpty(rows) { ui.empty("No bookings yet", "What you book shows up here.", "") } else { ui.items(rows) }}</>)
 }
 
-fn booking.canCancel(b: booking.Booking, now: std.Instant): Bool { booking.keeps(b, now) && std.Time.sub(b.start, std.Duration.days(1)) > now }
-
 fn booking.show(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> @Personal / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
   let shop = booking.shop();
   let id = path.value.id;
-  let before = booking.theirs(shop, me, id)?;
+  let before = access.find(booking.rules(), booking.asking(shop, me), See, Table.get(booking.bookings, id))?;
   // Whoever comes back from paying may be here before Stripe has called.
   let _asked = match before.session {
     Some(session) => if before.state == Held { booking.happened(session) } else { Ok(()) },
     None => Ok(()),
   };
-  let b = booking.theirs(shop, me, id)?;
+  let b = Option.withDefault(Table.get(booking.bookings, id), before);
   let now = booking.now();
-  let cancel = if booking.canCancel(b, now) || booking.isOwner(shop, Some(me)) && booking.keeps(b, now) { <form method="post" action={"/bookings/${id}/cancel"}>{ui.button(Destructive, "Cancel this booking")}</form> } else { ui.none() };
+  let cancel = if access.can(booking.rules(), booking.asking(shop, me), Cancel, b) { <form method="post" action={"/bookings/${id}/cancel"}>{ui.button(Destructive, "Cancel this booking")}</form> } else { ui.none() };
   Ok(booking.page(shop, Some(me), b.title, ui.narrow(<>
     <h1>{b.title}</h1>
     <p>{booking.stateBadge(b, now)}</p>
@@ -392,19 +400,15 @@ fn booking.show(me: accounts.User, path: Path<booking.IdPath>): Result<Response,
 
 fn booking.drop(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
   let shop = booking.shop();
-  let b = booking.theirs(shop, me, path.value.id)?;
-  if booking.canCancel(b, booking.now()) || booking.isOwner(shop, Some(me)) {
-    booking.cancel(path.value.id);
-    Ok(Response.redirectWith(303, "/bookings/${path.value.id}"))
-  } else {
-    Err(HttpError.conflict("It is too late to cancel this booking"))
-  }
+  let _theirs = access.find(booking.rules(), booking.asking(shop, me), Cancel, Table.get(booking.bookings, path.value.id))?;
+  booking.cancel(path.value.id);
+  Ok(Response.redirectWith(303, "/bookings/${path.value.id}"))
 }
 
 /// A booking as a calendar file (RFC 5545).
 fn booking.calendar(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> / {Db<booking.bookings>, Config, Clock} {
   let shop = booking.shop();
-  let b = booking.theirs(shop, me, path.value.id)?;
+  let b = access.find(booking.rules(), booking.asking(shop, me), See, Table.get(booking.bookings, path.value.id))?;
   let host = std.List.last(Text.split(shop.origin, "/"));
   let text = booking.ics("${path.value.id}@${Option.withDefault(host, "shop")}", b.title, shop.name, "${shop.origin}/bookings/${path.value.id}", b.start, b.end, booking.now());
   Ok(Response.ok(text) |> Response.withHeader("content-type", "text/calendar; charset=utf-8") |> Response.withHeader("content-disposition", "attachment; filename=booking.ics"))
@@ -674,6 +678,18 @@ test bookSeeAndCancel {
   Response.status(made) == 303 && Text.contains(Response.body(seen), "Haircut") && Text.contains(Response.body(seen), "Cancel this booking")
     && Response.status(as_("bo@example.com", "POST", link)) == 409 && Response.status(as_("bo@example.com", "GET", mine)) == 404
     && Response.status(as_("ada@example.com", "POST", mine ++ "/cancel")) == 303 && Response.status(as_("bo@example.com", "POST", link)) == 303
+}
+
+test whoMayCancel {
+  let who = fn(id: Text, email: Text) => accounts.User { id, email, name: id, created: std.Time.fromSeconds(0) };
+  let days = fn(n: Int) => std.Time.fromSeconds(n * 86400);
+  let b = booking.Booking { user: "ada", title: "Haircut", price: 0, start: days(3), end: std.Time.add(days(3), std.Duration.minutes(30)), state: Booked, until: days(0), session: None, payment: None };
+  let may = fn(me: accounts.User, day: Int, b: booking.Booking) => access.actions(booking.rules(), booking.Asking { me, shop: booking.shop(), now: days(day) }, [See, Cancel], b);
+  let ada = who("ada", "ada@example.com");
+  let bo = who("bo", "bo@example.com");
+  let owner = who("own", "owner@example.com");
+  may(ada, 1, b) == [See, Cancel] && may(ada, 2, b) == [See] && may(owner, 2, b) == [See, Cancel] && may(bo, 1, b) == []
+    && may(owner, 1, booking.Booking { state: Cancelled, ..b }) == [See]
 }
 
 test onlyTheOwnerSeesTheShop {
