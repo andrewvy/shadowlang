@@ -22,7 +22,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
 use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames};
-use shadow_core::ast::{Def, Expr, ExprKind, Label, Param, TermDef, Type, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{
@@ -279,7 +279,7 @@ fn ref_to(h: &str) -> Expr {
 /// A guard or a handler as it runs in one route, behind a guard that passes on a `ctx`: with the
 /// effect parameters that this settles filled in, and which those are. `fn signIn<e>(s: Setup<{e}>,
 /// req: Request): Response / {e}` behind a guard that gives a `Setup<{Net<api>}>` performs `Net<api>`.
-fn after_guard(mut t: TermDef, ctx: &Option<Type>) -> (TermDef, BTreeSet<usize>) {
+fn after_guard(mut t: Arc<TermDef>, ctx: &Option<Type>) -> (Arc<TermDef>, BTreeSet<usize>) {
     let mut found = BTreeMap::new();
     if let (Some(ctx), Type::Fn { params, .. }) = (ctx, &t.sig)
         && let Some(first) = params.first()
@@ -299,7 +299,8 @@ fn after_guard(mut t: TermDef, ctx: &Option<Type>) -> (TermDef, BTreeSet<usize>)
             .collect();
         // Where the guard's value is of another type, that is said of the types as written.
         if subst_params(first, &args) == *ctx {
-            t.sig = subst_params(&t.sig, &args);
+            let sig = subst_params(&t.sig, &args);
+            Arc::make_mut(&mut t).sig = sig;
         } else {
             found.clear();
         }
@@ -346,14 +347,8 @@ fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[Answer],
     }
     let call = Expr::new(ExprKind::Call { f: Box::new(serve), args, using: None, pipe: false });
     let body = Expr::new(ExprKind::Lam { params: vec![Param { n: "req".into(), t: Type::Request, inferred: false }], body: Box::new(call) });
-    Def::Fn(TermDef {
-        sig: Type::Fn { params: vec![Type::Request], ret: Box::new(Type::Response), eff },
-        body,
-        tparams: None,
-        impl_: None,
-        labels: None,
-        spans: None,
-    })
+    let sig = Type::Fn { params: vec![Type::Request], ret: Box::new(Type::Response), eff };
+    Def::Fn(Arc::new(TermDef { sig, body, tparams: None, impl_: None, labels: None, spans: None }))
 }
 
 /// A builtin with these dictionaries (`None` without any).
@@ -388,14 +383,8 @@ fn respond_def(handler: &str, t: &TermDef, resp: &[Answer]) -> Option<Def> {
         Expr::new(ExprKind::Call { f: Box::new(builtin_with(shadow_runtime::router::RESPOND, resp)), args: vec![call, roles(resp)], using: None, pipe: false });
     let ps = params.iter().zip(names).map(|(t, n)| Param { n, t: t.clone(), inferred: false }).collect();
     let body = Expr::new(ExprKind::Lam { params: ps, body: Box::new(answer) });
-    Some(Def::Fn(TermDef {
-        sig: Type::Fn { params: params.clone(), ret: Box::new(Type::Response), eff: eff.clone() },
-        body,
-        tparams: None,
-        impl_: None,
-        labels: None,
-        spans: None,
-    }))
+    let sig = Type::Fn { params: params.clone(), ret: Box::new(Type::Response), eff: eff.clone() };
+    Some(Def::Fn(Arc::new(TermDef { sig, body, tparams: None, impl_: None, labels: None, spans: None })))
 }
 
 /// What a definition made for a route (`chain_def`, `respond_def`) serves.
@@ -545,7 +534,7 @@ async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> R
 }
 
 /// Libraries whose exported code is reachable from these entry points, by alias.
-pub async fn served_libraries(cb: &mut Codebase, ns_hash: Option<&str>, entries: &Entries) -> Result<IndexMap<String, shadow_core::ast::LibDef>> {
+pub async fn served_libraries(cb: &mut Codebase, ns_hash: Option<&str>, entries: &Entries) -> Result<IndexMap<String, Arc<LibDef>>> {
     let mut out = IndexMap::new();
     let Some(ns_hash) = ns_hash else { return Ok(out) };
     if entries.is_empty() {

@@ -79,7 +79,7 @@ pub async fn tables_in(cb: &mut Codebase, entries: &[String]) -> Result<BTreeMap
         let Def::Table(t) = &*d else { continue };
         let list = out.entry(t.name.clone()).or_default();
         if !list.iter().any(|(x, _)| *x == h) {
-            list.push((h.clone(), Arc::new(t.clone())));
+            list.push((h.clone(), t.clone()));
         }
     }
     Ok(out)

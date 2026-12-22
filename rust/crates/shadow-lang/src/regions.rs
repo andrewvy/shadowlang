@@ -91,7 +91,7 @@ fn named(eff: &[String]) -> Vec<String> {
 
 /// The edge of a definition, if it has one. `sig_of` gives the signature of a definition its body
 /// names (a ref, bref or cref), and `type_def` a type by its hash.
-pub fn edge(d: &TermDef, sig_of: &mut dyn FnMut(&Expr) -> Option<Type>, type_def: &mut dyn FnMut(&str) -> Option<TypeDef>) -> Option<Edge> {
+pub fn edge(d: &TermDef, sig_of: &mut dyn FnMut(&Expr) -> Option<Type>, type_def: &mut dyn FnMut(&str) -> Option<Arc<TypeDef>>) -> Option<Edge> {
     if !d.tparams.iter().flatten().any(|p| p.eff) {
         return None;
     }
@@ -168,7 +168,7 @@ fn given_sets(t: &Type, way: Way, out: &mut Vec<Vec<String>>) {
 
 /// The local effects that a definition may handle.
 struct Handled<'a> {
-    type_def: &'a mut dyn FnMut(&str) -> Option<TypeDef>,
+    type_def: &'a mut dyn FnMut(&str) -> Option<Arc<TypeDef>>,
     effects: BTreeSet<String>,
     /// Whether all it uses could be read.
     all_known: bool,
@@ -236,12 +236,12 @@ pub enum Unreachable {
 }
 
 /// The first such place in the signature of a definition with an edge.
-pub fn unreachable(sig: &Type, type_def: &dyn Fn(&str) -> Option<TypeDef>) -> Option<Unreachable> {
+pub fn unreachable(sig: &Type, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>) -> Option<Unreachable> {
     let mut seen = Vec::new();
     unreachable_in(sig, type_def, &mut seen)
 }
 
-fn unreachable_in(t: &Type, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &mut Vec<Type>) -> Option<Unreachable> {
+fn unreachable_in(t: &Type, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>, seen: &mut Vec<Type>) -> Option<Unreachable> {
     match t {
         Type::List { a } | Type::Option { a } => unreachable_in(a, type_def, seen),
         Type::Fn { params, ret, eff } => {

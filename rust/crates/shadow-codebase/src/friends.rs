@@ -83,7 +83,7 @@ fn without<'a>(a: &'a [String], b: &'a [String]) -> impl Iterator<Item = &'a Str
 }
 
 /// The opaque types that `libs` own, by hash, each with the library's name.
-pub(crate) fn sealed_by<'a>(libs: impl Iterator<Item = &'a LibDef>) -> HashMap<String, String> {
+pub(crate) fn sealed_by<'a>(libs: impl Iterator<Item = &'a Arc<LibDef>>) -> HashMap<String, String> {
     libs.flat_map(|l| l.sealed.iter().flatten()).map(|(h, owner)| (h.clone(), owner.clone())).collect()
 }
 

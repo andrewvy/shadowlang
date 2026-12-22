@@ -7,6 +7,7 @@ use crate::core::builtin_typedef;
 use crate::typecheck::tick;
 use shadow_core::ast::{Type, TypeDef};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Where a value is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +59,11 @@ pub fn why_not_sent(bad: &str) -> (&'static str, &'static str) {
 
 /// What `t`, or a type it is made of, holds that can't be kept there, in words. None if there is
 /// nothing: a type parameter is not looked at, since only its caller knows what it stands for.
-pub fn unkept(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<TypeDef>) -> Option<String> {
+pub fn unkept(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>) -> Option<String> {
     unkept_in(t, kept, type_def, &mut HashSet::new())
 }
 
-fn unkept_in(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<TypeDef>, seen: &mut HashSet<String>) -> Option<String> {
+fn unkept_in(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<Arc<TypeDef>>, seen: &mut HashSet<String>) -> Option<String> {
     match t {
         Type::Fn { .. } => Some("a function".into()),
         Type::Request => Some("a request".into()),

@@ -32,7 +32,7 @@ use crate::driver::{ColumnSpec, Kind, SqlValue};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use shadow_core::ast::{Def, Type, TypeDef};
+use shadow_core::ast::{Type, TypeDef};
 use shadow_core::nested;
 use shadow_lang::column::{ColumnType, StandIn, StdType, stand_in};
 use shadow_runtime::cells::{self, Cell};
@@ -209,11 +209,11 @@ impl TypeEnv {
                     if self.loaded.read().unwrap().contains_key(&h) {
                         continue;
                     }
-                    let d: Arc<TypeDef> = match shadow_lang::core::builtin_typedef(&h) {
-                        Some(d) => Arc::new(d.clone()),
-                        None => match &*self.defs.get(&h)? {
-                            Def::Type(d) => Arc::new(d.clone()),
-                            _ => return Err(err(format!("a table row refers to {h}, which is not a type"))),
+                    let d = match shadow_lang::core::builtin_typedef(&h) {
+                        Some(d) => d.clone(),
+                        None => match self.defs.get(&h)?.as_type() {
+                            Some(d) => d.clone(),
+                            None => return Err(err(format!("a table row refers to {h}, which is not a type"))),
                         },
                     };
                     for (_, ft) in d.record.iter().flatten() {

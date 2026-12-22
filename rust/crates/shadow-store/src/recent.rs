@@ -1,0 +1,119 @@
+//! What was used last, up to a limit: for the memories that a long-lived server keeps.
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
+
+/// Values by key, each with a weight. The ones used last stay, `max` in all and never less than
+/// half of that; what is put in or asked for again counts as used.
+///
+/// They are in two halves. What is used goes into the younger one. Once that is full it is the
+/// older one, and what was left in there, unused since, goes. So a use costs a look or two in a
+/// map, however much there is.
+pub struct Recent<K, V> {
+    young: HashMap<K, (V, usize)>,
+    old: HashMap<K, (V, usize)>,
+    /// What the younger half weighs.
+    weight: usize,
+    half: usize,
+}
+
+impl<K: Hash + Eq, V> Recent<K, V> {
+    pub fn new(max: usize) -> Recent<K, V> {
+        Recent { young: HashMap::new(), old: HashMap::new(), weight: 0, half: max / 2 }
+    }
+
+    pub fn get<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        if !self.young.contains_key(k) {
+            let (k, (v, weight)) = self.old.remove_entry(k)?;
+            self.put(k, v, weight);
+        }
+        self.young.get(k).map(|(v, _)| v)
+    }
+
+    /// Keep `v`, in place of what `k` had. One that weighs more than half of the limit would push
+    /// everything else out: it is not kept.
+    pub fn put(&mut self, k: K, v: V, weight: usize) {
+        self.remove(&k);
+        if weight > self.half {
+            return;
+        }
+        if self.weight + weight > self.half {
+            self.old = std::mem::take(&mut self.young);
+            self.weight = 0;
+        }
+        self.weight += weight;
+        self.young.insert(k, (v, weight));
+    }
+
+    pub fn remove<Q: Hash + Eq + ?Sized>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        if let Some((v, weight)) = self.young.remove(k) {
+            self.weight -= weight;
+            return Some(v);
+        }
+        self.old.remove(k).map(|(v, _)| v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(r: &Recent<u32, u32>) -> Vec<u32> {
+        let mut ks: Vec<u32> = r.young.keys().chain(r.old.keys()).copied().collect();
+        ks.sort_unstable();
+        ks
+    }
+
+    fn got(r: &mut Recent<u32, u32>, k: u32) -> Option<u32> {
+        r.get(&k).copied()
+    }
+
+    #[test]
+    fn what_was_used_last_stays_and_never_more_than_the_limit() {
+        let mut r = Recent::new(8);
+        for k in 0..100 {
+            r.put(k, k, 1);
+            assert_eq!(got(&mut r, 0), Some(0), "used all along");
+            let ks = kept(&r);
+            assert!(ks.len() <= 8 && ks.len() > (k as usize).min(3), "{ks:?}");
+            assert!((k.saturating_sub(2)..=k).all(|k| ks.contains(&k)), "{ks:?}");
+        }
+        assert_eq!(got(&mut r, 50), None);
+    }
+
+    #[test]
+    fn a_value_has_the_weight_it_came_with() {
+        let mut r = Recent::new(10);
+        r.put(1, 1, 3);
+        r.put(1, 2, 5);
+        assert_eq!((got(&mut r, 1), r.weight), (Some(2), 5), "in place of the first");
+        r.put(2, 2, 6);
+        assert_eq!((got(&mut r, 2), got(&mut r, 1)), (None, Some(2)), "too heavy to be kept, and it pushed nothing out");
+        r.put(3, 3, 1);
+        assert_eq!((r.weight, kept(&r)), (1, vec![1, 3]));
+        assert_eq!((r.remove(&3), r.remove(&3), r.weight), (Some(3), None, 0));
+        assert_eq!(got(&mut r, 1), Some(2));
+        assert_eq!((r.weight, r.old.len()), (5, 0), "used again, so in the younger half");
+    }
+
+    /// What was there under a key goes even where the new value is not kept: it is out of date.
+    #[test]
+    fn an_old_value_never_outlives_a_new_one() {
+        let mut r = Recent::new(10);
+        r.put(1, 1, 1);
+        r.put(1, 2, 9);
+        assert_eq!(got(&mut r, 1), None);
+        r.put(1, 1, 5);
+        r.put(2, 2, 5);
+        assert!(r.old.contains_key(&1));
+        r.put(1, 3, 9);
+        assert_eq!((got(&mut r, 1), got(&mut r, 2)), (None, Some(2)));
+    }
+}

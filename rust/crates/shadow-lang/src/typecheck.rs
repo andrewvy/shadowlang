@@ -34,7 +34,7 @@ pub type TResult<T> = Result<T, Box<ShadowError>>;
 pub trait TypeEnv {
     /// Signature of a ref / bref / cref expression.
     fn term_sig(&self, e: &Expr) -> TResult<Type>;
-    fn type_def(&self, h: &str) -> Option<TypeDef>;
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>>;
     /// Display name for a type hash, for error messages.
     fn type_name(&self, h: &str) -> String;
     /// Whether the type comes with a library.
@@ -1972,7 +1972,7 @@ impl<'e> Checker<'e> {
     }
 
     /// Fresh type arguments for a generic user type, and its declaration.
-    fn inst_type(&mut self, h: &str) -> CR<(TypeDef, Vec<Type>)> {
+    fn inst_type(&mut self, h: &str) -> CR<(Arc<TypeDef>, Vec<Type>)> {
         let td = self.type_def(h)?;
         let args = effect_params(&td).into_iter().map(|effects| if effects { Type::of_effects(vec![self.fresh_eff()]) } else { self.fresh() }).collect();
         Ok((td, args))
@@ -1993,7 +1993,7 @@ impl<'e> Checker<'e> {
         subst_params(&unself(t, h), args)
     }
 
-    fn type_def(&self, h: &str) -> CR<TypeDef> {
+    fn type_def(&self, h: &str) -> CR<Arc<TypeDef>> {
         if let Some(t) = builtin_typedef(h) {
             return Ok(t.clone());
         }
@@ -2724,7 +2724,7 @@ impl<'e> Checker<'e> {
                 Ok(Type::Named { h: "Asset".into(), args: Some(vec![Type::Named { h: a.kind, args: None }]) })
             }
             ExprKind::Signal { h } => {
-                let Some(t) = self.type_def(h)?.signal else {
+                let Some(t) = self.type_def(h)?.signal.clone() else {
                     return Err(self.fail("S0405", format!("{} is not a signal", tick(&self.env.type_name(h))), DiagParts::default(), &[]));
                 };
                 // Its declaration was checked, but not what has become of the types it names.
@@ -3316,7 +3316,7 @@ impl<'e> Checker<'e> {
         }
     }
 
-    fn trait_def(&self, key: &str) -> CR<TypeDef> {
+    fn trait_def(&self, key: &str) -> CR<Arc<TypeDef>> {
         self.type_def(key)
     }
 
@@ -3648,7 +3648,7 @@ impl<'e> Checker<'e> {
             ExprKind::Try { e: x } => ExprKind::Try { e: Box::new(el(x, self)?) },
             ExprKind::Handle { eff, args, state, body, ops, ret } => {
                 let state = match state {
-                    Some(s) => Some(HandleState { n: s.n.clone(), init: Box::new(el(&s.init, self)?), t: s.t.clone() }),
+                    Some(s) => Some(Box::new(HandleState { n: s.n.clone(), init: Box::new(el(&s.init, self)?), t: s.t.clone() })),
                     None => None,
                 };
                 let body = Box::new(el(body, self)?);
@@ -3783,7 +3783,7 @@ impl<'e> Checker<'e> {
             _ => return Ok(None),
         };
         let mut sub: HashMap<u32, Type> = HashMap::new();
-        let gives = gives_itself(&self.trait_def(trait_)?);
+        let gives = self.trait_def(trait_).map(|d| gives_itself(&d))?;
         match self.match_head(&head, t, gives, &mut sub) {
             Fit::Yes => {}
             Fit::No => return Ok(None),
@@ -4240,7 +4240,7 @@ impl<'e> Checker<'e> {
     }
 
     fn column_type(&self, t: &Type) -> CR<Option<ColumnType>> {
-        ColumnType::of(t, &mut |h| self.type_def(h).map(|d| Some(Arc::new(d))))
+        ColumnType::of(t, &mut |h| self.type_def(h).map(Some))
     }
 
     /// `impl Column<Email> {}` is for an opaque type around one value that a column can hold, and
@@ -4623,7 +4623,7 @@ impl<'e> Checker<'e> {
             Type::Option { .. } => Some(vec![("Some".into(), 1), ("None".into(), 0)]),
             Type::Bool => Some(vec![("true".into(), 0), ("false".into(), 0)]),
             // A record has no constructors: it takes a `_` arm, as a number does.
-            Type::Named { h, .. } => self.type_def(h)?.variants.map(|vs| vs.into_iter().map(|(n, a)| (n, a.len())).collect()),
+            Type::Named { h, .. } => self.type_def(h)?.variants.as_ref().map(|vs| vs.iter().map(|(n, a)| (n.clone(), a.len())).collect()),
             _ => None,
         };
         // A constructor counts as covered if some arm matches it with only irrefutable sub-patterns.

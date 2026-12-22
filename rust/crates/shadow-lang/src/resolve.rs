@@ -41,7 +41,7 @@ pub trait NameCtx {
         None
     }
     /// The declaration of a type (or trait) hash in scope.
-    fn type_def(&self, _h: &str) -> Option<TypeDef> {
+    fn type_def(&self, _h: &str) -> Option<Arc<TypeDef>> {
         None
     }
     /// The table with this name, as the name it was made with (which is how effects name it).
@@ -233,7 +233,7 @@ pub fn type_named(ctx: &dyn NameCtx, name: &str) -> Option<String> {
 }
 
 /// A trait's declaration by key: a user trait's hash or a builtin name.
-fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<TypeDef> {
+fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<Arc<TypeDef>> {
     match builtin_typedef(key) {
         Some(td) => Some(td.clone()),
         None => ctx.type_def(key),
@@ -282,7 +282,7 @@ fn trait_key(ctx: &dyn NameCtx, name: &str, pos: Pos) -> RResult<String> {
 }
 
 /// A local effect's declaration by key: a user effect's hash or a builtin name (Fail).
-pub fn effect_def_of(ctx: &dyn NameCtx, h: &str) -> Option<TypeDef> {
+pub fn effect_def_of(ctx: &dyn NameCtx, h: &str) -> Option<Arc<TypeDef>> {
     let td = match builtin_typedef(h) {
         Some(t) => Some(t.clone()),
         None => ctx.type_def(h),
@@ -542,7 +542,7 @@ pub(crate) const ONE_TYPE_EACH: &str = "an effect set names each effect once, so
 
 /// Type arguments for a local effect, checked against its arity.
 fn effect_args(ctx: &dyn NameCtx, h: &str, name: &str, args: &[SType], params: &[String], pos: Pos, optional: bool) -> RResult<Option<Vec<Type>>> {
-    let n = effect_def_of(ctx, h).and_then(|t| t.params).map_or(0, |p| p.len());
+    let n = effect_def_of(ctx, h).map_or(0, |t| t.params.as_ref().map_or(0, Vec::len));
     if optional && args.is_empty() {
         return Ok(None);
     }
@@ -1483,7 +1483,7 @@ impl<'a> Resolver<'a> {
         scope.iter().rev().position(|s| s == name).map(|i| i as u32)
     }
 
-    fn type_def(&self, h: &str) -> Option<TypeDef> {
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
         match builtin_typedef(h) {
             Some(t) => Some(t.clone()),
             None => self.ctx.type_def(h),
@@ -1494,7 +1494,7 @@ impl<'a> Resolver<'a> {
         if ty == "Option" {
             return usize::from(ctor == "Some");
         }
-        self.type_def(ty).and_then(|td| td.variants.and_then(|v| v.into_iter().find(|(n, _)| n == ctor).map(|(_, ts)| ts.len()))).unwrap_or(0)
+        self.type_def(ty).and_then(|td| td.variants.iter().flatten().find(|(n, _)| n == ctor).map(|(_, ts)| ts.len())).unwrap_or(0)
     }
 
     fn ctor_of(&self, name: &str, pos: Pos) -> RResult<(String, String)> {
@@ -1576,30 +1576,32 @@ impl<'a> Resolver<'a> {
                 let prefix = parts[..n - 1].join(".");
                 let m = &parts[n - 1];
                 if let Some(tk) = trait_key_of(self.ctx, &prefix) {
-                    let rec = trait_def_of(self.ctx, &tk).expect("trait").record.unwrap_or_default();
-                    if !rec.iter().any(|(x, _)| x == m) {
+                    let def = trait_def_of(self.ctx, &tk).expect("trait");
+                    let methods = || def.record.iter().flatten().map(|(x, _)| x);
+                    if !methods().any(|x| x == m) {
                         return Err(rerr(
                             format!("trait `{prefix}` has no method `{m}`"),
                             pos,
                             DiagParts { span: whole, ..Default::default() }
                                 .id("S0201")
                                 .label("not a method of the trait")
-                                .note(format!("its methods are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                                .note(format!("its methods are {}", tick_list(methods()))),
                         ));
                     }
                     return found(ExprKind::Method { trait_: tk, m: m.clone(), d: None });
                 }
                 // `Fail.fail`: an operation of a local effect.
                 if let Some(ek) = effect_key_of(self.ctx, &prefix) {
-                    let rec = effect_def_of(self.ctx, &ek).expect("effect").record.unwrap_or_default();
-                    if !rec.iter().any(|(x, _)| x == m) {
+                    let def = effect_def_of(self.ctx, &ek).expect("effect");
+                    let ops = || def.record.iter().flatten().map(|(x, _)| x);
+                    if !ops().any(|x| x == m) {
                         return Err(rerr(
                             format!("effect `{prefix}` has no operation `{m}`"),
                             pos,
                             DiagParts { span: whole, ..Default::default() }
                                 .id("S0201")
                                 .label("not an operation of the effect")
-                                .note(format!("its operations are {}", tick_list(rec.iter().map(|(x, _)| x)))),
+                                .note(format!("its operations are {}", tick_list(ops()))),
                         ));
                     }
                     return found(ExprKind::Op { eff: ek, op: m.clone() });
@@ -2088,7 +2090,7 @@ impl<'a> Resolver<'a> {
                     }
                     None => None,
                 };
-                Some(HandleState { n: s.name.clone(), init: Box::new(init), t })
+                Some(Box::new(HandleState { n: s.name.clone(), init: Box::new(init), t }))
             }
             None => None,
         };

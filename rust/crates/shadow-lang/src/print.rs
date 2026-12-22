@@ -778,7 +778,7 @@ fn each_name(e: Expr, f: &mut dyn FnMut(Met)) -> Expr {
             ExprKind::Match { scrut, cases: cases.into_iter().map(&mut case).collect(), let_else }
         }
         ExprKind::Handle { eff, args, state, body, ops, ret } => {
-            let mut state = state.map(|s| HandleState { init: Box::new(each_name(*s.init, f)), ..s });
+            let mut state = state.map(|s| Box::new(HandleState { init: Box::new(each_name(*s.init, f)), ..*s }));
             let body = Box::new(each_name(*body, f));
             state.iter_mut().for_each(|s| f(Met::Local(&mut s.n)));
             let mut clause = |mut c: HandleClause| {

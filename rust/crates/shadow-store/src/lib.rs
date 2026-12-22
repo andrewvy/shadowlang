@@ -14,6 +14,7 @@ pub mod nsdelta;
 pub mod pack;
 pub mod packed;
 pub mod packhost;
+pub mod recent;
 pub mod sigv4;
 
 use async_trait::async_trait;

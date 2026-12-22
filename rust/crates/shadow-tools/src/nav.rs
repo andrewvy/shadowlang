@@ -9,7 +9,7 @@
 use crate::collate::locale_cmp;
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, Naming, NsMap};
-use shadow_core::ast::{Def, ExprKind, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, ExprKind, Type, TypeDef};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
@@ -428,7 +428,7 @@ impl<'a> Navigator<'a> {
     /// Who performs an effect: a built-in one, or one that the code or a library declares, by its
     /// name or the last part of it. Each with what it calls for that.
     pub fn find_by_effect(cb: &Codebase, ns: &NsMap, effect: &str) -> Result<Vec<Hit>> {
-        let declared = ns.iter().filter(|(_, h)| matches!(cb.try_def(h).as_deref(), Some(Def::Type(TypeDef { effect: true, .. }))));
+        let declared = ns.iter().filter(|(_, h)| cb.try_def(h).is_some_and(|d| d.as_type().is_some_and(|t| t.effect)));
         let mut declared: Vec<(&str, &str)> = declared.map(|(n, h)| (n.as_str(), h.as_str())).collect();
         declared.sort_by_key(|(n, _)| (n.split('.').count(), *n));
         let same = |n: &str| n.to_lowercase() == effect.to_lowercase();
@@ -470,7 +470,7 @@ impl<'a> Navigator<'a> {
             let mut via: Vec<String> = cb
                 .refers(&naming, name, hash)
                 .into_iter()
-                .filter(|(h, _)| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(TermDef { sig: Type::Fn { eff: e, .. }, .. })) if has(e)))
+                .filter(|(h, _)| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(t)) if matches!(&t.sig, Type::Fn { eff: e, .. } if has(e))))
                 .flat_map(|(h, names)| names.into_iter().map(move |n| n.map_or_else(|| short_hash(&h), str::to_string)))
                 .collect();
             via.sort_by(|a, b| utf16_cmp(a, b));

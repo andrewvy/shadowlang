@@ -78,7 +78,7 @@ struct Change {
 
 /// A table of the program, and how the database holds it.
 struct Table {
-    def: TableDef,
+    def: Arc<TableDef>,
     found: Found,
 }
 
