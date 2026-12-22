@@ -1084,8 +1084,9 @@ impl ProjectService {
         }
         if op == "finish" {
             let Some(id) = b.get("request").and_then(Value::as_str) else { return Err(err("usage", "finish needs a request")) };
+            let kind = envs.pending(env, id).await?.map(|r| r.kind);
             let rec = envs.finish(env, id, &signer, Some(&who)).await?;
-            return Ok(json_res(200, &json!({ "record": rec.to_value() })));
+            return Ok(json_res(200, &json!({ "record": rec.to_value(), "kind": kind })));
         }
         if op == "rollback" || op == "rollback-to" {
             let to = b.get("to").and_then(Value::as_str);

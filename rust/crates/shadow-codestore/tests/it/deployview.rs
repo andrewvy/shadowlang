@@ -959,7 +959,7 @@ test helloGreets { true }"#;
     assert_eq!(early["error"]["code"], json!("pending"), "{early}");
     approve(&svc, &dir, &mut pk, &id).await;
     let (status, done) = api(&svc.url, &ada, "POST", "/v1/envs/prod/finish", Some(finish)).await;
-    assert_eq!(status, 200, "{done}");
+    assert_eq!((status, &done["kind"]), (200, &json!("promote")), "{done}");
     let prod = get("/v1/deploy/envs").await["envs"].as_array().unwrap().iter().find(|e| e["env"] == json!("prod")).unwrap().clone();
     assert_eq!((&prod["ns"], &prod["grants"]), (&json!(ns3), &json!(["Log", "Clock"])), "{prod}");
     svc.close().await;
