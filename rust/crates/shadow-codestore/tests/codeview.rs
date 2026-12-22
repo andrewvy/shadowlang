@@ -135,6 +135,8 @@ async fn names_and_definitions() {
     let marks: Vec<(&str, &str)> =
         m["code"].as_array().unwrap().iter().flat_map(|l| l.as_array().unwrap()).filter_map(|p| Some((p["t"].as_str()?, p["c"].as_str()?))).collect();
     assert_eq!(marks, vec![("fn", "k"), ("hello", "n"), ("Text", "b"), ("greeting", "n")]);
+    // And what each of them is, but for its own name.
+    assert_eq!(m["about"], serde_json::json!([{ "name": "greeting", "says": "fn greeting(): Text" }]));
 
     // greeting is reached through hello's route; ping has an effect and no route.
     let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
@@ -466,12 +468,23 @@ async fn names_a_part_at_a_time() {
     assert_eq!(modules(&v), [("shop.cart.tax".to_string(), 1)]);
     assert!(v["page"].to_string().contains("about to buy"), "{v}");
     assert_eq!(modules(&ok(&w, &t, "/v1/code/tree?of=shop").await), [("shop.cart".to_string(), 2), ("shop.cart.tax".into(), 1)]);
+    let all = json(r#"[{"name":"Respond","n":1},{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
+    assert_eq!((&v["beside"], v["lib"].is_null()), (&all, true));
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?of=Respond").await).0, "Respond.shop.Refusal");
     let v = ok(&w, &t, "/v1/code/tree?of=std.List&room=3&from=2").await;
     assert_eq!((v["names"].as_array().unwrap().len(), v["from"].as_u64()), (3, Some(2)));
     assert!(v["total"].as_u64().unwrap() > 9 && names_of(&v["names"]).iter().all(|n| n.starts_with("std.List.")), "{v}");
     assert!(v["names"][0]["summary"].is_string(), "{v}");
+    let beside = names_of(&v["beside"]);
+    assert!(v["lib"] == "std" && beside.contains(&"std.List") && beside.iter().all(|m| *m == "std" || m.starts_with("std.")), "{v}");
     assert_eq!(get(&w, &t, "/v1/code/tree?of=nowhere").await.0, 404);
+
+    // What the names in a definition's code are: the types it takes, the functions it calls.
+    let v = ok(&w, &t, "/v1/code/def?name=shop.cart.total&marked=1").await;
+    let says = |n: &str| v["about"].as_array().unwrap().iter().find(|a| a["name"] == n).map(|a| a["says"].as_str().unwrap().to_string());
+    assert_eq!(says("shop.Item").unwrap(), "type shop.Item = {\n  name: Text,\n  price: Int\n}\n\nSomething to buy.");
+    assert!(says("List.fold").unwrap().starts_with("List.fold(List<"), "{v}");
+    assert_eq!(says("shop.cart.total"), None);
 
     // A kind.
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=test").await).0, "anEmptyCartCostsNothing homeSaysHi");
@@ -484,10 +497,12 @@ async fn names_a_part_at_a_time() {
         (&v["of"], &v["names"]),
         (&Value::from("shop.cart"), &json(r#"[{"name":"shop.cart.isEmpty","kind":"fn"},{"name":"shop.cart.total","kind":"fn"}]"#))
     );
+    assert_eq!(v["beside"], all);
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?near=homeSaysHi").await).0, "anEmptyCartCostsNothing homeSaysHi");
     let v = ok(&w, &t, "/v1/code/tree?near=home&brief=0").await;
     assert_eq!((v["of"].is_null() && v["kind"].is_null(), list(&v).0), (true, "home orders".to_string()));
     let v = ok(&w, &t, "/v1/code/tree?near=std.List.drop&room=5&brief=0").await;
     assert_eq!((names_of(&v["names"])[2], v["names"].as_array().unwrap().len()), ("std.List.drop", 5), "{v}");
+    assert_eq!(v["lib"], "std");
     assert_eq!(get(&w, &t, "/v1/code/tree?near=gone").await.0, 404);
 }

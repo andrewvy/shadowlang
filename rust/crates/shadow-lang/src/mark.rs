@@ -45,7 +45,12 @@ pub fn is_builtin(name: &str) -> bool {
 /// of its fields: none of them stands for a definition that happens to be called the same.
 fn bound(toks: &[Tok]) -> HashSet<&str> {
     let mut out = HashSet::new();
-    let ident = |i: usize| toks.get(i).filter(|t| t.t == T::Ident).map(|t| t.v.as_str());
+    // Not a type or a variant, nor a part of a dotted name (`shop` in `fn(x: shop.Item) =>`).
+    let ident = |i: usize| {
+        let dot = |j: usize| toks.get(j).is_some_and(|t| t.is_sym("."));
+        let t = toks.get(i).filter(|t| t.t == T::Ident && t.v.starts_with(|c: char| c.is_lowercase()))?;
+        (!dot(i + 1) && (i == 0 || !dot(i - 1))).then_some(t.v.as_str())
+    };
     for (i, t) in toks.iter().enumerate() {
         if t.is_ident("let") {
             out.extend(ident(i + 1));
@@ -62,8 +67,8 @@ fn bound(toks: &[Tok]) -> HashSet<&str> {
                     depth += 1;
                 } else if toks[j].is_sym("(") {
                     depth -= 1;
-                } else if toks[j].t == T::Ident && toks[j].v.starts_with(|c: char| c.is_lowercase()) {
-                    out.insert(toks[j].v.as_str());
+                } else {
+                    out.extend(ident(j));
                 }
                 if depth <= 0 {
                     break;

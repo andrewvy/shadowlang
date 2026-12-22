@@ -6,8 +6,8 @@
 //! branch, so they read no namespace.
 //!
 //! With `marked=1` a definition comes as `code`, its lines in pieces that say what is a keyword, a
-//! text or a name with a page, for a page to colour and link. One too long for that has its
-//! `source` all the same.
+//! text or a name with a page, for a page to colour and link, and as `about` what to say of each of
+//! those names where a reader points at it. One too long for that has its `source` all the same.
 //!
 //! `names` lists every name; `tree` (codeview/tree.rs) the modules and one part of the names at a
 //! time, for a page about a project of any size.
@@ -37,7 +37,7 @@ use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::mark::{Mark, is_builtin, marked};
+use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_tools::docview;
 use shadow_tools::nav::{Navigator, Query, parse_query};
@@ -68,6 +68,9 @@ const MAX_TESTS: usize = 200;
 const MAX_REFS: usize = 2_000;
 /// The most `def`'s marked code may take, in bytes of JSON.
 const MAX_MARKED: usize = 400_000;
+/// Names in marked code that `about` says something of, and the most lines of a type it shows.
+const MAX_ABOUT: usize = 300;
+const ABOUT_LINES: usize = 16;
 /// Versions `history` returns at most (default 50).
 const MAX_HISTORY: usize = 200;
 /// Search hits.
@@ -309,8 +312,13 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
         "tree" => tree::tree(envs, &ns, &map, q, at.release.as_ref().map(|r| r.exports.as_slice())).await?,
         "def" => {
             let mut v = def(envs, tok, &ns, &need_name()?).await?;
-            if truthy(q.get("marked")) {
-                mark_code(&ns, &mut v);
+            if truthy(q.get("marked"))
+                && let Some(code) = mark_code(&ns, &v)
+                && let Some(n) = v["name"].as_str().map(str::to_string)
+            {
+                v["about"] = json!(about(envs, &ns, &map, &n, &code).await);
+                v["code"] = json!(code);
+                v.as_object_mut().map(|m| m.remove("source"));
             }
             if let Some(n) = v["name"].as_str().map(str::to_string) {
                 if let Ok(d) = docview::doc_view(envs, &ns, &map, &n).await {
@@ -700,16 +708,53 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
     }))
 }
 
-/// A definition's source as marked lines: `code` in place of `source`, unless it is too long.
-fn mark_code(ns: &NsMap, v: &mut Value) {
+/// A definition's source as marked lines, unless it is too long.
+fn mark_code(ns: &NsMap, v: &Value) -> Option<Vec<Vec<Piece>>> {
     let known = |x: &str| if ns.contains_key(x) { Some(Mark::Name) } else { is_builtin(x).then_some(Mark::Builtin) };
-    let lines = marked(v["source"].as_str().unwrap_or_default(), &known);
-    if json_size(&lines) <= MAX_MARKED
-        && let Value::Object(m) = v
-    {
-        m.remove("source");
-        m.insert("code".into(), json!(lines));
+    Some(marked(v["source"].as_str()?, &known)).filter(|lines| json_size(lines) <= MAX_MARKED)
+}
+
+/// What the names in a definition's code are, but for its own: a function's head, the source of a
+/// type or a table, and the start of its doc.
+async fn about(envs: &mut Environments, ns: &NsMap, map: &DocMap, own: &str, code: &[Vec<Piece>]) -> Vec<Value> {
+    let named = code.iter().flatten().filter(|p| matches!(p.c, Some(Mark::Name | Mark::Builtin)) && p.t != own);
+    let names: Vec<&str> = named.map(|p| p.t.as_str()).collect::<IndexSet<_>>().into_iter().take(MAX_ABOUT).collect();
+    let docs = envs.cb.docs_of(ns, map, names.iter().filter(|n| ns.contains_key(**n)).map(|n| n.to_string()).collect()).await;
+    envs.cb.preload_docs(docs).await;
+    let naming = envs.cb.naming(ns);
+    let heads: Vec<Option<String>> = names
+        .iter()
+        .map(|n| match ns.get(*n) {
+            Some(h) => envs.cb.print(&naming, n, h, &[]).map(|s| head(&s)),
+            None => shadow_lang::core::builtin(n).map(|b| format!("{n}{}", builtin_sig(&b.sig))),
+        })
+        .collect();
+    let mut out = vec![];
+    for (n, head) in names.into_iter().zip(heads) {
+        let doc = match ns.contains_key(n) {
+            true => summary_of(envs, ns, map, n).await,
+            false => docview::builtin_doc(n).map(|md| docview::show_text(&envs.cb, ns, n, md).summary()),
+        };
+        let says = [head, doc].into_iter().flatten().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        if !says.is_empty() {
+            out.push(json!({ "name": n, "says": says }));
+        }
     }
+    out
+}
+
+/// A function's source without its body, and at most the first lines of anything else's.
+fn head(source: &str) -> String {
+    let mut lines = source.lines();
+    let first = lines.next().unwrap_or_default();
+    if first.starts_with("fn ") {
+        return first.strip_suffix(" {").unwrap_or(first).to_string();
+    }
+    let mut out: Vec<&str> = std::iter::once(first).chain(lines.by_ref().take(ABOUT_LINES - 1)).collect();
+    if lines.next().is_some() {
+        out.push("…");
+    }
+    out.join("\n")
 }
 
 /// A definition's effects, each with the page it links to: a built-in effect's (`builtin`), or

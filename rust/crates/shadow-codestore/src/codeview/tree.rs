@@ -13,6 +13,9 @@
 //! - `near=<name>`: the names it stands among, its module's or its kind's, and as `inside` what is
 //!   below the name itself.
 //!
+//! An answer about a part has `beside`, the modules of the whole project with how many names each
+//! has. For a part of a pinned library those are the library's, and `lib` is its alias.
+//!
 //! `room` is how many names to send (200 when left out), `from` the first of them, and `brief=0`
 //! leaves out all but their names and kinds. `total` counts the names that were asked for.
 
@@ -38,6 +41,13 @@ struct Name<'a> {
     module: &'a str,
     /// A pinned library's, not the project's own. (The library itself is the project's.)
     pinned: bool,
+}
+
+impl<'a> Name<'a> {
+    /// The alias of the library it is in.
+    fn lib(&self) -> Option<&'a str> {
+        self.name.split('.').next().filter(|_| self.pinned)
+    }
 }
 
 /// Which names are asked for.
@@ -88,6 +98,7 @@ pub(super) async fn tree(envs: &mut Environments, ns: &NsMap, map: &DocMap, q: &
         let at = among.partition_point(|n| *n < name);
         cut.from = at.saturating_sub(cut.room / 2).min(among.len().saturating_sub(cut.room));
         let mut v = list(envs, ns, map, &names, which, cut).await;
+        beside(&mut v, &names, it.lib());
         let below = Which::Module(name);
         if names.iter().any(|n| below.has(n)) {
             v["inside"] = list(envs, ns, map, &names, below, Cut { from: 0, room: ROOM, brief: true }).await;
@@ -101,6 +112,8 @@ pub(super) async fn tree(envs: &mut Environments, ns: &NsMap, map: &DocMap, q: &
             return Err(err("missing", format!("no names in '{m}'")));
         }
         v["modules"] = json!(below);
+        let start = format!("{m}.");
+        beside(&mut v, &names, names.iter().find(|n| n.name.starts_with(&start)).and_then(Name::lib));
         if let Ok(Some(h)) = envs.cb.find_page(ns, map, m).await
             && let Ok(o) = envs.cb.get_doc(&h).await
         {
@@ -114,7 +127,9 @@ pub(super) async fn tree(envs: &mut Environments, ns: &NsMap, map: &DocMap, q: &
         if !KINDS.contains(&k) {
             return Err(err("usage", format!("kind needs one of {}", KINDS.join(", "))));
         }
-        return Ok(list(envs, ns, map, &names, Which::Kind(k), cut).await);
+        let mut v = list(envs, ns, map, &names, Which::Kind(k), cut).await;
+        beside(&mut v, &names, None);
+        return Ok(v);
     }
     let all = names.iter().filter(|n| Which::All.has(n)).count() <= cut.room;
     let mut v = list(envs, ns, map, &names, if all { Which::All } else { Which::Loose }, cut).await;
@@ -186,6 +201,15 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
     }
     v["names"] = json!(rows);
     v
+}
+
+/// The modules of the project, or of a library, for an answer about a part of it.
+fn beside(v: &mut Value, names: &[Name<'_>], lib: Option<&str>) {
+    let all: Vec<&str> = names.iter().filter(|n| n.lib() == lib && !n.module.is_empty()).map(|n| n.module).collect();
+    v["beside"] = rolled_up(&all, 0, MODULES).into_iter().map(|(m, n)| json!({ "name": m, "n": n })).collect();
+    if let Some(l) = lib {
+        v["lib"] = json!(l);
+    }
 }
 
 /// The modules below one ("" for all of the project's), with how many names each has and how its page
