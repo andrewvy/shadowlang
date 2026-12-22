@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest, LibChange};
 use shadow_core::ast::LibDef;
-use shadow_deploy::compare::{Comparison, Entry, History, Outline, Wrote, between};
+use shadow_deploy::compare::{Comparison, Entry, History, Outline, Wrote, between, json_size};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -150,6 +150,37 @@ async fn the_same_edit_in_many_places_is_said_to_be_the_same() {
     let like = |n: &str| entry(&o, n).like.clone();
     assert!(like("use.a").is_some() && like("use.a") == like("use.b") && like("use.b") == like("use.c"), "{:?}", names(&o));
     assert_eq!(like("other"), None);
+}
+
+/// A page reads so much JSON at once: code goes first, then names are only counted.
+#[tokio::test]
+async fn an_outline_leaves_out_what_does_not_fit() {
+    let mut cb = fresh().await;
+    let uses: String = (0..40).map(|i| format!("fn use.a{i}(): Int {{ one() + {i} }}\n")).collect();
+    let all = |to: usize| (0..20).map(|i| format!("fn step.b{i}(): Int {{ {i} * {to} }}\n")).collect::<String>();
+    edit(&mut cb, "main", &format!("fn one(): Int {{ 1 }}\n{uses}{}", all(1)), "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", &format!("fn one(): Int {{ 2 }}\n{}", all(2)), "More").await;
+    open(&mut cb).await;
+    let o = outline(&mut cb, None, 1000).await;
+    assert_eq!((o.names.len(), o.follows.len(), o.more_names, o.more_follows), (21, 40, 0, 0));
+    let size = json_size(&o);
+    let fit = |most: usize| {
+        let mut x = o.clone();
+        x.fit(most);
+        assert_eq!((x.names.len() + x.more_names, x.follows.len() + x.more_follows), (21, 40), "every name is there or counted");
+        assert!(json_size(&x) <= most + 100, "{} bytes, not {most}", json_size(&x));
+        assert!(names(&o).starts_with(&names(&x)) && o.follows.starts_with(&x.follows));
+        (x.names.iter().filter(|n| n.code.is_some()).count(), x.names.len(), x.follows.len())
+    };
+    // Followers get at most a tenth of it.
+    assert_eq!(fit(size * 2), (21, 21, 40));
+    let (code, whole, _) = fit(size - 1000);
+    assert!(code < 21 && whole == 21, "{code} with code of {whole}");
+    let bare = json_size(&outline(&mut cb, None, 0).await);
+    let (code, some, follows) = fit(bare / 4);
+    assert!(code < some && (2..10).contains(&some) && (5..40).contains(&follows), "{code} with code of {some}, {follows} follow");
+    assert_eq!(fit(0), (0, 0, 0));
 }
 
 #[tokio::test]
