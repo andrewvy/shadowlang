@@ -8,6 +8,7 @@ async-trait.workspace = true
 shadow-core.workspace = true
 shadow-store.workspace = true
 shadow-codebase.workspace = true
+shadow-docs.workspace = true
 shadow-deploy.workspace = true
 shadow-libs.workspace = true
 shadow-lang.workspace = true

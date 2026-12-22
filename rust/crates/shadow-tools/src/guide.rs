@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod pages;
+
 const GUIDE: &str = include_str!("../../../../docs/getting-started.md");
 
 /// What an answer stops at once it has a topic, in bytes.
@@ -93,18 +95,22 @@ fn stem(w: &str) -> &str {
         .unwrap_or(w)
 }
 
+/// The words a question asks about, without their endings. `Path<T>` asks about `Path`.
+fn asked(query: &str) -> Vec<String> {
+    const SKIP: &[&str] = &["a", "an", "and", "are", "can", "do", "does", "for", "how", "i", "in", "is", "of", "on", "or", "the", "to", "what", "with"];
+    let query = query.split('<').next().unwrap_or(query);
+    words(query).filter(|w| !SKIP.contains(&w.as_str())).map(|w| stem(&w).to_string()).collect()
+}
+
 /// The topics about `query`, best first.
 pub fn search(query: &str) -> Vec<&'static Topic> {
-    const SKIP: &[&str] = &["a", "an", "and", "are", "can", "do", "does", "for", "how", "i", "in", "is", "of", "on", "or", "the", "to", "what", "with"];
-    // `Path<T>` asks about `Path`.
+    let asked = asked(query);
     let query = query.split('<').next().unwrap_or(query);
-    let asked: Vec<String> = words(query).filter(|w| !SKIP.contains(&w.as_str())).collect();
-    let asked: Vec<&str> = asked.iter().map(|w| stem(w)).collect();
     if asked.is_empty() {
         return vec![];
     }
     let all = topics();
-    let said: Vec<Vec<(f64, f64)>> = all.iter().map(|t| asked.iter().map(|w| t.said.get(*w).copied().unwrap_or_default()).collect()).collect();
+    let said: Vec<Vec<(f64, f64)>> = all.iter().map(|t| asked.iter().map(|w| t.said.get(w).copied().unwrap_or_default()).collect()).collect();
     // A word few topics say tells more about what is asked.
     let weight: Vec<f64> = (0..asked.len()).map(|i| (all.len() as f64 / (1.0 + said.iter().filter(|s| s[i].1 > 0.0).count() as f64)).ln().max(0.1)).collect();
     // A name as code writes it, `Table.atomic` or `Path`: a title that says "path" isn't about it.

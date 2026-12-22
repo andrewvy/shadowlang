@@ -1869,14 +1869,16 @@ What the folder already holds goes along: its branches with their history, its d
 
 Type the code your terminal shows, never one from a message or a link: the code is what ties this browser to this terminal, and if a confirm page asks about a sign-in you didn't start, press Deny. The session lives in your operating system's keychain, never in the workspace, and `shadow hub logout` ends it. Over SSH or in a terminal with no browser, open the printed link on any device. An agent, CI or a server doesn't sign in: `shadow hub token create agent:helper` makes a token for this folder's project (`runtime:web1` for a server that only runs its code) and prints the lines that use it.
 
-**The Hub in a browser.** A Shadow Hub is invitation-only unless its operator opens sign-ups. Open your invite link (or paste its code on `/signup`), pick a handle and make the account with a passkey: there are no passwords. Then add a second passkey kept somewhere else, because losing your only one loses the account. After that, `/signin` takes a passkey you already use, and `/account` lists your passkeys and organizations. The pages show what the CLI does, for the projects of your organizations:
+**The Hub in a browser.** A Shadow Hub is invitation-only unless its operator opens sign-ups. Open your invite link, pick a handle and make the account with a passkey: there are no passwords. Then add a second passkey kept somewhere else, because losing your only one loses the account. The pages show what the CLI does, for the projects of your organizations:
 
-- **Your organizations** (`/<org>`): its projects, a form for a new one, and members with their roles, join dates and invite links.
-- **A project** (`/<org>/<project>`): an overview with its environments and a summary of its code. **Environments** lists each version an environment ran and who approved it, with a **Roll back to this** button. **Promotions** shows each change waiting for approval with the same evidence `shadow approve` prints, rebuilt when you open it, and an **Approve with passkey** button. **Tokens** lists the tokens agents, CI and app servers use, and revokes them. **Trust** is the signed log of who can approve.
-- **Code** (`/<org>/<project>/code`): every name by kind, and for one definition its source, versions, history, the environments that serve it, what it uses and what uses it, its tests and its routes. Add `?at=` with a branch, `env:prod` or a hash to see another state.
+- **A project** opens on its environments: one line of `main`'s changes with each environment on the change it serves, so you see what is live, what isn't yet, and how far behind an environment is. One that serves another branch has a line of its own beside it.
+- **Requests** are merges and promotions that wait for someone. A review shows each changed definition with its tests, and what the new version may do that the old one couldn't. Comment on a line, ask for changes, reject it, or approve it with your passkey.
+- **Environments** goes to any version, newer or older, and shows an environment's routes, schedules, grants and servers.
+- **Code** has every name with its source, docs, versions and tests, what it uses and what uses it. Add `?at=` to the address with a branch, `env:prod` or a hash to see another state.
+- **Settings** has the tokens that agents, CI and servers use, the people who can approve, and what needs their approval.
 - **Search** (the field at the top of every page, or the `/` key) finds while you type, in the project or library you are looking at or in everything you may see: names, words from docs, types (`: Text -> Int`), effects (`!Net`) and routes (`GET /notes`), as `shadow find` does.
 
-Most pages also print the command that does the same thing from a terminal. Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
+Versions get a two-word name picked from their hash, like `amber-fjord`, next to the short hash, so they're easier to tell apart and to say out loud.
 
 **3. Make `prod` strict.**
 
