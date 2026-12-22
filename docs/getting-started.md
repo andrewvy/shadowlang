@@ -2829,7 +2829,7 @@ Libraries that share a type must agree on it. They're compared by type hash, not
 
 Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
 
-The project keeps a few **blessed libraries** under `shadowlang/*`, published from the Hub's public registry (`export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public`): `shadowlang/css` (styles as values with hashed class names), `shadowlang/ui` (Shadow Hub's design system), `shadowlang/highlight` and `shadowlang/markdown`. Most have their source and docs in the repository's `libs/` folder; the others, such as `shadowlang/format`, are written and released in their own public projects on the Hub.
+The project keeps a few **blessed libraries** under `shadowlang/*`, such as `shadowlang/db` (typed queries over tables), `shadowlang/css` (styles as values with hashed class names) and `shadowlang/ui` (Shadow Hub's design system); [`libs/`](../libs/README.md) lists them all. If you have set no registry, `shadow lib add shadowlang/db` finds them in the project's public one, `https://shadowlang-hub.fly.dev/r/public`. If you have, name that one with `--registry`. Most have their source and docs in the repository's `libs/` folder; the others, such as `shadowlang/format`, are written and released in their own public projects on the Hub.
 
 ### Libraries and environments
 
@@ -2969,7 +2969,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
-| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
+| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`; `shadowlang/*` needs none) |
 | Agents | `shadow mcp` |
 
 Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it grants nothing), `--json`.

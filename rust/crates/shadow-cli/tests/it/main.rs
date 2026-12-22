@@ -19,6 +19,7 @@ mod env_rm;
 mod flags;
 mod guide;
 mod libs_assets;
+mod libs_home;
 #[cfg(unix)]
 mod libs_script;
 mod own_impls;

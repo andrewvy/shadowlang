@@ -14,9 +14,9 @@ use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release,
-    hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, required_bump, std_release, upgrade_library,
-    verified_before, verify_pins, verify_release,
+    AddOptions, ApiDiff, PUBLIC_REGISTRY, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library,
+    default_registry, fetch_release, hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, required_bump,
+    std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -51,7 +51,8 @@ pub const LIB_HELP: &str = r#"Libraries (shadow lib)
                                             the key that signed its releases gives the library to your
                                             passkeys; needed once, where that key is
   shadow lib search [text]                  names and summaries in the registry
-  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json"#;
+  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json
+            (shadowlang/* libraries need none: they come from the public one)"#;
 
 fn usage(msg: &str) -> Box<ShadowError> {
     let mut e = ShadowError::simple("usage", msg);
@@ -101,25 +102,48 @@ fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> 
     })
 }
 
-/// The registry from --registry, SHADOW_REGISTRY, or "registry" in the workspace config.
-pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> {
-    let w = flag
-        .map(str::to_string)
+/// The address from --registry, SHADOW_REGISTRY, or "registry" in the workspace config.
+fn registry_set(ws: &Workspace, flag: Option<&str>) -> Option<String> {
+    flag.map(str::to_string)
         .or_else(|| std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()))
-        .or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string));
-    let Some(w) = w else { return Ok(None) };
-    registry_at(&Arc::new((ws.root.clone(), ws.config.clone())), w).map(Some)
+        .or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string))
 }
 
-/// A registry by its address, for a workspace's folder and config.
-fn registry_at(here: &Arc<(PathBuf, Map<String, Value>)>, w: String) -> R<Registry> {
-    let (root, config) = &**here;
+/// The registry that was set, if one was.
+pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> {
+    registry_set(ws, flag).map(|w| registry_at(&Here::of(ws, true), w)).transpose()
+}
+
+/// A registry that nobody set: the one a pin came from, or the public one for `shadowlang/*`.
+fn known_registry(ws: &Workspace, address: &str) -> R<Registry> {
+    let set = address != PUBLIC_REGISTRY || registry_set(ws, None).is_some_and(|w| w.trim_end_matches('/') == address);
+    registry_at(&Here::of(ws, set), address.to_string())
+}
+
+/// What a registry is opened with: the workspace's folder and config, and whether
+/// SHADOW_REGISTRY_TOKEN may be for it. That one belongs to a registry that was set, so the public
+/// one doesn't get it when it is only where a `shadowlang/*` library comes from.
+struct Here {
+    root: PathBuf,
+    config: Map<String, Value>,
+    set: bool,
+}
+
+impl Here {
+    fn of(ws: &Workspace, set: bool) -> Arc<Here> {
+        Arc::new(Here { root: ws.root.clone(), config: ws.config.clone(), set })
+    }
+}
+
+/// A registry by its address.
+fn registry_at(here: &Arc<Here>, w: String) -> R<Registry> {
+    let root = &here.root;
     let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
         let vars: HashMap<String, String> = std::env::vars().collect();
         shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, publish and read private registries as you.
-        let token = registry_token(root, config, &w);
+        let token = registry_token(here, &w);
         shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
@@ -138,12 +162,12 @@ fn registry_at(here: &Arc<(PathBuf, Map<String, Value>)>, w: String) -> R<Regist
     Ok(Registry::new(store, w).opening(move |other| registry_at(&here, other.to_string()).ok()))
 }
 
-fn registry_token(root: &Path, config: &Map<String, Value>, registry: &str) -> Option<String> {
+fn registry_token(here: &Here, registry: &str) -> Option<String> {
     std::env::var("SHADOW_REGISTRY_TOKEN")
         .ok()
-        .filter(|v| !v.is_empty())
+        .filter(|v| here.set && !v.is_empty())
         .or_else(|| crate::hubaccount::hub_token_for(registry, "r"))
-        .or_else(|| project_token_for(root, config, registry))
+        .or_else(|| project_token_for(&here.root, &here.config, registry))
 }
 
 /// The token of this folder's project, for a registry of the Hub that the project is on: an agent
@@ -183,7 +207,7 @@ fn on_hub(ws: &Workspace, reg: &Registry) -> R<HubRegistry> {
         )));
     };
     let url = reg.r#where.trim_end_matches('/').to_string();
-    Ok(HubRegistry { address, name, token: registry_token(&ws.root, &ws.config, &url), url })
+    Ok(HubRegistry { address, name, token: registry_token(&Here::of(ws, true), &url), url })
 }
 
 impl HubRegistry {
@@ -307,15 +331,20 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     let registry = open_registry(ws, a.flag("registry"))?;
     let sub = a.pos.get(1).map(String::as_str);
     let arg = a.pos.get(2).map(String::as_str);
-    // Without --registry: a Hub library is looked up in its owner's registry first, and an
-    // upgrade goes back to the registry its pin came from.
+    // Without --registry: a Hub library is looked up in its owner's registry first, one of the
+    // project's own comes from the public registry if none is set, and an upgrade goes back to the
+    // registry its pin came from.
+    let mut by_default = None;
     let registry = match (sub, arg, a.flag("registry")) {
         (Some("add" | "show"), Some(name), None) if name.contains('/') => match registry {
             Some(r) => Some(r.home_of(name).await),
-            None => None,
+            None => {
+                by_default = default_registry(name);
+                by_default.map(|home| known_registry(ws, home)).transpose()?
+            }
         },
         (Some("diff" | "upgrade"), Some(alias), None) => match pin_source(&mut ws.envs.cb, branch, alias).await {
-            Some(source) => open_registry(ws, Some(&source))?,
+            Some(source) => Some(known_registry(ws, &source)?),
             None => registry,
         },
         _ => registry,
@@ -384,6 +413,9 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 short_hash(&v.hash),
                 publisher_text(&v.publisher, v.release.version(), v.human)
             )];
+            if let Some(home) = by_default {
+                lines.push(format!("  from the public registry, {home}"));
+            }
             if !v.release.summary().is_empty() {
                 lines.push(format!("  {}", v.release.summary()));
             }

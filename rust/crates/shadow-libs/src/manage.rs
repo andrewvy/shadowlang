@@ -11,6 +11,15 @@ fn version_re() -> &'static Regex {
     VERSION.get_or_init(|| re(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"))
 }
 
+/// Where the project publishes its own libraries: `shadowlang/db` and the others.
+pub const PUBLIC_REGISTRY: &str = "https://shadowlang-hub.fly.dev/r/public";
+
+/// The registry that a library comes from when none is set. Only the project's own have one: what
+/// is published there under another name may be anyone's. std is built by the toolchain.
+pub fn default_registry(name: &str) -> Option<&'static str> {
+    (name.starts_with("shadowlang/") && name != STD_NAME).then_some(PUBLIC_REGISTRY)
+}
+
 /// A Shadow Hub registry address, `https://hub.example/r/<org>`: the Hub's address and the
 /// registry's name (`public`, or an org).
 pub fn hub_registry(address: &str) -> Option<(String, String)> {

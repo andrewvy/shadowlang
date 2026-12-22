@@ -49,10 +49,12 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 ## Using them
 
 ```sh
-export SHADOW_REGISTRY=https://shadowlang-hub.fly.dev/r/public
 shadow lib add shadowlang/css
 shadow lib add shadowlang/ui
 ```
+
+They come from the project's public registry, `https://shadowlang-hub.fly.dev/r/public`. If you have
+set a registry of your own (`SHADOW_REGISTRY`), name this one with `--registry`.
 
 ```shadow
 fn hello.page(name: Text): Html {
