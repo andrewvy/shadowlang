@@ -17,6 +17,7 @@ mod jets;
 mod json;
 mod limits;
 mod manage;
+mod merges;
 mod names;
 mod passkeys;
 mod passkeys_differential;

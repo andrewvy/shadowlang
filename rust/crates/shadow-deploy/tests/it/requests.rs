@@ -287,12 +287,35 @@ async fn a_name_changed_two_ways_blocks_the_merge_until_it_is_settled() {
     assert!(!v.mergeable);
     assert_eq!(v.held.len(), 1);
     assert_eq!(v.held[0].name, "f");
-    assert!(v.blocked.as_deref().unwrap().contains("f is changed two ways"));
+    assert_eq!(v.blocked.as_deref().unwrap(), "f is changed two ways; `shadow merge main b`, then edit it on b to settle it");
     let e = requests::merge(&mut cb, None, 1, "human:ada").await.unwrap_err();
     assert!(e.message().contains("can't merge yet"), "{}", e.message());
     // Main is untouched.
     let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
     assert!(cb.view(&main, "f").await.unwrap().contains('5'));
+    // What it says settles it.
+    cb.merge("main", "b", "agent:claude").await.unwrap();
+    edit(&mut cb, "b", "fn f(): Int { 15 }", "both", "agent:claude").await;
+    requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    assert!(requests::view(&mut cb, None, 1).await.unwrap().mergeable);
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_be_applied_says_why() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "trait Says<a> { fn says(x: a): Text }\ntype Dog = Dog", "base", "human:ada").await;
+    cb.fork("main", "b").await.unwrap();
+    // The two impls have different names, so it is no conflict over one.
+    let hound = EditRequest { renames: vec![("Dog".into(), "Hound".into())], author: "human:ada".into(), intent: "hounds".into(), ..Default::default() };
+    cb.edit("main", &hound).await.unwrap();
+    edit(&mut cb, "main", "impl Says<Hound> { fn says(_h: Hound): Text { \"woof\" } }", "woof", "human:ada").await;
+    edit(&mut cb, "b", "impl Says<Dog> { fn says(_d: Dog): Text { \"WOOF\" } }", "loud", "agent:claude").await;
+    requests::open(&mut cb, &opening("b", "Loud dogs"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    assert!(!v.mergeable && v.names.is_empty());
+    assert_eq!(v.changes.iter().map(|c| c.intent.as_str()).collect::<Vec<_>>(), ["loud"]);
+    assert!(v.blocked.as_deref().unwrap().starts_with("two impls of the same trait for one type"), "{:?}", v.blocked);
+    assert!(requests::merge(&mut cb, None, 1, "human:ada").await.is_err());
 }
 
 #[tokio::test]

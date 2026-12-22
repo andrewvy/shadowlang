@@ -149,6 +149,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0908: a merge can't take a library away either.
+        if e[0] == "S0908" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("A merge can't take it away either") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0910: the names under the alias have to be free too.
         if e[0] == "S0910" {
             let got = got.unwrap_or_default();

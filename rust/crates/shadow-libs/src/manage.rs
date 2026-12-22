@@ -794,7 +794,20 @@ async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -
     Err(lib_error("S0906", format!("no library pinned as `{alias}`"), &[], &notes))
 }
 
-/// What upgrading a pinned library would change, without changing anything.
+/// The releases that independent changes gave an alias, where it is held as a conflict.
+async fn held_releases(cb: &mut Codebase, branch: &str, alias: &str) -> Result<Vec<String>> {
+    let held = cb.held(branch).await?.into_iter().find(|h| h.name == alias);
+    let mut out = vec![];
+    for h in held.into_iter().flat_map(|h| h.candidates).filter_map(|c| c.hash) {
+        if let Def::Lib(l) = &*cb.get_def(&h).await? {
+            out.push(l.release.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// What upgrading a pinned library would change, without changing anything. Where branches gave
+/// the alias several releases, it can be any of them.
 pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<UpgradePlan> {
     let (ns, pin) = pinned(cb, o.branch, o.alias, true).await?;
     let mut memo = HashMap::new();
@@ -814,7 +827,7 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
     if to.release.name() != pin.name {
         return Err(lib_error("S0902", format!("the registry answered {} with {}", pin.name, to.release.name()), &[], &[]));
     }
-    if hash != pin.release && pin.name != STD_NAME {
+    if hash != pin.release && pin.name != STD_NAME && !held_releases(cb, o.branch, o.alias).await?.contains(&hash) {
         // The new release must descend from the pinned one, and every step must be signed by the
         // publisher before it or carry that publisher's handoff.
         let mut cur_signed = load_release(cb.store.as_ref(), &hash).await?;
@@ -892,7 +905,7 @@ pub async fn upgrade_library(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Resul
     let (ns, pin) = pinned(cb, o.branch, o.alias, false).await?;
     let source = if pin.name == STD_NAME { None } else { o.registry.map(|r| r.r#where.clone()).or(pin.source.clone()) };
     let def = make_pin(cb, &plan.to, &plan.allow, pin.require_human, source.as_deref())?;
-    if ns.get(o.alias) == Some(&def) {
+    if ns.get(o.alias) == Some(&def) && held_releases(cb, o.branch, o.alias).await?.is_empty() {
         return Ok((plan, None));
     }
     let mut pins = shadow_codebase::libs_of(&ns, cb);

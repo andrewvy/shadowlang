@@ -780,7 +780,7 @@
    "S0908",
    {
     "title": "library still used",
-    "text": "A library cannot be removed while code on the branch uses its names, and an upgrade cannot drop an export that code still uses without leaving a to-do.",
+    "text": "A library cannot be removed while code on the branch uses its names. A merge can't take it away either: it is refused when one branch removed the library, or put another in its place, and code from the other branch uses it. An upgrade that drops an export that code still uses leaves that code on the old version, as a to-do.",
     "next": "replace or delete the users first; `shadow callers <name>` lists them"
    }
   ],

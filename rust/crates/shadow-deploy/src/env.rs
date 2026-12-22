@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames, grant_form};
+use shadow_codebase::{Codebase, EnvBase, Held, NsMap, TableNames, grant_form};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::is_hash_like;
@@ -110,6 +110,10 @@ pub struct PromoteOptions {
     /// What the environment may do from this version on, beside what it may do now: the version
     /// and the grants it needs land as one change, which people approve as a whole.
     pub grant: Vec<String>,
+    /// Conflicts that the branch being checked or promoted holds (`Environments::version_of`): a
+    /// version whose entry points reach a held name, or any of its candidates, is blocked until a
+    /// change resolves it. So is every version of a branch that holds which library an alias is.
+    pub held: Vec<Held>,
 }
 
 pub struct Promoted {
@@ -170,10 +174,6 @@ pub struct Environments {
     /// The newest record seen per environment: a record older than it is a replay and is refused.
     newest: HashMap<String, (i64, String)>,
     listeners: Vec<Listener>,
-    /// Conflicts the branch being checked or promoted holds (`Codebase::held`): a version whose
-    /// entry points reach a held name, or any of its candidates, is blocked until a change
-    /// resolves it. Whoever reads the branch sets this; a bare namespace hash holds none.
-    pub held: Vec<shadow_codebase::Held>,
 }
 
 /// A version's entry points under an environment's configuration, and what blocks them.
@@ -712,7 +712,6 @@ impl Environments {
             test_deadline: None,
             newest: HashMap::new(),
             listeners: vec![],
-            held: vec![],
         }
     }
 
@@ -1930,6 +1929,36 @@ impl Environments {
         }
     }
 
+    /// The version that a branch is at, or this one by its hash, and the conflicts that the branch
+    /// holds: what to check or promote (see `PromoteOptions::held`).
+    pub async fn version_of(&mut self, from: &str) -> Result<(String, Vec<Held>)> {
+        let ns = self.cb.ns_hash_of(from).await?;
+        let held = if ns == from { vec![] } else { self.cb.held(from).await? };
+        Ok((ns, held))
+    }
+
+    /// Why conflicts that the promoted branch holds block a version with these entry points.
+    async fn held_back(&mut self, held: &[Held], ns: &NsMap, roots: &[String]) -> Result<Vec<String>> {
+        let mut out = vec![];
+        if held.is_empty() {
+            return Ok(out);
+        }
+        let reached = self.cb.storage_closure(roots.iter()).await?;
+        for h in held {
+            let who: Vec<String> = h.candidates.iter().map(|c| short_hash(&c.change)).collect();
+            let who = who.join(" and ");
+            if let Some(what) = self.cb.held_library(h).await? {
+                out.push(format!("changes {who} disagree on the library `{}`: {what}", h.name));
+                continue;
+            }
+            let hashes = h.candidates.iter().filter_map(|c| c.hash.as_deref()).chain(ns.get(&h.name).map(String::as_str));
+            if hashes.into_iter().any(|x| reached.contains(x.rsplit_once('.').map_or(x, |(k, _)| k))) {
+                out.push(format!("`{}` is held as a conflict between changes {who}; edit it to settle on one", h.name));
+            }
+        }
+        Ok(out)
+    }
+
     /// Gather evidence for moving `env` to `ns_hash` without moving anything.
     pub async fn evaluate(&mut self, env: &str, ns_hash: &str, opts: &PromoteOptions) -> Result<(Evidence, Entries, EnvRecord, String)> {
         let ph = crate::timing::Phases::new("evaluate");
@@ -1948,17 +1977,7 @@ impl Environments {
         if !holes.is_empty() && config.policy.block_holes {
             blocked.push(format!("{} hole(s) reachable from entry points", holes.len()));
         }
-        if !self.held.is_empty() {
-            let reached = self.cb.storage_closure(roots.iter()).await?;
-            for h in &self.held {
-                let mut hashes: Vec<&str> = h.candidates.iter().filter_map(|c| c.hash.as_deref()).collect();
-                hashes.extend(ns.get(&h.name).map(String::as_str));
-                if hashes.iter().any(|x| reached.contains(x.rsplit_once('.').map_or(*x, |(k, _)| k))) {
-                    let who: Vec<String> = h.candidates.iter().map(|c| short_hash(&c.change)).collect();
-                    blocked.push(format!("`{}` is held as a conflict between changes {}; edit it to settle on one", h.name, who.join(" and ")));
-                }
-            }
-        }
+        blocked.extend(self.held_back(&opts.held, &ns, &roots).await?);
         ph.done("holes");
         let tests = if opts.fresh { self.run_tests_fresh(&ns).await? } else { self.run_tests(&ns).await? };
         // Static recipes: made here, before the swap, so no visitor waits for one.
@@ -2239,6 +2258,9 @@ impl Environments {
         }
         if !opts.grant.is_empty() {
             body["grant"] = json!(opts.grant);
+        }
+        if !opts.held.is_empty() {
+            body["held"] = json!(opts.held);
         }
         if let Some(r) = self.via_hub(env, "promote", body).await? {
             return promoted_of(&r);
@@ -2572,7 +2594,7 @@ impl Environments {
         Ok(match req.kind.as_str() {
             "promote" => {
                 let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
-                let asked = PromoteOptions { fresh, one_way: true, responsible: None, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)? };
+                let asked = PromoteOptions { fresh, one_way: true, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)?, ..Default::default() };
                 self.evaluate(&cur.env, &ns, &asked).await?.0
             }
             "rollback" => self.rollback_evidence(cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,

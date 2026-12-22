@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, Held};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_deploy::comments::{self, About, Comment, Verdict};
@@ -1099,6 +1099,7 @@ impl ProjectService {
 
         let Some(ns) = b.get("ns").and_then(Value::as_str) else { return Err(err("usage", "promote needs ns")) };
         let list = |k: &str| b[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let held = b.get("held").map(Vec::<Held>::deserialize).transpose().map_err(|e| err("usage", format!("held: {e}")))?.unwrap_or_default();
         let p = envs
             .promote(
                 env,
@@ -1110,6 +1111,7 @@ impl ProjectService {
                     responsible: Some(who),
                     drop_pending: list("dropPending"),
                     grant: list("grant"),
+                    held,
                 },
             )
             .await?;

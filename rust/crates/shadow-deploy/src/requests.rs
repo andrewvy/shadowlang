@@ -737,14 +737,15 @@ pub async fn comment(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Comm
 }
 
 /// Why a merge of what the preview shows wouldn't go through.
-fn blocked(p: &shadow_codebase::Preview) -> Option<String> {
+async fn blocked(cb: &mut Codebase, r: &Request, p: &shadow_codebase::Preview) -> Result<Option<String>> {
     if let Some(h) = p.held.first() {
-        return Some(format!("{} is changed two ways; edit it on the source branch to settle it", h.name));
+        let settle = match cb.held_library(h).await? {
+            Some(what) => format!("settle it on {}: {what}", r.source),
+            None => format!("edit it on {} to settle it", r.source),
+        };
+        return Ok(Some(format!("{} is changed two ways; `shadow merge {} {}`, then {settle}", h.name, r.target, r.source)));
     }
-    if let Some(t) = p.todos.first() {
-        return Some(format!("{} would no longer check: {}", t.name, t.error));
-    }
-    None
+    Ok(p.todos.first().map(|t| format!("{} would no longer check: {}", t.name, t.error)))
 }
 
 /// Merge what the request's last revision offers into its target. With a trust log, the
@@ -758,7 +759,7 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     }
     let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
     let p = cb.preview(&r.target, &heads).await?;
-    if let Some(why) = blocked(&p) {
+    if let Some(why) = blocked(cb, &r, &p).await? {
         return Err(err("conflict", format!("request #{n} can't merge yet: {why}")));
     }
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
@@ -985,22 +986,37 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
     {
         v.source_moved = Some(newer(cb, &v.request, &source).await?.is_some());
     }
-    let p = cb.preview(&v.request.target, &offered).await?;
+    let p = match cb.preview(&v.request.target, &offered).await {
+        Ok(p) => p,
+        // Its changes can't be applied there: the review says why, and what they are.
+        Err(e) if e.id.is_some() => {
+            v.changes = cb.incoming(&v.request.target, &offered).await?;
+            let help: Vec<&str> = e.help.iter().map(|h| h.message.as_str()).collect();
+            v.blocked = Some(std::iter::once(e.message().as_str()).chain(help).collect::<Vec<_>>().join("; "));
+            lay_out(&mut v, None);
+            return Ok((v, None));
+        }
+        Err(e) => return Err(e),
+    };
     let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
     let whole = Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await;
     let diff = match earlier {
-        Some(heads) => {
-            let was = cb.preview(&v.request.target, &heads).await?;
-            let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
-            let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
-            Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await.part_of(whole)
-        }
+        Some(heads) => match cb.preview(&v.request.target, &heads).await {
+            Ok(was) => {
+                let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
+                let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
+                Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await.part_of(whole)
+            }
+            // That revision couldn't be applied, so nobody has read a result of it.
+            Err(e) if e.id.is_some() => whole,
+            Err(e) => return Err(e),
+        },
         None => whole,
     };
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
     let open = v.request.state == "open";
     v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
-    v.blocked = blocked(&p).or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
+    v.blocked = blocked(cb, &v.request, &p).await?.or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
     (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
