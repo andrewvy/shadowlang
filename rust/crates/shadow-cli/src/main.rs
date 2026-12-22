@@ -452,6 +452,26 @@ const MAIN_STACK: usize = nested::STACK;
 #[global_allocator]
 static ALLOC: shadow_runtime::memory::Counting<mimalloc::MiMalloc> = shadow_runtime::memory::Counting(mimalloc::MiMalloc);
 
+unsafe extern "C" {
+    /// mimalloc's own: gives back to the system what was freed more than a second ago.
+    fn mi_collect(force: bool);
+}
+
+/// Give freed memory back to the system, every second. mimalloc keeps it for a second, in case it
+/// is needed again, and then gives it back the next time that something is freed: a server that
+/// goes quiet after a large request would hold on to all it took.
+fn give_memory_back() {
+    let watch = || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // SAFETY: any thread may call it at any time, and it takes nothing from anyone.
+            unsafe { mi_collect(false) };
+        }
+    };
+    // Without the thread, all works as well: it only takes more memory.
+    let _ = std::thread::Builder::new().name("memory".into()).stack_size(128 * 1024).spawn(watch);
+}
+
 /// Where `shadow` keeps what it can rebuild, shared by every workspace of this user (today the
 /// std this toolchain builds): SHADOW_CACHE_DIR, else the platform's user cache folder. None with
 /// SHADOW_NO_CACHE=1.
@@ -478,6 +498,7 @@ static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::n
 
 fn main() -> ExitCode {
     STARTED.get_or_init(std::time::Instant::now);
+    give_memory_back();
     std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK)
