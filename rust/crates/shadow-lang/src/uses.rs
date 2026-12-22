@@ -8,7 +8,7 @@
 //! what the code may do: more than it does, never less. What a signature leaves out, because a
 //! handler in the code answers it, is left out here too.
 
-use crate::core::{by_hash, eff_base, grant_covers, is_eff_param, table_effects, walk_expr, walk_type};
+use crate::core::{by_hash, eff_base, eff_head, grant_covers, is_eff_param, is_local_eff, table_effects, walk_expr, walk_type};
 use crate::labels::{self, Accepted, LabelContext, Labelled, Leaves, Source, StandsFor, add_labelled};
 use crate::reach::{Found, Memo, reached};
 use crate::typecheck::{TypeEnv, check_and_look};
@@ -81,22 +81,22 @@ struct Own {
     uses: Uses,
     /// The definitions that it names, with what each effect parameter of those stands for there.
     names: Vec<(String, BTreeMap<String, Vec<String>>)>,
-    /// All the effects in its signature.
+    /// All the effects in its signature, and in the types that it names.
     may: Vec<String>,
 }
 
 impl Own {
     fn of(hash: &str, def: &TermDef, env: &dyn TypeEnv) -> Own {
         let d = by_hash(hash, def);
+        let may = effects_in(&d.sig, env);
         let mut own = None;
         if needs_types(&d, env) {
             // It was accepted once. If it isn't any more, its types may be known all the same.
-            _ = check_and_look(hash, &d, false, &Accepted { env, name: hash }, &mut |cx| own = Some(Own::typed(&d, cx)));
-            own.get_or_insert_with(|| Own::untyped(&d));
+            _ = check_and_look(hash, &d, false, &Accepted { env, name: hash }, &mut |cx| own = Some(Own::typed(&d, cx, &may)));
+            own.get_or_insert_with(|| Own::untyped(&d, &may));
         }
-        let mut own = own.unwrap_or_else(|| Own::names(&d, &|_| vec![]));
-        own.may = effects_in(&d.sig);
-        own
+        let own = own.unwrap_or_else(|| Own::names(&d, &|_| vec![]));
+        Own { may, ..own }
     }
 
     fn names(d: &TermDef, stands_for: &dyn Fn(&Expr) -> StandsFor) -> Own {
@@ -109,22 +109,23 @@ impl Own {
         own
     }
 
-    fn typed(d: &TermDef, cx: &LabelContext) -> Own {
+    fn typed(d: &TermDef, cx: &LabelContext, may: &[String]) -> Own {
         let mut own = Own::names(d, cx.stands_for);
-        let any = || vec!["Db".to_string()];
-        own.builtins(d, &|e| match (cx.type_of)(e) {
-            Some(Type::Fn { params, .. }) => params.first().and_then(table_effects).unwrap_or_else(any),
-            _ => any(),
+        own.builtins(d, &|e| {
+            let of = match (cx.type_of)(e) {
+                Some(Type::Fn { params, .. }) => params.first().and_then(table_effects),
+                _ => None,
+            };
+            of.unwrap_or_else(|| any(may))
         });
         (own.uses.leaves, own.uses.gives) = labels::leaving(d, cx);
         own
     }
 
     /// Code whose types can't be found any more may do all that its signature says.
-    fn untyped(d: &TermDef) -> Own {
+    fn untyped(d: &TermDef, may: &[String]) -> Own {
         let mut own = Own::names(d, &|_| vec![]);
-        let may = effects_in(&d.sig);
-        own.builtins(d, &|_| may.clone());
+        own.builtins(d, &|_| any(may));
         own
     }
 
@@ -185,6 +186,11 @@ impl Own {
     }
 }
 
+/// The tables that some code may use, if nothing says which, given the effects that it may have.
+fn any(may: &[String]) -> Vec<String> {
+    if may.iter().any(|e| e == "Db") { vec!["Db".into()] } else { may.to_vec() }
+}
+
 /// Whether the types in it say more of what it does than the names in it.
 fn needs_types(d: &TermDef, env: &dyn TypeEnv) -> bool {
     let mut needs = false;
@@ -200,12 +206,32 @@ fn needs_types(d: &TermDef, env: &dyn TypeEnv) -> bool {
 }
 
 /// Every effect in a type: of the function itself, of those that it takes and gives back, and of
-/// the tables in it.
-fn effects_in(t: &Type) -> Vec<String> {
+/// the tables in it. Also of the functions in the types it names, as in a record of them, in what
+/// an operation of its effects takes or gives, or in a trait: an impl has the type of its trait.
+fn effects_in(t: &Type, env: &dyn TypeEnv) -> Vec<String> {
     let mut all = BTreeSet::new();
-    walk_type(t, &mut |t| match t {
-        Type::Fn { eff, .. } => all.extend(eff.iter().cloned()),
-        t => all.extend(table_effects(t).into_iter().flatten()),
-    });
+    let mut found = BTreeSet::new();
+    let mut due = vec![];
+    let mut look = |t: &Type, inside: bool, due: &mut Vec<String>| {
+        walk_type(t, &mut |t| {
+            if let Type::Named { h, .. } = t {
+                due.push(h.clone());
+            }
+            let eff = match t {
+                Type::Fn { eff, .. } => eff.clone(),
+                t => table_effects(t).unwrap_or_default(),
+            };
+            due.extend(eff.iter().filter(|e| is_local_eff(e)).map(|e| eff_head(e)));
+            // The effect parameters of a type are its own. What they stand for is where it is used.
+            all.extend(eff.into_iter().filter(|e| !(inside && is_eff_param(e))));
+        });
+    };
+    look(t, false, &mut due);
+    while let Some(h) = due.pop() {
+        if let Some(d) = Some(&h).filter(|h| found.insert(h.to_string())).and_then(|h| env.type_def(h)) {
+            let fields = d.record.iter().flatten().map(|(_, t)| t);
+            fields.chain(d.variants.iter().flatten().flat_map(|(_, ts)| ts)).chain(&d.signal).for_each(|t| look(t, true, &mut due));
+        }
+    }
     all.into_iter().collect()
 }

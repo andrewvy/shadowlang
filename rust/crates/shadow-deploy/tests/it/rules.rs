@@ -6,6 +6,7 @@ use shadow_deploy::env::{NextView, PromoteOptions, approval_needed_for};
 use shadow_deploy::records::EnvConfig;
 use shadow_deploy::review::format_evidence;
 use shadow_deploy::trust::{EnvRule, Trust, TrustPolicy};
+use shadow_lang::uses::Uses;
 
 fn widening(writes: &[&str]) -> EnvRule {
     EnvRule { approve: "widening".into(), writes: writes.iter().map(|t| t.to_string()).collect(), ..EnvRule::default() }
@@ -134,6 +135,55 @@ fn total(req: Request): Text / {Db} { wipe(charges); "none" }"#,
     let routes = ROUTES[1..].iter().map(|(r, f)| (r.to_string(), f.to_string())).collect();
     live.envs.configure("live", Some(routes), None, None, "agent:a", None).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
     assert_eq!(reasons(&mut live, &rule).await, ["the code that writes charges changes: POST /pay"]);
+}
+
+/// Ways to charge someone in which the signature of what does it doesn't say so.
+const WAYS: &[&str] = &[
+    // An impl of a trait, for code that only knows the trait.
+    r#"
+trait Charge<a> { fn charge(x: a): Unit / {Db<payments>} }
+impl Charge<Int> { fn charge(x: Int): Unit / {Db<payments>} { Table.put(payments, "a", x) } }
+fn any<a: Charge>(x: a): Unit / {Db<payments>} { Charge.charge(x) }
+fn pay(req: Request): Text / {Db<payments>} { any(5); "paid" }"#,
+    // A function in a type, one in an error, and one that an operation hands over.
+    r#"
+type Till = { charge: fn(Int) -> Unit / {Db<payments>} }
+type Tills = One(Till) | Many(List<Tills>)
+fn tills(): Tills { Many([One(Till { charge: fn(x) => Table.put(payments, "a", x) })]) }
+fn all(t: Tills): Unit / {Db<payments>} { match t { One(t) => t.charge(5), Many(ts) => { List.map(ts, all); () } } }
+fn pay(req: Request): Text / {Db<payments>} { all(tills()); "paid" }"#,
+    r#"
+type Till = { charge: fn(Int) -> Unit / {Db<payments>} }
+fn broke(): Text / {Fail<Till>} { Fail.fail(Till { charge: fn(x) => Table.put(payments, "a", x) }) }
+fn pay(req: Request): Text / {Db<payments>} { match catch(fn() => broke()) { Ok(t) => t, Err(till) => { till.charge(5); "paid" } } }"#,
+    r#"
+type Till = { charge: fn(Int) -> Unit / {Db<payments>} }
+effect Shop { fn open(till: Till): Unit }
+fn opens(): Unit / {Shop} { Shop.open(Till { charge: fn(x) => Table.put(payments, "a", x) }) }
+fn pay(req: Request): Text / {Db<payments>} { handle opens() with Shop { open(till) => { till.charge(5); resume(()) } }; "paid" }"#,
+];
+
+#[tokio::test]
+async fn code_writes_a_table_whatever_its_signature_leaves_out() {
+    let rule = widening(&["payments"]);
+    for way in WAYS {
+        let mut live = Live::new(&[("POST /pay", "pay")]).await;
+        live.edit(&format!("table payments: Table<Text, Int>\n{way}")).await;
+        let e = live.promote().await;
+        assert_eq!(serde_json::json!(e.data), serde_json::json!([{ "route": "POST /pay", "writes": ["payments"] }]), "{way}");
+        live.edit(&format!("table payments: Table<Text, Int>\n{}", way.replace("\"a\", x", "\"b\", x * 100"))).await;
+        assert_eq!(reasons(&mut live, &rule).await, ["the code that writes payments changes: POST /pay"], "{way}");
+    }
+}
+
+#[test]
+fn code_that_writes_some_table_of_a_library_writes_each_of_them() {
+    let writes = |effect: &str, rule| shadow_deploy::data::writes(&Uses { writes: [effect.to_string()].into(), ..Uses::default() }, rule);
+    // `fn put(t: Table<Text, Payment, {Db<shop.*>}>)` says no more of the table that it is given.
+    assert!(writes("Db<acme/shop.*>", "acme/shop.payments") && writes("Db<acme/shop.*>", "acme/shop.*"));
+    assert!(writes("Db<acme/shop.payments>", "acme/shop.*") && writes("Db", "acme/shop.payments"));
+    assert!(!writes("Db<acme/shop.*>", "acme/other.payments") && !writes("Db<acme/shop.*>", "payments"));
+    assert!(!writes("Db<acme/shop.members>", "acme/shop.payments"));
 }
 
 const LABELS: &str = r#"
