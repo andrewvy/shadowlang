@@ -135,6 +135,8 @@ async fn names_and_definitions() {
     let marks: Vec<(&str, &str)> =
         m["code"].as_array().unwrap().iter().flat_map(|l| l.as_array().unwrap()).filter_map(|p| Some((p["t"].as_str()?, p["c"].as_str()?))).collect();
     assert_eq!(marks, vec![("fn", "k"), ("hello", "n"), ("Text", "b"), ("greeting", "n")]);
+    // And what each of them is, but for its own name.
+    assert_eq!(m["about"], serde_json::json!([{ "name": "greeting", "says": "fn greeting(): Text" }]));
 
     // greeting is reached through hello's route; ping has an effect and no route.
     let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
@@ -386,7 +388,8 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     // Every built-in, then one of each kind.
     let all = ok(&w, &t, "/v1/code/builtins").await;
     assert!(names_of(&all["effects"]).contains(&"Db"));
-    assert!(names_of(&all["functions"]).contains(&"List.map"));
+    let map = all["functions"].as_array().unwrap().iter().find(|f| f["name"] == "List.map").unwrap();
+    assert!(map["summary"].as_str().unwrap().starts_with("Each item changed by f"), "{map}");
     assert!(all["types"].as_array().unwrap().iter().any(|x| x == "Result"));
     let db = ok(&w, &t, "/v1/code/builtin?name=Db").await;
     assert_eq!(db["kind"], "effect");
@@ -404,4 +407,109 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     assert!(ty["source"].as_str().unwrap().contains("Ok"), "{ty}");
     assert_eq!(get(&w, &t, "/v1/code/builtin?name=Nope").await.0, 404);
     assert_eq!(get(&w, &t, "/v1/code/builtin").await.0, 400);
+}
+
+const SHOP: &str = r#"/// Something to buy.
+type shop.Item = { name: Text, price: Int }
+
+/// Why a sale didn't happen.
+///
+/// More about it here.
+type shop.Refusal = SoldOut | TooMany(Int)
+
+impl Respond<shop.Refusal> {
+  fn respond(_r: shop.Refusal): Response { Response.text(409, "no") }
+}
+
+/// What someone is about to buy, and what it costs.
+doc shop.cart
+
+/// The price of all of them.
+fn shop.cart.total(xs: List<shop.Item>): Int { List.fold(xs, 0, fn(n: Int, x: shop.Item) => n + x.price) }
+fn shop.cart.isEmpty(xs: List<shop.Item>): Bool { List.isEmpty(xs) }
+fn shop.cart.tax.of(n: Int): Int { n / 5 }
+
+table orders: Table<Int, shop.Item>
+
+/// What visitors see first.
+fn home(): Text { "hi" }
+test homeSaysHi { home() == "hi" }
+test anEmptyCartCostsNothing { shop.cart.total([]) == 0 }
+"#;
+
+#[tokio::test]
+async fn names_a_part_at_a_time() {
+    let mut w = world().await;
+    let t = w.writer.clone();
+    shadow_libs::add_std(&mut w.envs.cb, "main", "agent:a").await.unwrap();
+    edit(&mut w, EditRequest { source: Some(SHOP.into()), intent: "a shop".into(), ..Default::default() }).await;
+    let json = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+    let modules =
+        |v: &Value| v["modules"].as_array().unwrap().iter().map(|m| (m["name"].as_str().unwrap().to_string(), m["n"].as_u64().unwrap())).collect::<Vec<_>>();
+    let list = |v: &Value| (names_of(&v["names"]).join(" "), v["total"].as_u64().unwrap(), v["from"].as_u64().unwrap());
+
+    // Everything, when it is little: tests and libraries are only counted.
+    let v = ok(&w, &t, "/v1/code/tree").await;
+    assert_eq!(v["all"], true);
+    assert_eq!(v["kinds"], json(r#"[{"kind":"type","n":2},{"kind":"table","n":1},{"kind":"fn","n":5},{"kind":"test","n":2},{"kind":"lib","n":1}]"#));
+    assert_eq!(modules(&v), [("Respond".to_string(), 1), ("shop".into(), 2), ("shop.cart".into(), 2), ("shop.cart.tax".into(), 1)]);
+    assert_eq!(v["modules"][2]["summary"], "What someone is about to buy, and what it costs.");
+    assert_eq!(list(&v).1, 8);
+    let refusal = v["names"].as_array().unwrap().iter().find(|n| n["name"] == "shop.Refusal").unwrap();
+    assert_eq!((&refusal["kind"], &refusal["summary"]), (&Value::from("type"), &Value::from("Why a sale didn't happen.")));
+    // A type says what it holds, unless that is its module's own business.
+    let sig = |v: &Value, name: &str| v["names"].as_array().unwrap().iter().find(|n| n["name"] == name).unwrap()["sig"].as_str().map(str::to_string);
+    assert_eq!(sig(&v, "shop.Item").unwrap(), "{ name: Text, price: Int }");
+    assert_eq!(sig(&v, "shop.Refusal").unwrap(), "SoldOut | TooMany(Int)");
+    assert_eq!(sig(&ok(&w, &t, "/v1/code/tree?of=std").await, "std.Date").unwrap_or_default(), "");
+
+    // No room for all of it: only what is in no module.
+    let v = ok(&w, &t, "/v1/code/tree?room=7").await;
+    assert_eq!((v["all"].as_bool(), list(&v)), (Some(false), ("home orders".to_string(), 2, 0)));
+    assert_eq!(v["names"][0]["sig"], "(): Text");
+
+    // A module: its names, those below it, its page. One of a library too.
+    let v = ok(&w, &t, "/v1/code/tree?of=shop.cart").await;
+    assert_eq!(list(&v), ("shop.cart.isEmpty shop.cart.total".to_string(), 2, 0));
+    assert_eq!((&v["names"][1]["sig"], &v["names"][1]["module"]), (&Value::from("(xs: List<shop.Item>): Int"), &Value::from("shop.cart")));
+    assert_eq!(modules(&v), [("shop.cart.tax".to_string(), 1)]);
+    assert!(v["page"].to_string().contains("about to buy"), "{v}");
+    assert_eq!(modules(&ok(&w, &t, "/v1/code/tree?of=shop").await), [("shop.cart".to_string(), 2), ("shop.cart.tax".into(), 1)]);
+    let all = json(r#"[{"name":"Respond","n":1},{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
+    assert_eq!((&v["beside"], v["lib"].is_null()), (&all, true));
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?of=Respond").await).0, "Respond.shop.Refusal");
+    let v = ok(&w, &t, "/v1/code/tree?of=std.List&room=3&from=2").await;
+    assert_eq!((v["names"].as_array().unwrap().len(), v["from"].as_u64()), (3, Some(2)));
+    assert!(v["total"].as_u64().unwrap() > 9 && names_of(&v["names"]).iter().all(|n| n.starts_with("std.List.")), "{v}");
+    assert!(v["names"][0]["summary"].is_string(), "{v}");
+    let beside = names_of(&v["beside"]);
+    assert!(v["lib"] == "std" && beside.contains(&"std.List") && beside.iter().all(|m| *m == "std" || m.starts_with("std.")), "{v}");
+    assert_eq!(get(&w, &t, "/v1/code/tree?of=nowhere").await.0, 404);
+
+    // What the names in a definition's code are: the types it takes, the functions it calls.
+    let v = ok(&w, &t, "/v1/code/def?name=shop.cart.total&marked=1").await;
+    let says = |n: &str| v["about"].as_array().unwrap().iter().find(|a| a["name"] == n).map(|a| a["says"].as_str().unwrap().to_string());
+    assert_eq!(says("shop.Item").unwrap(), "type shop.Item = {\n  name: Text,\n  price: Int\n}\n\nSomething to buy.");
+    assert!(says("List.fold").unwrap().starts_with("List.fold(List<"), "{v}");
+    assert_eq!(says("shop.cart.total"), None);
+
+    // A kind.
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=test").await).0, "anEmptyCartCostsNothing homeSaysHi");
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=lib").await).0, "std");
+    assert_eq!(get(&w, &t, "/v1/code/tree?kind=word").await.0, 400);
+
+    // The names around one, names alone.
+    let v = ok(&w, &t, "/v1/code/tree?near=shop.cart.total&brief=0").await;
+    assert_eq!(
+        (&v["of"], &v["names"]),
+        (&Value::from("shop.cart"), &json(r#"[{"name":"shop.cart.isEmpty","kind":"fn"},{"name":"shop.cart.total","kind":"fn"}]"#))
+    );
+    assert_eq!(v["beside"], all);
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?near=homeSaysHi").await).0, "anEmptyCartCostsNothing homeSaysHi");
+    let v = ok(&w, &t, "/v1/code/tree?near=home&brief=0").await;
+    assert_eq!((v["of"].is_null() && v["kind"].is_null(), list(&v).0), (true, "home orders".to_string()));
+    let v = ok(&w, &t, "/v1/code/tree?near=std.List.drop&room=5&brief=0").await;
+    assert_eq!((names_of(&v["names"])[2], v["names"].as_array().unwrap().len()), ("std.List.drop", 5), "{v}");
+    assert_eq!(v["lib"], "std");
+    assert_eq!(get(&w, &t, "/v1/code/tree?near=gone").await.0, 404);
 }

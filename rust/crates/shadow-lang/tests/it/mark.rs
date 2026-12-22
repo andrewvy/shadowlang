@@ -35,6 +35,11 @@ fn a_name_the_source_binds_is_not_the_definition_called_the_same() {
     assert_eq!(marks("fn f(): Int { let total = 1; total }"), ["k:fn", "b:Int", "k:let"]);
     assert_eq!(marks("fn f(o: Option<Int>): Int { match o { Some(total) => total, None => 0 } }"), ["k:fn", "b:Option", "b:Int", "b:Int", "k:match"]);
     assert_eq!(marks("fn f(c: Chat): Int { c.total }"), ["k:fn", "n:Chat", "b:Int"]);
+    // What a lambda's parameter is called, not the type it has.
+    assert_eq!(
+        marks("fn f(xs: List<hub.ui.Tab>): Int { List.map(xs, fn(seen: hub.ui.Tab) => hub.ui.tab(seen)) }"),
+        ["k:fn", "b:List", "n:hub.ui.Tab", "b:Int", "b:List.map", "k:fn", "n:hub.ui.Tab", "n:hub.ui.tab"]
+    );
     // Called as itself, it is.
     assert_eq!(marks("fn f(): Int { total(1) }"), ["k:fn", "b:Int", "n:total"]);
     // The longest name wins, and what follows it is a field.
