@@ -584,3 +584,38 @@ async fn any_merges_follow_names() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_spread_copies_the_fields_its_type_has_now() {
+    let mut cb = fresh().await;
+    let task = "type Task = { id: Int, title: Text }\n";
+    let uses = "fn finish(t: Task): Task { Task { title: t.title ++ \" (done)\", ..t } }\n\
+                fn new(id: Int): Task { Task { id: id, title: \"\" } }\n\
+                type Shown = { title: Text }\n\
+                fn show(t: Task): Shown { Shown { title: t.title } }\n";
+    edit(&mut cb, &format!("{task}{uses}")).await;
+
+    // A field more: only the function that has to say what goes in it is left.
+    let r = edit(&mut cb, "type Task = { id: Int, title: Text, notes: List<Text> }").await;
+    assert_eq!(r.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["new"]);
+    let finish = view(&mut cb, "finish").await;
+    assert!(finish.contains("Task { title: t.title ++ \" (done)\", ..t }"), "{finish}");
+    // It is what saving its text again gives.
+    assert!(edit(&mut cb, &finish).await.noop);
+    edit(
+        &mut cb,
+        "fn new(id: Int): Task { Task { id: id, title: \"\", notes: [] } }\ntest keeps { finish(Task { notes: [\"a\"], ..new(1) }).notes == [\"a\"] }",
+    )
+    .await;
+
+    // One with another name, and one less.
+    let r = edit(
+        &mut cb,
+        "type Task = { id: Int, title: Text, remarks: List<Text> }\nfn new(id: Int): Task { Task { id: id, title: \"\", remarks: [] } }\ntest keeps { true }",
+    )
+    .await;
+    assert!(r.todos.is_empty(), "{:?}", r.todos.iter().map(|t| &t.name).collect::<Vec<_>>());
+    let r = edit(&mut cb, "type Task = { id: Int, title: Text }\nfn new(id: Int): Task { Task { id: id, title: \"\" } }").await;
+    assert!(r.todos.is_empty());
+    assert!(edit(&mut cb, &finish).await.noop);
+}
