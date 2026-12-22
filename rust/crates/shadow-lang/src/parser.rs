@@ -5,8 +5,12 @@
 use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
 use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
+
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
+
+/// Which of the two to write, for who mixed them up.
+pub(crate) const LABEL_OR_ATTRIBUTE: &str = "a label such as `@Personal` is about the value and goes wherever the value goes; an attribute such as `#[was(\"sku\")]` is about the field and stays there";
 
 const KEYWORDS: [&str; 9] = ["fn", "type", "test", "let", "if", "else", "match", "true", "false"];
 
@@ -302,6 +306,35 @@ impl Parser {
         self.next();
         Ok(t.v)
     }
+
+    /// `#[was("sku"), was("ref")]`: the values that say more about the field that follows.
+    fn attributes(&mut self) -> PResult<Vec<SExpr>> {
+        if self.is_sym("@") {
+            let at = self.p().clone();
+            return self.fail(
+                &at,
+                "a label stands after the type, not before the field",
+                DiagParts::default()
+                    .id("S0328")
+                    .label("`@` is for labels")
+                    .note(LABEL_OR_ATTRIBUTE)
+                    .help(vec![Help::msg("write `email: Text @Personal`, or `#[was(\"sku\")] code: Text`")]),
+            );
+        }
+        let mut out = Vec::new();
+        while self.is_sym("#[") {
+            self.next();
+            while !self.is_sym("]") {
+                out.push(self.expr(0)?);
+                if !self.is_sym("]") {
+                    self.expect_sym(",", Some("between attributes"))?;
+                }
+            }
+            self.next();
+        }
+        Ok(out)
+    }
+
     /// a.b.c
     fn dotted_name(&mut self, what: &str) -> PResult<String> {
         let mut n = self.ident(what)?;
@@ -529,6 +562,16 @@ impl Parser {
 
     fn decl(&mut self) -> PResult<Decl> {
         let t = self.p().clone();
+        if t.is_sym("#[") {
+            return self.fail(
+                &t,
+                "an attribute stands before a field of a record",
+                DiagParts::default()
+                    .id("S0328")
+                    .label("not before a definition")
+                    .help(vec![Help::msg("as in `type Product = { #[was(\"sku\")] code: Text }`")]),
+            );
+        }
         if t.t == T::Ident && foreign_hint(&t.v).is_some() {
             return self.foreign(&t);
         }
@@ -591,7 +634,18 @@ impl Parser {
                 );
             }
             self.next();
-            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: Some(u.v), asset: None, signal: None, pos: t.pos });
+            return Ok(Decl::Type {
+                name,
+                params: None,
+                record: None,
+                variants: None,
+                opaque: None,
+                origin: Some(u.v),
+                asset: None,
+                signal: None,
+                attributes: vec![],
+                pos: t.pos,
+            });
         }
         // `asset logo = "ui/logo.png"`: a file kept in the code store by its hash.
         if self.is_kw("asset") && self.peek(1).t == T::Ident && self.is_sym_at("=", at) {
@@ -603,7 +657,18 @@ impl Parser {
                 return self.fail(&u, "an asset is a file path in quotes", DiagParts::default().id("S0105").label("write `asset logo = \"ui/logo.png\"`"));
             }
             self.next();
-            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: Some(u.v), signal: None, pos: t.pos });
+            return Ok(Decl::Type {
+                name,
+                params: None,
+                record: None,
+                variants: None,
+                opaque: None,
+                origin: None,
+                asset: Some(u.v),
+                signal: None,
+                attributes: vec![],
+                pos: t.pos,
+            });
         }
         // `signal approved: Bool`: what a workflow can wait for, and what is sent with it.
         if self.is_kw("signal") && self.peek(1).t == T::Ident {
@@ -619,7 +684,18 @@ impl Parser {
             }
             self.next();
             let signal = Some(self.ty()?);
-            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: None, signal, pos: t.pos });
+            return Ok(Decl::Type {
+                name,
+                params: None,
+                record: None,
+                variants: None,
+                opaque: None,
+                origin: None,
+                asset: None,
+                signal,
+                attributes: vec![],
+                pos: t.pos,
+            });
         }
         let opaque = self.is_kw("opaque") && self.peek(1).is_ident("type");
         if opaque {
@@ -644,9 +720,17 @@ impl Parser {
             if self.is_sym("{") {
                 self.next();
                 let mut fields = Vec::new();
+                let mut attributes = Vec::new();
                 while !self.is_sym("}") {
+                    let start = self.i;
+                    let values = self.attributes()?;
                     let at = self.i;
                     let f = self.field_name()?;
+                    // A doc comment stands above the field, or between it and its attributes.
+                    if start != at {
+                        self.members.push((start, f.clone()));
+                    }
+                    attributes.extend(values.into_iter().map(|value| SAttribute { field: f.clone(), value }));
                     self.members.push((at, f.clone()));
                     self.expect_sym(":", Some(&format!("after the field name `{f}`")))?;
                     fields.push((f, self.ty()?));
@@ -656,7 +740,18 @@ impl Parser {
                 }
                 self.expect_sym("}", None)?;
                 let opaque = self.friends(opaque)?;
-                return Ok(Decl::Type { name, params, record: Some(fields), variants: None, opaque, origin: None, asset: None, signal: None, pos: t.pos });
+                return Ok(Decl::Type {
+                    name,
+                    params,
+                    record: Some(fields),
+                    variants: None,
+                    opaque,
+                    origin: None,
+                    asset: None,
+                    signal: None,
+                    attributes,
+                    pos: t.pos,
+                });
             }
             let mut variants = Vec::new();
             if self.is_sym("|") {
@@ -685,7 +780,18 @@ impl Parser {
                 }
             }
             let opaque = self.friends(opaque)?;
-            return Ok(Decl::Type { name, params, record: None, variants: Some(variants), opaque, origin: None, asset: None, signal: None, pos: t.pos });
+            return Ok(Decl::Type {
+                name,
+                params,
+                record: None,
+                variants: Some(variants),
+                opaque,
+                origin: None,
+                asset: None,
+                signal: None,
+                attributes: vec![],
+                pos: t.pos,
+            });
         }
         if self.is_kw("effect") && self.peek(1).t == T::Ident {
             self.next();
@@ -1108,6 +1214,17 @@ impl Parser {
             self.next();
             let lt = self.p().clone();
             let label = self.ident("a label")?;
+            if self.is_sym("(") || label == "was" {
+                return self.fail(
+                    &lt,
+                    format!("`{label}` is not a label"),
+                    DiagParts::default()
+                        .id("S0328")
+                        .label("labels are `@Public`, `@Personal` and `@Secret`")
+                        .note(LABEL_OR_ATTRIBUTE)
+                        .help(vec![Help::msg("an attribute stands before the field: `#[was(\"sku\")] code: Text`")]),
+                );
+            }
             if !["Public", "Personal", "Secret"].contains(&label.as_str()) {
                 let l = label.to_lowercase();
                 let personal = (l.starts_with('p') && (l[1..].starts_with("ii") || l[1..].starts_with("ersonal")))
@@ -1898,7 +2015,7 @@ impl Parser {
             if depth == 0 && t.is_ident("with") {
                 return true;
             }
-            if t.t == T::Sym && matches!(t.v.as_str(), "(" | "[" | "{") {
+            if t.t == T::Sym && matches!(t.v.as_str(), "(" | "[" | "{" | "#[") {
                 depth += 1;
             } else if t.t == T::Sym && matches!(t.v.as_str(), ")" | "]" | "}") {
                 if depth == 0 {

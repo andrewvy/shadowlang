@@ -190,11 +190,25 @@ async fn promote_checks_the_rows_a_server_keeps_in_its_own_store() {
     assert_eq!(code, 2, "blocked: {out}");
     assert!(out.contains("no migration leads from them"), "{out}");
     // Where the old type's code is, a new optional field needs none.
-    std::fs::write(work.join("todos.shd"), TODOS_V2.replace("due: Text", "due: Option<Text>").replace("due: \"\"", "due: None")).unwrap();
+    let optional = TODOS_V2.replace("due: Text", "due: Option<Text>").replace("due: \"\"", "due: None");
+    std::fs::write(work.join("todos.shd"), &optional).unwrap();
     shadow(&work, &["edit", "todos.shd"]);
     let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
     assert_eq!(code, 0, "{out}");
     assert!(!out.contains("one-way"), "{out}");
+    // A field with another name needs only its old one, and what is blocked without it says so.
+    let named = optional.replace("title: title", "name: title").replace("title: Text, done", "name: Text, done");
+    std::fs::write(work.join("todos.shd"), &named).unwrap();
+    shadow(&work, &["edit", "todos.shd"]);
+    let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
+    assert_eq!(code, 2, "{out}");
+    let hint = r#"if `name` in `Todo` is what `title` was, write `#[was("title")] name`, and the rows move without a migration; otherwise name the old shape"#;
+    assert!(out.contains(hint), "{out}");
+    std::fs::write(work.join("todos.shd"), named.replace("name: Text, done", "#[was(\"title\")] name: Text, done")).unwrap();
+    shadow(&work, &["edit", "todos.shd"]);
+    let (code, out) = shadow_status(&work, &["promote", "prod"], Some(&data));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(", title is now name") && !out.contains("without") && !out.contains("one-way"), "{out}");
 }
 
 const LABEL_V1: &str = "fn todos.label(t: Todo): Text { t.title }\ntest labelIsTitle { todos.label(Todo { title: \"a\", done: false }) == \"a\" }\ntest doneStartsFalse { Todo { title: \"a\", done: false }.done == false }\n";

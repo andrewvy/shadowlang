@@ -123,6 +123,13 @@ pub struct SParam {
     pub pos: Option<Pos>,
 }
 
+/// A value in the `#[..]` before a record's field.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SAttribute {
+    pub field: String,
+    pub value: SExpr,
+}
+
 /// A match arm. `start`/`end` cover the pattern through the trailing comma, if any.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SCase {
@@ -380,6 +387,9 @@ pub enum Decl {
         /// `signal approved: Bool`.
         #[serde(skip_serializing_if = "Option::is_none")]
         signal: Option<SType>,
+        /// `#[was("sku")] code: Text`: the attributes of a record's fields.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attributes: Vec<SAttribute>,
         pos: Pos,
     },
     #[serde(rename = "test")]

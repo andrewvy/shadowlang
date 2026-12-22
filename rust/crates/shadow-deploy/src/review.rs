@@ -489,10 +489,13 @@ pub fn format_evidence(e: &Evidence) -> String {
             d if one_way => format!(", without {d}"),
             d => format!(", without {d} (kept while {} can {})", e.env, if e.kind == "rollback" { "go forward again" } else { "roll back" }),
         };
+        let renamed: Vec<String> =
+            t["renamed"].as_array().into_iter().flatten().filter_map(|r| Some(format!(", {} is now {}", r["was"].as_str()?, r["now"].as_str()?))).collect();
+        let renamed = renamed.concat();
         let back = if t["back"] == true { ", used again with the rows it held before" } else { "" };
         let one_way = if one_way { "  (one-way: the version served now cannot read new rows)" } else { "" };
         let table = table_words(&s(t, "name").unwrap_or_default(), t["called"].as_str());
-        lines.push(format!("  {table}: {change}{drops}{older}{back}{one_way}"));
+        lines.push(format!("  {table}: {change}{renamed}{drops}{older}{back}{one_way}"));
     }
     lines.extend(e.left.iter().map(|t| format!("  {}", left_line(t))));
     lines.extend(e.lowered.iter().map(|x| format!("  {}", lowered_line(x))));
