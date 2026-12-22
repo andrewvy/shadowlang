@@ -11,6 +11,7 @@
 use crate::comments::{self, About};
 use crate::data;
 use crate::hub::verify_hub;
+use crate::jobs::{self, Runs};
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
 use crate::review::{called, data_lines, lowered_line, served};
@@ -948,6 +949,7 @@ impl Environments {
             route_settings: None,
             route_settings_history: None,
             rolled_back: vec![],
+            jobs: None,
             signer: signer.into(),
             key_id: None,
             sig: Value::Null,
@@ -2024,6 +2026,10 @@ impl Environments {
         if !old_entries.is_empty() {
             self.cb.preload(old_entries.values()).await?;
         }
+        // Code that only waiting jobs run is looked at like an entry point's.
+        let jobs = jobs::next(&mut self.cb, &cur, None, (&ns, &entries)).await?;
+        let (does, did) = (jobs::with(&entries, &jobs.is), jobs::with(&old_entries, &jobs.was));
+        ph.done("waiting jobs");
         let table_names = TableNames::new(&self.cb, &ns);
         let mut ungranted = vec![];
         let mut effect_delta = vec![];
@@ -2055,9 +2061,12 @@ impl Environments {
                     "{route} waits on a recipe (Derive); a request never waits on a transform, so link the recipe in markup or wait on it in a job"
                 ));
             }
-            let added = after.iter().filter(|e| !before.contains(e)).cloned().collect();
-            let removed = before.iter().filter(|e| !after.contains(e)).cloned().collect();
-            effect_delta.push(EffectDelta { route: route.clone(), before, after, added, removed });
+            effect_delta.push(EffectDelta::between(route, before, after));
+        }
+        for (key, h) in &jobs.is {
+            let after = self.effects_of(h);
+            let before = jobs.was.get(key).map(|o| self.effects_of(o)).unwrap_or_default();
+            effect_delta.push(EffectDelta::between(key, before, after));
         }
         let irreversible = uniq(effect_delta.iter().flat_map(|d| d.after.clone()).filter(|e| !reversible(e)));
         ph.done("signatures and effects");
@@ -2073,7 +2082,9 @@ impl Environments {
         ph.done("tables");
 
         // Queued jobs run what their function's name is in the version served when they run.
-        blocked.extend(self.check_queued_jobs(env, &cur, &ns, opts).await?);
+        let (stuck, lacks) = self.check_queued_jobs(env, &jobs, &config.grants, &table_names, opts).await?;
+        blocked.extend(stuck);
+        ungranted.extend(lacks);
         ph.done("queued jobs");
 
         // Routes that change which code is reachable from outside.
@@ -2091,16 +2102,17 @@ impl Environments {
                 route_changes.removed.push(route.clone());
             }
         }
-        let libraries = library_changes(&mut self.cb, (cur.ns.as_deref(), &old_entries), (Some(ns_hash), &entries)).await?;
+        let libraries = library_changes(&mut self.cb, (cur.ns.as_deref(), &did), (Some(ns_hash), &does)).await?;
         ph.done("routes and libraries");
+        let roots: Vec<String> = does.values().cloned().collect();
         let inside = self.let_inside(cur.ns.as_deref(), &ns, &roots).await?;
         ph.done("opaque types");
         let now = match &cur.ns {
             Some(h) => self.cb.get_ns(h).await?,
             None => NsMap::new(),
         };
-        let uses = data::changes(&mut self.cb, (&now, &old_entries), (&ns, &entries)).await?;
-        let lowered = data::lowered(&mut self.cb, (&now, &old_entries), (&ns, &entries)).await?;
+        let uses = data::changes(&mut self.cb, (&now, &did), (&ns, &does)).await?;
+        let lowered = data::lowered(&mut self.cb, (&now, &did), (&ns, &does)).await?;
         ph.done("data");
 
         let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
@@ -2179,52 +2191,53 @@ impl Environments {
         Ok(as_grants(serves.flat_map(|(_, h)| not_granted(&cur.config.grants, &self.effects_of(h))).collect()))
     }
 
-    /// Jobs waiting in `env`'s queue must still find their function, taking the same
-    /// argument, in the version about to be served.
-    async fn check_queued_jobs(&mut self, env: &str, cur: &EnvRecord, next: &NsMap, opts: &PromoteOptions) -> Result<Vec<String>> {
+    /// Jobs waiting in `env`'s queue must still find their function, taking the same argument, in
+    /// the version about to be served, and may do all that it does there. Why some don't, and what
+    /// they would have to be granted.
+    async fn check_queued_jobs(
+        &mut self,
+        env: &str,
+        next: &jobs::Next,
+        grants: &[String],
+        tables: &TableNames,
+        opts: &PromoteOptions,
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let store = self.store();
         let (pending, _) = shadow_runtime::background::scan(&*store, env).await.map_err(store_err)?;
-        if pending.is_empty() {
-            return Ok(vec![]);
-        }
-        // Which name each queued hash has: in what is served now, or in the versions before it.
-        let mut nss = vec![];
-        for h in cur.ns.iter().chain(cur.history.iter().rev()) {
-            if let Ok(m) = self.cb.get_ns(h).await {
-                nss.push(m);
-            }
-        }
-        let mut by_name: IndexMap<Vec<&String>, (String, usize)> = IndexMap::new();
-        for p in &pending {
-            let Some(names) = nss.iter().map(|m| m.names_of(&p.entry.f)).find(|names| !names.is_empty()) else { continue };
-            by_name.entry(names).or_insert((p.entry.f.clone(), 0)).1 += 1;
+        let mut waiting: IndexMap<&(Vec<String>, Runs), usize> = IndexMap::new();
+        for job in pending.iter().filter_map(|p| next.jobs.get(&p.entry.f)) {
+            *waiting.entry(job).or_insert(0) += 1;
         }
         let mut out = vec![];
-        for (names, (old, n)) in by_name {
-            if opts.drop_pending.iter().any(|d| names.contains(&d) || d == "*") {
+        let mut ungranted = vec![];
+        for ((names, runs), n) in waiting {
+            if opts.drop_pending.iter().any(|d| names.contains(d) || d == "*") {
                 continue;
             }
-            // Names that share its code now and part in this version: it can't tell which of them
-            // it is, and runs the code it was queued with.
-            let name = names[0];
-            if names.iter().any(|x| next.get(*x) != next.get(name)) {
-                continue;
-            }
+            let name = &names[0];
             let jobs = format!("{n} queued job{} call{} {name}", if n == 1 { "" } else { "s" }, if n == 1 { "s" } else { "" });
             let fix = format!(
                 "let {} finish first, or drop {} (`shadow jobs drop {env} {name}`, or promote with --drop-pending {name})",
                 if n == 1 { "it" } else { "them" },
                 if n == 1 { "it" } else { "them" }
             );
-            let Some(h) = next.get(name) else {
-                out.push(format!("{jobs}, which this version does not have: {fix}"));
-                continue;
-            };
-            if *h != old && !self.cb.takes_the_same(&old, h).await? {
-                out.push(format!("{jobs}, whose argument type this version changes: {fix}"));
+            match runs {
+                Runs::Nothing => out.push(format!("{jobs}, which this version does not have: {fix}")),
+                Runs::TakesOther => out.push(format!("{jobs}, whose argument type this version changes: {fix}")),
+                // It can't tell which of them it is, and runs the code it was queued with.
+                Runs::Unclear => {}
+                Runs::This(h) => {
+                    self.cb.get_def(h).await?;
+                    let lacks = not_granted(grants, &self.effects_of(h));
+                    if !lacks.is_empty() {
+                        let needs: Vec<String> = lacks.iter().map(|e| tables.grant(e)).collect();
+                        out.push(format!("{jobs}, which needs {} in this version, and {env} does not grant that: grant it, {fix}", needs.join(", ")));
+                        ungranted.extend(lacks);
+                    }
+                }
             }
         }
-        Ok(out)
+        Ok((out, ungranted))
     }
 
     /// Hash -> name for every type in a namespace, with replaced versions as "an earlier X".
@@ -2321,9 +2334,11 @@ impl Environments {
         } else {
             (cur.history.clone(), eh, ah, sh)
         };
+        let ns = self.cb.get_ns(ns_hash).await?;
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.ns = Some(ns_hash.to_string());
+        next.jobs = jobs::next(&mut self.cb, &cur, None, (&ns, &entries)).await?.for_record(&history);
         next.entries = entries;
         if let Some(g) = &evidence.grants {
             next.config.grants = g.after.clone();
@@ -2869,9 +2884,11 @@ impl Environments {
                 DiagParts::default(),
             )));
         }
+        let ns = self.cb.get_ns(&target).await?;
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.ns = Some(target);
+        next.jobs = jobs::next(&mut self.cb, &cur, Some(at), (&ns, &entries)).await?.for_record(&cur.history[..at]);
         next.entries = entries;
         next.history = cur.history[..at].to_vec();
         next.entry_history = Some(entry_history[..at].to_vec());
@@ -3015,6 +3032,13 @@ impl Environments {
         if rh.is_dry_run() {
             return Ok(Some(RehashMove { from, to: ns, record: None }));
         }
+        // A job that waits still names its function by the old hash.
+        let mut jobs = cur.jobs.clone();
+        if let Some(jobs) = &mut jobs {
+            for run in jobs.values_mut().flatten() {
+                *run = rh.rewrite_text(run).await?;
+            }
+        }
         rh.flush().await?;
         let evidence = rehash_evidence(&cur, ns.clone(), entries.clone());
         let evidence_hash = evidence.hash();
@@ -3026,6 +3050,7 @@ impl Environments {
         next.history = history;
         next.entry_history = entry_history;
         next.rolled_back = rolled_back;
+        next.jobs = jobs;
         next.evidence = Some(evidence_hash);
         next.prev = Some(record_hash(&cur));
         next.signer = signer.into();
@@ -3344,9 +3369,39 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             _ => vec![],
         })
     }
+    async fn code(cb: &mut Codebase, ns: Option<&str>) -> Result<NsMap> {
+        Ok(match ns {
+            Some(ns) => cb.get_ns(ns).await?,
+            None => NsMap::new(),
+        })
+    }
+    let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
+    let narrower = next.config.grants.iter().all(|g| grant_covers(&old.config.grants, g));
+    let same_policy = same_json(&next.config.policy, &old.config.policy);
+    // Secrets, the key they are sealed to, and settings: a change to any of them changes what
+    // the code does or where a key may go as surely as a code change, so it needs humans.
+    let config_change = ConfigChange::between(&old.config.extra, &next.config.extra);
+    let same_config = config_change.is_none();
+    let eh = align_history(old.history.len(), old.entry_history.as_ref());
+    // A rollback leaves the history before the version it restores, so its length says which.
+    let at = next.history.len();
+    let is_rollback = at < old.history.len()
+        && next.ns == Some(old.history[at].as_str())
+        && same_json(&next.history.to_vec(), &old.history[..at].to_vec())
+        && same_json(&Some(next.entries.clone()), &eh[at])
+        && narrower
+        && same_policy
+        && same_config;
+
+    let (old_ns, next_ns) = if same_served { Default::default() } else { (code(cb, old.ns.as_deref()).await?, code(cb, next.ns).await?) };
+    // Code that only waiting jobs run counts like an entry point's. What they run in a version
+    // that comes back was looked at when that was promoted.
+    let jobs = if same_served || is_rollback { jobs::Next::default() } else { jobs::next(cb, old, None, (&next_ns, next.entries)).await? };
+    let (does, did) = (jobs::with(next.entries, &jobs.is), jobs::with(&old.entries, &jobs.was));
+
     // Irreversible effects reachable from what will be served raise the bar.
     let mut irreversible = false;
-    for h in next.entries.values() {
+    for h in does.values() {
         if effects(cb, h).await?.iter().any(|e| effect_info(e).is_some_and(|i| !i.reversible)) {
             irreversible = true;
         }
@@ -3359,27 +3414,9 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
     let not_initiator = rule.not_initiator.unwrap_or(irreversible && humans >= 2);
     let need = |needed: bool, reasons: Vec<String>, carry: Option<Vec<Approval>>| Need { needed, min, not_initiator, reasons, carry };
 
-    let same_served = next.ns == old.ns.as_deref() && same_json(next.entries, &old.entries);
-    let narrower = next.config.grants.iter().all(|g| grant_covers(&old.config.grants, g));
-    let same_policy = same_json(&next.config.policy, &old.config.policy);
-    // Secrets, the key they are sealed to, and settings: a change to any of them changes what
-    // the code does or where a key may go as surely as a code change, so it needs humans.
-    let config_change = ConfigChange::between(&old.config.extra, &next.config.extra);
-    let same_config = config_change.is_none();
     if same_served && narrower && same_policy && same_config {
         return Ok(need(false, vec![], old.approvals.clone()));
     }
-
-    let eh = align_history(old.history.len(), old.entry_history.as_ref());
-    // A rollback leaves the history before the version it restores, so its length says which.
-    let at = next.history.len();
-    let is_rollback = at < old.history.len()
-        && next.ns == Some(old.history[at].as_str())
-        && same_json(&next.history.to_vec(), &old.history[..at].to_vec())
-        && same_json(&Some(next.entries.clone()), &eh[at])
-        && narrower
-        && same_policy
-        && same_config;
     if is_rollback && rule.rollback == "anyone" {
         let carry = align_history(old.history.len(), old.approval_history.as_ref())[at].clone();
         // The approvals of the version being restored bind the secrets and settings it was
@@ -3421,14 +3458,6 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
         let new_routes: Vec<&String> = next.entries.keys().filter(|r| !old.entries.contains_key(*r)).collect();
         // A route is repointed when what it serves went by another name before.
-        let old_ns = match &old.ns {
-            Some(n) => cb.get_ns(n).await?,
-            None => NsMap::new(),
-        };
-        let next_ns = match next.ns {
-            Some(n) => cb.get_ns(n).await?,
-            None => NsMap::new(),
-        };
         let was = |route: &str| next.config.routes.get(route).and_then(|n| old_ns.get(n));
         let repointed: Vec<&String> =
             next.entries.keys().filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && was(r) != Some(o))).collect();
@@ -3440,9 +3469,9 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
         let names = TableNames::new(cb, &next_ns);
         let mut widened = vec![];
-        for (route, h) in next.entries {
+        for (route, h) in &does {
             let after = effects(cb, h).await?;
-            let before = match old.entries.get(route) {
+            let before = match did.get(route) {
                 Some(o) => effects(cb, o).await?,
                 None => vec![],
             };
@@ -3461,11 +3490,11 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             reasons.push(format!("effects widen: {}", widened.join("; ")));
         }
         // The same effects let a route read a table and delete its rows.
-        let changes = data::changes(cb, (&old_ns, &old.entries), (&next_ns, next.entries)).await?;
+        let changes = data::changes(cb, (&old_ns, &did), (&next_ns, &does)).await?;
         let wider = data::wider(&data::told(cb, &old_ns, &next_ns, &changes));
         reasons.extend(data_lines(&wider).into_iter().map(|line| format!("now {line}")));
         // Nothing says any more where data goes that has lost its label, so this is when to ask.
-        reasons.extend(data::lowered(cb, (&old_ns, &old.entries), (&next_ns, next.entries)).await?.iter().map(lowered_line));
+        reasons.extend(data::lowered(cb, (&old_ns, &did), (&next_ns, &does)).await?.iter().map(lowered_line));
         let before: Vec<String> = old.entries.values().cloned().collect();
         let after: Vec<String> = next.entries.values().cloned().collect();
         let moved = moved_tables(cb, &before, &after).await?;
@@ -3490,7 +3519,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
         // Code from a publisher this environment has never served is a new party to trust.
         let fresh: Vec<LibraryChange> =
-            library_changes(cb, (old.ns.as_deref(), &old.entries), (next.ns, next.entries)).await?.into_iter().filter(|l| l.new_publisher).collect();
+            library_changes(cb, (old.ns.as_deref(), &did), (next.ns, &does)).await?.into_iter().filter(|l| l.new_publisher).collect();
         if !fresh.is_empty() {
             let list: Vec<String> =
                 fresh.iter().map(|l| format!("{} {} signed by {}", l.name, l.after.clone().unwrap_or_else(|| "null".into()), l.publisher)).collect();

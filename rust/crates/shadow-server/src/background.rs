@@ -12,9 +12,11 @@
 //! schedule's run and a queued job have not started yet, so each runs the code the
 //! environment serves when it starts. Like a request, if the pointer moves before
 //! its first write, it starts again on the new version. A job runs the function
-//! under the name its hash had when it was queued, as that name is now. Only if that takes an
-//! argument of another type does it run the code that queued it: promote refuses such a change
-//! while jobs wait, but a workflow or a request on the old version can queue one afterwards.
+//! under the name its hash had when it was queued, as that name is now. The promote says in the
+//! environment's record which code that is (shadow_deploy::jobs), as people reviewed it. Only if
+//! it takes an argument of another type, or no version kept queues such jobs, does a job run the
+//! code it was queued with: promote refuses such a change while jobs wait, but a workflow or a
+//! request on the old version can queue one afterwards.
 
 use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
@@ -487,12 +489,22 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             .ok_or_else(|| format!("schedule {name} is no longer configured")),
         Target::Job { f, .. } => {
             let Some(ns) = &rec.ns else { return Err("nothing is promoted".into()) };
+            let gone = |name: &str| format!("{name}, the job's function, is not in the version served");
+            // The promote wrote down what it runs that an older version queued, and nothing else
+            // was reviewed for that.
+            if let Some(jobs) = &rec.jobs {
+                return match jobs.get(f) {
+                    Some(Some(now)) => Ok(now.clone()),
+                    Some(None) => Err(gone(&name_of(st, rec, f).await.unwrap_or_else(|| short_hash(f)))),
+                    None => Ok(f.clone()),
+                };
+            }
             let mut envs = st.envs.lock().await;
             let cur = envs.cb.get_ns(ns).await.map_err(|e| e.to_string())?;
             if cur.values().any(|h| h == f) {
                 return Ok(f.clone());
             }
-            // Queued by an older version: run what its name is now, if that takes the argument.
+            // An older build promoted this: run what its name is now, if that takes the argument.
             for old in rec.history.iter().rev() {
                 let Ok(m) = envs.cb.get_ns(old).await else { continue };
                 let names = m.names_of(f);
@@ -502,7 +514,7 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
                 if names.iter().any(|n| cur.get(*n) != cur.get(*name)) {
                     return Ok(f.clone());
                 }
-                let now = cur.get(*name).ok_or_else(|| format!("{name}, the job's function, is not in the version served"))?;
+                let now = cur.get(*name).ok_or_else(|| gone(name))?;
                 let same = envs.cb.takes_the_same(f, now).await.map_err(|e| e.to_string())?;
                 return Ok(if same { now } else { f }.clone());
             }
@@ -510,6 +522,19 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             Ok(f.clone())
         }
     }
+}
+
+/// What the last version before this one that had the function `f` called it.
+async fn name_of(st: &State, rec: &EnvRecord, f: &str) -> Option<String> {
+    let mut envs = st.envs.lock().await;
+    for old in rec.history.iter().rev() {
+        if let Ok(ns) = envs.cb.get_ns(old).await
+            && let Some(name) = ns.names_of(f).first()
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
 }
 
 fn arity(st: &State, h: &str) -> Result<usize, Error> {

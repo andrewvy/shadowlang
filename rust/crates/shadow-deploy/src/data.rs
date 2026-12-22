@@ -5,6 +5,7 @@
 use crate::Result;
 use crate::compare::is_zero;
 use crate::env::behind;
+use crate::jobs;
 use crate::records::{DataUse, Entries, Lowered, RouteData, Sent};
 use serde::Serialize;
 use shadow_codebase::{Codebase, Env, EnvBase, Kind, NsMap, NsNames, TableNames, libs_of};
@@ -65,17 +66,17 @@ pub fn is_table(made: &str, rule: &str) -> bool {
     grant_covers([&format!("Db<{rule}>")], &format!("Db<{made}>"))
 }
 
-/// A route, a schedule, and the definition it runs.
+/// A route, a schedule or a waiting job, and the definition it runs.
 type Entry<'a> = (&'a String, &'a String);
 
-/// What entry points of the version `ns` do, by route, with all that they use. What they answer
-/// goes to whoever asked.
+/// What entry points of the version `ns` do, by route, with all that they use. What those that a
+/// request reaches answer goes to whoever asked.
 async fn entry_uses(cb: &mut Codebase, ns: &NsMap, entries: &[Entry<'_>]) -> Result<HashMap<String, Uses>> {
     let hashes: Vec<String> = entries.iter().map(|(_, h)| h.to_string()).collect();
     let does = |cb: &Codebase, env: &Env, all: &HashMap<String, Uses>| {
         let does = |(route, h): &Entry| {
             let mut does = all.get(*h).cloned().unwrap_or_default();
-            if !is_schedule_key(route) {
+            if !is_schedule_key(route) && jobs::name_of(route).is_none() {
                 does.leaves.extend(answers(cb, h, all, env));
             }
             (route.to_string(), does)

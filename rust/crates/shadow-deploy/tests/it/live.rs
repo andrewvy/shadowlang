@@ -49,9 +49,18 @@ impl Live {
         self.write(None, renames).await;
     }
 
+    pub async fn delete(&mut self, names: &[&str]) {
+        let deletes = names.iter().map(|n| n.to_string()).collect();
+        self.request(EditRequest { deletes, ..Default::default() }).await;
+    }
+
     async fn write(&mut self, source: Option<&str>, renames: &[(&str, &str)]) -> Vec<String> {
         let renames = renames.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        let req = EditRequest { source: source.map(String::from), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+        self.request(EditRequest { source: source.map(String::from), renames, ..Default::default() }).await
+    }
+
+    async fn request(&mut self, req: EditRequest) -> Vec<String> {
+        let req = EditRequest { author: "agent:a".into(), intent: "x".into(), ..req };
         let r = self.envs.cb.edit("main", &req).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
         r.todos.into_iter().map(|t| t.name).collect()
     }
