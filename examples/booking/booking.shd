@@ -1,0 +1,665 @@
+// A shop that takes bookings: services, opening hours, free times, payment, mail and a page for
+// the owner, made of the libraries. README.md says how to run it.
+
+use email.{Email}
+use std.{List, Text}
+use stripe.{Stripe}
+
+// ---------- what is kept ----------
+
+/// Something people can book. The price is in the currency's smallest unit, and 0 is free.
+type booking.Service = { name: Text, minutes: Int, price: Int, shown: Bool }
+
+/// When the shop is open on a day of the week, in minutes after midnight. A day without a row is closed.
+type booking.Hours = { open: Int, close: Int }
+
+/// Held keeps the time while someone pays. After its `until` the time is free again.
+type booking.State = Held | Booked | Cancelled
+
+/// One booking. It keeps the service's name and price as they were when it was made.
+type booking.Booking = {
+  user: Text, title: Text, price: Int, start: std.Instant, end: std.Instant,
+  state: booking.State, until: std.Instant, session: Option<Text>, payment: Option<Text>,
+}
+
+table booking.services: Table<Text, booking.Service>
+table booking.hours: Table<Int, booking.Hours>
+table booking.bookings: Table<Text, booking.Booking>
+
+// ---------- settings ----------
+
+/// The shop, from its settings. Without `pay`, people pay when they come.
+type booking.Shop = { name: Text, origin: Text, zone: std.Zone, currency: Text, owner: Text, pays: Bool }
+
+fn booking.shop(): booking.Shop / {Config} {
+  let set = fn(name: Text, otherwise: Text) => Option.withDefault(Config.get(name), otherwise);
+  booking.Shop {
+    name: set("shopName", "Northside Cuts"), origin: set("publicUrl", "http://localhost:8080"), currency: set("currency", "EUR"), owner: set("owner", "owner@example.com"),
+    zone: Option.withDefault(tzdata.zone(set("zone", "Europe/Oslo")), std.Zone.utc()), pays: set("pay", "no") == "yes",
+  }
+}
+
+fn booking.now(): std.Instant / {Clock} { std.Time.fromMs(Clock.now()) }
+
+/// "Tue 4 Mar 2026 at 10:00", as the clock in the shop says.
+fn booking.when(shop: booking.Shop, at: std.Instant): Text {
+  let t = std.Time.inZone(at, shop.zone);
+  "${format.day(t.date)} at ${format.time(t.hour, t.minute)}"
+}
+
+fn booking.priceText(shop: booking.Shop, price: Int): Text { if price == 0 { "Free" } else { format.cents(price, shop.currency) } }
+
+// ---------- free times ----------
+
+/// Whether a booking keeps its time from others.
+fn booking.keeps(b: booking.Booking, now: std.Instant): Bool {
+  match b.state { Booked => true, Held => b.until > now, Cancelled => false }
+}
+
+/// The bookings that touch a stretch of time and keep it.
+fn booking.within(start: std.Instant, end: std.Instant, now: std.Instant): List<TableRow<Text, booking.Booking>> / {Db<booking.bookings>} {
+  let rows = db.rows(db.from(booking.bookings) |> db.where(db.lt(.start, end)) |> db.where(db.gt(.end, start)) |> db.orderBy(db.asc(.start)));
+  List.filter(rows, fn(r) => booking.keeps(r.value, now))
+}
+
+/// The times on a day when something of so many minutes fits, every half hour. A time that the
+/// clock skips that day isn't one.
+fn booking.times(zone: std.Zone, day: std.Date, hours: booking.Hours, minutes: Int, now: std.Instant, taken: List<booking.Booking>): List<std.Instant> {
+  let slots = List.range(0, std.Int.max(0, (hours.close - hours.open - minutes) / 30 + 1));
+  List.filterMap(slots, fn(i) => {
+    let m = hours.open + i * 30;
+    let wall = std.DateTime.of(day, m / 60, m % 60, 0);
+    let at = std.Time.fromLocal(wall, zone);
+    let end = std.Time.add(at, std.Duration.minutes(minutes));
+    let free = !List.any(taken, fn(b) => b.start < end && b.end > at);
+    if free && at > now && std.Time.inZone(at, zone) == wall { Some(at) } else { None }
+  })
+}
+
+/// The free times for a service on a day.
+fn booking.free(shop: booking.Shop, s: booking.Service, day: std.Date): List<std.Instant> / {Db<booking.hours>, Db<booking.bookings>, Clock} {
+  let now = booking.now();
+  let midnight = std.Time.fromLocal(std.DateTime.of(day, 0, 0, 0), shop.zone);
+  match Table.get(booking.hours, std.Weekday.number(std.Date.weekday(day))) {
+    None => [],
+    Some(h) => booking.times(shop.zone, day, h, s.minutes, now, List.map(booking.within(midnight, std.Time.add(midnight, std.Duration.hours(26)), now), fn(r) => r.value)),
+  }
+}
+
+// ---------- booking, paying and cancelling ----------
+
+/// Keeps a time for someone, or says no when it isn't free any more. Two people who ask at the
+/// same moment can't both get it.
+fn booking.hold(id: Text, b: booking.Booking, now: std.Instant): Bool / {Db<booking.bookings>} {
+  let held = Table.atomic(fn() => if List.isEmpty(booking.within(b.start, b.end, now)) { Table.insert(booking.bookings, id, b) } else { false });
+  Option.withDefault(held, false)
+}
+
+/// Makes a booking final and queues its mails: one now, and a reminder the day before.
+fn booking.settle(id: Text, b: booking.Booking, payment: Option<Text>, now: std.Instant): Unit / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  Table.put(booking.bookings, id, booking.Booking { state: Booked, payment, ..b });
+  Jobs.enqueue(booking.confirm, id);
+  let dayBefore = std.Time.sub(b.start, std.Duration.days(1));
+  if dayBefore > now { Jobs.enqueueAt(std.Time.toMs(dayBefore), booking.remind, id) } else { () }
+}
+
+/// What a paid checkout page means for its booking. It is right however often it happens: when
+/// the time went to someone else because the payment came late, the money goes back.
+fn booking.paid(s: stripe.Session): Unit / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  let now = booking.now();
+  let _done = Table.atomic(fn() => match Table.get(booking.bookings, s.ref) {
+    None => (),
+    Some(b) => match b.state {
+      Booked => (),
+      Cancelled => if b.payment != None { () } else {
+        Table.put(booking.bookings, s.ref, booking.Booking { payment: s.payment, ..b });
+        Jobs.enqueue(booking.payBack, s.ref)
+      },
+      Held => if List.any(booking.within(b.start, b.end, now), fn(r) => r.key != s.ref) {
+        Table.put(booking.bookings, s.ref, booking.Booking { state: Cancelled, payment: s.payment, ..b });
+        Jobs.enqueue(booking.payBack, s.ref);
+        Jobs.enqueue(booking.sorry, s.ref)
+      } else {
+        booking.settle(s.ref, b, s.payment, now)
+      },
+    },
+  });
+  ()
+}
+
+/// Cancels a booking, and gives the money back if it was paid.
+fn booking.cancel(id: Text): Unit / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  let _done = Table.atomic(fn() => match Table.get(booking.bookings, id) {
+    None => (),
+    Some(b) => if b.state == Cancelled { () } else {
+      Table.put(booking.bookings, id, booking.Booking { state: Cancelled, ..b });
+      if b.payment == None { () } else { Jobs.enqueue(booking.payBack, id) };
+      if b.state == Booked { Jobs.enqueue(booking.sorry, id) } else { () }
+    },
+  });
+  ()
+}
+
+/// Asks Stripe about a checkout page, and writes down what it says.
+fn booking.look(session: Text): Result<Unit, Text> / {Stripe, Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  match stripe.session(session) {
+    Ok(s) => Ok(if s.paid { booking.paid(s) } else { () }),
+    Err(p) => Err(stripe.problemText(p)),
+  }
+}
+
+// ---------- jobs: each is tried again when it answers Err ----------
+
+fn booking.happened(session: Text): Result<Unit, Text> / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  stripe.with(Secrets.get("stripe"), fn() => booking.look(session))
+}
+
+fn booking.payBack(id: Text): Result<Unit, Text> / {Db, Secrets, Net<stripe.Api>} {
+  match Option.andThen(Table.get(booking.bookings, id), fn(b) => b.payment) {
+    None => Ok(()),
+    Some(payment) => match stripe.with(Secrets.get("stripe"), fn() => stripe.refund(payment, None, "refund-" ++ id)) {
+      Ok(_) => Ok(()),
+      Err(p) => Err(stripe.problemText(p)),
+    },
+  }
+}
+
+fn booking.confirm(id: Text): Result<Unit, Text> / {Db, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  booking.write(id, Booked, "confirmed", "You're booked", fn(what) => "${what} is booked. We look forward to seeing you.")
+}
+
+fn booking.remind(id: Text): Result<Unit, Text> / {Db, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  booking.write(id, Booked, "reminder", "See you tomorrow", fn(what) => "A reminder: ${what}.")
+}
+
+fn booking.sorry(id: Text): Result<Unit, Text> / {Db, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  booking.write(id, Cancelled, "cancelled", "Your booking is cancelled", fn(what) => "${what} is cancelled. If you had paid, the money is on its way back.")
+}
+
+/// Writes to whoever made a booking, if it is still in the state the mail is about.
+fn booking.write(id: Text, state: booking.State, kind: Text, subject: Text, line: fn(Text) -> Text): Result<Unit, Text> / {Db, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  let shop = booking.shop();
+  let found = Option.andThen(Table.get(booking.bookings, id), fn(b) => if b.state == state { Some(b) } else { None });
+  let Some(b) = found else { Ok(()) };
+  let Some(u) = Table.get(accounts.users, b.user) else { Ok(()) };
+  let text = "Hello ${u.name},\n\n${line("${b.title} on ${booking.when(shop, b.start)}")}\n\n${shop.origin}/bookings/${id}\n\n${shop.name}";
+  match booking.deliver(email.message(u.email, subject, text) |> email.once("${kind}-${id}")) {
+    Ok(_) => Ok(()),
+    Err(p) => if email.canRetry(p) { Err("the mail has to wait") } else { Ok(()) },
+  }
+}
+
+// ---------- mail ----------
+
+/// Mail that was written on your own machine, where no provider is set.
+type booking.Kept = { to: Text @Personal, subject: Text, text: Text @Personal, at: std.Instant }
+table booking.mailbox: Table<Text, booking.Kept>
+
+fn booking.onThisMachine(shop: booking.Shop): Bool { Text.startsWith(shop.origin, "http://localhost") }
+
+/// Sends a mail through Resend, from the setting `mailFrom`. Without it, mail is kept for the page
+/// /mailbox, and only on your own machine.
+fn booking.deliver(m: email.Message @Personal): Result<Text, email.Problem> @Personal / {Db<booking.mailbox>, Config, Clock, Random, Secrets, Net<resend.Api>} {
+  match Config.get("mailFrom") {
+    Some(from_) => resend.with(Secrets.get("resend"), from_, fn() => Email.send(m)),
+    None => if booking.onThisMachine(booking.shop()) {
+      let id = Bytes.hex(Random.bytes(8));
+      Table.put(booking.mailbox, id, booking.Kept { to: Text.join(m.to, ", "), subject: m.subject, text: m.text, at: booking.now() });
+      Ok(id)
+    } else {
+      Err(email.Refused("the setting mailFrom is missing"))
+    },
+  }
+}
+
+fn booking.mailPage(_req: Request): Response @Personal / {Db<booking.mailbox>, Config} {
+  let shop = booking.shop();
+  let mails = db.all(db.from(booking.mailbox) |> db.orderBy(db.desc(.at)) |> db.limit(20));
+  if booking.onThisMachine(shop) {
+    booking.page(shop, None, "Mailbox", <>{ui.intro("Mailbox", "Mail this app wrote on your machine. None of it was sent.")}{List.map(mails, fn(m) => <section><h2>{m.subject}</h2><p class={ui.styles.muted()}>To {m.to}</p>{ui.codeBlock(m.text)}</section>)}</>)
+  } else {
+    Response.notFound("no such page")
+  }
+}
+
+// ---------- pages ----------
+
+fn booking.page(shop: booking.Shop, me: Option<accounts.User>, title: Text, body: Html @Personal): Response @Personal {
+  let mine = match me { Some(u) => Some(ui.Me { name: u.name, href: "/account" }), None => None };
+  let links = [ui.Link { label: "Book", href: "/" }, ui.Link { label: "Your bookings", href: "/bookings" }];
+  let bar = ui.TopBar { links: if booking.isOwner(shop, me) { List.append(links, ui.Link { label: "Shop", href: "/shop" }) } else { links }, me: mine, signIn: if me == None { Some(ui.Link { label: "Sign in", href: "/account/signin" }) } else { None }, ..ui.bar(shop.name) };
+  Response.html(200, ui.page("${title} · ${shop.name}", ui.topBar(bar), ui.noHead(), <div class={ui.styles.stack()}>{body}</div>))
+}
+
+fn booking.isOwner(shop: booking.Shop, me: Option<accounts.User>): Bool {
+  match me { Some(u) => u.email == shop.owner, None => false }
+}
+
+fn booking.home(req: Request): Response @Personal / {Db, Config, Clock} {
+  let shop = booking.shop();
+  let shown = db.rows(db.from(booking.services) |> db.where(db.eq(.shown, true)) |> db.orderBy(db.asc(.name)));
+  let items = List.map(shown, fn(s) => ui.item("/book/${s.key}", s.value.name, booking.priceText(shop, s.value.price), "${Int.toText(s.value.minutes)} minutes"));
+  booking.page(shop, accounts.who(req), "Book", <>{ui.intro(shop.name, "Pick what you'd like to book.")}{if List.isEmpty(items) { ui.empty("Nothing to book yet", "The shop hasn't added its services.", "") } else { ui.items(items) }}</>)
+}
+
+type booking.ServicePath = { service: Text }
+type booking.DayQuery = { day: Option<Text> }
+
+fn booking.service(id: Text): Result<booking.Service, HttpError> / {Db<booking.services>} {
+  match Table.get(booking.services, id) {
+    Some(s) => if s.shown { Ok(s) } else { Err(HttpError.notFound("The shop doesn't offer this any more")) },
+    None => Err(HttpError.notFound("There is no such service")),
+  }
+}
+
+/// The free times of a day, with the days of the next two weeks above them.
+fn booking.choose(at: Path<booking.ServicePath>, q: Query<booking.DayQuery>, req: Request): Result<Response, HttpError> @Personal / {Db, Config, Clock} {
+  let id = at.value.service;
+  let s = booking.service(id)?;
+  let shop = booking.shop();
+  let today = std.Time.inZone(booking.now(), shop.zone).date;
+  let asked = Option.withDefault(Option.andThen(q.value.day, std.Date.parse), today);
+  let days = List.map(List.range(0, 14), fn(n) => std.Date.addDays(today, n));
+  let day = if List.contains(days, asked) { asked } else { today };
+  let dayLink = fn(d: std.Date) => <a live="parts" class={ui.buttonStyle(if d == day { Primary } else { Secondary })} href={"/book/${id}?day=${std.Date.iso(d)}"}>{std.Weekday.short(std.Date.weekday(d))} {std.Date.day(d)}</a>;
+  let free = booking.free(shop, s, day);
+  let timeLink = fn(t: std.Instant) => {
+    let wall = std.Time.inZone(t, shop.zone);
+    ui.linkButton(Secondary, "/book/${id}/${Int.toText(std.Time.toMs(t))}", format.time(wall.hour, wall.minute))
+  };
+  let times = parts.inside("times", <div class={ui.styles.stack()}>
+    <nav class={ui.styles.row()} aria-label="Day">{List.map(days, dayLink)}</nav>
+    <h2>{format.day(day)}</h2>
+    {if List.isEmpty(free) { <p class={ui.styles.muted()}>No free times on this day.</p> } else { <div class={ui.styles.row()}>{List.map(free, timeLink)}</div> }}
+  </div>);
+  let whole = <>{ui.intro(s.name, "${Int.toText(s.minutes)} minutes, ${booking.priceText(shop, s.price)}. Times are the shop's, ${std.Zone.name(shop.zone)}.")}{parts.show(times)}</>;
+  if parts.wanted(req) { Ok(parts.page(req, [times], whole)) } else { Ok(booking.page(shop, accounts.who(req), s.name, whole)) }
+}
+
+type booking.SlotPath = { service: Text, at: Int }
+
+/// The time in a link, if it is free for this service now.
+fn booking.slot(shop: booking.Shop, s: booking.Service, ms: Int): Result<std.Instant, HttpError> / {Db<booking.hours>, Db<booking.bookings>, Clock} {
+  let at = std.Time.fromMs(ms);
+  if List.contains(booking.free(shop, s, std.Time.inZone(at, shop.zone).date), at) { Ok(at) } else { Err(HttpError.conflict("That time isn't free any more. Please pick another.")) }
+}
+
+fn booking.review(me: accounts.User, path: Path<booking.SlotPath>): Result<Response, HttpError> @Personal / {Db, Config, Clock} {
+  let shop = booking.shop();
+  let s = booking.service(path.value.service)?;
+  let at = booking.slot(shop, s, path.value.at)?;
+  let pays = shop.pays && s.price > 0;
+  Ok(booking.page(shop, Some(me), "Book", ui.narrow(<>
+    {ui.intro("Book ${s.name}?", "")}
+    {ui.facts([ui.Fact { label: "When", value: booking.when(shop, at) }, ui.Fact { label: "Takes", value: "${Int.toText(s.minutes)} minutes" }, ui.Fact { label: "Price", value: booking.priceText(shop, s.price) }])}
+    <form method="post">{ui.button(Primary, if pays { "Book and pay" } else { "Book" })}</form>
+    <p class={ui.styles.muted()}>{if pays { "We keep the time for you for half an hour while you pay." } else { "You pay when you come." }} You can cancel until a day before.</p>
+  </>)))
+}
+
+fn booking.take(me: accounts.User, path: Path<booking.SlotPath>): Result<Response, HttpError> / {Db, Jobs, Config, Clock, Random, Log, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  let shop = booking.shop();
+  let s = booking.service(path.value.service)?;
+  let at = booking.slot(shop, s, path.value.at)?;
+  let now = booking.now();
+  let id = Bytes.hex(Random.bytes(12));
+  let b = booking.Booking {
+    user: me.id, title: s.name, price: s.price, start: at, end: std.Time.add(at, std.Duration.minutes(s.minutes)),
+    state: Held, until: std.Time.add(now, std.Duration.minutes(35)), session: None, payment: None,
+  };
+  if !booking.hold(id, b, now) {
+    Err(HttpError.conflict("Someone else just took that time. Please pick another."))
+  } else if shop.pays && s.price > 0 {
+    let sent = stripe.with(Secrets.get("stripe"), fn() => booking.toPay(shop, id, b, now));
+    Ok(stripe.go(sent?))
+  } else {
+    let _done = Table.atomic(fn() => booking.settle(id, b, None, now));
+    Ok(Response.redirectWith(303, "/bookings/${id}"))
+  }
+}
+
+/// Opens the page where a held booking is paid, and gives its address. It closes before the time
+/// is free again, so nobody pays for a time that someone else could have.
+fn booking.toPay(shop: booking.Shop, id: Text, b: booking.Booking, now: std.Instant): Result<Text, HttpError> / {Stripe, Db<booking.bookings>, Log} {
+  let here = "${shop.origin}/bookings/${id}";
+  let page = stripe.buy(id, [stripe.costing(b.title, b.price, shop.currency, 1)], here) |> stripe.withBack(here) |> stripe.openUntil(std.Time.add(now, std.Duration.minutes(31)));
+  match stripe.checkout(page) {
+    Ok(c) => {
+      let _kept = Table.update(booking.bookings, id, fn(x) => Option.map(x, fn(y: booking.Booking) => booking.Booking { session: Some(c.id), ..y }));
+      Ok(Option.withDefault(c.url, here))
+    },
+    Err(p) => {
+      Log.info("no checkout page: ${stripe.problemText(p)}");
+      Table.delete(booking.bookings, id);
+      Err(HttpError.new(503, "Paying doesn't work right now. Please try again in a moment."))
+    },
+  }
+}
+
+// ---------- someone's own bookings ----------
+
+type booking.IdPath = { id: Text }
+
+/// A booking of theirs, or any booking when they are the owner.
+fn booking.theirs(shop: booking.Shop, me: accounts.User, id: Text): Result<booking.Booking, HttpError> / {Db<booking.bookings>} {
+  match Table.get(booking.bookings, id) {
+    Some(b) => if b.user == me.id || booking.isOwner(shop, Some(me)) { Ok(b) } else { Err(HttpError.notFound("There is no such booking")) },
+    None => Err(HttpError.notFound("There is no such booking")),
+  }
+}
+
+fn booking.stateBadge(b: booking.Booking, now: std.Instant): Html {
+  match b.state {
+    Booked => ui.badge(Success, "Booked"),
+    Cancelled => ui.badge(Neutral, "Cancelled"),
+    Held => if b.until > now { ui.badge(Attention, "Waiting for payment") } else { ui.badge(Neutral, "Not paid in time") },
+  }
+}
+
+fn booking.mine(me: accounts.User): Response @Personal / {Db, Config, Clock} {
+  let shop = booking.shop();
+  let now = booking.now();
+  let all = db.rows(db.from(booking.bookings) |> db.where(db.eq(.user, me.id)) |> db.orderBy(db.desc(.start)) |> db.limit(50));
+  let rows = List.map(all, fn(r) => ui.Item { badges: [Html.fragment([booking.stateBadge(r.value, now)])], ..ui.item("/bookings/${r.key}", r.value.title, booking.when(shop, r.value.start), booking.priceText(shop, r.value.price)) });
+  booking.page(shop, Some(me), "Your bookings", <><h1>Your bookings</h1>{if List.isEmpty(rows) { ui.empty("No bookings yet", "What you book shows up here.", "") } else { ui.items(rows) }}</>)
+}
+
+fn booking.canCancel(b: booking.Booking, now: std.Instant): Bool { booking.keeps(b, now) && std.Time.sub(b.start, std.Duration.days(1)) > now }
+
+fn booking.show(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> @Personal / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  let shop = booking.shop();
+  let id = path.value.id;
+  let before = booking.theirs(shop, me, id)?;
+  // Whoever comes back from paying may be here before Stripe has called.
+  let _asked = match before.session {
+    Some(session) => if before.state == Held { booking.happened(session) } else { Ok(()) },
+    None => Ok(()),
+  };
+  let b = booking.theirs(shop, me, id)?;
+  let now = booking.now();
+  let cancel = if booking.canCancel(b, now) || booking.isOwner(shop, Some(me)) && booking.keeps(b, now) { <form method="post" action={"/bookings/${id}/cancel"}>{ui.button(Destructive, "Cancel this booking")}</form> } else { ui.none() };
+  Ok(booking.page(shop, Some(me), b.title, ui.narrow(<>
+    <h1>{b.title}</h1>
+    <p>{booking.stateBadge(b, now)}</p>
+    {ui.facts([ui.Fact { label: "When", value: booking.when(shop, b.start) }, ui.Fact { label: "Price", value: booking.priceText(shop, b.price) }])}
+    {if b.state == Booked { <p>{ui.linkButton(Secondary, "/bookings/${id}/calendar.ics", "Add to your calendar")}</p> } else { ui.none() }}
+    {cancel}
+  </>)))
+}
+
+fn booking.drop(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  let shop = booking.shop();
+  let b = booking.theirs(shop, me, path.value.id)?;
+  if booking.canCancel(b, booking.now()) || booking.isOwner(shop, Some(me)) {
+    booking.cancel(path.value.id);
+    Ok(Response.redirectWith(303, "/bookings/${path.value.id}"))
+  } else {
+    Err(HttpError.conflict("It is too late to cancel this booking"))
+  }
+}
+
+/// A booking as a calendar file (RFC 5545).
+fn booking.calendar(me: accounts.User, path: Path<booking.IdPath>): Result<Response, HttpError> / {Db<booking.bookings>, Config, Clock} {
+  let shop = booking.shop();
+  let b = booking.theirs(shop, me, path.value.id)?;
+  let host = std.List.last(Text.split(shop.origin, "/"));
+  let text = booking.ics("${path.value.id}@${Option.withDefault(host, "shop")}", b.title, shop.name, "${shop.origin}/bookings/${path.value.id}", b.start, b.end, booking.now());
+  Ok(Response.ok(text) |> Response.withHeader("content-type", "text/calendar; charset=utf-8") |> Response.withHeader("content-disposition", "attachment; filename=booking.ics"))
+}
+
+/// One event. Text is escaped, and lines end the way calendars want them.
+fn booking.ics(id: Text, title: Text, place: Text, link: Text, start: std.Instant, end: std.Instant, now: std.Instant): Text {
+  let stamp = fn(t: std.Instant) => Text.replace(Text.replace(Text.substring(std.Time.iso(t), 0, 19), "-", ""), ":", "") ++ "Z";
+  let safe = fn(t: Text) => Text.replace(Text.replace(Text.replace(Text.replace(t, "\\", "\\\\"), ";", "\\;"), ",", "\\,"), "\n", "\\n");
+  let lines = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//shadowlang//booking//EN", "BEGIN:VEVENT", "UID:${id}", "DTSTAMP:${stamp(now)}",
+    "DTSTART:${stamp(start)}", "DTEND:${stamp(end)}", "SUMMARY:${safe(title)}", "LOCATION:${safe(place)}", "URL:${link}", "END:VEVENT", "END:VCALENDAR", "",
+  ];
+  Text.join(lines, "\r\n")
+}
+
+// ---------- the owner's page ----------
+
+fn booking.owner(me: accounts.User, _req: Request): Result<accounts.User, HttpError> / {Config} {
+  if booking.isOwner(booking.shop(), Some(me)) { Ok(me) } else { Err(HttpError.forbidden("Only the owner sees this page")) }
+}
+
+fn booking.nameOf(user: Text): Text / {Db<accounts.users>} {
+  match Table.get(accounts.users, user) { Some(u) => u.name, None => "Someone who left" }
+}
+
+fn booking.bookingTable(shop: booking.Shop, rows: List<TableRow<Text, booking.Booking>>): Html / {Db<accounts.users>} {
+  ui.table(["When", "What", "Who", ""], Html.fragment(List.map(rows, fn(r) => {
+    let who = booking.nameOf(r.value.user);
+    <tr><td>{booking.when(shop, r.value.start)}</td><td><a href={"/bookings/${r.key}"}>{r.value.title}</a></td><td>{who}</td><td>{if r.value.state == Held { ui.badge(Attention, "Waiting for payment") } else { ui.none() }}</td></tr>
+  })))
+}
+
+fn booking.clock(minutes: Int): Text { format.time(minutes / 60, minutes % 60) }
+
+/// "09:30" as minutes after midnight.
+fn booking.minutes(t: Text): Option<Int> {
+  let bits = List.filterMap(Text.split(t, ":"), Text.toInt);
+  Option.andThen(List.get(bits, 0), fn(h) => Option.andThen(List.get(bits, 1), fn(m) =>
+    if h >= 0 && h < 24 && m >= 0 && m < 60 { Some(h * 60 + m) } else { None }))
+}
+
+fn booking.hoursOf(open: Text, close: Text): Option<booking.Hours> {
+  Option.andThen(booking.minutes(open), fn(o) => Option.andThen(booking.minutes(close), fn(c) => if o < c { Some(booking.Hours { open: o, close: c }) } else { None }))
+}
+
+fn booking.weekdays(): List<std.Weekday> { [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday] }
+
+fn booking.shopPage(me: accounts.User): Response @Personal / {Db, Config, Clock} {
+  let shop = booking.shop();
+  let now = booking.now();
+  let tomorrow = std.Time.fromLocal(std.DateTime.of(std.Date.addDays(std.Time.inZone(now, shop.zone).date, 1), 0, 0, 0), shop.zone);
+  let coming = booking.within(now, std.Time.add(now, std.Duration.days(60)), now);
+  let split = std.List.partition(coming, fn(r) => r.value.start < tomorrow);
+  let list = fn(rows: List<TableRow<Text, booking.Booking>>) => if List.isEmpty(rows) { <p class={ui.styles.muted()}>Nothing.</p> } else { booking.bookingTable(shop, rows) };
+  let hours = List.map(booking.weekdays(), fn(d) => {
+    let n = Int.toText(std.Weekday.number(d));
+    let h = Table.get(booking.hours, std.Weekday.number(d));
+    let at = fn(pick: fn(booking.Hours) -> Int) => match h { Some(x) => booking.clock(pick(x)), None => "" };
+    <tr><th scope="row">{std.Weekday.name(d)}</th><td><input type="time" name={"open${n}"} value={at(fn(x) => x.open)} aria-label={"${std.Weekday.name(d)}, opens"} /></td><td><input type="time" name={"close${n}"} value={at(fn(x) => x.close)} aria-label={"${std.Weekday.name(d)}, closes"} /></td></tr>
+  });
+  let services = List.map(db.rows(db.from(booking.services) |> db.orderBy(db.asc(.name))), fn(s) =>
+    <tr><td>{s.value.name}</td><td>{s.value.minutes} min</td><td>{booking.priceText(shop, s.value.price)}</td><td><form method="post" action={"/shop/services/${s.key}"}>{ui.button(Secondary, if s.value.shown { "Hide" } else { "Show" })}</form></td></tr>);
+  booking.page(shop, Some(me), "Shop", <><h1>Shop</h1>
+    {ui.section("Today", list(split.first))}
+    {ui.section("Coming up", list(split.second))}
+    {ui.section("Services", <>{ui.table(["Name", "Takes", "Price", ""], Html.fragment(services))}
+      <p>{ui.dialogButton(Secondary, "add", "Add a service")}</p>{ui.dialog("add", "Add a service", <form method="post" action="/shop/services" class={ui.styles.form()}>
+        {ui.field("Name", <input name="name" required />, "")}
+        {ui.field("Minutes", <input name="minutes" type="number" min="5" max="480" value="30" required />, "")}
+        {ui.field("Price", <input name="price" inputmode="decimal" value="0" required />, "In ${shop.currency}, such as 25 or 25.50.")}
+        {ui.button(Primary, "Add service")}
+      </form>)}</>)}
+    {ui.section("Opening hours", <form method="post" action="/shop/hours" class={ui.styles.form()}>{ui.table(["Day", "Opens", "Closes"], Html.fragment(hours))}<p class={ui.styles.muted()}>Leave a day empty when the shop is closed.</p>{ui.button(Primary, "Save hours")}</form>)}
+  </>)
+}
+
+fn booking.saveHours(_me: accounts.User, req: Request): Result<Response, HttpError> / {Db<booking.hours>} {
+  let read = fn(d: std.Weekday) => {
+    let n = Int.toText(std.Weekday.number(d));
+    let typed = fn(name: Text) => Option.withDefault(Request.form(req, name ++ n), "");
+    let day = std.Weekday.name(d);
+    if typed("open") == "" && typed("close") == "" { Ok(Pair { first: d, second: None }) } else {
+      match booking.hoursOf(typed("open"), typed("close")) {
+        Some(h) => Ok(Pair { first: d, second: Some(h) }),
+        None => Err(HttpError.badRequest("${day} needs both times, and has to close after it opens")),
+      }
+    }
+  };
+  let days = std.Result.collect(List.map(booking.weekdays(), read))?;
+  let _saved = List.map(days, fn(d) => match d.second {
+    Some(h) => Table.put(booking.hours, std.Weekday.number(d.first), h),
+    None => Table.delete(booking.hours, std.Weekday.number(d.first)),
+  });
+  Ok(Response.redirectWith(303, "/shop"))
+}
+
+type booking.ServiceForm = { name: Text, minutes: Int, price: Text }
+
+fn booking.addService(_me: accounts.User, form: FormBody<booking.ServiceForm>): Result<Response, HttpError> / {Db<booking.services>, Config, Random} {
+  let f = form.value;
+  let price = booking.smallest(f.price, format.places(booking.shop().currency));
+  match price {
+    Some(p) => if Text.trim(f.name) == "" || f.minutes < 5 || f.minutes > 480 || p < 0 { Err(HttpError.badRequest("A service needs a name, 5 to 480 minutes and a price")) } else {
+      Table.put(booking.services, Bytes.hex(Random.bytes(6)), booking.Service { name: Text.trim(f.name), minutes: f.minutes, price: p, shown: true });
+      Ok(Response.redirectWith(303, "/shop"))
+    },
+    None => Err(HttpError.badRequest("The price isn't an amount, such as 25 or 25.50")),
+  }
+}
+
+/// "25.5" in the currency's smallest unit: 2550 when it has two decimals.
+fn booking.smallest(typed: Text, places: Int): Option<Int> {
+  Option.map(std.Dec.parse(Text.trim(typed)), fn(d) => std.Dec.toInt(std.Dec.mul(d, std.Dec.of(std.Int.pow(10, places), 0))))
+}
+
+fn booking.toggle(_me: accounts.User, path: Path<booking.IdPath>): Response / {Db<booking.services>} {
+  let _s = Table.update(booking.services, path.value.id, fn(s) => Option.map(s, fn(x: booking.Service) => booking.Service { shown: !x.shown, ..x }));
+  Response.redirectWith(303, "/shop")
+}
+
+// ---------- the app ----------
+
+/// Shows what went wrong as a page to someone in a browser. Other callers get the answer as it is.
+fn booking.friendly<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Config, e} {
+  let res = next(req);
+  let browser = Text.contains(Option.withDefault(Request.header(req, "accept"), ""), "text/html");
+  if browser && Response.status(res) >= 400 && !Text.startsWith(Request.path(req), "/account") {
+    let why = Option.withDefault(Option.andThen(Json.parse(Response.body(res)), fn(j) => Option.andThen(Json.get(j, "error"), fn(e) => Option.andThen(Json.get(e, "message"), Json.text))), "Something went wrong.");
+    let shop = booking.shop();
+    Response.html(Response.status(res), ui.page("Sorry · ${shop.name}", ui.topBar(ui.bar(shop.name)), ui.noHead(), ui.narrow(<>{ui.intro("Sorry", why)}<p>{ui.linkButton(Primary, "/", "Back to the start")}</p></>)))
+  } else {
+    res
+  }
+}
+
+/// What Stripe calls. It only says that something happened to a checkout page, so a job asks what.
+fn booking.events(req: Request): Response / {Db, Jobs, Config, Clock, Random, Secrets, Net<resend.Api>, Net<stripe.Api>} {
+  match stripe.event(Secrets.get("stripeEvents"), req) {
+    Ok(e) => { Jobs.enqueue(booking.happened, e.about); Response.text(200, "") },
+    Err(why) => Response.text(400, why),
+  }
+}
+
+fn booking.accounts(_req: Request): Result<accounts.Setup<{Db<booking.mailbox>, Config, Clock, Random, Secrets, Net<resend.Api>}>, HttpError> / {Config} {
+  let shop = booking.shop();
+  Ok(accounts.setup(shop.name, shop.origin, booking.deliver))
+}
+
+fn booking.router(): Router {
+  let app = Router.routes([
+    Route.get("/", booking.home),
+    Route.get("/book/:service", booking.choose),
+    Route.post("/stripe", booking.events),
+    Route.get("/mailbox", booking.mailPage),
+    Route.with(booking.accounts, accounts.routes()),
+    Route.with(accounts.signedIn, Router.routes([
+      Route.get("/book/:service/:at", booking.review),
+      Route.post("/book/:service/:at", booking.take),
+      Route.get("/bookings", booking.mine),
+      Route.get("/bookings/:id", booking.show),
+      Route.post("/bookings/:id/cancel", booking.drop),
+      Route.get("/bookings/:id/calendar.ics", booking.calendar),
+      Route.with(booking.owner, Router.routes([
+        Route.get("/shop", booking.shopPage),
+        Route.post("/shop/hours", booking.saveHours),
+        Route.post("/shop/services", booking.addService),
+        Route.post("/shop/services/:id", booking.toggle),
+      ])),
+    ])),
+  ]);
+  Router.layer(app, booking.friendly)
+}
+
+// ---------- tests ----------
+
+fn booking.someShop(): booking.Shop {
+  booking.Shop { name: "Cuts", origin: "http://localhost:8080", zone: Option.withDefault(tzdata.zone("Europe/Oslo"), std.Zone.utc()), currency: "EUR", owner: "owner@example.com", pays: true }
+}
+
+fn booking.some(user: Text, start: std.Instant): booking.Booking {
+  booking.Booking { user, title: "Haircut", price: 4500, start, end: std.Time.add(start, std.Duration.minutes(30)), state: Held, until: std.Time.fromSeconds(5000), session: Some("cs_1"), payment: None }
+}
+
+/// A shop that is open all week, and the address of a time that is free in three days.
+fn booking.opened(): Text / {Db, Config, Clock} {
+  let _hours = List.map(booking.weekdays(), fn(d) => Table.put(booking.hours, std.Weekday.number(d), booking.Hours { open: 540, close: 1020 }));
+  let s = booking.Service { name: "Haircut", minutes: 45, price: 4500, shown: true };
+  Table.put(booking.services, "cut", s);
+  let shop = booking.shop();
+  let day = std.Date.addDays(std.Time.inZone(booking.now(), shop.zone).date, 3);
+  "/book/cut/${Option.withDefault(Option.map(List.get(booking.free(shop, s, day), 4), fn(t) => Int.toText(std.Time.toMs(t))), "none")}"
+}
+
+test aTimeTheClockSkipsIsNotFree {
+  let day = Option.withDefault(std.Date.of(2026, 3, 29), std.Date.fromDays(0));
+  let zone = booking.someShop().zone;
+  let free = booking.times(zone, day, booking.Hours { open: 60, close: 240 }, 60, std.Time.fromSeconds(0), []);
+  List.map(free, fn(t) => Text.substring(std.Time.isoIn(t, zone), 11, 16)) == ["01:00", "01:30", "03:00"]
+}
+
+test aBookingTakesTheTimesItTouches {
+  let day = Option.withDefault(std.Date.of(2026, 6, 1), std.Date.fromDays(0));
+  let at = fn(m: Int) => std.Time.fromLocal(std.DateTime.of(day, m / 60, m % 60, 0), std.Zone.utc());
+  let taken = [booking.Booking { end: at(645), ..booking.some("a", at(600)) }];
+  booking.times(std.Zone.utc(), day, booking.Hours { open: 540, close: 720 }, 30, at(0), taken) == [at(540), at(570), at(660), at(690)]
+}
+
+test onlyOneOfTwoGetsTheTime {
+  let at = std.Time.fromSeconds(9000);
+  let now = std.Time.fromSeconds(1000);
+  booking.hold("a", booking.some("ada", at), now) && !booking.hold("b", booking.some("bo", at), now)
+    // After its time to pay, a hold no longer counts.
+    && booking.hold("c", booking.some("cy", at), std.Time.fromSeconds(5001))
+}
+
+test moneyForATimeThatIsGoneGoesBack {
+  let at = std.Time.fromSeconds(9000);
+  let paid = fn(ref: Text) => booking.paid(stripe.Session { id: "cs_1", url: None, paid: true, ref, customer: None, payment: Some("pi_1"), subscription: None });
+  Table.put(booking.bookings, "late", booking.some("ada", at));
+  Table.put(booking.bookings, "quick", booking.Booking { state: Booked, ..booking.some("bo", at) });
+  paid("late");
+  paid("late");
+  let is = fn(id: Text) => Option.map(Table.get(booking.bookings, id), fn(b) => b.state);
+  is("late") == Some(Cancelled) && is("quick") == Some(Booked)
+}
+
+test whoeverPaysIsSentToACheckoutThatCloses {
+  let now = std.Time.fromSeconds(1000);
+  Table.put(booking.bookings, "x", booking.some("ada", std.Time.fromSeconds(9000)));
+  let ran = stripe.scripted([Ok(Json.object(["id", "url"], [Json.from("cs_9"), Json.from("https://checkout.stripe.com/c/pay/cs_9")]))], fn() => booking.toPay(booking.someShop(), "x", booking.some("ada", now), now));
+  ran.value == Ok("https://checkout.stripe.com/c/pay/cs_9") && List.any(ran.calls, fn(c) => List.contains(c.fields, Pair { first: "expires_at", second: "2860" }))
+    && Option.andThen(Table.get(booking.bookings, "x"), fn(b) => b.session) == Some("cs_9")
+}
+
+test bookSeeAndCancel {
+  let link = booking.opened();
+  let as_ = fn(who: Text, method: Text, path: Text) => Router.handle(booking.router(), accounts.asUser(Request.new(method, path, ""), who));
+  let made = as_("ada@example.com", "POST", link);
+  let mine = Option.withDefault(Response.header(made, "location"), "");
+  let seen = as_("ada@example.com", "GET", mine);
+  Response.status(made) == 303 && Text.contains(Response.body(seen), "Haircut") && Text.contains(Response.body(seen), "Cancel this booking")
+    && Response.status(as_("bo@example.com", "POST", link)) == 409 && Response.status(as_("bo@example.com", "GET", mine)) == 404
+    && Response.status(as_("ada@example.com", "POST", mine ++ "/cancel")) == 303 && Response.status(as_("bo@example.com", "POST", link)) == 303
+}
+
+test onlyTheOwnerSeesTheShop {
+  let asked = fn(who: Text) => Response.status(Router.handle(booking.router(), accounts.asUser(Request.new("GET", "/shop", ""), who)));
+  asked("owner@example.com") == 200 && asked("ada@example.com") == 403
+}
+
+test hoursAndPricesAreRead {
+  booking.minutes("09:30") == Some(570) && booking.minutes("24:00") == None && booking.minutes("nine") == None && booking.hoursOf("10:00", "09:00") == None
+    && booking.smallest("25.5", 2) == Some(2550) && booking.smallest("1200", 0) == Some(1200) && booking.smallest("a lot", 2) == None
+}
+
+test aCalendarFileEscapesItsText {
+  let at = std.Time.fromSeconds(1782907200);
+  let file = booking.ics("1@shop", "Cut, wash; dry", "Cuts", "https://cuts.example/bookings/1", at, std.Time.add(at, std.Duration.minutes(45)), at);
+  Text.contains(file, "DTSTART:20260701T120000Z\r\nDTEND:20260701T124500Z\r\nSUMMARY:Cut\\, wash\\; dry\r\n")
+}
