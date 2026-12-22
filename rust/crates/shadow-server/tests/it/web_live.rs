@@ -1,0 +1,75 @@
+//! Live views that are open while a new version is promoted: a page goes on with its model only
+//! where the new functions take it, also when it was made by a helper that takes any model.
+
+use futures::{SinkExt, StreamExt};
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_server::{ServeOptions, serve};
+use shadow_store::{MemoryStore, ObjectStore};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+const APP: &str = r#"
+type Msg = Step
+fn button<m>(init: fn() -> m, step: fn(m) -> m, show: fn(m) -> Text): Response {
+  Live.app("Button", init, fn(x: m, _msg: Msg) => step(x), fn(x: m) => <button on:click={Step}>{show(x)}</button>)
+}
+type Cart = { items: Int }
+fn cart(): Response {
+  button(fn() => Cart { items: 1 }, fn(c) => Cart { items: c.items + 1 }, fn(c) => "cart " ++ Int.toText(c.items))
+}
+type Count = { n: Int }
+fn count(): Response {
+  button(fn() => Count { n: 1 }, fn(c) => Count { n: c.n + 1 }, fn(c) => "count " ++ Int.toText(c.n))
+}
+"#;
+
+async fn edit(envs: &mut Environments, source: &str) -> String {
+    let req = EditRequest { source: Some(source.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    envs.cb.edit("main", &req).await.unwrap();
+    envs.cb.ns_hash_of("main").await.unwrap()
+}
+
+/// Wait for a message from the server with this text in it.
+async fn hear(ws: &mut Ws, text: &str) {
+    let wait = async { while !matches!(ws.next().await.expect("the socket stays open").unwrap(), Message::Text(t) if t.contains(text)) {} };
+    tokio::time::timeout(Duration::from_secs(10), wait).await.unwrap_or_else(|_| panic!("nothing with {text}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_from_a_generic_helper_keeps_a_model_that_still_fits() {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let v1 = edit(&mut envs, APP).await;
+    let routes = ["cart", "count"].iter().map(|f| (format!("GET /{f}"), f.to_string())).collect();
+    envs.create("prod", Some(routes), Some(vec![]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &v1, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let server_envs =
+        Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server-keys"), store.clone()).unwrap(), EnvOptions::default());
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 100, ..Default::default() };
+    let srv = serve(Codebase::new(store), server_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
+
+    let open = async |path: &str| tokio_tungstenite::connect_async(format!("ws://{}/{path}", srv.addr)).await.unwrap().0;
+    let (mut cart, mut count) = (open("cart").await, open("count").await);
+    for (ws, name) in [(&mut cart, "cart"), (&mut count, "count")] {
+        hear(ws, &format!("{name} 1")).await;
+        ws.send(Message::Text(r#"{"t":"ev","v":1,"id":0,"n":1}"#.into())).await.unwrap();
+        hear(ws, &format!("{name} 2")).await;
+    }
+
+    // The next version names the cart's field another way, and leaves `count` as it was.
+    let v2 = edit(&mut envs, &APP.replace("items", "size")).await;
+    envs.promote("prod", &v2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    hear(&mut cart, r#""t":"reload""#).await;
+    hear(&mut count, r#""v":3"#).await;
+    count.send(Message::Text(r#"{"t":"ev","v":3,"id":0,"n":2}"#.into())).await.unwrap();
+    hear(&mut count, "count 3").await;
+    srv.stop().await;
+}
