@@ -194,12 +194,45 @@ pub const PUBLIC_EFFECTS: &[&str] = &["Http", "Net"];
 /// The target of a grant that covers every origin on the public internet: `Net<public>`.
 pub const PUBLIC: &str = "public";
 
-/// Does a set of grants allow this effect? A bare grant covers all of its targets, and a prefix
+/// The name a library's table is made with: `acme/accounts.users` for `users`. Nobody else can
+/// make a table of that name, so it is the same table in every codebase that pins the library.
+pub fn library_table(lib: &str, name: &str) -> String {
+    format!("{lib}.{name}")
+}
+
+/// The library that a table made as `made` belongs to, and the table's name there.
+pub fn table_library(made: &str) -> Option<(&str, &str)> {
+    let slash = made.find('/')?;
+    let dot = slash + made[slash..].find('.')?;
+    Some((&made[..dot], &made[dot + 1..]))
+}
+
+/// What a database calls the table made as `made`: `accounts_users` for a library's
+/// `acme/accounts.users`, and any other as it is.
+pub fn sql_name(made: &str) -> std::borrow::Cow<'_, str> {
+    match table_library(made) {
+        Some((lib, table)) => format!("{}_{table}", lib.rsplit('/').next().unwrap_or(lib)).replace(['-', '.'], "_").into(),
+        None => made.into(),
+    }
+}
+
+/// Does `set` (the `acme/accounts.*` of a `Db<..>`) stand for the table made as `made`?
+fn in_library(set: &str, made: &str) -> bool {
+    set.strip_suffix(".*").is_some_and(|lib| table_library(made).is_some_and(|(l, _)| l == lib))
+}
+
+/// Does a set of grants allow this effect? A bare grant covers all of its targets, a grant for a
+/// library's tables (`Db<acme/accounts.*>`) each of them, and a prefix
 /// grant ([PREFIX_EFFECTS]) every target that starts with its prefix. `Http<public>` and
 /// `Net<public>` cover every origin, as a bare `Http` or `Net` does.
 pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
     grants.into_iter().any(|g| {
         if g == e || g == eff_base(e) {
+            return true;
+        }
+        if let (Some(set), Some(made)) = (table_eff(g), table_eff(e))
+            && in_library(set, made)
+        {
             return true;
         }
         let base = eff_base(g);

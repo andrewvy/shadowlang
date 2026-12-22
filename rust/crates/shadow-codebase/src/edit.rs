@@ -12,7 +12,7 @@ use shadow_core::ast::{Def, Expr, ExprKind, Migration, StoredDef, TableDef, Term
 use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
-use shadow_lang::core::{def_hash, direct_deps, map_expr, map_term_types, map_type, walk_expr, walk_term_types, walk_type};
+use shadow_lang::core::{def_hash, direct_deps, library_table, map_expr, map_term_types, map_type, table_library, walk_expr, walk_term_types, walk_type};
 use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
@@ -727,10 +727,14 @@ impl Codebase {
         let mut out = IndexMap::new();
         for name in decls.iter().map(|d| d.name()) {
             let taken = |m: &String| holders.get(m).is_some_and(|ns| ns.iter().any(|n| *n != name));
-            // Two names of one table (see `TableNames`): writing one again makes it its own.
-            let own = ns.get(name).and_then(made).filter(|m| kind == Kind::Type || !taken(m));
-            let new = || std::iter::once(name.to_string()).chain((2u32..).map(|i| format!("{name}~{i}"))).find(|m| !taken(m));
-            out.insert(name.to_string(), own.or_else(new).unwrap_or_else(|| name.to_string()));
+            let lib = self.library.as_deref().filter(|_| kind == Kind::Table);
+            let first = lib.map_or_else(|| name.to_string(), |l| library_table(l, name));
+            // Two names of one table (see `TableNames`): writing one again makes it its own. So
+            // does writing one that was made before its branch had the name of a library.
+            let ours = |m: &String| lib.is_none_or(|l| table_library(m).is_some_and(|(of, _)| of == l));
+            let own = ns.get(name).and_then(made).filter(|m| kind == Kind::Type || !taken(m) && ours(m));
+            let new = || std::iter::once(first.clone()).chain((2u32..).map(|i| format!("{first}~{i}"))).find(|m| !taken(m));
+            out.insert(name.to_string(), own.or_else(new).unwrap_or(first));
         }
         out
     }
@@ -1864,6 +1868,48 @@ impl Codebase {
     /// Apply an edit to a branch. The pointer moves with compare-and-swap. If the author's base
     /// is stale, the edit is rebased when none of the names it touches changed in between.
     pub async fn edit(&mut self, branch: &str, req: &EditRequest) -> CbResult<EditResult> {
+        if req.source.as_deref().is_some_and(|s| s.contains("table")) {
+            self.library = self.doc_map(branch).await?.lib;
+        }
+        let done = self.edit_named(branch, req).await;
+        self.library = None;
+        done
+    }
+
+    /// Make the tables of a branch again that were made before it had its library's name
+    /// (`shadow lib name`), and say which. Rows saved under their old names stay there.
+    pub async fn name_tables(&mut self, branch: &str, author: &str) -> CbResult<Vec<String>> {
+        let docs = self.doc_map(branch).await?;
+        let Some(lib) = &docs.lib else { return Ok(vec![]) };
+        let ns = self.get_ns(&self.ns_hash_of(branch).await?).await?;
+        self.load_ns(&ns).await?;
+        let own: Vec<(&String, &String)> = ns.iter().filter(|(n, _)| !self.is_pinned(&ns, n)).collect();
+        let mut old = vec![];
+        // How stored code says a table it uses: its hash, and the effect.
+        let mut said = vec![];
+        for (n, h) in &own {
+            if let Some(Def::Table(t)) = self.try_def(h).as_deref()
+                && table_library(&t.name).is_none_or(|(of, _)| of != lib)
+            {
+                old.push(n.to_string());
+                said.extend([h.to_string(), format!("Db<{}>", t.name)]);
+            }
+        }
+        if old.is_empty() {
+            return Ok(old);
+        }
+        let uses = |h: &String| serde_json::to_string(&*self.def(h)).is_ok_and(|d| said.iter().any(|x| d.contains(x)));
+        let again: Vec<&String> = own.into_iter().filter(|(n, h)| old.contains(n) || uses(h)).map(|(n, _)| n).collect();
+        let mut source = vec![];
+        for n in again {
+            source.push(self.view_with_docs(&ns, &docs, n).await?);
+        }
+        let intent = format!("Make the tables of {lib} its own");
+        self.edit(branch, &EditRequest { source: Some(source.join("\n\n")), author: author.into(), intent, ..Default::default() }).await?;
+        Ok(old)
+    }
+
+    async fn edit_named(&mut self, branch: &str, req: &EditRequest) -> CbResult<EditResult> {
         let touched = touched_names(req)?;
         let mut req = req.clone();
         for _ in 0..20 {

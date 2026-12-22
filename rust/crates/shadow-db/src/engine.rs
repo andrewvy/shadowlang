@@ -119,6 +119,7 @@ impl Conn {
         if all.is_empty() {
             return Ok(vec![]);
         }
+        all.iter_mut().for_each(Stmt::name_tables);
         let mut did = self.to.run_all(&all).inspect_err(|e| {
             if e.why == Why::Unmet {
                 self.known.lock().unwrap().clear();

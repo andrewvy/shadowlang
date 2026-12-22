@@ -168,6 +168,8 @@ fn api_of(d: &Def) -> String {
             }
             canonical(&Value::Object(o))
         }
+        // Its migrations are code.
+        Def::Table(_) => canonical(&json!({ "key": s["key"], "row": s["row"] })),
         _ => canonical(&s),
     }
 }
@@ -198,6 +200,53 @@ pub async fn diff_api(cb: &mut Codebase, before: Option<&Verified>, after: &Veri
         }
     }
     Ok(out)
+}
+
+/// S0919: apps that use the release before have rows of the types its tables had then. If a table
+/// has another row type now, its migrations must lead from the old one to it. An app could not
+/// add them itself.
+fn check_rows_move(cb: &Codebase, before: &Verified, after: &Verified) -> Result<()> {
+    use shadow_runtime::tables::{def_edges, row_tag};
+    let name = after.release.name();
+    for (made, old) in &before.tables {
+        let Some((_, n)) = table_library(made).filter(|(lib, _)| *lib == name) else { continue };
+        let Some(new) = after.tables.get(made) else { continue };
+        let (was, now) = (cb.def(old), cb.def(new));
+        let (Def::Table(was), Def::Table(now)) = (&*was, &*now) else { continue };
+        let edges = def_edges(now);
+        let mut reached = BTreeSet::from([row_tag(&was.row)]);
+        while let Some(e) = edges.iter().find(|e| reached.contains(&e.from) && !reached.contains(&e.to)) {
+            reached.insert(e.to.clone());
+        }
+        if reached.contains(&row_tag(&now.row)) {
+            continue;
+        }
+        let row = match &was.row {
+            shadow_core::ast::Type::Named { h, .. } => match cb.try_def(h).as_deref() {
+                Some(Def::Type(t)) => (shadow_core::ast::plain_name(&t.name).to_string(), h.clone()),
+                _ => ("Row".into(), h.clone()),
+            },
+            _ => ("Row".into(), String::new()),
+        };
+        let keep = match row.1.is_empty() {
+            true => format!("give `{n}` a migration from the type its rows had in {}", before.release.version()),
+            false => format!(
+                "name the old row type (`shadow rename '{}' {}V{}`), and give `{n}` a migration from it: `from {}V{} up .. down ..`",
+                short_hash(&row.1),
+                row.0,
+                before.release.version().split('.').next().unwrap_or("1"),
+                row.0,
+                before.release.version().split('.').next().unwrap_or("1"),
+            ),
+        };
+        return Err(lib_error(
+            "S0919",
+            format!("`{n}` holds other rows than in {name} {}, and no migration leads from those to these", before.release.version()),
+            &[&keep],
+            &["every app that upgrades has rows of the old type, and can't add a migration to a library's table"],
+        ));
+    }
+    Ok(())
 }
 
 /// Whether two definitions of an export have the same API (type, or signature, labels and bounds).
@@ -332,6 +381,19 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
     cb.load_ns(&ns).await?;
     let public = cb.doc_map(o.branch).await?.public;
     let exports = exports_of(cb, &ns, Some(&public))?;
+    let pinned = shadow_codebase::libs_of(&ns, cb);
+    for (n, h) in ns.iter().filter(|(n, _)| !pinned.contains_key(n.split('.').next().unwrap_or(n))) {
+        if let Some(Def::Table(t)) = cb.try_def(h).as_deref()
+            && table_library(&t.name).is_none_or(|(lib, _)| lib != o.name)
+        {
+            return Err(lib_error(
+                "S0909",
+                format!("the table `{n}` was made before this branch was the library {}, so its rows could be mixed up with an app's", o.name),
+                &[&format!("run `shadow lib name {}`: it makes the tables here again as the library's", o.name)],
+                &["a library's tables carry its name, so that no app or other library has a table of that name"],
+            ));
+        }
+    }
     if exports.is_empty() {
         let pins = shadow_codebase::libs_of(&ns, cb);
         let candidates: Vec<&String> = ns
@@ -485,6 +547,9 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
         e
     })?;
     let diff = diff_api(cb, before.as_ref(), &verified).await?;
+    if let Some(b) = &before {
+        check_rows_move(cb, b, &verified)?;
+    }
     if let Some((pv, _)) = &previous {
         check_bump(pv, o.version, &diff, o.name)?;
     }

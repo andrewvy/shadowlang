@@ -8,6 +8,7 @@ use shadow_codebase::{Codebase, TableNames};
 use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
+use shadow_lang::core::sql_name;
 use shadow_store::ObjectStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -197,6 +198,14 @@ pub async fn check_tables(
     // per table, which its engine reports here. None: no server has kept tables yet.
     let sql = read_sql_state(store, env).await?;
     let held = |made: &String| sql.as_ref().is_some_and(|s| s.tables.contains_key(made));
+    // Two libraries of different owners can have one last name, and so can an app's own table.
+    let mut in_sql: BTreeMap<_, &String> = BTreeMap::new();
+    for made in next.keys().chain(sql.iter().flat_map(|s| s.tables.keys())) {
+        let of = in_sql.entry(sql_name(made)).or_insert(made);
+        if *of != made {
+            blocked.push(format!("table {}: the database already calls {} `{}`", names.called(made), names.called(of), sql_name(made)));
+        }
+    }
     for (made, list) in &next {
         // People know a table by what it is called, the database by the name it was made with.
         let name = names.called(made);

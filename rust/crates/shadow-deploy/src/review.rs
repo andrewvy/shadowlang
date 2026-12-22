@@ -34,7 +34,7 @@ pub fn library_line(l: &LibraryChange) -> String {
 /// where that is another, which its rows are kept under and grants name it by.
 fn table_words(made: &str, called: Option<&str>) -> String {
     match called.filter(|c| *c != made) {
-        Some(c) => format!("table {c} (kept as {made})"),
+        Some(c) => format!("table {c} (kept as {})", sql_name(made)),
         None => format!("table {made}"),
     }
 }

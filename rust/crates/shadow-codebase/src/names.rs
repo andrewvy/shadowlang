@@ -20,10 +20,10 @@
 use crate::{Codebase, Kind, NsMap};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, LibDef, TermDef, TypeDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr, table_eff};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
 use shadow_lang::print::{Imported, Names, print_def};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
@@ -90,6 +90,15 @@ impl TableNames {
                 out.names.insert(n.clone());
             }
         }
+        // A library's private tables have no name here, but effects and grants name them.
+        for (alias, h) in ns.iter().filter(|(n, h)| !n.contains('.') && cb.is_lib_hash(h)) {
+            let Some(Def::Lib(LibDef { name, tables: Some(tables), .. })) = cb.try_def(h).as_deref().cloned() else { continue };
+            for made in tables.into_keys().chain([library_table(&name, "*")]) {
+                if let Some(rest) = made.strip_prefix(&name) {
+                    out.called.entry(made.clone()).or_insert_with(|| vec![format!("{alias}{rest}")]);
+                }
+            }
+        }
         out.called.values_mut().for_each(|ns| ns.sort_by(|a, b| utf16_cmp(a, b)));
         out
     }
@@ -118,7 +127,8 @@ impl TableNames {
     /// An effect as an environment grants it, with the table it is for if that is called
     /// something else now: "Db<notes> (the table `memos`)".
     pub fn grant(&self, e: &str) -> String {
-        match table_eff(e).and_then(|made| self.of(made).first().filter(|n| *n != made)) {
+        // A library's table goes by its library's name, whatever that is called here.
+        match table_eff(e).filter(|made| table_library(made).is_none()).and_then(|made| self.of(made).first().filter(|n| *n != made)) {
             Some(now) => format!("{e} (the table `{now}`)"),
             None => e.to_string(),
         }

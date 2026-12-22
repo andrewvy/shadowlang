@@ -562,6 +562,10 @@ pub struct LibDef {
     pub require_human: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed: Option<BTreeMap<String, String>>,
+    /// The tables that its exports use, its own and its dependencies': the name each was made
+    /// with (`acme/accounts.users`), and its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tables: Option<BTreeMap<String, String>>,
     /// The registry the release came from, where upgrades look first. A hint for fetching, not
     /// trust: the release's signature and its owner's key chain decide what may be installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

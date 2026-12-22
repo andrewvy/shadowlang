@@ -8,7 +8,8 @@
 use crate::*;
 use std::collections::HashSet;
 
-/// One dependency type that a release's exports mention.
+/// One dependency type that a release's exports mention, or a table of a dependency's that its
+/// code uses.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct SharedType {
     /// The alias the library pins the dependency under (`css`).
@@ -17,7 +18,7 @@ pub struct SharedType {
     pub name: String,
     pub version: String,
     pub release: String,
-    /// The type's export name in the dependency (`Style`).
+    /// The type's export name in the dependency (`Style`), or the table's name there.
     pub ty: String,
     pub hash: String,
 }
@@ -26,6 +27,12 @@ impl SharedType {
     /// How the library itself writes the type: `css.Style`.
     pub fn written(&self) -> String {
         format!("{}.{}", self.dep, self.ty)
+    }
+
+    /// What `pin`, a release of the same dependency, has under this name.
+    fn of<'a>(&self, pin: &'a LibDef) -> Option<&'a String> {
+        let table = || pin.tables.as_ref()?.get(&library_table(&pin.name, &self.ty));
+        pin.exports.get(&self.ty).or_else(table)
     }
 }
 
@@ -47,6 +54,26 @@ pub async fn public_deps(cb: &mut Codebase, release: &str) -> Result<Vec<SharedT
         }
     }
     let mut out: Vec<SharedType> = vec![];
+    // The tables its code uses that a dependency keeps: there is one of each in an app, whoever
+    // uses it.
+    let kept: Vec<(&String, &LibDef)> = pins.iter().filter(|(_, p)| p.tables.is_some()).collect();
+    if !kept.is_empty() {
+        let exports: Vec<String> = r.exports().into_values().collect();
+        let reach = closure_of(cb, &exports).await?;
+        for (alias, pin) in kept {
+            for (made, h) in pin.tables.iter().flatten().filter(|(_, h)| reach.contains(*h)) {
+                let Some((_, table)) = table_library(made).filter(|(lib, _)| *lib == pin.name) else { continue };
+                out.push(SharedType {
+                    dep: alias.clone(),
+                    name: pin.name.clone(),
+                    version: pin.version.clone(),
+                    release: pin.release.clone(),
+                    ty: table.to_string(),
+                    hash: h.clone(),
+                });
+            }
+        }
+    }
     if by_hash.is_empty() {
         return Ok(out);
     }
@@ -83,6 +110,21 @@ pub async fn check_shared(cb: &mut Codebase, pins: &IndexMap<String, LibDef>) ->
     for (alias, pin) in pins {
         check_pin_shared(cb, alias, pin, pins).await?;
     }
+    // One library pinned twice, under two aliases.
+    let mut kept: HashMap<&String, (&String, &String)> = HashMap::new();
+    for (alias, pin) in pins {
+        for (made, h) in pin.tables.iter().flatten() {
+            let (other, of) = *kept.entry(made).or_insert((alias, h));
+            if differs(of, h) {
+                return Err(lib_error(
+                    "S0915",
+                    format!("`{other}` and `{alias}` use two versions of the table `{made}`"),
+                    &["pin one version of the library that keeps it"],
+                    &["an app has one of each of a library's tables, whoever uses it"],
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -102,8 +144,8 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
                         alias,
                     ));
                 }
-                Some((a2, p2)) if p2.exports.get(&st.ty).is_none_or(|h| differs(h, &st.hash)) => {
-                    let what = if p2.exports.contains_key(&st.ty) { "a different" } else { "no" };
+                Some((a2, p2)) if st.of(p2).is_none_or(|h| differs(h, &st.hash)) => {
+                    let what = if st.of(p2).is_some() { "a different" } else { "no" };
                     return Err(shared_error(
                         format!(
                             "`{alias}` ({} {}) was built on {} {}, and its API uses `{}`; `{a2}` here is {} {}, which has {what} `{}`",

@@ -13,7 +13,7 @@ use shadow_core::strip::strip_names;
 use shadow_deploy::sigs::{self, parse_public};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::trust::{Signature, parse_signature};
-use shadow_lang::core::{direct_deps, grant_covers, granted_effects, map_expr, walk_expr};
+use shadow_lang::core::{direct_deps, grant_covers, granted_effects, library_table, map_expr, table_eff, table_library, walk_expr};
 use shadow_store::{MemoryStore, ObjectStore};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -686,7 +686,7 @@ pub async fn use_toolchain_docs(cb: &mut Codebase) -> Result<()> {
 
 /// What a branch would export as a library: its names written `pub` (`public`), or, for a
 /// branch written before `pub` existed (`None`: the sources of older std releases), every name
-/// without an `internal` segment. Tests and pins are never exported; tables cannot be.
+/// without an `internal` segment. Tests and pins are never exported.
 pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) -> Result<serde_json::Map<String, Value>> {
     let pins = shadow_codebase::libs_of(ns, cb);
     let mut names: Vec<(&String, &String)> = ns.iter().collect();
@@ -708,14 +708,6 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
         }
         match &*d {
             Def::Test(_) | Def::Lib(_) => continue,
-            Def::Table(_) => {
-                return Err(lib_error(
-                    "S0909",
-                    format!("`{n}` is a table, and a library cannot hold tables"),
-                    &["take a `Table<k, r>` as an argument instead, and keep the table in the app"],
-                    &[],
-                ));
-            }
             _ => {}
         }
         out.insert(n.clone(), Value::String(h.clone()));
@@ -743,7 +735,7 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
 
 /// The library's own types an export's type mentions that it does not export.
 /// The types an export shows its callers: a function's signature, or a type's fields and
-/// constructor arguments (an opaque type shows none).
+/// constructor arguments (an opaque type shows none), or a table's key and rows.
 pub fn api_types(d: &Def) -> Vec<shadow_core::ast::Type> {
     let mut types = vec![];
     match d {
@@ -756,6 +748,7 @@ pub fn api_types(d: &Def) -> Vec<shadow_core::ast::Type> {
                 types.extend(args.iter().cloned());
             }
         }
+        Def::Table(t) => types.extend([t.key.clone(), t.row.clone()]),
         _ => {}
     }
     types
@@ -810,6 +803,9 @@ pub struct Verified {
     pub human: bool,
     pub footprint: Vec<String>,
     pub sealed: BTreeMap<String, String>,
+    /// The tables its exports use, its own and its dependencies': the name each was made with,
+    /// and its hash.
+    pub tables: BTreeMap<String, String>,
     pub closure: BTreeSet<String>,
 }
 
@@ -827,7 +823,7 @@ pub fn grant_form(cb: &Codebase, e: &str) -> String {
 
 /// Verify a release already in the codebase's store: its signature (or, for the standard
 /// library, that this toolchain builds the same bytes), its exports and dependency pins, no
-/// tables, and every definition it brings in re-checked to the same bytes.
+/// tables but its own, and every definition it brings in re-checked to the same bytes.
 pub async fn verify_release(cb: &mut Codebase, h: &str, memo: &mut HashMap<String, Verified>) -> Result<Verified> {
     read_release(cb, h, memo, true).await
 }
@@ -866,7 +862,7 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 return Err(lib_error("S0903", format!("{who}: export `{n}` is not in the library's namespace"), &[], &[]));
             }
             let d = cb.def(&eh);
-            if matches!(&*d, Def::Lib(_) | Def::Test(_) | Def::Table(_)) {
+            if matches!(&*d, Def::Lib(_) | Def::Test(_)) {
                 return Err(lib_error("S0903", format!("{who}: `{n}` is a {} and cannot be exported", def_kind(&d)), &[], &[]));
             }
             if pins.keys().any(|a| n.starts_with(&format!("{a}."))) {
@@ -917,12 +913,14 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
             }
         }
         for x in &owned {
-            if let Some(Def::Table(t)) = cb.try_def(x).as_deref() {
+            if let Some(Def::Table(t)) = cb.try_def(x).as_deref()
+                && table_library(&t.name).is_none_or(|(lib, _)| lib != r.name())
+            {
                 return Err(lib_error(
                     "S0909",
-                    format!("{who}: a library cannot hold a table (`{}`)", t.name),
-                    &["take a `Table<k, r>` as an argument instead"],
-                    &[],
+                    format!("{who}: it declares the table `{}`, which is not one of its own (`{}`)", t.name, library_table(r.name(), "*")),
+                    &["do not install it"],
+                    &["a library's tables carry its name, so it can't reach the rows of an app or of another library"],
                 ));
             }
         }
@@ -1008,7 +1006,18 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
         let export_roots: Vec<String> = r.exports().into_values().collect();
         let reach = closure_of(cb, &export_roots).await?;
         let mut footprint = BTreeSet::new();
+        let mut tables = BTreeMap::new();
         for x in &reach {
+            if let Some(Def::Table(t)) = cb.try_def(x).as_deref()
+                && let Some(other) = tables.insert(t.name.clone(), x.clone())
+            {
+                return Err(lib_error(
+                    "S0909",
+                    format!("{who}: its code uses two versions of the table `{}`, {} and {}", t.name, short_hash(&other), short_hash(x)),
+                    &["pin one version of the library that keeps it"],
+                    &[],
+                ));
+            }
             if let Some(d) = cb.try_def(x)
                 && let Some(t) = d.as_term()
                 && let shadow_core::ast::Type::Fn { eff, .. } = &t.sig
@@ -1018,7 +1027,7 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 }
             }
         }
-        let v = Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint: footprint.into_iter().collect(), sealed, closure };
+        let v = Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint: footprint.into_iter().collect(), sealed, tables, closure };
         memo.insert(h.to_string(), v.clone());
         Ok(v)
     })
@@ -1044,7 +1053,9 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
             &[],
         ));
     }
-    let missing: Vec<&String> = v.footprint.iter().filter(|e| !grant_covers(allow.iter(), e)).collect();
+    // Its own tables hold nothing until it writes to them.
+    let own = |e: &str| table_eff(e).and_then(table_library).is_some_and(|(lib, _)| lib == v.release.name());
+    let missing: Vec<&String> = v.footprint.iter().filter(|e| !own(e) && !grant_covers(allow.iter(), e)).collect();
     if !missing.is_empty() {
         // The order: what is allowed so far, then what is missing.
         let mut order: Vec<String> = vec![];
@@ -1074,7 +1085,10 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
         e.detail.insert("missing".into(), json!(missing));
         return Err(e);
     }
-    let allow: BTreeSet<String> = allow.iter().cloned().collect();
+    let mut allow: BTreeSet<String> = allow.iter().cloned().collect();
+    if v.footprint.iter().any(|e| own(e)) {
+        allow.insert(format!("Db<{}>", library_table(v.release.name(), "*")));
+    }
     let pin = LibDef {
         name: v.release.name().into(),
         version: v.release.version().into(),
@@ -1085,6 +1099,7 @@ pub fn make_pin(cb: &mut Codebase, v: &Verified, allow: &[String], require_human
         human: v.human,
         require_human,
         sealed: (!v.sealed.is_empty()).then(|| v.sealed.clone()),
+        tables: (!v.tables.is_empty()).then(|| v.tables.clone()),
         source: source.map(str::to_string),
     };
     Ok(cb.put_lib(pin))

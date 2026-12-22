@@ -6,7 +6,7 @@ use serde_json::json;
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
-use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode, table_of};
+use shadow_lang::core::{is_builtin_typedef, library_table, map_expr, plain_encode, table_of};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
@@ -274,10 +274,14 @@ impl Ctx<'_> {
         if let Some(made) = self.batch_tables.get(name) {
             return Some(made.clone());
         }
-        match self.cb.try_def(self.ns.get(name)?).as_deref() {
-            Some(Def::Table(t)) => Some(t.name.clone()),
-            _ => None,
+        if let Some(Def::Table(t)) = self.ns.get(name).and_then(|h| self.cb.try_def(h)).as_deref() {
+            return Some(t.name.clone());
         }
+        // An effect may name a library's tables that code can't: its private ones, and all of them.
+        let (alias, rest) = name.split_once('.')?;
+        let Some(Def::Lib(lib)) = self.ns.get(alias).and_then(|h| self.cb.try_def(h)).as_deref().cloned() else { return None };
+        let (tables, made) = (lib.tables?, library_table(&lib.name, rest));
+        (rest == "*" || tables.contains_key(&made)).then_some(made)
     }
     /// A definition by its full name: a reference stays the name it was written with until the
     /// patch is hashed.

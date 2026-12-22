@@ -846,9 +846,14 @@ pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<F
     // unused effects
     if let (false, Some(performed), shadow_core::ast::Type::Fn { eff, .. }) = (is_test, env.performed, &d.sig) {
         let performed: HashSet<&str> = performed.iter().map(|s| s.as_str()).collect();
-        // A bare `Db` is used by a call that performs `Db<links>`; a local effect by any use of it.
+        // A bare `Db` is used by a call that performs `Db<links>`, and a library's tables by one of
+        // them; a local effect by any use of it.
         let head = |e: &str| -> String { if e.starts_with('#') { e.find('[').map_or(e, |i| &e[..i]).to_string() } else { eff_base(e).to_string() } };
-        let used = |e: &str| performed.contains(e) || performed.iter().any(|p| head(p) == e || (e.starts_with('#') && head(p) == head(e)));
+        let all_of = |e: &str| table_eff(e).is_some_and(|t| t.ends_with(".*"));
+        let used = |e: &str| {
+            performed.contains(e)
+                || performed.iter().any(|p| head(p) == e || (e.starts_with('#') && head(p) == head(e)) || (all_of(e) && grant_covers([e.to_string()].iter(), p)))
+        };
         let unused: Vec<&String> = eff.iter().filter(|e| !used(e)).collect();
         if !unused.is_empty() {
             let keep: Vec<&String> = eff.iter().filter(|e| used(e)).collect();

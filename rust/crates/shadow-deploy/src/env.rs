@@ -177,7 +177,13 @@ fn check_grant(g: &str) -> Result<()> {
         let mut c = s.chars();
         c.next().is_some_and(|f| f.is_ascii_alphabetic() || f == '_') && c.all(|x| x.is_ascii_alphanumeric() || x == '_' || x == '.')
     };
-    if base == "Db" && ident(plain_name(ix)) {
+    // A library's table is `acme/accounts.users`, and `acme/accounts.*` are all of them.
+    let table = match shadow_lang::core::table_library(ix) {
+        Some((lib, table)) if lib.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'/') => table,
+        Some(_) => "",
+        None => ix,
+    };
+    if base == "Db" && (ident(plain_name(table)) || (table == "*" && ix != "*")) {
         return Ok(());
     }
     if (base == "Http" || base == "Net") && (ix == shadow_lang::core::PUBLIC || normalize_origin(ix).as_deref() == Some(ix)) {
@@ -189,7 +195,7 @@ fn check_grant(g: &str) -> Result<()> {
     Err(Box::new(ShadowError::new(
         "config",
         format!(
-            "'{g}' is not a grant: narrow Db to a table (Db<links>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
+            "'{g}' is not a grant: narrow Db to a table (Db<links>), to a library's table (Db<acme/accounts.users>) or all of its tables (Db<acme/accounts.*>), Http or Net to an origin (Net<https://api.example.com>) or to public (Net<public>, any address on the public internet) or Objects to a key prefix ending in / (Objects<uploads/>)"
         ),
         None,
         Map::new(),
@@ -2011,6 +2017,18 @@ impl Environments {
         for d in self.cb.defs_snapshot().keys() {
             if let Some(n) = names.type_(d) {
                 out.insert(d.clone(), if ns.get(&n) == Some(d) { n } else { format!("an earlier {n}") });
+            }
+        }
+        // The rows of a library's private tables: their types have no name here.
+        for (alias, pin) in shadow_codebase::libs_of(ns, &self.cb) {
+            for h in pin.tables.iter().flatten().map(|(_, h)| h) {
+                if let Some(Def::Table(t)) = self.cb.try_def(h).as_deref()
+                    && let Type::Named { h, .. } = &t.row
+                    && let Some(Def::Type(row)) = self.cb.try_def(h).as_deref()
+                    && ns.get(out.get(h).map_or("", String::as_str)) != Some(h)
+                {
+                    out.insert(h.clone(), format!("{alias}.{}", plain_name(&row.name)));
+                }
             }
         }
         out
