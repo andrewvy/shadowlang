@@ -99,6 +99,8 @@ async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
     assert!(found("ntsadd").contains(&"notes.add".to_string()));
     let get = found("get");
     assert!(get.contains(&"notes.get".to_string()) && get.contains(&"api.getUser".to_string()) && !get.contains(&"greet".to_string()), "{get:?}");
+    let put = found("put");
+    assert!(put.contains(&"Table.put".to_string()) && !put.contains(&"shop.checkout".to_string()), "nor when something built in does: {put:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

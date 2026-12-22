@@ -362,29 +362,18 @@ impl<'a> Navigator<'a> {
         let naming = cb.naming(ns);
         let mut found: Vec<(&String, &String, f64)> =
             ns.iter().filter_map(|(name, hash)| Some((name, hash, if text.is_empty() { LOOSE } else { score(name)? }))).collect();
+        let built_in = tables().builtins.iter().filter(|(name, _)| has_letter(name) && !text.is_empty());
+        let built_in: Vec<_> = built_in.filter_map(|(name, b)| Some((name, b, score(name).filter(|s| *s <= 2.0)?))).collect();
         // The letters somewhere in a name say little: only when nothing matches better.
-        if found.iter().any(|(_, _, s)| *s < LOOSE) {
+        if !built_in.is_empty() || found.iter().any(|(_, _, s)| *s < LOOSE) {
             found.retain(|(_, _, s)| *s < LOOSE);
         }
         for (name, hash, s) in found {
             out.push(Self::hit(cb, &naming, name, hash, s, None));
         }
-        for (name, b) in &tables().builtins {
-            if !has_letter(name) || text.is_empty() {
-                continue;
-            }
-            if let Some(s) = score(name)
-                && s <= 2.0
-            {
-                out.push(Hit {
-                    name: name.clone(),
-                    hash: None,
-                    kind: "builtin".into(),
-                    sig: print_type(&b.sig, &names, None, &[]),
-                    score: s + BUILT_IN,
-                    why: None,
-                });
-            }
+        for (name, b, s) in built_in {
+            let sig = print_type(&b.sig, &names, None, &[]);
+            out.push(Hit { name: name.clone(), hash: None, kind: "builtin".into(), sig, score: s + BUILT_IN, why: None });
         }
         out.sort_by(by_score);
         out.truncate(limit);
