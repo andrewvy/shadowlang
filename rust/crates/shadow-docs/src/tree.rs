@@ -184,6 +184,37 @@ pub fn title_block(blocks: &[Block]) -> Option<&Block> {
 
 /// Parse stored doc text into blocks.
 pub fn parse(md: &str) -> Vec<Block> {
+    parse_with(md, false)
+}
+
+/// Every inline of these blocks, outermost first.
+pub(crate) fn each_inline(blocks: &mut [Block], f: &mut dyn FnMut(&mut Inline)) {
+    fn walk(inl: &mut [Inline], f: &mut dyn FnMut(&mut Inline)) {
+        for i in inl {
+            f(i);
+            match i {
+                Inline::Em { inl } | Inline::Strong { inl } | Inline::Strike { inl } => walk(inl, f),
+                // What is a link already stays the link it is.
+                Inline::Text { .. } | Inline::Code { .. } | Inline::Link { .. } | Inline::Ref { .. } | Inline::Break => {}
+            }
+        }
+    }
+    for b in blocks {
+        match b {
+            Block::P { inl } | Block::H { inl, .. } => walk(inl, f),
+            Block::List { items, .. } => items.iter_mut().for_each(|it| each_inline(it, f)),
+            Block::Quote { blocks, .. } => each_inline(blocks, f),
+            Block::Table { head, rows } => {
+                head.iter_mut().for_each(|c| walk(c, f));
+                rows.iter_mut().flatten().for_each(|c| walk(c, f));
+            }
+            Block::Code { .. } | Block::Rule => {}
+        }
+    }
+}
+
+/// `lines`: a line's end is one, as in a message, rather than a space, as in a document.
+pub(crate) fn parse_with(md: &str, lines: bool) -> Vec<Block> {
     let mut b = Builder { stack: vec![], blocks: vec![], table_head: vec![], table_rows: vec![], row: vec![], in_head: false };
     for ev in Parser::new_ext(md, options()) {
         match ev {
@@ -316,6 +347,7 @@ pub fn parse(md: &str) -> Vec<Block> {
             // Raw HTML is shown as the text it is.
             Event::Html(t) | Event::InlineHtml(t) => b.push_inline(Inline::Text { t: t.to_string() }),
             Event::FootnoteReference(t) => b.push_inline(Inline::Text { t: format!("[^{t}]") }),
+            Event::SoftBreak if lines => b.push_inline(Inline::Break),
             Event::SoftBreak => b.push_inline(Inline::Text { t: " ".into() }),
             Event::HardBreak => b.push_inline(Inline::Break),
             Event::Rule => b.push_block(Block::Rule),

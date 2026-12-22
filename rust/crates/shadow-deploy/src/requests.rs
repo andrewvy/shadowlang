@@ -122,6 +122,10 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     pub at: String,
+    /// The text as blocks a page can lay out, its names linked (`shadow_docs::render::message`):
+    /// only in a `View`.
+    #[serde(skip_deserializing, skip_serializing_if = "Value::is_null")]
+    pub doc: Value,
 }
 
 /// What opening a request needs.
@@ -138,6 +142,8 @@ pub struct Opening {
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub request: Request,
+    /// The request's description as blocks a page can lay out, its names linked.
+    pub about: Value,
     /// The changes it brings (or brought, once merged), in the order they apply.
     pub changes: Vec<Change>,
     pub names: Vec<NameChange>,
@@ -566,6 +572,7 @@ pub async fn comment(store: &dyn ObjectStore, n: u64, author: &str, responsible:
         name: about.map(|a| a.0.to_string()),
         hash: about.map(|a| a.1.to_string()),
         at: iso_now(),
+        doc: Value::Null,
     };
     // Numbered in the order they are written: the next free number.
     for _ in 0..8 {
@@ -760,10 +767,11 @@ pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<Vi
 
 /// A request as a review opens it: everything about it, and every name it writes, the first
 /// ones with their code (as many as show `room` lines). `view.names` stays empty.
-pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize) -> Result<(View, Outline)> {
+/// Lines wrap after `width` characters where it is shown, when they do.
+pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize, width: Option<usize>) -> Result<(View, Outline)> {
     let (v, diff) = compared(cb, trust, n, since).await?;
     let o = match diff {
-        Some(d) => d.outline(cb, room).await,
+        Some(d) => d.outline(cb, room, width).await,
         None => Outline::default(),
     };
     Ok((v, o))
@@ -797,6 +805,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
     };
     let mut v = View {
         request: r,
+        about: json!([]),
         changes: vec![],
         names: vec![],
         more_names: 0,
@@ -817,24 +826,25 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
         let wrote: Vec<Wrote> = v.changes.iter().map(Wrote::change).collect();
         let diff = Comparison::new(cb, before, after, &wrote).await;
+        lay_out(&mut v, Some(&diff));
         return Ok((v, Some(diff)));
     }
     if cb.get_branch(&v.request.target).await?.is_none() {
         v.blocked = Some(format!("branch '{}' is gone", v.request.target));
+        lay_out(&mut v, None);
         return Ok((v, None));
     }
     let p = cb.preview(&v.request.target, &offered).await?;
+    let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
+    let whole = Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await;
     let diff = match earlier {
         Some(heads) => {
             let was = cb.preview(&v.request.target, &heads).await?;
             let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
             let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
-            Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await
+            Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await.part_of(whole)
         }
-        None => {
-            let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
-            Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await
-        }
+        None => whole,
     };
     let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
     let open = v.request.state == "open";
@@ -843,5 +853,18 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
     v.mergeable = open && v.blocked.is_none();
     v.result = open.then_some((p.base, p.before, p.ns));
     (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
+    lay_out(&mut v, Some(&diff));
     Ok((v, Some(diff)))
+}
+
+/// What people wrote on a request, as blocks, with the names of its code linked.
+fn lay_out(v: &mut View, diff: Option<&Comparison>) {
+    let kind = |n: &str| match diff {
+        Some(d) if d.knows(n) => Some("def"),
+        _ => shadow_lang::mark::is_builtin(n).then_some("builtin"),
+    };
+    v.about = shadow_docs::render::message(&v.request.description, &kind);
+    for c in &mut v.comments {
+        c.doc = shadow_docs::render::message(&c.text, &kind);
+    }
 }

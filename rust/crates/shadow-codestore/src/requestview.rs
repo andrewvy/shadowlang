@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
 //! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
 //! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
@@ -14,6 +14,7 @@
 //!
 //! `since=<revision>`, on an outline and its names, compares with what that revision of the
 //! request would have given instead of with the target: what changed since someone read it.
+//! `width=<characters>`, on an outline, counts a name's `rows` with its lines wrapped there.
 //!
 //! Reading needs read scope; the rest needs write or admin. A request's `author` is the
 //! token's principal and `responsible` the person answerable for it, whatever the body says.
@@ -95,7 +96,7 @@ fn outline_json(mut v: Value, o: Outline, changes: Vec<Value>) -> Value {
 }
 
 /// Answer `GET /v1/requests..`: `parts` is the path after it.
-async fn read(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
+async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str], query: &HashMap<String, String>) -> R<Value> {
     let trust = envs.trust().await?;
     let trust = trust.as_deref();
     let since = count(query, "since")?;
@@ -122,10 +123,14 @@ async fn read(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<
         }
         [n] => match count(query, "outline")? {
             Some(room) => {
-                let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM)).await?;
+                let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM), count(query, "width")?).await?;
                 v.checks = requests::kept_checks(envs, &v).await?;
                 let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time)).collect();
-                Ok(outline_json(json!(v), o, changes))
+                let mut out = outline_json(json!(v), o, changes);
+                if let Some(m) = &v.request.merged {
+                    out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
+                }
+                Ok(out)
             }
             None => {
                 let mut v = requests::view(&mut envs.cb, trust, number(n)?).await?;
@@ -135,7 +140,7 @@ async fn read(envs: &mut Environments, p: &str, parts: &[&str], query: &HashMap<
         },
         [n, "names"] => Ok(json!({ "names": requests::entries(&mut envs.cb, trust, number(n)?, since, &names_of(query)?).await? })),
         [n, "checks"] => {
-            let (v, _) = requests::outline(&mut envs.cb, trust, number(n)?, None, 0).await?;
+            let (v, _) = requests::outline(&mut envs.cb, trust, number(n)?, None, 0, None).await?;
             Ok(json!({ "checks": checks(envs, &v).await? }))
         }
         _ => Err(err("missing", format!("no such endpoint {p}"))),
@@ -170,7 +175,7 @@ async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashM
     let diff = Comparison::new(cb, before, after, &wrote).await;
     match parts {
         [] => {
-            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM)).await;
+            let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?).await;
             let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time)).collect();
             Ok(outline_json(json!({}), o, changes))
         }
@@ -209,7 +214,7 @@ pub(crate) async fn handle(
                 *slot = Some(svc.code_reader()?);
             }
             let Some(envs) = slot.as_mut() else { return Err(err("internal", "no code reader")) };
-            if comparing { compare(envs, p, &parts, query).await } else { read(envs, p, &parts, query).await }
+            if comparing { compare(envs, p, &parts, query).await } else { read(envs, tok, p, &parts, query).await }
         };
         return match tokio::time::timeout(DEADLINE, work).await {
             Ok(v) => Ok(Some(json_res(200, &v?))),

@@ -144,7 +144,7 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(r["id"], json!(id));
     assert_eq!(r["env"], json!("prod"));
     assert_eq!(r["kind"], json!("promote"));
-    assert_eq!(r["title"], json!("Say goodbye too"));
+    assert_eq!((&r["title"], &r["changes"]), (&json!("Say goodbye too"), &json!(1)));
     assert_eq!(r["defs"]["added"], json!(["api.bye"]));
     assert_eq!(r["defs"]["changed"], json!(["api.hello", "helloGreets"]));
     assert_eq!(r["routes"]["changed"], json!(["GET /hello/:name"]));
@@ -243,11 +243,39 @@ async fn a_request_the_environment_moved_past_is_closed() {
     assert!(created.windows(2).all(|w| w[0] >= w[1]), "{v}");
     let (st, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
     assert_eq!(st, 200);
-    assert_eq!(v["open"], json!(false));
+    assert_eq!((&v["open"], &v["outcome"]), (&json!(false), &json!("done")));
     assert!(v["evidence"].is_null());
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(v["envs"][0]["ns"], json!(ns2));
     assert_eq!(v["envs"][0]["history"].as_array().unwrap().len(), 1);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_to_change_the_configuration_shows_what_it_does() {
+    let (svc, dir, mut pk, mut envs, ns2, id) = project().await;
+    let reader = add_token(&dir, "agent:reader", &["read".into()], None).unwrap();
+    let review = async |id: &str| {
+        let (st, v) = api(&svc.url, &reader, "GET", &format!("/v1/deploy/review?env=prod&id={id}"), None).await;
+        assert_eq!(st, 200, "{v}");
+        v
+    };
+    let grants = vec!["Clock".to_string(), "Log".to_string()];
+    let e = envs.configure("prod", None, Some(grants), None, "agent:claude", None).await.expect_err("a pending request");
+    let config = e.detail["request"].as_str().unwrap().to_string();
+    let v = review(&config).await;
+    assert_eq!((&v["request"]["kind"], &v["open"], &v["outcome"], &v["matches"]), (&json!("configure"), &json!(true), &Value::Null, &json!(true)), "{v}");
+    assert_eq!((&v["evidence"]["grants"]["added"], &v["evidence"]["grants"]["removed"]), (&json!(["Clock"]), &json!([])), "{v}");
+
+    // Once the environment moved past it, it is closed; it never got its grant.
+    let agent = store(&svc, &add_token(&dir, "agent:a2", &["write".into()], None).unwrap());
+    let link = agent.approval_link("prod", &id).await.unwrap();
+    let lk = link.split("#k=").nth(1).unwrap().to_string();
+    let shown = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
+    post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&shown["request"]) })).await;
+    envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
+    let v = review(&config).await;
+    assert_eq!((&v["open"], &v["outcome"], &v["evidence"]), (&json!(false), &json!("closed"), &Value::Null), "{v}");
     svc.close().await;
 }
 

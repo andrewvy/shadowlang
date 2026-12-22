@@ -32,7 +32,7 @@ pub(crate) async fn show(ws: &mut Workspace, a: &Args, n: u64, line: &dyn Fn(&re
         return Ok(0);
     }
     let room = if a.on("all") { usize::MAX } else { WHOLE };
-    let (mut v, o) = requests::outline(&mut ws.envs.cb, trust, n, None, room).await?;
+    let (mut v, o) = requests::outline(&mut ws.envs.cb, trust, n, None, room, None).await?;
     v.checks = requests::checks(&mut ws.envs, &v).await?;
     let mut t = vec![line(&v.request)];
     if !v.request.description.is_empty() {

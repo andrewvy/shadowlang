@@ -29,7 +29,7 @@ async fn open(cb: &mut Codebase) {
 }
 
 async fn outline(cb: &mut Codebase, since: Option<usize>, room: usize) -> Outline {
-    requests::outline(cb, None, 1, since, room).await.unwrap().1
+    requests::outline(cb, None, 1, since, room, None).await.unwrap().1
 }
 
 fn names(o: &Outline) -> Vec<&str> {
@@ -69,6 +69,17 @@ async fn names_come_in_the_order_their_author_wrote_them_and_followers_apart() {
     // Someone who follows a link to a follower sees it too.
     let total = requests::entries(&mut cb, None, 1, None, &["total"]).await.unwrap();
     assert_eq!((total[0].added, total[0].removed), (0, 0));
+}
+
+#[tokio::test]
+async fn rows_say_how_high_the_code_is_where_lines_wrap() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn f(): Text { \"short\" }", "base").await;
+    cb.fork("main", "next").await.unwrap();
+    edit(&mut cb, "next", &format!("fn f(): Text {{ \"{}\" }}", "long ".repeat(30)), "Longer").await;
+    open(&mut cb).await;
+    let mut rows = async |width| requests::outline(&mut cb, None, 1, None, 0, width).await.unwrap().1.names[0].rows;
+    assert_eq!((rows(None).await, rows(Some(100)).await, rows(Some(50)).await), (4, 5, 7), "the line it adds has 154 characters");
 }
 
 #[tokio::test]
@@ -163,11 +174,14 @@ async fn a_revision_shows_what_is_new_since_the_one_before_and_what_was_seen_sta
     let code = json!(entry(&since, "count").code);
     let was: Vec<&Value> = code[0]["lines"].as_array().unwrap().iter().filter(|l| l["op"] == "-").collect();
     assert!(was.len() == 1 && was[0]["s"].to_string().contains('3'), "{code}");
-    assert!(requests::outline(&mut cb, None, 1, Some(3), 0).await.is_err(), "there is no revision 3");
+    // Who reads only what changed since has seen all of it, so it counts as seen in the whole.
+    let part = requests::entries(&mut cb, None, 1, Some(1), &["count"]).await.unwrap();
+    assert!(part[0].seen == entry(&now, "count").seen && entry(&since, "count").seen == part[0].seen);
+    assert!(requests::outline(&mut cb, None, 1, Some(3), 0, None).await.is_err(), "there is no revision 3");
     // Merged, there is nothing left to compare a revision with.
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
     assert_eq!(names(&outline(&mut cb, None, 100).await), ["price", "count", "total", "totalIsTen"]);
-    assert!(requests::outline(&mut cb, None, 1, Some(1), 0).await.is_err());
+    assert!(requests::outline(&mut cb, None, 1, Some(1), 0, None).await.is_err());
 }
 
 #[tokio::test]
@@ -209,7 +223,7 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
             None => Default::default(),
         };
         let after = cb.get_ns(to).await.unwrap();
-        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100).await;
+        let o = Comparison::new(cb, before, after, &wrote).await.outline(cb, 100, None).await;
         (patches.map(|ps| ps.iter().map(|(_, p)| p.intent.clone()).collect::<Vec<_>>()), o)
     };
     let (intents, o) = compare(&mut cb, Some(&served), &offered).await;

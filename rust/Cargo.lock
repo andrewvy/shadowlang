@@ -2875,6 +2875,7 @@ dependencies = [
  "sha2",
  "shadow-codebase",
  "shadow-core",
+ "shadow-docs",
  "shadow-lang",
  "shadow-runtime",
  "shadow-store",
