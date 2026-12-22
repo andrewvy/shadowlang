@@ -3,27 +3,43 @@
 //! it is true or false, never NULL, so `not` means what the plan says.
 
 use crate::columns::{Column, Keeps, Layout};
-use crate::driver::{Cmp, Expr, Kind, Order, SqlValue, Stmt};
+use crate::driver::{Cmp, Expr, Kind, Order, Place, SqlValue, Stmt};
 use shadow_runtime::eval::{Error, rt_error};
-use shadow_runtime::plan::{Cell, CmpOp, Col, Cond, Plan, TextOp};
+use shadow_runtime::plan::{Cell, CmpOp, Col, Cond, Kind as Compared, Plan, TextOp};
 
-fn field<'a>(l: &'a Layout, name: &str) -> Option<&'a Column> {
-    l.columns.iter().find(|c| c.field.as_deref() == Some(name))
+/// The column that the field at the end of `path` is in, and the way from there: a field inside
+/// another is in the JSON of that one's column.
+fn field<'a, 'b>(l: &'a Layout, path: &'b [String]) -> Option<(&'a Column, &'b [String])> {
+    if let [c] = l.columns.as_slice()
+        && c.field.is_none()
+    {
+        return Some((c, path));
+    }
+    let (first, rest) = path.split_first()?;
+    Some((l.columns.iter().find(|c| c.field.as_ref() == Some(first))?, rest))
 }
 
-/// The column of a plan's column, its kind and whether it can be NULL.
-fn col(l: &Layout, c: &Col) -> Result<(String, Kind, bool), Error> {
+/// Where a plan's column is, its kind and whether it can be NULL.
+fn col(l: &Layout, c: &Col) -> Result<(Place, Kind, bool), Error> {
     match c {
-        Col::Key => Ok((l.key.name.clone(), l.key.kind, false)),
-        Col::Field { name, .. } => {
-            let c = field(l, name).ok_or_else(|| rt_error("query", format!("no column for field {name}")))?;
-            Ok((c.name.clone(), c.keeps.kind(), c.nullable))
+        Col::Key => Ok((l.key.name.as_str().into(), l.key.kind, false)),
+        Col::Field { path, is } => {
+            let (c, rest) = field(l, path).ok_or_else(|| rt_error("query", format!("no column for field {}", path.join("."))))?;
+            let kind = match is.kind {
+                Compared::Int => Kind::Int,
+                Compared::Text | Compared::Names(_) => Kind::Text,
+                Compared::Bool => Kind::Bool,
+                Compared::Bytes => Kind::Bytes,
+                Compared::Other => Kind::Json,
+            };
+            Ok((Place { col: c.name.clone(), path: rest.to_vec() }, kind, is.nullable))
         }
     }
 }
 
 /// Whether a database can run the plan on these columns. It can't compare one that is kept as
-/// JSON, as an earlier build did with a type whose constructors take no arguments.
+/// JSON, as an earlier build did with a type whose constructors take no arguments, and not the
+/// bytes inside one, which are base64 there.
 pub fn can_run(l: &Layout, plan: &Plan) -> bool {
     fn cond(c: &Cond, ok: &impl Fn(&Col) -> bool) -> bool {
         match c {
@@ -35,7 +51,10 @@ pub fn can_run(l: &Layout, plan: &Plan) -> bool {
     }
     let ok = |c: &Col| match c {
         Col::Key => true,
-        Col::Field { name, .. } => field(l, name).is_some_and(|c| c.keeps != Keeps::Json),
+        Col::Field { path, is } => field(l, path).is_some_and(|(c, rest)| match c.keeps {
+            Keeps::Json => !rest.is_empty() && is.kind != Compared::Bytes,
+            _ => rest.is_empty(),
+        }),
     };
     cond(&plan.cond, &ok) && plan.order.iter().all(|o| ok(&o.col))
 }

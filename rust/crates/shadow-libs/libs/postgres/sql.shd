@@ -8,8 +8,12 @@ pub type pg.Kind = KInt | KText | KBool | KBytes | KJson
 
 pub type pg.Op = OpEq | OpNe | OpLt | OpLe | OpGt | OpGe
 
+// What a condition or a sort reads of a row: a column, or a value inside one that holds JSON, by
+// the names that lead to it.
+pub type pg.Place = { col: Text, path: List<Text> }
+
 // A condition, true or false and never NULL: the engine says where a column may be NULL.
-pub type pg.Expr = ETrue | EFalse | ECmp(Text, pg.Kind, pg.Op, pg.V) | EIsNull(Text) | ENotNull(Text) | EIn(Text, List<pg.V>) | EContains(Text, Text) | EStartsWith(Text, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
+pub type pg.Expr = ETrue | EFalse | ECmp(pg.Place, pg.Kind, pg.Op, pg.V) | EIsNull(pg.Place) | ENotNull(pg.Place) | EIn(pg.Place, pg.Kind, List<pg.V>) | EContains(pg.Place, Text) | EStartsWith(pg.Place, Text) | EAnd(List<pg.Expr>) | EOr(List<pg.Expr>) | ENot(List<pg.Expr>)
 
 pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
 
@@ -18,7 +22,7 @@ pub type pg.Rank = { rank: Int, value: pg.V }
 
 // Ascending puts NULLs first, descending last: None comes before every value. A column that isn't
 // sorted by its values has `ranks` for all of them.
-pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind, nullable: Bool, ranks: List<pg.Rank> }
+pub type pg.Order = { col: pg.Place, desc: Bool, kind: pg.Kind, nullable: Bool, ranks: List<pg.Rank> }
 
 pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
 
@@ -98,21 +102,34 @@ pub fn pg.param(v: pg.V, ps: List<Option<Text>>): pg.Part {
   pg.Part { params: all, text: "$" ++ Int.toText(List.length(all)) }
 }
 
+// A column, or a value inside it: ("address" #>> '{"city"}'), which is text until it is cast.
+pub fn pg.at(p: pg.Place, k: pg.Kind): Text {
+  if List.isEmpty(p.path) { pg.quote(p.col) } else {
+    let path = Text.join(Text.split(pg.names(p.path), "'"), "''");
+    let inside = "(" ++ pg.quote(p.col) ++ " #>> '{" ++ path ++ "}')";
+    match k {
+      KInt => inside ++ "::bigint",
+      KBool => inside ++ "::boolean",
+      _ => inside,
+    }
+  }
+}
+
 // A column in ranges and ORDER BY: text by code point, whatever the database's collation.
-pub fn pg.col(c: Text, k: pg.Kind): Text {
+pub fn pg.col(c: pg.Place, k: pg.Kind): Text {
   match k {
-    KText => pg.quote(c) ++ " COLLATE \"C\"",
-    _ => pg.quote(c),
+    KText => pg.at(c, k) ++ " COLLATE \"C\"",
+    _ => pg.at(c, k),
   }
 }
 
 // A column compared by `op`. Equal means the same bytes in every collation a database can
 // default to, so = and <> name none: Postgres uses an index only for its own collation, and
 // tables made before pg.typeOf said "C" are indexed in the database's.
-pub fn pg.side(c: Text, k: pg.Kind, op: pg.Op): Text {
+pub fn pg.side(c: pg.Place, k: pg.Kind, op: pg.Op): Text {
   match op {
-    OpEq => pg.quote(c),
-    OpNe => pg.quote(c),
+    OpEq => pg.at(c, k),
+    OpNe => pg.at(c, k),
     _ => pg.col(c, k),
   }
 }
@@ -149,9 +166,9 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
       let p = pg.param(v, ps);
       pg.Part { params: p.params, text: pg.side(c, k, op) ++ " " ++ pg.sym(op) ++ " " ++ p.text }
     },
-    EIsNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NULL" },
-    ENotNull(c) => pg.Part { params: ps, text: pg.quote(c) ++ " IS NOT NULL" },
-    EIn(c, vs) => {
+    EIsNull(c) => pg.Part { params: ps, text: pg.at(c, KText) ++ " IS NULL" },
+    ENotNull(c) => pg.Part { params: ps, text: pg.at(c, KText) ++ " IS NOT NULL" },
+    EIn(c, k, vs) => {
       if List.isEmpty(vs) {
         pg.Part { params: ps, text: "FALSE" }
       } else {
@@ -159,16 +176,16 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
           let p = pg.param(v, acc.params);
           pg.Part { params: p.params, text: if acc.text == "" { p.text } else { acc.text ++ ", " ++ p.text } }
         });
-        pg.Part { params: r.params, text: pg.quote(c) ++ " IN (" ++ r.text ++ ")" }
+        pg.Part { params: r.params, text: pg.at(c, k) ++ " IN (" ++ r.text ++ ")" }
       }
     },
     EContains(c, t) => {
       let p = pg.param(VText(t), ps);
-      pg.Part { params: p.params, text: "strpos(" ++ pg.quote(c) ++ ", " ++ p.text ++ ") > 0" }
+      pg.Part { params: p.params, text: "strpos(" ++ pg.at(c, KText) ++ ", " ++ p.text ++ ") > 0" }
     },
     EStartsWith(c, t) => {
       let p = pg.param(VText(t), ps);
-      pg.Part { params: p.params, text: "strpos(" ++ pg.quote(c) ++ ", " ++ p.text ++ ") = 1" }
+      pg.Part { params: p.params, text: "strpos(" ++ pg.at(c, KText) ++ ", " ++ p.text ++ ") = 1" }
     },
     EAnd(xs) => pg.joined(xs, " AND ", "TRUE", ps),
     EOr(xs) => pg.joined(xs, " OR ", "FALSE", ps),
@@ -187,7 +204,7 @@ pub fn pg.order(o: pg.Order, ps: List<Option<Text>>): pg.Part {
   if List.isEmpty(o.ranks) {
     pg.Part { params: ps, text: pg.col(o.col, o.kind) ++ how }
   } else {
-    let r = List.fold(o.ranks, pg.Part { params: ps, text: "CASE " ++ pg.quote(o.col) }, fn(acc, x) => {
+    let r = List.fold(o.ranks, pg.Part { params: ps, text: "CASE " ++ pg.at(o.col, o.kind) }, fn(acc, x) => {
       let p = pg.param(x.value, acc.params);
       pg.Part { params: p.params, text: acc.text ++ " WHEN " ++ p.text ++ " THEN " ++ Int.toText(x.rank) }
     });

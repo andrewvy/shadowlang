@@ -424,8 +424,7 @@ impl MemTables {
             "Table.rows" => Ok(Value::list(self.all(&d).into_iter().map(|r| r.1).collect())),
             "Table.count" => Ok(Value::Int(self.all(&d).len() as i64)),
             "Table.query" | "Table.queryCount" => {
-                let fields = crate::plan::row_fields(&*self.defs, &d.row)?;
-                let plan = crate::plan::check(&crate::value::plain_json(&arg(1)), &|f| fields.get(f).cloned(), crate::plan::key_kind(&d.key))?;
+                let plan = crate::plan::check(&crate::value::plain_json(&arg(1)), &*self.defs, &d)?;
                 let rows = self.all(&d);
                 let get = |r: &(Value, Value), c: &crate::plan::Col| crate::plan::cell(&r.0, &r.1, c);
                 if op == "Table.queryCount" {

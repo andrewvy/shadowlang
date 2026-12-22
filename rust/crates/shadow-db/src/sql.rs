@@ -2,7 +2,7 @@
 //! value is a bound parameter; names are quoted. A driver written in Shadowlang has its own
 //! writer (the Postgres one is in `shadowlang/postgres`).
 
-use crate::driver::{Cmp, Conflict, Dialect, Expr, Kind, Order, SqlValue, Stmt, quote};
+use crate::driver::{Cmp, Conflict, Dialect, Expr, Kind, Order, Place, SqlValue, Stmt, quote};
 
 /// One statement's SQL, as the database runs it: text and its parameters.
 pub type Sql = (String, Vec<SqlValue>);
@@ -18,8 +18,8 @@ impl W<'_> {
         (self.d.param)(self.params.len())
     }
 
-    fn col(&self, c: &str, kind: Kind) -> String {
-        if kind == Kind::Text { format!("{}{}", quote(c), self.d.text_order) } else { quote(c) }
+    fn col(&self, c: &Place, kind: Kind) -> String {
+        if kind == Kind::Text { format!("{}{}", at(c), self.d.text_order) } else { at(c) }
     }
 
     fn expr(&mut self, e: &Expr) -> String {
@@ -38,23 +38,23 @@ impl W<'_> {
                 let p = self.param(value);
                 format!("{} {sym} {p}", self.col(col, *kind))
             }
-            Expr::IsNull(c) => format!("{} IS NULL", quote(c)),
-            Expr::NotNull(c) => format!("{} IS NOT NULL", quote(c)),
+            Expr::IsNull(c) => format!("{} IS NULL", at(c)),
+            Expr::NotNull(c) => format!("{} IS NOT NULL", at(c)),
             Expr::In { col, values, .. } if values.is_empty() => {
                 let _ = col;
                 "1 = 0".into()
             }
             Expr::In { col, values, .. } => {
                 let ps: Vec<String> = values.iter().map(|v| self.param(v)).collect();
-                format!("{} IN ({})", quote(col), ps.join(", "))
+                format!("{} IN ({})", at(col), ps.join(", "))
             }
             Expr::Contains { col, text } => {
                 let p = self.param(&SqlValue::Text(text.clone()));
-                format!("{}({}, {p}) > 0", self.d.find_text, quote(col))
+                format!("{}({}, {p}) > 0", self.d.find_text, at(col))
             }
             Expr::StartsWith { col, text } => {
                 let p = self.param(&SqlValue::Text(text.clone()));
-                format!("{}({}, {p}) = 1", self.d.find_text, quote(col))
+                format!("{}({}, {p}) = 1", self.d.find_text, at(col))
             }
             Expr::And(xs) if xs.is_empty() => "1 = 1".into(),
             Expr::Or(xs) if xs.is_empty() => "1 = 0".into(),
@@ -75,8 +75,17 @@ impl W<'_> {
             return format!("{} {how}", self.col(&o.col, o.kind));
         }
         let ranks: Vec<String> = o.ranks.iter().map(|(v, rank)| format!("WHEN {} THEN {rank}", self.param(v))).collect();
-        format!("CASE {} {} END {how}", quote(&o.col), ranks.join(" "))
+        format!("CASE {} {} END {how}", at(&o.col), ranks.join(" "))
     }
+}
+
+/// A column, or `("address" ->> '$."city"')` for a value inside it.
+fn at(p: &Place) -> String {
+    if p.path.is_empty() {
+        return quote(&p.col);
+    }
+    let path: String = p.path.iter().map(|n| format!(".{}", quote(n))).collect();
+    format!("({} ->> '${}')", quote(&p.col), path.replace('\'', "''"))
 }
 
 fn names(cols: &[String]) -> String {
