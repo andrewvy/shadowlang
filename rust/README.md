@@ -162,7 +162,7 @@ lists each file and the test that reads it.
 
 ## Commands
 
-`shadow help` lists every command. A few:
+`shadow help all` lists every command. A few:
 
     shadow store verify [<store dir>]   # every immutable object hashes to its key, every pack to its name
     shadow store upgrade [<dir>|<bucket>]   # format 2: code in packs (docs/storage.md); not for a store a Hub serves

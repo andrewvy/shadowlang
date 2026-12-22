@@ -395,7 +395,10 @@ pub fn format_evidence(e: &Evidence) -> String {
     lines.push(format!("{} {}: {} -> {}", e.kind, e.env, e.from.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into()), short_hash(&e.to)));
     let ran = e.tests.iter().filter(|t| !t.cached).count();
     let pass = e.tests.iter().filter(|t| t.pass).count();
-    lines.push(format!("  tests: {pass}/{} pass ({ran} run, {} cached by hash)", e.tests.len(), e.tests.len() - ran));
+    lines.push(match e.tests.len() {
+        0 => "  tests: none".into(),
+        n => format!("  tests: {pass}/{n} pass ({ran} run, {} cached by hash)", n - ran),
+    });
     for t in e.tests.iter().filter(|t| !t.pass) {
         lines.push(format!("    ✗ {}: {}", t.name, t.error.as_deref().unwrap_or("undefined")));
     }
