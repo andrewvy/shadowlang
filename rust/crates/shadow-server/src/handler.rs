@@ -85,9 +85,9 @@ pub struct Uploads(Mutex<HashMap<String, Held>>);
 type Held = (Arc<Vec<u8>>, usize);
 
 impl Uploads {
-    pub fn hold(&self, sha: &str, bytes: Vec<u8>) {
+    pub fn hold(&self, sha: &str, bytes: Arc<Vec<u8>>) {
         let mut m = self.0.lock().unwrap();
-        m.entry(sha.to_string()).or_insert_with(|| (Arc::new(bytes), 0)).1 += 1;
+        m.entry(sha.to_string()).or_insert_with(|| (bytes, 0)).1 += 1;
     }
     pub fn release(&self, sha: &str) {
         let mut m = self.0.lock().unwrap();

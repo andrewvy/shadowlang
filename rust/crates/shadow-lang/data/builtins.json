@@ -10565,6 +10565,52 @@
    }
   ],
   [
+   "Request.file",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "Text"
+      }
+     ],
+     "ret": {
+      "t": "Option",
+      "a": {
+       "t": "named",
+       "h": "Upload"
+      }
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
+   "Request.fileBytes",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "Request"
+      },
+      {
+       "t": "named",
+       "h": "Upload"
+      }
+     ],
+     "ret": {
+      "t": "named",
+      "h": "Bytes"
+     },
+     "eff": []
+    }
+   }
+  ],
+  [
    "Response.bodyBytes",
    {
     "sig": {
