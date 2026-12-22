@@ -1,27 +1,13 @@
-//! The blessed libraries (shadowlang/*) whose source lives in this repository (libs/), for code
-//! that builds a codebase in memory, such as benches. A workspace on disk pins them with
-//! `shadow lib publish` and `shadow lib add` instead.
+//! Pinning a blessed library (shadowlang/*, in this repository's libs/) from its source, for code
+//! that builds a codebase in memory, such as benches and tests. A workspace on disk pins them with
+//! `shadow lib publish` and `shadow lib add` instead. Nothing here includes a file of libs/:
+//! what is built from rust/ depends on rust/ alone.
 
 use crate::{AddOptions, PublishOptions, Registry, Result, add_library, publish_library};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::keys::SoftwareSigner;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::sync::Arc;
-
-/// shadowlang/passkeys: WebAuthn passkeys over std.Crypto and std.Cbor.
-pub const PASSKEYS: &str = include_str!("../../../../libs/passkeys/passkeys.shd");
-
-/// (name, version, source) of each blessed library, in the order they can be published.
-pub const LIBRARIES: [(&str, &str, &str); 1] = [("shadowlang/passkeys", "1.0.0", PASSKEYS)];
-
-/// Publish every library of [`LIBRARIES`] from its source to a registry in memory and pin each in
-/// `cb` under its default alias, as [`pin_source`] does.
-pub async fn pin_in_memory(cb: &mut Codebase, branch: &str, author: &str) -> Result<()> {
-    for (name, version, source) in LIBRARIES {
-        pin_source(cb, branch, author, name, version, source, &[]).await?;
-    }
-    Ok(())
-}
 
 /// Publish one library from its source to a registry in memory, signed by a key made for the
 /// purpose, and pin it in `cb` under its default alias, allowed the effects in `allow`. Only for
