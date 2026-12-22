@@ -21,13 +21,14 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames};
+use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames, grant_form};
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
+use shadow_core::hash::is_hash_like;
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{
     answers_json, eff_base, eff_index, eff_param, eff_param_index, effect_info, grant_covers, granted_effects, is_eff_param, is_local_eff, msg_only_param,
-    normalize_origin, plain_encode, subst_params,
+    normalize_origin, origin_eff, plain_encode, subst_params,
 };
 use shadow_lang::labels;
 use shadow_lang::print::Names;
@@ -106,6 +107,9 @@ pub struct PromoteOptions {
     pub responsible: Option<String>,
     /// Queued jobs for these function names may be lost by this promote ("*": any).
     pub drop_pending: Vec<String>,
+    /// What the environment may do from this version on, beside what it may do now: the version
+    /// and the grants it needs land as one change, which people approve as a whole.
+    pub grant: Vec<String>,
 }
 
 pub struct Promoted {
@@ -170,6 +174,51 @@ pub struct Environments {
     /// entry points reach a held name, or any of its candidates, is blocked until a change
     /// resolves it. Whoever reads the branch sets this; a bare namespace hash holds none.
     pub held: Vec<shadow_codebase::Held>,
+}
+
+/// A version's entry points under an environment's configuration, and what blocks them.
+struct EntryPoints {
+    entries: Entries,
+    routed: Vec<Routed>,
+    responds: Vec<Responds>,
+    settings: RouteSettingsMap,
+    blocked: Vec<String>,
+}
+
+/// What an environment must grant beside these for code that performs `eff`.
+fn not_granted(grants: &[String], eff: &[String]) -> Vec<String> {
+    let covered = |e: &String| e == shadow_runtime::receive::RECEIVE || shadow_lang::core::grant_allows_code(grants, e);
+    granted_effects(eff).into_iter().filter(|e| !covered(e)).collect()
+}
+
+/// Those of these effects that an environment can grant.
+fn as_grants(eff: Vec<String>) -> Vec<String> {
+    uniq(eff.into_iter().filter(|g| check_grant(g).is_ok()))
+}
+
+/// An environment's configuration with these granted too.
+fn with_grants(rec: &EnvRecord, more: &[String]) -> Result<EnvConfig> {
+    let mut config = rec.config.clone();
+    for g in more {
+        check_grant(g)?;
+        if !grant_covers(&config.grants, g) {
+            config.grants.push(g.clone());
+        }
+    }
+    if config.grants != rec.config.grants {
+        Environments::sandbox_check(&rec.env, &config.grants)?;
+    }
+    Ok(config)
+}
+
+/// What a promote that waits is to grant beside what its environment does now. Nothing else of the
+/// configuration can come with one.
+fn grants_asked(cur: &EnvRecord, req: &PendingRequest) -> Result<Vec<String>> {
+    let rest = EnvConfig { grants: cur.config.grants.clone(), ..req.config.clone() };
+    match req.config.grants.strip_prefix(&cur.config.grants[..]) {
+        Some(more) if same_json(&rest, &cur.config) => Ok(more.to_vec()),
+        _ => Err(err("auth", format!("request {} carries a different config than {} has", req.id, cur.env))),
+    }
 }
 
 fn check_grant(g: &str) -> Result<()> {
@@ -979,9 +1028,9 @@ impl Environments {
         Ok(self.commit(&cur, &etag, next, evidence, signer, "configure", responsible).await?.record)
     }
 
-    /// Finish an approved configure request: write the config it asked for, which humans
-    /// approved. (A promote or rollback is finished by running it again; a configure can't
-    /// always be, because a secret sealed again is a different ciphertext.)
+    /// Carry out a request that people approved, as it was asked for. (A promote or a rollback can
+    /// be run again instead; a configure can't always be, because a secret sealed again is a
+    /// different ciphertext.)
     pub async fn finish(&mut self, env: &str, id: &str, signer: &str, responsible: Option<&str>) -> Result<EnvRecord> {
         if let Some(r) = self.via_hub(env, "finish", json!({"request": id, "signer": signer})).await? {
             return record_of(&r);
@@ -989,11 +1038,19 @@ impl Environments {
         let req = self.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
         comments::refuse_over(self.store().as_ref(), &About::promotion(env, id)).await?;
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
-        if req.kind != "configure" {
-            return Err(err("usage", format!("request {id} is a {}: finish it with shadow {} {env}", req.kind, req.kind)));
-        }
         if !record_hash_is(&req.prev, &cur) {
             return Err(comments::outdated(self.store().as_ref(), &About::promotion(env, id)).await);
+        }
+        match (req.kind.as_str(), &req.ns) {
+            ("configure", _) => {}
+            ("promote", Some(ns)) => {
+                let (grant, responsible) = (grants_asked(&cur, &req)?, responsible.map(str::to_string));
+                // Whoever asked for it said yes to a table change that can't be taken back.
+                let asked = PromoteOptions { one_way: true, grant, responsible, ..Default::default() };
+                return Ok(self.promote(env, ns, signer, asked).await?.record);
+            }
+            ("rollback", Some(ns)) => return self.rollback(env, Some(ns), signer, responsible).await,
+            (kind, _) => return Err(err("usage", format!("request {id} is a {kind}: run that command again to finish it"))),
         }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
@@ -1868,21 +1925,9 @@ impl Environments {
     /// The effects a definition performs, as environments grant them.
     pub fn effects_of(&self, h: &str) -> Vec<String> {
         match self.cb.try_def(h).as_deref() {
-            Some(Def::Fn(t)) | Some(Def::Test(t)) => dedup_sorted(sig_eff(&t.sig).iter().map(|e| self.grant_form(e)).collect()),
+            Some(Def::Fn(t)) | Some(Def::Test(t)) => dedup_sorted(sig_eff(&t.sig).iter().map(|e| grant_form(&self.cb, e)).collect()),
             _ => vec![],
         }
-    }
-
-    /// `Http<origin hash>` becomes `Http<https://its.url>`.
-    fn grant_form(&self, e: &str) -> String {
-        if let Some((base, h)) = shadow_lang::core::origin_eff(e)
-            && shadow_core::hash::is_hash_like(h)
-            && let Some(Def::Type(t)) = self.cb.try_def(h).as_deref()
-            && let Some(o) = &t.origin
-        {
-            return format!("{base}<{o}>");
-        }
-        e.to_string()
     }
 
     /// Gather evidence for moving `env` to `ns_hash` without moving anything.
@@ -1890,19 +1935,11 @@ impl Environments {
         let ph = crate::timing::Phases::new("evaluate");
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         ph.done("environment record");
-        let config = cur.config.clone();
+        let config = with_grants(&cur, &opts.grant)?;
         let ns = self.cb.get_ns(ns_hash).await?;
         self.cb.load_ns(&ns).await?;
         ph.done("load code");
-        check_schedules(&config.routes)?;
-        let mut entries = self.resolve_entries(&ns, &config.routes).await?;
-        let mut blocked = vec![];
-        blocked.extend(mixed_hash_versions(&ns, &self.cb));
-        let impls = self.respond_impls(&ns);
-        let mut responds = vec![];
-        let mut route_settings = RouteSettingsMap::new();
-        let routed = self.expand_router(&ns, &config.routes, &mut entries, &mut blocked, &impls, &mut responds, &mut route_settings).await?;
-        self.answer_through_impls(&ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
+        let EntryPoints { entries, routed, responds, settings: route_settings, mut blocked } = self.entry_points(&ns, &config).await?;
         let roots: Vec<String> = entries.values().cloned().collect();
         self.cb.preload(roots.iter()).await?;
         ph.done("entries and router");
@@ -1957,6 +1994,7 @@ impl Environments {
             self.cb.preload(old_entries.values()).await?;
         }
         let table_names = TableNames::new(&self.cb, &ns);
+        let mut ungranted = vec![];
         let mut effect_delta = vec![];
         for (route, h) in entries.iter().filter(|(r, _)| *r != shadow_runtime::router::ROUTER) {
             let after = self.effects_of(h);
@@ -1970,13 +2008,11 @@ impl Environments {
             if let Err(m) = shadow_runtime::router::check_limit(route, &route_settings.get(route).cloned().unwrap_or_default(), receives) {
                 blocked.push(m);
             }
-            let not_granted: Vec<String> = granted_effects(&after)
-                .iter()
-                .filter(|e| *e != shadow_runtime::receive::RECEIVE && !shadow_lang::core::grant_allows_code(&config.grants, e))
-                .map(|e| table_names.grant(e))
-                .collect();
-            if !not_granted.is_empty() {
-                blocked.push(format!("{route} needs {}, which {env} does not grant", not_granted.join(", ")));
+            let lacks = not_granted(&config.grants, &after);
+            if !lacks.is_empty() {
+                let named: Vec<String> = lacks.iter().map(|e| table_names.grant(e)).collect();
+                blocked.push(format!("{route} needs {}, which {env} does not grant", named.join(", ")));
+                ungranted.extend(lacks);
             }
             // No request waits on a transform: only jobs, schedules and other recipes wait.
             // (A route that queues a job takes on the job's effects, so a route that also performs
@@ -2044,6 +2080,10 @@ impl Environments {
         evidence.irreversible = irreversible;
         evidence.holes = holes.into_iter().map(|(hash, name)| Hole { hash, name }).collect();
         evidence.blocked = blocked;
+        evidence.ungranted = as_grants(ungranted);
+        if config.grants != cur.config.grants {
+            evidence.grants = Some(GrantChange::between(&cur.config.grants, &config.grants));
+        }
         if !route_changes.is_empty() {
             evidence.routes = Some(route_changes);
         }
@@ -2080,6 +2120,32 @@ impl Environments {
         ph.done("approval rule");
         ph.total();
         Ok((evidence, entries, cur, etag))
+    }
+
+    /// A version's entry points, as `config` routes them.
+    async fn entry_points(&mut self, ns: &NsMap, config: &EnvConfig) -> Result<EntryPoints> {
+        check_schedules(&config.routes)?;
+        let mut entries = self.resolve_entries(ns, &config.routes).await?;
+        let mut blocked = vec![];
+        blocked.extend(mixed_hash_versions(ns, &self.cb));
+        let impls = self.respond_impls(ns);
+        let mut responds = vec![];
+        let mut settings = RouteSettingsMap::new();
+        let routed = self.expand_router(ns, &config.routes, &mut entries, &mut blocked, &impls, &mut responds, &mut settings).await?;
+        self.answer_through_impls(ns, &mut entries, &mut blocked, &impls, &mut responds).await?;
+        Ok(EntryPoints { entries, routed, responds, settings, blocked })
+    }
+
+    /// The grants a version needs that `env` doesn't have, worked out without running anything: a
+    /// promote of it is refused unless it brings them along (`PromoteOptions::grant`).
+    pub async fn ungranted(&mut self, env: &str, ns_hash: &str) -> Result<Vec<String>> {
+        let Some((cur, _)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
+        let ns = self.cb.get_ns(ns_hash).await?;
+        self.cb.load_ns(&ns).await?;
+        let to = self.entry_points(&ns, &cur.config).await?;
+        self.cb.preload(to.entries.values()).await?;
+        let serves = to.entries.iter().filter(|(route, _)| *route != shadow_runtime::router::ROUTER);
+        Ok(as_grants(serves.flat_map(|(_, h)| not_granted(&cur.config.grants, &self.effects_of(h))).collect()))
     }
 
     /// Jobs waiting in `env`'s queue must still find their function, taking the same
@@ -2171,6 +2237,9 @@ impl Environments {
         if !opts.drop_pending.is_empty() {
             body["dropPending"] = json!(opts.drop_pending);
         }
+        if !opts.grant.is_empty() {
+            body["grant"] = json!(opts.grant);
+        }
         if let Some(r) = self.via_hub(env, "promote", body).await? {
             return promoted_of(&r);
         }
@@ -2183,6 +2252,9 @@ impl Environments {
             let mut detail = Map::new();
             detail.insert("evidence".into(), json!(evidence_hash));
             detail.insert("blocked".into(), json!(evidence.blocked));
+            if !evidence.ungranted.is_empty() {
+                detail.insert("ungranted".into(), json!(evidence.ungranted));
+            }
             return Err(Box::new(ShadowError::new(
                 "blocked",
                 format!("promotion of {} to {env} blocked:\n  - {}", short_hash(ns_hash), evidence.blocked.join("\n  - ")),
@@ -2216,6 +2288,9 @@ impl Environments {
         next.seq = cur.seq + 1;
         next.ns = Some(ns_hash.to_string());
         next.entries = entries;
+        if let Some(g) = &evidence.grants {
+            next.config.grants = g.after.clone();
+        }
         next.history = history;
         next.entry_history = Some(entry_history);
         next.approval_history = Some(approval_history);
@@ -2358,7 +2433,7 @@ impl Environments {
         // The same permissions in another order are the same request, in the order that people see.
         if let Some(r) = waiting.as_ref().filter(|r| r.config.grants != next.config.grants) {
             next.config.grants = r.config.grants.clone();
-            evidence = config_evidence(cur, &next.config);
+            evidence.grants = Some(GrantChange::between(&cur.config.grants, &next.config.grants));
             evidence_hash = evidence.hash();
         }
         let core = evidence_core_hash(&evidence);
@@ -2497,10 +2572,8 @@ impl Environments {
         Ok(match req.kind.as_str() {
             "promote" => {
                 let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
-                if !same_json(&req.config, &cur.config) {
-                    return Err(err("auth", format!("request {} carries a different config than {} has", req.id, cur.env)));
-                }
-                self.evaluate(&cur.env, &ns, &PromoteOptions { fresh, one_way: true, responsible: None, drop_pending: vec!["*".into()] }).await?.0
+                let asked = PromoteOptions { fresh, one_way: true, responsible: None, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)? };
+                self.evaluate(&cur.env, &ns, &asked).await?.0
             }
             "rollback" => self.rollback_evidence(cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,
             "rehash" => {
@@ -3048,11 +3121,9 @@ fn same_config(a: &EnvConfig, b: &EnvConfig) -> bool {
 
 /// What it does to give an environment another configuration.
 pub fn config_evidence(rec: &EnvRecord, config: &EnvConfig) -> Evidence {
-    let added = config.grants.iter().filter(|g| !grant_covers(&rec.config.grants, g)).cloned().collect();
-    let removed = rec.config.grants.iter().filter(|g| !config.grants.contains(g)).cloned().collect();
     let mut e = Evidence::new(&rec.env, rec.ns.clone(), rec.ns.clone().unwrap_or_default(), "configure", Some(rec.entries.clone()));
     e.irreversible = uniq(config.grants.iter().filter(|g| !reversible(g)).cloned());
-    e.grants = Some(GrantChange { before: rec.config.grants.clone(), after: config.grants.clone(), added, removed });
+    e.grants = Some(GrantChange::between(&rec.config.grants, &config.grants));
     if !same_json(&rec.config.policy, &config.policy) {
         e.policy_change = Some(PolicyChange { before: rec.config.policy.clone(), after: config.policy.clone() });
     }
@@ -3304,6 +3375,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         if !repointed.is_empty() {
             reasons.push(format!("routes pointed at other code: {}", repointed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
         }
+        let names = TableNames::new(cb, &next_ns);
         let mut widened = vec![];
         for (route, h) in next.entries {
             let after = effects(cb, h).await?;
@@ -3311,7 +3383,13 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
                 Some(o) => effects(cb, o).await?,
                 None => vec![],
             };
-            let add: Vec<String> = after.into_iter().filter(|e| !before.contains(e)).collect();
+            let mut add = vec![];
+            for e in after.iter().filter(|e| !before.contains(e)) {
+                if let Some((_, origin)) = origin_eff(e).filter(|(_, h)| is_hash_like(h)) {
+                    cb.get_def(origin).await?;
+                }
+                add.push(names.effect(&grant_form(cb, e)));
+            }
             if !add.is_empty() {
                 widened.push(format!("{route} +{{{}}}", add.join(", ")));
             }
@@ -3334,7 +3412,6 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         }
         if rule.approve == "widening" && !rule.writes.is_empty() {
             let gone = data::gone(cb, (&old_ns, &old.entries), next.entries).await?;
-            let names = TableNames::new(cb, &next_ns);
             for table in &rule.writes {
                 let writers =
                     changes.iter().filter(|c| data::writes(&c.now, table) || c.was.as_ref().is_some_and(|w| data::writes(w, table))).map(|c| &c.route);

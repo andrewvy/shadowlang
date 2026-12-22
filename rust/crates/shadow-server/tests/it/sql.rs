@@ -244,7 +244,7 @@ async fn a_renamed_table_keeps_its_rows_and_what_is_made_under_its_old_name_has_
     assert!(e.text.ends_with("GET /count needs Db<links~2> (the table `links`), which prod does not grant"), "{}", e.text);
     let (evidence, ..) = fx.envs.evaluate("prod", &with_new, &PromoteOptions::default()).await.unwrap();
     let said = format_evidence(&evidence);
-    assert!(said.contains("--grant '+Db<links~2>'`"), "{said}");
+    assert!(said.contains("--grant 'Db<links~2>'`"), "{said}");
     assert!(said.contains("  effects POST /links/:code: {Db<links> (the table `archive`)}\n"), "{said}");
     assert!(said.contains("  effects GET /count: {Db<links~2> (the table `links`)}  (+Db<links~2> -Db<links>)\n"), "{said}");
     fx.envs.configure("prod", None, Some(vec!["Db<links>".into(), "Db<links~2>".into()]), None, "human:morgan", None).await.unwrap();

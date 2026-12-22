@@ -98,7 +98,7 @@ promote prod: #3ebf55b565 -> #1f5f34fad8
 
 A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `+Net<https://chat.example>`, and promote warns that the effect can't be undone.
 
-On a strict environment, a new grant waits for a person. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
+On a strict environment, that waits for a person, who approves the version and its new grant together. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
 
 ## What else it's like
 

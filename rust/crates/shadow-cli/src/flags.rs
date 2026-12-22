@@ -68,9 +68,9 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("schedules", &["data", "db"]),
     ("jobs", &["data", "db"]),
     ("workflows", &["data", "db"]),
-    ("check", &["from", "to", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
-    ("promote", &["from", "to", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
-    ("forward", &["to", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
+    ("check", &["from", "to", "grant", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
+    ("promote", &["from", "to", "grant", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
+    ("forward", &["to", "grant", "one-way", "drop-pending", "approve-as", "notify", "data", "db"]),
     ("rollback", &["to", "notify", "data", "db"]),
     (
         "serve",

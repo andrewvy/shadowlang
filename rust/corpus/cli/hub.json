@@ -46,7 +46,7 @@
   },
   {
     "code": 3,
-    "stdout": "prod needs 1 human approval for this change (grants widen: +Email). Request req_31f3331921319efa is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_31f3331921319efa#k=33Qh2xxdfVslH5HTQWhMyokyQNKtbEz6\nor with a security key:\n  shadow approve req_31f3331921319efa --env prod\nOnce it is approved, run the same command again.\n",
+    "stdout": "prod needs 1 human approval for this change (grants widen: +Email). Request req_31f3331921319efa is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_31f3331921319efa#k=33Qh2xxdfVslH5HTQWhMyokyQNKtbEz6\nor with a security key:\n  shadow approve req_31f3331921319efa --env prod\nOnce it is approved: shadow env finish prod req_31f3331921319efa\n",
     "stderr": ""
   },
   {
@@ -56,7 +56,7 @@
   },
   {
     "code": 0,
-    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: the same shadow env set command\n",
+    "stdout": "CONFIGURE prod: #7390cde14a -> #7390cde14a   request req_31f3331921319efa\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n  ! grants added: Email\n\nWhy it is needed: grants widen: +Email\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  (no patch notes)\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:10.610Z. Finish with: shadow env finish prod req_31f3331921319efa\n",
     "stderr": ""
   },
   {
@@ -76,12 +76,12 @@
   },
   {
     "code": 3,
-    "stdout": "prod needs 1 human approval for this change (effects widen: POST /users/:id +{Email}). Request req_fc91b90de09dbb92 is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_fc91b90de09dbb92#k=M7zWzmIUNOwHpnVxBaj9mmEtwAZWxgLR\nor with a security key:\n  shadow approve req_fc91b90de09dbb92 --env prod\nOnce it is approved, run the same command again.\n",
+    "stdout": "prod needs 1 human approval for this change (effects widen: POST /users/:id +{Email}). Request req_fc91b90de09dbb92 is waiting.\n\nA person approves it with their passkey:\n  http://localhost:55686/approve/prod/req_fc91b90de09dbb92#k=M7zWzmIUNOwHpnVxBaj9mmEtwAZWxgLR\nor with a security key:\n  shadow approve req_fc91b90de09dbb92 --env prod\nOnce it is approved: shadow env finish prod req_fc91b90de09dbb92\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "PROMOTE prod: #7390cde14a -> #595d072d4a   request req_fc91b90de09dbb92\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Email}  (now {Db, Email, Log})\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Email}\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:12.069Z. Finish with: shadow promote prod\n",
+    "stdout": "PROMOTE prod: #7390cde14a -> #595d072d4a   request req_fc91b90de09dbb92\nneeds 1 human approval\n\nWhat changes for the outside world\n  ! POST /users/:id gains {Email}  (now {Db, Email, Log})\n  ! irreversible effects reachable: Email  (these cannot be undone by a rollback)\n\nChecks (run just now, not taken from a cache)\n  tests: 2/2 pass\n\nCode: 0 added, 2 changed, 0 removed\n  ~ api.createUser\n  ~ createThenGet\n\nWhy it is needed: effects widen: POST /users/:id +{Email}\n\nAsked for by agent:bot (key SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o). Their own words follow; Shadowlang did not check them:\n  agent:bot: \"welcome email\"\n\napproved by human:morgan with key SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w, valid until 2026-12-19T17:28:12.069Z. Finish with: shadow env finish prod req_fc91b90de09dbb92\n",
     "stderr": ""
   },
   {

@@ -22,9 +22,9 @@ use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
-use shadow_core::hash::utf16_cmp;
+use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, table_eff, table_library};
 use shadow_lang::print::{Names, print_def, print_head, shorten};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
@@ -148,6 +148,18 @@ impl TableNames {
             None => e.to_string(),
         }
     }
+}
+
+/// An effect as an environment grants it: the hash of an origin in it becomes the origin's
+/// address, `Net<https://api.example.com>`. The origin has to be loaded.
+pub fn grant_form(cb: &Codebase, e: &str) -> String {
+    if let Some((base, h)) = origin_eff(e).filter(|(_, h)| is_hash_like(h))
+        && let Some(Def::Type(t)) = cb.try_def(h).as_deref()
+        && let Some(origin) = &t.origin
+    {
+        return format!("{base}<{origin}>");
+    }
+    e.to_string()
 }
 
 /// What the definitions of a namespace call the hashes they refer to.

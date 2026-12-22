@@ -99,6 +99,12 @@ async fn a_rule_for_a_table_asks_for_every_change_to_what_writes_it() {
     assert_eq!(reasons(&mut live, &rule).await, ["now writes members: POST /join"]);
     live.promote().await;
 
+    // What it may do is said as its code writes it, and where it may send as an address.
+    live.edit(r#"fn total(req: Request): Text / {Db<members>, Net<mail>} { let _ = Http.send(mail, Request.get("/")); "${Table.count(members)}" }"#).await;
+    let widens = "effects widen: GET /total +{Db<members>, Net<https://mail.example>}";
+    assert_eq!(reasons(&mut live, &widening(&[])).await, [widens]);
+    live.edit(r#"fn total(req: Request): Text / {Db<payments>} { "owed: ${owed("a")}" }"#).await;
+
     // The route is as it was: what it calls is not.
     live.edit(r#"fn charge(member: Text, cents: Int): Unit / {Db<payments>} { Table.put(payments, member, Payment { member: member, cents: cents * 100 }) }"#)
         .await;

@@ -17,6 +17,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_deploy::Keyring;
+use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::review::format_evidence;
 use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
@@ -238,10 +239,16 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_request_promotion",
-            description: "Ask to promote a branch to an environment. On a strict environment a human must approve with their own security key or passkey: you get a pending request to pass on, then call this again to finish once they approved.",
+            description: "Ask to promote a branch to an environment. On a strict environment a human must approve with their own security key or passkey: you get a pending request to pass on, then call this again with its id to finish once they approved.",
             input_schema: json!({
                 "type": "object",
-                "properties": { "env": str_("environment"), "branch": str_("branch"), "oneWay": { "type": "boolean", "description": "accept a table change the served version could not read back" } },
+                "properties": {
+                    "env": str_("environment"),
+                    "branch": str_("branch"),
+                    "grant": { "type": "array", "items": { "type": "string" }, "description": "effects the environment should allow too, because this version needs them, such as [\"Clock\", \"Net<https://api.example.com>\"]. Only on a strict environment, where the human approves them with the version" },
+                    "oneWay": { "type": "boolean", "description": "accept a table change the served version could not read back" },
+                    "request": str_("a request that was approved, to finish it: with env, and nothing else"),
+                },
                 "required": ["env"],
             }),
         },
@@ -760,10 +767,28 @@ fn shadow_explain(a: &Map<String, Value>) -> String {
 
 async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let env = need(a, "env");
-    let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
     let who = agent(ws);
-    match ws.envs.promote(&env, &ns, &who, PromoteOptions { one_way: truthy(a.get("oneWay")), ..Default::default() }).await {
-        Ok(r) => Ok(format!("{}\npromoted {env}", format_evidence(&r.evidence))),
+    let grant = strings(a.get("grant"));
+    let strict = ws.envs.rule(&env).await?.is_some();
+    // What an environment may do is for people to say: where they don't approve changes, by hand.
+    let by_hand =
+        |grants: &[String]| format!("{env} takes changes without an approval, so a person grants that: shadow promote {env} --grant '{}'", grants.join(","));
+    if !grant.is_empty() && !strict {
+        return Err(ToolError::Other(by_hand(&grant)));
+    }
+    let done = match opt(a, "request") {
+        Some(id) => {
+            let id = comments::newest(ws.envs.cb.store.as_ref(), &About::promotion(&env, &id)).await?.id();
+            ws.envs.finish(&env, &id, &who, None).await.map(|r| format!("{env} now serves {}", short_hash(r.ns.as_deref().unwrap_or_default())))
+        }
+        None => {
+            let ns = ws.envs.cb.ns_hash_of(opt(a, "branch").as_deref().unwrap_or("main")).await?;
+            let opts = PromoteOptions { one_way: truthy(a.get("oneWay")), grant, ..Default::default() };
+            ws.envs.promote(&env, &ns, &who, opts).await.map(|r| format!("{}\npromoted {env}", format_evidence(&r.evidence)))
+        }
+    };
+    match done {
+        Ok(said) => Ok(said),
         Err(e) if e.code == "pending" => {
             // HP-8: hand back a request a person approves on their own device. Never a command that approves.
             let request = js_string(e.detail.get("request"));
@@ -773,12 +798,20 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
                 None => None,
             };
             Ok(format!(
-                "Waiting for a human. {}\nTell the person: request {request} for {env} needs their approval{}. They approve it with their own security key or passkey; you cannot. Once they have, call shadow_request_promotion again with the same branch to finish.",
+                "Waiting for a human. {}\nTell the person: request {request} for {env} needs their approval{}. They approve it with their own security key or passkey; you cannot. Once they have, call shadow_request_promotion with env {env} and request {request} to finish.",
                 e.message(),
                 link.map(|l| format!(" at {l}")).unwrap_or_default()
             ))
         }
-        Err(e) if e.code == "blocked" => Ok(format!("{}\nFix what blocks it, then ask again.", e.message())),
+        Err(e) if e.code == "blocked" => {
+            let lacks = strings(e.detail.get("ungranted"));
+            let grants = match lacks.is_empty() {
+                true => String::new(),
+                false if strict => format!(" If the code should do that, ask with grant {}: the human approves both at once.", json!(lacks)),
+                false => format!(" {}", by_hand(&lacks)),
+            };
+            Ok(format!("{}\nFix what blocks it, then ask again.{grants}", e.message()))
+        }
         Err(e) => Err(e.into()),
     }
 }

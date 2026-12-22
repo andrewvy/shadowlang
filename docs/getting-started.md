@@ -1805,7 +1805,7 @@ promote prod: #e99a7e9e2d -> #9a365652e8
   irreversible effects reachable: Net<https://chat.example>
   BLOCKED (1):
     - POST /notes/:id needs Net<https://chat.example>, which prod does not grant
-      to unblock (needs a human): grant it: `shadow env set prod --grant '+Net<https://chat.example>'`
+      to unblock (needs a human): promote it with `--grant 'Net<https://chat.example>'`, which grants that with this version
       or: remove the Net<https://chat.example> call from the code behind POST /notes/:id
 ```
 
@@ -1814,7 +1814,7 @@ Two things happened:
 1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so posting can't sneak in through a caller that never asked for it.
 2. **`prod` doesn't grant `Net<https://chat.example>`**, and a request that has been sent can't be taken back.
 
-Here is the uncomfortable part. On this store nothing stops the agent from running that `shadow env set` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
+Here is the uncomfortable part. On this store nothing stops the agent from adding that `--grant` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
 
 So a **strict** environment asks for something an agent can't produce: a person touching their own security key, or approving with a passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
 
@@ -1922,75 +1922,74 @@ prod already serves #e99a7e9e2d. Signing this also approves that version as it i
 trust entry 1 (env) is in the log
 ```
 
-Now try the agent's change again:
+Now the agent asks for its change, with the grant that it needs:
 
 ```sh
-shadow env set prod --grant '+Net<https://chat.example>' --as agent:helper
+shadow promote prod --grant 'Net<https://chat.example>' --as agent:helper
 ```
 
 ```
-prod needs 1 human approval for this change (grants widen: +Net<https://chat.example>). Request req_4465e5ba8bfe5bb2 is waiting.
+prod needs 1 human approval for this change (grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}). Request req_55cd3cc0ad29b776 is waiting.
 
 A person approves it with their passkey:
-  http://localhost:7070/approve/prod/req_4465e5ba8bfe5bb2#k=zAceFltjnGld7TWxCdxBSW1LzPiP1HFz
+  http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
 or with a security key:
-  shadow approve req_4465e5ba8bfe5bb2 --env prod
-Once it is approved, run the same command again.
+  shadow approve req_55cd3cc0ad29b776 --env prod
+Once it is approved: shadow env finish prod req_55cd3cc0ad29b776
 ```
 
 Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that's waiting. You approve it either on the page (with your passkey) or in the terminal:
 
 ```sh
-shadow approve req_4465e5ba8bfe5bb2 --env prod
+shadow approve req_55cd3cc0ad29b776 --env prod
 ```
 
-Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. Here's the screen for the promote that follows:
+Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. The new version and the grant it needs are one change, with one approval:
 
 ```
-PROMOTE prod: #e99a7e9e2d -> #4422946494   request req_55cd3cc0ad29b776
+PROMOTE prod: #e99a7e9e2d -> #9a365652e8   request req_55cd3cc0ad29b776
 needs 1 human approval
 
 What changes for the outside world
   ! POST /notes/:id gains {Net<https://chat.example>}  (now {Db, Log, Net<https://chat.example>})
   ! irreversible effects reachable: Net<https://chat.example>  (these cannot be undone by a rollback)
+  ! grants added: Net<https://chat.example>
 
 Checks (run just now, not taken from a cache)
   tests: 4/4 pass
 
-Code: 0 added, 2 changed, 0 removed
+Code: 1 added, 2 changed, 0 removed
+  + Chat
   ~ notes.add
   ~ notesRoundTrip
 
-Why it is needed: effects widen: POST /notes/:id +{Net<https://chat.example>}
+Why it is needed: grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}
 
 Asked for by agent:helper (key SHA256:NdQMyRkRaYaMpiSfq1HykI1VzkHFnHaorHmbDnY+SOs). Their own words follow; Shadowlang did not check them:
   agent:helper: "post new notes to chat"
 
-approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE, valid until 2026-12-19T05:04:56Z. Finish with: shadow promote prod
+approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE, valid until 2026-12-19T05:04:56Z. Finish with: shadow env finish prod req_55cd3cc0ad29b776
 ```
 
-Once you've approved, anyone can finish, the agent included, because the approval is what counts:
+Once you've approved, anyone can finish, the agent included, because the approval is what counts. That serves the version you approved, even if `main` has moved on since:
 
 ```sh
-shadow env set prod --grant '+Net<https://chat.example>' --as agent:helper
-shadow promote prod --as agent:helper     # waits again: you approve it the same way
-shadow promote prod --as agent:helper
+shadow env finish prod req_55cd3cc0ad29b776 --as agent:helper
 ```
 
 ```
-  approved by human:you (SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE)
-promoted: prod now serves #4422946494 (pointer swap in 88 ms incl. evidence)
+promoted: prod now serves #9a365652e8
 ```
 
-When you run such a command yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
+When you run a command like that `promote` yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
 
 ```sh
-shadow promote prod
+shadow promote prod --grant 'Net<https://chat.example>'
 ```
 
 ```
 This change to prod needs an approval
-  effects widen: POST /notes/:id +{Net<https://chat.example>}
+  grants widen: +Net<https://chat.example>; effects widen: POST /notes/:id +{Net<https://chat.example>}
 
 Approve it with your passkey in the browser, at
   http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
@@ -2947,13 +2946,13 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | History | `shadow log`, `shadow diff a b` |
 | Branches | `shadow fork from to`, `shadow merge from into`, `shadow branches`, `shadow changes [branch]`, `shadow pick <change> --into <branch>`, `shadow back-out <change>` |
 | Environments | `shadow env create/set/show/ls`, `shadow env rm <env> [--force]` (deletes its pointer, so `env ls` no longer lists it; its data under `data/<env>/` stays. Strict environments are refused: make one relaxed with `shadow trust env <env> --relaxed` first. One that serves code needs `--force`, since a server following it keeps serving that version until it restarts. Behind a Hub this needs an admin token.) |
-| Ship | `shadow check [env]`, `shadow promote [env] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
+| Ship | `shadow check [env]`, `shadow promote [env] [--grant effect] [--one-way] [--notify url]`, `shadow rollback env [--to version]`, `shadow forward env [--to version]`, `shadow serve [env] --port N [--host 127.0.0.1] [--tls-cert c.pem --tls-key k.pem] [--db postgres://...]` (env defaults to `dev`; health at `/.well-known/shadow/health`) |
 | Where app data lives | SQLite at `.shadow/data/<env>/app.db` on the serving machine, files beside it; `--data <folder or volume>` (or `SHADOW_DATA`) moves the folder, `--db postgres://...` (or `SHADOW_DB`) uses your own managed Postgres, a bucket in `--data` for files when several machines serve one env (tables then need `--db`). Never in the Hub. The same flags for `check`, `promote`, `rollback` and `jobs` |
 | Routers | `shadow env set env --router function` (its routes come from `function(): Router` at each promote), `--no-router`, `--unroute "GET /path"`; `shadow env show env` says what runs for each route, and which answer through an `impl Respond` (more than 20 are only counted: add `--routes`) |
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Approvals | `shadow requests`, `shadow approve <request>`, `--wait` or `--no-wait` on any command that needs one, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Approvals | `shadow requests`, `shadow approve <request>`, `shadow env finish <env> <request>` once it is approved, `--wait` or `--no-wait` on any command that needs one, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
