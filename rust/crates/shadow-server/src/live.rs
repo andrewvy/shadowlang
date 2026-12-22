@@ -296,6 +296,7 @@ pub enum SubChange {
     /// Run `work` once, with the route's grants, and come back with Step::Task.
     Task {
         key: String,
+        run: u64,
         work: Value,
     },
     Stop {
@@ -305,6 +306,8 @@ pub enum SubChange {
 
 struct SubEntry {
     send: Value,
+    /// Which run of a task this waits for: a key can go and come back before an answer is read.
+    run: u64,
 }
 
 /// One browser's connection to a live view: its model, and the events of its recent renders.
@@ -317,6 +320,8 @@ pub struct LiveSession {
     /// The browser's count of the last event handled, sent back with each render.
     ack: i64,
     subs: indexmap::IndexMap<String, SubEntry>,
+    /// Tasks started so far.
+    runs: u64,
     /// Subscriptions to start or stop, taken by the server after each step.
     pub changes: Vec<SubChange>,
 }
@@ -329,15 +334,25 @@ pub enum Step {
     Topic(String, String),
     /// A Sub.every timer fired.
     Every(String),
-    /// A Sub.task's work ended: its key, and what it gave back.
-    Task(String, Result<Value, Error>),
+    /// A Sub.task's work ended: its key, which run it was, and what it gave back.
+    Task(String, u64, Result<Value, Error>),
     /// Carry on with a new version's functions and the same model.
     Swap(LiveSpec),
 }
 
 impl LiveSession {
     pub fn new(spec: LiveSpec) -> LiveSession {
-        LiveSession { model: Value::Unit, spec, v: 0, nodes: vec![], renders: HashMap::new(), ack: 0, subs: indexmap::IndexMap::new(), changes: vec![] }
+        LiveSession {
+            model: Value::Unit,
+            spec,
+            v: 0,
+            nodes: vec![],
+            renders: HashMap::new(),
+            ack: 0,
+            subs: indexmap::IndexMap::new(),
+            runs: 0,
+            changes: vec![],
+        }
     }
 
     /// Run a step; a failure is reported to the browser and the session goes on.
@@ -354,7 +369,7 @@ impl LiveSession {
                 None => Ok(()),
             },
             // A task's answer goes to `done` only if the model still asks for it.
-            Step::Task(key, out) => match (self.subs.get(&key).map(|e| e.send.clone()), out) {
+            Step::Task(key, run, out) => match (self.subs.get(&key).filter(|e| e.run == run).map(|e| e.send.clone()), out) {
                 (Some(done), Ok(v)) => io.apply(&done, vec![v]).and_then(|m| self.dispatch(io, m)),
                 (Some(_), Err(e)) => Err(e),
                 (None, _) => Ok(()),
@@ -384,8 +399,11 @@ impl LiveSession {
     /// Ask subscriptions(model) what to follow now: start the new ones, stop the ones
     /// it no longer lists, and keep the rest running.
     fn resubscribe(&mut self, io: &dyn LiveIo) -> Result<(), Error> {
-        let Some(subs) = self.spec.subs.clone() else { return Ok(()) };
-        let want = io.apply(&subs, vec![self.model.clone()])?;
+        // Without `subs` it follows nothing, whatever the version before followed.
+        let want = match self.spec.subs.clone() {
+            Some(subs) => io.apply(&subs, vec![self.model.clone()])?,
+            None => Value::Unit,
+        };
         let mut seen: HashSet<String> = HashSet::new();
         for sv in want.as_list().unwrap_or_default() {
             let Value::Ctor(c) = sv else { continue };
@@ -401,20 +419,15 @@ impl LiveSession {
                     (format!("every:{ms}"), SubChange::Every { key: format!("every:{ms}"), ms: ms.max(MIN_EVERY_MS) })
                 }
                 // Sub.task(key, work, done): started when its key appears, kept while it stays, stopped
-                // (its answer dropped) when it goes. Its `done` is the entry's message function.
+                // (its answer dropped) when it goes. The entry keeps the `done` that came with the
+                // work: a later one under this key may take another type.
                 "Sub.task" => {
                     let k = format!("task:{}", arg.as_str().unwrap_or_default());
-                    let work = send.clone();
-                    let done = c.a.get(2).cloned().unwrap_or_default();
-                    if !seen.insert(k.clone()) {
-                        continue;
-                    }
-                    match self.subs.get_mut(&k) {
-                        Some(cur) => cur.send = done,
-                        None => {
-                            self.subs.insert(k.clone(), SubEntry { send: done });
-                            self.changes.push(SubChange::Task { key: k, work });
-                        }
+                    if seen.insert(k.clone()) && !self.subs.contains_key(&k) {
+                        self.runs += 1;
+                        let done = c.a.get(2).cloned().unwrap_or_default();
+                        self.subs.insert(k.clone(), SubEntry { send: done, run: self.runs });
+                        self.changes.push(SubChange::Task { key: k, run: self.runs, work: send });
                     }
                     continue;
                 }
@@ -426,7 +439,7 @@ impl LiveSession {
             match self.subs.get_mut(&key) {
                 Some(cur) => cur.send = send,
                 None => {
-                    self.subs.insert(key, SubEntry { send });
+                    self.subs.insert(key, SubEntry { send, run: 0 });
                     self.changes.push(change);
                 }
             }
@@ -581,6 +594,72 @@ mod tests {
         let mut ops = vec![];
         diff_children(&[LNode::Text("a".into()), LNode::Text("b".into())], &[LNode::Text("a".into())], &[], &mut ops);
         assert_eq!(ops, vec![Op::Keep(vec![], 1)]);
+    }
+
+    /// Functions are named by text here. The model is the last message; `subs` asks for one task,
+    /// unless the model is "none".
+    struct Named;
+
+    impl LiveIo for Named {
+        fn apply(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+            Ok(match f.as_str().unwrap() {
+                "init" => Value::text("start"),
+                "update" => args[1].clone(),
+                "view" => Value::obj([("$", Value::text("html")), ("n", args[0].clone())].into_iter().collect()),
+                "none" => Value::list(vec![]),
+                subs if subs.starts_with("subs") && args[0].as_str() == Some("none") => Value::list(vec![]),
+                subs if subs.starts_with("subs") => {
+                    Value::list(vec![Value::ctor("Sub.task", vec![Value::text("load"), Value::text("work"), Value::text(format!("done of {subs}"))])])
+                }
+                done => Value::text(format!("{done}: {}", args[0].as_str().unwrap())),
+            })
+        }
+        fn send(&self, _: String) {}
+        fn fail(&self, wher: &str, e: &Error) -> String {
+            panic!("{wher}: {}", e.text)
+        }
+        fn form(&self, _: serde_json::Map<String, J>, _: &Value) -> Result<Result<Value, String>, Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_task_answers_the_function_it_was_started_with() {
+        let spec = |subs: Option<&str>| LiveSpec {
+            title: String::new(),
+            init: Value::text("init"),
+            update: Value::text("update"),
+            view: Value::text("view"),
+            subs: subs.map(Value::text),
+        };
+        let started = |s: &mut LiveSession| match std::mem::take(&mut s.changes).pop() {
+            Some(SubChange::Task { key, run, .. }) => (key, run),
+            c => panic!("{c:?}"),
+        };
+        let model = |s: &LiveSession| s.model.as_str().unwrap().to_string();
+        let answer = |t: &str| Ok(Value::text(t));
+        let mut s = LiveSession::new(spec(Some("subs 1")));
+        s.run(&Named, Step::Start);
+        let (key, first) = started(&mut s);
+
+        // Another version of the page names another function for the task that still runs.
+        s.run(&Named, Step::Swap(spec(Some("subs 2"))));
+        assert!(s.changes.is_empty());
+        s.run(&Named, Step::Task(key.clone(), first, answer("a")));
+        assert_eq!(model(&s), "done of subs 1: a");
+
+        // The key goes and comes back: an answer from before is dropped.
+        s.dispatch(&Named, Value::text("none")).unwrap();
+        s.dispatch(&Named, Value::text("again")).unwrap();
+        let (_, second) = started(&mut s);
+        s.run(&Named, Step::Task(key.clone(), first, answer("late")));
+        assert_eq!(model(&s), "again");
+        s.run(&Named, Step::Task(key.clone(), second, answer("b")));
+        assert_eq!(model(&s), "done of subs 2: b");
+
+        // A version that follows nothing stops what the one before followed.
+        s.run(&Named, Step::Swap(spec(None)));
+        assert!(matches!(&s.changes[..], [SubChange::Stop { key: k }] if *k == key));
     }
 
     #[test]

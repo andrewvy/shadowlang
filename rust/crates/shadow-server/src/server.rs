@@ -1853,7 +1853,7 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
     let (ttx, mut trx) = mpsc::unbounded_channel::<String>();
     let mut topics: HashMap<String, crate::events::Subscription> = HashMap::new();
     let mut timers: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let (ktx, mut krx) = mpsc::unbounded_channel::<(String, Result<Value, Error>)>();
+    let (ktx, mut krx) = mpsc::unbounded_channel::<(String, u64, Result<Value, Error>)>();
     let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut session = Some(LiveSession::new(spec));
     let mut rec = rec;
@@ -1904,7 +1904,7 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                                     old.abort();
                                 }
                             }
-                            SubChange::Task { key, work } => {
+                            SubChange::Task { key, run, work } => {
                                 // Its own coroutine, so the page keeps answering while it runs.
                                 let (st3, rec3, route3, ktx, k) = (st.clone(), rec.clone(), route.clone(), ktx.clone(), key.clone());
                                 let t = tokio::spawn(async move {
@@ -1917,7 +1917,7 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                                         Ok(r) => r,
                                         Err(e) => Err(shadow_runtime::eval::rt_error("runtime", e)),
                                     };
-                                    let _ = ktx.send((k, out));
+                                    let _ = ktx.send((k, run, out));
                                 });
                                 if let Some(old) = tasks.insert(key, t) {
                                     old.abort();
@@ -1957,7 +1957,7 @@ async fn serve_live(st: Arc<State>, ws: Ws, spec: LiveSpec, rec: Arc<EnvRecord>,
                 },
                 Some(e) = drx.recv() => { if !step!(Step::Topic(format!("topic:{}", e.topic), e.data)) { break; } }
                 Some(k) = trx.recv() => { if !step!(Step::Every(k)) { break; } }
-                Some((k, out)) = krx.recv() => { if !step!(Step::Task(k, out)) { break; } }
+                Some((k, run, out)) = krx.recv() => { if !step!(Step::Task(k, run, out)) { break; } }
                 Ok(()) = held_rx.changed() => {
                     // A promote moves the view to the new version. If update still takes the same model and
                     // message types, the model carries over and the browser gets only what the new view
