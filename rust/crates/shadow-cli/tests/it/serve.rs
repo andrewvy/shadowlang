@@ -443,3 +443,60 @@ fn up.router(): Router {
     assert_eq!(sent, files[0].len().to_string(), "{log}");
     assert!(back.iter().zip(&files).all(|(a, b)| a == b), "{log}");
 }
+
+/// What a request took goes back to the system soon after it, also when nobody asks for anything
+/// more.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_quiet_server_gives_its_memory_back() {
+    const APP: &str = r#"
+fn long(_i: Int): Text { Text.repeat(Text.repeat("x", 1000), 10000) }
+fn hold(id: Text): Text { "${List.length(List.map(List.range(0, Option.withDefault(Text.toInt(id), 0)), long))}" }
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    std::fs::write(work.join("app.shd"), APP).unwrap();
+    shadow(work, &["init"]);
+    shadow(work, &["edit", "app.shd"]);
+    shadow(work, &["env", "create", "prod", "--route", "GET /:id=hold"]);
+    shadow(work, &["promote", "prod"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
+        .args(["serve", "prod", "--port", "0", "--host", "127.0.0.1"])
+        .current_dir(work)
+        .env("SHADOW_HOME", work.join(".shadow"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let port = loop {
+        let l = lines.next().expect("the server says where it listens").unwrap();
+        if let Some(p) = l.strip_prefix("serving prod on http://localhost:") {
+            break p.trim().to_string();
+        }
+    };
+    let (c, status) = (reqwest::Client::new(), format!("/proc/{}/status", child.id()));
+    // Resident memory now, and the most there was, in MB.
+    let mb = |what: &str| -> u64 {
+        let all = std::fs::read_to_string(&status).unwrap();
+        let line = all.lines().find_map(|l| l.strip_prefix(what)).unwrap();
+        line.trim().trim_end_matches(" kB").parse::<u64>().unwrap() / 1024
+    };
+    // A request that holds so many texts of 10 MB.
+    let hold = async |texts: u32| c.get(format!("http://127.0.0.1:{port}/{texts}")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(hold(0).await, "0");
+    let before = mb("VmRSS:");
+    assert_eq!(hold(8).await, "8");
+    let most = mb("VmHWM:");
+    let mut after = mb("VmRSS:");
+    for _ in 0..100 {
+        if after < before + 20 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        after = mb("VmRSS:");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(most > before + 60, "the request took no memory: {before} MB before it, at most {most}");
+    assert!(after < before + 20, "{before} MB before the request, {after} MB ten seconds after it");
+}
