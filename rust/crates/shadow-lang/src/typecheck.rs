@@ -3544,10 +3544,10 @@ impl<'e> Checker<'e> {
 }
 
 /// Visit the effect set of every function type in `t`.
-fn each_set(t: &Type, f: &mut dyn FnMut(&[String])) {
+pub(crate) fn each_set(t: &Type, f: &mut dyn FnMut(&[String])) {
     match t {
         Type::List { a } | Type::Option { a } => each_set(a, f),
-        Type::Named { args, .. } => args.iter().flatten().for_each(|a| each_set(a, f)),
+        Type::Named { args, .. } | Type::SelfRef { args } => args.iter().flatten().for_each(|a| each_set(a, f)),
         Type::Fn { params, ret, eff } => {
             f(eff);
             for e in eff.iter().filter(|e| is_local_eff(e)) {

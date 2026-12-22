@@ -6,9 +6,13 @@
 //! namespaces. Core nodes carry their source spans beside them (never hashed),
 //! for the typechecker's diagnostics.
 
-use crate::core::{builtin, builtin_ctor, builtin_typedef, eff_param, effect_info, is_builtin_type, local_eff, normalize_origin, tables, wrappable_ops};
+use crate::core::{
+    builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, is_builtin_type, is_eff_param, local_eff, normalize_origin, tables,
+    wrappable_ops,
+};
 use crate::parser::parse_type;
 use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl};
+use crate::typecheck::each_set;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{
     Case, DeclSpans, Expr, ExprKind, HandleClause, HandleState, Impl, Label, NodeSpan, Param, Pat, TParam, TermDef, TermLabels, Type, TypeDef,
@@ -646,6 +650,24 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
 }
 
 /// Resolve a type, trait or effect declaration.
+/// A type inside a declaration that takes `params`. Those stand for types: with one for effects,
+/// nothing that uses what is declared could say which effects its functions perform.
+fn resolve_declared(t: &SType, ctx: &dyn NameCtx, self_ty: SelfTy, params: &[String]) -> RResult<Type> {
+    let out = resolve_type(t, ctx, self_ty, params)?;
+    let mut open = None;
+    each_set(&out, &mut |set| open = open.or_else(|| set.iter().find(|e| is_eff_param(e)).map(|e| eff_param_index(e))));
+    let Some(e) = open.and_then(|i| params.get(i)) else { return Ok(out) };
+    Err(rerr(
+        format!("`{e}` can't stand for effects here"),
+        t.pos(),
+        DiagParts { span: Some(st_span(t)), ..Default::default() }
+            .id("S0311")
+            .label(format!("`{e}` is the effects of a function in this type"))
+            .note("the parameters of a type, an effect or a trait are types: code that uses it could not say which effects its functions perform")
+            .help(vec![Help::msg("name the effects, as in `fn() -> Int / {Db}`, or pass the function to the one that calls it, as in `fn run<e>(f: fn() -> Int / {e}): Int / {e}`")]),
+    ))
+}
+
 pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
     let blank = |name: &str| TypeDef {
         name: name.to_string(),
@@ -687,9 +709,9 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 }
                 let ret = match &m.ret {
                     SType::Name { name, args, .. } if name == "Never" && args.is_empty() => Type::Never,
-                    r => resolve_type(r, ctx, None, &tnames)?,
+                    r => resolve_declared(r, ctx, None, &tnames)?,
                 };
-                let ps = m.params.iter().map(|p| resolve_type(&p.ty, ctx, None, &tnames)).collect::<RResult<Vec<_>>>()?;
+                let ps = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, None, &tnames)).collect::<RResult<Vec<_>>>()?;
                 record.push((m.name.clone(), Type::Fn { params: ps, ret: Box::new(ret), eff: vec![] }));
             }
             sort_by_name(&mut record);
@@ -716,7 +738,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
             }
             let ps = params.clone().unwrap_or_default();
             let self_ty = Some((name.as_str(), ps.len()));
-            let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_type(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
+            let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_declared(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
             sort_by_name(&mut record);
             Ok(TypeDef {
                 params: params.clone().filter(|p| !p.is_empty()),
@@ -732,7 +754,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
             let variants = variants
                 .iter()
                 .flatten()
-                .map(|(c, ts)| Ok((c.clone(), ts.iter().map(|t| resolve_type(t, ctx, self_ty, &ps)).collect::<RResult<Vec<_>>>()?)))
+                .map(|(c, ts)| Ok((c.clone(), ts.iter().map(|t| resolve_declared(t, ctx, self_ty, &ps)).collect::<RResult<Vec<_>>>()?)))
                 .collect::<RResult<Vec<_>>>()?;
             Ok(TypeDef { params: params.clone().filter(|p| !p.is_empty()), variants: Some(variants), opaque: opaque_of(opaque), ..blank(name) })
         }
@@ -799,8 +821,8 @@ fn method_type(m: &TraitMethodDecl, ctx: &dyn NameCtx, tnames: &[String]) -> RRe
             ));
         }
     }
-    let params = m.params.iter().map(|p| resolve_type(&p.ty, ctx, None, tnames)).collect::<RResult<Vec<_>>>()?;
-    let ret = resolve_type(&m.ret, ctx, None, tnames)?;
+    let params = m.params.iter().map(|p| resolve_declared(&p.ty, ctx, None, tnames)).collect::<RResult<Vec<_>>>()?;
+    let ret = resolve_declared(&m.ret, ctx, None, tnames)?;
     let mut eff = dedup_keep_order(m.effects.clone());
     sort_effects(&mut eff);
     Ok(Type::Fn { params, ret: Box::new(ret), eff })
