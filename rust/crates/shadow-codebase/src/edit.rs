@@ -232,6 +232,7 @@ impl Codebase {
             labels: None,
             asset: Some(meta),
             signal: None,
+            was: None,
         })
     }
 }

@@ -79,6 +79,16 @@ pub enum Type {
 const EFFECTS: &str = "effects";
 
 impl Type {
+    /// Whether the type that has a field of this type is in it: `List<Tree>` in `Tree`.
+    pub fn names_itself(&self) -> bool {
+        match self {
+            Type::SelfRef { .. } => true,
+            Type::List { a } | Type::Option { a } => a.names_itself(),
+            Type::Named { args, .. } => args.iter().flatten().any(Type::names_itself),
+            _ => false,
+        }
+    }
+
     /// A set of effects as a type argument, as in `Setup<{Db, e}>`. It is written as a function
     /// that performs them, so all that looks for the effects in a type finds these too. No value
     /// has this type: what it gives is a mark that says it is a set.
@@ -514,6 +524,10 @@ pub struct TypeDef {
     /// `signal approved: Bool`: what is sent with the signal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<Type>,
+    /// `#[was("sku")] code: Text`: what fields were called before, newest first. Stored rows that
+    /// have a field by such a name move by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl TypeDef {

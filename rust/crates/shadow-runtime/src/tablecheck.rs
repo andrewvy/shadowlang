@@ -1,7 +1,7 @@
 //! Promotion and rollback checks for typed tables: can the version about to be
 //! served read every row an environment holds?
 
-use crate::grown::grown_edges;
+use crate::grown::{Rename, Renamed, grown_edges, renamed, renames_missing};
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -47,6 +47,9 @@ pub struct TableEvidence {
     /// for as long as the environment can go back.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drops: Vec<String>,
+    /// Fields that have another name in the new version, at any depth.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<Renamed>,
     /// The version served now doesn't use this table, and the database has it from before: the
     /// new version finds the rows it held then.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,11 +290,13 @@ pub async fn check_tables(
             shapes: shapes.clone(),
             one_way: None,
             drops: vec![],
+            renamed: vec![],
             back: (was.is_none() && held(made)).then_some(true),
         };
         if let Some(w) = &was {
             let kept = fields(cb, &d.row);
-            ev.drops = fields(cb, &w.row).into_iter().filter(|f| !kept.contains(f)).collect();
+            ev.renamed = renamed(&find_path(&edges, &row_tag(&w.row), &tag).unwrap_or_default());
+            ev.drops = fields(cb, &w.row).into_iter().filter(|f| !kept.contains(f) && !ev.renamed.iter().any(|r| r.was == *f)).collect();
         }
         let rn = type_name(&tag);
         ev.row_name = rn.clone();
@@ -321,8 +326,9 @@ pub async fn check_tables(
                 let rn0 = rn.clone().unwrap_or_else(|| "Row".into());
                 let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
                 let old_n = format!("{base}V1");
+                let hint = rename_hint(&renames_missing(&|h| cb.try_def(h), &Type::Named { h: s.clone(), args: None }, &d.row));
                 blocked.push(format!(
-                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1` (new fields that are an `Option` and other labels need no migration)",
+                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; {hint}name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1` (new fields that are an `Option`, fields with their old name before them as in `#[was(\"old\")] new: Text`, and other labels need no migration)",
                     show(s),
                     show(&tag),
                     short_hash(s),
@@ -348,6 +354,13 @@ pub async fn check_tables(
     }
     let left = old.keys().filter(|made| !next.contains_key(*made) && held(made)).cloned().collect();
     Ok(TableCheck { tables, left, blocked })
+}
+
+/// What to write if fields of a new row type are ones of the old type under another name.
+pub fn rename_hint(missing: &[Rename]) -> String {
+    let said: Vec<String> =
+        missing.iter().map(|r| format!("if `{}` in `{}` is what `{}` was, write `#[was({:?})] {}`", r.now, r.type_, r.was, r.was, r.now)).collect();
+    if said.is_empty() { String::new() } else { format!("{}, and the rows move without a migration; otherwise ", said.join(", and ")) }
 }
 
 /// The key type's name, its `t` tag ("Int" or "Text").

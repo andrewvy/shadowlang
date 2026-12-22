@@ -2952,10 +2952,15 @@ async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
             None => short_hash(tag),
         };
         let drops = list(t, "drops").join(", ");
+        let renamed: String =
+            t["renamed"].as_array().into_iter().flatten().filter_map(|r| Some(format!("; {} is now {}", r["was"].as_str()?, r["now"].as_str()?))).collect();
         let steps: Vec<&Moved> = moved.iter().filter(|m| m.table == made).collect();
         for m in &steps {
             out +=
                 &format!("\n  table {name}: {} row{} {} {}", m.rows, if m.rows == 1 { "" } else { "s" }, if back { "back to" } else { "on to" }, shape(&m.to));
+            if steps.len() == 1 {
+                out += &renamed;
+            }
             if m.restored > 0 {
                 out += &format!("; {} got {} kept fields back", m.restored, if m.restored == 1 { "its" } else { "their" });
             }
@@ -2966,7 +2971,11 @@ async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
         }
         if steps.is_empty() {
             let what = if drops.is_empty() { String::new() } else { format!("; without {drops}, which is kept for `{again}`") };
-            out += &format!("\n  table {name}: its rows go {} {} when a server serves this version{what}", if back { "back to" } else { "on to" }, shape(&row));
+            out += &format!(
+                "\n  table {name}: its rows go {} {} when a server serves this version{renamed}{what}",
+                if back { "back to" } else { "on to" },
+                shape(&row)
+            );
         }
     }
     (out, moved)

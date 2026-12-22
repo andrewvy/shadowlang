@@ -11,8 +11,8 @@ use crate::core::{
     local_eff, normalize_origin, subst_params, table_of, tables, versioned_builtin, wrappable_ops, written_as_json,
 };
 use crate::kept::{Kept, unkept, why_not_sent};
-use crate::parser::parse_type;
-use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
+use crate::parser::{LABEL_OR_ATTRIBUTE, parse_type};
+use crate::surface::{Decl, LitV, SAttribute, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl, s_type_text};
 use crate::typecheck::each_set;
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{
@@ -862,6 +862,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         labels: None,
         asset: None,
         signal: None,
+        was: None,
     };
     match d {
         Decl::Type { name, asset: Some(path), pos, .. } => Err(rerr(
@@ -924,7 +925,7 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
             sort_by_name(&mut record);
             Ok(TypeDef { params: Some(vec![param.clone()]), trait_: true, record: Some(record), ..blank(name) })
         }
-        Decl::Type { name, params, record: Some(fields), opaque, pos, .. } => {
+        Decl::Type { name, params, record: Some(fields), opaque, attributes, pos, .. } => {
             let mut seen = HashSet::new();
             for (f, _) in fields {
                 if !seen.insert(f.clone()) {
@@ -936,9 +937,11 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
             let self_ty = Some((name.as_str(), &kinds[..]));
             let mut record = fields.iter().map(|(f, t)| Ok((f.clone(), resolve_type(t, ctx, self_ty, &ps)?))).collect::<RResult<Vec<_>>>()?;
             sort_by_name(&mut record);
+            let was = old_names(attributes, &record, opaque.is_some())?;
             Ok(TypeDef {
                 params: params.clone().filter(|p| !p.is_empty()),
                 record: Some(record),
+                was,
                 opaque: opaque_of(opaque),
                 labels: declared_labels(fields.iter().map(|(f, t)| (f.clone(), t))),
                 ..blank(name)
@@ -966,6 +969,66 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
         }
         _ => unreachable!("resolve_type_decl takes types and traits"),
     }
+}
+
+/// What the fields of a record were called before, from their attributes: `#[was("sku")]`.
+fn old_names(attributes: &[SAttribute], record: &[(String, Type)], opaque: bool) -> RResult<Option<BTreeMap<String, Vec<String>>>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let fail = |a: &SAttribute, msg: String, label: &str, help: &str| {
+        let help = if help.is_empty() { vec![] } else { vec![Help::msg(help)] };
+        Err(rerr(msg, a.value.pos, DiagParts::default().id("S0328").span(sp(&a.value)).label(label).help(help)))
+    };
+    for a in attributes {
+        let (path, args) = match &a.value.kind {
+            SExprKind::Call { f, args, using: None, pipe: false } => (&f.kind, &args[..]),
+            other => (other, &[][..]),
+        };
+        let called = if let SExprKind::Path { parts } = path { parts.join(".") } else { String::new() };
+        if matches!(called.as_str(), "Public" | "Personal" | "Secret") {
+            let d = DiagParts::default().id("S0328").span(sp(&a.value)).label("a label, not an attribute").note(LABEL_OR_ATTRIBUTE);
+            let help = Help::msg(format!("write it after the type: `{}: .. @{called}`", a.field));
+            return Err(rerr(format!("`{called}` is a label of the value"), a.value.pos, d.help(vec![help])));
+        }
+        if called != "was" {
+            let what = if called.is_empty() { "this".to_string() } else { format!("`{called}`") };
+            return fail(
+                a,
+                format!("{what} is not an attribute of a field"),
+                "not an attribute",
+                "a field takes `#[was(\"oldName\")]`, the name that stored rows may still have for it",
+            );
+        }
+        let [SExpr { kind: SExprKind::Text { v: old, .. }, .. }] = args else {
+            return fail(
+                a,
+                "`was` takes the old name of the field, as a text".into(),
+                "expected one text literal",
+                "as in `#[was(\"sku\")] code: Text`; for two old names, the newest first: `#[was(\"ref\"), was(\"sku\")]`",
+            );
+        };
+        if record.iter().any(|(f, _)| f == old) {
+            let msg = if *old == a.field {
+                format!("`{old}` is what the field is called now")
+            } else {
+                format!("`{}` can't be what `{old}` was: the type has a field `{old}`", a.field)
+            };
+            return fail(a, msg, "still the name of a field", "write the name that the field had before, or remove the attribute");
+        }
+        if let Some(other) = out.iter().find_map(|(f, olds)| olds.contains(old).then_some(f)) {
+            return fail(a, format!("`{old}` is already an old name of `{other}`"), "said twice", "one field took over the values: keep it there");
+        }
+        if opaque || record.iter().any(|(_, t)| t.names_itself()) {
+            let what = if opaque { "an opaque type" } else { "a type that contains itself" };
+            return fail(
+                a,
+                format!("rows of {what} don't move by the names of its fields"),
+                "has no effect here",
+                "keep the old type under another name, and give the table a migration: `from OldType up f down g`",
+            );
+        }
+        out.entry(a.field.clone()).or_default().push(old.clone());
+    }
+    Ok((!out.is_empty()).then_some(out))
 }
 
 fn label_of(s: &str) -> Label {
