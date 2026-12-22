@@ -221,6 +221,13 @@ fn type_depth(t: &Type) -> usize {
     }
 }
 
+/// What a handler of `Db` gets of a table: it can pass that on, but not look inside.
+const SEALED: &[&str] = &["DbKey", "DbValue", "DbPlan"];
+
+fn sealed_note(h: &str) -> String {
+    format!("a handler of `Db` can hold a `{h}` back or pass it on, but not look inside: read the table itself, with `Table.get` or a query")
+}
+
 /// Calls whose trait impl comes from the type the caller wants back, not from an argument.
 const DECODERS: &[&str] = &["Request.decode", "Json.decode", "Request.decodeQuery", "Response.decode", "Decode.decode"];
 
@@ -2033,7 +2040,7 @@ impl<'e> Checker<'e> {
             Some(lib) if opaque.iter().all(|f| f.ends_with(':')) => format!("only the library {lib} may"),
             _ => format!("only {} may", list(&ticks(opaque))),
         };
-        let help = if h == "Secret" {
+        let help = if builtin_typedef(h).is_some() {
             vec![]
         } else if let Some(lib) = library {
             vec![Help::msg(format!("{} belongs to the library {lib}: use the functions it exports to build or read it", tick(&name)))]
@@ -2054,6 +2061,8 @@ impl<'e> Checker<'e> {
                 .label(format!("{} cannot {what} a {}", tick(&self.def_name), tick(&name)))
                 .notes(if h == "Secret" {
                     vec!["a secret's value is read only with `declassify(s, \"reason\")`, which performs the `Declassify` effect".into()]
+                } else if SEALED.contains(&h) {
+                    vec![sealed_note(h)]
                 } else {
                     vec![format!("pass {} values whole, or call one of the definitions the type names", tick(&name))]
                 })
@@ -4480,6 +4489,7 @@ impl<'e> Checker<'e> {
             _ => (String::new(), ""),
         };
         match trait_ {
+            _ if SEALED.contains(&h) => sealed_note(h),
             "Encode" if h == "Secret" => "a secret cannot be written as JSON; read it with `declassify(s, \"reason\")` first".into(),
             "Eq" if h == "Secret" => "compare a secret with a text by `Secret.equals(s, text)`, which takes as long whether they are equal or not".into(),
             _ if h == "Secret" => "secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into(),

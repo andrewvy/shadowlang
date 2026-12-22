@@ -396,17 +396,21 @@ fn filled(): Unit / {Db} { Table.put(notes, 1, Note { text: "one" }); Table.put(
 fn texts(ks: List<Int>): List<Option<Text>> / {Db} { List.map(Table.getMany(notes, ks), fn(n) => Option.map(n, fn(n) => n.text)) }
 
 fn hidden(): List<Option<Text>> / {Db} { filled(); handle texts([1, 3]) with Db { read(t, plan) => resume([]) } }
-// One read, whose rows may come in any order, more of them than were asked for.
+// One read, whose rows may come in any order.
 fn passedOn(): List<Text> / {Db} {
   filled();
-  handle List.map(texts([3, 2, 1, 3]), fn(t) => Option.withDefault(t, "none")) with Db(asked: List<Text> = []) {
-    read(t, plan) => resume(List.reverse(Db.read(t, plan)), List.concat(asked, [Json.encode(plan)])),
-    return(found) => List.concat(found, asked),
+  handle List.map(texts([3, 2, 1, 3]), fn(t) => Option.withDefault(t, "none")) with Db(reads = 0) {
+    read(t, plan) => resume(List.reverse(Db.read(t, plan)), reads + 1),
+    return(found) => List.append(found, "${reads} read"),
   }
 }
-fn all(): List<Option<Text>> / {Db} { filled(); handle texts([3, 2]) with Db { read(t, plan) => resume(Db.read(t, Json.from(emptyPlan()))) } }
-type Empty = {}
-fn emptyPlan(): Empty { Empty {} }
+// The rows of an earlier read, more than were asked for.
+fn all(): List<Option<Text>> / {Db} {
+  filled();
+  handle { Table.rows(notes); texts([3, 2]) } with Db(had: List<DbRow> = []) {
+    read(t, plan) => { let rows = if List.isEmpty(had) { Db.read(t, plan) } else { had }; resume(rows, rows) },
+  }
+}
 fn none(): Int / {Db} { handle { texts([]); 0 } with Db(n = 0) { read(t, plan) => resume([], n + 1), return(_) => n } }
 // A plan holds 1,000 values.
 fn many(): List<Int> / {Db} {
@@ -424,7 +428,7 @@ fn dry(): List<Option<Text>> / {Db} {
 "#,
         &[
             ("hidden", "[None, None]"),
-            ("passedOn", r#"["three", "none", "one", "three", "{\"cond\":{\"op\":\"in\",\"path\":[\"$key\"],\"values\":[3,2,1,3]}}"]"#),
+            ("passedOn", r#"["three", "none", "one", "three", "1 read"]"#),
             ("all", r#"[Some("three"), None]"#),
             ("none", "0"),
             ("many", "[2, 3]"),

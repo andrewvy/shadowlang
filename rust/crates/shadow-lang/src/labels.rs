@@ -108,7 +108,7 @@ fn kept_by(name: &str) -> &'static [(usize, Kept)] {
         "Table.update" => &[(1, Bare)],
         "Workflows.signal" => &[(2, Signal)],
         "Db.put" | "Objects.putIfAbsent" | "Objects.putIfMatch" => &[(0, Bare), (1, Bare)],
-        "Db.write" | "Files.save" => &[(0, Bare)],
+        "Files.save" => &[(0, Bare)],
         _ => &[],
     }
 }
