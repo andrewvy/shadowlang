@@ -998,10 +998,27 @@ impl Environments {
                 return Err(err("missing", format!("route {route} points at '{name}', which does not exist in the candidate namespace")));
             };
             let d = self.cb.get_def(h).await?;
-            if let Def::Fn(t) = &*d {
-                self.entry_problem(ns, route, name, t, &|_| false)?;
-            }
-            out.insert(route.clone(), h.clone());
+            let what = match &*d {
+                Def::Fn(t) => {
+                    self.entry_problem(ns, route, name, t, &|_| false)?;
+                    out.insert(route.clone(), h.clone());
+                    continue;
+                }
+                Def::Test(_) => "test",
+                Def::Type(_) => "type",
+                Def::Table(_) => "table",
+                Def::Lib(_) => "library",
+            };
+            let mut detail = Map::new();
+            detail.insert("route".into(), json!(route));
+            detail.insert("name".into(), json!(name));
+            let help = match what {
+                "test" => vec![Help::msg(format!("write a function with what '{name}' does, and route to it: its signature says what it performs"))],
+                _ => vec![],
+            };
+            let parts = DiagParts { id: Some(if what == "test" { "S0408" } else { "S0307" }.into()), help: Some(help), ..Default::default() };
+            let message = format!("route {route} points at '{name}', which is a {what}; routes need a function");
+            return Err(Box::new(ShadowError::new("config", message, None, detail, parts)));
         }
         Ok(out)
     }
