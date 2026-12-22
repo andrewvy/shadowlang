@@ -4,6 +4,7 @@
 use crate::batch::{Around, Batch, Reverted};
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in, renamed};
+use crate::unnamed::unnamed;
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,7 @@ use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
-use shadow_lang::surface::Import;
-use shadow_lang::surface::{Decl, SType};
+use shadow_lang::surface::{Decl, DocTarget, Import, SType};
 use shadow_lang::typecheck::{check_term, has_to_agree};
 use shadow_lang::{parse_program, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -214,6 +214,8 @@ pub struct Edited {
     pub holes: Vec<Hole>,
     /// Lint warnings on the edited definitions. Not part of the patch.
     pub warnings: Vec<Value>,
+    /// What the text calls impls that go by another name here, with that name (see `unnamed.rs`).
+    pub impls: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -450,6 +452,20 @@ fn touched_names(req: &EditRequest) -> CbResult<Vec<String>> {
     out.extend(req.deletes.iter().cloned());
     out.extend(req.libs.iter().map(|l| l.alias.clone()));
     Ok(out.into_iter().collect())
+}
+
+/// What [`touched_names`] of an edit are called in `ns`.
+async fn touched_in(cb: &mut Codebase, ns: &NsMap, req: &EditRequest) -> CbResult<Vec<String>> {
+    let mut names = touched_names(req)?;
+    let (mut decls, imports) = parse_program_imports(req.source.as_deref().unwrap_or_default())?;
+    if decls.iter().any(unnamed) {
+        if !cb.load_partial(ns, &[]).await? {
+            cb.load_ns(ns).await?;
+        }
+        let here = cb.name_impls(ns, &mut decls, &imports);
+        names.iter_mut().for_each(|n| here.get(n).into_iter().for_each(|x| n.clone_from(x)));
+    }
+    Ok(names)
 }
 
 /// The name each edited definition's types went by in its source: definition -> type -> name.
@@ -789,7 +805,8 @@ impl Codebase {
         }
         let mut ns: NsMap = base.clone();
         let opaque = self.opaque_types(base);
-        for (from, to) in &req.renames {
+        let moved_names = self.rename_impls(base, &req.renames, &req.deletes);
+        for (from, to) in &moved_names {
             self.guard(base, from, "rename", None)?;
             self.guard(base, to, "rename into", None)?;
         }
@@ -889,7 +906,7 @@ impl Codebase {
                 unpinned.insert(ch.alias.clone());
             }
         }
-        renames.extend(req.renames.iter().cloned());
+        renames.extend(moved_names.iter().cloned());
         let deriving = arrived.is_some();
         if let Some(a) = &arrived {
             // Which names were a library's or an impl's before the change, too.
@@ -908,8 +925,9 @@ impl Codebase {
         let mut holes: Vec<Hole> = vec![];
         let mut warnings: Vec<Value> = vec![];
         let mut findings: Vec<(String, Finding)> = vec![];
+        let mut impls = HashMap::new();
 
-        for (from, to) in &req.renames {
+        for (from, to) in &moved_names {
             let looks_hash = (from.starts_with('#') || shadow_core::hash::has_hash_prefix(from)) && {
                 let rest = match from.strip_prefix('#') {
                     Some(r) => r,
@@ -951,8 +969,12 @@ impl Codebase {
 
         let source = req.source.as_deref().unwrap_or("");
         if !source.is_empty() || !req.libs.is_empty() || deriving {
-            let (decls, imports) = parse_program_imports(source)?;
+            let (mut decls, imports) = parse_program_imports(source)?;
+            impls = self.name_impls(&ns, &mut decls, &imports);
             for d in &decls {
+                if !moved_names.iter().any(|(_, to)| to == d.name()) {
+                    self.check_impl_is_free(&ns, &refs, d, &imports)?;
+                }
                 self.guard(base, d.name(), "edit", Some(d.pos())).map_err(|e| match d {
                     // It is this codebase's own, but goes by the trait's name as it is written.
                     Decl::Impl { named: false, trait_, .. } if let Some((lib, short)) = trait_.rsplit_once('.') => {
@@ -1535,7 +1557,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls })
     }
 
     /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
@@ -1942,12 +1964,12 @@ impl Codebase {
     }
 
     async fn edit_named(&mut self, branch: &str, req: &EditRequest) -> CbResult<EditResult> {
-        let touched = touched_names(req)?;
         let mut req = req.clone();
         for _ in 0..20 {
             let Some((cur, etag)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
             let cur_ns = self.get_ns(&cur.ns).await?;
             self.read_index(&cur.ns, &cur_ns);
+            let touched = touched_in(self, &cur_ns, &req).await?;
             let mut rebased_from = None;
             if let Some(b) = req.base.clone().filter(|b| *b != cur.ns) {
                 let base_ns = self.get_ns(&b).await?;
@@ -1984,8 +2006,15 @@ impl Codebase {
             let written = match req.source.as_deref().filter(|_| !req.skip_docs).map(shadow_lang::parse_program_docs).transpose() {
                 Ok(d) => {
                     let mut w = d.map(|d| d.1).unwrap_or_default();
+                    for d in &mut w {
+                        if let DocTarget::Def { name } | DocTarget::Member { name, .. } = &mut d.target
+                            && let Some(here) = r.impls.get(name)
+                        {
+                            name.clone_from(here);
+                        }
+                    }
                     w.extend(req.guides.iter().map(|(name, text)| shadow_lang::surface::SourceDoc {
-                        target: shadow_lang::surface::DocTarget::Guide { name: name.clone() },
+                        target: DocTarget::Guide { name: name.clone() },
                         text: text.clone(),
                         pos: shadow_core::error::Pos::new(1, 1),
                     }));
@@ -2004,7 +2033,8 @@ impl Codebase {
                     if let Some(src) = req.source.as_deref().filter(|s| !s.is_empty()) {
                         let file = shadow_lang::parse_file(src)?;
                         for d in &file.decls {
-                            b.visibility.insert(d.name().to_string(), file.public.iter().any(|p| p == d.name()));
+                            let name = r.impls.get(d.name()).map_or(d.name(), String::as_str);
+                            b.visibility.insert(name.to_string(), file.public.iter().any(|p| p == d.name()));
                         }
                     }
                     b
@@ -2021,7 +2051,8 @@ impl Codebase {
                     return Err(e);
                 }
             };
-            r.warnings.extend(stale_warnings(&saved.stale, req.source.as_deref(), &req.lints.clone().unwrap_or_default()));
+            let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);
+            r.warnings.extend(stale_warnings(&saved.stale, &at, &req.lints.clone().unwrap_or_default()));
             // Writing a conflicted name as it is here settles it on this version, unless the edit is
             // about something else: a file saved for another definition in it says nothing of this one.
             let moved: HashSet<&str> = r.ops.iter().filter(|o| !matches!(o, PatchOp::Open { .. } | PatchOp::Close { .. })).flat_map(PatchOp::names).collect();
@@ -2033,7 +2064,8 @@ impl Codebase {
             r.unchanged.retain(|n| !settled.contains(n));
             r.ops.extend(settled.into_iter().map(|name| PatchOp::Replace { from: r.ns[&name].clone(), to: r.ns[&name].clone(), name }));
             let used = self.deprecated_uses(&r.ns, &doc_base, &built, &r.ops).await;
-            r.warnings.extend(deprecated_warnings(&used, req.source.as_deref(), &req.lints.clone().unwrap_or_default()));
+            let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);
+            r.warnings.extend(deprecated_warnings(&used, &at, &req.lints.clone().unwrap_or_default()));
             let ns_hash = self.put_ns(&r.ns);
             if ns_hash == cur.ns && r.ops.is_empty() {
                 self.flush().await?;
@@ -2189,14 +2221,14 @@ impl Codebase {
 }
 
 /// `stale_docs` warnings for definitions that changed while their docs did not.
-fn stale_warnings(stale: &[String], source: Option<&str>, lints: &LintConfig) -> Vec<Value> {
+fn stale_warnings(stale: &[String], at: &dyn Fn(&str) -> Option<Span>, lints: &LintConfig) -> Vec<Value> {
     if stale.is_empty() {
         return vec![];
     }
     let findings: Vec<(String, Finding)> = stale
         .iter()
         .map(|n| {
-            let span = source.and_then(|src| decl_span(src, n));
+            let span = at(n);
             let f = Finding::make("stale_docs", format!("`{n}` changed, but its doc did not"), span, "saved without a `///` doc")
                 .with_help(Help::msg(format!("check `shadow doc {n}` still describes it, then save its `///` block again; an empty `///` removes the doc")));
             (n.clone(), f)
@@ -2206,11 +2238,11 @@ fn stale_warnings(stale: &[String], source: Option<&str>, lints: &LintConfig) ->
 }
 
 /// `deprecated` warnings: (definition, deprecated name it uses, what the callout says).
-fn deprecated_warnings(used: &[(String, String, String)], source: Option<&str>, lints: &LintConfig) -> Vec<Value> {
+fn deprecated_warnings(used: &[(String, String, String)], at: &dyn Fn(&str) -> Option<Span>, lints: &LintConfig) -> Vec<Value> {
     let findings: Vec<(String, Finding)> = used
         .iter()
         .map(|(n, d, says)| {
-            let span = source.and_then(|src| decl_span(src, n));
+            let span = at(n);
             let mut f = Finding::make("deprecated", format!("`{n}` uses `{d}`, which is deprecated"), span, format!("uses `{d}`"));
             if !says.is_empty() {
                 f = f.with_help(Help::msg(says.clone()));
@@ -2297,10 +2329,11 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Where a declaration's name is in the source, for pointing at it.
-fn decl_span(src: &str, name: &str) -> Option<Span> {
+/// Where a declaration's name is in the source, for pointing at it. `impls`: what the source
+/// calls impls that have another name.
+fn decl_span(src: &str, name: &str, impls: &HashMap<String, String>) -> Option<Span> {
     let decls = parse_program(src).ok()?;
-    let d = decls.iter().find(|d| d.name() == name)?;
+    let d = decls.iter().find(|d| impls.get(d.name()).map_or(d.name(), String::as_str) == name)?;
     let p = d.pos();
     Some(Span::new(p, shadow_core::error::Pos::new(p.line, p.col + 2)))
 }

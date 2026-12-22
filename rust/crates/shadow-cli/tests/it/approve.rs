@@ -1,0 +1,320 @@
+//! Commands that need someone's approval: they say where it is given, wait for it with `--wait`
+//! and carry on. The approver here is a software passkey on the store's own pages.
+
+use crate::common::{FakePasskey, client, tmp};
+use serde_json::{Value, json};
+use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+const APP: &str = "fn home(): Text { \"hi\" }\n";
+
+/// A guarded store that human:morgan is an admin of, and a folder that uses it.
+struct World {
+    svc: Served,
+    passkey: FakePasskey,
+    work: PathBuf,
+    tokens: Vec<(&'static str, String)>,
+}
+
+/// How a command ended.
+struct Ended {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+/// A command that waits for people.
+struct Waiting {
+    child: Child,
+    said: Receiver<String>,
+    err: String,
+    /// The page it says to approve on.
+    link: String,
+}
+
+impl World {
+    async fn new() -> World {
+        let dir = tmp();
+        let svc = serve_store(ServeStoreOptions { dir: dir.clone(), port: 0, log: Some(Arc::new(|_: &str| {})), ..Default::default() }).await.unwrap();
+        let people = [("human:morgan", "admin"), ("human:ada", "write"), ("agent:claude", "write")];
+        let tokens = people.map(|(who, scope)| (who, add_token(&dir, who, &[scope.into()], None).unwrap())).to_vec();
+        let passkey = FakePasskey::new(&svc.url);
+        World { svc, passkey, work: tmp(), tokens }
+    }
+
+    fn shadow(&self, who: &str, args: &[&str]) -> Command {
+        let token = &self.tokens.iter().find(|(w, _)| *w == who).unwrap().1;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_shadow"));
+        c.args(args).current_dir(&self.work).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.env("SHADOW_HOME", self.work.join(".shadow")).env("SHADOW_STORE", &self.svc.url).env("SHADOW_STORE_TOKEN", token);
+        c.env("SHADOW_AS", who).env("SHADOW_NO_BROWSER", "1").env("NO_COLOR", "1");
+        c
+    }
+
+    fn run(&self, who: &str, args: &[&str]) -> Ended {
+        let o = self.shadow(who, args).output().unwrap();
+        Ended { code: o.status.code().unwrap_or(-1), out: String::from_utf8_lossy(&o.stdout).into(), err: String::from_utf8_lossy(&o.stderr).into() }
+    }
+
+    /// Morgan's command, which has to work.
+    fn ok(&self, args: &[&str]) -> String {
+        self.run("human:morgan", args).with(0).out
+    }
+
+    /// Morgan's command, once it says where to approve what it waits for.
+    fn waits(&self, args: &[&str]) -> Waiting {
+        let mut child = self.shadow("human:morgan", args).spawn().unwrap();
+        let (tell, said) = channel();
+        let err = BufReader::new(child.stderr.take().unwrap());
+        std::thread::spawn(move || err.lines().map_while(Result::ok).for_each(|l| drop(tell.send(l))));
+        let mut w = Waiting { child, said, err: String::new(), link: String::new() };
+        w.next_link();
+        w
+    }
+
+    /// Someone who opens that page approves what it shows with their passkey.
+    async fn approve(&mut self, link: &str) {
+        let (page, k) = link.split_once("#k=").unwrap();
+        let page = page.strip_prefix(&self.svc.url).unwrap();
+        let shown = self.post(&format!("/ui{}", page.replacen("approve", "review", 1)), json!({ "k": k })).await;
+        let signed = self.passkey.assert(&shown["request"]);
+        self.post(&format!("/ui{page}"), json!({ "k": k, "assertion": signed })).await;
+    }
+
+    /// Someone who opens the setup page becomes the first approver.
+    async fn set_up(&mut self, link: &str) {
+        let k = link.split_once("#k=").unwrap().1;
+        let shown = self.post("/ui/setup/begin", json!({ "k": k, "principal": "human:morgan" })).await;
+        let registered = json!({ "k": k, "principal": "human:morgan", "registration": self.passkey.register(&shown), "label": "My passkey" });
+        let shown = self.post("/ui/setup/register", registered).await;
+        let signed = self.passkey.assert(&shown["request"]);
+        self.post("/ui/trust/sign", json!({ "k": k, "assertion": signed })).await;
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        let r = client().post(format!("{}{path}", self.svc.url)).header("content-type", "application/json").body(body.to_string()).send().await.unwrap();
+        let (status, text) = (r.status(), r.text().await.unwrap());
+        assert!(status.is_success(), "{path}: {status} {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+}
+
+impl Ended {
+    fn with(self, code: i32) -> Ended {
+        assert_eq!(self.code, code, "{}\n{}", self.out, self.err);
+        self
+    }
+}
+
+impl Waiting {
+    /// Reads on until it names a page to open, after the one it named before.
+    fn next_link(&mut self) {
+        loop {
+            let line = self.said.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|e| panic!("{e}: {}", self.err));
+            self.err += &format!("{line}\n");
+            if line.contains("#k=") {
+                self.link = line.trim().into();
+                return;
+            }
+        }
+    }
+
+    /// What it is that waits: the last part of the page's address.
+    fn id(&self) -> String {
+        self.link.split("#k=").next().unwrap().rsplit('/').next().unwrap().into()
+    }
+
+    fn end(mut self) -> Ended {
+        let mut out = String::new();
+        self.child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        let code = self.child.wait().unwrap().code().unwrap_or(-1);
+        self.err.extend(self.said.iter().map(|l| format!("{l}\n")));
+        Ended { code, out, err: self.err }
+    }
+}
+
+/// Changes to strict environments and to the trust log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_waits_for_an_approval_and_carries_on() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+
+    // Nobody can approve yet. An agent hears that a person sets it up; a person's command waits.
+    let strict = ["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home"];
+    let e = w.run("agent:claude", &strict).with(1);
+    assert!(e.err.contains("nobody can approve changes here yet") && e.err.contains("shadow trust init"), "{}", e.err);
+    let e = w.run("human:ada", &strict).with(1);
+    assert!(e.err.contains("only an admin of this project can set that up"), "{}", e.err);
+    let mut create = w.waits(&[&strict[..], &["--wait=60s"]].concat());
+    assert!(create.err.starts_with("Nobody can approve changes here yet"), "{}", create.err);
+    w.set_up(&create.link).await;
+
+    // Then it goes on to what it was asked for, which needs an approval of its own.
+    create.next_link();
+    assert!(create.err.contains("✓ morgan can approve changes now.") && create.err.contains("Make prod strict · needs an approval"), "{}", create.err);
+    // Asking for the same change again doesn't add another one.
+    let e = w.run("human:morgan", &[&strict[..], &["--no-wait"]].concat()).with(3);
+    assert!(e.out.starts_with("Make prod strict: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
+    assert!(e.out.contains(&format!("shadow trust sign {}\nOnce it is approved, run the same command again.", create.id())), "{}", e.out);
+    let waiting: Value = serde_json::from_str(&w.ok(&["trust", "pending", "--json"])).unwrap();
+    assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
+    w.approve(&create.link).await;
+    let e = create.end().with(0);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("created prod (strict"), "{}{}", e.err, e.out);
+
+    // For an agent a promote ends there, and says what a person does.
+    let e = w.run("agent:claude", &["promote", "prod"]).with(3);
+    assert!(e.out.starts_with("prod needs 1 human approval for this change (first promotion;"), "{}", e.out);
+    assert!(
+        e.out.contains("A person approves it with their passkey:\n  http") && e.out.ends_with("Once it is approved, run the same command again.\n"),
+        "{}",
+        e.out
+    );
+    let e = w.run("agent:claude", &["promote", "prod", "--json"]).with(3);
+    let v: Value = serde_json::from_str(&e.out).unwrap();
+    assert_eq!((&v["pending"], &v["env"], &v["needs"]["min"]), (&json!(true), &json!("prod"), &json!(1)), "{v}");
+    assert!(v["link"].as_str().unwrap().contains(&format!("/approve/prod/{}#k=", v["request"].as_str().unwrap())), "{v}");
+
+    // A person's waits, says who approved it, and does it.
+    let promote = w.waits(&["promote", "prod", "--wait=60s"]);
+    assert!(promote.err.starts_with("This change to prod needs an approval\n  first promotion\n\nmorgan can approve it with a passkey:"), "{}", promote.err);
+    w.approve(&promote.link).await;
+    let e = promote.end().with(0);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.contains("promoted: prod now serves #"), "{}{}", e.err, e.out);
+
+    // So do what an environment may do, and an agent's key.
+    let set = w.waits(&["env", "set", "prod", "--grant", "+Clock,+Log", "--wait=60s"]);
+    assert!(set.err.contains("  grants widen: +Clock\n"), "{}", set.err);
+    w.approve(&set.link).await;
+    let e = set.end().with(0);
+    assert!(e.out.starts_with("updated prod: grants {Log, Clock}"), "{}", e.out);
+    let enroll = w.waits(&["agent", "enroll", "agent:claude", "--ttl", "1d", "--wait=60s"]);
+    assert!(enroll.err.contains("It may change every environment that needs no approval."), "{}", enroll.err);
+    w.approve(&enroll.link).await;
+    let e = enroll.end().with(0);
+    assert!(e.out.starts_with("agent:claude is enrolled until "), "{}", e.out);
+    w.svc.close().await;
+}
+
+/// What ends a wait without an approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    w.set_up(&create.link).await;
+    create.next_link();
+    w.approve(&create.link).await;
+    create.end().with(0);
+
+    // Somebody rejects it.
+    let promote = w.waits(&["promote", "prod", "--wait=60s"]);
+    let id = promote.id();
+    w.ok(&["reject", &id, "Not before Monday"]);
+    let e = promote.end().with(1);
+    assert!(e.err.ends_with(&format!("✗ Rejected by morgan: Not before Monday\n  shadow reopen {id} opens it again\n")), "{}", e.err);
+    let e = w.run("human:morgan", &["promote", "prod", "--wait=60s"]).with(1);
+    assert!(e.err.contains("error[S0611]") && e.err.contains("shadow reopen"), "{}", e.err);
+    w.ok(&["reopen", &id]);
+
+    // Nobody comes.
+    let e = w.run("human:morgan", &["promote", "prod", "--wait=1s"]).with(3);
+    assert!(e.err.ends_with("Nobody approved it yet. Once it is approved, run the same command again.\n"), "{}", e.err);
+
+    // The person at the terminal stops it, which leaves it open.
+    #[cfg(unix)]
+    {
+        let promote = w.waits(&["promote", "prod", "--wait=60s"]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(Command::new("kill").args(["-INT", &promote.child.id().to_string()]).status().unwrap().success());
+        let e = promote.end().with(130);
+        assert!(e.err.contains("Stopped waiting. Once it is approved, run the same command again."), "{}", e.err);
+        assert!(w.ok(&["requests"]).starts_with(&id));
+    }
+
+    // The environment changes meanwhile, so it would be about something else.
+    let promote = w.waits(&["promote", "prod", "--wait=60s"]);
+    w.ok(&["env", "set", "prod", "--route", "GET /again=home"]);
+    let e = promote.end().with(1);
+    assert!(e.err.contains("error[S0501]: morgan changed prod while this waited"), "{}", e.err);
+    w.svc.close().await;
+}
+
+/// Merge requests, and approving something by its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_waits_for_an_approval_too() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    let init = w.waits(&["trust", "init", "--wait=60s"]);
+    w.set_up(&init.link).await;
+    let e = init.end().with(0);
+    assert!(e.out.contains("human:morgan"), "{}", e.out);
+
+    let agent = |args: &[&str]| w.run("agent:claude", args);
+    for (branch, text) in [("polite", "hello"), ("brief", "yo")] {
+        agent(&["fork", "main", branch]).with(0);
+        std::fs::write(w.work.join("app.shd"), APP.replace("hi", text)).unwrap();
+        agent(&["edit", "app.shd", "--on", branch, "--intent", "another greeting"]).with(0);
+        agent(&["request", "open", branch, "--title", "Another greeting"]).with(0);
+    }
+    let e = agent(&["request", "merge", "1"]).with(3);
+    assert!(e.out.starts_with("#1 needs an approval to merge into main.\n\nA person approves it with their passkey:\n"), "{}", e.out);
+    let v: Value = serde_json::from_str(&agent(&["request", "merge", "1", "--json"]).with(3).out).unwrap();
+    assert_eq!((&v["pending"], &v["request"], &v["needs"]["min"], &v["approvedBy"]), (&json!(true), &json!(1), &json!(1), &json!([])), "{v}");
+
+    let merge = w.waits(&["request", "merge", "1", "--wait=60s"]);
+    assert!(merge.err.starts_with("#1 Another greeting · needs an approval to merge into main\n"), "{}", merge.err);
+    w.approve(&merge.link).await;
+    let e = merge.end().with(0);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("#1    merged"), "{}{}", e.err, e.out);
+    // Merging what is merged says so. It is no error.
+    assert!(w.ok(&["request", "merge", "1"]).starts_with("#1    merged"));
+
+    // Without a security key here, `approve` is for the page as well.
+    let approve = w.waits(&["approve", "2", "--wait=60s"]);
+    w.approve(&approve.link).await;
+    let e = approve.end().with(0);
+    assert!(e.out.contains("Finish with: shadow request merge 2"), "{}", e.out);
+    w.svc.close().await;
+}
+
+/// A new key for an environment's secrets is the environment's once a person approved it, and
+/// until then the one before stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_s_key_counts_once_it_is_approved() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    let mut create = w.waits(&["env", "create", "prod", "--strict", "--grant", "Log", "--route", "GET /=home", "--wait=60s"]);
+    w.set_up(&create.link).await;
+    create.next_link();
+    w.approve(&create.link).await;
+    create.end().with(0);
+
+    let key = w.work.join(".shadow/env-keys/prod.key");
+    let v: Value = serde_json::from_str(&w.run("human:morgan", &["secret", "keygen", "prod", "--json", "--no-wait"]).with(3).out).unwrap();
+    assert!(!key.exists());
+    w.approve(v["link"].as_str().unwrap()).await;
+    w.ok(&["env", "finish", "prod", v["request"].as_str().unwrap()]);
+    w.ok(&["secret", "ls", "prod"]);
+    let first = std::fs::read_to_string(&key).unwrap();
+
+    let again = w.waits(&["secret", "keygen", "prod", "--force", "--wait=60s"]);
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), first);
+    w.approve(&again.link).await;
+    again.end().with(0);
+    assert_ne!(std::fs::read_to_string(&key).unwrap(), first);
+    w.svc.close().await;
+}

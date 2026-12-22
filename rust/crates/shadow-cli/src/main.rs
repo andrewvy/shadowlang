@@ -1,6 +1,7 @@
 //! `shadow`, the command line. Every command takes --json for agents.
 
 mod admin;
+mod approve;
 mod background;
 mod call;
 mod format;
@@ -16,6 +17,7 @@ mod vault;
 mod workspace;
 
 use admin::{Landed, RuleFlags, env_rule, key_for, list_pending_trust, load_pending_trust, parse_ttl, sign_and_land, trust_init};
+use approve::Change;
 use format::{describe_algorithms, describe_trust, format_changes, format_edit, format_evidence, format_held, format_review, lint_table, pad};
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
@@ -80,18 +82,18 @@ Codebase
   shadow request comment <n> <text> [--about <name>[:<line>]] | looks-good <n> | revise <n> | merge <n> | close <n>
   shadow request ask <n> <what should change> [--about ..]   no agent can merge it until you say it looks good
   shadow request reject <n> [why] | reopen <n>
-  shadow request approve <n> [--key <security key>]   sign off on what it offers (on a Hub without a key: a passkey link)
+  shadow request approve <n> [--key <security key>]   sign off on what it offers (on a Hub without a key: with a passkey)
 
 Environments
   shadow env create <env> --grant Db,Log --route \"GET /hello/:name=hello\" [--strict]
-  shadow env set <env> [--grant ..] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
+  shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
   shadow env show <env> | env ls
   shadow env finish <env> <request>          write an approved change to secrets or settings
   shadow secret keygen <env> [--force]       make the environment's key pair; the private half stays on its servers
   shadow secret set <env> <name> --for <origin|signing> ..   seal a value read from stdin to <env>
-                                             (strict environments: waits for humans, then shadow env finish)
+                                             (a strict environment needs an approval for it)
   shadow secret ls <env> | rm <env> <name>   names, where each may go, who set it; never values
   shadow env rm <env> [--force]                       delete one (not strict ones; --force if it serves code)
   shadow schedules [<env>]                 when each schedule runs next, and how its last runs went
@@ -127,10 +129,14 @@ Environments
                                             format 2 when it starts (docs/storage.md, Hub pack endpoints)
 
 Approvals and trust
+  A command that needs an approval says who can give it and where. For a person at a terminal it opens
+  that page, waits, and carries on once it is approved. For an agent or a script it ends there, with
+  exit code 3. --wait, or --wait=10m, waits anywhere; --no-wait never does.
   shadow requests [env] | approve <request> [--env ..] [--key ~/.ssh/id_ed25519_sk]
   shadow comment <request> <text> | reject <request> [why] | reopen <request>   a promotion, a trust change or a
                                             merge request's number; a rejected one can't land until it is reopened
   shadow key use <human:you> <key handle>
+  shadow trust init                         on a Hub: say who can approve changes, with your passkey
   shadow trust init --human human:you --key <handle> [--key ..] [--threshold N] | --dev
   shadow trust show | pending | sign <id> | add-key <human:name> --key <handle> | revoke <keyId>
   shadow trust env <env> --strict [--approve always|widening] [--writes <table>,..] [--min N]
@@ -252,7 +258,25 @@ impl Args {
     }
 }
 
+/// Flags that take no value, so what follows one is an argument of the command.
 const SWITCHES: &[&str] = &[
+    "json",
+    "help",
+    "wait",
+    "no-wait",
+    "yes",
+    "strict",
+    "relaxed",
+    "one-way",
+    "none",
+    "next",
+    "dev",
+    "no-dev",
+    "no-std",
+    "no-memory",
+    "maybe",
+    "holes",
+    "list",
     "all",
     "any",
     "check",
@@ -1136,9 +1160,22 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             }
             let t0 = Instant::now();
             let who = ws.identity.clone();
-            match ws.envs.promote(&env, &ns_hash, &who, opts).await {
+            let mut took = None;
+            let promoted = match ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await {
+                Err(e) if e.code == "pending" => {
+                    let again = async |ws: &mut Workspace, _: &str| Ok(ws.envs.promote(&env, &ns_hash, &who, opts.clone()).await?.record);
+                    match approve::change(ws, a, json, &e, RUN_AGAIN, again).await? {
+                        Change::Done(record) => approve::promoted(ws, *record).await,
+                        Change::Waits(code) => return Ok(code),
+                    }
+                }
+                r => {
+                    took = Some(format!(" (pointer swap in {} ms incl. evidence)", t0.elapsed().as_millis()));
+                    r
+                }
+            };
+            match promoted {
                 Ok(r) => {
-                    let ms = t0.elapsed().as_millis();
                     let notified = notify_servers(a.flag("notify")).await;
                     // Jobs the promote was told it may lose: drop them, so none runs against code that is gone.
                     for name in &drop_pending {
@@ -1156,9 +1193,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     out(
                         json,
                         &format!(
-                            "{}\npromoted: {env} now serves {} (pointer swap in {ms} ms incl. evidence){notified}{rows}",
+                            "{}\npromoted: {env} now serves {}{}{notified}{rows}",
                             format_evidence(&r.evidence),
-                            short_hash(&ns_hash)
+                            short_hash(&ns_hash),
+                            took.unwrap_or_default()
                         ),
                         data,
                     );
@@ -1176,16 +1214,28 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     out(json, &format_evidence(&evidence), json!({ "blocked": true, "evidence": to_v(&evidence) }));
                     Ok(2)
                 }
-                Err(e) if e.code == "pending" => Ok(pending_out(ws, &e, json).await),
                 Err(e) => Err(e),
             }
         }
         "rollback" => {
             let t0 = Instant::now();
             let who = ws.identity.clone();
-            match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
+            let mut took = None;
+            let back = match ws.envs.rollback(p(1), a.flag("to"), &who, None).await {
+                Err(e) if e.code == "pending" => {
+                    let again = async |ws: &mut Workspace, _: &str| ws.envs.rollback(p(1), a.flag("to"), &who, None).await;
+                    match approve::change(ws, a, json, &e, RUN_AGAIN, again).await? {
+                        Change::Done(record) => Ok(*record),
+                        Change::Waits(code) => return Ok(code),
+                    }
+                }
+                r => {
+                    took = Some(format!(" in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
+                    r
+                }
+            };
+            match back {
                 Ok(r) => {
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let notified = notify_servers(a.flag("notify")).await;
                     let evidence: Option<Evidence> = match &r.evidence {
                         Some(h) => ws.store.get(&format!("evidence/{h}")).await.ok().flatten().and_then(|o| nested::from_str(&o.body).ok()),
@@ -1197,10 +1247,10 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     };
                     let mut data = to_v(&r);
                     data["moved"] = json!(moved);
-                    out(json, &format!("rolled back {} to {} in {ms:.1} ms{notified}{rows}", p(1), short_hash(r.ns.as_deref().unwrap_or(""))), data);
+                    let to = short_hash(r.ns.as_deref().unwrap_or(""));
+                    out(json, &format!("rolled back {} to {to}{}{notified}{rows}", p(1), took.unwrap_or_default()), data);
                     Ok(0)
                 }
-                Err(e) if e.code == "pending" => Ok(pending_out(ws, &e, json).await),
                 Err(e) => Err(e),
             }
         }
@@ -1237,7 +1287,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     r.initiator,
                     r.needs.min,
                     if by.is_empty() { String::new() } else { format!(", approved by {}", by.join(", ")) },
-                    r.needs.reasons.join("; ")
+                    approve::reasons(&r.needs.reasons).join("; ")
                 ));
                 let said = comments::read(ws.store.as_ref(), &About::promotion(&r.env, &r.id)).await?;
                 lines.extend(said.iter().map(|c| format!("    {}", requestcli::comment(c))));
@@ -1557,8 +1607,8 @@ async fn run_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
 
 /// `shadow secret keygen|set|ls|rm`. Values are read from stdin, sealed here to the
 /// environment's public key, and never printed or sent anywhere in the clear. Each change is a
-/// signed record; on a strict environment it waits for humans (`shadow approve`, then
-/// `shadow env finish`), because a swapped key can do as much harm as swapped code.
+/// signed record; on a strict environment it waits for people to approve it, because a swapped
+/// key can do as much harm as swapped code.
 async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     use shadow_deploy::secrets::{self as sec, SecretRef};
     let sub = a.pos.get(1).map(String::as_str).unwrap_or("");
@@ -1568,17 +1618,8 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
     let (rec, _) = ws.envs.get(&env).await?.ok_or_else(|| err("missing", format!("no environment {env}")))?;
     let who = ws.identity.clone();
-    let key_path = ws.root.join("env-keys").join(format!("{env}.key"));
-    // A change that waits for humans says how to finish it once they approve.
-    let finish_hint = |e: Box<shadow_core::error::ShadowError>| -> Box<shadow_core::error::ShadowError> {
-        if e.code != "pending" {
-            return e;
-        }
-        let id = e.detail.get("request").and_then(Value::as_str).unwrap_or("<request>").to_string();
-        let mut e = e;
-        e.text = format!("{}\nOnce approved (shadow approve {id} --env {env}), finish with: shadow env finish {env} {id}", e.text);
-        e
-    };
+    let key_path = env_key_path(ws, &env);
+    adopt_env_key(ws, &rec);
     match sub {
         "keygen" => {
             if sec::env_public_key(&rec).is_some() && !a.on("force") {
@@ -1593,23 +1634,18 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             if a.on("force") {
                 set.insert("secrets".into(), Value::Null);
             }
-            // The private half is written only once the record names its public half, and goes
-            // to a new file first, so a refused or waiting change leaves the old key in place.
+            // The private half goes to a file of its own first, so a refused or waiting change
+            // leaves the old key in place (see `adopt_env_key`).
             std::fs::create_dir_all(key_path.parent().unwrap()).map_err(|e| err("io", e.to_string()))?;
-            let fresh = key_path.with_extension(format!("key.{}", &sec::key_fingerprint(&public)[..12]));
+            let fresh = fresh_key_path(&key_path, &public);
             write_private(&fresh, &private)?;
-            match ws.envs.set_config(&env, set, &who, None).await {
-                Ok(_) => std::fs::rename(&fresh, &key_path).map_err(|e| err("io", e.to_string()))?,
-                Err(e) if e.code == "pending" => {
-                    let e = finish_hint(e);
-                    let mut e = e;
-                    e.text = format!(
-                        "{}\nThe new private key is in {} until then: move it to {} once the change is written.",
-                        e.text,
-                        fresh.display(),
-                        key_path.display()
-                    );
-                    return Err(e);
+            match set_secrets(ws, a, json, &env, set).await {
+                Ok(Change::Done(r)) => adopt_env_key(ws, &r),
+                Ok(Change::Waits(code)) => {
+                    if !json {
+                        println!("Its private key is in {} until then.", fresh.display());
+                    }
+                    return Ok(code);
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&fresh);
@@ -1659,7 +1695,10 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             refs.insert(name.clone(), SecretRef { hash: digest.clone(), allowed: allowed.clone(), by: who.clone(), at: shadow_deploy::util::now_ms() });
             let mut set = serde_json::Map::new();
             set.insert("secrets".into(), serde_json::to_value(&refs).unwrap_or(Value::Null));
-            let r = ws.envs.set_config(&env, set, &who, None).await.map_err(finish_hint)?;
+            let r = match set_secrets(ws, a, json, &env, set).await? {
+                Change::Done(r) => r,
+                Change::Waits(code) => return Ok(code),
+            };
             out(
                 json,
                 &format!(
@@ -1696,12 +1735,46 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             }
             let mut set = serde_json::Map::new();
             set.insert("secrets".into(), if refs.is_empty() { Value::Null } else { serde_json::to_value(&refs).unwrap_or(Value::Null) });
-            ws.envs.set_config(&env, set, &who, None).await.map_err(finish_hint)?;
+            if let Change::Waits(code) = set_secrets(ws, a, json, &env, set).await? {
+                return Ok(code);
+            }
             out(json, &format!("{env}: removed secret {name}"), json!({ "env": env, "removed": name }));
         }
         _ => return Err(err("usage", "shadow secret keygen|set|ls|rm <env> [name]")),
     }
     Ok(0)
+}
+
+/// Change what an environment says about its secrets.
+async fn set_secrets(ws: &mut Workspace, a: &Args, json: bool, env: &str, set: Map<String, Value>) -> R<Change> {
+    let who = ws.identity.clone();
+    match ws.envs.set_config(env, set, &who, None).await {
+        Ok(r) => Ok(Change::Done(Box::new(r))),
+        // A secret sealed again is another ciphertext, so this one is finished by its request.
+        Err(e) if e.code == "pending" => {
+            let id = e.detail.get("request").and_then(Value::as_str).unwrap_or_default();
+            finish_when_approved(ws, a, json, &e, &format!("Once it is approved: shadow env finish {env} {id}")).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Where this workspace keeps an environment's private key.
+fn env_key_path(ws: &Workspace, env: &str) -> PathBuf {
+    ws.root.join("env-keys").join(format!("{env}.key"))
+}
+
+/// Where a new private key waits for the environment to name its public half.
+fn fresh_key_path(key: &std::path::Path, public: &str) -> PathBuf {
+    key.with_extension(format!("key.{}", &shadow_deploy::secrets::key_fingerprint(public)[..12]))
+}
+
+/// The environment names the public half of a key that waited here: from now on it is its key.
+fn adopt_env_key(ws: &Workspace, r: &EnvRecord) {
+    let key = env_key_path(ws, &r.env);
+    if let Some(public) = shadow_deploy::secrets::env_public_key(r) {
+        let _ = std::fs::rename(fresh_key_path(&key, &public), &key);
+    }
 }
 
 /// Write a private key readable only by this user (on Unix; Windows ACLs are not set yet).
@@ -1716,6 +1789,20 @@ fn write_private(path: &std::path::Path, body: &str) -> R<()> {
     #[cfg(not(unix))]
     std::fs::write(path, body).map_err(|e| err("io", e.to_string()))?;
     Ok(())
+}
+
+/// What an environment may do after `--grant`: the effects named there, or with a `+` before each,
+/// what it may do now (`has`) and those as well.
+fn granted(has: &[String], given: &[&str]) -> R<Vec<String>> {
+    let more: Vec<&str> = given.iter().filter_map(|g| g.strip_prefix('+')).collect();
+    if more.is_empty() {
+        return Ok(given.iter().map(|g| g.to_string()).collect());
+    }
+    if more.len() < given.len() {
+        return Err(err("usage", "--grant takes everything the environment may do, as in Db,Log, or only what to add, as in +Log"));
+    }
+    let new = more.into_iter().filter(|g| !has.iter().any(|h| h == g)).map(str::to_string);
+    Ok(has.iter().cloned().chain(new).collect())
 }
 
 async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
@@ -1751,18 +1838,17 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         }
         routes.insert(router.to_string(), f.to_string());
     }
-    let grants: Option<Vec<String>> =
-        a.flags.get("grant").map(|gs| gs.iter().flat_map(|g| g.split(',')).filter(|s| !s.is_empty()).map(str::to_string).collect());
+    let grants = a.flags.get("grant").map(|gs| gs.iter().flat_map(|g| g.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>());
     let who = ws.identity.clone();
     match sub {
         "create" => {
-            if a.on("strict") && ws.envs.rule(&name).await?.is_none() {
-                let res = set_env_rule(ws, &name, a).await?;
-                if !res.landed {
-                    out(json, &res.message, to_v(&res));
-                    return Ok(2);
-                }
+            if a.on("strict")
+                && ws.envs.rule(&name).await?.is_none()
+                && let Err(code) = set_env_rule(ws, &name, a, json, RUN_AGAIN).await?
+            {
+                return Ok(code);
             }
+            let grants = grants.map(|g| granted(&[], &g)).transpose()?;
             let r = ws.envs.create(&name, Some(routes), grants, None, &who).await?;
             let strict = ws.envs.rule(&name).await?.is_some();
             let warn = if !strict && regex::Regex::new(r"^prod(uction)?$").expect("a regex").is_match(&name) {
@@ -1813,9 +1899,13 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             } else {
                 cur.config.routes.clone()
             };
-            let r = match ws.envs.configure(&name, Some(new_routes), Some(grants.unwrap_or(cur.config.grants.clone())), None, &who, None).await {
+            let grants = grants.map_or(Ok(cur.config.grants.clone()), |g| granted(&cur.config.grants, &g))?;
+            let r = match ws.envs.configure(&name, Some(new_routes), Some(grants), None, &who, None).await {
                 Ok(r) => r,
-                Err(e) if e.code == "pending" => return Ok(pending_out(ws, &e, json).await),
+                Err(e) if e.code == "pending" => match finish_when_approved(ws, a, json, &e, RUN_AGAIN).await? {
+                    Change::Done(record) => *record,
+                    Change::Waits(code) => return Ok(code),
+                },
                 Err(e) => return Err(e),
             };
             let st = ws.envs.staged_routes(&r).await?;
@@ -1880,6 +1970,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 return Err(err("usage", "shadow env finish <env> <request>"));
             }
             let r = ws.envs.finish(&name, &id, &who, None).await?;
+            adopt_env_key(ws, &r);
             out(json, &format!("{name}: request {id} written (seq {})", r.seq), to_v(&r));
         }
         "rm" | "delete" => {
@@ -1913,7 +2004,7 @@ fn env_show(
         format!(
             "  {}",
             match rule {
-                Some(ru) => format!("strict: approve {}, {} human(s), rollback by {}", ru.asks(), ru.min, ru.rollback),
+                Some(ru) => format!("strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
                 None => "relaxed: no human approval needed".into(),
             }
         ),
@@ -1967,6 +2058,12 @@ fn env_show(
     lines.join("\n")
 }
 
+/// Request `n`, when it is merged.
+async fn merged_already(ws: &Workspace, n: u64) -> Option<shadow_deploy::requests::Request> {
+    let r = shadow_deploy::requests::get(ws.store.as_ref(), n).await.ok()??.0;
+    (r.state == "merged").then_some(r)
+}
+
 /// `shadow request ..`: merge requests in the workspace's store (shadow_deploy::requests).
 async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     use shadow_deploy::requests;
@@ -1989,7 +2086,10 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 description: a.flag("description").unwrap_or_default().into(),
             };
             let r = requests::open(&mut ws.envs.cb, &o, &who, None).await?;
-            out(json, &format!("opened {}", line(&r)), to_v(&r));
+            let page = ws.hub.as_ref().and_then(|h| hubaccount::page(&h.url, &format!("/requests/{}", r.n)));
+            let mut v = to_v(&r);
+            v["url"] = json!(page);
+            out(json, &format!("opened {}{}", line(&r), page.map(|p| format!("\n  {p}")).unwrap_or_default()), v);
             Ok(0)
         }
         "ls" | "" => {
@@ -2012,26 +2112,18 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             if v.approval.is_none() {
                 return Err(err("usage", format!("request #{n} needs no approval")));
             }
-            println!("{}\n", requests::review_text(&v));
-            let principal = match a.flag("by") {
-                Some(b) => b.to_string(),
-                None if ws.identity.starts_with("human:") => ws.identity.clone(),
-                None => human_keys(ws).keys().next().cloned().unwrap_or_default(),
+            let signer = match approver(ws, a) {
+                Ok(p) => human_signer(ws, &p, a.flag("key")).await,
+                Err(e) => Err(e),
             };
-            let signer = if principal.is_empty() {
-                Err(err("usage", "say who is approving: --by human:you"))
-            } else {
-                human_signer(ws, &principal, a.flag("key")).await
-            };
-            let signer = match (signer, ws.envs.remote()) {
-                (Ok(s), _) => s,
+            if !json {
+                println!("{}\n", requests::review_text(&v));
+            }
+            let signer = match signer {
+                Ok(s) => s,
                 // No security key here: a passkey approves on the Hub's page.
-                (Err(_), Some(hub)) if a.flag("key").is_none() => {
-                    let url = hub.merge_link(n).await?;
-                    out(json, &format!("approve with your passkey: {url}"), json!({ "url": url }));
-                    return Ok(0);
-                }
-                (Err(e), _) => return Err(e),
+                Err(_) if a.flag("key").is_none() && ws.hub.is_some() => return approve::on_the_page(ws, a, json, &About::Request(n)).await,
+                Err(e) => return Err(e),
             };
             let payload = requests::approval_payload(&v.request, &v.changes);
             let sig = signer.sign(&shadow_deploy::signed_bytes(&payload), shadow_deploy::NS_MERGE)?;
@@ -2048,7 +2140,22 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             {
                 // On a Hub, the Hub checks the approvals and moves the branch. An agent signed in
                 // as the person whose computer it is on says who it is.
-                let v = hub.call(&format!("/v1/requests/{n}/merge"), json!({ "as": who })).await?;
+                let body = json!({ "as": who });
+                let v = match hub.call(&format!("/v1/requests/{n}/merge"), body.clone()).await {
+                    // Whoever approved it may have merged it there as well.
+                    Err(e) if let Some(r) = merged_already(ws, n).await => {
+                        out(json, &line(&r), json!({ "request": r, "note": e.message() }));
+                        return Ok(0);
+                    }
+                    Err(e) if e.code == "pending" => {
+                        let again = async |_: &mut Workspace| hub.call(&format!("/v1/requests/{n}/merge"), body.clone()).await;
+                        match approve::merge(ws, a, json, n, e, again).await? {
+                            Ok(v) => v,
+                            Err(code) => return Ok(code),
+                        }
+                    }
+                    v => v?,
+                };
                 let r: requests::Request =
                     serde_json::from_value(v["request"].clone()).map_err(|e| err("store", format!("the Hub's answer is unreadable: {e}")))?;
                 out(json, &line(&r), v);
@@ -2079,10 +2186,31 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     }
 }
 
+/// Who approves here: `--by`, the person this workspace acts as, or the one whose key it knows.
+fn approver(ws: &Workspace, a: &Args) -> R<String> {
+    match a.flag("by") {
+        Some(b) => Ok(b.to_string()),
+        None if ws.identity.starts_with("human:") => Ok(ws.identity.clone()),
+        None => human_keys(ws).keys().next().cloned().ok_or_else(|| err("usage", "say who is approving: --by human:you")),
+    }
+}
+
+/// `shadow approve <request>`: a promotion's `req_..`, a merge request's number or a trust
+/// change's id.
 async fn approve_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let id = a.pos.get(1).cloned().unwrap_or_default();
-    if id.is_empty() {
-        return Err(err("usage", "shadow approve <request> [--env <env>] [--key <security key handle>]"));
+    // Whoever has a security key here signs with it. A passkey is in their browser.
+    let by_page = a.flag("key").is_none()
+        && ws.hub.is_some()
+        && match approver(ws, a) {
+            Ok(p) => human_signer(ws, &p, None).await.is_err(),
+            Err(_) => true,
+        };
+    match requestcli::named(ws, a, &id).await? {
+        about if by_page => return approve::on_the_page(ws, a, json, &about).await,
+        About::Promotion { .. } => {}
+        About::Request(n) => return Err(err("usage", format!("a merge request is approved with: shadow request approve {n}"))),
+        About::Trust(id) => return Err(err("usage", format!("a trust change is approved with: shadow trust sign {id}"))),
     }
     let env = match a.flag("env") {
         Some(e) => e.to_string(),
@@ -2100,18 +2228,9 @@ async fn approve_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     if !review.matches {
         return Ok(1);
     }
-    let principal = match a.flag("by") {
-        Some(b) => b.to_string(),
-        None if ws.identity.starts_with("human:") => ws.identity.clone(),
-        None => human_keys(ws).keys().next().cloned().ok_or_else(|| err("usage", "say who is approving: --by human:you"))?,
-    };
-    let signer = human_signer(ws, &principal, a.flag("key")).await?;
+    let signer = human_signer(ws, &approver(ws, a)?, a.flag("key")).await?;
     let ap = ws.envs.approve(&review, signer.as_ref(), None).await?;
-    let finish = match review.request.kind.as_str() {
-        "rollback" => format!("shadow rollback {env} --to {}", short_hash(review.request.ns.as_deref().unwrap_or_default())),
-        "configure" => format!("shadow env finish {env} {}", review.request.id),
-        _ => format!("shadow promote {env}"),
-    };
+    let finish = approve::finish_with(&review.request);
     out(
         json,
         &format!(
@@ -2134,11 +2253,16 @@ async fn agent_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     if !principal.starts_with("agent:") {
         return Err(err("usage", "agent principals look like agent:name"));
     }
-    let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "no trust root yet: shadow trust init"))?;
+    let who = ws.identity.clone();
+    let trust = match approve::trust_log(ws, a, json, &who).await? {
+        Ok(t) => t,
+        Err(code) => return Ok(code),
+    };
     let agent = ws.envs.keys.ensure(&principal).await?;
     let scopes: Vec<String> = a.flag("scopes").unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
-    let expires = shadow_deploy::util::iso(shadow_deploy::util::now_ms() + parse_ttl(a.flag("ttl").unwrap_or("30d"))?);
-    let key = key_for(&agent, "agent", Some(scopes.clone()), Some(expires.clone()))?;
+    let ends = shadow_deploy::util::now_ms() + parse_ttl(a.flag("ttl").unwrap_or("30d"))?;
+    // Without scopes it isn't limited to some environments. An empty list would leave it none.
+    let key = key_for(&agent, "agent", (!scopes.is_empty()).then_some(scopes), Some(shadow_deploy::util::iso(ends)))?;
     let mut op = Map::new();
     op.insert("op".into(), json!("enroll"));
     op.insert("key".into(), to_v(&key));
@@ -2147,17 +2271,13 @@ async fn agent_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let mut signers: Vec<&dyn Sign> = vec![&agent];
     signers.extend(others.iter().map(|s| s.as_ref()));
     let r = sign_and_land(ws.store.as_ref(), &trust, entry, &signers).await?;
-    let human = if r.landed {
-        format!(
-            "enrolled {principal} until {expires}{}; its key is in {}/keys",
-            if scopes.is_empty() { " (no scopes: relaxed environments only)".to_string() } else { format!(" with scopes {}", scopes.join(", ")) },
-            ws.root.display()
-        )
-    } else {
-        r.message.clone()
+    let r = match approve::trust_change(ws, a, json, r, approve::ONCE).await? {
+        Ok(r) => r,
+        Err(code) => return Ok(code),
     };
-    out(json, &human, to_v(&r));
-    Ok(if r.landed { 0 } else { 2 })
+    let day = shadow_deploy::util::day(ends);
+    out(json, &format!("{principal} is enrolled until {day}. {}\nIts key is in {}/keys.", key.scopes_in_words(), ws.root.display()), to_v(&r));
+    Ok(0)
 }
 
 /// The database drivers this binary has, by URL scheme.
@@ -2740,27 +2860,14 @@ async fn tables_moved(ws: &Workspace, e: &Evidence) -> (String, Vec<Moved>) {
     (out, moved)
 }
 
-async fn pending_out(ws: &Workspace, e: &ShadowError, json: bool) -> u8 {
-    let request = e.detail.get("request").and_then(Value::as_str).unwrap_or("");
-    let env = e.detail.get("env").and_then(Value::as_str).unwrap_or("");
-    let link = match &ws.hub {
-        Some(h) => h.approval_link(env, request).await.ok(),
-        None => None,
-    };
-    let mut data = Map::new();
-    data.insert("pending".into(), json!(true));
-    data.extend(e.detail.clone());
-    data.insert("link".into(), json!(link));
-    let or_open = link.as_ref().map(|l| format!("\n  or open {l}")).unwrap_or_default();
-    out(
-        json,
-        &format!(
-            "{}\n\nA person approves it on their own device, with their security key or passkey:\n  shadow approve {request} --env {env}{or_open}\nThen run the same command again to finish.",
-            e.message()
-        ),
-        Value::Object(data),
-    );
-    3
+/// What to do about a change that waits for approval: it is found again by what it asks for.
+const RUN_AGAIN: &str = "Once it is approved, run the same command again.";
+
+/// A change to an environment's settings waits for approval: finish it once it has it.
+async fn finish_when_approved(ws: &mut Workspace, a: &Args, json: bool, e: &ShadowError, later: &str) -> R<Change> {
+    let env = e.detail.get("env").and_then(Value::as_str).unwrap_or_default().to_string();
+    let who = ws.identity.clone();
+    approve::change(ws, a, json, e, later, async |ws: &mut Workspace, id: &str| ws.envs.finish(&env, id, &who, None).await).await
 }
 
 /// Humans who sign trust changes from this machine: --by/--key, or the configured keys;
@@ -2821,12 +2928,9 @@ async fn made_as(ws: &mut Workspace, env: &str, branch: &str, tables: &[String])
     Ok(out)
 }
 
-async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args) -> R<Landed> {
-    let trust = ws
-        .envs
-        .trust()
-        .await?
-        .ok_or_else(|| err("usage", "strict environments need a trust root first: shadow trust init (on a store behind 'shadow hub serve')"))?;
+/// Says in the trust log what changes to `env` need. Err(code): nobody can approve changes here
+/// yet, and the command said how to set that up.
+async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later: &str) -> R<Result<Landed, u8>> {
     let num = |k: &str| a.flag(k).map(|v| v.parse::<i64>().map_err(|_| err("usage", format!("--{k} takes a number, not {v}")))).transpose();
     let mut rule = if a.on("relaxed") {
         None
@@ -2848,11 +2952,14 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args) -> R<Landed> {
         && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
         && let Some(adopt) = adoption_of(&rec)
     {
-        let ns = adopt.get("ns").and_then(Value::as_str).unwrap_or("").to_string();
         r.adopt = serde_json::from_value(adopt).ok();
-        let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
-        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", short_hash(&ns));
     }
+    // Setting up who approves takes a person's time, so it comes once the rule is known to be right.
+    let who = ws.identity.clone();
+    let trust = match approve::trust_log(ws, a, json, &who).await? {
+        Ok(t) => t,
+        Err(code) => return Ok(Err(code)),
+    };
     let mut op = Map::new();
     op.insert("op".into(), json!("env"));
     op.insert("env".into(), json!(env));
@@ -2860,30 +2967,33 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args) -> R<Landed> {
     let entry = trust.next(op, &ws.identity);
     let signers = approvers(ws, a, a.flag("key")).await?;
     let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-    sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await
+    if let Some(r) = rule.filter(|_| !refs.is_empty())
+        && let Some(serves) = &r.adopt
+    {
+        let after = if r.approve == "widening" { "" } else { "; every change after it needs approval" };
+        eprintln!("{env} already serves {}. Signing this also approves that version as it is{after}.", short_hash(&serves.ns));
+    }
+    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+    approve::trust_change(ws, a, json, r, later).await
 }
 
-/// Say how a trust change went. One that waits for a person's signature also gets the Hub's
-/// passkey approval link, when the store is a Hub's, beside `shadow trust sign <id>`.
-async fn landed(ws: &Workspace, json: bool, mut r: Landed) -> u8 {
-    if !r.landed
-        && let Some(h) = &ws.hub
-    {
-        match h.trust_approval_link(&r.id).await {
-            Ok(link) => r.message = format!("{}\nOr approve it with a passkey: open\n  {link}", r.message),
-            Err(e) => eprintln!("(no passkey approval link: {e})"),
-        }
+/// Say how a trust change went, after waiting for the people it needs when someone is here to.
+async fn landed(ws: &mut Workspace, a: &Args, json: bool, r: Landed) -> R<u8> {
+    match approve::trust_change(ws, a, json, r, approve::ONCE).await? {
+        Ok(r) => out(json, &r.message, to_v(&r)),
+        Err(code) => return Ok(code),
     }
-    out(json, &r.message, to_v(&r));
-    if r.landed { 0 } else { 2 }
+    Ok(0)
 }
 
 async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     let sub = a.pos.get(1).map(String::as_str);
     let p = |i: usize| a.pos.get(i).map(String::as_str).unwrap_or("");
     if sub == Some("init") {
+        let me = ws.hub.is_some().then_some(ws.identity.as_str());
         let principal = a
             .flag("human")
+            .or(me)
             .filter(|h| h.starts_with("human:"))
             .ok_or_else(|| err("usage", "shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk  (or --dev)"))?
             .to_string();
@@ -2892,12 +3002,17 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             vec![Box::new(ws.envs.keys.ensure(&principal).await?)]
         } else {
             let files = a.all("key");
-            if files.is_empty()
-                && let Some(h) = &ws.hub
-            {
-                let link = h.enroll_link(&principal, true).await.map_err(|e| err("store", e.to_string()))?;
-                out(json, &format!("No --key given. Set up with a passkey instead: open\n  {link}"), json!({}));
-                return Ok(0);
+            if files.is_empty() && ws.hub.is_some() {
+                if ws.envs.trust().await?.is_some() {
+                    return Err(err("exists", "this store already has a trust root: shadow trust show"));
+                }
+                return Ok(match approve::trust_log(ws, a, json, &principal).await? {
+                    Ok(t) => {
+                        out(json, &describe_trust(&t), json!({ "root": t.root }));
+                        0
+                    }
+                    Err(code) => code,
+                });
             }
             if files.is_empty() {
                 return Err(err(
@@ -2952,13 +3067,7 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             for x in &list {
                 let e = &x.se.entry;
                 let what = trust.describe_change(e).into_iter().next().unwrap_or_default();
-                lines.push(format!(
-                    "{}  {what} ({}) by {}, {} signature(s)",
-                    x.id,
-                    e["op"].as_str().unwrap_or(""),
-                    e["by"].as_str().unwrap_or(""),
-                    x.se.sigs.len()
-                ));
+                lines.push(format!("{}  {what}  by {}{}", x.id, e["by"].as_str().unwrap_or(""), approve::so_far(&trust, &x.se)));
                 let said = comments::read(ws.store.as_ref(), &About::Trust(x.id.clone())).await?;
                 lines.extend(said.iter().map(|c| format!("    {}", requestcli::comment(c))));
             }
@@ -2970,7 +3079,8 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             println!("{}", serde_json::to_string_pretty(&se.entry).unwrap_or_default());
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, se.entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, se.entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         Some("add-key") => {
             let principal = p(2);
@@ -2994,7 +3104,8 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let others = approvers(ws, a, keys.get(1).map(String::as_str)).await?;
             let mut refs: Vec<&dyn Sign> = vec![&new_key];
             refs.extend(others.iter().filter(|s| s.key_id() != new_key.key_id()).map(|s| s.as_ref()));
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         Some("revoke") => {
             let mut op = Map::new();
@@ -3004,12 +3115,15 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let entry = trust.next(op, &ws.identity);
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         Some("env") => {
             let env = p(2).to_string();
-            let r = set_env_rule(ws, &env, a).await?;
-            Ok(landed(ws, json, r).await)
+            match set_env_rule(ws, &env, a, json, approve::ONCE).await? {
+                Ok(r) => landed(ws, a, json, r).await,
+                Err(code) => Ok(code),
+            }
         }
         Some("branch") => {
             // shadow trust branch <name> [--approvals N] [--always] [--not-initiator] | --off
@@ -3035,7 +3149,8 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let entry = trust.next(op, &ws.identity);
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         Some("hub" | "gate") => {
             let key = if a.on("none") {
@@ -3066,7 +3181,8 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let entry = trust.next(op, &ws.identity);
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         Some("algorithms") => {
             // shadow trust algorithms [--human a,b] [--agent a,b] [--hub a,b] [--retire a] [--distrust a]
@@ -3111,7 +3227,8 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let entry = trust.next(op, &ws.identity);
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            Ok(landed(ws, json, sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?).await)
+            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+            landed(ws, a, json, r).await
         }
         _ => Err(err("usage", "shadow trust init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms")),
     }

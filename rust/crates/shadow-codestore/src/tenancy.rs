@@ -12,6 +12,7 @@ use crate::control::{Control, ControlOptions};
 use crate::limits::{Meter, Plan, UsageRecord};
 use crate::ownbucket::{BucketKey, OwnBucket, buckets_overlap, canonical_bucket, check_bucket_address, load_master_key, open_key, open_own_bucket, seal_key};
 use crate::prefixed::PrefixedStore;
+use crate::releaseview::RegistryOf;
 use crate::service::{Body, Log, ProjectService, ReqBody, ServeStoreOptions, TokenRecord, full, json_res, page};
 use bytes::Bytes;
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -720,7 +721,7 @@ impl StoreHost {
 }
 
 /// How a registry caller's publishing owners ride along in its scopes (StoreHost only).
-const PUBLISH: &str = "publish:";
+pub(crate) const PUBLISH: &str = "publish:";
 
 /// The store service's state: control state, running services and their timers. Accounts and
 /// organizations are another program's (such as Shadow Hub).
@@ -1211,6 +1212,7 @@ impl Hub {
                 let tag = format!("[registry {}] ", org.clone().unwrap_or_else(|| "public".into()));
                 let o3 = org.clone();
                 Ok(ServeStoreOptions {
+                    registry: Some(org.map_or(RegistryOf::Everyone, RegistryOf::Org)),
                     objects: h.o.objects.clone().map(|o| Arc::new(PrefixedStore::new(o, &prefix)) as Arc<dyn ObjectStore>),
                     objects_dir: if h.o.objects.is_some() { None } else { Some(dir.join("objects")) },
                     no_memory: h.o.no_memory,
@@ -1458,8 +1460,8 @@ fn registry_write_check(org: Option<&str>, key: &str, body: &str, orgs: &HashSet
         return Ok(());
     }
     static PKG: OnceLock<Regex> = OnceLock::new();
-    if let Some(m) = re(&PKG, r"^pkgs/([a-z0-9-]+)/[a-z0-9-]+/(owner|versions/[^/]+)$").captures(key) {
-        let owner = m[1].to_string();
+    if let Some(m) = re(&PKG, r"^(?:pkgs/([a-z0-9-]+)/[a-z0-9-]+/(?:owner|versions/[^/]+)|handoffs/([a-z0-9-]+)/[a-z0-9-]+/[^/]+)$").captures(key) {
+        let owner = m.get(1).or(m.get(2)).map(|x| x.as_str().to_string()).unwrap_or_default();
         if let Some(o) = org
             && owner != o
         {

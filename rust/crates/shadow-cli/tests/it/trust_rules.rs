@@ -45,7 +45,7 @@ fn a_rule_names_tables_that_exist_by_what_they_were_made_with() {
     let (done, out) = widening(&["--writes", "charges,notes", "--writes", "payments"]);
     assert!(done && out.contains("The table charges was made as payments"), "{out}");
     let log = ok(work, &["trust", "show"]);
-    assert!(log.contains("prod: approve widening and changes to the code that writes payments or notes, 1 human(s)"), "{log}");
+    assert!(log.contains("prod: approve widening and changes to the code that writes payments or notes, 1 person"), "{log}");
     let env = ok(work, &["env", "show", "prod"]);
-    assert!(env.contains("strict: approve widening and changes to the code that writes payments or notes, 1 human(s)"), "{env}");
+    assert!(env.contains("strict: approve widening and changes to the code that writes payments or notes, 1 person"), "{env}");
 }

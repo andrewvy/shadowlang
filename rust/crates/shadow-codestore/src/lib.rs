@@ -35,6 +35,7 @@ pub mod guard;
 pub mod limits;
 pub mod ownbucket;
 pub mod prefixed;
+pub mod releaseview;
 mod requestview;
 pub mod routed;
 pub mod service;

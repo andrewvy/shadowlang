@@ -387,14 +387,8 @@ mod tests {
             let (title, says) = (hit["title"].as_str().unwrap(), hit["summary"].as_str().unwrap());
             assert!(!says.starts_with(title) && !says.contains("**"), "{hit}");
         }
-        let hits = pages().hits("setup link");
-        assert!(
-            hits.as_array()
-                .unwrap()
-                .iter()
-                .any(|h| h["summary"].as_str().unwrap().starts_with("Open the setup link") || h["summary"].as_str().unwrap().contains(" setup link")),
-            "{hits}"
-        );
+        let hits = pages().hits("setup page");
+        assert!(hits.as_array().unwrap().iter().any(|h| h["summary"].as_str().unwrap().contains(" setup page")), "{hits}");
         assert!(pages().hits("zebra crossing").as_array().unwrap().is_empty());
     }
 }

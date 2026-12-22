@@ -12,7 +12,7 @@ use shadow_core::ast::Def;
 use shadow_lang::lint::LintConfig;
 use shadow_lang::surface::Decl;
 use shadow_store::{MemoryStore, ObjectStore, StoreInfo};
-use shadow_tools::workbench::{Diag, WorkbenchDoc, changed_chunks, pos_diag, split_doc, stale_chunks};
+use shadow_tools::workbench::{Diag, WorkbenchDoc, changed_chunks, name_impls, patch_source, pos_diag, split_doc, stale_chunks};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -197,7 +197,7 @@ pub struct CheckOptions<'a> {
 /// dependents that would be left on an old version, holes). `dry` should be a
 /// Codebase over an OverlayStore so the dry run never touches the real store.
 pub async fn check_workbench(dry: &mut Codebase, text: &str, opts: &CheckOptions<'_>) -> crate::server::R<Vec<Diag>> {
-    let doc = split_doc(text, opts.branch.unwrap_or("main"));
+    let mut doc = split_doc(text, opts.branch.unwrap_or("main"));
     let mut diags = vec![];
     for c in &doc.chunks {
         if let Some(e) = &c.error {
@@ -216,6 +216,7 @@ pub async fn check_workbench(dry: &mut Codebase, text: &str, opts: &CheckOptions
         }
     };
     dry.load_ns(&ns).await?;
+    name_impls(dry, &ns, &mut doc);
     for c in &doc.chunks {
         if let Some(m) = &c.marker {
             let _ = dry.preload([&m.hash]).await;
@@ -273,25 +274,4 @@ pub async fn check_workbench(dry: &mut Codebase, text: &str, opts: &CheckOptions
         }
     }
     Ok(diags)
-}
-
-/// The patch source for the planned chunks: the document with every other line blanked, so error positions are document positions.
-fn patch_source(doc: &WorkbenchDoc, planned: &[shadow_tools::workbench::Planned]) -> (String, Vec<(String, String)>) {
-    let mut keep = vec![false; doc.lines.len()];
-    for p in planned {
-        let c = &doc.chunks[p.chunk];
-        for k in keep.iter_mut().take(c.end).skip(c.doc_line) {
-            *k = true;
-        }
-    }
-    let source = doc.lines.iter().enumerate().map(|(i, l)| if keep[i] { l.as_str() } else { "" }).collect::<Vec<_>>().join("\n");
-    let renames = planned
-        .iter()
-        .filter_map(|p| {
-            let n = doc.chunks[p.chunk].name.as_ref()?;
-            let f = p.from.as_ref()?;
-            (f != n).then(|| (f.clone(), n.clone()))
-        })
-        .collect();
-    (source, renames)
 }

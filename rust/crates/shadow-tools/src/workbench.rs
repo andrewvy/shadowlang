@@ -164,6 +164,17 @@ pub fn split_doc(text: &str, default_branch: &str) -> WorkbenchDoc {
     WorkbenchDoc { branch, intent, imports, use_lines, lines, chunks }
 }
 
+/// Call the impls of a workbench what `ns`, which is loaded, calls them: one has no name of its
+/// own, and its text may call its trait and type something else.
+pub fn name_impls(cb: &Codebase, ns: &NsMap, doc: &mut WorkbenchDoc) {
+    for c in &mut doc.chunks {
+        if let Some(d) = &mut c.decl {
+            cb.name_impls(ns, std::slice::from_mut(d), &doc.imports);
+            c.name = Some(d.name().to_string());
+        }
+    }
+}
+
 /// A `///` line (not `////`).
 pub fn is_doc_line(l: &str) -> bool {
     let t = l.trim_start();
@@ -440,7 +451,7 @@ pub async fn stale_chunks(cb: &mut Codebase, branch: &str, ns: &NsMap, doc: &Wor
 }
 
 /// The patch source for the planned chunks: the document with every other line blanked, so error positions are document positions.
-fn patch_source(doc: &WorkbenchDoc, planned: &[Planned]) -> (String, Vec<(String, String)>) {
+pub fn patch_source(doc: &WorkbenchDoc, planned: &[Planned]) -> (String, Vec<(String, String)>) {
     let mut keep = vec![false; doc.lines.len()];
     // The header's `use` lines go with every change: the chunks are written with them.
     for &i in &doc.use_lines {
@@ -670,12 +681,13 @@ fn chunk_label(c: &Chunk) -> String {
 /// version it was read at. Nothing is written when the text does not parse
 /// (the buffer stays a draft) or when any definition moved under you.
 pub async fn save_workbench(cb: &mut Codebase, text: &str, opts: &SaveOptions) -> Result<SaveResult> {
-    let doc = split_doc(text, opts.branch.as_deref().unwrap_or("main"));
+    let mut doc = split_doc(text, opts.branch.as_deref().unwrap_or("main"));
     let Some((cur, _)) = cb.get_branch(&doc.branch).await? else {
         return Err(Box::new(ShadowError::simple("missing", format!("no branch named '{}'", doc.branch))));
     };
     let ns = cb.get_ns(&cur.ns).await?;
     cb.load_ns(&ns).await?;
+    name_impls(cb, &ns, &mut doc);
     for c in &doc.chunks {
         if let Some(m) = &c.marker {
             let _ = cb.preload([&m.hash]).await;

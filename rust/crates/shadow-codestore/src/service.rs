@@ -2,6 +2,7 @@
 
 use crate::coherent::{CoherentOptions, CoherentStore, UNAVAILABLE};
 use crate::guard::{GuardOptions, GuardedStore};
+use crate::releaseview::{RegistryOf, is_pending};
 use crate::routed::RoutedStore;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -38,14 +39,14 @@ use std::time::Duration;
 
 pub type Body = BoxBody<Bytes, Infallible>;
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
-type Fail = Box<ShadowError>;
-type R<T> = std::result::Result<T, Fail>;
+pub(crate) type Fail = Box<ShadowError>;
+pub(crate) type R<T> = std::result::Result<T, Fail>;
 
-fn err(code: &str, m: impl Into<String>) -> Fail {
+pub(crate) fn err(code: &str, m: impl Into<String>) -> Fail {
     Box::new(ShadowError::simple(code, m))
 }
 
-fn store_fail(e: StoreError) -> Fail {
+pub(crate) fn store_fail(e: StoreError) -> Fail {
     match e {
         StoreError::Guard(m) => err("guard", m),
         StoreError::Auth(m) => err("auth", m),
@@ -76,7 +77,7 @@ impl TokenRecord {
     pub fn responsible(&self) -> &str {
         self.by.as_deref().unwrap_or(&self.principal)
     }
-    fn has(&self, s: &str) -> bool {
+    pub(crate) fn has(&self, s: &str) -> bool {
         self.scopes.iter().any(|x| x == s)
     }
 }
@@ -237,6 +238,8 @@ pub struct ServeStoreOptions {
     pub no_admin_token: bool,
     pub test_budget_ms: Option<i64>,
     pub write_check: Option<WriteCheck>,
+    /// This store is a library registry: releases can be proposed to it and approved (releaseview.rs).
+    pub registry: Option<RegistryOf>,
     pub lease_id: Option<String>,
     pub setup_token: Option<String>,
     /// Whether an admin token may write the trust root itself. Default true.
@@ -555,11 +558,11 @@ impl ProjectService {
         }
     }
 
-    fn rp_id(&self) -> String {
+    pub(crate) fn rp_id(&self) -> String {
         url::Url::parse(&(self.base)()).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "localhost".into())
     }
 
-    fn origins(&self) -> Vec<String> {
+    pub(crate) fn origins(&self) -> Vec<String> {
         url::Url::parse(&(self.base)()).map(|u| vec![u.origin().ascii_serialization()]).unwrap_or_default()
     }
 
@@ -592,10 +595,35 @@ impl ProjectService {
         m.insert(ch, v);
     }
 
-    fn issue(&self, payload: Value, ns: &str, extra: Value) -> String {
+    pub(crate) fn issue(&self, payload: Value, ns: &str, extra: Value) -> String {
         let ch = b64url(&webauthn_challenge(&payload, ns));
         self.issue_set(ch.clone(), Issued { payload, ns: ns.into(), expires: now_ms() + 10 * 60_000, extra });
         ch
+    }
+
+    /// The payload a page's challenge was made for, once: its assertion answers a challenge of
+    /// `ns` that was issued here, is not older than ten minutes and is for what `about` says.
+    pub(crate) fn answered(&self, a: &Assertion, ns: &str, about: impl Fn(&Value) -> bool) -> R<Value> {
+        let ch = challenge_of(&a.client_data_json)?;
+        let mut m = self.issued.lock().unwrap();
+        match m.get(&ch) {
+            Some(i) if i.ns == ns && i.expires >= now_ms() && about(&i.extra) => {}
+            _ => return Err(err("auth", "unknown or expired challenge; reload the page")),
+        }
+        m.shift_remove(&ch).map(|i| i.payload).ok_or_else(|| err("auth", "unknown or expired challenge; reload the page"))
+    }
+
+    /// The store as this service keeps it, past the guard: for what no client may write.
+    pub(crate) fn objects(&self) -> Arc<dyn ObjectStore> {
+        self.fs_store.clone()
+    }
+
+    pub(crate) fn guarded_store(&self) -> Arc<GuardedStore> {
+        self.guarded.clone()
+    }
+
+    pub(crate) fn say(&self, m: &str) {
+        (self.log)(m)
     }
 
     fn store_for(&self, tok: &TokenRecord) -> &Arc<GuardedStore> {
@@ -643,6 +671,15 @@ impl ProjectService {
                 }
                 return Ok(json_res(405, &json!({ "error": { "code": "usage", "message": format!("{method} {p} isn't supported") } })));
             }
+            if p.starts_with("/v1/releases/")
+                && let Some(of) = &self.o.registry
+            {
+                let body = if method == "POST" { read_body(req).await? } else { String::new() };
+                if let Some(r) = crate::releaseview::handle(self, of, &tok, &method, p, &body).await? {
+                    return Ok(r);
+                }
+                return Ok(json_res(405, &json!({ "error": { "code": "usage", "message": format!("{method} {p} isn't supported") } })));
+            }
             if self.o.packs && (p == "/v1/packs" || p.starts_with("/v1/packs/") || p.starts_with("/v1/dicts/")) {
                 return self.pack_route(req, &tok, &method, p).await;
             }
@@ -656,6 +693,9 @@ impl ProjectService {
                 }
                 if method != "GET" && hub_results(&key) {
                     return Err(hub_results_key(&key));
+                }
+                if is_pending(&key) {
+                    return Ok(empty(404));
                 }
                 if method == "GET" {
                     let Some(got) = self.guarded.get(&key).await.map_err(store_fail)? else { return Ok(empty(404)) };
@@ -698,7 +738,8 @@ impl ProjectService {
                     return Ok(json_res(403, &json!({ "error": { "code": "guard", "message": "no read scope" } })));
                 }
                 let prefix = query.get("prefix").cloned().unwrap_or_default();
-                let keys = self.guarded.list(&prefix).await.map_err(store_fail)?;
+                let mut keys = self.guarded.list(&prefix).await.map_err(store_fail)?;
+                keys.retain(|k| !is_pending(k));
                 // A token limited to some environments sees only their keys, and code and the trust log.
                 let keys: Vec<String> = match &tok.envs {
                     Some(e) => keys.into_iter().filter(|k| env_allows(Some(e), k)).collect(),

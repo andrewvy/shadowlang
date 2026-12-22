@@ -347,3 +347,22 @@ async fn a_workbench_header_imports_names_for_every_definition_in_it() {
     let shown = shadow_tools::workbench::render_def(cb, &after, "notes.show", &after["notes.show"]);
     assert!(shown.contains("match notes.get(id)"), "{shown}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workbench_saves_an_impl_under_the_name_it_has() {
+    let (mut envs, _d) = setup().await;
+    let cb = &mut envs.cb;
+    edit(cb, "type shapes.Size = { n: Int }\ntrait Big<a> { fn big(x: a): Int }", "human:morgan", "sizes").await;
+    edit(cb, "use shapes.{Size}\nimpl Big<Size> { fn big(s: Size): Int { s.n } }", "human:morgan", "how big").await;
+    let text = render_workbench(cb, "main", &[WorkbenchEntry::new("Big.Size")], None).await.unwrap();
+    assert!(text.contains("\nimpl Big<shapes.Size> {"), "{text}");
+    let human = SaveOptions { author: "human:morgan".into(), ..Default::default() };
+    assert_eq!(save_workbench(cb, &text, &human).await.unwrap().status(), "noop");
+    let changed = text.replace("s.n", "s.n + 1");
+    let SaveResult::Saved { result, .. } = save_workbench(cb, &changed, &human).await.unwrap() else { panic!("not saved") };
+    assert_eq!(result.ops.iter().flat_map(|o| o.names()).collect::<Vec<_>>(), ["Big.Size"]);
+    // Without the line that says which version it was, it could undo what someone else did.
+    let unmarked = text.lines().filter(|l| !l.starts_with("//@")).collect::<Vec<_>>().join("\n");
+    let SaveResult::Conflict { conflicts, .. } = save_workbench(cb, &unmarked, &human).await.unwrap() else { panic!("no conflict") };
+    assert_eq!(conflicts[0].name, "Big.Size");
+}

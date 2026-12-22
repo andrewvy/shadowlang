@@ -1506,7 +1506,7 @@ fn bump(key: Text): Int / {Objects} {
 
 **Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. That sealed text is how to keep a secret: a `Secret` itself can't be in a table's row, nor in what a job, a workflow or a signal carries, since those are written down as they are. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret waits for a human like a code change, and the approval covers exactly the ciphertext they were shown: `shadow approve <request>`, then `shadow env finish prod <request>`. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
 
 **Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
 
@@ -1802,7 +1802,7 @@ promote prod: #e99a7e9e2d -> #9a365652e8
   irreversible effects reachable: Net<https://chat.example>
   BLOCKED (1):
     - POST /notes/:id needs Net<https://chat.example>, which prod does not grant
-      to unblock (needs a human): grant it: `shadow env set prod --grant <current grants>,Net<https://chat.example>` (`shadow env show prod` lists the current grants)
+      to unblock (needs a human): grant it: `shadow env set prod --grant '+Net<https://chat.example>'`
       or: remove the Net<https://chat.example> call from the code behind POST /notes/:id
 ```
 
@@ -1811,7 +1811,7 @@ Two things happened:
 1. **The patch flagged a ripple effect.** `notes.addTwice` calls `notes.add` but only declares `{Db, Log}`. It stays on the old `notes.add` and shows up as a to-do, so posting can't sneak in through a caller that never asked for it.
 2. **`prod` doesn't grant `Net<https://chat.example>`**, and a request that has been sent can't be taken back.
 
-Here is the uncomfortable part. On this store nothing stops the agent from running `shadow env set prod --grant 'Db,Log,Net<https://chat.example>'` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
+Here is the uncomfortable part. On this store nothing stops the agent from running that `shadow env set` itself. `--as agent:helper` and `human:local` are only labels: anything that can run commands in your terminal can type any name it likes, and it can read every file you can. A name isn't a person.
 
 So a **strict** environment asks for something an agent can't produce: a person touching their own security key, or approving with a passkey in a browser. A small service checks every write, so a change only lands with that approval. It takes three steps.
 
@@ -1843,13 +1843,13 @@ export SHADOW_STORE_TOKEN=shd_<the admin token it printed>
 
 **2. Say who counts as a human.** This is the *trust root*: the first entry of a signed log of people and their keys. Pick one way:
 
-- **A passkey.** Open the setup link saved in `.shadow/service/setup-link`, enter `human:you`, and approve with your passkey.
+- **A passkey.** Run `shadow trust init --human human:you`: it opens the setup page in your browser and waits until you approved there with your passkey. (The link to that page is also in `.shadow/service/setup-link`.)
 - **A security key** with SSH. Make an SSH key that lives on it with `ssh-keygen -t ed25519-sk -O verify-required`, then run `shadow trust init --human human:you --key ~/.ssh/id_ed25519_sk` and touch the key when it blinks.
 - **Just trying it out?** `shadow trust init --human human:you --dev` uses a software key. Nothing checks for a person then, so a dev root is only for learning.
 
 ```
 trust root sh1_ffa709386e69c9ca1c3599fe15e8cea7
-  1 entry; threshold 1 human(s); touch required
+  1 entry; threshold 1 person; touch required
   keys:
     human:you            human sk-ssh-ed25519@openssh.com  SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE
 pinned in .shadow/config.json. Give this root to every machine that verifies: SHADOW_TRUST_ROOT=sh1_ffa709386e69c9ca1c3599fe15e8cea7
@@ -1922,19 +1922,20 @@ trust entry 1 (env) is in the log
 Now try the agent's change again:
 
 ```sh
-shadow env set prod --grant 'Db,Log,Net<https://chat.example>' --as agent:helper
+shadow env set prod --grant '+Net<https://chat.example>' --as agent:helper
 ```
 
 ```
-prod needs 1 human approval(s) for this change (grants widen: +Net<https://chat.example>). Request req_4465e5ba8bfe5bb2 is waiting.
+prod needs 1 human approval for this change (grants widen: +Net<https://chat.example>). Request req_4465e5ba8bfe5bb2 is waiting.
 
-A person approves it on their own device, with their security key or passkey:
+A person approves it with their passkey:
+  http://localhost:7070/approve/prod/req_4465e5ba8bfe5bb2#k=zAceFltjnGld7TWxCdxBSW1LzPiP1HFz
+or with a security key:
   shadow approve req_4465e5ba8bfe5bb2 --env prod
-  or open http://localhost:7070/approve/prod/req_4465e5ba8bfe5bb2#k=zAceFltjnGld7TWxCdxBSW1LzPiP1HFz
-Then run the same command again to finish.
+Once it is approved, run the same command again.
 ```
 
-Nothing changed yet. The request waits, and `shadow requests` lists everything that's waiting. You approve it either on the page (with your passkey) or in the terminal:
+Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that's waiting. You approve it either on the page (with your passkey) or in the terminal:
 
 ```sh
 shadow approve req_4465e5ba8bfe5bb2 --env prod
@@ -1944,7 +1945,7 @@ Before it asks for your touch, `approve` rebuilds the evidence on your machine a
 
 ```
 PROMOTE prod: #e99a7e9e2d -> #4422946494   request req_55cd3cc0ad29b776
-needs 1 human approval(s)
+needs 1 human approval
 
 What changes for the outside world
   ! POST /notes/:id gains {Net<https://chat.example>}  (now {Db, Log, Net<https://chat.example>})
@@ -1968,7 +1969,7 @@ approved by human:you with key SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvv
 Once you've approved, anyone can finish, the agent included, because the approval is what counts:
 
 ```sh
-shadow env set prod --grant 'Db,Log,Net<https://chat.example>' --as agent:helper
+shadow env set prod --grant '+Net<https://chat.example>' --as agent:helper
 shadow promote prod --as agent:helper     # waits again: you approve it the same way
 shadow promote prod --as agent:helper
 ```
@@ -1977,6 +1978,25 @@ shadow promote prod --as agent:helper
   approved by human:you (SHA256:2GmzyOUsOxmybPeqs/205ia++vf+2vFfK7+qhVjGvvE)
 promoted: prod now serves #4422946494 (pointer swap in 88 ms incl. evidence)
 ```
+
+When you run such a command yourself, it opens the page in your browser, waits for you there and carries on as soon as you approved:
+
+```sh
+shadow promote prod
+```
+
+```
+This change to prod needs an approval
+  effects widen: POST /notes/:id +{Net<https://chat.example>}
+
+Approve it with your passkey in the browser, at
+  http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
+
+Waiting · Ctrl-C to stop, it stays open
+✓ Approved by you.
+```
+
+Every command that needs an approval does so: merging a request, setting a secret, making an environment strict, enrolling an agent's key. `--wait` (or `--wait=10m`) has an agent or a script wait the same way, and `--no-wait` never waits.
 
 What makes this hold:
 
@@ -2202,7 +2222,7 @@ The built-in traits of a record use the impls of the types inside: with an `impl
 
 A generic function may only do with an `a` what its bounds say. One that writes it as JSON needs `<a: Encode>`, one that compares it with `==` needs `<a: Eq>`, and one that sorts it or compares it with `<` needs `<a: Order>`.
 
-Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so an impl you add later doesn't change how existing code shows a value. `Eq`, `Order`, `Hash`, `Encode` and `Decode` are different, because all code has to agree on them: a `std.Map` is kept in the order of its keys, and can't be read in another. When you write one of those for a type, the code that used the built-in one moves to yours, for the type or for one that holds it. For the same reason `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`). When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
+Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`, and goes along when you rename the trait or the type. When the checker picks an impl, it writes that impl's hash into the caller, so an impl you add later doesn't change how existing code shows a value. `Eq`, `Order`, `Hash`, `Encode` and `Decode` are different, because all code has to agree on them: a `std.Map` is kept in the order of its keys, and can't be read in another. When you write one of those for a type, the code that used the built-in one moves to yours, for the type or for one that holds it. For the same reason `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`). When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
 
 ```shadow
 impl byName: Order<Planet> {
@@ -2775,6 +2795,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
 
+On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
+
 A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), the second when a type of yours has a constructor with the same name.
 
 When a library's API uses another library's types, as `shadowlang/ui` takes `css.Color` values, adding it pins that library too, because you need it to make those values:
@@ -2922,11 +2944,11 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Approvals | `shadow requests`, `shadow approve <request>`, `--wait` or `--no-wait` on any command that needs one, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
-| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
+| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
 | Agents | `shadow mcp` |
 
 Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it grants nothing), `--json`.

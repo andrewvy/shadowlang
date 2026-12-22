@@ -289,6 +289,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         // a release without a README gets.
         let s = s
             .replace("  shadow lib name <owner/name>              this branch is that library: its docs (README, guides, `///`)\n                                            write its names as users do, `ui.page` for shadowlang/ui\n", "")
+            // So did releases that a person signs on a Hub (`propose`, `proposed`, `handover`).
+            .replace("\n  shadow lib propose <owner/name> <version> [--notes <changes.md>]\n                                            make the same release for a person to sign: they read what\n                                            it changes on the Hub and approve it with their passkey\n  shadow lib proposed [--withdraw <owner/name> <version>]\n                                            releases waiting for an approval\n  shadow lib handover <owner/name> [--key <its key>]\n                                            the key that signed its releases gives the library to your\n                                            passkeys; needed once, where that key is", "")
             .replace("\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n", "\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n")
             .replace("names and summaries in the registry", "names in the registry")
             .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)\n", "");
@@ -301,7 +303,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         let s = finish.replace_all(&s, "Finish with: the same shadow env set command").to_string();
         // Branch rules came after it: a new trust root asks for a person's approval before an
         // agent's changes land on main, and describing the root says so.
-        let s = s.replace("  branch main: 1 human(s) approve an agent's changes\n", "").replace("  branch main: 1 human(s) approve an agent's changes\\n", "");
+        let s = s.replace("  branch main: 1 person approves an agent's changes\n", "").replace("  branch main: 1 person approves an agent's changes\\n", "");
         // Going forward again came after it: `env show` lists the versions a rollback left.
         let s = rolled_back.replace_all(&s, "").to_string();
         let s = under.replace_all(&s, |c: &regex::Captures| c[0].replace('\\', "/")).to_string();
@@ -514,7 +516,7 @@ fn a_strict_environment_moves_once_a_human_approves() {
     let r = run_steps(&work, &bin, &steps, &env);
     drop(hub);
     let show = |i: usize| format!("{}{}", r[i].stdout, r[i].stderr);
-    assert_eq!(r[0].code, 2, "{}", show(0));
+    assert_eq!(r[0].code, 3, "{}", show(0));
     assert!(r[0].stdout.contains("env prod: waiting for approval"), "{}", show(0));
     assert!(r[0].stdout.contains("branch main: "), "{}", show(0));
     assert_eq!(r[1].code, 0, "{}", show(1));

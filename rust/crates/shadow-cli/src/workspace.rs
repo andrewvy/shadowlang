@@ -71,7 +71,7 @@ fn cfg_str<'a>(c: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     c.get(k).and_then(Value::as_str)
 }
 
-fn store_token(root: &Path, url: &str) -> Option<String> {
+pub fn store_token(root: &Path, url: &str) -> Option<String> {
     env_var("SHADOW_STORE_TOKEN")
         .or_else(|| std::fs::read_to_string(root.join("store-token")).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
         // A Shadow Hub project, signed in with `shadow hub login`: act as yourself, with your org role.

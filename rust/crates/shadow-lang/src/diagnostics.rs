@@ -118,6 +118,7 @@ pub fn classify(d: &Value) -> String {
         "auth" => "S0603",
         "policy" => "S0604",
         "pending" => "S0606",
+        "rejected" => "S0611",
         "trust" => "S0607",
         "guard" => "S0608",
         "integrity" => "S0609",

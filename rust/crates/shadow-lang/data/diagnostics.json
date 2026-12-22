@@ -612,7 +612,7 @@
    "S0606",
    {
     "title": "waiting for a human",
-    "text": "The change is valid but the environment is strict, so it waits as a pending request until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <request>         # a person reviews the change and touches their key\n\nOnce enough people approved, run the same promote again to land it.",
+    "text": "The change is valid but the environment is strict, so it waits until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <request>         # a person reviews the change and approves it\n\nThe command says where a person approves it. For a person at a terminal, or with `--wait`, it waits and carries on once they did. Otherwise run the same command again then.",
     "next": "pass the request on to a person, then promote again once they approved"
    }
   ],
@@ -646,6 +646,14 @@
     "title": "store unreachable",
     "text": "The remote store did not answer as expected. `SHADOW_STORE` (or `store` in .shadow/config.json) names it and `SHADOW_STORE_TOKEN` (or .shadow/store-token) holds the token.",
     "next": "check the URL, the token and that `shadow hub serve` is running"
+   }
+  ],
+  [
+   "S0611",
+   {
+    "title": "rejected",
+    "text": "A person looked at this change and rejected it. The message says who, and why. Nobody can approve it or carry it out unless a person opens it again.\n\n    shadow reopen <request>          # it waits for an approval again\n\nA new version of the change is asked for on its own, so once the reason is dealt with, run the command again.",
+    "next": "deal with the reason and ask again, or have a person open it again"
    }
   ],
   [

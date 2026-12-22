@@ -14,6 +14,7 @@ mod hubkey;
 mod machines;
 mod packs;
 mod passkey;
+mod releases;
 mod requests;
 mod router;
 mod secrets;

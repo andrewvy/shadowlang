@@ -733,8 +733,9 @@ async fn a_library_may_give_its_own_trait_to_another_librarys_type() {
     add_library(&mut form, old).await.unwrap();
     edit(
         &mut form,
-        "pub trait Input<a> { fn write(x: a): Text }\n\
-         impl Input<color.Color> { fn write(c: color.Color): Text { Int.toText(c.r) } }\n\
+        "use color.{Color}\n\
+         pub trait Input<a> { fn write(x: a): Text }\n\
+         impl Input<Color> { fn write(c: Color): Text { Int.toText(c.r) } }\n\
          pub fn field<a: Input>(x: a): Text { Input.write(x) }\n\
          pub fn black(): Text { field(color.black()) }",
     )
@@ -751,7 +752,16 @@ async fn a_library_may_give_its_own_trait_to_another_librarys_type() {
     let req = EditRequest { source: Some(own.into()), author: "a".into(), intent: "x".into(), ..Default::default() };
     let e = app.edit("main", &req).await.unwrap_err();
     assert!(e.help[0].message.contains("`use form.{Input}`"), "{:?}", e.help);
-    edit(&mut app, "use form.{Input}\ntype Size = Small | Large\nimpl Input<Size> { fn write(s: Size): Text { match s { Small => \"S\", Large => \"L\" } } }\nfn both(): Text { form.field(Small) ++ form.field(color.white()) }").await;
+    let own = "use form.{Input}\npub type Size = Small | Large\nimpl Input<Size> { fn write(s: Size): Text { match s { Small => \"S\", Large => \"L\" } } }";
+    edit(&mut app, &format!("{own}\nfn both(): Text {{ form.field(Small) ++ form.field(color.white()) }}")).await;
+    // So can a library, under whatever name.
+    publish(&mut app, &reg, &signer, "acme/sizes", "1.0.0").await.unwrap();
+    app.edit("main", &EditRequest { source: None, renames: vec![("Size".into(), "Length".into())], ..req }).await.unwrap();
+    publish(&mut app, &reg, &signer, "acme/sizes", "2.0.0").await.unwrap();
+    let mut other = fresh().await;
+    add_library(&mut other, add("acme/sizes", Some(&reg), &[])).await.unwrap();
+    let names = ns(&mut other).await;
+    assert!(names.contains_key("sizes.Input.Length") && !names.contains_key("sizes.Input.Size"), "{:?}", names.keys());
 }
 
 /// `acme/color` 1.0.0, and 1.1.0 with an `Order` of its own for the same `Color`.
