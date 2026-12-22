@@ -43,8 +43,16 @@ const closed=x=>{const n=x&&x.name;return n==="NotAllowedError"?"the passkey pro
 document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-copy]");if(!b)return;
 const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
 try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
+// `live-into="id"`: a form that asks (method get) while it is typed in. That element shows the newest answer; the arrow keys go from the field to the links in it, and Escape leaves.
+const into=f=>{const id=f&&f.getAttribute&&f.getAttribute("live-into");return id?document.getElementById(id):null};
+async function ask(f,el){const to=same(f.action);if(!to)return;const u=new URL(to),n=f.__asked=(f.__asked||0)+1;u.search=new URLSearchParams([...new FormData(f)].filter(p=>typeof p[1]==="string"&&p[1]!==""));
+try{const r=await fetch(u.href,{headers:{"x-live":"1"},credentials:"same-origin"}),text=await r.text();if(r.ok&&f.__asked===n)el.innerHTML=text}catch(x){}}
+document.addEventListener("input",e=>{const f=e.target&&e.target.form,el=into(f);if(el){clearTimeout(f.__asks);f.__asks=setTimeout(()=>ask(f,el),120)}});
+const step=e=>{const d={ArrowDown:1,ArrowUp:-1,Escape:0}[e.key],at=document.activeElement;if(d===undefined||!at)return false;
+for(const f of document.querySelectorAll("form[live-into]")){const el=into(f);if(!el)continue;const to=[f.querySelector("input:not([type=hidden])"),...el.querySelectorAll("a[href]")],i=to.indexOf(at);
+if(i<0)continue;if(d){e.preventDefault();to[Math.max(0,Math.min(i+d,to.length-1))].focus()}else at.blur();return true}return false};
 // `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
-document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||typing(e.target))return;
+document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||step(e)||typing(e.target))return;
 for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};

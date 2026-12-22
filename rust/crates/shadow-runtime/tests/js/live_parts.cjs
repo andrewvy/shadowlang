@@ -2,7 +2,8 @@
 // that load when they are seen (`live-when="seen"`) or when the reader comes back to the window
 // (`live-when="back"`), forms that refresh parts of the page (`live-refresh`), show what the
 // server answered (`live-show`), send themselves when a field changes (`live-auto`) or lead to a
-// part of the same page, buttons that copy (`live-copy`), and keys (`live-key`).
+// part of the same page, buttons that copy (`live-copy`), forms that ask while they are typed in
+// (`live-into`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -38,15 +39,16 @@ const count = new El({ "live-src": "/count", id: "count" });
 const values = [new El({ "live-value": "token" }), new El({ "live-value": "who" }), new El({ "live-value": "none" })];
 const made = new El({ id: "made" }); made.hidden = true; made.querySelectorAll = () => values;
 const command = new El({ id: "command" }); command.textContent = "shadow hub login";
-const keyed = [], copied = [], selected = [];
+const keyed = [], copied = [], selected = [], finders = [];
+const found = new El({ id: "found" });
 let clipboard = { writeText: async t => { copied.push(t); } };
 const g = {
   HTMLFormElement,
   document: {
     readyState: "complete", documentElement: {},
     addEventListener(t, f) { on[t] = f; },
-    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : []),
-    getElementById: id => ({ count, made, command })[id] || null,
+    querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : q === "form[live-into]" ? finders : []),
+    getElementById: id => ({ count, made, command, found })[id] || null,
     createElement: () => new El({}),
   },
   MutationObserver: class { observe() {} },
@@ -144,6 +146,25 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   keyed.push(search, next);
   key("/"); key("n"); key("x"); key("/", { ctrlKey: true }); key("n", { target: { tagName: "INPUT" } }); key("n", { target: { tagName: "P", isContentEditable: true } });
   assert.deepStrictEqual([went, stopped], [["search", "next"], 2]);
+
+  // A form that asks while it is typed in: once for several keys in a row, and an answer that comes
+  // after a newer question's is left out.
+  const type = { type: "search", checked: false }, links = [{}, {}];
+  const finder = new HTMLFormElement({ "live-into": "found", action: "/find" }, type);
+  finder.querySelector = () => type; found.querySelectorAll = () => links; finders.push(finder);
+  timers.length = calls.length = 0; let late;
+  answers = [{ 0: 200, 1: "old", wait: new Promise(r => { late = r; }) }, [200, "new"], [500, "no"]];
+  on.input({ target: type }); assert.deepStrictEqual([timers.length, calls.length], [1, 0]);
+  timers.shift()(); type.checked = true; on.input({ target: type }); timers.shift()(); await settle(); late(); await settle();
+  assert.deepStrictEqual([calls, found.innerHTML], [[["/find?name=chat.post", "1"], ["/find?name=chat.post&on=1", "1"]], "new"]);
+  on.input({ target: type }); timers.shift()(); await settle(); on.input({ target: box }); on.input({ target: {} });
+  assert.deepStrictEqual([found.innerHTML, timers.length, reloads], ["new", 0, 0]);
+  // The arrow keys go from its field to what it found and back, Escape leaves.
+  const doc = g.document; let left = 0;
+  [type, ...links].forEach((el, i) => Object.assign(el, { tagName: i ? "A" : "INPUT", at: i, focus() { doc.activeElement = this; }, blur() { left++; doc.activeElement = { tagName: "BODY" }; } }));
+  type.focus(); stopped = 0; const walk = [];
+  for (const k of ["ArrowUp", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowUp", "Escape", "ArrowDown"]) { key(k, { target: doc.activeElement }); walk.push(doc.activeElement.at); }
+  assert.deepStrictEqual([walk, stopped, left], [[0, 1, 2, 2, 1, undefined, undefined], 5, 1]);
 
   // Without any of these, the page loads again.
   const plain = new HTMLFormElement({ live: "", action: "/plain" }, { type: "text" });

@@ -54,8 +54,11 @@ pub struct NameVersion {
     /// For a rename: the name before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
-    /// The patch that made this version.
+    /// The patch that made this version, and the namespaces before and after it: what else it
+    /// changed is what lies between them.
     pub patch: String,
+    pub base: String,
+    pub result: String,
     pub time: String,
     pub author: String,
     pub intent: String,
@@ -319,6 +322,8 @@ impl Codebase {
                     from: prev,
                     renamed_from: renamed_from.clone(),
                     patch: h.clone(),
+                    base: po.base.clone(),
+                    result: po.result.clone(),
                     time: po.time.clone(),
                     author: po.author.clone(),
                     intent: po.intent.clone(),

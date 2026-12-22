@@ -127,6 +127,15 @@ async fn names_and_definitions() {
         d["routes"].as_array().unwrap().iter().map(|r| (r["env"].as_str().unwrap(), r["route"].as_str().unwrap(), r["handler"].as_str().unwrap())).collect();
     assert_eq!(routes, vec![("dev", "GET /", "hello"), ("prod", "GET /", "hello")]);
 
+    // For a page: the same lines in pieces, the names a reader can look up among them.
+    let m = ok(&w, &t, "/v1/code/def?name=hello&marked=1").await;
+    assert_eq!(m["source"], serde_json::Value::Null);
+    let read: Vec<String> = m["code"].as_array().unwrap().iter().map(|l| l.as_array().unwrap().iter().map(|p| p["t"].as_str().unwrap()).collect()).collect();
+    assert_eq!(read.join("\n"), viewed);
+    let marks: Vec<(&str, &str)> =
+        m["code"].as_array().unwrap().iter().flat_map(|l| l.as_array().unwrap()).filter_map(|p| Some((p["t"].as_str()?, p["c"].as_str()?))).collect();
+    assert_eq!(marks, vec![("fn", "k"), ("hello", "n"), ("Text", "b"), ("greeting", "n")]);
+
     // greeting is reached through hello's route; ping has an effect and no route.
     let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
     assert_eq!(g["routes"].as_array().unwrap().len(), 2);
@@ -186,6 +195,9 @@ async fn history_after_an_edit_and_a_rename() {
     assert_eq!(vs[0]["author"], "agent:a");
     assert_eq!(vs[0]["from"], vs[1]["hash"]);
     assert!(vs[0]["patch"].as_str().unwrap().starts_with("sh1_"));
+    // What else that change did lies between these two.
+    let between = format!("/v1/compare?from={}&to={}&outline=100", vs[0]["base"].as_str().unwrap(), vs[0]["result"].as_str().unwrap());
+    assert_eq!(names_of(&ok(&w, &t, &between).await["names"]), vec!["greeting"]);
     assert!(vs[0]["time"].is_string());
     // v1 is what the environments serve.
     let d = ok(&w, &t, "/v1/code/def?name=hello").await;

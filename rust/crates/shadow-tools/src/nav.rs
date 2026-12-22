@@ -169,6 +169,30 @@ fn has_letter(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
+/// The score of a name that only has the letters asked for somewhere, in order.
+const LOOSE: f64 = 5.0;
+
+/// Whether `q` is put together from the beginnings of some of a name's words, in order: `chro`
+/// and `crr` find `chat.roomRow`.
+fn begins(name: &str, q: &[char]) -> bool {
+    // Which first parts of `q` the words so far make, and the ones the word being read goes on with.
+    let mut made = vec![false; q.len() + 1];
+    made[0] = !q.is_empty();
+    let mut going: Vec<usize> = vec![];
+    let mut inside = false;
+    for c in name.chars() {
+        if !inside || c.is_uppercase() || !c.is_alphanumeric() {
+            going = (0..q.len()).filter(|&i| made[i]).collect();
+        }
+        inside = c.is_alphanumeric();
+        if inside {
+            going = going.into_iter().filter(|&i| i < q.len() && c.to_lowercase().eq([q[i]])).map(|i| i + 1).collect();
+            going.iter().for_each(|&i| made[i] = true);
+        }
+    }
+    made[q.len()]
+}
+
 fn by_score(a: &Hit, b: &Hit) -> std::cmp::Ordering {
     a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| locale_cmp(&a.name, &b.name))
 }
@@ -259,6 +283,7 @@ impl<'a> Navigator<'a> {
 
     pub fn find_by_name(cb: &Codebase, ns: &NsMap, text: &str, limit: usize) -> Vec<Hit> {
         let q: Vec<u16> = text.to_lowercase().encode_utf16().collect();
+        let letters: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
         let score = |name: &str| -> Option<f64> {
             let n = name.to_lowercase();
             let nu: Vec<u16> = n.encode_utf16().collect();
@@ -275,6 +300,10 @@ impl<'a> Navigator<'a> {
             if nu.windows(q.len().max(1)).any(|w| w == q.as_slice()) || q.is_empty() {
                 return Some(3.0);
             }
+            let longer = ((nu.len() as f64 - q.len() as f64) / 100.0).min(0.99);
+            if begins(name, &letters) {
+                return Some(4.0 + longer);
+            }
             let mut i = 0;
             for ch in n.chars() {
                 let mut buf = [0u16; 2];
@@ -284,18 +313,21 @@ impl<'a> Navigator<'a> {
                     i += 1;
                 }
             }
-            if i == q.len() { Some(4.0 + (nu.len() as f64 - q.len() as f64) / 100.0) } else { None }
+            if i == q.len() { Some(LOOSE + longer) } else { None }
         };
         let mut out = vec![];
         let names = cb.names(ns);
         let naming = cb.naming(ns);
-        for (name, hash) in ns {
-            let s = if q.is_empty() { Some(5.0) } else { score(name) };
+        let mut found: Vec<(&String, &String, f64)> =
+            ns.iter().filter_map(|(name, hash)| Some((name, hash, if q.is_empty() { LOOSE } else { score(name)? }))).collect();
+        // The letters somewhere in a name say little: only when nothing matches better.
+        if found.iter().any(|(_, _, s)| *s < LOOSE) {
+            found.retain(|(_, _, s)| *s < LOOSE);
+        }
+        for (name, hash, s) in found {
             // Code first: a test ranks after code whose name matches as well or one step worse.
-            if let Some(s) = s {
-                let test = matches!(*cb.def(hash), Def::Test(_));
-                out.push(Self::hit(cb, &naming, name, hash, if test { s + 1.5 } else { s }, None));
-            }
+            let test = matches!(*cb.def(hash), Def::Test(_));
+            out.push(Self::hit(cb, &naming, name, hash, if test { s + 1.5 } else { s }, None));
         }
         for (name, b) in &tables().builtins {
             if !has_letter(name) || q.is_empty() {
