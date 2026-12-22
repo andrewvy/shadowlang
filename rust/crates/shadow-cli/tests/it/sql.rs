@@ -71,6 +71,18 @@ impl Srv {
         reqwest::get(format!("{}{path}", self.base)).await.unwrap().text().await.unwrap()
     }
 
+    /// What it answers once it serves the version the environment just went to. It says what it did
+    /// to the tables a moment before that, while its older version still answers.
+    async fn soon(&self, path: &str, want: serde_json::Value) {
+        for _ in 0..250 {
+            if json(&self.get(path).await) == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(json(&self.get(path).await), want);
+    }
+
     async fn post(&self, path: &str, body: &str) -> String {
         reqwest::Client::new().post(format!("{}{path}", self.base)).body(body.to_string()).send().await.unwrap().text().await.unwrap()
     }
@@ -148,7 +160,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
     let said = shadow(work, &["rollback", "dev"]);
     assert!(said.contains("table links: 2 rows back to Link (#"), "{said}");
     assert!(said.contains("; 1 had fields it has no room for (title), kept for `shadow forward dev`"), "{said}");
-    assert_eq!(json(&s.get("/l/y").await), serde_json::json!({ "url": "https://y", "hits": 0 }));
+    s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0 })).await;
     assert!(s.logged("(2 rows, 1 with fields kept for the way back)"), "{:?}", s.stop());
     s.stop();
     let s = Srv::start(work, db);
@@ -157,7 +169,7 @@ async fn between_servers(work: &Path, db: &str, engine: &str) {
     // Forward again: the title is back.
     let said = shadow(work, &["forward", "dev"]);
     assert!(said.contains("table links: 2 rows on to Link (#") && said.contains("; 1 got its kept fields back"), "{said}");
-    assert_eq!(json(&s.get("/l/y").await), serde_json::json!({ "url": "https://y", "hits": 0, "title": "new" }));
+    s.soon("/l/y", serde_json::json!({ "url": "https://y", "hits": 0, "title": "new" })).await;
     s.stop();
 
     // A database belongs to one environment.

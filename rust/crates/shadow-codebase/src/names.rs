@@ -17,14 +17,16 @@
 //! A library's code is nobody's to edit here. What it calls things is not kept either: it is
 //! read with the library's own names, never with this codebase's.
 
+use crate::env::{Ctx, Lookups};
 use crate::{Codebase, Kind, NsMap};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Expr, ExprKind, LibDef, TermDef, TypeDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
-use shadow_lang::print::{Imported, Names, print_def, print_head};
+use shadow_lang::print::{Names, print_def, print_head, shorten};
+use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -144,6 +146,15 @@ pub struct Naming<'a> {
     libs: Vec<&'a str>,
     lib_names: OnceLock<LibNames<'a>>,
     tables: OnceLock<TableNames>,
+    unedited: Unedited,
+}
+
+/// What an edit would add to a namespace, for reading it as it is.
+struct Unedited {
+    terms: IndexSet<String>,
+    /// By name: the types, and the tables.
+    names: IndexMap<String, String>,
+    lookups: Lookups,
 }
 
 /// Keep the earlier of two names of one hash.
@@ -161,7 +172,14 @@ impl<'a> Naming<'a> {
             }
             earlier(&mut first, h, n);
         }
-        Naming { ns, first, libs, lib_names: OnceLock::new(), tables: OnceLock::new() }
+        let unedited = Unedited { terms: IndexSet::new(), names: IndexMap::new(), lookups: Lookups::settled() };
+        Naming { ns, first, libs, lib_names: OnceLock::new(), tables: OnceLock::new(), unedited }
+    }
+
+    /// What names stand for in a file with these `use` lines.
+    pub(crate) fn ctx<'b>(&'b self, cb: &'b Codebase, imports: &'b [Import]) -> Ctx<'b> {
+        let Unedited { terms, names, lookups } = &self.unedited;
+        Ctx { cb, ns: self.ns, batch_terms: terms, batch_types: names, batch_tables: names, imports, lookups }
     }
 
     /// The alias of the library a name is mounted from.
@@ -251,7 +269,13 @@ impl<'a> Naming<'a> {
 
     /// How a definition's types and tables read: by the names it was written with.
     pub fn of<'b>(&'b self, cb: &'b Codebase, name: &'b str) -> WrittenNames<'b, 'a> {
-        WrittenNames { cb, naming: self, of: name }
+        self.imported(cb, name, &[])
+    }
+
+    /// [`Naming::of`], as a file with these `use` lines writes them: `ui.page` prints `page` under
+    /// `use ui.{page}`, `std.List.take` prints `List.take` under `use std.List`.
+    fn imported<'b>(&'b self, cb: &'b Codebase, name: &'b str, imports: &'b [Import]) -> WrittenNames<'b, 'a> {
+        WrittenNames { naming: self, of: name, ctx: self.ctx(cb, imports) }
     }
 
     /// What must be kept of what `of` calls things for it to read back from this namespace.
@@ -389,31 +413,44 @@ impl<'a> Refs<'a> {
     }
 }
 
-/// The names one definition was written with, for printing its types and tables.
+/// The names one definition was written with, for printing it.
 pub struct WrittenNames<'a, 'n> {
-    cb: &'a Codebase,
     naming: &'a Naming<'n>,
     of: &'a str,
+    /// What a name stands for where it prints.
+    ctx: Ctx<'a>,
+}
+
+impl WrittenNames<'_, '_> {
+    fn short(&self, full: &str) -> String {
+        shorten(full, self.ctx.imports)
+    }
 }
 
 impl Names for WrittenNames<'_, '_> {
     fn term(&self, h: &str) -> Option<String> {
-        self.naming.name(self.of, h, 0).map(str::to_string)
+        self.naming.name(self.of, h, 0).map(|n| self.short(n))
     }
     fn type_(&self, h: &str) -> Option<String> {
-        if let Some(n) = self.naming.name(self.of, h, 0) {
-            return Some(n.to_string());
-        }
-        if is_builtin_typedef(h) {
-            return Some(h.to_string());
-        }
-        match self.cb.try_def(h).as_deref() {
-            Some(Def::Type(t)) => Some(plain_name(&t.name).to_string()),
-            _ => None,
-        }
+        let mut ways = match self.naming.name(self.of, h, 0) {
+            Some(n) => vec![self.short(n), n.to_string()],
+            None if is_builtin_typedef(h) => vec![h.to_string(), format!("builtin.{h}")],
+            None => match self.ctx.cb.try_def(h).as_deref() {
+                Some(Def::Type(t)) => vec![self.short(plain_name(&t.name))],
+                _ => return None,
+            },
+        };
+        let reads = |n: &String| self.ctx.ambiguous(n).is_none() && type_named(&self.ctx, n).as_deref() == Some(h);
+        Some(ways.swap_remove(ways.iter().position(reads).unwrap_or(0)))
     }
     fn table(&self, made: &str) -> Option<String> {
-        Some(self.naming.tables.get_or_init(|| TableNames::new(self.cb, self.naming.ns)).called(made))
+        Some(self.short(&self.naming.tables.get_or_init(|| TableNames::new(self.ctx.cb, self.naming.ns)).called(made)))
+    }
+    fn written(&self, name: &str) -> String {
+        self.short(name)
+    }
+    fn reader(&self) -> Option<&dyn NameCtx> {
+        Some(&self.ctx)
     }
 }
 
@@ -510,6 +547,6 @@ impl Codebase {
             }
             other => other.clone(),
         };
-        Some(print_def(name, &d, hash, &Imported { names: &naming.of(self, of), imports }))
+        Some(print_def(name, &d, hash, &naming.imported(self, of, imports)))
     }
 }

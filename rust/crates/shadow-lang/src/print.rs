@@ -2,12 +2,16 @@
 //! source. Names are resolved at view time, so a
 //! rename shows up everywhere at once.
 
-use crate::core::{eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, msg_only_param, parse_local_eff, pat_binds, written_scalar};
+use crate::core::{
+    eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, map_children, msg_only_param, parse_local_eff, pat_binds, unversioned, written_scalar,
+};
+use crate::parser::bin_prec;
+use crate::resolve::{NameCtx, value_named};
 use serde_json::Value;
-use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Pat, TParam, TableDef, TermDef, Type, TypeDef};
+use shadow_core::ast::{Case, Def, Expr, ExprKind, HandleClause, HandleState, Label, LibDef, Param, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Names for hashes, at view time.
 pub trait Names {
@@ -21,13 +25,11 @@ pub trait Names {
     fn written(&self, name: &str) -> String {
         name.to_string()
     }
-}
-
-/// Names as a file with these `use` lines writes them: `ui.page` prints `page` under
-/// `use ui.{page}`, `std.List.take` prints `List.take` under `use std.List`.
-pub struct Imported<'a> {
-    pub names: &'a dyn Names,
-    pub imports: &'a [crate::surface::Import],
+    /// What names stand for where the code is read, if that is known. A name then prints in the
+    /// shortest way that reads back as what it is printed for.
+    fn reader(&self) -> Option<&dyn NameCtx> {
+        None
+    }
 }
 
 /// The shortest way a file with these imports writes a full name.
@@ -46,21 +48,6 @@ pub fn shorten(full: &str, imports: &[crate::surface::Import]) -> String {
         }
     }
     best.map(|(_, s)| s).unwrap_or_else(|| full.to_string())
-}
-
-impl Names for Imported<'_> {
-    fn term(&self, h: &str) -> Option<String> {
-        self.names.term(h).map(|n| shorten(&n, self.imports))
-    }
-    fn type_(&self, h: &str) -> Option<String> {
-        self.names.type_(h).map(|n| shorten(&n, self.imports))
-    }
-    fn table(&self, made: &str) -> Option<String> {
-        self.names.table(made).map(|n| shorten(&n, self.imports))
-    }
-    fn written(&self, name: &str) -> String {
-        shorten(&self.names.written(name), self.imports)
-    }
 }
 
 /// No names: every hash prints short.
@@ -125,7 +112,7 @@ fn print_labelled(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
     }
     if let Type::Fn { params, ret, eff } = t {
         let ps: Vec<String> = params.iter().enumerate().map(|(i, x)| p(x, labels.as_ref().map(|l| l.part(format!("({i})"))))).collect();
-        return format!("fn({}) -> {}{}", ps.join(", "), p(ret, labels.as_ref().map(|l| l.part("()".into()))), effs(eff, tparams, Some(names)));
+        return format!("fn({}) -> {}{}", ps.join(", "), p(ret, labels.as_ref().map(|l| l.part("()".into()))), effs(ret, eff, tparams, Some(names)));
     }
     let args_of = |args: &Option<Vec<Type>>| match args {
         Some(a) if !a.is_empty() => format!("<{}>", a.iter().enumerate().map(|(i, x)| p(x, step(i))).collect::<Vec<_>>().join(", ")),
@@ -147,7 +134,7 @@ fn print_labelled(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
             }
             // `Router<Unit>` prints bare: a router that needs no guard's value.
             bare |= (h == "Router" || h == "Route") && matches!(args.as_deref(), Some([Type::Unit]));
-            if bare { h.clone() } else { format!("{}{}", names.type_(h).unwrap_or_else(|| short_hash(h)), args_of(args)) }
+            type_name(h, names) + &if bare { String::new() } else { args_of(args) }
         }
         Type::SelfRef { args } => format!("{}{}", self_name.unwrap_or("Self"), args_of(args)),
         Type::Fn { .. } => unreachable!("printed above"),
@@ -166,11 +153,22 @@ fn print_labelled(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
     text + lab(labels.and_then(|l| l.whole))
 }
 
-pub fn effs(e: &[String], tparams: &[String], names: Option<&dyn Names>) -> String {
+/// A function's effects, as they follow the type that it gives: ` / {Db}`.
+pub fn effs(ret: &Type, e: &[String], tparams: &[String], names: Option<&dyn Names>) -> String {
+    let mut out = String::new();
     if e.is_empty() {
-        return String::new();
+        return out;
     }
-    format!(" / {}", print_effect_set(e, tparams, names))
+    // Effects are read as those of the last function before them that has none yet. So one that is
+    // given, and has none, says so: `fn() -> Int / {} / {Db}`.
+    let mut given = ret;
+    while let Type::Fn { ret, eff, .. } = given
+        && eff.is_empty()
+    {
+        out += " / {}";
+        given = ret;
+    }
+    out + " / " + &print_effect_set(e, tparams, names)
 }
 
 /// `{Db, e}`: a set of effects, after a function's type or as a type argument.
@@ -194,7 +192,7 @@ pub fn print_effect(x: &str, tparams: &[String], names: Option<&dyn Names>) -> S
     }
     if is_local_eff(x) {
         let (h, args) = parse_local_eff(x);
-        let n = if is_builtin_typedef(&h) { h.clone() } else { names.and_then(|n| n.type_(&h)).unwrap_or_else(|| short_hash(&h)) };
+        let n = type_name(&h, names.unwrap_or(&NoNames));
         return match names {
             Some(names) if !args.is_empty() => format!("{n}<{}>", args.iter().map(|a| print_type(a, names, None, tparams)).collect::<Vec<_>>().join(", ")),
             _ => n,
@@ -203,9 +201,12 @@ pub fn print_effect(x: &str, tparams: &[String], names: Option<&dyn Names>) -> S
     x.to_string()
 }
 
-/// A trait's name from its key (a hash, or a builtin name).
-pub fn trait_name(key: &str, names: &dyn Names) -> String {
-    if is_builtin_typedef(key) || crate::core::effect_info(key).is_some() { key.to_string() } else { names.type_(key).unwrap_or_else(|| short_hash(key)) }
+/// The name of a type, trait or effect from its key (a hash, or a builtin's name).
+pub fn type_name(key: &str, names: &dyn Names) -> String {
+    if crate::core::effect_info(key).is_some() {
+        return key.to_string();
+    }
+    names.type_(key).unwrap_or_else(|| if is_builtin_typedef(key) { key.to_string() } else { short_hash(key) })
 }
 
 /// A function's signature as a type, with its type parameters in front: `<a: Show> fn(List<a>) -> Option<a>`.
@@ -222,7 +223,7 @@ pub fn print_tparams(tps: &[String], params: Option<&[TParam]>, names: Option<&d
     let one = |(i, n): (usize, &String)| {
         let bs: &[String] = params.and_then(|p| p.get(i)).and_then(|p| p.bounds.as_deref()).unwrap_or_default();
         match names {
-            Some(names) if !bs.is_empty() => format!("{n}: {}", bs.iter().map(|b| trait_name(b, names)).collect::<Vec<_>>().join(" + ")),
+            Some(names) if !bs.is_empty() => format!("{n}: {}", bs.iter().map(|b| type_name(b, names)).collect::<Vec<_>>().join(" + ")),
             _ => n.clone(),
         }
     };
@@ -230,13 +231,6 @@ pub fn print_tparams(tps: &[String], params: Option<&[TParam]>, names: Option<&d
 }
 
 // ---------- definitions ----------
-
-const PREC: [(&str, u8); 14] =
-    [("||", 1), ("&&", 2), ("==", 3), ("!=", 3), ("<", 4), ("<=", 4), (">", 4), (">=", 4), ("++", 5), ("+", 5), ("-", 5), ("*", 6), ("/", 6), ("%", 6)];
-
-fn prec(op: &str) -> Option<u8> {
-    PREC.iter().find(|(o, _)| *o == op).map(|(_, p)| *p)
-}
 
 fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
@@ -306,8 +300,8 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
                         format!("{}: {}", ARG_NAMES.get(i).map_or(format!("x{i}"), |s| s.to_string()), print_labelled(p, names, None, &tps, Some(labels)))
                     })
                     .collect();
-                let ret = print_labelled(ret, names, None, &tps, Some(Labels::of(d.labels.as_ref(), format!("{m}()"))));
-                format!("  fn {m}({}): {ret}{}", ps.join(", "), effs(eff, &tps, Some(names)))
+                let gives = print_labelled(ret, names, None, &tps, Some(Labels::of(d.labels.as_ref(), format!("{m}()"))));
+                format!("  fn {m}({}): {gives}{}", ps.join(", "), effs(ret, eff, &tps, Some(names)))
             }
             _ => format!("  fn {m}(): {}", print_type(t, names, None, &tps)),
         })
@@ -322,10 +316,11 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
 fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
     let tps = tps_of(d);
     let p = Printer::new(names, h, &tps);
+    let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
     let Type::Fn { ret, .. } = &d.sig else { return String::new() };
     let Type::Named { h: th, args } = &**ret else { return String::new() };
     let arg0 = args.as_ref().and_then(|a| a.first()).map(|a| print_type(a, names, None, &tps)).unwrap_or_default();
-    let head = format!("{}<{arg0}>", trait_name(th, names));
+    let head = format!("{}<{arg0}>", type_name(th, names));
     let named = d.impl_.as_ref().is_some_and(|i| i.named);
     let intro = format!("impl{} {}{head}", print_tparams(&tps, d.tparams.as_deref(), Some(names)), if named { format!("{name}: ") } else { String::new() });
     let ExprKind::Lam { body: rec, .. } = &d.body.k else { return intro };
@@ -446,17 +441,22 @@ fn implicit_msg_param(d: &TermDef) -> Option<usize> {
     let tps = d.tparams.as_ref()?;
     let i = tps.len().checked_sub(1)?;
     let tp = &tps[i];
-    if tp.eff || tp.bounds.as_ref().is_some_and(|b| !b.is_empty()) || !msg_only_param(&d.sig, i as u32) {
+    // A function whose result is not markup gets no such parameter.
+    let gives_markup = matches!(&d.sig, Type::Fn { ret, .. } if msg_only_param(ret, i as u32));
+    if tp.eff || tp.bounds.as_ref().is_some_and(|b| !b.is_empty()) || !gives_markup || !msg_only_param(&d.sig, i as u32) {
         return None;
     }
-    // The body must not name it either (a `let x: Html<msg>` annotation, say).
+    // Nor may an effect or the body name it (a `let x: Html<msg>` annotation, say).
+    let named = format!("{{\"t\":\"param\",\"i\":{i}}}");
+    let sig = serde_json::to_string(&d.sig).unwrap_or_default();
     let body = serde_json::to_string(&d.body).unwrap_or_default();
-    if body.contains(&format!("{{\"t\":\"param\",\"i\":{i}}}")) { None } else { Some(i) }
+    if sig.contains(&named.replace('"', "\\\"")) || body.contains(&named) { None } else { Some(i) }
 }
 
 fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -> String {
     let tps = tps_of(d);
     let p = Printer::new(names, h, &tps);
+    let d = &TermDef { body: p.unhidden(d.body.clone()), ..d.clone() };
     let ExprKind::Lam { params, body } = &d.body.k else { return String::new() };
     let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
     let text = p.block_body(body, &scope, 1);
@@ -496,7 +496,7 @@ pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
         print_tparams(&shown, d.tparams.as_deref(), Some(names)),
         ps.join(", "),
         print_labelled(ret, names, None, &stps, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
-        effs(eff, &tps, Some(names))
+        effs(ret, eff, &tps, Some(names))
     )
 }
 
@@ -535,6 +535,8 @@ struct Printer<'a> {
     /// it can print as one is only known afterwards, and printing it again for each text around it
     /// would take twice as long at every level.
     parts: RefCell<HashMap<(*const Expr, usize), String>>,
+    /// How each value that has a name is written here, by what it is.
+    values: RefCell<HashMap<Named, String>>,
 }
 
 /// Markup prints on one line where it fits. It is tried on one, and given up as soon as it is too
@@ -562,9 +564,10 @@ fn call_of<'e>(x: &'e Expr, name: &str) -> Option<&'e [Expr]> {
     }
 }
 
+/// Text on one line, which markup can hold. Raw text stays raw text.
 fn str_of(x: Option<&Expr>) -> Option<&str> {
     match x.map(|x| &x.k) {
-        Some(ExprKind::Lit { v: Value::String(s), .. }) => Some(s),
+        Some(ExprKind::Lit { v: Value::String(s), raw: false }) if !s.contains(['\r', '\n']) => Some(s),
         _ => None,
     }
 }
@@ -620,7 +623,7 @@ fn attr_of(a: &Expr) -> Option<Attr<'_>> {
 
 fn kid_of(k: &Expr) -> Option<Kid<'_>> {
     if let Some(t) = call_of(k, "Html.text") {
-        return str_of(t.first()).filter(|v| !v.is_empty() && !v.contains(['\r', '\n'])).map(Kid::Text);
+        return str_of(t.first()).filter(|v| !v.is_empty()).map(Kid::Text);
     }
     if let Some([x]) = call_of(k, "Html.of") {
         return Some(Kid::Hole(x));
@@ -642,24 +645,245 @@ fn markup_of(e: &Expr) -> Option<Markup<'_>> {
     (!texts).then_some(Markup { tag, attrs, kids })
 }
 
+/// What markup stands for.
+const MARKUP: &[&str] = &["Html.el", "Html.fragment", "Html.attr", "Html.text", "Html.of", "Html.on", "Html.onText", "Html.onSubmit"];
+
 /// Whether `e` and every element in it have markup.
 fn is_markup(e: &Expr) -> bool {
     markup_of(e).is_some_and(|m| m.kids.iter().all(|k| if let Kid::El(x) = k { is_markup(x) } else { true }))
 }
 
-/// Whether a call written as a pipe prints back as one. A function that is itself a call
-/// (`x |> make()(y)`) has no pipe form.
+/// A value that has a name: what it is, and its key.
+#[derive(PartialEq, Eq, Hash)]
+struct Named(&'static str, String, String);
+
+impl Named {
+    fn of(e: &Expr) -> Option<Named> {
+        let named = |kind, a: &str, b: &str| Some(Named(kind, a.to_string(), b.to_string()));
+        match &e.k {
+            ExprKind::Ref { h, .. } => named("ref", h, ""),
+            ExprKind::CRef { i, .. } => named("cref", &i.to_string(), ""),
+            ExprKind::BRef { name, .. } => named("bref", name, ""),
+            ExprKind::Builtin { name, .. } => named("builtin", name, ""),
+            ExprKind::Ctor { type_, ctor, .. } => named("ctor", type_, ctor),
+            ExprKind::Method { trait_, m, .. } => named("method", trait_, m),
+            ExprKind::Op { eff, op } => named("op", eff, op),
+            ExprKind::Origin { h } => named("origin", h, ""),
+            ExprKind::Asset { h } => named("asset", h, ""),
+            ExprKind::Signal { h } => named("signal", h, ""),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a call prints as a pipe.
 fn is_pipe(e: &Expr) -> bool {
-    matches!(&e.k, ExprKind::Call { f, args, pipe: true, .. } if !args.is_empty() && !matches!(f.k, ExprKind::Call { .. }))
+    matches!(&e.k, ExprKind::Call { args, pipe: true, .. } if !args.is_empty())
+}
+
+/// The field path that a function was written as: `.title` for `fn(x) => Field.get(.title, x)`.
+fn getter(e: &Expr) -> Option<&Expr> {
+    let ExprKind::Lam { params, body } = &e.k else { return None };
+    let [Param { inferred: true, .. }] = &params[..] else { return None };
+    let [path, x] = call_of(body, "Field.get")? else { return None };
+    let ExprKind::Call { pipe: false, .. } = &body.k else { return None };
+    (matches!(path.k, ExprKind::FieldPath { .. }) && matches!(x.k, ExprKind::Local { i: 0 })).then_some(path)
+}
+
+/// How tightly an expression holds together as it prints. From a pipe to `*` this is what the
+/// parser counts for the operator ([`bin_prec`]).
+const LAMBDA: u32 = 0;
+const PIPE: u32 = 1;
+const UNARY: u32 = 8;
+/// A value that a call, a field or `?` can follow.
+const VALUE: u32 = 9;
+
+fn holds(e: &Expr) -> u32 {
+    match &e.k {
+        // It takes everything that follows it.
+        ExprKind::Lam { .. } if getter(e).is_none() => LAMBDA,
+        // `x |> f(a)?` is `(x |> f(a))?`.
+        ExprKind::Try { e } if holds(e) == PIPE => PIPE,
+        ExprKind::Call { .. } if is_pipe(e) => PIPE,
+        ExprKind::Call { f, args, .. } => match (&f.k, args.len()) {
+            (ExprKind::Builtin { name, .. }, 2) => bin_prec(name).unwrap_or(VALUE),
+            (ExprKind::Builtin { name, .. }, 1) if name == "neg" || name == "!" => UNARY,
+            _ => VALUE,
+        },
+        ExprKind::Lit { v: Value::Number(n), .. } if n.as_i64().is_some_and(|n| n < 0) => UNARY,
+        _ => VALUE,
+    }
+}
+
+/// `s` as it stands before a word (`with`, `else`), where a `?` at its end would start a hole.
+fn before_word(s: String) -> String {
+    if s.ends_with('?') { format!("({s})") } else { s }
+}
+
+/// `s` as it stands after a word (`handle`, `if`) or an operator, where `<` does not start markup.
+fn after_word(s: String) -> String {
+    if s.starts_with('<') { format!("({s})") } else { s }
+}
+
+/// What [`each_name`] meets in code.
+enum Met<'a> {
+    /// A local, whose scope starts.
+    Local(&'a mut String),
+    /// The scope of that many locals ends, the last ones that started.
+    End(usize),
+    Code(&'a Expr),
+}
+
+/// Tell `f` of every local and every expression, in the order they print.
+fn each_name(e: Expr, f: &mut dyn FnMut(Met)) -> Expr {
+    f(Met::Code(&e));
+    fn binds(p: &mut Pat, n: &mut usize, f: &mut dyn FnMut(Met)) {
+        match p {
+            Pat::Bind { n: name } => {
+                f(Met::Local(name));
+                *n += 1;
+            }
+            Pat::Ctor { args, .. } => args.iter_mut().for_each(|p| binds(p, n, f)),
+            _ => {}
+        }
+    }
+    let span = e.span;
+    let k = match e.k {
+        ExprKind::Lam { mut params, body } => {
+            params.iter_mut().for_each(|p| f(Met::Local(&mut p.n)));
+            let body = Box::new(each_name(*body, f));
+            f(Met::End(params.len()));
+            ExprKind::Lam { params, body }
+        }
+        ExprKind::Let { mut n, t, value, body, fields } => {
+            let value = Box::new(each_name(*value, f));
+            f(Met::Local(&mut n));
+            let body = Box::new(each_name(*body, f));
+            f(Met::End(1));
+            ExprKind::Let { n, t, value, body, fields }
+        }
+        ExprKind::Match { scrut, cases, let_else } => {
+            let scrut = Box::new(each_name(*scrut, f));
+            let mut case = |mut c: Case| {
+                let mut n = 0;
+                binds(&mut c.pat, &mut n, f);
+                let body = each_name(c.body, f);
+                f(Met::End(n));
+                Case { body, ..c }
+            };
+            ExprKind::Match { scrut, cases: cases.into_iter().map(&mut case).collect(), let_else }
+        }
+        ExprKind::Handle { eff, args, state, body, ops, ret } => {
+            let mut state = state.map(|s| HandleState { init: Box::new(each_name(*s.init, f)), ..s });
+            let body = Box::new(each_name(*body, f));
+            state.iter_mut().for_each(|s| f(Met::Local(&mut s.n)));
+            let mut clause = |mut c: HandleClause| {
+                c.names.iter_mut().for_each(|n| f(Met::Local(n)));
+                let body = each_name(c.body, f);
+                f(Met::End(c.names.len()));
+                HandleClause { body, ..c }
+            };
+            let ops = ops.into_iter().map(&mut clause).collect();
+            let ret = ret.map(|c| Box::new(clause(*c)));
+            f(Met::End(usize::from(state.is_some())));
+            ExprKind::Handle { eff, args, state, body, ops, ret }
+        }
+        k => return map_children(Expr { k, span }, &mut |x| each_name(x, f)),
+    };
+    Expr { k, span }
 }
 
 impl<'a> Printer<'a> {
     fn new(names: &'a dyn Names, h: &str, tps: &[String]) -> Printer<'a> {
-        Printer { names, comp: comp_of(h).to_string(), tps: tps.to_vec(), line: Cell::new(Line::Any), parts: RefCell::default() }
+        Printer { names, comp: comp_of(h).to_string(), tps: tps.to_vec(), line: Cell::new(Line::Any), parts: RefCell::default(), values: RefCell::default() }
     }
 
     fn ind(&self, n: usize) -> String {
         "  ".repeat(n.min(MAX_INDENT))
+    }
+
+    /// A value that has a name, as it is written here: `builtin.Text.split` and `Shape.Circle`
+    /// where `Text.split` and `Circle` are something else. None for any other expression.
+    fn value(&self, e: &Expr) -> Option<String> {
+        let what = Named::of(e)?;
+        if let Some(name) = self.values.borrow().get(&what) {
+            return Some(name.clone());
+        }
+        let member = |of: &str, m: &str| format!("{}.{m}", type_name(of, self.names));
+        let mut ways = match &e.k {
+            ExprKind::Ref { h, .. } => vec![self.ref_name(h)],
+            ExprKind::CRef { i, .. } => vec![self.ref_name(&format!("{}.{i}", self.comp))],
+            ExprKind::BRef { name, .. } => vec![self.names.written(name), name.clone()],
+            ExprKind::Builtin { name, .. } => vec![unversioned(name).to_string(), format!("builtin.{}", unversioned(name))],
+            ExprKind::Ctor { type_, ctor, .. } => vec![ctor.clone(), member(type_, ctor), format!("builtin.{ctor}")],
+            ExprKind::Method { trait_, m, .. } => vec![member(trait_, m)],
+            ExprKind::Op { eff, op } => vec![member(eff, op)],
+            ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => vec![type_name(h, self.names)],
+            _ => return None,
+        };
+        let reads = |way: &String| self.names.reader().is_none_or(|r| value_named(r, way).is_some_and(|k| Named::of(&k.into()).as_ref() == Some(&what)));
+        let name = ways.swap_remove(ways.iter().position(reads).unwrap_or(0));
+        self.values.borrow_mut().insert(what, name.clone());
+        Some(name)
+    }
+
+    /// Whether what markup or `${..}` stands for is what these names mean here.
+    fn plain(&self, names: &[&str]) -> bool {
+        names.iter().all(|n| self.value(&Expr::new(ExprKind::Builtin { name: n.to_string(), d: None })).as_deref() == Some(n))
+    }
+
+    /// Code with each local called something else that would hide a name used in its scope: one
+    /// that a definition got later (`shadow rename total sum`), or gets from a `use` line.
+    fn unhidden(&self, code: Expr) -> Expr {
+        // The locals in scope, by their place in the code and by name; those to rename; every name.
+        let (mut scope, mut hiding, mut taken): (Vec<(usize, String)>, HashSet<usize>, HashSet<String>) = Default::default();
+        let mut n = 0;
+        let code = each_name(code, &mut |met| match met {
+            Met::Local(name) => {
+                scope.push((n, name.clone()));
+                taken.insert(name.clone());
+                n += 1;
+            }
+            Met::End(k) => scope.truncate(scope.len() - k),
+            Met::Code(e) => {
+                let (from, used) = match &e.k {
+                    ExprKind::Local { i } => match scope.len().checked_sub(1 + *i as usize) {
+                        Some(at) => (at + 1, scope[at].1.clone()),
+                        None => return,
+                    },
+                    ExprKind::Resume { .. } => (0, "resume".to_string()),
+                    _ => match self.value(e) {
+                        Some(name) => (0, name.split('.').next().unwrap_or_default().to_string()),
+                        None => return,
+                    },
+                };
+                hiding.extend(scope[from..].iter().filter(|(_, n)| *n == used).map(|(at, _)| at));
+                taken.insert(used);
+            }
+        });
+        if hiding.is_empty() {
+            return code;
+        }
+        let mut n = 0;
+        each_name(code, &mut |met| {
+            if let Met::Local(name) = met {
+                if hiding.contains(&n) {
+                    let free = (2..).map(|i| format!("{name}{i}")).find(|x| !taken.contains(x)).unwrap_or_default();
+                    taken.insert(free.clone());
+                    *name = free;
+                }
+                n += 1;
+            }
+        })
+    }
+
+    /// An expression next to something that holds what is beside it `least` this tightly.
+    fn operand(&self, e: &Expr, least: u32, scope: &[String], depth: usize) -> String {
+        if let Some(t) = self.interpolation(e, scope, depth) {
+            return t;
+        }
+        let s = self.expr(e, scope, depth);
+        if holds(e) < least { format!("({s})") } else { s }
     }
 
     /// Whether there is room for `s` on the line that is being tried, if one is. `s` then takes
@@ -691,7 +915,7 @@ impl<'a> Printer<'a> {
                 && let [first, other] = &cases[..]
             {
                 let els = self.block(&other.body, &sc, depth);
-                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), self.expr(scrut, &sc, depth)));
+                lines.push(format!("{}let {} = {} else {els};", self.ind(depth), self.pat(&first.pat), before_word(self.expr(scrut, &sc, depth))));
                 sc.extend(pat_binds(&first.pat));
                 cur = &first.body;
                 continue;
@@ -765,13 +989,19 @@ impl<'a> Printer<'a> {
                 if tight { s } else { format!("({s})") }
             }
         };
-        let fs = self.expr(f, scope, depth);
-        let fs = if matches!(f.k, ExprKind::Lam { .. }) { format!("({fs})") } else { fs };
+        let fs = after_word(self.operand(f, VALUE, scope, depth));
         let mut rest: Vec<String> = args[1..].iter().map(|a| self.expr(a, scope, depth)).collect();
         for u in using.iter().flatten() {
             rest.push(format!("using {}", self.expr(u, scope, depth)));
         }
-        Some(if rest.is_empty() { format!("{left} |> {fs}") } else { format!("{left} |> {fs}({})", rest.join(", ")) })
+        // The value goes to the last call on the right, so a function that is one itself is called.
+        let bare = rest.is_empty()
+            && match &f.k {
+                ExprKind::Call { .. } | ExprKind::Try { .. } => false,
+                ExprKind::Ctor { args, .. } => args.is_empty(),
+                _ => true,
+            };
+        Some(if bare { format!("{left} |> {fs}") } else { format!("{left} |> {fs}({})", rest.join(", ")) })
     }
 
     /// A `++` chain of text and Text.of calls prints back as the text it came from
@@ -817,7 +1047,7 @@ impl<'a> Printer<'a> {
                 return None;
             }
         }
-        if !any {
+        if !any || !self.plain(&["Text.of"]) {
             return None;
         }
         out.push('"');
@@ -981,22 +1211,6 @@ impl<'a> Printer<'a> {
     }
 
     fn expr_inner(&self, e: &Expr, scope: &[String], depth: usize) -> String {
-        // Parenthesize an operand only when precedence requires it.
-        let sub = |x: &Expr, parent: u8, right: bool| {
-            if let Some(t) = self.interpolation(x, scope, depth) {
-                return t;
-            }
-            let s = self.expr(x, scope, depth);
-            let p = match &x.k {
-                ExprKind::Call { .. } if is_pipe(x) => 0,
-                ExprKind::Call { f, .. } => match &f.k {
-                    ExprKind::Builtin { name, .. } => prec(name).unwrap_or(99),
-                    _ => 99,
-                },
-                _ => 99,
-            };
-            if p < parent || (right && p == parent) { format!("({s})") } else { s }
-        };
         let all = |xs: &[Expr], sc: &[String], d: usize| xs.iter().map(|a| self.expr(a, sc, d)).collect::<Vec<_>>();
         match &e.k {
             ExprKind::Lit { v: Value::String(t), raw: true } if !t.contains("\"\"\"") => self.raw_text(t, depth),
@@ -1011,11 +1225,16 @@ impl<'a> Printer<'a> {
                 let i = *i as usize;
                 scope.len().checked_sub(1 + i).map(|j| scope[j].clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("x{i}"))
             }
-            ExprKind::Ref { h, .. } => self.ref_name(h),
+            ExprKind::Ref { .. }
+            | ExprKind::CRef { .. }
+            | ExprKind::BRef { .. }
+            | ExprKind::Builtin { .. }
+            | ExprKind::Method { .. }
+            | ExprKind::Op { .. }
+            | ExprKind::Origin { .. }
+            | ExprKind::Asset { .. }
+            | ExprKind::Signal { .. } => self.value(e).unwrap_or_default(),
             ExprKind::FieldPath { names } => names.iter().map(|n| format!(".{n}")).collect(),
-            ExprKind::CRef { i, .. } => self.ref_name(&format!("{}.{i}", self.comp)),
-            ExprKind::BRef { name, .. } => self.names.written(name),
-            ExprKind::Builtin { name, .. } => crate::core::unversioned(name).to_string(),
             ExprKind::Call { f, args, using, pipe } => {
                 if *pipe && let Some(t) = self.pipe(e, scope, depth) {
                     return t;
@@ -1026,43 +1245,34 @@ impl<'a> Printer<'a> {
                     {
                         return t;
                     }
-                    if let (Some(p), 2) = (prec(name), args.len()) {
-                        return format!("{} {name} {}", sub(&args[0], p, false), sub(&args[1], p, true));
+                    if let (Some(p), [l, r]) = (bin_prec(name), &args[..]) {
+                        let right = self.operand(r, p + 1, scope, depth);
+                        let right = if name == "==" || name == "!=" { right } else { after_word(right) };
+                        return format!("{} {name} {right}", self.operand(l, p, scope, depth));
                     }
-                    if name == "neg" {
-                        return format!("-{}", sub(&args[0], 98, false));
+                    if let ("neg" | "!", [x]) = (name.as_str(), &args[..]) {
+                        return format!("{}{}", if name == "!" { "!" } else { "-" }, after_word(self.operand(x, UNARY, scope, depth)));
                     }
-                    if name == "!" {
-                        return format!("!{}", sub(&args[0], 98, false));
-                    }
-                    if (name == "Html.el" || name == "Html.fragment") && is_markup(e) {
+                    if (name == "Html.el" || name == "Html.fragment") && is_markup(e) && self.plain(MARKUP) {
                         return self.markup(e, scope, depth);
                     }
                     if name == "Text.of"
                         && let ([x], None) = (args.as_slice(), using)
                     {
-                        return format!("Text.of({})", self.part(x, scope, depth));
+                        return format!("{}({})", self.expr(f, scope, depth), self.part(x, scope, depth));
                     }
                 }
                 let mut parts = all(args, scope, depth);
                 for u in using.iter().flatten() {
                     parts.push(format!("using {}", self.expr(u, scope, depth)));
                 }
-                format!("{}({})", self.expr(f, scope, depth), parts.join(", "))
+                format!("{}({})", self.operand(f, VALUE, scope, depth), parts.join(", "))
             }
-            ExprKind::Method { trait_, m, .. } => format!("{}.{m}", trait_name(trait_, self.names)),
             ExprKind::Dict { .. } | ExprKind::Derive { .. } => "?dictionary".into(),
-            // A field path used as a getter: `fn(x) => Field.get(.title, x)` prints as `.title`.
-            ExprKind::Lam { params, body }
-                if matches!(params.as_slice(), [p] if p.inferred)
-                    && matches!(&body.k, ExprKind::Call { f, args, pipe: false, .. }
-                        if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Field.get")
-                        && matches!(args.as_slice(), [a, b] if matches!(a.k, ExprKind::FieldPath { .. }) && matches!(b.k, ExprKind::Local { i: 0 }))) =>
-            {
-                let ExprKind::Call { args, .. } = &body.k else { unreachable!() };
-                self.expr(&args[0], scope, depth)
-            }
             ExprKind::Lam { params, body } => {
+                if let Some(path) = getter(e) {
+                    return self.expr(path, scope, depth);
+                }
                 let mut sc = scope.to_vec();
                 sc.extend(params.iter().map(|p| p.n.clone()));
                 format!(
@@ -1078,7 +1288,7 @@ impl<'a> Printer<'a> {
             ExprKind::Let { .. } | ExprKind::Match { let_else: true, .. } => self.block(e, scope, depth),
             ExprKind::If { c, t, e: el } => format!(
                 "if {} {} else {}",
-                self.expr(c, scope, depth),
+                after_word(self.expr(c, scope, depth)),
                 self.block(t, scope, depth),
                 if matches!(el.k, ExprKind::If { .. }) { self.expr(el, scope, depth) } else { self.block(el, scope, depth) }
             ),
@@ -1094,7 +1304,7 @@ impl<'a> Printer<'a> {
                         format!("{}{} => {},", self.ind(depth + 1), self.pat(&c.pat), self.expr(&c.body, &sc, depth + 1))
                     })
                     .collect();
-                format!("match {} {{\n{}\n{}}}", self.expr(scrut, scope, depth), arms.join("\n"), self.ind(depth))
+                format!("match {} {{\n{}\n{}}}", after_word(self.expr(scrut, scope, depth)), arms.join("\n"), self.ind(depth))
             }
             ExprKind::Record { type_, fields, short } => {
                 // Fields copied from one local (`g: m.g`) print as `..m`, the way `T { f: x, ..m }` resolves.
@@ -1131,20 +1341,19 @@ impl<'a> Printer<'a> {
                 }
                 // A lone short field takes a trailing comma: `T { name }` would read as `T` and a block.
                 let comma = if parts.len() == 1 && !parts[0].contains([':', '.']) { "," } else { "" };
-                format!("{} {{ {}{comma} }}", trait_name(type_, self.names), parts.join(", "))
+                format!("{} {{ {}{comma} }}", type_name(type_, self.names), parts.join(", "))
             }
-            ExprKind::Field { e: x, name } => format!("{}.{name}", self.expr(x, scope, depth)),
+            ExprKind::Field { e: x, name } => {
+                // `.a.b` is one path, not a field of `.a`.
+                let path = matches!(x.k, ExprKind::FieldPath { .. }) || getter(x).is_some();
+                format!("{}.{name}", self.operand(x, if path { VALUE + 1 } else { VALUE }, scope, depth))
+            }
             ExprKind::Ctor { ctor, args, .. } => {
-                if args.is_empty() {
-                    ctor.clone()
-                } else {
-                    format!("{ctor}({})", all(args, scope, depth).join(", "))
-                }
+                let name = self.value(e).unwrap_or_else(|| ctor.clone());
+                if args.is_empty() { name } else { format!("{name}({})", all(args, scope, depth).join(", ")) }
             }
             ExprKind::List { items } => format!("[{}]", all(items, scope, depth).join(", ")),
             ExprKind::Hole { name } => format!("?{}", if name.is_empty() { "hole" } else { name }),
-            ExprKind::Op { eff, op } => format!("{}.{op}", trait_name(eff, self.names)),
-            ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => trait_name(h, self.names),
             ExprKind::Resume { v, s } => {
                 format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
             }
@@ -1169,16 +1378,12 @@ impl<'a> Printer<'a> {
                     format!("{}{}({}) => {},", self.ind(depth + 1), c.op, ns.join(", "), self.expr(&c.body, &sc, depth + 1))
                 };
                 let lines: Vec<String> = ops.iter().chain(ret.as_deref()).map(clause).collect();
-                let b = if matches!(body.k, ExprKind::Let { .. }) { self.block(body, scope, depth) } else { self.expr(body, scope, depth) };
-                format!("handle {b} with {}{targs}{init} {{\n{}\n{}}}", trait_name(eff, self.names), lines.join("\n"), self.ind(depth))
+                let b = after_word(before_word(self.expr(body, scope, depth)));
+                format!("handle {b} with {}{targs}{init} {{\n{}\n{}}}", type_name(eff, self.names), lines.join("\n"), self.ind(depth))
             }
             ExprKind::Try { e: x } => {
-                let inner = self.expr(x, scope, depth);
-                let wrap = match &x.k {
-                    ExprKind::Call { f, .. } => matches!(&f.k, ExprKind::Builtin { name, .. } if prec(name).is_some() || name == "neg" || name == "!"),
-                    _ => false,
-                };
-                if wrap { format!("({inner})?") } else { format!("{inner}?") }
+                let least = if holds(x) == PIPE { PIPE } else { VALUE };
+                format!("{}?", self.operand(x, least, scope, depth))
             }
         }
     }

@@ -149,6 +149,27 @@ fn catchInt<e>(f: fn() -> Unit / {Fail<Int>, e}): Result<Unit, Int> / {e} { catc
     }
 }
 
+/// Code that names an effect of a module by a `use` line is shown with its full name, so that can
+/// be written too.
+#[tokio::test]
+async fn an_effect_of_a_module_goes_by_its_full_name() {
+    let mut cb = codebase().await;
+    edit(&mut cb, "effect mail.Post { fn send(to: Text): Bool }\neffect mail.Ask<a> { fn ask(): a }").await.unwrap();
+    edit(&mut cb, "use mail.{Ask, Post}\nfn greet(): Bool / {Ask<Text>, Post} { Post.send(Ask.ask()) }").await.unwrap();
+    let main = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&main).await.unwrap();
+    let shown = cb.print(&cb.naming(&ns), "greet", &ns["greet"], &[]).unwrap();
+    let head = shown.lines().next().unwrap();
+    assert!(head.contains("mail.Ask<Text>") && head.contains("mail.Post"), "{shown}");
+    edit(&mut cb, &shown.replace("mail.Post.send(mail.Ask.ask())", "!mail.Post.send(mail.Ask.ask())")).await.unwrap();
+    edit(&mut cb, "fn twice<e>(f: fn() -> Bool / {mail.Post, e}): Bool / {mail.Post, e} { f() && f() }").await.unwrap();
+
+    let e = refused(&mut cb, "fn lost(): Bool / {mail.Pots} { true }").await;
+    assert!(e.contains("unknown effect `mail.Pots`"), "{e}");
+    let e = refused(&mut cb, "fn lost(): Bool / {e} { true }").await;
+    assert!(e.contains("unknown effect parameter `e`"), "{e}");
+}
+
 #[tokio::test]
 async fn a_handler_needs_something_to_handle() {
     let mut cb = codebase().await;

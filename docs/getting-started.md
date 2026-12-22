@@ -2435,7 +2435,9 @@ help: import it under another name: `use std.List.take as listTake`
 help: or write `std.List.take` in full where you use it
 ```
 
-When a `use` line makes a name mean both a builtin and something of yours (say `use my.Text`, where `my.Text.chars` sits beside the builtin `Text.chars`), the call is refused (S0913) and the help offers both full names; the builtin's is `builtin.Text.chars`. std itself never repeats a builtin's name, so importing part of std makes nothing ambiguous. Code you already saved is never affected by any of this: it holds hashes, not names.
+When a `use` line makes a name mean both a builtin and something of yours (say `use my.Text`, where `my.Text.chars` sits beside the builtin `Text.chars`), the call is refused (S0913) and the help offers both full names; the builtin's is `builtin.Text.chars`. std itself never repeats a builtin's name, so importing part of std makes nothing ambiguous.
+
+Everything the language names can be written that way: `builtin.Result`, `builtin.Fail`, `builtin.Some`. Without it, a name is yours if you have defined it. Code you already saved is never affected by any of this: it holds hashes, not names. So if you add a `Result` of your own, `shadow view` shows `builtin.Result` in the functions that used the language's, and what it shows can be saved again as it is.
 
 An import nothing in the file uses gets an `unused_import` warning. Writing `List.take` without the import gets an error whose help names `std.List.take` and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
 
