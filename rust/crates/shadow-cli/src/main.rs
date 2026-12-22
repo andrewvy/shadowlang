@@ -57,7 +57,9 @@ Codebase
   shadow edit <file> <file>...              one edit per file, in order, in one process
   shadow edit <file> --promote[=<env>]      then run the tests and promote the branch (to dev, or <env>)
   shadow rename <old> <new> | delete <name>
-  shadow ls | view <name> | deps <name> | callers <name> | pack <name>
+  shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
+                                            list leaves types and hashes out unless --long
+  shadow view <name> | deps <name> | callers <name> | pack <name>
   shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
   shadow doc <name> [--md]                  a definition's, built-in's, namespace's or library's docs
   shadow guide [words..]                    what the language's guide says about them; alone, its topics
@@ -89,7 +91,7 @@ Environments
   shadow env set <env> [--grant +Clock,+Random] [--route ..] [--schedule \"<name>=<when>=<function>\"] [--unschedule <name>]
                [--router <fn>] [--no-router] [--unroute \"GET /path\"]   routes from a router function (fn(): Router),
                                             flattened and checked at each promote | stop using it | drop a --route
-  shadow env show <env> | env ls
+  shadow env show <env> [--routes] | env ls  a long list of routes is counted, not printed, without --routes
   shadow env finish <env> <request>          write an approved change to secrets or settings
   shadow secret keygen <env> [--force]       make the environment's key pair; the private half stays on its servers
   shadow secret set <env> <name> --for <origin|signing> ..   seal a value read from stdin to <env>
@@ -225,7 +227,7 @@ fn help_for(cmd: &str) -> Option<String> {
     let mut on = false;
     for l in HELP.lines() {
         if let Some(entry) = l.strip_prefix("  shadow ") {
-            // One entry may hold several commands: `shadow ls | view <name> | deps <name>`.
+            // One entry may hold several commands: `shadow view <name> | deps <name>`.
             on = entry.split(" | ").any(|c| c.split_whitespace().next() == Some(cmd));
         } else if !l.starts_with("   ") {
             on = false;
@@ -278,6 +280,8 @@ const SWITCHES: &[&str] = &[
     "holes",
     "list",
     "all",
+    "long",
+    "routes",
     "any",
     "check",
     "promote",
@@ -1011,19 +1015,20 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
             let aliases: Vec<String> = all.iter().filter(|r| r.kind == "lib").map(|r| r.name.clone()).collect();
             let rows: Vec<_> =
                 if a.on("all") { all } else { all.into_iter().filter(|r| !aliases.iter().any(|al| r.name.starts_with(&format!("{al}.")))).collect() };
-            let text: Vec<String> = rows
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} {} {}{}",
-                        pad(&short_hash(&r.hash), 16),
-                        pad(&r.kind, 5),
-                        r.name,
-                        if r.sig.is_empty() { String::new() } else { format!(" : {}", r.sig) }
-                    )
-                })
-                .collect();
-            out(json, &text.join("\n"), to_v(&rows));
+            let wanted = p(1).to_lowercase();
+            let rows: Vec<_> = rows.into_iter().filter(|r| format!("{} : {}", r.name, r.sig).to_lowercase().contains(&wanted)).collect();
+            let text = if rows.len() > LONG_LIST && wanted.is_empty() && !a.on("long") {
+                names_only(&rows.iter().map(|r| (r.kind.as_str(), r.name.as_str())).collect::<Vec<_>>())
+            } else if rows.is_empty() && !wanted.is_empty() {
+                format!("(no name or type has `{}`)", p(1))
+            } else {
+                let lines = rows.iter().map(|r| {
+                    let sig = if r.sig.is_empty() { String::new() } else { format!(" : {}", r.sig) };
+                    format!("{} {} {}{sig}", pad(&short_hash(&r.hash), 16), pad(&r.kind, 5), r.name)
+                });
+                lines.collect::<Vec<_>>().join("\n")
+            };
+            out(json, &text, to_v(&rows));
             Ok(0)
         }
         "view" => {
@@ -1978,7 +1983,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             };
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
             let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
-            out(json, &env_show(&name, &r, &signed_by, rule.as_ref(), &routed, &responds), to_v(&r));
+            out(json, &env_show(&name, &r, &signed_by, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
         "ls" => {
             let names = ws.envs.list().await?;
@@ -2010,6 +2015,32 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
     Ok(0)
 }
 
+/// How many definitions `shadow ls` prints with their hashes and types, and how many of a
+/// router's routes `shadow env show` prints, before they are only named or counted: agents read
+/// all of it each time.
+const LONG_LIST: usize = 60;
+const LONG_ROUTES: usize = 20;
+
+/// Many definitions by kind and namespace, as `use` writes them: `auth.{login, logout}`.
+fn names_only(rows: &[(&str, &str)]) -> String {
+    let mut kinds: indexmap::IndexMap<&str, indexmap::IndexMap<&str, Vec<&str>>> = indexmap::IndexMap::new();
+    for (kind, name) in rows {
+        let (space, last) = name.rsplit_once('.').unwrap_or(("", name));
+        kinds.entry(kind).or_default().entry(space).or_default().push(last);
+    }
+    let mut lines =
+        vec![format!("{} definitions. `shadow ls <text>` prints those whose name or type has the text, `shadow ls --long` all, with types.", rows.len())];
+    for (kind, spaces) in kinds {
+        let shown = spaces.into_iter().map(|(space, names)| match (space, names.as_slice()) {
+            ("", names) => names.join(", "),
+            (space, [one]) => format!("{space}.{one}"),
+            (space, names) => format!("{space}.{{{}}}", names.join(", ")),
+        });
+        lines.push(format!("{kind}: {}", shown.collect::<Vec<_>>().join(", ")));
+    }
+    lines.join("\n")
+}
+
 fn env_show(
     name: &str,
     r: &EnvRecord,
@@ -2017,6 +2048,7 @@ fn env_show(
     rule: Option<&shadow_deploy::EnvRule>,
     routed: &[shadow_deploy::records::Routed],
     responds: &[shadow_deploy::records::Responds],
+    all_routes: bool,
 ) -> String {
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
     let mut lines = vec![
@@ -2046,8 +2078,14 @@ fn env_show(
             through(k)
         ));
     }
+    let from_router = |k: &str| routed.iter().find(|x| x.route == k && r.config.routes.get(shadow_runtime::router::ROUTER) == Some(&x.router));
+    let live = r.entries.keys().filter(|k| !r.config.routes.contains_key(*k) && from_router(k).is_some()).count();
+    let counted = live > LONG_ROUTES && !all_routes;
+    if counted {
+        lines.push(format!("  {live} routes from the router: `shadow env show {name} --routes` lists what runs for each"));
+    }
     for (k, h) in &r.entries {
-        if r.config.routes.contains_key(k) {
+        if r.config.routes.contains_key(k) || (counted && from_router(k).is_some()) {
             continue;
         }
         match routed.iter().find(|x| x.route == *k) {
@@ -3311,7 +3349,8 @@ mod tests {
         let edit = help_for("edit").unwrap();
         assert!(edit.starts_with("  shadow edit <file|->") && edit.contains("one edit per file") && !edit.contains("shadow rename"), "{edit}");
         // An entry may name several commands, and a command may have several entries.
-        assert_eq!(help_for("view"), help_for("ls"));
+        assert_eq!(help_for("view"), help_for("deps"));
+        assert!(help_for("ls").unwrap().contains("--long") && help_for("deps").is_some());
         let env = help_for("env").unwrap();
         assert!(env.contains("shadow env create") && env.contains("shadow env rm") && !env.contains("shadow secret"), "{env}");
         let hub = help_for("hub").unwrap();
