@@ -1248,7 +1248,7 @@ curl -X POST localhost:8080/todos/1 -d "again"          # todo 1 already exists 
 curl localhost:8080/todos                               # [{"done":false,"title":"water plants"}]
 ```
 
-**Changing the row type.** Rows written today will still be there after the next deploy, so changing `Todo` needs a plan for them. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
+**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Any other change needs one. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
 
 ```shadow
 type Todo = { title: Text, done: Bool, due: Text }
@@ -1259,7 +1259,7 @@ The edit goes through, but `promote` stops it:
 ```
   table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#626d2df8a2)  (one-way: the version served now cannot read new rows)
   BLOCKED (1):
-    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1`
+    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (a new field that is an `Option` needs no migration)
 ```
 
 The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:

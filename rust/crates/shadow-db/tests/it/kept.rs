@@ -478,3 +478,56 @@ fn add(k: Text): Unit / {Db} { Table.put(jobs, k, Job { by: "me", state: Open, w
         assert_eq!(rows(&mut e.fx.peek(), held)[2], [txt("Done"), txt("Open")]);
     }
 }
+
+/// The version after [`V1`] with an optional title, which needs no migration written.
+const NOTED: &str = r#"
+type Link = { url: Text, hits: Int, title: Option<Text> }
+table links: Table<Text, Link>
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0, title: None }) }
+fn name(code: Text, title: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, title: Some(title) }))
+}
+fn title(code: Text): Text / {Db} { Option.withDefault(Option.andThen(Table.get(links, code), fn(l: Link) => l.title), "none") }
+"#;
+
+const NOTED_TWICE: &str = r#"
+type Link = { url: Text, hits: Int, title: Option<Text>, by: Option<Text> }
+table links: Table<Text, Link>
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0, title: None, by: None }) }
+fn name(code: Text, title: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, title: Some(title) }))
+}
+fn title(code: Text): Text / {Db} { Option.withDefault(Option.andThen(Table.get(links, code), fn(l: Link) => l.title), "none") }
+"#;
+
+fn show_text(v: &Value) -> String {
+    let Value::Text(t) = v else { panic!("not a text") };
+    t.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_optional_field_needs_no_migration() {
+    for db in databases() {
+        let mut e = Env::new(db, &format!("{V1}{SAME}"));
+        for src in [NOTED, NOTED_TWICE] {
+            edit(&e.fx.defs, &format!("{src}{SAME}"), vec![]);
+            e.versions.push(ns(&e.fx.defs));
+        }
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.call(1, "add", &["b"]);
+        assert_eq!(counts(&e.serve(2)), [(2, 0, 0)]);
+        assert_eq!(show_text(&e.call(2, "title", &["a"])), "none");
+        e.call(2, "name", &["a", "Title a"]);
+        // Code that still runs on the first version reads and writes the same rows.
+        assert_eq!(e.get(1, "a"), r#"hits 0, url "https://a""#);
+        e.call(1, "hit", &["a"]);
+        assert_eq!(show_text(&e.call(2, "title", &["a"])), "Title a");
+
+        // Back, and on to a third version made from the second: the title comes back.
+        assert_eq!(counts(&e.serve(1)), [(2, 1, 0)]);
+        assert_eq!(e.get(1, "a"), r#"hits 1, url "https://a""#);
+        assert_eq!(counts(&e.serve(3)), [(2, 0, 1), (2, 0, 0)]);
+        assert_eq!(show_text(&e.call(3, "title", &["a"])), "Title a");
+    }
+}

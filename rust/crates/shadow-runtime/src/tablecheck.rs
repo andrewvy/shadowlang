@@ -1,6 +1,7 @@
 //! Promotion and rollback checks for typed tables: can the version about to be
 //! served read every row an environment holds?
 
+use crate::grown::grown_edges;
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -84,6 +85,23 @@ pub async fn tables_in(cb: &mut Codebase, entries: &[String]) -> Result<BTreeMap
     Ok(out)
 }
 
+/// The edges between two shapes that need no migration ([`crate::grown`]), if none of `edges` lead
+/// from the one to the other.
+async fn grown_in(cb: &mut Codebase, edges: &[Edge], from: &Type, to: &Type) -> Result<Vec<Edge>> {
+    if find_path(edges, &row_tag(from), &row_tag(to)).is_some() {
+        return Ok(vec![]);
+    }
+    for t in [from, to] {
+        if let Type::Named { h, .. } = t {
+            // Without the code of an old shape, only a declared migration leads from it.
+            if cb.preload([h]).await.is_err() {
+                return Ok(vec![]);
+            }
+        }
+    }
+    Ok(grown_edges(&|h| cb.try_def(h), from, to).into_iter().flatten().collect())
+}
+
 /// Names of tables whose new row shape the served version could not read back (no `down` path).
 pub async fn one_way_tables(cb: &mut Codebase, before: &[String], after: &[String]) -> Result<Vec<String>> {
     if before.is_empty() {
@@ -100,6 +118,7 @@ pub async fn one_way_tables(cb: &mut Codebase, before: &[String], after: &[Strin
         let (from, to) = (row_tag(&list[0].1.row), row_tag(&was.1.row));
         let mut edges = table_edges_in(&cb.store, &list[0].1).await;
         edges.extend(table_edges_in(&cb.store, &was.1).await);
+        edges.extend(grown_in(cb, &edges, &was.1.row, &list[0].1.row).await?);
         if from != to && find_path(&edges, &from, &to).is_none() {
             out.push(name.clone());
         }
@@ -249,6 +268,12 @@ pub async fn check_tables(
             edges.extend(table_edges_in(&cb.store, w).await);
         }
         edges.extend(held_edges);
+        if let Some(w) = &was {
+            edges.extend(grown_in(cb, &edges, &w.row, &d.row).await?);
+        }
+        for s in &shapes {
+            edges.extend(grown_in(cb, &edges, &Type::Named { h: s.clone(), args: None }, &d.row).await?);
+        }
         let mut ev = TableEvidence {
             name: made.clone(),
             called: (name != *made).then(|| name.clone()),
@@ -294,7 +319,7 @@ pub async fn check_tables(
                 let base = rn0.rsplit('.').next().unwrap_or(&rn0).to_string();
                 let old_n = format!("{base}V1");
                 blocked.push(format!(
-                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1`",
+                    "table {name}: {env} holds rows written as {}, and no migration leads from them to {}; name the old shape (`shadow rename {} {old_n}`), write `up` and `down` functions between {old_n} and {base}, and declare them in the table: `from {old_n} up {}FromV1 down {}ToV1` (a new field that is an `Option` needs no migration)",
                     show(s),
                     show(&tag),
                     short_hash(s),
