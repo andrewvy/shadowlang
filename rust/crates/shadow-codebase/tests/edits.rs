@@ -517,7 +517,7 @@ fn edits_match_the_corpus() {
                 json!({ "panic": msg })
             }
         };
-        let got = without_import_help(without_rust_builtins(without_rust_effects(got)));
+        let got = without_opaque(without_import_help(without_rust_builtins(without_rust_effects(got))));
         // The corpus predates the Jobs effect: leave it out of the effect lists in today's
         // messages.
         let got: Value = serde_json::from_str(
@@ -625,6 +625,17 @@ fn edits_match_the_corpus() {
 fn std_name_now_unknown(got: &Value, want: &Value, source: &str) -> bool {
     let name = got["error"]["name"].as_str().unwrap_or_default();
     want.get("error").is_some() && got["error"]["id"] == "S0201" && name.starts_with("std.") && source.contains(name)
+}
+
+/// The corpus printed `opaque type Token = { .. } for issue, spend` without `opaque` and the
+/// names that may see inside.
+fn without_opaque(mut v: Value) -> Value {
+    for p in v.get_mut("printed").and_then(Value::as_object_mut).into_iter().flat_map(|o| o.values_mut()) {
+        if let Some(t) = p.as_str().and_then(|s| s.strip_prefix("opaque ")) {
+            *p = json!(t.rsplit_once(" for ").map_or(t, |(t, _)| t));
+        }
+    }
+    v
 }
 
 /// Imports came after the corpus: an unknown name a library mounts gets one more help line,

@@ -103,6 +103,27 @@ fn empties(): Int {
     round_trips(&mut cb, &["empties"]).await;
 }
 
+#[tokio::test]
+async fn an_opaque_type_prints_with_who_may_see_inside() {
+    let mut cb = codebase().await;
+    let src = r#"
+opaque type Token = { raw: Text } for tokens.issue, tokens.read
+opaque type Turn<a> = Mine(a) | Yours for tokens.turn
+opaque type Sealed = { n: Int }
+fn tokens.issue(raw: Text): Token { Token { raw: raw } }
+fn tokens.read(t: Token): Text { t.raw }
+fn tokens.turn(n: Int): Turn<Int> { Mine(n) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    assert_eq!(view(&mut cb, "Token").await, "opaque type Token = {\n  raw: Text\n} for tokens.issue, tokens.read");
+    assert_eq!(view(&mut cb, "Turn").await, "opaque type Turn<a> =\n  | Mine(a)\n  | Yours for tokens.turn");
+    round_trips(&mut cb, &["Token", "Turn", "Sealed", "tokens.issue"]).await;
+    // Saved as printed, the type still keeps others out.
+    let printed = view(&mut cb, "Token").await;
+    let e = edit_err(&mut cb, &format!("{printed}\nfn forged(): Token {{ Token {{ raw: \"x\" }} }}")).await;
+    assert!(e.contains("S0326"), "{e}");
+}
+
 /// The error of an edit that fails to check, as JSON (message, label, notes, help).
 async fn edit_err(cb: &mut Codebase, src: &str) -> String {
     let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
