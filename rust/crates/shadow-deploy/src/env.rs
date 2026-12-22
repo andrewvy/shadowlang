@@ -757,24 +757,8 @@ impl Environments {
         }
         if let Some(t) = &trust
             && let Some(rule) = t.rule(env)
-            && !adopted(rule, rec.ns.as_deref(), &rec.entries, &rec.config)
         {
-            if rec.v != 2 {
-                return Err(err("auth", format!("{env} is strict, but its record predates approvals; promote it again through the hub")));
-            }
-            if rec.ns.is_some() && rule.approve == "always" {
-                let c = approvals_cover(
-                    t,
-                    rule,
-                    &Served { env: &rec.env, ns: rec.ns.as_deref(), entries: &rec.entries, config: &rec.config },
-                    rec.approvals.as_deref(),
-                    &CoverOpts::default(),
-                );
-                if !c.ok {
-                    let tail = if c.problems.is_empty() { String::new() } else { format!(": {}", c.problems.join("; ")) };
-                    return Err(err("auth", format!("{env} is strict, but what it serves is not covered by human approvals{tail}")));
-                }
-            }
+            check_vouched_for(t, rule, &rec)?;
         }
         Ok(Some((rec, etag)))
     }

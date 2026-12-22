@@ -2949,9 +2949,8 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     if let Some(r) = rule.as_mut()
         && let Some(cur) = ws.store.get(&format!("refs/env/{env}")).await.map_err(|e| err("store", e.to_string()))?
         && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
-        && let Some(adopt) = adoption_of(&rec)
     {
-        r.adopt = serde_json::from_value(adopt).ok();
+        r.adopt = adoption_of(&rec);
     }
     // Setting up who approves takes a person's time, so it comes once the rule is known to be right.
     let who = ws.identity.clone();
