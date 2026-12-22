@@ -1638,6 +1638,7 @@ fn members.join(id: Text, email: Text): Response / {Db, Jobs, Log} {
 
 **Jobs.** `Jobs.enqueue(f, x)` queues `f(x)` to run after the request has answered. `f` must be a top-level function that takes one argument, written in the call by its name and without trait bounds, and `x` must be plain data (no functions, markup or secrets). `Jobs.enqueueAt(at, f, x)` waits until `at` (milliseconds since 1970, like `Clock.now()`), and `Jobs.enqueueOnce(key, f, x)` queues only if no job with that key is waiting or running, returning `true` when it queued.
 
+- **Jobs start on time.** The server that queued a job starts it at once, or within a few milliseconds of its `at`. When a job has to be tried again after a delay of your own, let it queue itself: `Jobs.enqueueAt(Clock.now() + 1000, notify, id)`. Any other server of the environment looks for work once a second, so a job isn't lost if the one that queued it stops.
 - **Effects add up.** Queuing a job needs the `Jobs` effect, and the job's own effects count as the caller's: `members.join` declares `Db` and `Log` because `members.welcome` performs them. So promote checks a job's effects against the environment's grants like any other call.
 - **Jobs run the current code.** A job is queued by name. If a promote changes `members.welcome`, jobs still waiting run the new version. Promote refuses to remove or change the argument type of a function that has jobs waiting; drop them with `shadow jobs drop <env> <function>` or `shadow promote --drop-pending <function>`. A workflow that started before such a promote may still queue a job after it: that job runs the old function, since its argument is of the old type.
 - **Failures are retried.** A job that fails is tried again after 10 s, 20 s, 40 s and so on, up to 5 attempts. After that it is listed by `shadow jobs` as failed, with the error id from the server log, and `shadow jobs retry <env> <n>` runs it again. Since a job can run again after a crash, write jobs so that running twice is harmless (here: check `welcomed` first).
@@ -1668,7 +1669,7 @@ A time of day always needs a time zone. When clocks move forward, a time that do
 - **One run at a time.** If a run is still going when the next is due, the next is skipped. If every server was down, only the latest missed run happens when one comes back, not each one missed.
 - **A failed run is tried again**, 10 and then 20 seconds later, so up to 3 attempts in all.
 
-**Running them.** `shadow serve` runs jobs and schedules unless you pass `--no-background` (for a server that should only answer requests), and runs at most 4 at a time (`--jobs N`). Like requests, each run starts on the version currently promoted, and a run that started keeps its version until it finishes. With `--data`, the queue lives in the app's own store next to its other data.
+**Running them.** `shadow serve` runs jobs and schedules unless you pass `--no-background` (for a server that should only answer requests), and runs at most 16 at a time (`--jobs N`). Like requests, each run starts on the version currently promoted, and a run that started keeps its version until it finishes. With `--data`, the queue lives in the app's own store next to its other data.
 
 ### Work that takes days: workflows
 

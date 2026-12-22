@@ -7,6 +7,7 @@ mod bind_fallback;
 mod compile_warm;
 mod gc;
 mod http_client;
+mod jobs_on_time;
 mod jobs_sql;
 mod library_tables;
 mod serve;
