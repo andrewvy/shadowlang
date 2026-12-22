@@ -103,7 +103,8 @@ pub struct EnvRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rolled_back: Vec<String>,
     /// What waiting jobs run: one whose function is not here runs that, as it was queued. None:
-    /// what wrote the record didn't look, so a server goes by the names in the history.
+    /// there is no history that one could wait from, or an older build wrote the record, and a
+    /// server goes by the names in the history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Jobs>,
     pub signer: String,

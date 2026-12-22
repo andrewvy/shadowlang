@@ -56,14 +56,15 @@ pub struct Next {
 }
 
 impl Next {
-    /// The same for the environment's record.
-    pub fn for_record(&self) -> Jobs {
+    /// The same for the environment's record. None: no version before it, as `history` says, is
+    /// one that jobs may wait from.
+    pub fn for_record(&self, history: &[String]) -> Option<Jobs> {
         let run = |runs: &Runs| match runs {
             Runs::This(h) => Some(Some(h.clone())),
             Runs::Nothing => Some(None),
             Runs::TakesOther | Runs::Unclear => None,
         };
-        self.jobs.iter().filter_map(|(f, (_, runs))| Some((f.clone(), run(runs)?))).collect()
+        (!history.is_empty()).then(|| self.jobs.iter().filter_map(|(f, (_, runs))| Some((f.clone(), run(runs)?))).collect())
     }
 }
 

@@ -129,7 +129,7 @@ fn total(req: Request): Int { 0 }"#,
     // Back in the first version there is nothing before it that queued a job.
     let first = record(&mut live).await.history[0].clone();
     live.envs.rollback("live", Some(&first), "agent:a", None).await.unwrap();
-    assert_eq!(record(&mut live).await.jobs, Some(Default::default()));
+    assert_eq!(record(&mut live).await.jobs, None);
 }
 
 #[tokio::test]

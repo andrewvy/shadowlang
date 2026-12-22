@@ -2318,7 +2318,7 @@ impl Environments {
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.ns = Some(ns_hash.to_string());
-        next.jobs = Some(jobs::next(&mut self.cb, &cur, None, (&ns, &entries)).await?.for_record());
+        next.jobs = jobs::next(&mut self.cb, &cur, None, (&ns, &entries)).await?.for_record(&history);
         next.entries = entries;
         if let Some(g) = &evidence.grants {
             next.config.grants = g.after.clone();
@@ -2860,7 +2860,7 @@ impl Environments {
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.ns = Some(target);
-        next.jobs = Some(jobs::next(&mut self.cb, &cur, Some(at), (&ns, &entries)).await?.for_record());
+        next.jobs = jobs::next(&mut self.cb, &cur, Some(at), (&ns, &entries)).await?.for_record(&cur.history[..at]);
         next.entries = entries;
         next.history = cur.history[..at].to_vec();
         next.entry_history = Some(entry_history[..at].to_vec());
