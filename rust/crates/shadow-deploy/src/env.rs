@@ -1806,15 +1806,6 @@ impl Environments {
             let Some(names) = nss.iter().map(|m| m.names_of(&p.entry.f)).find(|names| !names.is_empty()) else { continue };
             by_name.entry(names).or_insert((p.entry.f.clone(), 0)).1 += 1;
         }
-        let params = |cb: &Codebase, h: &str| -> Option<Value> {
-            match cb.try_def(h).as_deref() {
-                Some(Def::Fn(t)) => match &t.sig {
-                    Type::Fn { params, .. } => serde_json::to_value(params).ok(),
-                    _ => None,
-                },
-                _ => None,
-            }
-        };
         let mut out = vec![];
         for (names, (old, n)) in by_name {
             if opts.drop_pending.iter().any(|d| names.contains(&d) || d == "*") {
@@ -1832,15 +1823,12 @@ impl Environments {
                 if n == 1 { "it" } else { "them" },
                 if n == 1 { "it" } else { "them" }
             );
-            match next.get(name) {
-                None => out.push(format!("{jobs}, which this version does not have: {fix}")),
-                Some(h) if *h != old => {
-                    self.cb.preload([old.clone(), h.clone()].iter()).await?;
-                    if params(&self.cb, &old) != params(&self.cb, h) {
-                        out.push(format!("{jobs}, whose argument type this version changes: {fix}"));
-                    }
-                }
-                _ => {}
+            let Some(h) = next.get(name) else {
+                out.push(format!("{jobs}, which this version does not have: {fix}"));
+                continue;
+            };
+            if *h != old && !self.cb.takes_the_same(&old, h).await? {
+                out.push(format!("{jobs}, whose argument type this version changes: {fix}"));
             }
         }
         Ok(out)

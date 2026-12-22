@@ -10,7 +10,9 @@
 //! schedule's run and a queued job have not started yet, so each runs the code the
 //! environment serves when it starts. Like a request, if the pointer moves before
 //! its first write, it starts again on the new version. A job runs the function
-//! under the name its hash had when it was queued, as that name is now.
+//! under the name its hash had when it was queued, as that name is now. Only if that takes an
+//! argument of another type does it run the code that queued it: promote refuses such a change
+//! while jobs wait, but a workflow or a request on the old version can queue one afterwards.
 
 use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
@@ -427,7 +429,7 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
             if cur.values().any(|h| h == f) {
                 return Ok(f.clone());
             }
-            // Queued by an older version: run what its name is now.
+            // Queued by an older version: run what its name is now, if that takes the argument.
             for old in rec.history.iter().rev() {
                 let Ok(m) = envs.cb.get_ns(old).await else { continue };
                 let names = m.names_of(f);
@@ -437,7 +439,9 @@ async fn resolve(st: &Arc<State>, rec: &EnvRecord, target: &Target) -> Result<St
                 if names.iter().any(|n| cur.get(*n) != cur.get(*name)) {
                     return Ok(f.clone());
                 }
-                return cur.get(*name).cloned().ok_or_else(|| format!("{name}, the job's function, is not in the version served"));
+                let now = cur.get(*name).ok_or_else(|| format!("{name}, the job's function, is not in the version served"))?;
+                let same = envs.cb.takes_the_same(f, now).await.map_err(|e| e.to_string())?;
+                return Ok(if same { now } else { f }.clone());
             }
             // A function with no name in any version kept (a library's, say): run it as queued.
             Ok(f.clone())

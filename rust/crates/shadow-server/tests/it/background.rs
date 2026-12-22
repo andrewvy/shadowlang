@@ -255,6 +255,37 @@ async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_argument_changed_type_runs_the_code_that_queued_it() {
+    let mut fx = setup(1).await;
+    let v1 = "type Hello = { to: Int }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v1 ${h.to + 1}\") }\n";
+    let h1 = edit(&mut fx.envs, v1).await;
+    let old = fx.envs.cb.get_ns(&h1).await.unwrap().get("greet").unwrap().clone();
+    fx.envs.promote("prod", &h1, "human:morgan", PromoteOptions::default()).await.unwrap();
+    // `greet` itself is written as before: what it takes changes with the record.
+    let v2 = V1.replace("\"v1\"", "\"v2\"") + "type Hello = { to: Text }\nfn greet(h: Hello): Unit / {Db} { Db.put(\"greeted\", \"v2 ${h.to}\") }\n";
+    let h2 = edit(&mut fx.envs, &v2).await;
+    let new = fx.envs.cb.get_ns(&h2).await.unwrap().get("greet").unwrap().clone();
+    fx.envs.promote("prod", &h2, "human:morgan", PromoteOptions::default()).await.unwrap();
+    // The server is on v2 once a job of a request says so.
+    let mut n = 0;
+    while kv(&fx.store, &format!("welcomed-x{n}")).await.as_deref() != Some("v2") {
+        n += 1;
+        assert!(n < 50, "the server stays on v1");
+        assert_eq!(post(&fx.servers[0], &format!("/signup/x{n}")).await.0, 201);
+        until(|| async { kv(&fx.store, &format!("welcomed-x{n}")).await }).await;
+    }
+    // Only now does a workflow of v1 wake up and queue its job.
+    for (f, to, want) in [(old, serde_json::json!(41), "v1 42"), (new, serde_json::json!("ada"), "v2 ada")] {
+        let arg = serde_json::json!({"$": "rec", "f": {"to": to}});
+        bg::enqueue(fx.store.as_ref(), "prod", &bg::JobEntry { f, arg, at: 0, key: None, enqueued: 0, hole: None }).await.unwrap();
+        until(|| async { kv(&fx.store, "greeted").await.filter(|g| g == want) }).await;
+    }
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enqueue_once_and_failures() {
     let fx = setup(1).await;
     assert_eq!(post(&fx.servers[0], "/once/eve").await, (201, "queued".into()));
