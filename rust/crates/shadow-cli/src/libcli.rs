@@ -141,8 +141,12 @@ fn registry_token(ws: &Workspace, registry: &str) -> Option<String> {
 /// has no other sign-in, and proposes releases with it.
 fn project_token_for(ws: &Workspace, registry: &str) -> Option<String> {
     let (hub, _) = shadow_libs::hub_registry(registry)?;
-    let store = ws.config.get("store").and_then(Value::as_str).filter(|u| u.starts_with(&format!("{hub}/p/")))?;
-    crate::workspace::store_token(&ws.root, store)
+    // SHADOW_STORE wins over the folder's own project, as it does for the code itself.
+    let store = std::env::var("SHADOW_STORE").ok().filter(|u| !u.is_empty()).or_else(|| ws.config.get("store").and_then(Value::as_str).map(str::to_string))?;
+    if !store.starts_with(&format!("{hub}/p/")) {
+        return None;
+    }
+    crate::workspace::store_token(&ws.root, &store)
 }
 
 /// The registry to find `name` in: on a Hub, the first of its owner's registry, the public one
