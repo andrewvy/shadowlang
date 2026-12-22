@@ -9,14 +9,14 @@ use shadow_libs::*;
 use shadow_store::{DirStore, MemoryStore, ObjectStore};
 use std::sync::Arc;
 
-async fn fresh() -> Codebase {
+pub(crate) async fn fresh() -> Codebase {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store);
     cb.init().await.unwrap();
     cb
 }
 
-async fn edit(cb: &mut Codebase, source: &str) -> shadow_codebase::EditResult {
+pub(crate) async fn edit(cb: &mut Codebase, source: &str) -> shadow_codebase::EditResult {
     cb.edit("main", &EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() }).await.unwrap()
 }
 
@@ -24,11 +24,11 @@ async fn delete(cb: &mut Codebase, name: &str) {
     cb.edit("main", &EditRequest { deletes: vec![name.into()], author: "a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
 }
 
-async fn ns(cb: &mut Codebase) -> shadow_codebase::NsMap {
+pub(crate) async fn ns(cb: &mut Codebase) -> shadow_codebase::NsMap {
     cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap()
 }
 
-fn id_of<T>(r: std::result::Result<T, Box<ShadowError>>) -> (String, String) {
+pub(crate) fn id_of<T>(r: std::result::Result<T, Box<ShadowError>>) -> (String, String) {
     let Err(e) = r else { panic!("expected an error, but it succeeded") };
     let id = e.id.clone().or_else(|| e.detail.get("errors").and_then(|v| v[0]["id"].as_str()).map(str::to_string)).unwrap_or_default();
     let help = e.help.iter().map(|h| h.message.clone()).collect::<Vec<_>>().join("\n");
@@ -36,12 +36,12 @@ fn id_of<T>(r: std::result::Result<T, Box<ShadowError>>) -> (String, String) {
 }
 
 /// A publisher with a software key.
-async fn publisher(who: &str) -> SoftwareSigner {
+pub(crate) async fn publisher(who: &str) -> SoftwareSigner {
     let dir = tempfile::tempdir().unwrap().keep();
     Keyring::new(dir, Arc::new(MemoryStore::new())).unwrap().ensure(who).await.unwrap()
 }
 
-fn registry() -> Registry {
+pub(crate) fn registry() -> Registry {
     let dir = tempfile::tempdir().unwrap().keep();
     Registry::new(Arc::new(DirStore::open(&dir).unwrap()), dir.display().to_string())
 }
@@ -53,11 +53,11 @@ pub fn banner(t: Text): Text { internal.pad(shout(t)) }
 test shoutWorks { shout("hi") == "HI!" }
 "#;
 
-async fn publish(cb: &mut Codebase, reg: &Registry, signer: &SoftwareSigner, name: &str, version: &str) -> Result<PublishResult> {
+pub(crate) async fn publish(cb: &mut Codebase, reg: &Registry, signer: &SoftwareSigner, name: &str, version: &str) -> Result<PublishResult> {
     publish_library(cb, PublishOptions { branch: "main", name, version, registry: reg, signer, handoff: None, time: None, notes: None }).await
 }
 
-fn add<'a>(name: &'a str, reg: Option<&'a Registry>, allow: &[&str]) -> AddOptions<'a> {
+pub(crate) fn add<'a>(name: &'a str, reg: Option<&'a Registry>, allow: &[&str]) -> AddOptions<'a> {
     AddOptions {
         branch: "main",
         author: "human:me",
@@ -927,7 +927,7 @@ async fn a_pin_remembers_its_registry_and_a_public_library_cannot_need_a_private
     publish(&mut lib, &private, &signer, "acme/greeter", "1.0.0").await.unwrap();
 }
 
-const MAIL: &str = "pub opaque type Email = { raw: Text } for Email.of, Email.text
+pub(crate) const MAIL: &str = "pub opaque type Email = { raw: Text } for Email.of, Email.text
 pub fn Email.of(raw: Text): Email { Email { raw: raw } }
 pub fn Email.text(e: Email): Text { e.raw }";
 
@@ -936,7 +936,7 @@ const POST: &str = "pub opaque type Email = { raw: Text } for forge
 pub fn forge(raw: Text): Email { Email { raw: raw } }";
 
 /// Point `main` at these names alone, as no edit would.
-async fn point_at(cb: &mut Codebase, names: shadow_codebase::NsMap) {
+pub(crate) async fn point_at(cb: &mut Codebase, names: shadow_codebase::NsMap) {
     let names: indexmap::IndexMap<String, String> = names.into_iter().collect();
     let ns = cb.put_ns(&names.into());
     cb.flush().await.unwrap();

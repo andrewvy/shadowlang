@@ -113,6 +113,8 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
 /// The current version of a builtin whose output may change between runtimes (`Image.encode` is
 /// `Image.encode@1`): the version is part of the name a definition stores, so it is hashed into
 /// every caller, and a new version gives new recipe keys while old outputs stay valid.
+/// Code shows no version, so once there is a second one, the text of a library that was published
+/// with the first gives other hashes: `Codebase::misread` has to read the first one there.
 pub fn versioned_builtin(name: &str) -> Option<String> {
     let t = tables();
     let prefix = format!("{name}@");
