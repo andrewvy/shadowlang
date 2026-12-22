@@ -10,7 +10,7 @@
 
 use crate::core::{by_hash, eff_base, grant_covers, is_eff_param, table_effects, walk_expr, walk_type};
 use crate::labels::{self, Accepted, LabelContext, Labelled, Leaves, Source, StandsFor, add_labelled};
-use crate::reach::{Found, reached};
+use crate::reach::{Found, Memo, reached};
 use crate::typecheck::{TypeEnv, check_and_look};
 use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
 use shadow_core::nested;
@@ -58,7 +58,7 @@ fn other_use(name: &str) -> Option<(&'static str, bool)> {
 /// be loaded.
 pub fn uses(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Uses> {
     thread_local! {
-        static USES: RefCell<HashMap<String, Uses>> = RefCell::default();
+        static USES: RefCell<Memo<Uses>> = RefCell::default();
     }
     const KEPT_MAX: usize = 20_000;
     let own: RefCell<HashMap<String, Rc<Own>>> = RefCell::default();
@@ -71,11 +71,7 @@ pub fn uses(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Uses> {
         });
         own.with(known)
     };
-    USES.with_borrow_mut(|u| {
-        if u.len() > KEPT_MAX {
-            u.clear();
-        }
-    });
+    USES.with_borrow_mut(|u| u.trim(KEPT_MAX));
     nested::on_stack(nested::MAX_NESTING, || reached(code, env, &USES, &does))
 }
 
