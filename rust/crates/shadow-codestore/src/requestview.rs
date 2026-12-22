@@ -84,11 +84,16 @@ pub(crate) fn read_json(body: &str) -> R<Value> {
     if body.trim().is_empty() { Ok(json!({})) } else { serde_json::from_str(body).map_err(|e| err("usage", e.to_string())) }
 }
 
-/// Who makes a call: the token's principal, or the agent that the body names (`as`) where that is a
-/// person, for one at work in their terminal. What only a person may do, it may not.
+/// Who makes a call: the token's principal, or the agent that the body names (`as`).
 pub(crate) fn caller(tok: &TokenRecord, b: &Value) -> String {
-    let agent = Some(text(b, "as")).filter(|a| a.starts_with("agent:") && named(a) && is_person(&tok.principal));
-    agent.unwrap_or_else(|| tok.principal.clone())
+    acting(tok, &text(b, "as"))
+}
+
+/// The token's principal, or the agent `name` at work in the terminal of the person whose token it
+/// is. What only a person may do, it may not.
+pub(crate) fn acting(tok: &TokenRecord, name: &str) -> String {
+    let agent = Some(name).filter(|a| a.starts_with("agent:") && named(a) && is_person(&tok.principal));
+    agent.unwrap_or(&tok.principal).to_string()
 }
 
 /// What a caller says: `{text}`, and what it is about, `{name, hash, line, quote}`. A form sends

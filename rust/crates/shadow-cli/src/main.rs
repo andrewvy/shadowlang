@@ -2002,7 +2002,8 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     staged.join(", ")
                 )
             };
-            out(json, &format!("updated {name}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
+            let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
+            out(json, &format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
         }
         "show" => {
             let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
