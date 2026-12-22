@@ -319,6 +319,12 @@ pub(crate) struct Came {
 }
 
 impl Came {
+    /// The first definition that calls something by a name that `ns` doesn't have, and that name.
+    pub(crate) fn lost(&self, ns: &NsMap) -> Option<(&str, &str)> {
+        let calls = self.calls.iter().flat_map(|(of, m)| m.values().flat_map(Called::names).map(move |n| (of.as_str(), n.as_str())));
+        calls.filter(|(_, n)| !ns.contains_key(*n)).min()
+    }
+
     fn says(&self, of: &str, h: &str) -> &[String] {
         self.calls.get(of).and_then(|m| m.get(h)).map(Called::names).unwrap_or_default()
     }

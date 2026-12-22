@@ -115,8 +115,10 @@ const HELP: &str = "Codebase
   shadow test                               run tests, cached by hash
   shadow log | branches | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
   shadow changes [branch] [--limit 20]      a branch's changes, newest first, and the conflicts it holds
-  shadow pick <change> [--into main]        add a change, and what it depends on, to a branch
-  shadow back-out <change> [--on main] [--with-dependents]   remove one change; later work stays
+  shadow pick <change> [--into main]        add a change, and what it depends on, to a branch, or bring
+                                            back one that was backed out there
+  shadow back-out <change> [--on main] [--with-dependents]   take one change back; later work stays. This
+                                            is a change too, which a request can offer
   shadow diff <nsA|branch> <nsB|branch>
   shadow request open <branch> [--into main] --title .. [--description ..]   offer a branch's changes
   shadow request ls [--state open|merged|closed|all] | [show] <n> [name..] [--all]   what a request changes: every diff

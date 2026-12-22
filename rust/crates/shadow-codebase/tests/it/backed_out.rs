@@ -158,23 +158,91 @@ async fn a_change_is_backed_out_and_brought_back_by_name() {
     assert_eq!(merge(&mut cb, "pick it", "main").await.result, with);
 }
 
+async fn says(cb: &mut Codebase, branch: &str) -> String {
+    cb.changes(branch, 1).await.unwrap().changes.remove(0).intent
+}
+
 #[tokio::test]
 async fn only_what_builds_on_a_change_holds_it() {
     let (mut cb, bad) = a_bad_price().await;
     // This one uses what it changed, and these change it again or use what is new with that.
     edit(&mut cb, "main", "fn half(): Int { price() / 2 }", "half").await;
-    edit(&mut cb, "main", "fn price(): Int { tax() + 300 }\nfn tax(): Int { 57 }", "with tax").await;
-    edit(&mut cb, "main", "fn shown(): Int { tax() }", "show the tax").await;
+    let tax = edit(&mut cb, "main", "fn price(): Int { tax() + 300 }\nfn tax(): Int { 57 }", "with tax").await;
+    let shown = edit(&mut cb, "main", "fn shown(): Int { tax() }", "show the tax").await;
+    let before = cb.ns_hash_of("main").await.unwrap();
+    let [bad, tax, shown] = [bad, tax, shown].map(|id| shadow_core::short_hash(&id));
     let e = cb.back_out(&bad, "main", false, "human:me").await.unwrap_err();
     assert_eq!(e.code, "dependents");
-    let said = e.message();
-    assert!(said.contains("2 changes on 'main' build on it") && said.contains("with tax; ") && said.ends_with("show the tax"), "{said}");
+    assert_eq!(e.message(), format!("cannot back out {bad}: 2 changes on 'main' build on it: {tax} with tax; {shown} show the tax"));
     let r = cb.back_out(&bad, "main", true, "human:me").await.unwrap();
     assert_eq!(ops(&r), ["↻ half", "~ price", "- shown", "- tax", "↻ total"]);
     adds_up(&mut cb, "main").await;
     assert_eq!(body(&mut cb, "main", "half").await.unwrap(), "price() / 2");
-    let short = shadow_core::short_hash(&bad);
-    assert_eq!(cb.changes("main", 1).await.unwrap().changes[0].intent, format!("back out {short}: in cents (with 2 that build on it)"));
+    let intent = format!("back out {bad}: in cents (with 2 that build on it)");
+    assert_eq!(says(&mut cb, "main").await, intent);
+
+    // Those that went along come back with it, and not without it.
+    let by = shadow_core::short_hash(&cb.changes("main", 1).await.unwrap().changes[0].id);
+    for id in [&tax, &shown] {
+        let e = cb.pick(id, "main", "human:me").await.unwrap_err();
+        assert_eq!(e.message(), format!("{id} is backed out of 'main', along with a change it builds on: {by} {intent}"));
+        let e = cb.back_out(id, "main", false, "human:me").await.unwrap_err();
+        assert_eq!(e.message(), format!("{id} is backed out of 'main' already, along with a change it builds on: {by} {intent}"));
+    }
+    let e = cb.back_out(&bad, "main", true, "human:me").await.unwrap_err();
+    assert_eq!(e.message(), format!("{bad} is backed out of 'main' already: in cents"));
+    assert_eq!(cb.pick(&bad, "main", "human:me").await.unwrap().result, before);
+    assert_eq!(says(&mut cb, "main").await, format!("bring back {bad}: in cents (with 2 that build on it)"));
+    adds_up(&mut cb, "main").await;
+    // Now each of them is one that can be backed out.
+    let r = back_out(&mut cb, &shown, "main").await;
+    assert_eq!(ops(&r), ["- shown"]);
+}
+
+#[tokio::test]
+async fn changes_are_backed_out_one_after_the_other() {
+    let (mut cb, bad) = a_bad_price().await;
+    let start = {
+        cb.fork("main", "start").await.unwrap();
+        back_out(&mut cb, &bad, "start").await.result
+    };
+    let tax = edit(&mut cb, "main", "fn price(): Int { 357 }", "with tax").await;
+    let more = edit(&mut cb, "main", "fn price(): Int { 400 }", "more").await;
+    let end = cb.ns_hash_of("main").await.unwrap();
+    // The last first: what is backed out by then is no reason to hold one that it builds on.
+    for id in [&more, &tax, &bad] {
+        back_out(&mut cb, id, "main").await;
+    }
+    assert_eq!(cb.ns_hash_of("main").await.unwrap(), start);
+    // Back again in the order they were made. The other way there is nothing to put them on.
+    let e = cb.pick(&more, "main", "human:me").await.unwrap_err();
+    assert_eq!(e.code, "dependents", "{}", e.message());
+    let short = shadow_core::short_hash(&more);
+    assert!(e.message().starts_with(&format!("cannot bring back {short}: 2 changes on 'main' build on its back-out: ")), "{}", e.message());
+    for id in [&bad, &tax, &more] {
+        cb.pick(id, "main", "human:me").await.unwrap();
+        adds_up(&mut cb, "main").await;
+    }
+    assert_eq!(cb.ns_hash_of("main").await.unwrap(), end);
+}
+
+#[tokio::test]
+async fn what_came_after_a_back_out_goes_with_it() {
+    let (mut cb, bad) = a_bad_price().await;
+    let out = back_out(&mut cb, &bad, "main").await;
+    let out = cb.change_id(out.patch.as_deref().unwrap()).await.unwrap();
+    let four = edit(&mut cb, "main", "fn price(): Int { 4 }", "four").await;
+    let [short, out, four_short] = [&bad, &out, &four].map(|id| shadow_core::short_hash(id));
+    let e = cb.pick(&bad, "main", "human:me").await.unwrap_err();
+    assert_eq!(e.message(), format!("cannot bring back {short}: 1 change on 'main' builds on its back-out: {four_short} four"));
+    let help = format!("back them out too: `shadow back-out {out} --on main --with-dependents`");
+    assert_eq!(e.help.iter().map(|h| h.message.as_str()).collect::<Vec<_>>(), [help]);
+    cb.back_out(&out, "main", true, "human:me").await.unwrap();
+    adds_up(&mut cb, "main").await;
+    assert_eq!(body(&mut cb, "main", "price").await.unwrap(), "300");
+    assert_eq!(says(&mut cb, "main").await, format!("bring back {short}: in cents (without 1 that builds on its back-out)"));
+    let e = cb.pick(&four, "main", "human:me").await.unwrap_err();
+    assert!(e.message().starts_with(&format!("{four_short} is backed out of 'main', along with a change it builds on: ")), "{}", e.message());
 }
 
 #[tokio::test]
@@ -208,11 +276,17 @@ async fn code_that_is_there_again_calls_things_by_their_names_now() {
     let (total, count) = (cb.get_def(&ns["total"]).await.unwrap(), ns["count"].clone());
     assert!(shadow_lang::core::direct_deps(&total).0.contains(&count), "the count of now");
 
-    // What it calls that is gone by now is still there under its hash, as after a merge.
-    let gone = change(&mut cb, "main", &delete("total")).await;
-    change(&mut cb, "main", &delete("count")).await;
-    back_out(&mut cb, &gone, "main").await;
-    assert_eq!(body(&mut cb, "main", "total").await.unwrap(), format!("cost() * {}()", shadow_core::short_hash(&count)));
+    // Nothing comes back that would call what is gone.
+    let total_gone = change(&mut cb, "main", &delete("total")).await;
+    change(&mut cb, "main", &rename("count", "amount")).await;
+    let count_gone = change(&mut cb, "main", &delete("amount")).await;
+    let by = shadow_core::short_hash(&count_gone);
+    let e = cb.back_out(&total_gone, "main", false, "human:me").await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.message()), ("conflict", format!("`total` would call `count` again, which is gone since {by} no more amount")));
+    assert_eq!(e.help[0].message, format!("back that out first: `shadow back-out {by} --on main`"));
+    back_out(&mut cb, &count_gone, "main").await;
+    back_out(&mut cb, &total_gone, "main").await;
+    assert_eq!(body(&mut cb, "main", "total").await.unwrap(), "cost() * amount()");
 }
 
 #[tokio::test]
