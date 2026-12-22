@@ -1,6 +1,6 @@
 //! The live script (data/live.js), run with Node against a stub browser (tests/js/*.cjs): the
-//! passkey ceremony, parts that follow events, parts and forms that work without a reload, and
-//! lists that follow the reader.
+//! passkey ceremony, parts that follow events, parts and forms that work without a reload, parts
+//! an answer names, and lists that follow the reader.
 //! Skipped where Node is not installed.
 
 use std::path::PathBuf;
@@ -34,4 +34,9 @@ fn live_script_loads_parts_when_seen_and_saves_without_a_reload() {
 #[test]
 fn live_script_marks_the_part_being_read() {
     run("live_spy.cjs");
+}
+
+#[test]
+fn live_script_swaps_the_parts_an_answer_names() {
+    run("live_swap.cjs");
 }

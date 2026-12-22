@@ -46,7 +46,7 @@ const g = {
   HTMLFormElement,
   document: {
     readyState: "complete", documentElement: {},
-    addEventListener(t, f) { on[t] = f; },
+    addEventListener(t, f) { const was = on[t]; on[t] = was ? e => { was(e); return f(e); } : f; },
     querySelectorAll: q => (q === "[live-src][live-when=seen]" ? [later] : q === "[live-src][live-when=back]" ? [steps] : q === "[live-key]" ? keyed : q === "form[live-into]" ? finders : []),
     getElementById: id => ({ count, made, command, found })[id] || null,
     createElement: () => new El({}),
