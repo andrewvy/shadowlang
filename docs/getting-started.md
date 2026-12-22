@@ -2107,6 +2107,26 @@ If `steps` enters `"load"` and then `"save"` and ends with `42`, `outline()` is 
 
 A handler's state takes its type from its starting value. When that is an empty list, write the type: `with Users(seen: List<User> = [])`.
 
+What a function performs is its caller's business. A helper may `catch` a failure of its own, and a function it is given can still fail past it:
+
+```shadow
+fn atLeastZero<e>(f: fn() -> Int / {e}): Int / {e} {
+  let checked = catch(fn() => {
+    let n = f();
+    if n < 0 { Fail.fail("negative") } else { n }
+  });
+  match checked { Ok(n) => n, Err(_) => 0 }
+}
+
+fn onFire(): Int / {Fail<Text>} { Fail.fail("the disk is on fire") }
+
+fn reading(): Result<Int, Text> { catch(fn() => atLeastZero(onFire)) }
+```
+
+`atLeastZero(fn() => 0 - 4)` is `0`, and `reading()` is `Err("the disk is on fire")`: `{e}` stands for effects that `atLeastZero` doesn't know, so they go to the handlers around its call and skip the ones inside. A helper that is there to handle what `f` performs names the effect in `f`'s type: `f: fn() -> Int / {Fail<Text>, e}`. A `catch` or `handle` that nothing can reach is an error (`S0334`).
+
+An effect has one type at a time: a function can't perform both `Fail<Int>` and `Fail<Text>` (`S0333`). Use one type for both, such as a variant with a constructor for each, or `catch` one before the other joins it.
+
 A route can't leave one of your effects unhandled.
 
 A handler can also **wrap** a built-in effect that can be undone, such as `Db`. Its clauses see each operation first, and inside a clause the same operation goes on outwards, in the end to the environment. Operations it has no clause for pass straight through. Here reads are counted on their way to the database:
@@ -2120,7 +2140,7 @@ fn countingReads<a, e>(f: fn() -> a / {Db, e}): a / {Db, Log, e} {
 }
 ```
 
-Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through.
+Wrapping never changes what code may do. The `handle` still performs `Db`, even when a clause answers without asking the database, so the environment must still grant it and the effect delta still shows it. `Net` and `Declassify` can't be undone, so they can't be wrapped (`S0330`): code that was approved to send a request really sends it. Only operations whose types are fixed can have clauses, such as `Db.get`, `Db.put`, `Db.delete` and `Db.keys`; the `Table.*` operations, whose types depend on the table, pass through. A handler that wraps also sees what a function it is given performs, whether or not that function's type names the effect.
 
 [`examples/tutorial/16-effects.shd`](../examples/tutorial/16-effects.shd) goes further, from basic to advanced: swapping a table-backed handler for a fake in tests (dependency injection), fakes that record the emails they would have sent, handlers that stop early, a cache stacked on top of another handler, generic effects, and picking a handler from the server's settings.
 

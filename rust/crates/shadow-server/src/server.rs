@@ -1828,7 +1828,7 @@ impl LiveIo for ServerIo {
 
 /// The types a live view keeps between versions: update's model and message.
 fn live_types(defs: &ServerDefs, update: &Value) -> Option<String> {
-    match update {
+    match update.bare() {
         Value::Fn(f) => {
             let d = defs.get(&f.h).ok()?;
             sig_params(&d).map(|p| serde_json::to_string(p).unwrap_or_default())

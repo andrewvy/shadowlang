@@ -200,7 +200,7 @@ fn storable(v: &Value, wher: &str) -> Result<(), Error> {
         Value::Rec(f) => f.values().try_for_each(|x| storable(x, wher)),
         Value::Ctor(c) => c.a.iter().try_for_each(|x| storable(x, wher)),
         other => {
-            let what = match other {
+            let what = match other.bare() {
                 Value::Clo(_) | Value::Fn(_) | Value::Builtin(_) => "function".to_string(),
                 Value::Obj(_) => other.tag().unwrap_or("undefined").to_string(),
                 o => to_json(o).get("$").and_then(|t| t.as_str()).unwrap_or("undefined").to_string(),

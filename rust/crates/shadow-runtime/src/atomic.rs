@@ -296,7 +296,7 @@ impl Runtime {
     /// (None after too many), and the answers of its effects if `run` is a workflow's journal.
     /// `row` is the only one it changes, if there is one.
     fn atomic_tries(&self, f: Body, run: Option<&Arc<dyn Journal>>, row: Option<[Value; 2]>) -> (Option<R<Value>>, Option<Arc<Record>>) {
-        let before = self.mark();
+        let before = self.start();
         let (mut tries, mut made) = (0, 0);
         loop {
             let record = run.map(|j| Arc::new(Record { run: j.clone(), entries: Mutex::default(), done: false }));
@@ -359,7 +359,7 @@ impl Runtime {
 
     /// `f` inside another transaction: a part of it.
     fn atomic_inside(&self, outer: &Rc<Atomic>, f: Body) -> R<Value> {
-        let before = self.mark();
+        let before = self.start();
         let a = Atomic::new(Place::Inside(outer.turn(), false), outer.whole.clone());
         let r = self.within(&a, f);
         let ended = a.sound().and_then(|_| match &mut *a.turn() {
@@ -416,7 +416,7 @@ impl Runtime {
             Some(Entry { err: Some((code, text)), attempt, .. }) if *attempt >= j.attempt() => return fail(code, text.clone()),
             _ => {}
         }
-        let before = self.mark();
+        let before = self.start();
         let (r, record) = self.atomic_tries(f, Some(j), None);
         // The workflow is tried again later, as for any effect that failed.
         let r = r.unwrap_or_else(|| fail("conflict", format!("the transaction gave up: others kept changing what it read ({TRIES} tries)")));

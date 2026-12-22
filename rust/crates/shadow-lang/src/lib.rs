@@ -10,6 +10,7 @@ pub mod lexer;
 pub mod lint;
 pub mod parser;
 pub mod print;
+pub mod regions;
 pub mod resolve;
 pub mod surface;
 pub mod typecheck;

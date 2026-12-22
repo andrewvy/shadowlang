@@ -329,6 +329,30 @@
    }
   ],
   [
+   "S0333",
+   {
+    "title": "one effect at two types",
+    "text": "An effect set names each effect once. A handler finds what to answer by the effect alone, so with `{Fail<Int>, Fail<Text>}` a handler for one would take the other's value for its own. The two are refused where they are written together, and where a body, or a function and what is passed to it, brings them together:\n\n    fn check(n: Int): Unit / {Fail<Int>} { if n < 0 { Fail.fail(n) } else { () } }\n    fn load(id: Text): Unit / {Fail<Text>} { if id == \"\" { Fail.fail(\"no id\") } else { () } }\n\n    fn both(): Unit / {Fail<Text>} { check(1); load(\"a\") }       // S0333\n\nGive both one type, such as a variant with a constructor for each, or handle one where it happens:\n\n    fn both(): Unit / {Fail<Text>} {\n      match catch(fn() => check(1)) {\n        Ok(_) => load(\"a\"),\n        Err(n) => Fail.fail(\"bad number ${n}\"),\n      }\n    }",
+    "next": "use one type for the effect, or handle one of the two before the other joins it"
+   }
+  ],
+  [
+   "S0334",
+   {
+    "title": "a handler that nothing can reach",
+    "text": "What a function performs is its caller's business. In `fn safe<e>(f: fn() -> Unit / {e})`, `{e}` stands for effects that `safe` doesn't know, and they go to the handlers around the call of `safe`, past the ones inside it. So a `catch` or a `handle` around `f()` sees only the effects that `f`'s type names:\n\n    fn safe<e>(f: fn() -> Unit / {e}): Result<Unit, Text> / {e} { catch(f) }               // S0334\n    fn safe<e>(f: fn() -> Unit / {Fail<Text>, e}): Result<Unit, Text> / {e} { catch(f) }\n\nFor the same reason a helper may handle an effect of its own around a function it is given, and never takes that function's for its own.",
+    "next": "name the effect in the type of the function that performs it, as in `f: fn() -> Unit / {Fail<Text>, e}`"
+   }
+  ],
+  [
+   "S0335",
+   {
+    "title": "a function that handlers can't be kept from",
+    "text": "A definition that handles an effect of its own must leave it alone when a function given to it performs the same effect without naming it in its type, behind an effect variable such as `{e}` (see S0334). Shadowlang keeps the two apart for functions in parameters and results, and inside lists, options, records and variants. It can't do so for a function in the type argument of an effect (`Ask<fn() -> Unit / {e}>`), or inside another built-in type (`Html<fn() -> Unit / {e}>`), so a definition with such a type in its signature may not handle an effect that the function's type leaves out.",
+    "next": "pass the function as a parameter of its own, or name its effects instead of using an effect variable"
+   }
+  ],
+  [
    "S0340",
    {
     "title": "labelled data reaches a log or a topic",

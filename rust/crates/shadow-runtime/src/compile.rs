@@ -21,6 +21,7 @@
 use crate::eval::{Ctl, R, Runtime, fail, lit, lit_eq};
 use crate::value::*;
 use shadow_core::ast::{Def, Expr, ExprKind, Pat};
+use shadow_lang::regions::Edge;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -314,11 +315,20 @@ pub(crate) struct TreeNode {
 #[derive(Clone)]
 pub(crate) enum Target {
     Jet(crate::jets::Jet),
-    /// Compiled code, and whether the definition is a constant (pure, takes nothing).
-    Code(Arc<Code>, bool),
+    Code(Arc<Code>, Kind),
     /// Anything else (a mismatch in arguments, not a function, not loaded): the evaluator's
     /// general path, which also gives the same error.
     General,
+}
+
+/// What a call to a definition takes besides running its code.
+#[derive(Clone)]
+pub(crate) enum Kind {
+    Plain,
+    /// Pure and takes nothing: computed once.
+    Constant,
+    /// Its handlers must not reach the functions it is given (regions.rs).
+    Edge(Arc<Edge>),
 }
 
 pub(crate) struct Callee {
@@ -1366,12 +1376,20 @@ impl Runtime {
                             }
                         };
                         let (at, n) = (*args as usize, *n as usize);
+                        let plain = match target {
+                            Target::Code(_, Kind::Plain) => true,
+                            Target::Code(_, Kind::Edge(e)) => {
+                                // SAFETY: as in CallBuiltin, and `stays` only reads.
+                                self.stays(e, unsafe { std::slice::from_raw_parts(regs.add(at), n) })?
+                            }
+                            _ => false,
+                        };
                         let v = match target {
                             Target::Jet(j) => {
                                 let a = take!(at, n);
                                 j(self, &a, &[])?
                             }
-                            Target::Code(c2, constant) if !(*constant && n == 0) => {
+                            Target::Code(c2, _) if plain => {
                                 let nr = c2.nregs as usize;
                                 if *tail {
                                     // Reuse this frame: the arguments move to the front.
@@ -1403,6 +1421,10 @@ impl Runtime {
                                 pc = 0;
                                 refresh!();
                                 continue;
+                            }
+                            Target::Code(c2, Kind::Edge(e)) => {
+                                let (c2, e, a) = (c2.clone(), e.clone(), take!(at, n));
+                                self.in_region(&e, a, |a| self.run_code(c2, None, self.no_dicts(), a))?
                             }
                             Target::Code(c2, _) => {
                                 let c2 = c2.clone();
@@ -1785,9 +1807,16 @@ impl Runtime {
         }
         let Ok(d) = self.defs().get(h) else { return Target::General };
         let Some(t) = d.as_term() else { return Target::General };
-        let constant = matches!(*d, Def::Fn(_)) && crate::eval::is_constant(&t.sig);
         match code_for(h, &d) {
-            Some(c) if c.nparams == n => Target::Code(c, constant),
+            Some(c) if c.nparams == n => {
+                let kind = match crate::regions::edge_of(self, h, t) {
+                    Some(e) => Kind::Edge(e),
+                    // `is_constant`: its type takes nothing, and so does its code.
+                    None if n == 0 && matches!(*d, Def::Fn(_)) && crate::eval::is_constant(&t.sig) => Kind::Constant,
+                    None => Kind::Plain,
+                };
+                Target::Code(c, kind)
+            }
             _ => Target::General,
         }
     }
