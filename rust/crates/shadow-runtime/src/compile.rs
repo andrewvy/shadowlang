@@ -1369,7 +1369,7 @@ impl Runtime {
                         let v = match target {
                             Target::Jet(j) => {
                                 let a = take!(at, n);
-                                j(self, &a)?
+                                j(self, &a, &[])?
                             }
                             Target::Code(c2, constant) if !(*constant && n == 0) => {
                                 let nr = c2.nregs as usize;

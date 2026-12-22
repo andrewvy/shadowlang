@@ -1322,7 +1322,7 @@ impl SqlTables {
         match op {
             "Table.get" => self.read_row(c, &held, &steps, &key()?, false),
             "Table.getMany" => match args.get(1) {
-                Some(Value::List(ks)) => self.read_many(c, &held, &steps, ks),
+                Some(Value::List(ks)) => self.read_many(c, &held, &steps, &ks.to_vec()),
                 _ => Err(rt_error("runtime", "Table.getMany takes a list of keys")),
             },
             // A read is cheap here: Table.update just reads.

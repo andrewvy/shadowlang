@@ -7,6 +7,7 @@
 //! (an ordered map, tag included) so their shapes stay stable wherever they are
 //! written out (events, table rows, the corpus).
 
+use crate::items::Items;
 use base64::Engine;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, Type};
@@ -497,32 +498,6 @@ pub struct BuiltinVal {
     pub dicts: Option<Vec<Value>>,
 }
 
-/// A List's items.
-#[derive(Clone, Default)]
-pub struct Items(Vec<Value>);
-
-impl Items {
-    /// The items as a Vec of their own, leaving none here.
-    pub fn take(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.0)
-    }
-}
-
-impl std::ops::Deref for Items {
-    type Target = Vec<Value>;
-    #[inline]
-    fn deref(&self) -> &Vec<Value> {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Items {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Vec<Value> {
-        &mut self.0
-    }
-}
-
 pub struct Structural {
     pub trait_: String,
     pub m: String,
@@ -583,13 +558,15 @@ impl DerivedVal {
 /// refused, since a key must name the same work wherever it is made.
 pub fn recipe_json(v: &Value) -> Result<serde_json::Value, String> {
     use serde_json::{Map, Value as J, json};
-    let list = |xs: &[Value]| xs.iter().map(recipe_json).collect::<Result<Vec<_>, _>>().map(J::Array);
+    fn list<'a>(xs: impl IntoIterator<Item = &'a Value>) -> Result<J, String> {
+        xs.into_iter().map(recipe_json).collect::<Result<_, _>>().map(J::Array)
+    }
     Ok(match v {
         Value::Unit => J::Null,
         Value::Bool(b) => J::Bool(*b),
         Value::Int(n) => json!(n),
         Value::Text(s) => J::String(s.to_string()),
-        Value::List(xs) => list(xs)?,
+        Value::List(xs) => list(xs.iter())?,
         Value::Rec(f) => {
             let mut m = Map::new();
             for (k, x) in &f.to_fields() {
@@ -696,7 +673,7 @@ impl Drop for EnvNode {
 impl Value {
     /// Whether it holds other values, so that dropping it may drop them.
     #[inline]
-    fn nests(&self) -> bool {
+    pub(crate) fn nests(&self) -> bool {
         matches!(
             self,
             Value::List(_) | Value::Rec(_) | Value::Ctor(_) | Value::Obj(_) | Value::Clo(_) | Value::Secret(_) | Value::Derived(_) | Value::Resume(_)
@@ -706,12 +683,12 @@ impl Value {
 
 /// Drop the values in `todo`. A container this held the last reference to gives up its values
 /// (which join `todo`) before it is dropped, so no depth of nesting uses any stack.
-fn take_apart(mut todo: Vec<Value>) {
+pub(crate) fn take_apart(mut todo: Vec<Value>) {
     while let Some(v) = todo.pop() {
         match v {
             Value::List(x) => {
                 if let Some(mut x) = Arc::into_inner(x) {
-                    todo.append(&mut x.0);
+                    x.drain_into(&mut todo);
                 }
             }
             Value::Ctor(x) => {
@@ -747,14 +724,6 @@ fn take_apart(mut todo: Vec<Value>) {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-impl Drop for Items {
-    fn drop(&mut self) {
-        if self.0.iter().any(Value::nests) {
-            take_apart(std::mem::take(&mut self.0));
         }
     }
 }
@@ -847,7 +816,10 @@ impl Value {
         Value::Text(Text::new(s.as_ref()))
     }
     pub fn list(xs: Vec<Value>) -> Value {
-        Value::List(Arc::new(Items(xs)))
+        Value::items(Items::from(xs))
+    }
+    pub(crate) fn items(xs: Items) -> Value {
+        Value::List(Arc::new(xs))
     }
     pub fn ctor(c: &str, a: Vec<Value>) -> Value {
         Value::Ctor(Arc::new(CtorVal { c: Arc::from(c), a }))
@@ -907,7 +879,7 @@ impl Value {
             _ => None,
         }
     }
-    pub fn as_list(&self) -> Option<&[Value]> {
+    pub fn as_list(&self) -> Option<&Items> {
         match self {
             Value::List(xs) => Some(xs),
             _ => None,
@@ -988,7 +960,7 @@ fn to_json_at(v: &Value, depth: usize) -> serde_json::Value {
         Value::Bool(b) => J::Bool(*b),
         Value::Int(n) => json!(n),
         Value::Text(s) => J::String(s.to_string()),
-        Value::List(xs) => list(xs),
+        Value::List(xs) => J::Array(xs.iter().map(to_json).collect()),
         Value::Rec(f) => tagged("rec", vec![("f", fields(&f.to_fields()))]),
         Value::Ctor(c) => tagged("ctor", vec![("c", J::String(c.c.to_string())), ("a", list(&c.a))]),
         Value::Clo(_) => tagged("clo", vec![]),
@@ -1470,8 +1442,8 @@ pub fn show_value(v: &Value) -> String {
         Text(&'static str),
     }
     /// The items with commas between, last first, as the list is read from its end.
-    fn separated<'a>(next: &mut Vec<Next<'a>>, items: &'a [Value]) {
-        for (i, x) in items.iter().enumerate().rev() {
+    fn separated<'a>(next: &mut Vec<Next<'a>>, items: impl ExactSizeIterator<Item = &'a Value> + DoubleEndedIterator) {
+        for (i, x) in items.enumerate().rev() {
             next.push(Next::Value(x));
             if i > 0 {
                 next.push(Next::Text(", "));
@@ -1491,7 +1463,7 @@ pub fn show_value(v: &Value) -> String {
             Next::Value(Value::List(xs)) => {
                 out.push('[');
                 next.push(Next::Text("]"));
-                separated(&mut next, xs);
+                separated(&mut next, xs.iter());
             }
             Next::Value(Value::Rec(f)) => {
                 out.push_str("{ ");
@@ -1509,7 +1481,7 @@ pub fn show_value(v: &Value) -> String {
                 if !c.a.is_empty() {
                     out.push('(');
                     next.push(Next::Text(")"));
-                    separated(&mut next, &c.a);
+                    separated(&mut next, c.a.iter());
                 }
             }
             Next::Value(other) => out.push_str(&show_flat(other)),

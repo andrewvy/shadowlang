@@ -821,7 +821,7 @@ impl Runtime {
     fn apply_def(&self, h: &str, dicts: Option<&[Value]>, args: Vec<Value>) -> R<Value> {
         let (d, comp) = match self.def_of(h)? {
             Called::Code(d, comp) => (d, comp),
-            Called::Jet(j) => return j(self, &args),
+            Called::Jet(j) => return j(self, &args, dicts.unwrap_or_default()),
         };
         let Some(t) = d.as_term() else {
             return fail("runtime", format!("{} is a {}, not a function", short_hash(h), def_kind(&d)));

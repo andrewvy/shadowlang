@@ -110,6 +110,17 @@ fn cost.l.dedup(k: Int, n: Int): Int { let xs = cost.ints(n); cost.times(k, fn(i
 fn cost.l.dedupRecords(k: Int, n: Int): Int { let xs = cost.records(n); cost.times(k, fn(i: Int) => List.isEmpty(List.dedup(xs))) }
 fn cost.l.show(k: Int, n: Int): Int { let xs = cost.records(n); cost.times(k, fn(i: Int) => cost.shown(xs) == "") }
 
+// ---------- maps and sets ----------
+fn cost.map(n: Int): std.Map<Int, Int> { std.Map.fromList(List.map(List.range(0, n), fn(i: Int) => std.Pair.of(i * 2, i))) }
+fn cost.set(n: Int): std.Set<cost.R> { std.Set.fromList(cost.records(n)) }
+fn cost.m.get(k: Int, n: Int): Int { let m = cost.map(n); cost.times(k, fn(i: Int) => std.Map.get(m, n + 1) == Some(0)) }
+fn cost.m.insert(k: Int, n: Int): Int { let m = cost.map(n); cost.times(k, fn(i: Int) => std.Map.isEmpty(std.Map.insert(m, n + 1, i))) }
+fn cost.m.replace(k: Int, n: Int): Int { let m = cost.map(n); cost.times(k, fn(i: Int) => std.Map.isEmpty(std.Map.insert(m, n, i))) }
+fn cost.m.remove(k: Int, n: Int): Int { let m = cost.map(n); cost.times(k, fn(i: Int) => std.Map.isEmpty(std.Map.remove(m, n))) }
+fn cost.m.has(k: Int, n: Int): Int { let s = cost.set(n); let r = cost.R { id: n / 2, name: "a" }; cost.times(k, fn(i: Int) => std.Set.has(s, r)) }
+fn cost.m.add(k: Int, n: Int): Int { let s = cost.set(n); let r = cost.R { id: n / 2, name: "a" }; cost.times(k, fn(i: Int) => std.Set.isEmpty(std.Set.insert(s, r))) }
+fn cost.m.fill(k: Int, n: Int): Int { cost.times(k, fn(i: Int) => std.Map.isEmpty(List.fold(cost.mixed(n), std.Map.empty(), fn(m: std.Map<Int, Int>, x: Int) => std.Map.insert(m, x, x)))) }
+
 // ---------- bytes ----------
 fn cost.b.fromText(k: Int, n: Int): Int { let t = cost.text(n); cost.times(k, fn(i: Int) => Bytes.size(Bytes.fromText(t)) == 0) }
 fn cost.b.toText(k: Int, n: Int): Int { let b = Bytes.fromText(cost.accented(n)); cost.times(k, fn(i: Int) => Bytes.toText(b) == None) }
@@ -202,8 +213,8 @@ async fn every_call_pays_for_the_size_of_its_data_compiled_or_not() {
                         run(defs, h, 3, n, true).1 - run(defs, h, 2, n, true).1
                     };
                     let (small, large) = (call(200), call(2000));
-                    // Signing takes the same steps for any key; its message is hashed.
-                    let grows = !name.ends_with("publicKey");
+                    // A key is as large as another, and adding to a list copies its last block.
+                    let grows = !["publicKey", "l.append", "l.appendRecords"].iter().any(|s| name.ends_with(s));
                     assert!(small > 0 && (!grows || large > small), "{name}: a call takes {small} steps on 200, {large} on 2000");
                 }
             });
@@ -237,11 +248,14 @@ async fn what_a_step_covers() {
             println!("{:28} {:>9} {:>12} {:>12} {:>9}", "", "n", "steps/call", "us/call", "ns/step");
             for name in names.iter().filter(|n| n.contains(&only)) {
                 let h = &l.ns[name];
-                // As many calls as fill about 5 ms, on data large enough that the call is all there is.
                 let n = if name.contains(".c.") || ["eader", "Query", "eaderNames"].iter().any(|s| name.ends_with(s)) { 2_000 } else { 50_000 };
-                let (_, _, t1) = run(&defs, h, 1, n, true);
-                let (_, _, t2) = run(&defs, h, 2, n, true);
-                let k = (0.005 / (t2 - t1).max(1e-6)).clamp(2.0, 5000.0) as i64;
+                // As many calls as take 5 ms, on data large enough that the call is all there is.
+                let time = |k: i64| run(&defs, h, k, n, true).2;
+                let once = time(1).min(time(1));
+                let mut k = 2;
+                while k < 5_000 && time(1 + k) - once < 0.005 {
+                    k *= 3;
+                }
                 let best = |k: i64| (0..3).map(|_| run(&defs, h, k, n, true)).min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
                 let ((_, f0, t0), (a, f, t)) = (best(1), best(1 + k));
                 let (steps, us) = ((f - f0) as f64 / k as f64, (t - t0) * 1e6 / k as f64);

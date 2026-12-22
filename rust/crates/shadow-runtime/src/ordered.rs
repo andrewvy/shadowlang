@@ -1,13 +1,14 @@
-//! `List.sort`, `List.contains`, `List.dedup`, `List.max` and `List.min`: the builtins that
-//! compare a list's values many times.
+//! `List.sort`, `List.contains`, `List.dedup`, `List.max` and `List.min`, the builtins that
+//! compare a list's values many times, and the search of std's Map and Set.
 //!
 //! Where the values' Order or Eq is derived, they are compared right here, by their structure,
 //! instead of by a call of the dictionary's method for each pair; the answer is the same. Each
 //! value looked at is paid for as it goes (`Visits`). A hand-written `compare` or `eq` is called,
 //! for a step beside the ones it takes.
 
-use crate::cost::STEP;
+use crate::cost::{STEP, halved};
 use crate::eval::{R, Runtime, fail};
+use crate::items::Items;
 use crate::structural::{Compare, Visits, order_of};
 use crate::value::*;
 use std::collections::HashMap;
@@ -69,8 +70,9 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
         "List.dedup" => dedup(rt, xs, &By::method(rt, &seen, dicts, "eq")?),
         _ => {
             let by = By::method(rt, &seen, dicts, "compare")?;
-            let Some((mut best, rest)) = xs.split_first() else { return Ok(Value::none()) };
-            for x in rest {
+            let mut xs = xs.iter();
+            let Some(mut best) = xs.next() else { return Ok(Value::none()) };
+            for x in xs {
                 let c = by.order(x, best)?;
                 if (name == "List.max" && c > 0) || (name == "List.min" && c < 0) {
                     best = x;
@@ -81,14 +83,32 @@ pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Op
     })())
 }
 
+/// Where `x` is in a list sorted by its keys (`key` of each value), or where it would go: the
+/// first place whose key is not before it. As std's Map and Set look, halving what is left.
+pub(crate) fn place(rt: &Runtime, xs: &Items, key: fn(&Value) -> &Value, x: &Value, dicts: &[Value]) -> R<Result<usize, usize>> {
+    let seen = Visits::new(rt);
+    let by = By::method(rt, &seen, dicts, "compare")?;
+    rt.work(halved(xs.len()))?;
+    let (mut lo, mut hi) = (0, xs.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if by.order(key(&xs[mid]), x)? < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    Ok(match xs.get(lo) {
+        Some(y) if by.order(key(y), x)? == 0 => Ok(lo),
+        _ => Err(lo),
+    })
+}
+
 /// Merge sort: stable, and the same comparisons in the same order on every machine and with
 /// every compiler, since each may call the program's own function and all of them take steps.
-fn sort(rt: &Runtime, xs: &[Value], by: &By) -> R<Value> {
+fn sort(rt: &Runtime, xs: &Items, by: &By) -> R<Value> {
     rt.work(xs.len().saturating_mul(8))?;
+    let xs: Vec<&Value> = xs.iter().collect();
     // Positions are sorted, not values, so nothing is copied until the end.
     let mut at: Vec<u32> = (0..xs.len() as u32).collect();
     let mut spare = at.clone();
-    fn part(xs: &[Value], at: &mut [u32], spare: &mut [u32], by: &By) -> R<()> {
+    fn part(xs: &[&Value], at: &mut [u32], spare: &mut [u32], by: &By) -> R<()> {
         if at.len() <= 1 {
             return Ok(());
         }
@@ -100,7 +120,7 @@ fn sort(rt: &Runtime, xs: &[Value], by: &By) -> R<Value> {
         let (mut i, mut j) = (0, 0);
         for slot in at.iter_mut() {
             let right = match (l.get(i), r.get(j)) {
-                (Some(&p), Some(&q)) => by.order(&xs[q as usize], &xs[p as usize])? < 0,
+                (Some(&p), Some(&q)) => by.order(xs[q as usize], xs[p as usize])? < 0,
                 (None, _) => true,
                 (_, None) => false,
             };
@@ -114,12 +134,12 @@ fn sort(rt: &Runtime, xs: &[Value], by: &By) -> R<Value> {
         }
         Ok(())
     }
-    part(xs, &mut at, &mut spare, by)?;
+    part(&xs, &mut at, &mut spare, by)?;
     Ok(Value::list(at.into_iter().map(|i| xs[i as usize].clone()).collect()))
 }
 
 /// The first of each run of equal values, in the order they came.
-fn dedup(rt: &Runtime, xs: &[Value], by: &By) -> R<Value> {
+fn dedup(rt: &Runtime, xs: &Items, by: &By) -> R<Value> {
     rt.work(xs.len().saturating_mul(8))?;
     let mut out: Vec<Value> = Vec::new();
     match by {
