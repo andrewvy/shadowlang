@@ -3,6 +3,7 @@
 
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
+use crate::jobs;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent};
 use crate::util::{count, people};
 use indexmap::IndexMap;
@@ -20,12 +21,14 @@ fn uniq(xs: impl IntoIterator<Item = String>) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// What an environment serves under a key: `GET /`, `schedule sweep (every hour)`. None for the
-/// function that a router's routes come from: they are there themselves.
+/// What an environment serves under a key: `GET /`, `schedule sweep (every hour)`, `job welcome
+/// (queued earlier)`. None for the function that a router's routes come from: they are there
+/// themselves.
 pub(crate) fn served(key: &str) -> Option<String> {
-    match schedule::split_key(key) {
-        Some((name, when)) => Some(format!("schedule {name} ({when})")),
-        None => (key != ROUTER).then(|| key.into()),
+    match (schedule::split_key(key), jobs::name_of(key)) {
+        (Some((name, when)), _) => Some(format!("schedule {name} ({when})")),
+        (_, Some(name)) => Some(format!("job {name} (queued earlier)")),
+        _ => (key != ROUTER).then(|| key.into()),
     }
 }
 

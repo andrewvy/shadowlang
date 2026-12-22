@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
-use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::records::NS_RECORD;
+use shadow_deploy::{Keyring, Sign, signed_bytes};
 use shadow_runtime::background as bg;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::{MemoryStore, ObjectStore};
@@ -247,7 +248,8 @@ async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
     // `farewell` starts out as a copy of `welcome`, and both change after a job is queued.
     let both = |w: &str, f: &str| {
         let job = |name: &str, says: &str| format!("fn {name}(id: Text): Unit / {{Db}} {{ Db.put(\"told-\" ++ id, \"{says}\") }}\n");
-        job("greet", w) + &job("farewell", f)
+        let queues = "fn ask(id: Text, body: Text): Response / {Db, Jobs} { Jobs.enqueue(greet, id); Jobs.enqueue(farewell, id); Response.ok(id) }\n";
+        job("greet", w) + &job("farewell", f) + queues
     };
     let h = edit(&mut fx.envs, &both("tbd", "tbd")).await;
     fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
@@ -264,6 +266,42 @@ async fn a_job_whose_code_had_two_names_never_runs_as_the_other() {
     fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
     bg::enqueue(fx.store.as_ref(), "prod", &queue("bob", now)).await.unwrap();
     assert_eq!(until(|| async { kv(&fx.store, "told-bob").await }).await, "hi");
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// A job runs what the record says, which is what the promote showed. A record that an older build
+/// wrote says nothing of that, so there it goes by the names in the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_runs_what_the_record_says_it_runs() {
+    let mut fx = setup(1).await;
+    let told = |says: &str| format!("fn tell(id: Text): Unit / {{Db}} {{ Db.put(\"told-\" ++ id, \"{says}\") }}\n");
+    // No route queues `tell`, so no review of a new one says that a job would run it.
+    let h = edit(&mut fx.envs, &told("v1")).await;
+    fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let f = fx.envs.cb.get_ns(&h).await.unwrap()["tell"].clone();
+    let h = edit(&mut fx.envs, &told("v2")).await;
+    fx.envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let (mut rec, etag) = fx.envs.get("prod").await.unwrap().unwrap();
+    assert_eq!(rec.jobs, Some(Default::default()));
+    let queue = |arg: &str| bg::JobEntry { f: f.clone(), arg: serde_json::json!(arg), at: 0, key: None, enqueued: 0, hole: None };
+    bg::enqueue(fx.store.as_ref(), "prod", &queue("ada")).await.unwrap();
+    assert_eq!(until(|| async { kv(&fx.store, "told-ada").await }).await, "v1");
+
+    rec.jobs = None;
+    rec.seq += 1;
+    rec.hub = None;
+    rec.sig = serde_json::Value::Null;
+    let keys = Keyring::new(fx._dir.path().join("keys"), fx.store.clone()).unwrap();
+    let signed = keys.ensure("human:morgan").await.unwrap().sign(&signed_bytes(&rec.unsigned()), NS_RECORD).unwrap();
+    rec.sig = signed.to_value();
+    let body = serde_json::to_string(&rec).unwrap();
+    assert!(fx.store.put_if_match("refs/env/prod", &body, Some(&etag)).await.unwrap().is_some());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(post(&fx.servers[0], "/signup/bob").await.0, 201);
+    bg::enqueue(fx.store.as_ref(), "prod", &queue("cy")).await.unwrap();
+    assert_eq!(until(|| async { kv(&fx.store, "told-cy").await }).await, "v2");
     for s in fx.servers {
         s.stop().await;
     }

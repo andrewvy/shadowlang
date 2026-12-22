@@ -8,6 +8,7 @@ pub mod env;
 pub mod fly;
 pub mod gc;
 pub mod hub;
+pub mod jobs;
 pub mod keys;
 pub mod lineage;
 pub mod platform;

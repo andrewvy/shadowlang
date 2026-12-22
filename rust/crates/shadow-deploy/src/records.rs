@@ -17,6 +17,9 @@ pub const NS_RECORD: &str = "shadowlang-env";
 pub type Entries = IndexMap<String, String>;
 /// Entry points that differ between two versions, with what they ran in the earlier one.
 pub type EntryChanges = IndexMap<String, Option<String>>;
+/// What jobs run that an earlier version queued, by the function each was queued with, where that
+/// is another one. None: the version served has no function of that name.
+pub type Jobs = IndexMap<String, Option<String>>;
 /// Route key to its settings (`{"POST /import": {"body": 8388608}}`).
 pub type RouteSettingsMap = IndexMap<String, shadow_runtime::router::RouteSettings>;
 
@@ -99,6 +102,10 @@ pub struct EnvRecord {
     /// records hash as they did before this was kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rolled_back: Vec<String>,
+    /// What waiting jobs run: one whose function is not here runs that, as it was queued. None:
+    /// what wrote the record didn't look, so a server goes by the names in the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Jobs>,
     pub signer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
@@ -435,6 +442,14 @@ pub struct EffectDelta {
     pub after: Vec<String>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
+}
+
+impl EffectDelta {
+    pub fn between(route: &str, before: Vec<String>, after: Vec<String>) -> EffectDelta {
+        let added = after.iter().filter(|e| !before.contains(e)).cloned().collect();
+        let removed = before.iter().filter(|e| !after.contains(e)).cloned().collect();
+        EffectDelta { route: route.into(), before, after, added, removed }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]

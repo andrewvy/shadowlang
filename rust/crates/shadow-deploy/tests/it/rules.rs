@@ -8,12 +8,12 @@ use shadow_deploy::review::format_evidence;
 use shadow_deploy::trust::{EnvRule, Trust, TrustPolicy};
 use shadow_lang::uses::Uses;
 
-fn widening(writes: &[&str]) -> EnvRule {
+pub fn widening(writes: &[&str]) -> EnvRule {
     EnvRule { approve: "widening".into(), writes: writes.iter().map(|t| t.to_string()).collect(), ..EnvRule::default() }
 }
 
 /// Why this rule would have a promotion of `main` approved. Empty: it would not.
-async fn reasons(live: &mut Live, rule: &EnvRule) -> Vec<String> {
+pub async fn reasons(live: &mut Live, rule: &EnvRule) -> Vec<String> {
     let trust = Trust {
         root: String::new(),
         head: String::new(),

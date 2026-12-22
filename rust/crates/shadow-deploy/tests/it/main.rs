@@ -8,6 +8,7 @@ mod data;
 mod entries;
 mod fly;
 mod inside;
+mod jobs;
 mod lineage;
 mod live;
 mod newer;
