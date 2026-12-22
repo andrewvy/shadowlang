@@ -18,7 +18,6 @@ LIBS=(
   "css:"
   "ui:css"
   "form:ui"
-  "token:db"
   "highlight:css"
   "markdown:css"
   "assets:"
@@ -33,6 +32,7 @@ LIBS=(
   "anthropic:ai"
   "stripe:"
   "accounts:email,passkeys,ui"
+  "token:db"
 )
 fail=0
 for entry in "${LIBS[@]}"; do
