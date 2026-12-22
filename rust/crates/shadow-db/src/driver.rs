@@ -22,7 +22,9 @@ use shadow_core::error::ShadowError;
 /// 3: [`Stmt::InsertMany`], and [`Order`] says whether the column can be NULL.
 /// 4: isolated transactions ([`Stmt::Begin`]) and parts of one ([`Stmt::Save`]), and an error
 /// says whether another transaction got in the way ([`Failed`]).
-pub const DRIVER_API: u32 = 4;
+/// 5: several statements at once ([`SqlDriver::run_all`]), [`Stmt::Expect`], [`Why`] a statement
+/// failed, and connections that only read ([`Database::reader`]).
+pub const DRIVER_API: u32 = 5;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -206,6 +208,12 @@ pub enum Stmt {
         table: String,
         cond: Expr,
     },
+    /// Fail as [`Why::Unmet`] unless a row meets `cond`: the engine asks this along with
+    /// statements that are right only as long as what it knows of the database still holds.
+    Expect {
+        table: String,
+        cond: Expr,
+    },
 }
 
 /// What a statement did: the rows it read, and how many rows it changed.
@@ -219,21 +227,39 @@ pub struct Answer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Failed {
     pub message: String,
+    pub why: Why,
+}
+
+/// What the engine can make of a failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
     /// Another transaction got in this one's way (a serialization failure or a deadlock). None of
     /// it went in, and it may if it runs again from its start.
-    pub conflict: bool,
+    Conflict,
+    /// The row a [`Stmt::Expect`] asked for was not there.
+    Unmet,
+    /// It took longer than the driver waits, or more steps than it may take, and would again.
+    Slow,
+    Other,
 }
 
 impl From<String> for Failed {
     fn from(message: String) -> Failed {
-        Failed { message, conflict: false }
+        Failed { message, why: Why::Other }
     }
 }
 
 /// One connection, held by the engine until it lets go of it (drops it). Let go of in the middle
 /// of a transaction, that is taken back. Errors are messages; the engine says what it was doing.
 pub trait SqlDriver: Send {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed>;
+    /// Run these, each after the one before, until one fails, and say what each did. Outside a
+    /// transaction they are one of their own, in which a [`Stmt::Expect`] that holds also holds
+    /// for what those before it read; a database that can't have that fails them. A database
+    /// server gets them all in one round trip.
+    fn run_all(&mut self, all: &[Stmt]) -> Result<Vec<Answer>, Failed>;
+    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
+        Ok(self.run_all(std::slice::from_ref(s))?.pop().unwrap_or_default())
+    }
     /// Read with SQL text, for tests and an operator's tools only: the engine never calls it,
     /// and no Shadowlang code can reach it.
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String>;
@@ -248,6 +274,10 @@ pub trait Database: Send + Sync {
     /// A connection of the caller's own: waits (in a coroutine, suspending only it) while all
     /// are in use.
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String>;
+    /// One to read with, where the database keeps some that don't wait for those that write.
+    fn reader(&self) -> Result<Box<dyn SqlDriver>, String> {
+        self.connect()
+    }
     /// Close every connection; connections still held close as they are let go of.
     fn close(&self) -> Result<(), String>;
 }

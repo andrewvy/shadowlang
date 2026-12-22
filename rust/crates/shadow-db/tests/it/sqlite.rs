@@ -9,7 +9,9 @@ use shadow_core::ast::Def;
 use shadow_db::columns::{TypeEnv, layout_of};
 
 use common::DRIVERS;
-use shadow_db::driver::{Cmp, DRIVER_API, DriverModule, Expr, Kind, Lock, Order, SqlDriver, SqlValue, Stmt, load_driver, open_database, safe_url, scheme_of};
+use shadow_db::driver::{
+    Cmp, DRIVER_API, Database, DriverModule, Expr, Kind, Lock, Order, SqlDriver, SqlValue, Stmt, Why, load_driver, open_database, safe_url, scheme_of,
+};
 use shadow_db::{SqlTables, read_sql_state};
 use shadow_runtime::eval::{Defs, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::CodebaseDefs;
@@ -19,7 +21,7 @@ use shadow_store::{MemoryStore, ObjectStore};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-const V1: &str = r#"
+pub const V1: &str = r#"
 type Link = { url: Text, hits: Int }
 table links: Table<Text, Link>
 
@@ -40,7 +42,7 @@ fn count(): Int / {Db} {
 }
 "#;
 
-const V2: &str = r#"
+pub const V2: &str = r#"
 type Link = { url: Text, hits: Int, title: Text }
 fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }
 fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
@@ -110,9 +112,13 @@ impl Fx {
     pub fn engine(&self) -> &'static str {
         self.tables.engine()
     }
+    /// The same database, as another server opens it.
+    pub fn open(&self) -> Box<dyn Database> {
+        open_database(&self.url, &DRIVERS, None, None).unwrap()
+    }
     /// A second connection to the same database, to look at what the engine wrote.
     pub fn peek(&self) -> Box<dyn SqlDriver> {
-        open_database(&self.url, &DRIVERS, None, None).unwrap().connect().unwrap()
+        self.open().connect().unwrap()
     }
 }
 
@@ -445,7 +451,7 @@ async fn a_postgres_transaction_that_failed_does_not_commit() {
     c.run(&Stmt::Begin { lock: Lock::Setup, isolated: true }).unwrap();
     c.run(&gone).unwrap_err();
     let e = c.run(&Stmt::Commit).unwrap_err();
-    assert!(e.message.contains("none of it was written") && !e.conflict, "{e:?}");
+    assert!(e.message.contains("none of it was written") && e.why == Why::Other, "{e:?}");
     assert_eq!(c.inspect("SELECT 1 AS n").unwrap().len(), 1);
 }
 

@@ -153,6 +153,11 @@ pub fn render(d: &Dialect, s: &Stmt) -> Vec<Sql> {
             let wher = w.expr(cond);
             format!("DELETE FROM {} WHERE {wher}", quote(table))
         }
+        // The driver fails if this finds no row.
+        Stmt::Expect { table, cond } => {
+            let wher = w.expr(cond);
+            format!("SELECT 1 FROM {} WHERE {wher}", quote(table))
+        }
     };
     vec![(text, w.params)]
 }

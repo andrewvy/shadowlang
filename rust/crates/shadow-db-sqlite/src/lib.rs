@@ -5,12 +5,16 @@
 //! URLs: sqlite:<file>, sqlite::memory:, or a path ending in .db / .sqlite.
 //! Uses its own SQLite build (rusqlite, bundled), the same on every platform.
 
-use rusqlite::types::{Value as Sv, ValueRef};
+use rusqlite::config::DbConfig;
+use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, params_from_iter};
-use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Failed, Kind, SqlDriver, SqlRow, SqlValue, Stmt};
-use std::sync::Arc;
+use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Failed, Kind, Lock, SqlDriver, SqlRow, SqlValue, Stmt, Why};
+use shadow_runtime::co::co_await;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 
 pub static DIALECT: Dialect = Dialect {
     name: "sqlite",
@@ -29,30 +33,46 @@ pub static DIALECT: Dialect = Dialect {
     param: |_| "?".into(),
     // STRICT: a column holds only its declared type.
     table_suffix: " STRICT",
-    // One connection per process, and IMMEDIATE takes the file's write lock at BEGIN, so two
-    // processes queue up too: every transaction runs alone.
-    begin: |_, _| &["BEGIN IMMEDIATE"],
+    // One connection per process writes, and IMMEDIATE takes the file's write lock at BEGIN, so
+    // two processes queue up too: every transaction that writes runs alone. One that only reads
+    // sees all as of its first statement, and waits for nobody.
+    begin: |lock, isolated| match (lock, isolated) {
+        (Lock::Shared, false) => &["BEGIN"],
+        _ => &["BEGIN IMMEDIATE"],
+    },
     // BINARY, the default, compares UTF-8 bytes: code point order.
     text_order: "",
     find_text: "instr",
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 4, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 5, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
 }
 
-fn to_sql(v: &SqlValue) -> Sv {
-    match v {
-        SqlValue::Null => Sv::Null,
-        SqlValue::Int(n) => Sv::Integer(*n),
-        SqlValue::Real(f) => Sv::Real(*f),
-        SqlValue::Text(s) => Sv::Text(s.clone()),
-        SqlValue::Bool(b) => Sv::Integer(*b as i64),
-        SqlValue::Bytes(b) => Sv::Blob(b.clone()),
+impl Sqlite {
+    fn open(file: &str) -> rusqlite::Result<Sqlite> {
+        let db = if file == ":memory:" { Connection::open_in_memory() } else { Connection::open(file) }?;
+        db.execute_batch("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL")?;
+        // A quoted name is never a text: a column this connection doesn't know yet, because another
+        // has changed the table since, makes it look again.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
+        db.set_prepared_statement_cache_capacity(500);
+        Ok(Sqlite { db })
     }
+}
+
+fn to_sql(v: &SqlValue) -> ToSqlOutput<'_> {
+    ToSqlOutput::Borrowed(match v {
+        SqlValue::Null => ValueRef::Null,
+        SqlValue::Int(n) => ValueRef::Integer(*n),
+        SqlValue::Real(f) => ValueRef::Real(*f),
+        SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
+        SqlValue::Bool(b) => ValueRef::Integer(*b as i64),
+        SqlValue::Bytes(b) => ValueRef::Blob(b),
+    })
 }
 
 fn from_sql(v: ValueRef<'_>) -> SqlValue {
@@ -65,18 +85,17 @@ fn from_sql(v: ValueRef<'_>) -> SqlValue {
     }
 }
 
-fn is_ddl(sql: &str) -> bool {
-    let w = sql.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
-    matches!(w.as_str(), "CREATE" | "DROP" | "ALTER")
-}
-
 impl Sqlite {
     fn all(&mut self, sql: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, String> {
         let mut st = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
-        let names: Vec<String> = st.column_names().into_iter().map(str::to_string).collect();
         let mut rows = st.query(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())?;
+        let mut names: Vec<String> = vec![];
         let mut out = vec![];
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+            if names.is_empty() {
+                // Not before the first row: a table changed since is only noticed on the way to it.
+                names = r.as_ref().column_names().into_iter().map(str::to_string).collect();
+            }
             let mut row = SqlRow::new();
             for (i, n) in names.iter().enumerate() {
                 row.insert(n.clone(), from_sql(r.get_ref(i).map_err(|e| e.to_string())?));
@@ -86,41 +105,64 @@ impl Sqlite {
         Ok(out)
     }
 
-    fn run(&mut self, s: &Stmt) -> Result<Answer, String> {
+    /// Run one statement that gives no rows: how many it changed.
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, String> {
+        let mut st = self.db.prepare_cached(sql).map_err(|e| e.to_string())?;
+        st.execute(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())
+    }
+
+    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
         let mut out = Answer::default();
         for (sql, params) in shadow_db::sql::render(&DIALECT, s) {
             match s {
                 Stmt::Select { .. } | Stmt::Count { .. } => out.rows = self.all(&sql, &params)?,
-                Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } => {
-                    let mut st = self.db.prepare_cached(&sql).map_err(|e| e.to_string())?;
-                    out.changed += st.execute(params_from_iter(params.iter().map(to_sql))).map_err(|e| e.to_string())?;
+                Stmt::Expect { table, .. } if self.all(&sql, &params)?.is_empty() => {
+                    return Err(Failed { message: format!("{table} holds no such row"), why: Why::Unmet });
+                }
+                Stmt::Expect { .. } => {}
+                Stmt::Insert { .. } | Stmt::InsertMany { .. } | Stmt::Delete { .. } => out.changed += self.execute(&sql, &params)?,
+                Stmt::Create { .. } | Stmt::Drop { .. } | Stmt::Rename { .. } => {
+                    self.db.execute_batch(&sql).map_err(|e| e.to_string())?;
+                    // Statements prepared before may describe the old table.
+                    self.db.flush_prepared_statement_cache();
                 }
                 _ => {
-                    self.db.execute_batch(&sql).map_err(|e| e.to_string())?;
-                    // A table was made, dropped or renamed: statements prepared before may describe the old one.
-                    if is_ddl(&sql) {
-                        self.db.flush_prepared_statement_cache();
-                    }
+                    self.execute(&sql, &params)?;
                 }
             }
         }
         Ok(out)
     }
+
+    fn run_all(&mut self, all: &[Stmt]) -> Result<Vec<Answer>, Failed> {
+        let whole = all.len() > 1 && self.db.is_autocommit() && !matches!(all[0], Stmt::Begin { .. });
+        if whole {
+            // What it reads is all of one moment, and it doesn't wait for one that writes.
+            self.execute("BEGIN", &[])?;
+        }
+        let out: Result<Vec<Answer>, Failed> = all.iter().map(|s| self.run(s)).collect();
+        if whole && out.is_ok() {
+            self.execute("COMMIT", &[])?;
+        } else if whole {
+            let _ = self.execute("ROLLBACK", &[]);
+        }
+        out
+    }
 }
 
-/// The one connection, lent to one caller at a time.
-struct Lent(tokio::sync::OwnedMutexGuard<Sqlite>);
+/// A connection lent to one caller at a time.
+struct Lent<C: DerefMut<Target = Sqlite>>(C);
 
-impl SqlDriver for Lent {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
-        Ok(self.0.run(s)?)
+impl<C: DerefMut<Target = Sqlite> + Send> SqlDriver for Lent<C> {
+    fn run_all(&mut self, all: &[Stmt]) -> Result<Vec<Answer>, Failed> {
+        self.0.run_all(all)
     }
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
         self.0.all(sql, &[])
     }
 }
 
-impl Drop for Lent {
+impl<C: DerefMut<Target = Sqlite>> Drop for Lent<C> {
     fn drop(&mut self) {
         if !self.0.db.is_autocommit() {
             let _ = self.0.db.execute_batch("ROLLBACK");
@@ -128,9 +170,74 @@ impl Drop for Lent {
     }
 }
 
+/// Connections that only read, opened as they are needed, one for each core at most: they wait
+/// neither for each other nor for the one that writes, and see what it has committed.
+struct Readers {
+    file: String,
+    idle: Mutex<Vec<Sqlite>>,
+    turns: Arc<Semaphore>,
+}
+
+impl Readers {
+    fn new(file: &str) -> Readers {
+        let most = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Readers { file: file.into(), idle: Mutex::default(), turns: Arc::new(Semaphore::new(most)) }
+    }
+
+    fn lend(self: Arc<Self>) -> Result<Reader, String> {
+        let turn = match self.turns.clone().try_acquire_owned() {
+            Ok(t) => t,
+            Err(_) => co_await(self.turns.clone().acquire_owned()).map_err(|e| e.to_string())?,
+        };
+        let idle = self.idle.lock().unwrap().pop();
+        let c = match idle {
+            Some(c) => c,
+            None => Sqlite::open(&self.file)
+                .and_then(|c| c.db.execute_batch("PRAGMA query_only = ON").map(|_| c))
+                .map_err(|e| format!("could not open sqlite:{}: {e}", self.file))?,
+        };
+        Ok(Reader { c: Some(c), of: self, _turn: turn })
+    }
+}
+
+struct Reader {
+    /// There until it is given back.
+    c: Option<Sqlite>,
+    of: Arc<Readers>,
+    _turn: OwnedSemaphorePermit,
+}
+
+impl Deref for Reader {
+    type Target = Sqlite;
+    fn deref(&self) -> &Sqlite {
+        self.c.as_ref().expect("a reader holds its connection")
+    }
+}
+
+impl DerefMut for Reader {
+    fn deref_mut(&mut self) -> &mut Sqlite {
+        self.c.as_mut().expect("a reader holds its connection")
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.of.idle.lock().unwrap().extend(self.c.take());
+    }
+}
+
 struct File {
-    conn: Arc<tokio::sync::Mutex<Sqlite>>,
+    /// None for a database in memory, which other connections can't see, or without WAL.
+    readers: Option<Arc<Readers>>,
+    writer: Arc<Turns<Sqlite>>,
     where_: String,
+}
+
+impl File {
+    fn writer(&self) -> OwnedMutexGuard<Sqlite> {
+        let w = self.writer.clone();
+        w.clone().try_lock_owned().unwrap_or_else(|_| co_await(w.lock_owned()))
+    }
 }
 
 impl Database for File {
@@ -141,30 +248,33 @@ impl Database for File {
         &self.where_
     }
     fn connect(&self) -> Result<Box<dyn SqlDriver>, String> {
-        let m = self.conn.clone();
-        Ok(Box::new(Lent(shadow_runtime::co::co_await(async move { m.lock_owned().await }))))
+        Ok(Box::new(Lent(self.writer())))
+    }
+    fn reader(&self) -> Result<Box<dyn SqlDriver>, String> {
+        match &self.readers {
+            Some(r) => Ok(Box::new(Lent(r.clone().lend()?))),
+            None => self.connect(),
+        }
     }
     fn close(&self) -> Result<(), String> {
-        let m = self.conn.clone();
-        shadow_runtime::co::co_await(async move { m.lock_owned().await }).db.flush_prepared_statement_cache();
+        if let Some(r) = &self.readers {
+            r.idle.lock().unwrap().clear();
+        }
+        self.writer().db.flush_prepared_statement_cache();
         Ok(())
     }
 }
 
 fn open(url: &str) -> Result<Box<dyn Database>, String> {
     let file = if url.len() > 7 && url[..7].eq_ignore_ascii_case("sqlite:") { &url[7..] } else { url };
-    let db =
-        if file == ":memory:" { Connection::open_in_memory() } else { Connection::open(file) }.map_err(|e| format!("could not open sqlite:{file}: {e}"))?;
-    let setup = || -> rusqlite::Result<()> {
-        // WAL: other readers (backups, the sqlite3 shell) never block the server, nor it them.
-        if file != ":memory:" {
-            db.pragma_update(None, "journal_mode", "WAL")?;
-        }
-        db.execute_batch("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL")?;
-        db.set_prepared_statement_cache_capacity(500);
-        Ok(())
-    };
-    setup().map_err(|e| format!("could not set up sqlite:{file}: {e}"))?;
+    let c = Sqlite::open(file).map_err(|e| format!("could not open sqlite:{file}: {e}"))?;
+    // Its whole path. A database in memory, or a nameless one, has none.
+    let path = c.db.path().filter(|p| !p.is_empty()).map(str::to_string);
+    // WAL: those that read (this server's, a backup, the sqlite3 shell) never block the one that
+    // writes, nor it them. Some file systems can't have it.
+    let mode: rusqlite::Result<String> = c.db.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0));
+    let wal = mode.map_err(|e| format!("could not set up sqlite:{file}: {e}"))? == "wal";
+    let readers = path.filter(|_| wal).map(|p| Arc::new(Readers::new(&p)));
     let where_ = if file == ":memory:" { "sqlite in memory".to_string() } else { format!("sqlite:{file}") };
-    Ok(Box::new(File { conn: Arc::new(tokio::sync::Mutex::new(Sqlite { db })), where_ }))
+    Ok(Box::new(File { readers, writer: Arc::new(Turns::new(c)), where_ }))
 }

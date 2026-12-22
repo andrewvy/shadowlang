@@ -6,6 +6,7 @@ mod atomic;
 mod atomic_jobs;
 #[path = "../common/mod.rs"]
 mod common;
+mod connections;
 mod kept;
 mod moves;
 mod query;

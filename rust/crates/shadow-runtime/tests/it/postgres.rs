@@ -29,7 +29,7 @@ origin db = "tcp://{addr}"
 
 fn settings(user: Text): pg.Settings {{ pg.Settings {{ user, password: "", database: user, tls: Prefer }} }}
 
-fn roundTrip(): Result<List<List<Option<Text>>>, Text> / {{Net, Random}} {{
+fn roundTrip(): Result<List<List<pg.V>>, Text> / {{Net, Random}} {{
   let c = pg.connect(db, settings("trusty"))?;
   let a = pg.query(c, "create temporary table t (id int primary key, name text, note text)", [])?;
   let b = pg.query(a.conn, "insert into t values ($1, $2, $3), ($4, $5, $6)", [Some("1"), Some("ada"), None, Some("2"), Some("grace é😀"), Some("it's; drop table t")])?;
@@ -64,7 +64,10 @@ fn scram(): Result<Text, Text> / {{Net, Random}} {{
   let c = pg.connect(db, pg.Settings {{ user: "shadow", password: "secretpw", database: "postgres", tls: Prefer }})?;
   let r = pg.query(c, "select current_user", [])?;
   pg.close(r.conn);
-  Ok(Option.withDefault(Option.andThen(List.get(r.value.rows, 0), fn(row) => Option.andThen(List.get(row, 0), fn(v) => v)), "?"))
+  match Option.andThen(List.get(r.value.rows, 0), fn(row) => List.get(row, 0)) {{
+    Some(VText(user)) => Ok(user),
+    _ => Err("no user"),
+  }}
 }}
 
 fn wrongPassword(): Result<Text, Text> / {{Net, Random}} {{
@@ -126,8 +129,8 @@ async fn the_shadowlang_driver_speaks_postgres() {
         assert_eq!(
             r["a"][0],
             json!([
-                [{"$":"ctor","c":"Some","a":["1"]}, {"$":"ctor","c":"Some","a":["ada"]}, {"$":"ctor","c":"None","a":[]}],
-                [{"$":"ctor","c":"Some","a":["2"]}, {"$":"ctor","c":"Some","a":["grace \u{e9}\u{1f600}"]}, {"$":"ctor","c":"Some","a":["it's; drop table t"]}]
+                [{"$":"ctor","c":"VInt","a":[1]}, {"$":"ctor","c":"VText","a":["ada"]}, {"$":"ctor","c":"VNull","a":[]}],
+                [{"$":"ctor","c":"VInt","a":[2]}, {"$":"ctor","c":"VText","a":["grace \u{e9}\u{1f600}"]}, {"$":"ctor","c":"VText","a":["it's; drop table t"]}]
             ]),
             "{r}"
         );
