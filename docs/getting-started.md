@@ -1722,16 +1722,16 @@ A job runs once, start to finish. Some work has to wait in the middle: send a we
 ```shadow
 signal onboarding.activated: Bool
 
-origin Mail = "https://mail.example"
+origin MailApi = "https://mail.example"
 
 type Mail = { to: Text, text: Text }
 
-fn onboarding.mail(to: Text, text: Text): Unit / {Net<Mail>, Secrets} {
+fn onboarding.mail(to: Text, text: Text): Unit / {Net<MailApi>, Secrets} {
   let req = Request.post("/v1/messages") |> Request.withJson(Mail { to, text }) |> Request.withAuth(Auth.bearer(Secrets.get("mailKey")));
-  Http.send(Mail, req);
+  Http.send(MailApi, req);
 }
 
-fn onboarding.run(id: Text): Unit / {Net<Mail>, Secrets, Durable} {
+fn onboarding.run(id: Text): Unit / {Net<MailApi>, Secrets, Durable} {
   onboarding.mail(id, "Welcome!");
   Durable.sleep(3 * 24 * 3600 * 1000);
   match Durable.wait(onboarding.activated, 7 * 24 * 3600 * 1000) {
@@ -1740,7 +1740,7 @@ fn onboarding.run(id: Text): Unit / {Net<Mail>, Secrets, Durable} {
   }
 }
 
-fn onboarding.start(id: Text, body: Text): Response / {Net<Mail>, Secrets, Workflows} {
+fn onboarding.start(id: Text, body: Text): Response / {Net<MailApi>, Secrets, Workflows} {
   Response.created(Workflows.start(onboarding.run, id))
 }
 
