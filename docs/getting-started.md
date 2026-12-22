@@ -63,7 +63,6 @@ You can also read it from the terminal, a topic at a time: `shadow guide` lists 
     - [Built-in functions](#built-in-functions)
     - [Commands](#commands)
     - [Limits of the prototype](#limits-of-the-prototype)
-    - [Coming soon](#coming-soon)
 
 The example files live in [`examples/tutorial/`](../examples/tutorial).
 
@@ -104,7 +103,7 @@ shadow init
 initialized /home/you/my-first-shadow/.shadow (branch main, identity human:local)
 pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
 wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)
-created environment dev: serves main, grants {Db, Http, Clock, Random, Log}, no approvals needed
+created environment dev: serves main, grants {Db, Http, Clock, Random, Log, Events, Jobs, Derive}, no approvals needed
 ...
 ```
 
@@ -1141,7 +1140,7 @@ shadow promote dev
 - `Route.get/post/put/patch/delete(pattern, handler)`, and `Route.any` for every method (a route for the method itself wins over it). Patterns are those of `--route`: `:name` segments and a last `*rest`.
 - `Router.routes([...])` makes a router, `Router.nest("/notes", r)` mounts one under a prefix, and `Router.all([a, b, c])` joins a list of routers (at most one of them may have a fallback). `Router.merge(a, b)` joins two.
 - `Route.with(guard, r)`: a guard is `fn(req: Request): Result<c, HttpError>` (or `Result<c, Response>`). Its `Ok` value is the first argument of each handler under it, followed by the handler's extractors. A guard inside another takes the outer one's value first: `fn(outer: C, req: Request): Result<d, HttpError>`.
-  A guard is also how an app hands its own functions and tables to routes it didn't write. A library's handlers take a value with an effect variable, `fn auth.ask<e>(s: auth.Setup<{e}>, req: Request): Response / {e}`, its routes are a `Router<auth.Setup<{e}>>`, and the app mounts them under a guard that returns, say, an `auth.Setup<{Net<mail>, Secrets}>`. Each route then performs exactly what that type names.
+  A guard is also how an app hands its own functions and tables to routes it didn't write. A library's handlers take a value with an effect variable, `fn auth.ask<e>(s: auth.Setup<{e}>, req: Request): Response / {e}`, its routes are a `Router<auth.Setup<{e}>>`, and the app mounts them under a guard that returns, say, an `auth.Setup<{Net<Mail>, Secrets}>`. Each route then performs exactly what that type names.
 - `Router.layer(r, layer)`: a layer is `fn(req: Request, next: fn(Request) -> Response / {e}): Response / {..., e}`. It wraps every route of `r` (the fallback too, if `r` has it). The last layer added is the outermost.
 - `Router.fallback(r, handler)` answers what no route matches. Only the outermost router has one. Without one, an unmatched request gets a JSON `404` (`{"error":{"code":"not_found","message":"no route for GET /nope"}}`), or plain text if the client asks for HTML.
 - **Methods.** A path that matches with the wrong method gets `405` with an `Allow` header, before the fallback. A `GET` route also answers `HEAD` (with no body), and `OPTIONS` gets `204` with `Allow` unless a route or a CORS policy answers it.
@@ -1479,7 +1478,7 @@ Event entries older than `--events` (7 days by default) go. A browser that was a
 
 **The rest of the path.** A route's last segment can be `*name`: `GET /files/*path` matches `/files/a` and `/files/a/b/c`, and the handler's `path` parameter (always `Text`) gets the rest of the path, decoded, joined by `/`. It needs at least one segment, and a route that matches without a wildcard wins over one that needs it.
 
-**Settings.** Values that differ between deployments, such as a public URL or whether sign-ups are open, come from `Config.get(name)`, which answers an `Option<Text>`. The operator sets them when starting the server, with `shadow serve prod --config publicUrl=https://hub.example --config signups=open` or with `SHADOW_CONFIG_publicUrl=...` variables (a flag wins over a variable of the same name). They are fixed while the server runs. `Config.get` performs the `Config` effect, so the environment must grant it, and a function that reads a setting says so in its type, like one that reads the clock. Tests see no settings (`shadow run --config name=value` gives some). Names are letters, digits, `_`, `.` and `-`. Keep secrets out of them: any code the environment lets read settings can log one. `shadow init` does not grant `Config` (or `RateLimit`) to `dev`, because older Hubs refuse an environment that grants them; add them with `shadow env set dev --grant Db,Http,Clock,Random,Log,Config,RateLimit,Events`.
+**Settings.** Values that differ between deployments, such as a public URL or whether sign-ups are open, come from `Config.get(name)`, which answers an `Option<Text>`. The operator sets them when starting the server, with `shadow serve prod --config publicUrl=https://hub.example --config signups=open` or with `SHADOW_CONFIG_publicUrl=...` variables (a flag wins over a variable of the same name). They are fixed while the server runs. `Config.get` performs the `Config` effect, so the environment must grant it, and a function that reads a setting says so in its type, like one that reads the clock. Tests see no settings (`shadow run --config name=value` gives some). Names are letters, digits, `_`, `.` and `-`. Keep secrets out of them: any code the environment lets read settings can log one. `shadow init` does not grant `Config` (or `RateLimit`) to `dev`, because older Hubs refuse an environment that grants them; add them with `shadow env set dev --grant Db,Http,Clock,Random,Log,Events,Jobs,Derive,Config,RateLimit`.
 
 **Rate limits.** `RateLimit.take(key, perMinute, burst)` answers 0 and uses a token when the call may go ahead, or answers the whole seconds to wait. Each key has a token bucket that holds `burst` tokens and refills at `perMinute`; a refused take uses nothing. The server keeps the buckets in memory, apart for each environment: a restart, or another machine, starts afresh, so use it to slow down guessing and floods, not to count anything that must add up. Keys are up to 512 bytes; `perMinute` and `burst` are 1 to 1,000,000. In tests the clock stands still, so a spent bucket stays spent.
 
@@ -1506,7 +1505,7 @@ fn bump(key: Text): Int / {Objects} {
 
 **Sealed secrets.** `Seal.seal(context, secret)` encrypts a `Secret<Text>` under the server's master key (AES-256-GCM, with `context` as additional data: say what the secret is for, such as `"backups\n" ++ name`), and `Seal.open(context, sealed)` gives it back as a `Secret<Text>`, or `Err` for another context, another key or damage. The master key is 32 bytes, base64, in `SHADOW_MASTER_KEY` (`SHADOW_HUB_MASTER_KEY` is the same setting under its older name), else in the file `shadow serve --master-key-file <path>` names (made on first use). Every machine of an app needs the same key. Tests use a fixed test key. That sealed text is how to keep a secret: a `Secret` itself can't be in a table's row, nor in what a job, a workflow or a signal carries, since those are written down as they are. A secret stays a `Secret`: `Secret.pick(s, name)` picks a field out of sealed JSON and the answer is secret too, `Secret.equals(s, text)` compares in constant time, and only `declassify` (the `Declassify` grant) lets the program see one. `Secret.map(s, f)` works inside a secret with your own pure function, so it performs `Declassify` too: the function sees the value, and a mapped first letter compared with `Secret.equals` would read the secret one letter at a time.
 
-**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
+**API keys and other secrets for an environment.** An API key is set on the environment, not in code: `shadow secret keygen prod` gives `prod` a post-quantum key pair (X-Wing: X25519 + ML-KEM-768), whose private half goes only to prod's servers (`SHADOW_ENV_KEY`, or `shadow serve prod --env-key-file <path>`). `shadow secret set prod stripeKey --for https://api.stripe.com < key.txt` seals the value on your machine to that key and stores only ciphertext, so neither the store nor the Hub can read it, and the signed environment record pins which ciphertext is current. `--for` says where the key may go: one or more origins, or `signing`. In code, `Secrets.get("stripeKey")` is a `Secret<Text>` that holds only the name: `Http.read(Stripe, Request.get("/v1/balance") |> Request.withAuth(Auth.bearer(Secrets.get("stripeKey"))))` sends it as `Authorization: Bearer` (`Auth.basic`, `Auth.header` and `Auth.query` for other APIs), and the server puts the value in only if the request goes to an origin the secret is for (and never follows a redirect). `Secrets.hmac("sha256", key, bytes)` signs and `Secrets.matches(key, text)` compares in constant time, for secrets set `--for signing`; `Secrets.deriveHmac` derives a key from one without reading it, for signing schemes such as AWS Signature Version 4. The program can't map, seal or store such a secret, and reading the value takes `declassify`, so the environment must grant the irreversible `Declassify`. Servers pick up a new value within a second, without a restart, and keep the ciphertexts beside their kept copy of the record. `shadow secret ls prod` and `shadow env show prod` list names, where each may go and who set it, never values. On a strict environment a change to a secret needs an approval like a code change does, and the approval covers exactly the ciphertext it was asked for. If you didn't wait for it, `shadow env finish prod <request>` writes it once it is approved. In tests each secret is a placeholder named for it.
 
 **Keys and signatures.** `Signing.newKey()` (effect `Random`) makes a hybrid key, Ed25519 and ML-DSA-65 together, kept as a `Secret<Text>` (PEM text), which `Seal.seal` can store. `Signing.publicKey(key)` answers `ed25519+mldsa65:<base64url>.<base64url>`, `Signing.sign(key, bytes)` a signature with both parts (`<ed25519>.<mldsa65>`, base64url), and `Signing.verify(publicKey, bytes, sig)` checks it, true only if both parts check. Ed25519-only keys made before (`ed25519:<base64url>`) still sign and verify. `Signing.sshsig(key, bytes, namespace)` signs as an SSHSIG with the key's Ed25519 half, since SSH signatures have no post-quantum form yet, which `Sshsig.verify(sig, bytes, namespace, publicKeyLine)` checks (answering the key id). The key never leaves its `Secret`. What is signed is usually canonical JSON: `Json.canonical(j)` is exactly what hashes and signatures are computed over, and `Json.without(j, field)` drops one field. `Hash.of(j)` is the content hash this build writes (`sh1_...`); check a stored hash with `Hash.matches(h, j)`, which uses the version `h` names, never by comparing it with `Hash.of`.
 
@@ -1723,16 +1722,16 @@ A job runs once, start to finish. Some work has to wait in the middle: send a we
 ```shadow
 signal onboarding.activated: Bool
 
-origin mail = "https://mail.example"
+origin Mail = "https://mail.example"
 
 type Mail = { to: Text, text: Text }
 
-fn onboarding.mail(to: Text, text: Text): Unit / {Net<mail>, Secrets} {
+fn onboarding.mail(to: Text, text: Text): Unit / {Net<Mail>, Secrets} {
   let req = Request.post("/v1/messages") |> Request.withJson(Mail { to, text }) |> Request.withAuth(Auth.bearer(Secrets.get("mailKey")));
-  Http.send(mail, req);
+  Http.send(Mail, req);
 }
 
-fn onboarding.run(id: Text): Unit / {Net<mail>, Secrets, Durable} {
+fn onboarding.run(id: Text): Unit / {Net<Mail>, Secrets, Durable} {
   onboarding.mail(id, "Welcome!");
   Durable.sleep(3 * 24 * 3600 * 1000);
   match Durable.wait(onboarding.activated, 7 * 24 * 3600 * 1000) {
@@ -1741,7 +1740,7 @@ fn onboarding.run(id: Text): Unit / {Net<mail>, Secrets, Durable} {
   }
 }
 
-fn onboarding.start(id: Text, body: Text): Response / {Net<mail>, Secrets, Workflows} {
+fn onboarding.start(id: Text, body: Text): Response / {Net<Mail>, Secrets, Workflows} {
   Response.created(Workflows.start(onboarding.run, id))
 }
 
@@ -1775,12 +1774,12 @@ Shadowlang doesn't record or replay production traffic. For logs, metrics and re
 Now suppose a helper agent decides `notes.add` should post every new note to your team's chat. It saves this as `notes-chat.shd`:
 
 ```shadow
-origin chat = "https://chat.example"
+origin Chat = "https://chat.example"
 
-fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<chat>} {
+fn notes.add(id: Text, body: Text): Text / {Db, Log, Net<Chat>} {
   Db.put("note:" ++ id, body);
   Log.info("saved note " ++ id);
-  Http.send(chat, Request.post("/hooks/notes") |> Request.withBody("New note: " ++ body));
+  Http.send(Chat, Request.post("/hooks/notes") |> Request.withBody("New note: " ++ body));
   "saved " ++ id
 }
 ```
@@ -1792,10 +1791,10 @@ shadow promote prod --as agent:helper
 
 ```
 patch #183d57fdfc  #213bdc1126 -> #9a365652e8
-  + chat  #d6da29ebca
+  + Chat  #007dc1501e
   ~ notes.add  #604fe26580 -> #71b8283156
   ↻ notesRoundTrip  #0265932792 -> #40c273136d  (dependency changed)
-  ! todo notes.addTwice still uses the old version: undeclared effect `Net<chat>` in `notes.addTwice`
+  ! todo notes.addTwice still uses the old version: undeclared effect `Net<Chat>` in `notes.addTwice`
 promote prod: #e99a7e9e2d -> #9a365652e8
   ...
   effects POST /notes/:id: {Db, Log, Net<https://chat.example>}  (+Net<https://chat.example>)
@@ -2194,7 +2193,7 @@ fn welcome<e>(m: Mailer<{e}>, to: Text): Unit / {e} { m.deliver(to, "Welcome, fr
 fn logged(): Mailer<{Log}> { Mailer { from: "us", deliver: fn(to: Text, text: Text) => Log.info("${to}: ${text}") } }
 ```
 
-`welcome(logged(), "ann")` performs `Log`. Effects are always in braces, as an argument too: `Mailer<{Log}>`, `Mailer<{Net<mail>, Secrets}>`, `Mailer<{}>` for one that performs nothing. The effects have to be the same where a type is expected, not fewer: a function that takes any mailer takes a `Mailer<{e}>`.
+`welcome(logged(), "ann")` performs `Log`. Effects are always in braces, as an argument too: `Mailer<{Log}>`, `Mailer<{Net<Mail>, Secrets}>`, `Mailer<{}>` for one that performs nothing. The effects have to be the same where a type is expected, not fewer: a function that takes any mailer takes a `Mailer<{e}>`.
 
 ### Traits
 
@@ -2362,17 +2361,17 @@ fn users.welcome(to: Text): Unit / {Email} {
   Email.send(to, "Welcome", "Glad you're here.")
 }
 
-origin resend = "https://api.resend.com"
+origin Resend = "https://api.resend.com"
 
 type ResendMail = { from: Text, to: Text, subject: Text, text: Text }
 
 // One provider: Resend's API, with the key sealed to the environment.
-fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<resend>, Secrets, e} {
+fn email.viaResend<a, e>(f: fn() -> a / {Email, e}): a / {Net<Resend>, Secrets, e} {
   handle f() with Email {
     send(to, subject, text) => {
       let mail = ResendMail { from: "hello@example.com", to, subject, text };
       let req = Request.post("/emails") |> Request.withJson(mail) |> Request.withAuth(Auth.bearer(Secrets.get("resendKey")));
-      Http.send(resend, req);
+      Http.send(Resend, req);
       resume(())
     },
   }
@@ -2388,9 +2387,9 @@ Libraries like this, with an effect and providers for the usual services, are me
 A table operation performs `Db<todos>`, not just `Db`, and you can declare that in the signature. A function that talks to another service names it with an **origin**:
 
 ```shadow
-origin stripe = "https://api.stripe.com"
+origin Stripe = "https://api.stripe.com"
 
-fn balance(): Result<Response, HttpFailure> / {Http<stripe>} { Http.read(stripe, Request.get("/v1/balance")) }
+fn balance(): Result<Response, HttpFailure> / {Http<Stripe>} { Http.read(Stripe, Request.get("/v1/balance")) }
 ```
 
 `Http.read` only reaches that origin. It refuses a path like `//evil.example` or `@evil.example`. An environment can grant `Http<https://api.stripe.com>` or `Db<todos>` instead of all of `Http` or `Db`, and `Objects<uploads/>` (every key under a prefix) instead of all of `Objects`. Changing the origin's URL changes the effect of every function that uses it, so the change shows up at the next promote.
@@ -2842,7 +2841,7 @@ table todos: Table<Text, Todo> { from TodoV1 up todoFromV1 down todoToV1 }   // 
 type Pair<a, b> = { first: a, second: b }            // generic type
 fn first<a, b>(p: Pair<a, b>): a { p.first }         // generic function
 fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { ... }   // effect variable
-type Mailer<e> = { deliver: fn(Text) -> Unit / {e} }    // a type that takes effects: Mailer<{Net<mail>}>
+type Mailer<e> = { deliver: fn(Text) -> Unit / {e} }    // a type that takes effects: Mailer<{Net<Mail>}>
 fn total<k, r, e>(t: Table<k, r, {e}>): Int / {e} { Table.count(t) }   // any table: performs Db<todos> for todos
 trait Describe<a> { fn describe(x: a): Text }        // trait
 impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl everyone gets
@@ -2852,7 +2851,7 @@ impl byName: Order<Planet> { ... }                   // named impl: List.sort(xs
 impl Eq<Email> { fn eq(x: Email, y: Email): Bool { ... } }   // what == goes by, as < goes by Order
 fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
 effect Counter { fn next(): Int }                    // your own effect
-origin stripe = "https://api.stripe.com"             // a website, for Http<stripe> (Net<public>: any public address)
+origin Stripe = "https://api.stripe.com"             // a website, for Http<Stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
 std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`
@@ -2946,6 +2945,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
 | Approvals | `shadow requests`, `shadow approve <request>`, `--wait` or `--no-wait` on any command that needs one, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
+| Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; the value comes from stdin), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
@@ -2955,10 +2955,4 @@ Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it gra
 
 ### Limits of the prototype
 
-A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. The [README](../README.md) has the full list.
-
-### Coming soon
-
-These are built and tested on branches but not merged into `main` yet, so a build of `main` doesn't have the commands below. Details may still change before they land.
-
-- **Secrets.** `shadow secret keygen prod` makes the environment's key pair: the public half goes in its record, and the private half goes only to its servers (`SHADOW_ENV_KEY` or `--env-key-file`). `shadow secret set prod <name> --for <origin>` (or `--for signing`) seals a value read from stdin on your own machine, so the store and the Hub only ever hold ciphertext. Code uses a secret without reading it: `Request.withAuth(Auth.bearer(Secrets.get("name")))` adds it to a request to that origin only, and `Secrets.hmac` signs with it. Sealing is post-quantum (X-Wing: X25519 with ML-KEM-768). Typed settings (`config name: T = default`) that promote and roll back like routes are planned next; until approvals cover secret changes, secrets work only on relaxed environments.
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels follow data, not what can be concluded from it: whether a secret equals some text is Public. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.

@@ -134,7 +134,7 @@ Then follow the **[getting-started guide](docs/getting-started.md)**. It goes fr
 
 ## Status
 
-Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. Some of what the guide teaches is designed but not built yet, such as the HTTP library's extractors and examples in docs that run as tests. There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
+Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. What it can't do yet is listed at the end of the guide, under [Limits of the prototype](docs/getting-started.md#limits-of-the-prototype). There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
 
 ## Contributing
 
