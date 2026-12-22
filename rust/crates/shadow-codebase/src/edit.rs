@@ -950,7 +950,14 @@ impl Codebase {
         if !source.is_empty() || !req.libs.is_empty() || deriving {
             let (decls, imports) = parse_program_imports(source)?;
             for d in &decls {
-                self.guard(base, d.name(), "edit", Some(d.pos()))?;
+                self.guard(base, d.name(), "edit", Some(d.pos())).map_err(|e| match d {
+                    // It is this codebase's own, but goes by the trait's name as it is written.
+                    Decl::Impl { named: false, trait_, .. } if let Some((lib, short)) = trait_.rsplit_once('.') => {
+                        let help = Help::msg(format!("import the trait, and the impl is yours: `use {lib}.{{{short}}}`, then `impl {short}<...>`"));
+                        Box::new(ShadowError { help: vec![help], ..*e })
+                    }
+                    _ => e,
+                })?;
             }
             check_imports(self, &ns, &decls, &imports)?;
             let lookups = Lookups::default();
