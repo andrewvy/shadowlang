@@ -3,9 +3,6 @@
 // statement made of data. This file says it in Postgres's SQL. Every value becomes a bound
 // parameter; names are quoted. Nothing here runs a statement the engine didn't describe.
 
-// A value as the engine and the driver pass it.
-pub type pg.V = VNull | VInt(Int) | VText(Text) | VBool(Bool) | VBytes(Bytes)
-
 // How a column keeps its values.
 pub type pg.Kind = KInt | KText | KBool | KBytes | KJson
 
@@ -34,7 +31,7 @@ pub type pg.Insert = { columns: List<Text>, conflict: pg.Conflict, key: List<Tex
 // One column of the rows to insert, a value for each row.
 pub type pg.ColumnValues = { kind: pg.Kind, name: Text, values: List<pg.V> }
 
-pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave | SUndo | SKeep | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr)
+pub type pg.Stmt = SBegin(pg.Lock, Bool) | SCommit | SRollback | SSave | SUndo | SKeep | SCreate(pg.Create) | SDrop(Text, Bool) | SRename(Text, Text) | SSelect(pg.Select) | SCount(Text, pg.Expr) | SInsert(pg.Insert) | SInsertMany(Text, List<pg.ColumnValues>) | SDelete(Text, pg.Expr) | SExpect(Text, pg.Expr)
 
 // One statement as Postgres runs it.
 pub type pg.Sql = { params: List<Option<Text>>, text: Text }
@@ -48,9 +45,10 @@ pub fn pg.lockKey(): Text { "7262876306452" }
 // The statements that start a transaction. Requests lock the engine's list of tables among
 // themselves, and a migration alone: LOCK, unlike a SELECT, sets no snapshot, so a request that
 // waited for a migration sees the tables as it left them. pg_dump's lock on the list conflicts
-// with neither.
+// with neither. In a transaction that isn't isolated, each statement sees what is there by then,
+// whatever the database's own default is.
 pub fn pg.begin(lock: pg.Lock, isolated: Bool): List<Text> {
-  let begin = if isolated { "BEGIN ISOLATION LEVEL SERIALIZABLE" } else { "BEGIN" };
+  let begin = "BEGIN ISOLATION LEVEL " ++ (if isolated { "SERIALIZABLE" } else { "READ COMMITTED" });
   let alone = "SELECT pg_advisory_xact_lock(" ++ pg.lockKey() ++ ")";
   match lock {
     LockShared => [begin, "LOCK TABLE \"_shadow_tables\" IN ROW SHARE MODE"],
@@ -293,47 +291,15 @@ pub fn pg.render(s: pg.Stmt): List<pg.Sql> {
       let w = pg.expr(cond, []);
       [pg.Sql { params: w.params, text: "DELETE FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
     },
+    // Without such a row this divides by zero, an error, and the server skips what comes after.
+    SExpect(t, cond) => {
+      let w = pg.expr(cond, []);
+      [pg.Sql { params: w.params, text: "SELECT 1 / COUNT(*) FROM " ++ pg.quote(t) ++ " WHERE " ++ w.text }]
+    },
   }
 }
 
 // ---------- reading answers ----------
-
-pub fn pg.nibble(c: Int): Int {
-  if c >= 97 { c - 87 } else { if c >= 65 { c - 55 } else { c - 48 } }
-}
-
-// bytea in Postgres's hex output: `\x` and two hex digits a byte.
-pub fn pg.unhex(t: Text): Bytes {
-  let b = Bytes.fromText(t);
-  let n = (Bytes.size(b) - 2) / 2;
-  let digits = List.map(List.range(0, n), fn(i) => {
-    let hi = Option.withDefault(Bytes.get(b, 2 + 2 * i), 48);
-    let lo = Option.withDefault(Bytes.get(b, 3 + 2 * i), 48);
-    pg.nibble(hi) * 16 + pg.nibble(lo)
-  });
-  Option.withDefault(Bytes.fromList(digits), pg.empty())
-}
-
-// A value the server sent as text, read by its column's type.
-pub fn pg.cell(oid: Int, v: Option<Text>): pg.V {
-  match v {
-    None => VNull,
-    Some(t) => {
-      if oid == 16 {
-        VBool(t == "t")
-      } else {
-        if oid == 20 || oid == 21 || oid == 23 {
-          match Text.toInt(t) {
-            Some(n) => VInt(n),
-            None => VText(t),
-          }
-        } else {
-          if oid == 17 { VBytes(pg.unhex(t)) } else { VText(t) }
-        }
-      }
-    },
-  }
-}
 
 // How many rows a command changed, from its tag ("INSERT 0 3", "UPDATE 2", "DELETE 1").
 pub fn pg.changed(tag: Text): Int {
@@ -347,31 +313,46 @@ pub fn pg.changed(tag: Text): Int {
 }
 
 pub fn pg.answer(r: pg.Rows): pg.Answer {
-  let oids = List.map(r.columns, fn(c) => c.oid);
-  let n = List.length(oids);
-  pg.Answer {
-    changed: pg.changed(r.tag),
-    columns: List.map(r.columns, fn(c) => c.name),
-    rows: List.map(r.rows, fn(row) => List.map(List.range(0, n), fn(i) => pg.cell(Option.withDefault(List.get(oids, i), 25), Option.andThen(List.get(row, i), fn(x) => x)))),
-  }
+  pg.Answer { changed: pg.changed(r.tag), columns: List.map(r.columns, fn(c) => c.name), rows: r.rows }
 }
 
 // ---------- running ----------
 
-// Run one of the engine's statements, in one round trip.
-pub fn pg.run(c: pg.Conn, s: pg.Stmt): Result<pg.Got<pg.Answer>, Text> / {Net} {
-  let r = pg.ask(c, List.map(pg.render(s), fn(q) => pg.statement(q.text, q.params)))?;
+// Does a statement's answer have rows to read?
+pub fn pg.reads(s: pg.Stmt): Bool {
   match s {
-    // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
-    SCommit => if r.value.tag == "COMMIT" { pg.answered(r) } else { Err("the transaction had failed, so none of it was written") },
-    _ => pg.answered(r),
+    SSelect(_) => true,
+    SCount(_, _) => true,
+    _ => false,
   }
 }
 
-pub fn pg.answered(r: pg.Got<pg.Rows>): Result<pg.Got<pg.Answer>, Text> { Ok(pg.Got { conn: r.conn, value: pg.answer(r.value) }) }
+pub type pg.Answers = { at: Int, out: List<pg.Answer> }
+
+// Run statements of the engine's at once, each after the one before, until one fails. Outside a
+// transaction they are one of their own.
+pub fn pg.run(c: pg.Conn, all: List<pg.Stmt>): Result<pg.Got<List<pg.Answer>>, Text> / {Net} {
+  let sent = List.map(all, fn(s) => {
+    let sql = pg.render(s);
+    let reads = pg.reads(s);
+    pg.Sent { bytes: Bytes.join(List.map(sql, fn(q) => pg.statement(q.text, q.params, reads))), count: List.length(sql), reads: reads }
+  });
+  let r = pg.ask(c, sent)?;
+  if List.contains(all, SCommit) && !List.contains(List.map(r.value, fn(x) => x.tag), "COMMIT") {
+    // The server answers the COMMIT of a transaction that had failed with ROLLBACK, not an error.
+    Err("the transaction had failed, so none of it was written")
+  } else {
+    // Of a statement that took several in SQL, the last one's answer.
+    let answers = List.fold(sent, pg.Answers { at: 0, out: [] }, fn(a, s) => {
+      let at = a.at + s.count;
+      pg.Answers { at: at, out: List.append(a.out, pg.answer(pg.nth(r.value, at - 1))) }
+    });
+    Ok(pg.Got { conn: r.conn, value: answers.out })
+  }
+}
 
 // Read with SQL text: for tests and an operator's tools, never reachable from app code.
-pub fn pg.inspect(c: pg.Conn, sql: Text): Result<pg.Got<pg.Answer>, Text> / {Net} {
+pub fn pg.inspect(c: pg.Conn, sql: Text): Result<pg.Got<List<pg.Answer>>, Text> / {Net} {
   let r = pg.query(c, sql, [])?;
-  pg.answered(r)
+  Ok(pg.Got { conn: r.conn, value: [pg.answer(r.value)] })
 }

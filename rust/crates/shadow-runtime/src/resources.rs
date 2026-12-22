@@ -135,11 +135,12 @@ impl Pool {
 
     /// Run driver code `f(args)` in a runtime of the pool's own: its fuel, its handler, its grants.
     pub fn run(&self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        let rt = Runtime::new(
-            self.defs.clone(),
-            RuntimeOptions { handler: self.handler.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(self.spec.fuel) },
-        )
-        .keeping_time();
+        self.run_with(self.spec.fuel, f, args)
+    }
+
+    fn run_with(&self, fuel: i64, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+        let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: self.handler.clone(), granted: Some(self.spec.grants.clone()), fuel: Some(fuel) })
+            .keeping_time();
         rt.set_deadline(Some(Deadline { at: Instant::now() + Duration::from_millis(self.spec.call_ms), default: false }));
         rt.call_value(f, args)
     }
@@ -273,9 +274,13 @@ impl Lease {
     }
     /// Run driver code with the connection as its first argument, in the pool's runtime. An
     /// error marks the connection broken.
-    pub fn call(&mut self, f: &Value, mut args: Vec<Value>) -> Result<Value, Error> {
+    pub fn call(&mut self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
+        self.call_for(1, f, args)
+    }
+    /// The same to do `n` things in one call, with a call's fuel for each.
+    pub fn call_for(&mut self, n: usize, f: &Value, mut args: Vec<Value>) -> Result<Value, Error> {
         args.insert(0, self.conn().clone());
-        let r = self.pool.run(f, args);
+        let r = self.pool.run_with(self.pool.spec.fuel.saturating_mul(n as i64), f, args);
         if r.is_err() {
             self.broken = true;
         }

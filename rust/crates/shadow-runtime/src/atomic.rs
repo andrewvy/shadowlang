@@ -29,7 +29,8 @@ use tokio::sync::{Mutex as Turns, OwnedMutexGuard};
 /// The error code of a table operation (or of the commit) when another transaction got in the
 /// way of its own, which has to run again from its start.
 pub const CONFLICT: &str = "txConflict";
-/// The same, because a table it uses was only now made. This doesn't count as a try.
+/// The same, because a table it uses was only now made, or another server has changed it. This
+/// doesn't count as a try.
 pub const TABLE_MADE: &str = "tableMade";
 /// How often a transaction runs before `Table.atomic` gives up.
 pub const TRIES: u32 = 20;

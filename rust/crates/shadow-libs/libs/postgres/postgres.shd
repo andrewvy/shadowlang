@@ -13,15 +13,17 @@ pub type pg.Tls = Disable | Prefer | Require
 
 pub type pg.Settings = { user: Text, password: Text, database: Text, tls: pg.Tls }
 
-pub type pg.Conn = { socket: Socket, buf: Bytes, tls: Bool }
+// A connection. `oneMoment`: unless it says otherwise, a transaction here sees the database as of
+// one moment. (By Postgres's own default, each of its statements sees what is there by then.)
+pub type pg.Conn = { socket: Socket, buf: Bytes, tls: Bool, oneMoment: Bool }
 
 // One backend message: its type byte and its body.
 pub type pg.Msg = { tag: Int, body: Bytes }
 
 pub type pg.Column = { name: Text, oid: Int }
 
-// What a statement gave back: its columns, rows of text values (None is NULL), and its command tag.
-pub type pg.Rows = { columns: List<pg.Column>, rows: List<List<Option<Text>>>, tag: Text }
+// What a statement gave back: its columns, its rows, and its command tag.
+pub type pg.Rows = { columns: List<pg.Column>, rows: List<List<pg.V>>, tag: Text }
 
 pub type pg.Got<a> = { conn: pg.Conn, value: a }
 
@@ -57,66 +59,36 @@ pub fn pg.msg(tag: Text, body: Bytes): Bytes {
 
 pub fn pg.send(c: pg.Conn, b: Bytes): Result<Unit, Text> / {Net} { Net.send(c.socket, b) }
 
-// How far a scan of the buffer got: the whole messages before `at`, and whether `stop` chose
-// the last of them (done) or the next one is not all here yet (blocked). The newest messages are
-// in `msgs` and the ones before in `full`, 64 to a list: adding a message copies a few others,
-// however long the result is.
-pub type pg.Scan = { at: Int, full: List<List<pg.Msg>>, msgs: List<pg.Msg>, done: Bool, blocked: Bool }
-
-// Scan on from `s.at`, up to 256 messages per round, until done or blocked.
-pub fn pg.scan(buf: Bytes, s: pg.Scan, stop: fn(pg.Msg) -> Bool): pg.Scan {
-  let size = Bytes.size(buf);
-  let r = List.fold(List.range(0, 256), s, fn(s, i) => {
-    if s.done || s.blocked {
-      s
-    } else {
-      let len = Option.withDefault(Bytes.readInt(buf, s.at + 1, 4), size);
-      let end = s.at + 1 + len;
-      if end > size {
-        pg.Scan { blocked: true, ..s }
-      } else {
-        let m = pg.Msg { tag: Option.withDefault(Bytes.get(buf, s.at), 0), body: Bytes.slice(buf, s.at + 5, end) };
-        let msgs = List.append(s.msgs, m);
-        if List.length(msgs) < 64 {
-          pg.Scan { at: end, msgs: msgs, done: stop(m), ..s }
-        } else {
-          pg.Scan { at: end, full: List.append(s.full, msgs), msgs: [], done: stop(m), ..s }
-        }
-      }
-    }
-  });
-  if r.done || r.blocked { r } else { pg.scan(buf, r, stop) }
-}
-
-// The lists from `start` up to `end` as one, joined by halves so that each is copied a few times.
-pub fn pg.joined(lists: List<List<pg.Msg>>, start: Int, end: Int): List<pg.Msg> {
-  if end - start < 2 {
-    Option.withDefault(List.get(lists, start), [])
+// Receive more of a message that starts at `at` and goes to `end`, and let go of what comes before
+// it in the buffer: a long result is not copied again and again.
+pub fn pg.more(c: pg.Conn, at: Int, end: Int): Result<pg.Conn, Text> / {Net} {
+  let size = Bytes.size(c.buf);
+  let missing = end - size;
+  let got = Net.recv(c.socket, if missing > 16384 { missing } else { 16384 })?;
+  if Bytes.size(got) == 0 {
+    Err("the server closed the connection")
   } else {
-    let mid = (start + end) / 2;
-    List.concat(pg.joined(lists, start, mid), pg.joined(lists, mid, end))
+    Ok(pg.Conn { buf: if at == size { got } else { Bytes.concat(Bytes.slice(c.buf, at, size), got) }, ..c })
   }
 }
 
-// Read messages until `stop` picks one; they come back in order, ending with that one.
-pub fn pg.readUntil(c: pg.Conn, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
-  pg.readMore(c, pg.Scan { at: 0, full: [], msgs: [], done: false, blocked: false }, stop)
+// The connection with only what comes after `at` in its buffer.
+pub fn pg.after(c: pg.Conn, at: Int): pg.Conn {
+  pg.Conn { buf: if at == Bytes.size(c.buf) { pg.empty() } else { Bytes.slice(c.buf, at, Bytes.size(c.buf)) }, ..c }
 }
 
-pub fn pg.readMore(c: pg.Conn, seen: pg.Scan, stop: fn(pg.Msg) -> Bool): Result<pg.Got<List<pg.Msg>>, Text> / {Net} {
-  let s = pg.scan(c.buf, pg.Scan { blocked: false, ..seen }, stop);
-  if s.done {
-    let all = List.append(s.full, s.msgs);
-    Ok(pg.Got { conn: pg.Conn { buf: Bytes.slice(c.buf, s.at, Bytes.size(c.buf)), ..c }, value: pg.joined(all, 0, List.length(all)) })
+// Where the message that starts at `at` ends: behind the buffer's end if it isn't all here yet.
+pub fn pg.end(buf: Bytes, at: Int): Int { at + 1 + Option.withDefault(Bytes.readInt(buf, at + 1, 4), Bytes.size(buf)) }
+
+// Read messages up to one that `stop` picks: that one.
+pub fn pg.readTo(c: pg.Conn, at: Int, stop: fn(pg.Msg) -> Bool): Result<pg.Got<pg.Msg>, Text> / {Net} {
+  let end = pg.end(c.buf, at);
+  if end > Bytes.size(c.buf) {
+    let c = pg.more(c, at, end)?;
+    pg.readTo(c, 0, stop)
   } else {
-    let more = Net.recv(c.socket, 262144)?;
-    if Bytes.size(more) == 0 {
-      Err("the server closed the connection")
-    } else {
-      // Keep only the unread part, so a long result is not copied again and again.
-      let rest = Bytes.slice(c.buf, s.at, Bytes.size(c.buf));
-      pg.readMore(pg.Conn { buf: Bytes.concat(rest, more), ..c }, pg.Scan { at: 0, ..s }, stop)
-    }
+    let m = pg.Msg { tag: Option.withDefault(Bytes.get(c.buf, at), 0), body: Bytes.slice(c.buf, at + 5, end) };
+    if stop(m) { Ok(pg.Got { conn: pg.after(c, end), value: m }) } else { pg.readTo(c, end, stop) }
   }
 }
 
@@ -151,23 +123,18 @@ pub fn pg.errorText(body: Bytes): Text {
   "${pg.field(fs, 83)} ${pg.field(fs, 67)}: ${pg.field(fs, 77)}"
 }
 
-pub fn pg.firstError(msgs: List<pg.Msg>): Option<Text> {
-  List.fold(msgs, None, fn(acc, m) => match acc {
-    Some(e) => Some(e),
-    None => if m.tag == 69 { Some(pg.errorText(m.body)) } else { None },
-  })
-}
-
 // ---------- connecting ----------
 
 // Open a connection and sign in. The origin is the one the runtime made from --db.
 pub fn pg.connect(o: Origin, s: pg.Settings): Result<pg.Conn, Text> / {Net, Random} {
   let sock = Net.connect(o)?;
-  let c = pg.Conn { socket: sock, buf: pg.empty(), tls: false };
+  let c = pg.Conn { socket: sock, buf: pg.empty(), tls: false, oneMoment: false };
   let c = pg.startTls(c, s.tls)?;
   let body = Bytes.join([pg.i32(196608), pg.cstr("user"), pg.cstr(s.user), pg.cstr("database"), pg.cstr(s.database), pg.cstr("application_name"), pg.cstr("shadowlang"), pg.zero()]);
   pg.send(c, Bytes.join([pg.i32(4 + Bytes.size(body)), body]))?;
-  pg.signIn(c, s)
+  let c = pg.signIn(c, s)?;
+  let r = pg.query(c, "SHOW default_transaction_isolation", [])?;
+  Ok(pg.Conn { oneMoment: r.value.rows != [[VText("read committed")]], ..r.conn })
 }
 
 // Ask for TLS first (an SSLRequest): the server answers one byte, S to go ahead or N.
@@ -192,9 +159,9 @@ pub fn pg.startTls(c: pg.Conn, want: pg.Tls): Result<pg.Conn, Text> / {Net} {
 
 // Answer the server's sign-in requests until it is ready for queries.
 pub fn pg.signIn(c: pg.Conn, s: pg.Settings): Result<pg.Conn, Text> / {Net, Random} {
-  let got = pg.readUntil(c, fn(m) => m.tag == 90 || m.tag == 69 || (m.tag == 82 && pg.int(m.body, 0, 4) != 0))?;
+  let got = pg.readTo(c, 0, fn(m) => m.tag == 90 || m.tag == 69 || (m.tag == 82 && pg.int(m.body, 0, 4) != 0))?;
   let c = got.conn;
-  let Some(last) = List.get(got.value, List.length(got.value) - 1) else { Err("no reply from the server") };
+  let last = got.value;
   if last.tag == 69 {
     Err(pg.errorText(last.body))
   } else {
@@ -273,8 +240,8 @@ pub fn pg.scram(c: pg.Conn, password: Text): Result<pg.Conn, Text> / {Net, Rando
   let firstBare = "n=,r=${nonce}";
   let first = Bytes.fromText("n,,${firstBare}");
   pg.send(c, pg.msg("p", Bytes.join([pg.cstr("SCRAM-SHA-256"), pg.i32(Bytes.size(first)), first])))?;
-  let got = pg.readUntil(c, fn(m) => m.tag == 82 || m.tag == 69)?;
-  let Some(m) = List.get(got.value, List.length(got.value) - 1) else { Err("no reply to SCRAM") };
+  let got = pg.readTo(c, 0, fn(m) => m.tag == 82 || m.tag == 69)?;
+  let m = got.value;
   if m.tag == 69 {
     Err(pg.errorText(m.body))
   } else {
@@ -292,8 +259,8 @@ pub fn pg.scram(c: pg.Conn, password: Text): Result<pg.Conn, Text> / {Net, Rando
       let auth = Bytes.fromText("${firstBare},${serverFirst},${withoutProof}");
       let proof = pg.xor(clientKey, pg.hmac(storedKey, auth));
       pg.send(got.conn, pg.msg("p", Bytes.fromText("${withoutProof},p=${Bytes.base64(proof)}")))?;
-      let fin = pg.readUntil(got.conn, fn(m) => m.tag == 82 || m.tag == 69)?;
-      let Some(f) = List.get(fin.value, List.length(fin.value) - 1) else { Err("no reply to SCRAM") };
+      let fin = pg.readTo(got.conn, 0, fn(m) => m.tag == 82 || m.tag == 69)?;
+      let f = fin.value;
       if f.tag == 69 {
         Err(pg.errorText(f.body))
       } else {
@@ -311,69 +278,193 @@ pub fn pg.scram(c: pg.Conn, password: Text): Result<pg.Conn, Text> / {Net, Rando
 
 // ---------- queries ----------
 
-// One statement with its parameters bound (text format; None is NULL), as pg.ask sends it.
-pub fn pg.statement(sql: Text, params: List<Option<Text>>): Bytes {
-  let values = List.map(params, fn(p) => match p {
+// One statement with its parameters bound (text format; None is NULL), as pg.ask sends it. Its
+// columns come back only if it asks for them.
+pub fn pg.statement(sql: Text, params: List<Option<Text>>, columns: Bool): Bytes {
+  let text = Bytes.fromText(sql);
+  let values = Bytes.join(List.map(params, fn(p) => match p {
     None => pg.i32(-1),
-    Some(t) => Bytes.join([pg.i32(Bytes.size(Bytes.fromText(t))), Bytes.fromText(t)]),
-  });
-  let parse = pg.msg("P", Bytes.join([pg.cstr(""), pg.cstr(sql), pg.i16(0)]));
-  let bind = pg.msg("B", Bytes.join([pg.cstr(""), pg.cstr(""), pg.i16(0), pg.i16(List.length(params)), Bytes.join(values), pg.i16(0)]));
-  let describe = pg.msg("D", Bytes.join([Bytes.fromText("P"), pg.cstr("")]));
-  let execute = pg.msg("E", Bytes.join([pg.cstr(""), pg.i32(0)]));
-  Bytes.join([parse, bind, describe, execute])
+    Some(t) => {
+      let b = Bytes.fromText(t);
+      Bytes.concat(pg.i32(Bytes.size(b)), b)
+    },
+  }));
+  // Parse (a statement without a name, its text, no parameter types), then Bind (a portal without
+  // a name for that statement, no formats, the parameters, no result formats).
+  Bytes.join([
+    Bytes.fromText("P"), pg.i32(8 + Bytes.size(text)), pg.zero(), text, pg.zeros3(),
+    Bytes.fromText("B"), pg.i32(12 + Bytes.size(values)), pg.zeros4(), pg.i16(List.length(params)), values, pg.zeros2(),
+    if columns { pg.describe() } else { pg.empty() },
+    pg.execute(),
+  ])
 }
 
-// Run statements in one round trip, and read every row. When one fails, the server skips the rest.
-pub fn pg.ask(c: pg.Conn, statements: List<Bytes>): Result<pg.Got<pg.Rows>, Text> / {Net} {
-  pg.send(c, Bytes.join(List.append(statements, pg.msg("S", pg.empty()))))?;
-  let got = pg.readUntil(c, fn(m) => m.tag == 90)?;
-  match pg.firstError(got.value) {
-    Some(e) => Err(e),
-    None => Ok(pg.Got { conn: got.conn, value: pg.rows(got.value) }),
+// What is the same in every statement.
+pub fn pg.zeros2(): Bytes { pg.i16(0) }
+
+pub fn pg.zeros3(): Bytes { Bytes.concat(pg.zero(), pg.i16(0)) }
+
+pub fn pg.zeros4(): Bytes { pg.i32(0) }
+
+pub fn pg.describe(): Bytes { pg.msg("D", pg.cstr("P")) }
+
+pub fn pg.execute(): Bytes { pg.msg("E", Bytes.concat(pg.zero(), pg.i32(0))) }
+
+pub fn pg.flush(): Bytes { pg.msg("H", pg.empty()) }
+
+pub fn pg.sync(): Bytes { pg.msg("S", pg.empty()) }
+
+// Statements as they are sent: how many they are, and whether they may give rows back.
+pub type pg.Sent = { bytes: Bytes, count: Int, reads: Bool }
+
+// The most bytes to send after a statement that may give back a lot, before its answer is read.
+// A server that can't send on, because nobody reads, doesn't read on either: what is sent
+// meanwhile has to fit in the buffers of the two sockets.
+pub fn pg.ahead(): Int { 65536 }
+
+// Run statements in one round trip (or a few, for a lot), and read what each gave back. When one
+// fails, the server skips the rest.
+pub fn pg.ask(c: pg.Conn, all: List<pg.Sent>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+  pg.askOn(c, all, 0, [], -1, 0, [])
+}
+
+// The same from the one at `i` on. Those in `out` wait to be sent along: `ahead` bytes since one
+// that reads (-1: none does), after which `count` will have been run. `got` is what those before
+// `out` gave back.
+pub fn pg.askOn(c: pg.Conn, all: List<pg.Sent>, i: Int, out: List<Bytes>, ahead: Int, count: Int, got: List<pg.Rows>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+  match List.get(all, i) {
+    None => {
+      pg.send(c, Bytes.join(List.append(out, pg.sync())))?;
+      pg.reply(c, 0, 0, [], [], got, None)
+    },
+    Some(s) => {
+      let size = if ahead < 0 { ahead } else { ahead + Bytes.size(s.bytes) };
+      if size > pg.ahead() {
+        pg.send(c, Bytes.join(List.append(out, pg.flush())))?;
+        let r = pg.reply(c, 0, count, [], [], got, None)?;
+        pg.askOn(r.conn, all, i, [], -1, count, r.value)
+      } else {
+        pg.askOn(c, all, i + 1, List.append(out, s.bytes), if size < 0 && s.reads { 0 } else { size }, count + s.count, got)
+      }
+    },
   }
 }
 
 pub fn pg.query(c: pg.Conn, sql: Text, params: List<Option<Text>>): Result<pg.Got<pg.Rows>, Text> / {Net} {
-  pg.ask(c, [pg.statement(sql, params)])
+  let r = pg.ask(c, [pg.Sent { bytes: pg.statement(sql, params, true), count: 1, reads: true }])?;
+  Ok(pg.Got { conn: r.conn, value: pg.nth(r.value, 0) })
 }
 
-pub fn pg.rows(msgs: List<pg.Msg>): pg.Rows {
-  let rows = List.map(List.filter(msgs, fn(m) => m.tag == 68), fn(m) => pg.dataRow(m.body));
-  List.fold(List.filter(msgs, fn(m) => m.tag != 68), pg.Rows { columns: [], rows: rows, tag: "" }, fn(r, m) => {
-    if m.tag == 84 {
-      pg.Rows { columns: pg.columns(m.body), ..r }
-    } else {
-      if m.tag == 67 { pg.Rows { tag: pg.str(m.body, 0).text, ..r } } else { r }
+pub fn pg.nth(all: List<pg.Rows>, i: Int): pg.Rows { Option.withDefault(List.get(all, i), pg.Rows { columns: [], rows: [], tag: "" }) }
+
+// Read the reply from `at` on, until `count` statements have run, or (0) until the server is
+// ready for more: so far `all` that the statements before gave back, and of this one its columns
+// and rows.
+pub fn pg.reply(c: pg.Conn, at: Int, count: Int, columns: List<pg.Column>, rows: List<List<pg.V>>, all: List<pg.Rows>, error: Option<Text>): Result<pg.Got<List<pg.Rows>>, Text> / {Net} {
+  let end = pg.end(c.buf, at);
+  if end > Bytes.size(c.buf) {
+    match pg.more(c, at, end) {
+      Ok(c) => pg.reply(c, 0, count, columns, rows, all, error),
+      // A server that closes the connection says why first.
+      Err(e) => Err(match error {
+        Some(why) => "${e}: ${why}",
+        None => e,
+      }),
     }
-  })
-}
-
-pub type pg.Cols = { at: Int, out: List<pg.Column> }
-
-// A RowDescription: per column its name, then table, column number, type, size, modifier and format.
-pub fn pg.columns(b: Bytes): List<pg.Column> {
-  let r = List.fold(List.range(0, pg.int(b, 0, 2)), pg.Cols { at: 2, out: [] }, fn(s, i) => {
-    let name = pg.str(b, s.at);
-    pg.Cols { at: name.next + 18, out: List.append(s.out, pg.Column { name: name.text, oid: pg.int(b, name.next + 6, 4) }) }
-  });
-  r.out
-}
-
-pub type pg.Cells = { at: Int, out: List<Option<Text>> }
-
-// A DataRow: per value its length (-1 for NULL), then its bytes.
-pub fn pg.dataRow(b: Bytes): List<Option<Text>> {
-  let r = List.fold(List.range(0, pg.int(b, 0, 2)), pg.Cells { at: 2, out: [] }, fn(s, i) => {
-    let len = pg.int(b, s.at, 4);
-    if len < 0 {
-      pg.Cells { at: s.at + 4, out: List.append(s.out, None) }
-    } else {
-      pg.Cells { at: s.at + 4 + len, out: List.append(s.out, Bytes.toText(Bytes.slice(b, s.at + 4, s.at + 4 + len))) }
+  } else {
+    match Option.withDefault(Bytes.get(c.buf, at), 0) {
+      // A row.
+      68 => pg.reply(c, end, count, columns, List.append(rows, pg.row(c.buf, at + 7, columns, [])), all, error),
+      // The columns of the rows to come.
+      84 => pg.reply(c, end, count, pg.columns(c.buf, at + 7, pg.int(c.buf, at + 5, 2), []), rows, all, error),
+      // The statement is done: its command tag.
+      67 => {
+        let all = List.append(all, pg.Rows { columns: columns, rows: rows, tag: pg.str(c.buf, at + 5).text });
+        if List.length(all) == count { Ok(pg.Got { conn: pg.after(c, end), value: all }) } else { pg.reply(c, end, count, [], [], all, error) }
+      },
+      69 => {
+        // The server skips everything up to a Sync.
+        let synced = if count > 0 { pg.send(c, pg.sync()) } else { Ok(()) };
+        synced?;
+        pg.reply(c, end, 0, columns, rows, all, Some(Option.withDefault(error, pg.errorText(Bytes.slice(c.buf, at + 5, end)))))
+      },
+      90 => match error {
+        Some(e) => Err(e),
+        None => Ok(pg.Got { conn: pg.after(c, end), value: all }),
+      },
+      _ => pg.reply(c, end, count, columns, rows, all, error),
     }
-  });
-  r.out
+  }
 }
+
+// A RowDescription's columns, `n` more from `at` on: each its name, then table, column number,
+// type, size, modifier and format.
+pub fn pg.columns(b: Bytes, at: Int, n: Int, out: List<pg.Column>): List<pg.Column> {
+  if n == 0 {
+    out
+  } else {
+    let name = pg.str(b, at);
+    pg.columns(b, name.next + 18, n - 1, List.append(out, pg.Column { name: name.text, oid: pg.int(b, name.next + 6, 4) }))
+  }
+}
+
+// A DataRow's values from `at` on, after those in `out`: each its length (-1 for NULL), then its bytes.
+pub fn pg.row(b: Bytes, at: Int, columns: List<pg.Column>, out: List<pg.V>): List<pg.V> {
+  match List.get(columns, List.length(out)) {
+    None => out,
+    Some(c) => {
+      let len = pg.int(b, at, 4);
+      if len < 0 {
+        pg.row(b, at + 4, columns, List.append(out, VNull))
+      } else {
+        let t = Option.withDefault(Bytes.toText(Bytes.slice(b, at + 4, at + 4 + len)), "");
+        pg.row(b, at + 4 + len, columns, List.append(out, pg.value(c.oid, t)))
+      }
+    },
+  }
+}
+
+// ---------- values ----------
+
+// A value as the driver gives it: by its column's type, or as the text the server sent.
+pub type pg.V = VNull | VInt(Int) | VText(Text) | VBool(Bool) | VBytes(Bytes)
+
+pub fn pg.value(oid: Int, t: Text): pg.V {
+  match oid {
+    25 => VText(t),
+    20 => pg.whole(t),
+    21 => pg.whole(t),
+    23 => pg.whole(t),
+    16 => VBool(t == "t"),
+    17 => VBytes(pg.unhex(t)),
+    _ => VText(t),
+  }
+}
+
+pub fn pg.whole(t: Text): pg.V {
+  match Text.toInt(t) {
+    Some(n) => VInt(n),
+    None => VText(t),
+  }
+}
+
+pub fn pg.nibble(c: Int): Int {
+  if c >= 97 { c - 87 } else { if c >= 65 { c - 55 } else { c - 48 } }
+}
+
+// bytea in Postgres's hex output: `\x` and two hex digits a byte.
+pub fn pg.unhex(t: Text): Bytes {
+  let b = Bytes.fromText(t);
+  let n = (Bytes.size(b) - 2) / 2;
+  let digits = List.map(List.range(0, n), fn(i) => {
+    let hi = Option.withDefault(Bytes.get(b, 2 + 2 * i), 48);
+    let lo = Option.withDefault(Bytes.get(b, 3 + 2 * i), 48);
+    pg.nibble(hi) * 16 + pg.nibble(lo)
+  });
+  Option.withDefault(Bytes.fromList(digits), pg.empty())
+}
+
+// ---------- the connection ----------
 
 // Is the connection still good? A round trip with an empty query.
 pub fn pg.ping(c: pg.Conn): Result<pg.Conn, Text> / {Net} {

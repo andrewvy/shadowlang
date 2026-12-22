@@ -17,7 +17,7 @@
 //! the server's certificate is always checked, whatever the mode says. `pool` is how many
 //! connections a server keeps at most (10 unless it says).
 
-use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt};
+use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt, Why};
 use shadow_runtime::net::NetSockets;
 use shadow_runtime::resources::{Driver, Lease, Pool, PoolSpec};
 use shadow_runtime::value::{Fields, OriginVal};
@@ -30,14 +30,14 @@ pub const VERSION: &str = "0.3.0";
 /// The driver's Shadowlang source: the wire protocol, then the SQL.
 pub const SOURCES: [&str; 2] = [include_str!("../../shadow-libs/libs/postgres/postgres.shd"), include_str!("../../shadow-libs/libs/postgres/sql.shd")];
 
-/// Fuel for one call of driver code. Reading a row costs a few hundred steps.
+/// Fuel of driver code for one statement. Reading a row costs a few hundred steps.
 pub const FUEL: i64 = 20_000_000;
 /// Longest one call of driver code may run.
 pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 4, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 5, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -349,6 +349,7 @@ pub fn stmt(s: &Stmt) -> Value {
             Value::ctor("SInsertMany", vec![Value::text(table), Value::list(columns.iter().enumerate().map(column).collect())])
         }
         Stmt::Delete { table, cond } => Value::ctor("SDelete", vec![Value::text(table), expr(cond)]),
+        Stmt::Expect { table, cond } => Value::ctor("SExpect", vec![Value::text(table), expr(cond)]),
     }
 }
 
@@ -375,11 +376,23 @@ fn result(v: Value) -> Result<Value, String> {
     }
 }
 
-/// The server's errors read `ERROR 40001: ...`: a severity (in the server's language) and a code.
-/// A serialization failure and a deadlock mean another transaction got in this one's way.
+/// The code of an error the server answered with, which reads `ERROR 40001: ...`: a severity (in
+/// the server's language) and the code. None for any other, such as that the connection is gone.
+fn code(message: &str) -> Option<&str> {
+    let (_, code) = message.split_once(": ")?.0.rsplit_once(' ')?;
+    (code.len() == 5 && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())).then_some(code)
+}
+
 fn failed(message: String) -> Failed {
-    let code = message.split(':').next().and_then(|head| head.rsplit(' ').next()).unwrap_or_default();
-    Failed { conflict: matches!(code, "40001" | "40P01"), message }
+    let why = match code(&message) {
+        // A serialization failure, and a deadlock.
+        Some("40001" | "40P01") => Why::Conflict,
+        // A division by zero: only a [`Stmt::Expect`] divides, by the number of rows it found.
+        Some("22012") => Why::Unmet,
+        None if message.contains(" timed out after ") => Why::Slow,
+        _ => Why::Other,
+    };
+    Failed { message, why }
 }
 
 /// A `pg.Answer` as the engine reads it.
@@ -446,11 +459,12 @@ struct Conn {
 }
 
 impl Conn {
-    fn call(&mut self, f: &str, arg: Value) -> Result<Answer, String> {
+    /// Call `f` with the fuel for `n` statements.
+    fn call(&mut self, n: usize, f: &str, arg: Value) -> Result<Vec<Answer>, String> {
         if self.stopped {
             return Err("the Postgres driver stopped in an earlier statement of this connection".into());
         }
-        let out = self.lease.call(&Value::fn_ref(f), vec![arg]).map_err(|e| {
+        let out = self.lease.call_for(n, &Value::fn_ref(f), vec![arg]).map_err(|e| {
             self.stopped = true;
             format!("the Postgres driver stopped: {}", e.message())
         })?;
@@ -458,25 +472,34 @@ impl Conn {
         if let Some(conn) = got.field("conn") {
             self.lease.replace(conn.clone());
         }
-        Ok(answer(got.field("value").unwrap_or(&Value::Unit)))
+        Ok(got.field("value").and_then(Value::as_list).unwrap_or_default().iter().map(answer).collect())
     }
 }
 
 impl SqlDriver for Conn {
-    fn run(&mut self, s: &Stmt) -> Result<Answer, Failed> {
+    fn run_all(&mut self, all: &[Stmt]) -> Result<Vec<Answer>, Failed> {
         let f = self.c.run.clone();
-        let r = self.call(&f, stmt(s));
-        match s {
-            // Even if it failed: it may have begun, and not got its lock.
-            Stmt::Begin { .. } => self.in_tx = true,
-            Stmt::Commit | Stmt::Rollback => self.in_tx = false,
-            _ => {}
+        // Even if this fails: it may have begun, and not got its lock.
+        self.in_tx |= all.iter().any(|s| matches!(s, Stmt::Begin { .. }));
+        if all.len() > 1 && !self.in_tx && self.lease.conn().field("oneMoment").is_some_and(Value::truthy) {
+            // The first of them may wait for a migration, and see the tables as of before it.
+            return Err("this database shows a transaction one moment, so statements sent together need one that says otherwise".to_string().into());
         }
-        r.map_err(failed)
+        let r = self.call(all.len(), &f, Value::list(all.iter().map(stmt).collect())).map_err(|e| {
+            // Any other error is the connection's.
+            if code(&e).is_none() {
+                self.lease.broken();
+            }
+            if self.stopped { Failed { message: e, why: Why::Slow } } else { failed(e) }
+        })?;
+        if matches!(all.last(), Some(Stmt::Commit | Stmt::Rollback)) {
+            self.in_tx = false;
+        }
+        Ok(r)
     }
     fn inspect(&mut self, sql: &str) -> Result<Vec<SqlRow>, String> {
         let f = self.c.inspect.clone();
-        Ok(self.call(&f, Value::text(sql))?.rows)
+        Ok(self.call(1, &f, Value::text(sql))?.pop().unwrap_or_default().rows)
     }
 }
 
@@ -561,13 +584,23 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_are_told_by_their_code() {
-        let conflict = |m: &str| failed(m.to_string()).conflict;
-        assert!(conflict("ERROR 40001: could not serialize access due to concurrent update"));
+    fn failures_are_told_by_their_code() {
+        let why = |m: &str| failed(m.to_string()).why;
+        assert_eq!(why("ERROR 40001: could not serialize access due to concurrent update"), Why::Conflict);
         // The severity comes in the server's language.
-        assert!(conflict("FEHLER 40P01: Verklemmung entdeckt"));
-        assert!(!conflict("ERROR 23505: duplicate key value violates unique constraint \"40001\""));
-        assert!(!conflict("the connection was closed"));
+        assert_eq!(why("FEHLER 40P01: Verklemmung entdeckt"), Why::Conflict);
+        assert_eq!(why("ERROR 22012: division by zero"), Why::Unmet);
+        assert_eq!(why("ERROR 23505: duplicate key value violates unique constraint \"40001\""), Why::Other);
+        assert_eq!(why("receive on tcp://127.0.0.1:5432 timed out after 30s; the socket is closed"), Why::Slow);
+        assert_eq!(why("the server closed the connection"), Why::Other);
+    }
+
+    #[test]
+    fn errors_of_the_connection_have_no_code() {
+        assert_eq!(code("ERROR 42P01: relation \"x\" does not exist"), Some("42P01"));
+        assert_eq!(code("the server closed the connection"), None);
+        assert_eq!(code("the server closed the connection: FATAL 57P01: terminating connection due to administrator command"), None);
+        assert_eq!(code("could not receive on tcp://127.0.0.1:5432: Connection reset by peer (os error 104)"), None);
     }
 
     #[test]

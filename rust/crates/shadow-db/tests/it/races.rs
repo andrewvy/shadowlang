@@ -84,12 +84,12 @@ fn app() -> String {
     format!("{lib}\n{APP}\n")
 }
 
-fn call(fx: &Fx, handler: Arc<dyn EffectHandler>, h: &str, args: Vec<Value>) -> Result<Value, Error> {
+pub fn call(fx: &Fx, handler: Arc<dyn EffectHandler>, h: &str, args: Vec<Value>) -> Result<Value, Error> {
     Runtime::new(fx.defs.clone(), RuntimeOptions { handler, granted: None, fuel: None }).call(h, args)
 }
 
 /// Run `f` on this many threads at once; what each gave.
-fn at_once<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub fn at_once<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let start = Barrier::new(n);
     std::thread::scope(|s| {
         let all: Vec<_> = (0..n)

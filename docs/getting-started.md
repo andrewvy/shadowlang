@@ -1220,7 +1220,7 @@ fn todos.addLimited(id: Text, title: Text): Response / {Db} {
 
 - **It may run more than once.** When another request changes what `f` read, `f` starts again on the rows as they are now. `Table.atomic` gives `Some` with its result, or `None` if that happened 20 times in a row.
 - **It only touches tables.** Nothing else can be taken back, so `Http.send`, `Db.put` or saving a file inside `f` is an error. Queue a job there instead (section 9, "Work outside requests"): it is queued only if the transaction goes in.
-- **Keep it short.** With SQLite, everyone else who uses the tables waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
+- **Keep it short.** With SQLite, everyone else who writes to the tables or runs a `Table.atomic` waits until `f` ends. With Postgres they carry on, but the more rows `f` reads, the likelier it has to run again.
 
 A `Table.atomic` inside another is part of it. If the inner one fails and the outer one catches that, only the inner one's changes are taken back. The `db` library has `db.atomic`, which gives the result itself and fails instead of giving `None`.
 

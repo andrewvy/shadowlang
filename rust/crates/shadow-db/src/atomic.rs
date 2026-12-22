@@ -5,9 +5,12 @@
 //! another gets in the way of one, it runs again from its start: the engine does that for a
 //! single operation, and the runtime for a `Table.atomic` (shadow_runtime::atomic). A read on its
 //! own needs none of that; reads that have to fit together go in one `Table.atomic`.
+//!
+//! What a transaction writes, and its start, wait for what it reads next or for its end, and go
+//! to the database along with that: each read is one round trip, and so is the commit.
 
-use crate::driver::{Conflict, Lock, Stmt};
-use crate::engine::{Conn, Found, SqlTables, run, strs, txt};
+use crate::driver::{Answer, Conflict, Lock, Stmt};
+use crate::engine::{Conn, Found, Read, SqlTables, run, strs, txt};
 use shadow_core::ast::TableDef;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, TRIES, Transaction};
 use shadow_runtime::co::co_await;
@@ -92,12 +95,13 @@ pub(crate) struct Tx<T: Deref<Target = SqlTables>> {
 }
 
 impl<T: Deref<Target = SqlTables>> Tx<T> {
-    /// Start one that ran `tries` times before, and another got in its way each time. `row` is
-    /// the only one it depends on, if it writes just that one.
-    pub(crate) fn begin(tables: T, isolated: bool, tries: u32, row: Option<[&Value; 2]>) -> Result<Tx<T>, Error> {
+    /// Start one that ran `tries` times before, and another got in its way each time. `only` says
+    /// that it is for one operation. `row` is the only one it depends on, if it writes just that one.
+    pub(crate) fn begin(tables: T, isolated: bool, only: bool, tries: u32, row: Option<[&Value; 2]>) -> Result<Tx<T>, Error> {
         let _turns = [tables.queues.row(row), tables.queues.again(tries)];
-        let mut c = tables.conn()?;
-        run(&mut c, Stmt::Begin { lock: Lock::Shared, isolated })?;
+        let mut c = if isolated { tables.conn()? } else { tables.reader()? };
+        c.later(Stmt::Begin { lock: Lock::Shared, isolated })?;
+        c.only = only;
         Ok(Tx { tables, c: Some(c), known: HashMap::new(), seen: None, _turns })
     }
 
@@ -113,17 +117,24 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
             return Ok(t.clone());
         }
         let c = Self::conn(&mut self.c)?;
-        let Some(held) = self.tables.held(c, &def.name)? else {
-            run(c, Stmt::Rollback)?;
-            let made = self.tables.make(c, &def, &h)?;
-            // Telling the store takes a connection, and SQLite has only this one.
-            self.c = None;
+        let found = if let Some((held, same)) = self.tables.known(&def.name, &tag) {
+            // The database says whether that is still so along with what is asked of it next.
+            c.later(same)?;
+            (held, vec![])
+        } else if let Some(held) = self.tables.held(c, &def.name)? {
+            self.tables.found(c, &def, &tag, held)?
+        } else {
+            self.take_back();
+            let mut c = self.tables.conn()?;
+            let made = self.tables.make(&mut c, &def, &h)?;
+            // Telling the store takes a connection, and SQLite may have only this one.
+            drop(c);
             if made {
                 self.tables.publish();
             }
             return Err(rt_error(TABLE_MADE, format!("table {} was only now made", def.name)));
         };
-        let t = Arc::new(Table { found: self.tables.found(c, &def, &tag, held)?, def });
+        let t = Arc::new(Table { found, def });
         self.known.insert(h, t.clone());
         Ok(t)
     }
@@ -137,15 +148,13 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
         let t = self.table(arg(0))?;
         let c = Self::conn(&mut self.c)?;
         match op {
-            "Table.get" => {
-                let row = self.tables.row(c, &t.found, arg(1))?;
-                self.seen = Some((t, arg(1).clone(), row.clone()));
-                Ok(row)
-            }
+            "Table.put" => self.tables.put(c, &t.found, arg(1), arg(2)).map(|_| Value::Unit),
+            "Table.delete" => self.tables.delete(c, &t.found, arg(1)).map(|_| Value::Unit),
+            "Table.insert" => self.tables.insert(c, &t.found, arg(1), arg(2)).map(Value::Bool),
             "Table.swap" => {
                 let row = match seen {
                     Some((of, key, row)) if Arc::ptr_eq(&of, &t) && value_equals(&key, arg(1)) => row,
-                    _ => self.tables.row(c, &t.found, arg(1))?,
+                    _ => self.tables.get(&t.found, arg(1))?.run(c)?,
                 };
                 let same = value_equals(&row, arg(2));
                 if same {
@@ -153,7 +162,13 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
                 }
                 Ok(Value::Bool(same))
             }
-            _ => self.tables.perform_in(c, op, args, &t.def, &t.found),
+            _ => {
+                let got = self.tables.read(op, args, &t.def, &t.found)?.run(c)?;
+                if op == "Table.get" {
+                    self.seen = Some((t, arg(1).clone(), got.clone()));
+                }
+                Ok(got)
+            }
         }
     }
 
@@ -167,11 +182,14 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
             list.push(Change { table, key: part(1), expect: part(2), then: part(3) });
         }
         let c = Self::conn(&mut self.c)?;
+        let (mut reads, mut expected) = (vec![], vec![]);
         for ch in list.iter().filter(|ch| !matches!(ch.expect, Value::Unit)) {
-            let Some(Table { found, .. }) = ch.table.as_deref() else { continue };
-            if !value_equals(&self.tables.row(c, found, &ch.key)?, &ch.expect) {
-                return Ok(false);
-            }
+            let Some(t) = &ch.table else { continue };
+            reads.push(self.tables.get(&t.found, &ch.key)?);
+            expected.push(&ch.expect);
+        }
+        if Read::run_all(reads, c)?.iter().zip(expected).any(|(is, expected)| !value_equals(is, expected)) {
+            return Ok(false);
         }
         for ch in &list {
             match &ch.table {
@@ -183,13 +201,18 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
     }
 
     pub(crate) fn commit(mut self) -> Result<(), Error> {
-        run(Self::conn(&mut self.c)?, Stmt::Commit).map(|_| self.c = None)
+        let c = Self::conn(&mut self.c)?;
+        let r = if c.over { Ok(Answer::default()) } else { run(c, Stmt::Commit) };
+        if r.is_err() {
+            self.take_back();
+        }
+        r.map(|_| self.c = None)
     }
 
     /// Take it back and keep the connection for the next one. (Dropped, it would be closed.)
-    pub(crate) fn rollback(mut self) {
+    pub(crate) fn take_back(&mut self) {
         if let Some(mut c) = self.c.take() {
-            let _ = c.run(&Stmt::Rollback);
+            c.rollback();
         }
     }
 }
@@ -198,14 +221,13 @@ impl<T: Deref<Target = SqlTables>> Tx<T> {
 fn queue(c: &mut Conn, id: &Value, job: &Value) -> Result<(), Error> {
     let text = |v: Option<&Value>| txt(v.and_then(Value::as_str).unwrap_or_default());
     let Value::Ctor(some) = job else { return Ok(()) };
-    let s = Stmt::Insert {
+    c.later(Stmt::Insert {
         table: "_shadow_jobs".into(),
         columns: strs(&["id", "job"]),
         values: vec![text(Some(id)), text(some.a.first())],
         key: strs(&["id"]),
         conflict: Conflict::Update,
-    };
-    run(c, s).map(|_| ())
+    })
 }
 
 impl Transaction for Tx<Arc<SqlTables>> {
@@ -213,33 +235,37 @@ impl Transaction for Tx<Arc<SqlTables>> {
         Tx::perform(self, op, args)
     }
     fn save(&mut self) -> Result<(), Error> {
-        run(Self::conn(&mut self.c)?, Stmt::Save).map(|_| ())
+        Self::conn(&mut self.c)?.later(Stmt::Save)
     }
     fn end(&mut self, undo: bool) -> Result<(), Error> {
         self.seen = None;
-        run(Self::conn(&mut self.c)?, if undo { Stmt::Undo } else { Stmt::Keep }).map(|_| ())
+        Self::conn(&mut self.c)?.later(if undo { Stmt::Undo } else { Stmt::Keep })
     }
     fn commit(self: Box<Self>) -> Result<(), Error> {
         Tx::commit(*self)
     }
-    fn rollback(self: Box<Self>) {
-        Tx::rollback(*self);
+    fn rollback(mut self: Box<Self>) {
+        self.take_back();
     }
 }
 
 impl SqlTables {
     /// A table operation in a transaction of its own.
     pub fn perform(&self, op: &str, args: &[Value]) -> Result<Value, Error> {
+        let reads = READ_OPS.contains(&op);
+        if reads && let Some(v) = self.read_at_once(op, args)? {
+            return Ok(v);
+        }
         let row = match (op, args) {
             ("Table.put" | "Table.insert" | "Table.delete", [t, k, ..]) => Some([t, k]),
             _ => None,
         };
         let mut tries = 0;
         loop {
-            let r = Tx::begin(self, !READ_OPS.contains(&op), tries, row).and_then(|mut tx| match tx.perform(op, args) {
+            let r = Tx::begin(self, !reads, true, tries, row).and_then(|mut tx| match tx.perform(op, args) {
                 Ok(v) => tx.commit().map(|_| v),
                 Err(e) => {
-                    tx.rollback();
+                    tx.take_back();
                     Err(e)
                 }
             });
