@@ -1,5 +1,5 @@
-//! Shadow Hub as a person: `shadow hub login`, me, sessions, org, member, invite, project create
-//! (signed in), bucket, registry and use.
+//! Shadow Hub as a person: `shadow hub` (where you are), login, me, sessions, org, member,
+//! invite, project, use, open, token, bucket and registry.
 //!
 //! Signing in is the OAuth 2.0 device authorization grant (RFC 8628): the terminal gets a short
 //! code, the browser opens on the Hub's confirm page, you type the code and confirm with your
@@ -7,7 +7,8 @@
 //! is ever typed or pasted.
 
 use crate::Args;
-use crate::workspace::{R, err, init_workspace, open_workspace, read_config, workspace_root, write_config};
+use crate::hublink::{Linked, Own, count, link, list};
+use crate::workspace::{R, err, err_help, read_config, workspace_root, write_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -122,7 +123,8 @@ pub fn hub_token_for(url: &str, kind: &str) -> Option<String> {
 }
 
 fn hub_session() -> R<HubSession> {
-    read_hub_session().ok_or_else(|| err("auth", "not signed in to a Shadow Hub: shadow hub login <https://hub address>"))
+    read_hub_session()
+        .ok_or_else(|| err_help("auth", "not signed in to a Hub", "S0801", &["sign this terminal in with your passkey: `shadow hub login <address>`"]))
 }
 
 fn client() -> R<reqwest::Client> {
@@ -308,14 +310,30 @@ pub async fn hub_join(a: &Args) -> R<u8> {
     Ok(0)
 }
 
-/// `shadow hub login [url]`: sign this terminal in.
+/// A Hub's address from what someone typed or copied: `hub.example.com`, `localhost:8080`, or the
+/// address of any of its pages. Without a scheme it is https, except for this machine.
+fn hub_address(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    let here = ["localhost", "127.0.0.1", "[::1]"].iter().any(|h| t.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    let full = if t.contains("://") { t.to_string() } else { format!("{}://{t}", if here { "http" } else { "https" }) };
+    let u = url::Url::parse(&full).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())?;
+    Some(u.origin().ascii_serialization())
+}
+
+/// `shadow hub login [address]`: sign this terminal in.
 pub async fn hub_login(url_arg: Option<&str>, no_browser: bool, force: bool) -> R<u8> {
     let prev = read_hub_session();
-    let url = url_arg.map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).or_else(|| prev.as_ref().map(|p| p.url.clone())).unwrap_or_default();
-    let url = url.trim_end_matches('/').to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(err("usage", "shadow hub login <https://hub address>"));
-    }
+    let Some(typed) = url_arg.map(str::to_string).or_else(|| env_var("SHADOW_HUB_URL")).or_else(|| prev.as_ref().map(|p| p.url.clone())) else {
+        return Err(err_help("usage", "which Hub?", "S0801", &["its address is the one you open in a browser: `shadow hub login <address>`"]));
+    };
+    let Some(url) = hub_address(&typed) else {
+        return Err(err_help(
+            "usage",
+            format!("`{typed}` is not a Hub's address"),
+            "S0801",
+            &["it looks like `hub.example.com`: `shadow hub login <address>`"],
+        ));
+    };
     // The rule every store follows: no plain HTTP except to this machine or a private network.
     shadow_store::http::HttpStore::new(&url, None, env_var("SHADOW_ALLOW_HTTP").as_deref() == Some("1")).map_err(|e| err("config", e.to_string()))?;
     let host = host_of(&url);
@@ -429,29 +447,166 @@ pub async fn hub_login(url_arg: Option<&str>, no_browser: bool, force: bool) -> 
     let handle = me["handle"].as_str().unwrap_or("").to_string();
     let vault = write_hub_session(&url, &token, &handle)?;
     eprintln!("{} Signed in to {host} as {}.", green("✓"), bold(&handle));
-    eprintln!("{}", dim(&format!("  Your session is kept in {vault}. Next: shadow hub project create {handle}/<name>")));
+    eprintln!("{}", dim(&format!("  Your session is kept in {vault}.")));
+    let projects = my_projects(&me).await.unwrap_or_default();
+    eprintln!("\n{}", next_step(&workspace_root(), &url, &projects));
     Ok(0)
 }
 
-/// Point a workspace at a Hub project. A store-token left by an older `hub use` would shadow the session, so it goes.
-/// Code saved here is then labelled with the person the Hub knows, not the machine's default `human:local`.
-fn use_hub_project(root: &Path, store: &str, handle: Option<&str>) -> R<()> {
-    let mut cfg = read_config(root);
-    cfg.insert("store".into(), json!(store));
-    if let Some(h) = handle {
-        let id = cfg.get("identity").and_then(Value::as_str);
-        if id.is_none() || id == Some("human:local") {
-            cfg.insert("identity".into(), json!(format!("human:{h}")));
-        }
+/// What to do in this folder, for someone signed in to the Hub at `url` with these projects.
+fn next_step(root: &Path, url: &str, projects: &[String]) -> String {
+    let store = read_config(root).get("store").and_then(Value::as_str).map(str::to_string);
+    if let Some(s) = &store {
+        return match s.strip_prefix(&format!("{url}/p/")) {
+            Some(slug) => format!("This folder uses {}\n  {url}/{slug}", bold(slug)),
+            None => format!("This folder uses {s}"),
+        };
     }
-    write_config(root, &cfg)?;
+    let name = folder_project(root).unwrap_or_else(|| "<name>".into());
+    if root.join("store").exists() {
+        return format!("This folder keeps its code on this machine. To put it on the Hub:\n  shadow hub project create {name}");
+    }
+    match projects {
+        [] => format!("To make a project in this folder:\n  shadow hub project create {name}"),
+        [one] => format!("To work on a project in this folder:\n  shadow hub use {one}"),
+        _ => "To work on one of your projects in this folder:\n  shadow hub use <org>/<project>".into(),
+    }
+}
+
+/// A project name from the name of the folder a workspace is in.
+fn folder_project(root: &Path) -> Option<String> {
+    let root = std::path::absolute(root).ok()?;
+    let dir = if root.file_name().is_some_and(|n| n == ".shadow") { root.parent()? } else { &root };
+    let name = dir.file_name()?.to_str()?.to_lowercase();
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let name: String = words.join("-").chars().take(39).collect();
+    let name = name.trim_end_matches('-').to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The projects of your organizations, as `<org>/<project>`.
+async fn my_projects(me: &Value) -> R<Vec<String>> {
+    let mut out = vec![];
+    for o in me["orgs"].as_array().into_iter().flatten() {
+        let org = o["slug"].as_str().unwrap_or("");
+        // A Hub from before its answer named them is asked for each organization.
+        let names = match o["projects"].as_array() {
+            Some(l) => l.clone(),
+            None => hub_api("GET", &format!("/v1/hub/orgs/{}", enc(org)), None).await?["projects"].as_array().cloned().unwrap_or_default(),
+        };
+        out.extend(names.iter().filter_map(Value::as_str).map(|p| format!("{org}/{p}")));
+    }
+    Ok(out)
+}
+
+/// The project someone means: `<org>/<project>`, a project of their own by its name alone, or the
+/// address of its page.
+fn project_slug(s: &HubSession, name: &str) -> R<String> {
+    let own = s.handle.as_deref().unwrap_or_default();
+    let page = name.strip_prefix(&s.url).map(|p| p.trim_start_matches('/').trim_start_matches("p/").trim_end_matches('/'));
+    let parts: Vec<&str> = page.unwrap_or(name).split('/').collect();
+    let (org, project) = match parts[..] {
+        [project] if !own.is_empty() && page.is_none() => (own, project),
+        [org, project] => (org, project),
+        [org, project, ..] if page.is_some() => (org, project),
+        _ => ("", ""),
+    };
+    if !slug_ok(org) || !slug_ok(project) {
+        return Err(err_help(
+            "usage",
+            format!("`{name}` is not a project's name"),
+            "S0801",
+            &["a project is `<org>/<name>`, or just `<name>` when it is your own: lowercase letters, digits and dashes"],
+        ));
+    }
+    Ok(format!("{org}/{project}"))
+}
+
+/// The project this folder uses on the Hub you are signed in to.
+fn folder_uses(s: &HubSession) -> Option<String> {
+    let cfg = read_config(&workspace_root());
+    cfg.get("store").and_then(Value::as_str)?.strip_prefix(&format!("{}/p/", s.url)).map(str::to_string)
+}
+
+/// `shadow hub`: who you are, what this folder uses, and your projects.
+async fn status(json: bool) -> R<u8> {
+    let Some(s) = read_hub_session() else {
+        crate::out(json, "Not signed in to a Hub.\n\n  shadow hub login <address>   sign this terminal in with your passkey", json!({ "signedIn": false }));
+        return Ok(0);
+    };
+    let me = hub_api("GET", "/v1/hub/me", None).await?;
+    let handle = me["handle"].as_str().unwrap_or("");
+    let projects = my_projects(&me).await?;
+    let uses = folder_uses(&s);
+    let mut text = format!("{} on {}\n\n{}", bold(handle), s.url, next_step(&workspace_root(), &s.url, &projects));
+    if !projects.is_empty() {
+        text += &format!("\n\nProjects\n  {}", projects.join("\n  "));
+    }
+    text += &format!("\n\n{}", dim("shadow hub help   every command"));
+    crate::out(json, &text, json!({ "signedIn": true, "hub": s.url, "handle": handle, "project": uses, "projects": projects }));
+    Ok(0)
+}
+
+/// Point this folder at a project (hublink.rs), and say what came along and what is there.
+async fn use_project(s: &HubSession, slug: &str, own: Own, json: bool) -> R<Linked> {
+    let root = workspace_root();
+    let store = format!("{}/p/{slug}", s.url);
+    let l = link(root.clone(), slug, &store, s.handle.as_deref().unwrap_or_default(), own).await?;
+    // A token kept beside the workspace would be used before the session; one that only copies it goes.
     let old = root.join("store-token");
-    if let (Some(s), Ok(t)) = (read_hub_session(), std::fs::read_to_string(&old))
-        && t.trim() == s.token
-    {
+    if std::fs::read_to_string(&old).is_ok_and(|t| t.trim() == s.token) {
         let _ = std::fs::remove_file(&old);
     }
-    Ok(())
+    if json {
+        let b = l.brought.as_ref();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "project": slug,
+                "page": format!("{}/{slug}", s.url),
+                "store": store,
+                "definitions": l.definitions,
+                "environments": l.environments,
+                "brought": b.map(|b| json!({ "definitions": b.definitions, "branches": b.branches, "environments": b.environments, "review": b.to_review })),
+                "notes": l.notes,
+            }))
+            .unwrap_or_default()
+        );
+        return Ok(l);
+    }
+    if let Some(b) = &l.brought {
+        let mut what = match b.definitions {
+            0 => vec!["your docs".to_string()],
+            1 => vec!["1 definition".into(), "its history".into()],
+            n => vec![count(n, "definition"), "their history".into()],
+        };
+        what.extend(b.branches.iter().filter(|x| *x != "main" && Some(*x) != b.to_review.as_ref()).map(|x| format!("branch {x}")));
+        what.extend(b.environments.iter().map(|e| format!("environment {e}")));
+        let as_branch = b.to_review.as_ref().map(|r| format!(" as branch {r}")).unwrap_or_default();
+        eprintln!("{} Brought {}{as_branch}.", green("✓"), list(&what));
+    }
+    let envs = match l.environments.as_slice() {
+        [] => String::new(),
+        [one] => format!(", environment {one}"),
+        many => format!(", environments {}", list(many)),
+    };
+    let there = match l.definitions {
+        _ if l.brought.is_some() => ".".into(),
+        0 => ". It has no code yet.".into(),
+        n => format!(": {} on main{envs}.", count(n, "definition")),
+    };
+    eprintln!("{} This folder now uses {}{there}", green("✓"), bold(slug));
+    eprintln!("{}", dim(&format!("  {}/{slug}", s.url)));
+    if l.left {
+        eprintln!("  Its own code is still in {}.", root.join("store").display());
+    }
+    for n in &l.notes {
+        eprintln!("  {n}");
+    }
+    if let Some(b) = l.brought.as_ref().and_then(|b| b.to_review.as_ref()) {
+        eprintln!("\nTo review and merge it into main:\n  shadow request open {b} --title \"First code\"");
+    }
+    Ok(l)
 }
 
 // ---------- the operator, over the Hub's API ----------
@@ -622,7 +777,10 @@ fn confirmed(a: &Args, name: &str, what: &str) -> R<bool> {
     Ok(true)
 }
 
-static SLUG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+/// An organization's or a project's name, as the Hub takes them.
+fn slug_ok(s: &str) -> bool {
+    (1..=39).contains(&s.len()) && !s.starts_with('-') && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
 
 /// The commands a person runs against a Hub. None for the ones that run a Hub instead.
 pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
@@ -644,6 +802,12 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         clear_hub_session();
         eprintln!("Signed out of {}. The session is gone from this machine and the Hub.", host_of(&s.url));
         return Ok(Some(0));
+    }
+    if sub.is_empty() && pos.first().map(String::as_str) == Some("hub") {
+        return Ok(Some(status(a.on("json")).await?));
+    }
+    if sub == "token" && matches!(p(2), Some("create" | "ls" | "rm")) && !a.has("dir") {
+        return Ok(Some(project_tokens(a).await?));
     }
     // The operator's commands go to the Hub's API, unless --dir names a store's own directory
     // (`shadow hub token --dir`, a single-project store) or --hub-env runs them in the Hub's
@@ -808,48 +972,15 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         }
         return Err(err("usage", "shadow hub member add <org> <handle> [--role owner|admin|member|viewer] | member rm <org> <handle>"));
     }
-    if sub == "project"
-        && p(2) == Some("create")
-        && let Some(slug) = p(3)
-        && !a.has("dir")
-    {
-        let (org, name) = slug.split_once('/').unwrap_or((slug, ""));
-        if org.is_empty() || name.is_empty() {
-            return Err(err("usage", "shadow hub project create <org>/<name>   (your own org is your handle)"));
+    if sub == "project" && p(2) == Some("create") && !a.has("dir") {
+        return Ok(Some(create_project(a, p(3)).await?));
+    }
+    if sub == "project" && matches!(p(2), None | Some("ls")) {
+        let projects = my_projects(&hub_api("GET", "/v1/hub/me", None).await?).await?;
+        crate::out(a.on("json"), &projects.join("\n"), json!(projects));
+        if projects.is_empty() && !a.on("json") {
+            eprintln!("No projects yet. Make one with: shadow hub project create <name>");
         }
-        let r = hub_api("POST", &format!("/v1/hub/orgs/{}/projects", enc(org)), Some(json!({ "name": name }))).await?;
-        let project = r["project"].as_str().unwrap_or(slug).to_string();
-        eprintln!("{} Created {}.", green("✓"), bold(&project));
-        // Inside a workspace that has no store yet, link it: that is almost always why you made the project.
-        // A fresh `shadow init` writes no config.json, so the workspace folder itself is what counts.
-        let root = workspace_root();
-        let in_ws = root.exists();
-        if in_ws && !a.on("no-link") {
-            let cfg = read_config(&root);
-            match cfg.get("store").and_then(Value::as_str) {
-                Some(s) if !a.on("link") => eprintln!("{}", dim(&format!("  This workspace still uses {s}; run shadow hub use {project} to switch."))),
-                _ => {
-                    use_hub_project(&root, r["url"].as_str().unwrap_or(""), hub_session()?.handle.as_deref())?;
-                    // A new project is empty: give it `main` (with std pinned) and a relaxed `dev`, as `shadow init` does locally.
-                    let ws = init_workspace(Some(root.clone()), true, true).await?;
-                    eprintln!(
-                        "{} This workspace now keeps its code and environments there{}.",
-                        green("✓"),
-                        if ws.created_dev { ", starting with branch main and a dev environment" } else { "" }
-                    );
-                }
-            }
-        }
-        if let Some(setup) = r["setupUrl"].as_str() {
-            // The project's trust root: the passkey that approves promotions to strict environments.
-            let opened = !a.on("no-browser") && open_browser(setup);
-            if opened {
-                eprintln!("Opened its setup page in your browser: add the passkey that will approve changes to live.");
-            } else {
-                eprintln!("Next, add the passkey that will approve changes to live:\n  {}", bold(setup));
-            }
-        }
-        eprintln!("{}", dim(&if in_ws { "  Then: shadow promote".to_string() } else { format!("  Then, in a workspace: shadow hub use {project}") }));
         return Ok(Some(0));
     }
     if sub == "project"
@@ -915,7 +1046,7 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
     {
         // Use the Hub's public registry, or an org's private one, for `shadow lib` in this workspace.
         let s = hub_session()?;
-        if !SLUG.get_or_init(|| regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,38}$").unwrap()).is_match(name) {
+        if !slug_ok(name) {
             return Err(err("usage", "shadow hub registry public | shadow hub registry <org>"));
         }
         let root = workspace_root();
@@ -926,29 +1057,221 @@ pub async fn hub_account_command(a: &Args) -> R<Option<u8>> {
         println!("shadow lib now uses {reg}{}", if name == "public" { String::new() } else { format!(" (private to {name})") });
         return Ok(Some(0));
     }
-    if sub == "use"
-        && let Some(slug) = p(2)
-    {
-        // Point this workspace at a project, signed in as you. The session stays in your keychain;
-        // the workspace only records the address.
+    if sub == "use" {
         let s = hub_session()?;
-        let root = workspace_root();
-        let me = hub_api("GET", "/v1/hub/me", None).await?["handle"].as_str().unwrap_or("").to_string();
-        use_hub_project(&root, &format!("{}/p/{slug}", s.url), Some(&me))?;
-        // A project made on the Hub's pages starts empty; give it `main` so saves have somewhere to go. Nothing that exists changes.
-        let ws = open_workspace(Some(root.clone()), None)?;
-        let fresh = ws.envs.cb.get_branch("main").await?.is_none();
-        if fresh {
-            init_workspace(Some(root), false, true).await?;
+        let Some(name) = p(2) else {
+            let projects = my_projects(&hub_api("GET", "/v1/hub/me", None).await?).await?;
+            let known =
+                if projects.is_empty() { "you have none yet: `shadow hub project create <name>`".into() } else { format!("yours: {}", projects.join(", ")) };
+            return Err(err_help("usage", "which project? `shadow hub use <org>/<project>`", "S0801", &[&known]));
+        };
+        let slug = project_slug(&s, name)?;
+        let own = match a.flag("bring") {
+            Some("true") => {
+                return Err(err_help("usage", "--bring takes the name of the branch to make", "S0801", &[&format!("`shadow hub use {slug} --bring my-work`")]));
+            }
+            Some(b) => Own::As(b.to_string()),
+            None if a.on("leave") => Own::Leave,
+            None => Own::Ask,
+        };
+        // The store answers for a project you can't see as for one that isn't there. Say which are yours.
+        if let Err(e) = hub_api("GET", &format!("/p/{slug}/v1/info"), None).await {
+            if e.code != "missing" {
+                return Err(e);
+            }
+            let projects = my_projects(&hub_api("GET", "/v1/hub/me", None).await?).await?;
+            let close = shadow_lang::diagnostics::close_matches(&slug, &projects);
+            let help = match close.first() {
+                Some(c) => format!("you have one with a similar name: `shadow hub use {c}`"),
+                None => format!("make it with `shadow hub project create {slug}`"),
+            };
+            return Err(err_help("missing", format!("no project {slug} on {}, or not one you can see", host_of(&s.url)), "S0504", &[&help]));
         }
-        eprintln!(
-            "{} This workspace now uses {} on {} as {me}{}.",
-            green("✓"),
-            bold(slug),
-            host_of(&s.url),
-            if fresh { ", with a new main branch" } else { "" }
-        );
+        use_project(&s, &slug, own, a.on("json")).await?;
+        return Ok(Some(0));
+    }
+    if sub == "open" {
+        let s = hub_session()?;
+        let slug = match p(2) {
+            Some(n) => Some(project_slug(&s, n)?),
+            None => folder_uses(&s),
+        };
+        let page = match slug {
+            Some(slug) => format!("{}/{slug}", s.url),
+            None => s.url,
+        };
+        if a.on("no-browser") || !open_browser(&page) {
+            println!("{page}");
+        }
         return Ok(Some(0));
     }
     Ok(None)
+}
+
+/// `shadow hub project create [<name>]`: make a project, named after this folder unless a name is
+/// given, and switch the folder to it with the code it has.
+async fn create_project(a: &Args, name: Option<&str>) -> R<u8> {
+    let s = hub_session()?;
+    let json = a.on("json");
+    let root = workspace_root();
+    let Some(name) = name.map(str::to_string).or_else(|| folder_project(&root)) else {
+        return Err(err("usage", "shadow hub project create [<org>/]<name>"));
+    };
+    let slug = project_slug(&s, &name)?;
+    let (org, project) = slug.split_once('/').unwrap_or_default();
+    let r = hub_api("POST", &format!("/v1/hub/orgs/{}/projects", enc(org)), Some(json!({ "name": project }))).await?;
+    let slug = r["project"].as_str().unwrap_or(&slug).to_string();
+    let page = format!("{}/{slug}", s.url);
+    if !json {
+        eprintln!("{} Created {}.", green("✓"), bold(&slug));
+    }
+    let uses = read_config(&root).get("store").and_then(Value::as_str).map(str::to_string);
+    let elsewhere = env_var("SHADOW_STORE").or(uses).filter(|_| !a.on("link"));
+    // Not in the home folder: what is made there is a project's name, not a place to keep it.
+    let at_home = root.parent() == Some(home().as_path()) && !root.exists();
+    if a.on("no-link") || elsewhere.is_some() || at_home {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&json!({ "project": slug, "page": page })).unwrap_or_default());
+            return Ok(0);
+        }
+        if let Some(e) = elsewhere {
+            eprintln!("  This folder still uses {e}.");
+        }
+        eprintln!("\nTo work on it in a folder:\n  shadow hub use {slug}\n{}", dim(&format!("  {page}")));
+        return Ok(0);
+    }
+    match use_project(&s, &slug, Own::Ask, json).await {
+        Ok(l) => {
+            if !json && l.definitions == 0 && l.brought.is_none() {
+                eprintln!("\nTo add code to it and serve it:\n  shadow edit app.shd\n  shadow promote\n  shadow serve");
+            }
+            Ok(0)
+        }
+        Err(mut e) => {
+            e.help.push(shadow_core::error::Help::msg(format!("{slug} is made. To carry on from here: `shadow hub use {slug}`")));
+            Err(e)
+        }
+    }
+}
+
+/// `shadow hub token create|ls|rm`: a project's tokens, for agents and servers.
+async fn project_tokens(a: &Args) -> R<u8> {
+    let usage = "shadow hub token create [<org>/<project>] <agent:name|runtime:name> [--scopes read,write] [--env dev,staging] | token ls [<org>/<project>] | token rm [<org>/<project>] <id>";
+    let s = hub_session()?;
+    let json = a.on("json");
+    let op = a.pos.get(2).map(String::as_str).unwrap_or("");
+    let mut rest: Vec<&str> = a.pos.iter().skip(3).map(String::as_str).collect();
+    // The project comes first when it is named; else it is the one this folder uses.
+    let named = match (op, &rest[..]) {
+        ("ls", [_]) | (_, [_, _]) => Some(rest.remove(0)),
+        _ => a.flag("project"),
+    };
+    let slug = match named {
+        Some(n) => project_slug(&s, n)?,
+        None => folder_uses(&s).ok_or_else(|| err_help("usage", "this folder uses no project: say which", "S0801", &[usage]))?,
+    };
+    let (org, project) = slug.split_once('/').unwrap_or_default();
+    let at = format!("/v1/hub/orgs/{}/projects/{}/tokens", enc(org), enc(project));
+    let words = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    match (op, &rest[..]) {
+        ("ls", []) => {
+            let l = hub_api("GET", &at, None).await?;
+            let rows: Vec<String> = l
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| {
+                    let envs = words(&t["envs"]);
+                    format!(
+                        "{}  {:<20} {}  {}",
+                        t["id"].as_str().unwrap_or(""),
+                        t["principal"].as_str().unwrap_or(""),
+                        words(&t["scopes"]).join(","),
+                        if envs.is_empty() { "every environment".into() } else { envs.join(",") }
+                    )
+                })
+                .collect();
+            if rows.is_empty() && !json {
+                eprintln!("No tokens in {slug}.");
+                return Ok(0);
+            }
+            crate::out(json, &rows.join("\n"), l);
+            Ok(0)
+        }
+        ("rm", [id]) => {
+            hub_api("DELETE", &format!("{at}/{}", enc(id)), None).await?;
+            crate::out(json, &format!("{} That token no longer works.", green("✓")), json!({ "removed": id }));
+            Ok(0)
+        }
+        ("create", [principal]) => {
+            let runtime = principal.starts_with("runtime:");
+            let split = |v: &str| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
+            let scopes = split(a.flag("scopes").unwrap_or(if runtime { "runtime" } else { "read,write" }));
+            let envs = a.flag("env").map(split).unwrap_or_default();
+            let mut body = json!({ "principal": principal, "scopes": scopes });
+            if !envs.is_empty() {
+                body["envs"] = json!(envs);
+            }
+            let r = hub_api("POST", &at, Some(body)).await?;
+            let token = r["token"].as_str().unwrap_or_default();
+            let store = format!("{}/p/{slug}", s.url);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "token": token, "store": store, "principal": principal, "scopes": scopes, "envs": envs }))
+                        .unwrap_or_default()
+                );
+                return Ok(0);
+            }
+            println!("{token}");
+            let only = if envs.is_empty() { String::new() } else { format!(", only in {}", list(&envs)) };
+            eprintln!("{} A token for {principal} in {slug} ({}{only}). It is shown once.", green("✓"), scopes.join(", "));
+            eprintln!("\nWhere {principal} runs, set:\n  SHADOW_STORE={store}\n  SHADOW_STORE_TOKEN=<the token>\n  SHADOW_AS={principal}");
+            Ok(0)
+        }
+        _ => Err(err("usage", usage)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hubs_address_is_taken_as_people_write_it() {
+        let at = |s: &str| hub_address(s).unwrap_or_else(|| "none".into());
+        assert_eq!(at("hub.example.com"), "https://hub.example.com");
+        assert_eq!(at(" https://hub.example.com/ "), "https://hub.example.com");
+        assert_eq!(at("https://hub.example.com/ada/notes?x=1"), "https://hub.example.com");
+        assert_eq!(at("localhost:8080"), "http://localhost:8080");
+        assert_eq!(at("127.0.0.1:7070/signin"), "http://127.0.0.1:7070");
+        assert_eq!(at("[::1]:7070"), "http://[::1]:7070");
+        assert_eq!(at("localhost.example.com"), "https://localhost.example.com");
+        assert_eq!(at("http://10.0.0.4:7070"), "http://10.0.0.4:7070");
+        for bad in ["", "ftp://hub.example.com", "a b"] {
+            assert_eq!(at(bad), "none", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_in_full_by_its_name_or_by_its_page() {
+        let s = HubSession { url: "https://hub.test".into(), token: "t".into(), handle: Some("ada".into()), vault: String::new() };
+        let of = |n: &str| project_slug(&s, n).unwrap_or_else(|_| "none".into());
+        assert_eq!(of("acme/site"), "acme/site");
+        assert_eq!(of("notes"), "ada/notes");
+        assert_eq!(of("https://hub.test/acme/site"), "acme/site");
+        assert_eq!(of("https://hub.test/acme/site/requests/4"), "acme/site");
+        assert_eq!(of("https://hub.test/p/acme/site/"), "acme/site");
+        for bad in ["", "acme/", "acme/site/extra", "Acme/site", "-x", "https://hub.test/acme", "https://else.test/acme/site"] {
+            assert_eq!(of(bad), "none", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_after_its_folder() {
+        let of = |p: &str| folder_project(Path::new(p)).unwrap_or_default();
+        assert_eq!(of("/work/My Notes_2/.shadow"), "my-notes-2");
+        assert_eq!(of("/work/shop"), "shop");
+        assert_eq!(of("/work/日本/.shadow"), "");
+    }
 }

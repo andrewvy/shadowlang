@@ -145,6 +145,17 @@ pub fn code_is_local(root: Option<&Path>) -> bool {
 pub fn open_workspace_with(root: Option<PathBuf>, identity: Option<&str>, wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>) -> R<Workspace> {
     let root = root.unwrap_or_else(workspace_root);
     let config = read_config(&root);
+    open_configured(root, config, identity, wrap)
+}
+
+/// The workspace in `root` as `config` describes it, which need not be what is saved there yet
+/// (`shadow hub use` works on a project before the folder is switched to it).
+pub fn open_configured(
+    root: PathBuf,
+    config: Map<String, Value>,
+    identity: Option<&str>,
+    wrap: impl FnOnce(Arc<dyn ObjectStore>) -> R<Arc<dyn ObjectStore>>,
+) -> R<Workspace> {
     let url = env_var("SHADOW_STORE").or_else(|| cfg_str(&config, "store").map(str::to_string));
     let (store, hub): (Arc<dyn ObjectStore>, Option<Arc<HttpStore>>) = match open_store(&root, url.as_deref())? {
         Opened::Plain(s) => (s, None),
@@ -206,6 +217,13 @@ pub async fn init_workspace(root: Option<PathBuf>, dev_env: bool, std_lib: bool)
         shadow_store::packed::upgrade(store).await.map_err(|e| err("store", e.to_string()))?;
     }
     let mut ws = open_workspace(Some(root), None)?;
+    let (created_dev, pinned_std) = fill_workspace(&mut ws, dev_env, std_lib).await?;
+    Ok(Init { ws, created_dev, pinned_std })
+}
+
+/// What a new codebase starts with, as far as this one lacks it: branch `main` with std pinned,
+/// your key, and a relaxed `dev`. Returns whether it made `dev` and whether it pinned std.
+pub async fn fill_workspace(ws: &mut Workspace, dev_env: bool, std_lib: bool) -> R<(bool, bool)> {
     let mut pinned_std = false;
     if ws.envs.cb.get_branch("main").await?.is_none() {
         ws.envs.cb.init().await?;
@@ -232,7 +250,7 @@ pub async fn init_workspace(root: Option<PathBuf>, dev_env: bool, std_lib: bool)
         ws.envs.promote(DEV_ENV, &ns, &who, PromoteOptions::default()).await?;
         created_dev = true;
     }
-    Ok(Init { ws, created_dev, pinned_std })
+    Ok((created_dev, pinned_std))
 }
 
 /// Effects `init` does not grant `dev` by default (see above).

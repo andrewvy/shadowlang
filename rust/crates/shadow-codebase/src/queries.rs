@@ -4,7 +4,7 @@
 use crate::edit::{PatchObj, PatchOp};
 use crate::env::{Env, Pending, table_type};
 use crate::names::Naming;
-use crate::{CbResult, Codebase, NsMap, err, err_with, store_err};
+use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
@@ -248,6 +248,16 @@ impl Codebase {
             Def::Lib(l) => format!("library {name} = {} {}", l.name, l.version),
             Def::Fn(t) => format!("{name} : {}", print_sig(t, &names)),
         })
+    }
+
+    /// The names of `ns` that are its own, not a pinned library's. Reads only what may be a pin
+    /// (a name without a dot), so asking costs little in a large namespace.
+    pub async fn own_names(&mut self, ns: &NsMap) -> CbResult<Vec<String>> {
+        let tops = ns.iter().filter(|(n, h)| !n.contains('.') && !self.is_loaded(h));
+        let keys: IndexSet<String> = tops.map(|(_, h)| key_of(h).to_string()).collect();
+        self.fetch(keys.into_iter().collect()).await?;
+        let naming = self.naming(ns);
+        Ok(ns.keys().filter(|n| !naming.is_library(n)).cloned().collect())
     }
 
     pub async fn ls(&mut self, ns: &NsMap) -> CbResult<Vec<Listed>> {
