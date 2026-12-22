@@ -150,7 +150,13 @@ impl Show<User> { fn show(u: User): Text { u.name } }
 fn made(): User { User { name: \"ann\", key: \"k\" } }
 fn first(): Text { Show.show(made()) }
 fn hello(u: User): Text { \"hello \" ++ Show.show(u) }
-fn all(us: List<User>): Text { Show.show(us) }",
+fn all(us: List<User>): Text { Show.show(us) }
+type Team = { users: List<User>, name: Text }
+fn team(t: Team): Text { Show.show(t) }
+type Card = { user: User }
+impl Show<Card> { fn show(_c: Card): Text { \"a card\" } }
+type Desk = { cards: List<Card> }
+fn desk(d: Desk): Text { Show.show(d) }",
     )
     .await;
     let why = "it uses `Show.User`, which is for another version of its type";
@@ -163,10 +169,12 @@ fn all(us: List<User>): Text { Show.show(us) }",
     saved(&mut cb, users).await;
     let ty = "type User = { nick: Text, key: Text, age: Int }\nfn made(): User { User { nick: \"ann\", key: \"k\", age: 1 } }";
     let r = saved(&mut cb, ty).await;
-    assert_eq!(todos(&r, why), [("Show.User", false), ("all", true), ("first", true), ("hello", true)], "{r:?}");
+    let left = [("Show.User", false), ("all", true), ("first", true), ("hello", true), ("team", true)];
+    assert_eq!(todos(&r, why), left, "`desk` shows no user\n{r:?}");
     for (src, note) in [
         ("fn go(u: User): Text { Show.show(u) }", "`Show.User` is still for an earlier version of its type"),
         ("type User = { nick: Text, key: Text }\nfn go(us: List<User>): Text { Show.show(us) }", "`Show.User` is still for an earlier version of its type"),
+        ("fn go(t: Team): Text { Show.show(t) }", "`Show.User` is still for an earlier version of its type"),
     ] {
         let e = refused(&mut cb, src).await;
         assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Show.User`, which stays on its old version") && e.contains(note), "{src}\n{e}");
@@ -174,8 +182,10 @@ fn all(us: List<User>): Text { Show.show(us) }",
     // With the impl written for the new type, only what still takes the old one is left behind.
     let shows = "impl Show<User> { fn show(u: User): Text { u.nick } }";
     let r = saved(&mut cb, &format!("{shows}\nfn go(u: User): Text {{ Show.show(u) }}\nfn first(): Text {{ Show.show(made()) }}")).await;
-    assert_eq!(todos(&r, why), [("all", true), ("hello", true)], "{r:?}");
-    let r = saved(&mut cb, "fn hello(u: User): Text { \"hello \" ++ Show.show(u) }\nfn all(us: List<User>): Text { Show.show(us) }").await;
+    assert_eq!(todos(&r, why), [("all", true), ("hello", true), ("team", true)], "{r:?}");
+    let rest =
+        "fn hello(u: User): Text { \"hello \" ++ Show.show(u) }\nfn all(us: List<User>): Text { Show.show(us) }\nfn team(t: Team): Text { Show.show(t) }";
+    let r = saved(&mut cb, rest).await;
     assert_eq!(todos(&r, why), []);
 }
 

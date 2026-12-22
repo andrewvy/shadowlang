@@ -422,7 +422,85 @@ pub fn subst_params(t: &Type, args: &[Type]) -> Type {
     })
 }
 
+/// What a value of a named type is made of, by name, with the type's parameters replaced by its
+/// arguments: the types of a record's fields, or of what each variant holds.
+pub struct FieldTypes {
+    pub record: Option<Vec<(String, Type)>>,
+    pub variants: Option<Vec<(String, Vec<Type>)>>,
+}
+
+impl FieldTypes {
+    /// Those of `h<args>`, which `td` defines.
+    pub fn of(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
+        let named = |args: &[Type]| Type::Named { h: h.into(), args: (!args.is_empty()).then(|| args.to_vec()) };
+        // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
+        let fix = |t: &Type| {
+            map_type(t.clone(), &mut |x| match x {
+                Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
+                Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
+                x => x,
+            })
+        };
+        FieldTypes {
+            record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
+            variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),
+        }
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Type> {
+        let fields = self.record.iter().flatten().map(|(_, t)| t);
+        fields.chain(self.variants.iter().flatten().flat_map(|(_, ts)| ts))
+    }
+}
+
 // ---------- expressions ----------
+
+/// What the dictionary of a trait that comes from the structure of `ty` is made of: the `d` of its
+/// node (`Derive { trait_, ty, d }`).
+pub struct DerivedDict<'a> {
+    /// The trait's dictionary for each type parameter of `ty`, by position. A parameter of `ty`
+    /// is one of the code around it, or a type that `ty` names and that has an impl of its own.
+    pub params: &'a [Expr],
+    /// The trait's impls for types further inside, each without the dictionaries it needs: those
+    /// come from the structure of the type it is used for, so that a type may be inside itself.
+    pub impls: &'a [Expr],
+    /// What these impls need of other traits: for `ty`, the dictionary of `trait_` is the one
+    /// expression in `d`.
+    pub others: &'a [Expr],
+}
+
+/// Comes before `impls`, if there are any. It is no builtin's name, so that a version of
+/// Shadowlang that doesn't know of them fails, instead of making do with the structure.
+const IMPLS_INSIDE: &str = "impls of the types inside";
+
+impl<'a> DerivedDict<'a> {
+    pub fn of(d: &'a [Expr]) -> DerivedDict<'a> {
+        let mark = |e: &Expr| matches!(&e.k, ExprKind::Builtin { name, .. } if name == IMPLS_INSIDE);
+        let Some(at) = d.iter().position(mark) else { return DerivedDict { params: d, impls: &[], others: &[] } };
+        let inside = &d[at + 1..];
+        let (impls, others) = inside.split_at(inside.iter().position(|e| matches!(e.k, ExprKind::Derive { .. })).unwrap_or(inside.len()));
+        DerivedDict { params: &d[..at], impls, others }
+    }
+
+    /// The `d` with these parts.
+    pub fn join(params: Vec<Expr>, impls: Vec<Expr>, others: Vec<Expr>) -> Vec<Expr> {
+        let mark = Expr::new(ExprKind::Builtin { name: IMPLS_INSIDE.into(), d: None });
+        params.into_iter().chain([mark]).chain(impls).chain(others).collect()
+    }
+
+    /// The dictionaries among them. Impls inside have none of their own.
+    pub fn dicts(&self) -> impl Iterator<Item = &'a Expr> + use<'a> {
+        self.params.iter().chain(self.others.iter().flat_map(children))
+    }
+}
+
+/// Each dictionary in `e` that comes from the structure of a type: its trait, that type, and its parts.
+pub fn walk_derived<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a str, &'a Type, &DerivedDict<'a>)) {
+    let ExprKind::Derive { trait_, ty, d } = &e.k else { return children(e).into_iter().for_each(|x| walk_derived(x, f)) };
+    let parts = DerivedDict::of(d);
+    f(trait_, ty, &parts);
+    parts.dicts().for_each(|x| walk_derived(x, f));
+}
 
 /// Rebuild `e` with `m` applied to each direct sub-expression (including dictionaries and `using`).
 pub fn map_children(e: Expr, m: &mut dyn FnMut(Expr) -> Expr) -> Expr {

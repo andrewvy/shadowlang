@@ -18,12 +18,13 @@
 use crate::atomic::{Atomic, Transaction};
 use crate::builtins;
 use crate::regions::{HNode, Handlers, Mark};
+use crate::structural::structural_dict;
 use crate::value::*;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TermDef, Type, TypeDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::short_hash;
-use shadow_lang::core::{builtin_typedef, effect_of_op, grant_covers, is_builtin_typedef, is_effect_op, map_type};
+use shadow_lang::core::{DerivedDict, FieldTypes, builtin_typedef, effect_of_op, flat_bounds, grant_covers, is_builtin_typedef, is_effect_op};
 use shadow_lang::regions::Edge;
 use shadow_lang::resolve::js_cmp;
 use std::cell::{Cell, RefCell};
@@ -790,7 +791,13 @@ impl Runtime {
         match &e.k {
             ExprKind::Dict { i } => return Ok(fr.dicts.get(*i as usize).cloned().unwrap_or_default()),
             ExprKind::Derive { trait_, ty, d } => {
-                let ds = self.dicts(d, env, fr)?;
+                let parts = DerivedDict::of(d);
+                let mut ds = self.dicts(parts.params, env, fr)?;
+                for o in parts.others {
+                    if let ExprKind::Derive { d, .. } = &o.k {
+                        ds.extend(self.dicts(d, env, fr)?);
+                    }
+                }
                 let node = e as *const Expr as usize;
                 if let Some((was, v)) = self.derived.borrow().get(&node)
                     && was.len() == ds.len()
@@ -798,40 +805,63 @@ impl Runtime {
                 {
                     return Ok(v.clone());
                 }
-                let Some(td) = builtin_typedef(trait_) else { return fail("runtime", format!("no builtin trait {trait_}")) };
-                let mut f = Fields::new();
                 // A Handler's dictionary has no methods; it carries the impls of Respond the
                 // handler's value answers through (the value, the Ok, the Err), so a router
                 // run in a test (Router.handle) answers as promote's route would.
                 // After them, one dictionary per parameter, for the extractors that fill it.
-                if trait_ == "Handler" {
+                let v = if trait_ == "Handler" {
                     let n = ds.len().min(3);
+                    let mut f = Fields::new();
                     f.insert("answers".into(), Value::list(ds[..n].to_vec()));
                     f.insert("extractors".into(), Value::list(ds[n..].to_vec()));
-                }
-                for (m, _) in td.record.iter().flatten() {
-                    f.insert(m.as_str().into(), Value::Sd(Arc::new(Structural { trait_: trait_.clone(), m: m.clone(), ty: ty.clone(), dicts: ds.clone() })));
-                }
-                let v = Value::rec(f);
+                    Value::rec(f)
+                } else {
+                    let impls = parts.impls.iter().map(|i| self.impl_inside(i, fr)).collect::<R<_>>()?;
+                    let others = parts.others.iter().zip(&ds[parts.params.len()..]).filter_map(|(o, v)| match &o.k {
+                        ExprKind::Derive { trait_, ty, .. } => Some((trait_.clone(), ty.clone(), v.clone())),
+                        _ => None,
+                    });
+                    let with = With { params: ds[..parts.params.len()].to_vec(), impls, others: others.collect() };
+                    structural_dict(trait_, ty, &Arc::new(with))?
+                };
                 self.derived.borrow_mut().insert(node, (ds, v.clone()));
                 return Ok(v);
             }
             _ => {}
         }
-        let key = match &e.k {
-            ExprKind::Ref { h, d: None } => Some(h.clone()),
-            _ => None,
-        };
-        if let Some(k) = &key
-            && let Some(v) = self.impl_cache.borrow().get(k)
-        {
-            return Ok(v.clone());
+        if let ExprKind::Ref { h, d: None } = &e.k {
+            return self.impl_dict(h, vec![]);
         }
         let f = self.eval(e, env, fr)?;
-        let v = self.apply(&f, vec![])?;
-        if let Some(k) = key {
-            self.impl_cache.borrow_mut().insert(k, v.clone());
+        self.apply(&f, vec![])
+    }
+
+    /// An impl that a structural dictionary uses for a type inside its own: what it is for.
+    fn impl_inside(&self, e: &Expr, fr: &Frame) -> R<Impl> {
+        let h = match &e.k {
+            ExprKind::Ref { h, .. } => h.clone(),
+            ExprKind::CRef { i, .. } => format!("{}.{i}", fr.comp),
+            _ => return fail("runtime", "not an impl"),
+        };
+        let d = self.defs.get(&h)?;
+        let Some(TermDef { sig: Type::Fn { ret, .. }, tparams, .. }) = d.as_term() else {
+            return fail("runtime", format!("{} is not an impl", short_hash(&h)));
+        };
+        let Type::Named { args: Some(head), .. } = &**ret else { return fail("runtime", format!("{} is not an impl", short_hash(&h))) };
+        let bounds = flat_bounds(tparams.as_deref()).into_iter().map(|(i, t)| (i as u32, t)).collect();
+        Ok(Impl { head: head.first().cloned().unwrap_or(Type::Unit), bounds, h })
+    }
+
+    /// The dictionary that the impl `h` makes from those it needs.
+    pub(crate) fn impl_dict(&self, h: &str, needs: Vec<Value>) -> R<Value> {
+        if !needs.is_empty() {
+            return self.apply(&Value::Fn(Arc::new(FnVal { h: h.to_string(), dicts: Some(needs) })), vec![]);
         }
+        if let Some(v) = self.impl_cache.borrow().get(h) {
+            return Ok(v.clone());
+        }
+        let v = self.apply(&Value::fn_ref(h), vec![])?;
+        self.impl_cache.borrow_mut().insert(h.to_string(), v.clone());
         Ok(v)
     }
 
@@ -2338,7 +2368,7 @@ impl Runtime {
                 _ => return fail("runtime", format!("{} is not a type", short_hash(h))),
             },
         };
-        let s = Rc::new(Shape { args: args.to_vec(), fields: field_types(&td, h, args), td });
+        let s = Rc::new(Shape { args: args.to_vec(), fields: FieldTypes::of(&td, h, args), td });
         self.shapes.borrow_mut().entry(h.to_string()).or_default().push(s.clone());
         Ok(s)
     }
@@ -2435,28 +2465,6 @@ impl Shape {
             Some((_, ts)) => Ok(ts),
             None => fail("runtime", format!("no variant {c}")),
         }
-    }
-}
-
-/// Field types of a value of named type h<args>, with the type's parameters replaced by args.
-pub(crate) struct FieldTypes {
-    pub record: Option<Vec<(String, Type)>>,
-    pub variants: Option<Vec<(String, Vec<Type>)>>,
-}
-
-fn field_types(td: &TypeDef, h: &str, args: &[Type]) -> FieldTypes {
-    let named = |args: &[Type]| Type::Named { h: h.into(), args: (!args.is_empty()).then(|| args.to_vec()) };
-    // The type inside itself has arguments of its own, as in `type Two<a, b> = { x: a, next: Option<Two<b, a>> }`.
-    let fix = |t: &Type| {
-        map_type(t.clone(), &mut |x| match x {
-            Type::Param { i } if (i as usize) < args.len() => args[i as usize].clone(),
-            Type::SelfRef { args: own } => named(own.as_deref().filter(|own| !own.is_empty()).unwrap_or(args)),
-            x => x,
-        })
-    };
-    FieldTypes {
-        record: td.record.as_ref().map(|r| r.iter().map(|(n, t)| (n.clone(), fix(t))).collect()),
-        variants: td.variants.as_ref().map(|vs| vs.iter().map(|(c, ts)| (c.clone(), ts.iter().map(fix).collect())).collect()),
     }
 }
 

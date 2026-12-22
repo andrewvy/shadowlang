@@ -340,11 +340,47 @@ fn email.read(j: Json): Result<Email, HttpError> { Json.decode(j) }
 "#;
     assert_eq!(edit(&mut cb, src).await, Ok(false));
     round_trips(&mut cb, &["email.read"]).await;
-    // Inside a derived record it would be skipped, so the record is refused, saying what to do.
-    let e =
-        edit_err(&mut cb, "type Signup = { email: Email }\nfn s(req: Request): Result<Text, HttpError> { let b: Signup = Request.decode(req)?; Ok(\"x\") }")
-            .await;
-    assert!(e.contains("S0323") && e.contains("which has its own `Decode`") && e.contains("decode that field as plain data"), "{e}");
+    // A record that holds one uses it too, so nothing but `email.make` makes an Email.
+    let src = "type Signup = { email: Email, others: List<Email> }
+fn email.signup(req: Request): Result<Signup, HttpError> { Request.decode(req) }";
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["email.signup"]).await;
+}
+
+#[tokio::test]
+async fn a_type_whose_parts_need_each_other_without_end_needs_an_impl_of_its_own() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Ranked<a> = { items: List<a> }
+impl<a: Show> Order<Ranked<a>> {
+  fn compare(x: Ranked<a>, y: Ranked<a>): Ordering { Order.compare(Show.show(x.items), Show.show(y.items)) }
+}
+type Listed<a> = { items: List<a> }
+impl<a: Order> Show<Listed<a>> { fn show(x: Listed<a>): Text { Int.toText(List.length(List.sort(x.items))) } }
+type Side<a> = { listed: Listed<a> }
+
+// Each of the two alone is fine, also in a type that is inside itself.
+type Tree = { ranked: Ranked<Tree>, n: Int }
+type Row = { listed: Listed<Row>, n: Int }
+fn trees(a: Tree, b: Tree): Ordering { Order.compare(a, b) }
+fn rows(a: Row): Text { Show.show(a) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["trees", "rows"]).await;
+    for (ty, of, why) in [
+        ("type Node = { r: Ranked<Node>, l: Listed<Node> }", "Node", "its `Order` is made with its `Show`, which is made with its `Order`"),
+        ("type Up<a> = { up: Option<Up<List<a>>>, r: Ranked<a> }", "Up<Int>", "there are types inside that are nested more than 32 deep"),
+        ("type Rise<a> = { r: Ranked<Side<Rise<List<a>>>>, n: Int }", "Rise<Int>", "there are types inside that are nested more than 32 deep"),
+    ] {
+        let e = edit_err(&mut cb, &format!("{ty}\nfn f(x: {of}): Ordering {{ Order.compare(x, x) }}")).await;
+        for part in ["S0323", &format!("`{of}` has no `Order` from its structure"), why, &format!("write `impl Order<{of}> {{ ... }}`")] {
+            assert!(e.contains(part), "{ty}: {part}\n{e}");
+        }
+        // With it there is one.
+        let own =
+            format!("{ty}\nimpl Order<{of}> {{ fn compare(_a: {of}, _b: {of}): Ordering {{ Equal }} }}\nfn f(x: {of}): Ordering {{ Order.compare(x, x) }}");
+        assert_eq!(edit(&mut cb, &own).await, Ok(false), "{ty}");
+    }
 }
 
 #[tokio::test]

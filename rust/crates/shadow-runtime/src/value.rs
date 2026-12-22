@@ -501,11 +501,29 @@ pub struct BuiltinVal {
     pub dicts: Option<Vec<Value>>,
 }
 
+/// A method of a trait that comes from the structure of a type.
 pub struct Structural {
     pub trait_: String,
     pub m: String,
     pub ty: Type,
-    pub dicts: Vec<Value>,
+    pub with: Arc<With>,
+}
+
+/// What such a method takes for the types inside its type (see `shadow_lang::core::DerivedDict`).
+#[derive(Default)]
+pub struct With {
+    /// The trait's dictionary for each type parameter of its type.
+    pub params: Vec<Value>,
+    pub impls: Vec<Impl>,
+    /// Dictionaries of other traits that the impls need, each for a type.
+    pub others: Vec<(String, Type, Value)>,
+}
+
+/// An impl of the trait for a type inside, and for which of its type parameters it needs what.
+pub struct Impl {
+    pub h: String,
+    pub head: Type,
+    pub bounds: Vec<(u32, String)>,
 }
 
 pub struct OpVal {
@@ -1044,7 +1062,7 @@ fn to_json_at(v: &Value, depth: usize) -> serde_json::Value {
                 ("trait", J::String(s.trait_.clone())),
                 ("m", J::String(s.m.clone())),
                 ("ty", serde_json::to_value(&s.ty).unwrap_or(J::Null)),
-                ("dicts", list(&s.dicts)),
+                ("dicts", list(&s.with.params)),
             ],
         ),
         Value::Secret(x) => tagged("secret", vec![("v", to_json(x))]),
@@ -1432,7 +1450,16 @@ impl<'a> Equality<'a, '_> {
             }
             (V::Clo(x), V::Clo(y)) => json || Arc::ptr_eq(x, y),
             (V::Sd(x), V::Sd(y)) => {
-                x.trait_ == y.trait_ && x.m == y.m && x.ty == y.ty && x.dicts.len() == y.dicts.len() && self.all(x.dicts.iter().zip(&y.dicts), json, d)?
+                let (p, q) = (&x.with, &y.with);
+                let others = |w: &'a With| w.others.iter().map(|(.., v)| v);
+                x.trait_ == y.trait_
+                    && x.m == y.m
+                    && x.ty == y.ty
+                    && p.params.len() == q.params.len()
+                    && p.impls.iter().map(|i| &i.h).eq(q.impls.iter().map(|i| &i.h))
+                    && p.others.iter().map(|(t, ty, _)| (t, ty)).eq(q.others.iter().map(|(t, ty, _)| (t, ty)))
+                    && self.all(p.params.iter().zip(&q.params), json, d)?
+                    && self.all(others(p).zip(others(q)), json, d)?
             }
             (V::Op(x), V::Op(y)) => x.eff == y.eff && x.op == y.op,
             (V::Origin(x), V::Origin(y)) => x.url == y.url && (!json || x.h == y.h),

@@ -9,8 +9,8 @@
 //! checker only borrows the tree, so addresses are stable until it returns.
 
 use crate::core::{
-    builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children,
-    parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
+    DerivedDict, FieldTypes, builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff,
+    local_eff, map_children, map_type, parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels};
@@ -105,6 +105,41 @@ pub struct CheckResult {
 /// you know.
 pub fn has_to_agree(trait_: &str) -> bool {
     matches!(trait_, "Eq" | "Order" | "Hash") || builtin_typedef(trait_).is_none()
+}
+
+/// The types looked at for one dictionary, at most, to find those inside with an impl of their
+/// own, and how deep one of them may be nested. A type that is inside itself with ever larger
+/// arguments has no end of them.
+const MOST_INSIDE: usize = 512;
+const DEEPEST_INSIDE: usize = 32;
+
+/// What the bounds of an impl need: which trait, of which type.
+type Needs = Vec<(String, Type)>;
+
+/// What a trait of a type that comes from its structure is made of.
+#[derive(Default)]
+struct Slots {
+    /// The dictionaries of the types it names that have one: a type parameter, or their own impl.
+    dicts: Vec<Expr>,
+    /// Whether a type inside those it names has an impl of its own.
+    impl_inside: bool,
+}
+
+/// What the types inside a type have of their own (see `DerivedDict`).
+#[derive(Default)]
+struct Inside {
+    seen: Vec<Type>,
+    impls: Vec<Expr>,
+    others: Vec<(String, Type, Expr)>,
+}
+
+/// How deep the types that a type names are nested in each other.
+fn type_depth(t: &Type) -> usize {
+    match t {
+        Type::List { a } | Type::Option { a } => 1 + type_depth(a),
+        Type::Named { args: Some(args), .. } => 1 + args.iter().map(type_depth).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Calls whose trait impl comes from the type the caller wants back, not from an argument.
@@ -397,6 +432,11 @@ pub struct Checker<'e> {
     path_hint: Option<Type>,
     /// Field paths used as getter functions, with their record type: elaborated into lambdas.
     getters: HashMap<usize, Type>,
+    /// The dictionaries being made from the structure of a type, for impls inside it that need
+    /// another trait of it: what for, and of which type.
+    deriving: Vec<(String, Type)>,
+    /// The types looked at for the first of `deriving`.
+    looked_inside: usize,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
 }
@@ -552,6 +592,13 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     Ok(CheckResult { effects: declared, performed: perf, holes, def })
 }
 
+/// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
+/// definition: the body of a route's request.
+pub fn dictionary(trait_: &str, t: &Type, via: &str, env: &dyn TypeEnv) -> TResult<Expr> {
+    let w = Want { items: vec![], at: None, via: via.to_string(), around: None };
+    Checker::new(via, env, vec![]).dict_for(trait_, t, &w).map_err(diag)
+}
+
 fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
 }
@@ -589,6 +636,8 @@ impl<'e> Checker<'e> {
             paths: vec![],
             path_hint: None,
             getters: HashMap::new(),
+            deriving: vec![],
+            looked_inside: 0,
             field_effs: HashMap::new(),
         }
     }
@@ -3312,6 +3361,19 @@ impl<'e> Checker<'e> {
 
     /// The canonical impl for a type, applied to the dictionaries its own bounds need.
     fn impl_of(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Option<Expr>> {
+        let Some((r, bounds)) = self.own_impl(trait_, t, w)? else { return Ok(None) };
+        let inside = Want { around: None, ..w.clone() };
+        let ds = bounds.iter().map(|(tr, ty)| self.dict_for(tr, ty, &inside)).collect::<CR<Vec<_>>>()?;
+        let d = (!ds.is_empty()).then_some(ds);
+        Ok(Some(Expr::new(match r.k {
+            ExprKind::Ref { h, .. } => ExprKind::Ref { h, d },
+            ExprKind::BRef { name, .. } => ExprKind::BRef { name, d },
+            k => k,
+        })))
+    }
+
+    /// The canonical impl for a type, and what its own bounds need: which trait, of which type.
+    fn own_impl(&self, trait_: &str, t: &Type, w: &Want) -> CR<Option<(Expr, Needs)>> {
         let Some(k) = head_key(t) else { return Ok(None) };
         let Some((r, def)) = self.env.impl_for(trait_, &k) else { return Ok(None) };
         let head = match &def.sig {
@@ -3327,18 +3389,9 @@ impl<'e> Checker<'e> {
             Fit::No => return Ok(None),
             Fit::Depends => return Err(self.depends(trait_, &r, &head, t, w)),
         }
-        let mut ds = Vec::new();
-        let inside = Want { around: None, ..w.clone() };
-        for (i, tr) in flat_bounds(def.tparams.as_deref()) {
-            let ty = sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
-            ds.push(self.dict_for(&tr, &ty, &inside)?);
-        }
-        let k = match r.k {
-            ExprKind::Ref { h, .. } => ExprKind::Ref { h, d: (!ds.is_empty()).then_some(ds) },
-            ExprKind::BRef { name, .. } => ExprKind::BRef { name, d: (!ds.is_empty()).then_some(ds) },
-            k => k,
-        };
-        Ok(Some(Expr::new(k)))
+        let of = |i: usize| sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
+        let bounds = flat_bounds(def.tparams.as_deref()).into_iter().map(|(i, tr)| (tr, of(i))).collect();
+        Ok(Some((r, bounds)))
     }
 
     /// The error of code whose type parameters decide whether `impl_`, an impl for some uses of a
@@ -3422,16 +3475,116 @@ impl<'e> Checker<'e> {
 
     /// A builtin trait from a type's structure.
     fn derive_dict(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Expr> {
-        let mut d: Vec<Expr> = Vec::new();
+        let mut d = Slots::default();
         let ty = self.desc_derive(trait_, t, t, w, &mut d)?;
-        Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty, d }))
+        if d.impl_inside {
+            return self.derive_through(trait_, t, w);
+        }
+        Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty, d: d.dicts }))
     }
 
-    fn desc_derive(&mut self, trait_: &str, x0: &Type, whole: &Type, w: &Want, d: &mut Vec<Expr>) -> CR<Type> {
+    /// A builtin trait from the structure of a type that has types inside with impls of their
+    /// own: those say what the trait does with their part (see `DerivedDict`).
+    fn derive_through(&mut self, trait_: &str, t: &Type, w: &Want) -> CR<Expr> {
+        if self.deriving.iter().any(|(tr, x)| tr == trait_ && x == t) {
+            let around = self.deriving.last().map(|(tr, _)| tr.clone()).unwrap_or_default();
+            let (tn, around, shown) = (self.trait_name(trait_), self.trait_name(&around), self.show(t));
+            return Err(self.own_needed(
+                trait_,
+                t,
+                w,
+                format!("its {} is made with its {}, which is made with its {}", tick(&tn), tick(&around), tick(&tn)),
+                &shown,
+            ));
+        }
+        if self.deriving.is_empty() {
+            self.looked_inside = 0;
+        }
+        self.deriving.push((trait_.to_string(), t.clone()));
+        let mut found = Inside::default();
+        let r = self.look_inside(trait_, t, &mut found, w);
+        self.deriving.pop();
+        r?;
+        let mut params: Vec<u32> = vec![];
+        walk_type(t, &mut |x| match x {
+            Type::Param { i } if !params.contains(i) => params.push(*i),
+            _ => {}
+        });
+        let place = |t: &Type| {
+            map_type(t.clone(), &mut |x| match x {
+                Type::Param { i } => Type::Param { i: params.iter().position(|p| *p == i).unwrap_or_default() as u32 },
+                x => x,
+            })
+        };
+        let dicts = params.iter().map(|i| self.dict_for(trait_, &Type::Param { i: *i }, w)).collect::<CR<_>>()?;
+        let others = found.others.into_iter().map(|(trait_, t, e)| Expr::new(ExprKind::Derive { trait_, ty: place(&t), d: vec![e] })).collect();
+        Ok(Expr::new(ExprKind::Derive { trait_: trait_.to_string(), ty: place(t), d: DerivedDict::join(dicts, found.impls, others) }))
+    }
+
+    /// Find the impls of `trait_` that a value of type `t` can meet, by going through all types
+    /// inside. Those without one were found to have the trait from their structure.
+    fn look_inside(&mut self, trait_: &str, t: &Type, found: &mut Inside, w: &Want) -> CR<()> {
+        let (h, args) = match t {
+            Type::List { a } | Type::Option { a } => return self.look_inside(trait_, a, found, w),
+            Type::Named { h, args } if !found.seen.contains(t) => (h, args.as_deref().unwrap_or_default()),
+            _ => return Ok(()),
+        };
+        let too_much = if type_depth(t) > DEEPEST_INSIDE {
+            Some(format!("there are types inside that are nested more than {DEEPEST_INSIDE} deep"))
+        } else {
+            (self.looked_inside == MOST_INSIDE).then(|| format!("there are more than {MOST_INSIDE} types inside"))
+        };
+        if let Some(why) = too_much {
+            let (tr, whole) = self.deriving.first().cloned().unwrap_or_else(|| (trait_.to_string(), t.clone()));
+            let shown = self.show(&whole);
+            return Err(self.own_needed(&tr, &whole, w, why, &shown));
+        }
+        self.looked_inside += 1;
+        found.seen.push(t.clone());
+        let Some((r, bounds)) = self.own_impl(trait_, t, w)? else {
+            let td = self.type_def(h)?;
+            if td.opaque.is_none() {
+                for x in FieldTypes::of(&td, h, args).all() {
+                    self.look_inside(trait_, x, found, w)?;
+                }
+            }
+            return args.iter().try_for_each(|a| self.look_inside(trait_, a, found, w));
+        };
+        if !found.impls.contains(&r) {
+            found.impls.push(r);
+        }
+        let inside = Want { around: None, ..w.clone() };
+        for (tr, ty) in bounds {
+            if tr == trait_ {
+                self.desc_derive(trait_, &ty, &ty, &inside, &mut Slots::default())?;
+                self.look_inside(trait_, &ty, found, w)?;
+            } else if !found.others.iter().any(|(x, y, _)| *x == tr && *y == ty) {
+                let d = self.dict_for(&tr, &ty, &inside)?;
+                found.others.push((tr, ty, d));
+            }
+        }
+        Ok(())
+    }
+
+    /// The error of a trait that can't come from a type's structure, though all that is inside has it.
+    fn own_needed(&self, trait_: &str, t: &Type, w: &Want, why: String, shown: &str) -> CErr {
+        let tn = self.trait_name(trait_);
+        self.fail(
+            "S0323",
+            format!("{} has no {} from its structure", tick(shown), tick(&tn)),
+            DiagParts::default()
+                .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{}>", self.show(t)))))
+                .note(why)
+                .help(vec![Help::msg(format!("write {}", tick(&format!("impl {tn}<{shown}> {{ ... }}"))))]),
+            &[],
+        )
+    }
+
+    fn desc_derive(&mut self, trait_: &str, x0: &Type, whole: &Type, w: &Want, d: &mut Slots) -> CR<Type> {
         let x = self.zonk(x0);
-        let slot = |e: Expr, d: &mut Vec<Expr>| {
-            d.push(e);
-            Type::Param { i: (d.len() - 1) as u32 }
+        let slot = |e: Expr, d: &mut Slots| {
+            d.dicts.push(e);
+            Type::Param { i: (d.dicts.len() - 1) as u32 }
         };
         match &x {
             Type::Var { .. } | Type::Param { .. } => {
@@ -3445,7 +3598,7 @@ impl<'e> Checker<'e> {
                 if let Some(i) = self.impl_of(trait_, &x, w)? {
                     return Ok(slot(i, d));
                 }
-                self.check_derivable(trait_, h, &mut HashSet::new(), w)?;
+                d.impl_inside |= self.check_derivable(trait_, h, &mut HashSet::new(), w)?;
                 match args {
                     Some(a) if !a.is_empty() => {
                         let mut out = Vec::new();
@@ -3740,17 +3893,18 @@ impl<'e> Checker<'e> {
         Ok(found.into_iter().map(|f| f.unwrap_or_else(|| Expr::new(ExprKind::Derive { trait_: "Handler".into(), ty: Type::Unit, d: vec![] }))).collect())
     }
 
-    /// A user type can have a builtin trait from its structure: no functions inside, and no inner type with its own impl.
-    fn check_derivable(&mut self, trait_: &str, h: &str, seen: &mut HashSet<String>, w: &Want) -> CR<()> {
+    /// A user type can have a builtin trait from its structure, if there are no functions inside.
+    /// Says whether a type inside has an impl of its own.
+    fn check_derivable(&mut self, trait_: &str, h: &str, seen: &mut HashSet<String>, w: &Want) -> CR<bool> {
         if !seen.insert(h.to_string()) {
-            return Ok(());
+            return Ok(false);
         }
         let tn = self.trait_name(trait_);
         let td = self.type_def(h)?;
         let outer = self.env.type_name(h);
         if td.opaque.is_some() {
             if tables().opaque_traits.get(h).is_some_and(|ts| ts.iter().any(|t| t == trait_)) {
-                return Ok(());
+                return Ok(false);
             }
             return Err(self.fail(
                 "S0321",
@@ -3786,50 +3940,29 @@ impl<'e> Checker<'e> {
         for (_, ts) in td.variants.iter().flatten() {
             fields.extend(ts.iter().cloned());
         }
+        let mut own = false;
         for ft in &fields {
-            self.derivable_field(trait_, ft, &tn, &outer, seen, w)?;
+            own |= self.derivable_field(trait_, ft, &tn, &outer, seen, w)?;
         }
-        Ok(())
+        Ok(own)
     }
 
-    fn derivable_field(&mut self, trait_: &str, ft: &Type, tn: &str, outer: &str, seen: &mut HashSet<String>, w: &Want) -> CR<()> {
+    fn derivable_field(&mut self, trait_: &str, ft: &Type, tn: &str, outer: &str, seen: &mut HashSet<String>, w: &Want) -> CR<bool> {
+        let mut all = |c: &mut Checker, ts: &[Type]| {
+            let mut own = false;
+            for t in ts {
+                own |= c.derivable_field(trait_, t, tn, outer, seen, w)?;
+            }
+            Ok(own)
+        };
         match ft {
-            Type::List { a } | Type::Option { a } => self.derivable_field(trait_, a, tn, outer, seen, w),
+            Type::List { a } | Type::Option { a } => all(self, std::slice::from_ref(&**a)),
+            Type::Named { h, .. } if self.env.impl_for(trait_, h).is_some() => Ok(true),
             Type::Named { h, args } => {
-                if let Some(k) = head_key(ft)
-                    && self.env.impl_for(trait_, &k).is_some()
-                {
-                    let inner = self.env.type_name(h);
-                    return Err(self.fail(
-                        "S0323",
-                        format!("{} contains {}, which has its own {}", tick(outer), tick(&inner), tick(tn)),
-                        DiagParts::default()
-                            .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>"))))
-                            .notes(vec![format!("a structural {} for {} would not use {}'s impl, so it is not made", tick(tn), tick(outer), tick(&inner))])
-                            .help(vec![Help::msg(if trait_ == "Decode" {
-                                format!(
-                                    "decode that field as plain data (Text, Int, a record of them) and build {} from it after decoding, or write {}",
-                                    tick(&inner),
-                                    tick(&format!("impl {tn}<{outer}> {{ ... }}"))
-                                )
-                            } else {
-                                format!("write {}", tick(&format!("impl {tn}<{outer}> {{ ... }}")))
-                            })]),
-                        &[],
-                    ));
-                }
-                self.check_derivable(trait_, h, seen, w)?;
-                for a in args.iter().flatten() {
-                    self.derivable_field(trait_, a, tn, outer, seen, w)?;
-                }
-                Ok(())
+                let own = all(self, args.as_deref().unwrap_or_default())?;
+                Ok(self.check_derivable(trait_, h, seen, w)? || own)
             }
-            Type::SelfRef { args } => {
-                for a in args.iter().flatten() {
-                    self.derivable_field(trait_, a, tn, outer, seen, w)?;
-                }
-                Ok(())
-            }
+            Type::SelfRef { args } => all(self, args.as_deref().unwrap_or_default()),
             Type::Fn { .. } | Type::Request | Type::Response => {
                 let what = if matches!(ft, Type::Fn { .. }) { "a function".to_string() } else { format!("a {}", type_tag(ft)) };
                 Err(self.fail(
@@ -3841,7 +3974,7 @@ impl<'e> Checker<'e> {
                     &[],
                 ))
             }
-            _ => Ok(()),
+            _ => Ok(false),
         }
     }
 
