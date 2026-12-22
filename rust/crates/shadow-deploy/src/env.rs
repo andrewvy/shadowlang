@@ -880,7 +880,8 @@ impl Environments {
         self.write(rec, None).await
     }
 
-    /// Change routes, grants or policy. Route changes are staged until the next promote.
+    /// Change routes, grants or policy. Route changes are staged until the next promote. One that
+    /// changes nothing writes nothing, as a new record ends the approvals given until then.
     pub async fn configure(
         &mut self,
         env: &str,
@@ -921,6 +922,9 @@ impl Environments {
             check_grant(g)?;
         }
         Self::sandbox_check(env, &config.grants)?;
+        if same_config(&config, &cur.config) {
+            return Ok(cur);
+        }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.config = config.clone();
@@ -949,6 +953,9 @@ impl Environments {
             } else {
                 config.extra.insert(k, v);
             }
+        }
+        if same_config(&config, &cur.config) {
+            return Ok(cur);
         }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
@@ -3001,6 +3008,11 @@ fn promoted_of(v: &Value) -> Result<Promoted> {
         .map_err(|e| err("hub", format!("the hub answered with unreadable evidence: {e}")))?;
     let evidence_hash = v.get("evidenceHash").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(Promoted { record, evidence, evidence_hash })
+}
+
+/// Whether two configurations are the same. The order of grants says nothing.
+fn same_config(a: &EnvConfig, b: &EnvConfig) -> bool {
+    sorted(&a.grants) == sorted(&b.grants) && a.routes == b.routes && a.policy == b.policy && a.extra == b.extra
 }
 
 /// What it does to give an environment another configuration.

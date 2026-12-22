@@ -331,6 +331,29 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
     svc.close().await;
 }
 
+/// An environment's record names whose token it was, or the agent at work in that person's terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_names_the_agent_that_uses_a_person_s_token() {
+    let dir = tmp();
+    let svc = start(Arc::new(MemoryStore::new()), dir.clone()).await;
+    let store = client(&svc, add_token(&dir, "human:morgan", &["admin".into()], None).unwrap());
+    let (remote, s): (Arc<dyn RemoteEnvs>, Arc<dyn ObjectStore>) = (store.clone(), store);
+    let opts = EnvOptions { remote: Some(remote), ..Default::default() };
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp().join("keys"), s).unwrap(), opts);
+    envs.cb.init().await.unwrap();
+    envs.cb.edit("main", &EditRequest { source: Some(APP.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
+    assert_eq!(envs.create("prod", Some(routes()), None, None, "agent:a").await.unwrap().signer, "agent:a");
+    let ns = envs.cb.ns_hash_of("main").await.unwrap();
+    assert_eq!(envs.promote("prod", &ns, "human:morgan", PromoteOptions::default()).await.unwrap().record.signer, "human:morgan");
+    let log = |who: &'static str, grants: &[&str]| (who, Some(grants.iter().map(|g| g.to_string()).collect::<Vec<_>>()));
+    for ((says, grants), signer) in
+        [(log("agent:a", &["Log"]), "agent:a"), (log("human:ada", &[]), "human:morgan"), (log("runtime:x", &["Log"]), "human:morgan")]
+    {
+        assert_eq!(envs.configure("prod", None, grants, None, says, None).await.unwrap().signer, signer, "{says}");
+    }
+    svc.close().await;
+}
+
 /// A store that counts reads.
 struct Counted {
     inner: MemoryStore,

@@ -195,6 +195,13 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     w.approve(&set.link).await;
     let e = set.end().with(0);
     assert!(e.out.starts_with("updated prod: grants {Log, Clock}"), "{}", e.out);
+    // What it may do already needs none. What an agent asks for with morgan's sign-in is the agent's.
+    let random = ["env", "set", "prod", "--grant", "+Random", "--as", "agent:claude"];
+    w.run("human:morgan", &random).with(3);
+    assert!(w.ok(&["env", "set", "prod", "--grant", "+Clock"]).starts_with("prod is like that already: grants {Log, Clock}"));
+    let asked: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
+    let who = |r: &Value| (r["initiator"].clone(), r["responsible"].clone());
+    assert_eq!(asked.as_array().unwrap().iter().map(who).collect::<Vec<_>>(), vec![(json!("agent:claude"), json!("human:morgan"))], "{asked}");
     let enroll = w.waits(&["agent", "enroll", "agent:claude", "--ttl", "1d", "--wait=60s"]);
     assert!(enroll.err.contains("It may change every environment that needs no approval."), "{}", enroll.err);
     w.approve(&enroll.link).await;

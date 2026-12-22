@@ -1011,9 +1011,11 @@ impl ProjectService {
             (self.log)(&format!("{who} deleted environment {env} (its record {})", rec.seq));
             return Ok(json_res(200, &json!({ "record": rec.to_value() })));
         }
-        // The record names the token's principal. An admin token may act for the principal the client names.
-        let chosen = if tok.has("admin") { b.get("signer").and_then(Value::as_str).map(str::to_string) } else { None };
-        let signer = if named(&tok.principal) { Some(tok.principal.clone()) } else { chosen.filter(|c| !self.o.no_free_signer || c.starts_with("agent:")) };
+        // The record names the token's principal, or the agent at work in that person's terminal. An
+        // admin token that names nobody may act for the principal the client names.
+        let says = b.get("signer").and_then(Value::as_str);
+        let chosen = says.filter(|c| tok.has("admin") && (!self.o.no_free_signer || c.starts_with("agent:")));
+        let signer = if named(&tok.principal) { Some(crate::requestview::acting(tok, says.unwrap_or_default())) } else { chosen.map(str::to_string) };
         let Some(signer) = signer else { return Err(err("guard", format!("token {} names no agent:<name> or human:<name> to sign as", tok.principal))) };
         let parse = |v: &Value| -> R<Change> {
             let de = |k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
