@@ -2587,36 +2587,75 @@ impl Environments {
 
     /// What carrying out `req` would do to its environment, worked out from the store alone.
     /// `fresh` runs every test again, as someone who approves it needs; otherwise results kept
-    /// from earlier runs count.
+    /// from earlier runs count. An approval covers the version, the entry points and the
+    /// configuration that the request names, so one that is not about exactly those is refused.
     pub async fn evidence_of(&mut self, cur: &EnvRecord, req: &PendingRequest, fresh: bool) -> Result<Evidence> {
-        Ok(match req.kind.as_str() {
-            "promote" => {
-                let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
-                let asked = PromoteOptions { fresh, one_way: true, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)?, ..Default::default() };
-                self.evaluate(&cur.env, &ns, &asked).await?.0
+        let other = |what: &str| err("auth", format!("request {} {what}; refusing to show it", req.id));
+        if req.from != cur.ns {
+            return Err(other(&format!("says that {} serves another version now than it does", cur.env)));
+        }
+        if req.kind == "promote" {
+            let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
+            let asked = PromoteOptions { fresh, one_way: true, drop_pending: vec!["*".into()], grant: grants_asked(cur, req)?, ..Default::default() };
+            let (evidence, entries, ..) = self.evaluate(&cur.env, &ns, &asked).await?;
+            if entries != req.entries {
+                return Err(other(&format!("would serve other code than the routes of {} give in version {}", cur.env, short_hash(&ns))));
             }
-            "rollback" => self.rollback_evidence(cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,
+            return Ok(evidence);
+        }
+        let ns = req.ns.as_deref().unwrap_or_default();
+        if matches!(req.kind.as_str(), "rollback" | "rehash") && !same_json(&req.config, &cur.config) {
+            return Err(other(&format!("is a {}, but changes the configuration of {} too", req.kind, cur.env)));
+        }
+        match req.kind.as_str() {
+            "rollback" => match self.goes_back_to(cur, req).await? {
+                Some(_) => self.rollback_evidence(cur, ns, &req.entries).await,
+                None => Err(other(&format!("would serve something that {} never served as version {}", cur.env, short_hash(ns)))),
+            },
             "rehash" => {
                 // Re-derive the move from the content alone: same code, new hashes, or refuse.
                 let mut rh = Rehash::new(self.store(), shadow_core::hash::write_version(), true);
                 rh.use_stored_map = false;
-                let (ns, entries, _, _) = rehash_parts(&mut rh, cur).await?;
-                if req.ns.as_deref() != Some(ns.as_str()) || req.entries != entries {
-                    return Err(err(
-                        "auth",
-                        format!("request {} is not {}'s code under new hashes: re-deriving it gives {}; refusing to show it", req.id, cur.env, short_hash(&ns)),
-                    ));
+                let (to, entries, _, _) = rehash_parts(&mut rh, cur).await?;
+                if ns != to || req.entries != entries {
+                    return Err(other(&format!("is not {}'s code under new hashes: re-deriving it gives {}", cur.env, short_hash(&to))));
                 }
-                rehash_evidence(cur, ns, entries)
+                Ok(rehash_evidence(cur, to, entries))
             }
-            _ => config_evidence(cur, &req.config),
-        })
+            _ if req.ns != cur.ns || req.entries != cur.entries => Err(other(&format!("changes what {} serves, not only its configuration", cur.env))),
+            _ => Ok(config_evidence(cur, &req.config)),
+        }
+    }
+
+    /// Where in the history of its environment the version is that a request to roll back brings
+    /// back, entry points included. None: it is not there.
+    async fn goes_back_to(&mut self, cur: &EnvRecord, req: &PendingRequest) -> Result<Option<usize>> {
+        for at in (0..cur.history.len()).rev().filter(|i| Some(&cur.history[*i]) == req.ns.as_ref()) {
+            if self.restored(cur, at).await? == req.entries {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Why a request needs people, and how many: by the rule and what the request would do, not by
+    /// what whoever wrote it says.
+    pub async fn needs_of(&mut self, cur: &EnvRecord, req: &PendingRequest) -> Result<Needs> {
+        let trust = self.trust().await?;
+        let Some((trust, rule)) = trust.as_ref().and_then(|t| Some((t, t.rule(&cur.env)?))) else { return Ok(req.needs.clone()) };
+        let back = if req.kind == "rollback" { self.goes_back_to(cur, req).await? } else { None };
+        let history: Vec<String> = match back {
+            Some(at) => cur.history[..at].to_vec(),
+            None => cur.history.iter().chain(&cur.ns).cloned().collect(),
+        };
+        let next = NextView { ns: req.ns.as_deref(), entries: &req.entries, config: &req.config, history: &history };
+        Ok(approval_needed_for(&mut self.cb, trust, rule, cur, &next).await?.needs())
     }
 
     /// Rebuild a request's evidence on this machine, from the store, with fresh test runs,
     /// and check it matches what the request claims. This is what an approver is shown.
     pub async fn review(&mut self, env: &str, id: &str) -> Result<Review> {
-        let Some(req) = self.pending(env, id).await? else { return Err(err("missing", format!("no pending request {id} for {env}"))) };
+        let Some(mut req) = self.pending(env, id).await? else { return Err(err("missing", format!("no pending request {id} for {env}"))) };
         if !request_id_matches(id, &req.env, &req.prev, req.ns.as_deref(), &req.entries, &req.config) {
             return Err(err("auth", format!("request {id} does not match its own contents; refusing to show it")));
         }
@@ -2626,6 +2665,7 @@ impl Environments {
         }
         comments::refuse_over(self.store().as_ref(), &About::promotion(env, id)).await?;
         let evidence = self.evidence_of(&cur, &req, true).await?;
+        req.needs = self.needs_of(&cur, &req).await?;
         let core = evidence_core_hash(&evidence);
         let intents = match (&req.kind[..], &req.ns) {
             ("promote", Some(ns)) => crate::compare::History::default().said(&self.cb, req.from.as_deref(), ns).await,
@@ -2802,19 +2842,10 @@ impl Environments {
             },
         };
         let target = cur.history[at].clone();
-        // Restore exactly what was served before, routes included. Records from before
-        // entryHistory existed fall back to today's live routes, resolved in the old namespace.
         let entry_history = align_history(cur.history.len(), cur.entry_history.as_ref());
         let approval_history = align_history(cur.history.len(), cur.approval_history.as_ref());
         let settings_history = align_history(cur.history.len(), cur.route_settings_history.as_ref());
-        let entries = match entry_history[at].clone() {
-            Some(e) => e,
-            None => {
-                let live: Entries = cur.config.routes.iter().filter(|(r, _)| cur.entries.contains_key(*r)).map(|(a, b)| (a.clone(), b.clone())).collect();
-                let tns = self.cb.get_ns(&target).await?;
-                self.resolve_entries(&tns, &live).await?
-            }
-        };
+        let entries = self.restored(&cur, at).await?;
         let mut evidence = self.rollback_evidence(&cur, &target, &entries).await?;
         // The version comes back with its static outputs: kept ones are reused, collected ones made again.
         let after: Vec<String> = entries.values().cloned().collect();
@@ -2856,6 +2887,18 @@ impl Environments {
         next.signer = signer.into();
         next.key_id = None;
         Ok(self.commit(&cur, &etag, next, evidence, signer, "rollback", responsible).await?.record)
+    }
+
+    /// The entry points that a rollback to the version at `at` in the history brings back: exactly
+    /// what was served then, routes included. Records from before entryHistory existed fall back to
+    /// today's live routes, resolved in the old namespace.
+    async fn restored(&mut self, cur: &EnvRecord, at: usize) -> Result<Entries> {
+        if let Some(e) = align_history(cur.history.len(), cur.entry_history.as_ref()).swap_remove(at) {
+            return Ok(e);
+        }
+        let live: Entries = cur.config.routes.iter().filter(|(r, _)| cur.entries.contains_key(*r)).map(|(a, b)| (a.clone(), b.clone())).collect();
+        let ns = self.cb.get_ns(&cur.history[at]).await?;
+        self.resolve_entries(&ns, &live).await
     }
 
     /// Evidence of a rollback to `target`, serving `entries`: what it does to the tables, whose

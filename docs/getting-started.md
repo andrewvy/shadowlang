@@ -2249,7 +2249,7 @@ impl byName: Order<Planet> {
 fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
 
-You can write an impl for a library's type too, such as a `Show` for the `Money` of a library `money`. If a later release brings one of its own, your code still goes by yours, and `shadow lib upgrade` tells you (`shadowed_impl`). To go by the library's from then on, delete yours with `shadow delete Show.money.Money`: the code that uses it moves over. When two libraries each bring an impl for a type of a third, write your own, which takes the place of both.
+You can write an impl for a library's type too, such as a `Show` for the `Money` of a library `money`. If a later release brings one of its own, your code still goes by yours, and `shadow lib upgrade` tells you (`shadowed_impl`). To go by the library's from then on, delete yours with `shadow delete Show.money.Money`: the code that uses it moves over. When two libraries each bring an impl for a type of a third, write your own, which takes the place of both. Only `Eq`, `Order` and `Hash` have to come from the type's own library (`S0323`), since its code compares values too: to compare them in another way, wrap the type in one of yours.
 
 `==` asks a type's `Eq`, and `<`, `<=`, `>` and `>=` ask its `Order`: the same ones `List.contains` and `List.sort` go by. With this impl two addresses are equal however they are capitalized, and so are two records that differ in nothing else:
 
@@ -2263,7 +2263,7 @@ impl Eq<Email> {
 
 `std.Dec.of(350, 2) == std.Dec.of(35, 1)` is true for the same reason, since 3.50 and 3.5 are the same price, and `<` works on prices, dates, times and durations. A type without an impl of its own is compared by its structure: numbers by size, texts by their code points (so `"Z" < "a"`), lists item by item, variants in the order they are declared (`None` before any `Some`), and records field by field, in the alphabetical order of the field names. When that is not the order you want, write an `impl Order`.
 
-A function can't be compared, nor can a record that holds one, nor a `Secret` (`S0321`; `Secret.equals` compares a secret with a text). `x == None` and `xs == []` ask only whether there is anything, so they work whatever the type inside. An `eq` compares what is inside its two values, as the one above does. `x == y` in there would ask the same `eq` again and never end, so an edit that says so is refused (`endless_recursion`).
+A function can't be compared, nor can a record that holds one, nor a `Secret` (`S0321`; `Secret.equals` compares a secret with a text). `x == None` and `xs == []` ask only whether there is anything, so they work whatever the type inside. Pages, requests and responses can be compared: a function inside one, such as that of an `on:input`, is the same as another when it is the same code with the same values in it. An `eq` compares what is inside its two values, as the one above does. `x == y` in there would ask the same `eq` again and never end, so an edit that says so is refused (`endless_recursion`).
 
 An `opaque type Token = { .. } for issue, spend` can be built, read and matched only by the definitions listed after `for`. `Secret<a>` is opaque to everyone. It has no `Show`, so a secret can't end up in text by accident. Read one with `declassify(s, "reason")`, which performs the irreversible `Declassify` effect.
 
@@ -2832,7 +2832,7 @@ added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (softw
 also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
 ```
 
-Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
 
 Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
 
