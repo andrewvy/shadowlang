@@ -330,6 +330,16 @@ pub fn verify_registration(reg: &Registration, challenge: &[u8], rp_id: &str, or
     Ok((WebAuthnCredential { credential_id: reg.credential_id.clone(), alg: pk.alg, jwk: pk.jwk, rp_id: rp_id.into(), origins: origins.to_vec() }, auth.flags))
 }
 
+/// A passkey registered here before, from its id and the COSE key its registration carried.
+pub fn known_credential(credential_id: &str, cose: &[u8], rp_id: &str, origins: &[String]) -> Result<WebAuthnCredential, String> {
+    let id = b64_decode_lenient(credential_id);
+    if id.is_empty() || b64url(&id) != credential_id {
+        return Err("the credential id is not base64url".into());
+    }
+    let pk = cose_to_jwk(&cbor_decode(cose)?)?;
+    Ok(WebAuthnCredential { credential_id: credential_id.into(), alg: pk.alg, jwk: pk.jwk, rp_id: rp_id.into(), origins: origins.to_vec() })
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AssertionCheck {
     pub ok: bool,
