@@ -792,16 +792,6 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     matter
 }
 
-/// Whether `d` is an impl that says what of a value with labelled fields goes into its JSON, say.
-/// Where such a value is written, the check looks into the impl's code (`given_by`).
-pub fn shows_labelled(d: &TermDef, env: &dyn TypeEnv) -> bool {
-    let mut any = false;
-    if d.impl_.as_ref().is_some_and(|i| takes_all(&i.trait_)) {
-        walk_type(&d.sig, &mut |t| any = any || labelled(t, env));
-    }
-    any
-}
-
 /// Whether the named type `t` has a label, or a type inside it. Its arguments are looked at on
 /// their own.
 fn labelled(t: &Type, env: &dyn TypeEnv) -> bool {

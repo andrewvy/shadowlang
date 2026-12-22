@@ -96,3 +96,38 @@ async fn partial_edits_match_whole_namespace_edits() {
     assert!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) > 0, "no namespace index was written");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Where data has a label, the check follows the code: also into the impls that the checker picked
+/// for what a definition calls. No name in the edit says that it needs those.
+#[tokio::test]
+async fn the_code_of_a_picked_impl_is_loaded() {
+    let dir = std::env::temp_dir().join(format!("shadow-nsindex-picked-{}", std::process::id()));
+    let full = Side::new(None).await;
+    let partial = Side::new(Some(dir.clone())).await;
+    let steps = [
+        source(
+            "type Planet = { name: Text, moons: Int }\n\
+             type User = { name: Text @Personal, home: Planet }\n\
+             trait Describe<a> {\n  fn describe(x: a): Text\n}\n\
+             fn deep(t: Text): Text { t ++ \"!\" }\n\
+             fn mark(t: Text): Text { deep(t) }\n\
+             fn say<a: Describe>(x: a): Text { Describe.describe(x) }\n\
+             impl Describe<Planet> {\n  fn describe(p: Planet): Text { mark(p.name) }\n}\n",
+        ),
+        source("fn about(p: Planet): Text { say(p) }\nfn card(u: User): Text @Personal { u.name ++ about(u.home) }\n"),
+        // An impl of the edit's own, which goes on into stored code.
+        source(
+            "type Moon = { of: Text }\n\
+             impl Describe<Moon> {\n  fn describe(m: Moon): Text { mark(m.of) }\n}\n\
+             fn aboutMoon(m: Moon): Text { say(m) }\n\
+             fn moonCard(u: User, m: Moon): Text @Personal { u.name ++ aboutMoon(m) }\n",
+        ),
+    ];
+    for (i, req) in steps.iter().enumerate() {
+        // This one first: what a check finds out about stored code is kept for the thread.
+        let b = partial.edit(req).await;
+        assert!(b.is_ok(), "step {i}: {b:?}");
+        assert_eq!(full.edit(req).await, b, "step {i} differs");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
