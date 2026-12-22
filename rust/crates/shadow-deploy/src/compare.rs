@@ -148,7 +148,7 @@ impl History {
         self.heads.clone().unwrap_or_default()
     }
 
-    async fn patch(&mut self, cb: &Codebase, h: &str) -> Option<Arc<PatchObj>> {
+    pub async fn patch(&mut self, cb: &Codebase, h: &str) -> Option<Arc<PatchObj>> {
         if let Some(p) = self.read.get(h) {
             return Some(p.clone());
         }

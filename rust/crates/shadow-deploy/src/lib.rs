@@ -7,6 +7,7 @@ pub mod fly;
 pub mod gc;
 pub mod hub;
 pub mod keys;
+pub mod lineage;
 pub mod platform;
 pub mod records;
 pub mod requests;
