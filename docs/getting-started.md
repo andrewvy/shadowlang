@@ -2719,7 +2719,7 @@ fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
 pub table visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 }
 ```
 
-An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. A release that would leave rows behind can't be published (S0918).
+An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. A new `Option` field needs no migration, as in an app. A release that would leave rows behind can't be published (S0918).
 
 ### Upgrading
 

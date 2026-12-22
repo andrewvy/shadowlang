@@ -1228,6 +1228,19 @@ pub fn invite(email: Text): Unit / {Db<invites>} { Table.put(invites, email, "")
     assert_eq!((t.name.as_str(), t.from.as_ref().map(Vec::len)), ("acme/accounts.sessions", Some(1)));
 }
 
+/// As in an app: rows that only lack optional fields move by themselves.
+#[tokio::test]
+async fn a_new_optional_field_needs_no_migration_in_a_library() {
+    let (mut lib, reg, signer) = accounts().await;
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/accounts", Some(&reg), &[])).await.unwrap();
+    edit(&mut lib, "type Session = { email: Text, at: Option<Int> }\npub fn signUp(email: Text): Unit / {Db<users>, Db<sessions>} { Table.put(users, email, User { email: email }); Table.put(sessions, email, Session { email: email, at: None }) }").await;
+    let r = publish(&mut lib, &reg, &signer, "acme/accounts", "1.0.1").await.unwrap();
+    assert!(r.diff.retyped.is_empty(), "{:?}", r.diff);
+    let (_, r) = upgrade_library(&mut app, &up("accounts", &reg)).await.unwrap();
+    assert!(r.unwrap().todos.is_empty());
+}
+
 #[tokio::test]
 async fn every_library_in_an_app_uses_one_version_of_a_table() {
     let (mut lib, reg, signer) = accounts().await;
