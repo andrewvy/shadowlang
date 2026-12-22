@@ -197,6 +197,7 @@ impl Codebase {
             origin: None,
             labels: None,
             asset: Some(meta),
+            signal: None,
         })
     }
 }
@@ -327,8 +328,8 @@ fn topo_types<'a>(decls: &[&'a Decl]) -> CbResult<Vec<&'a Decl>> {
                     type_refs(&m.ret, &mut refs);
                 }
             }
-            Decl::Type { record, variants, .. } => {
-                for (_, t) in record.iter().flatten() {
+            Decl::Type { record, variants, signal, .. } => {
+                for t in record.iter().flatten().map(|(_, t)| t).chain(signal) {
                     type_refs(t, &mut refs);
                 }
                 for (_, ts) in variants.iter().flatten() {
@@ -560,6 +561,7 @@ impl Retype<'_, '_> {
         let mut nd: TypeDef = td.clone();
         nd.record = td.record.as_ref().map(|r| r.iter().map(|(f, t)| (f.clone(), sub_type(t, &m))).collect());
         nd.variants = td.variants.as_ref().map(|v| v.iter().map(|(c, ts)| (c.clone(), ts.iter().map(|t| sub_type(t, &m)).collect())).collect());
+        nd.signal = td.signal.as_ref().map(|t| sub_type(t, &m));
         let def = Def::Type(nd);
         let nh = def_hash(&def);
         cb.put_def(&nh, StoredDef::One { v: 1, def });
@@ -999,8 +1001,8 @@ impl Codebase {
                     }
                 }
                 written.insert(d.name().to_string(), lookups.types());
-                // An asset is a value, named like one: the type-name lint is not for it.
-                if !td.trait_ && td.asset.is_none() {
+                // An asset or a signal is a value, named like one: the type-name lint is not for it.
+                if !td.trait_ && td.asset.is_none() && td.signal.is_none() {
                     let ctors: Vec<String> = td.variants.iter().flatten().map(|(c, _)| c.clone()).collect();
                     for f in lint_type(d.name(), &ctors, Some(d.pos()), req.source.as_deref()) {
                         findings.push((d.name().to_string(), f));

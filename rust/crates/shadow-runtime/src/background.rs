@@ -32,6 +32,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use shadow_core::nested;
 use shadow_store::{ObjectStore, StoreError};
+use std::collections::BTreeSet;
 
 /// How long a claim lasts without being renewed. A running server renews it every third of this.
 pub const LEASE_MS: i64 = 30_000;
@@ -405,6 +406,9 @@ pub struct FlowStart {
     pub f: String,
     pub arg: serde_json::Value,
     pub started: i64,
+    /// The signals that its code can wait for ([`crate::durable::signals_of`]).
+    #[serde(default)]
+    pub signals: BTreeSet<String>,
 }
 
 pub fn flows_dir(env: &str) -> String {
@@ -510,13 +514,27 @@ pub async fn flow_signal(store: &dyn ObjectStore, env: &str, id: &str, name: &st
     Ok(store.get(&signal_key(env, id, name, n)).await?.and_then(|o| nested::from_str::<serde_json::Value>(&o.body).ok()).and_then(|v| v.get("v").cloned()))
 }
 
-/// Send a signal to a run: false if there is no such run or it has ended. A sleeping run
-/// waiting on this signal is woken.
-pub async fn send_flow_signal(store: &dyn ObjectStore, env: &str, id: &str, name: &str, value: &serde_json::Value, now: i64) -> Result<bool> {
+/// What came of sending a signal to a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Yes,
+    /// There is no such run, or it has ended.
+    NoRun,
+    /// The code that the run started on has no such signal, or sends something else with it.
+    NotForIt,
+}
+
+/// Send a signal to a run. A sleeping run that waits for it is woken.
+pub async fn send_flow_signal(store: &dyn ObjectStore, env: &str, id: &str, name: &str, value: &serde_json::Value, now: i64) -> Result<Sent> {
     let sk = flow_state_key(env, id);
-    match get_state(store, &sk).await? {
-        Some((s, _)) if !s.finished_state() => {}
-        _ => return Ok(false),
+    let (state, start) = futures::try_join!(get_state(store, &sk), flow_start(store, env, id))?;
+    match (state, start) {
+        (Some((s, _)), Some(start)) if !s.finished_state() => {
+            if !start.signals.contains(name) {
+                return Ok(Sent::NotForIt);
+            }
+        }
+        _ => return Ok(Sent::NoRun),
     }
     let prefix = format!("{}signals/{}/", run_dir(env, id), seg(name));
     let mut n = store.list(&prefix).await?.len() as u32 + 1;
@@ -525,7 +543,7 @@ pub async fn send_flow_signal(store: &dyn ObjectStore, env: &str, id: &str, name
         n += 1;
     }
     wake_flow(store, env, id, |s| s.waits.iter().any(|(w, _)| w == name)).await?;
-    Ok(true)
+    Ok(Sent::Yes)
 }
 
 /// Move a sleeping run to ready if `wakes` says so.
@@ -572,16 +590,24 @@ mod tests {
         let s = MemoryStore::new();
         let id = "wf_1_abc";
         assert!(run_id_ok(id) && !run_id_ok("wf_../x") && !run_id_ok("job_1"));
-        start_flow(&s, "dev", id, &FlowStart { f: "sh1_f".into(), arg: json!("x"), started: 5 }).await.unwrap();
+        let signals = ["ok".to_string(), "other".to_string()].into();
+        start_flow(&s, "dev", id, &FlowStart { f: "sh1_f".into(), arg: json!("x"), started: 5, signals }).await.unwrap();
         assert_eq!(active_flows(&s, "dev").await.unwrap(), vec![id.to_string()]);
         let (st, _) = get_state(&s, &flow_state_key("dev", id)).await.unwrap().unwrap();
         assert!(st.claimable(0));
         // Sleeping on "ok": a send of another signal doesn't wake it; one of "ok" does.
         set_job_state_at(&s, &flow_state_key("dev", id), RunState { state: "sleeping".into(), wake: Some(1000), waits: vec![("ok".into(), 1)], ..st }).await;
-        assert!(send_flow_signal(&s, "dev", id, "other", &json!(1), 6).await.unwrap());
+        let send = |id: &'static str, name: &'static str, value, now| {
+            let s = &s;
+            async move { send_flow_signal(s, "dev", id, name, &value, now).await.unwrap() }
+        };
+        assert_eq!(send(id, "other", json!(1), 6).await, Sent::Yes);
         assert_eq!(get_state(&s, &flow_state_key("dev", id)).await.unwrap().unwrap().0.state, "sleeping");
-        assert!(send_flow_signal(&s, "dev", id, "ok", &json!(true), 7).await.unwrap());
-        assert!(send_flow_signal(&s, "dev", id, "ok", &json!(false), 8).await.unwrap());
+        // One that its code doesn't have is not kept for it.
+        assert_eq!(send(id, "new", json!(1), 6).await, Sent::NotForIt);
+        assert_eq!(flow_signal(&s, "dev", id, "new", 1).await.unwrap(), None);
+        assert_eq!(send(id, "ok", json!(true), 7).await, Sent::Yes);
+        assert_eq!(send(id, "ok", json!(false), 8).await, Sent::Yes);
         assert_eq!(get_state(&s, &flow_state_key("dev", id)).await.unwrap().unwrap().0.state, "ready");
         assert_eq!(flow_signal(&s, "dev", id, "ok", 1).await.unwrap(), Some(json!(true)));
         assert_eq!(flow_signal(&s, "dev", id, "ok", 2).await.unwrap(), Some(json!(false)));
@@ -594,9 +620,9 @@ mod tests {
         // An ended run takes no signals.
         end_flow(&s, "dev", id).await;
         set_job_state_at(&s, &flow_state_key("dev", id), RunState { state: "done".into(), ..RunState::running("m", 1, 0) }).await;
-        assert!(!send_flow_signal(&s, "dev", id, "ok", &json!(true), 9).await.unwrap());
+        assert_eq!(send(id, "ok", json!(true), 9).await, Sent::NoRun);
         assert!(active_flows(&s, "dev").await.unwrap().is_empty());
-        assert!(!send_flow_signal(&s, "dev", "wf_none", "ok", &json!(true), 9).await.unwrap());
+        assert_eq!(send("wf_none", "ok", json!(true), 9).await, Sent::NoRun);
     }
 
     async fn set_job_state_at(s: &MemoryStore, k: &str, next: RunState) {

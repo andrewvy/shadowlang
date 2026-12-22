@@ -5894,30 +5894,6 @@
    }
   ],
   [
-   "Signal.called",
-   {
-    "sig": {
-     "t": "fn",
-     "params": [
-      {
-       "t": "Text"
-      }
-     ],
-     "ret": {
-      "t": "named",
-      "h": "Signal",
-      "args": [
-       {
-        "t": "gen",
-        "n": "a"
-       }
-      ]
-     },
-     "eff": []
-    }
-   }
-  ],
-  [
    "Durable.sleep",
    {
     "sig": {

@@ -590,7 +590,7 @@ impl Parser {
                 );
             }
             self.next();
-            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: Some(u.v), asset: None, pos: t.pos });
+            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: Some(u.v), asset: None, signal: None, pos: t.pos });
         }
         // `asset logo = "ui/logo.png"`: a file kept in the code store by its hash.
         if self.is_kw("asset") && self.peek(1).t == T::Ident && self.is_sym_at("=", at) {
@@ -602,7 +602,23 @@ impl Parser {
                 return self.fail(&u, "an asset is a file path in quotes", DiagParts::default().id("S0105").label("write `asset logo = \"ui/logo.png\"`"));
             }
             self.next();
-            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: Some(u.v), pos: t.pos });
+            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: Some(u.v), signal: None, pos: t.pos });
+        }
+        // `signal approved: Bool`: what a workflow can wait for, and what is sent with it.
+        if self.is_kw("signal") && self.peek(1).t == T::Ident {
+            self.next();
+            let name = self.dotted_name("a signal name")?;
+            if !self.is_sym(":") {
+                let help = Help::msg(format!("write the type of what is sent with it: `signal {name}: Bool`"));
+                return self.fail(
+                    &self.p().clone(),
+                    "a signal needs a type",
+                    DiagParts::default().id("S0100").label("expected `:` and a type").help(vec![help]),
+                );
+            }
+            self.next();
+            let signal = Some(self.ty()?);
+            return Ok(Decl::Type { name, params: None, record: None, variants: None, opaque: None, origin: None, asset: None, signal, pos: t.pos });
         }
         let opaque = self.is_kw("opaque") && self.peek(1).is_ident("type");
         if opaque {
@@ -639,7 +655,7 @@ impl Parser {
                 }
                 self.expect_sym("}", None)?;
                 let opaque = self.friends(opaque)?;
-                return Ok(Decl::Type { name, params, record: Some(fields), variants: None, opaque, origin: None, asset: None, pos: t.pos });
+                return Ok(Decl::Type { name, params, record: Some(fields), variants: None, opaque, origin: None, asset: None, signal: None, pos: t.pos });
             }
             let mut variants = Vec::new();
             if self.is_sym("|") {
@@ -668,7 +684,7 @@ impl Parser {
                 }
             }
             let opaque = self.friends(opaque)?;
-            return Ok(Decl::Type { name, params, record: None, variants: Some(variants), opaque, origin: None, asset: None, pos: t.pos });
+            return Ok(Decl::Type { name, params, record: None, variants: Some(variants), opaque, origin: None, asset: None, signal: None, pos: t.pos });
         }
         if self.is_kw("effect") && self.peek(1).t == T::Ident {
             self.next();

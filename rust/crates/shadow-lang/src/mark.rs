@@ -87,7 +87,9 @@ fn stretches(toks: &[Tok], known: &dyn Fn(&str) -> Option<Mark>) -> Vec<(Pos, Po
             T::Ident => {
                 let after_dot = i >= 2 && toks[i - 2].is_sym(".");
                 let label = toks.get(i).is_some_and(|n| n.is_sym(":") || n.is_sym("="));
-                if WORDS.contains(&t.v.as_str()) && !after_dot && !label {
+                // Two that open a declaration only before its name.
+                let opens = matches!(t.v.as_str(), "asset" | "signal") && toks.get(i).is_some_and(|n| n.t == T::Ident);
+                if (WORDS.contains(&t.v.as_str()) || opens) && !after_dot && !label {
                     out.push((t.pos, t.end, Mark::Keyword));
                     continue;
                 }

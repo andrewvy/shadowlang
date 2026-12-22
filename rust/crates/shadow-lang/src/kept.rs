@@ -40,6 +40,22 @@ pub fn carries(name: &str) -> bool {
 /// How [unkept] names a secret.
 pub const SECRET: &str = "a secret";
 
+/// Why something that holds `bad` ([unkept]) can't go with a job, a workflow or a signal, and what
+/// to keep instead.
+pub fn why_not_sent(bad: &str) -> (&'static str, &'static str) {
+    match bad {
+        SECRET => (
+            "it is written down as it is, so whoever can read the data could read the secret",
+            "keep what the secret is found by, such as its name for `Secrets.get`, or the text that `Seal.seal` gives",
+        ),
+        "markup" => (
+            "it is written down and read back later, maybe by another server, and what an event in markup sends may be a function",
+            "keep the data the markup is made from, and make the markup from it there",
+        ),
+        _ => ("it is written down and read back later, maybe by another server", "keep the data it is made from"),
+    }
+}
+
 /// What `t`, or a type it is made of, holds that can't be kept there, in words. None if there is
 /// nothing: a type parameter is not looked at, since only its caller knows what it stands for.
 pub fn unkept(t: &Type, kept: Kept, type_def: &dyn Fn(&str) -> Option<TypeDef>) -> Option<String> {

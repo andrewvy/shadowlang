@@ -116,8 +116,8 @@ pub fn decl_sites(d: &Decl, lookup: &dyn SiteLookup, first_line: Option<&str>) -
                 w.ty(&m.ty, None);
             }
         }
-        Decl::Type { name, record, variants, .. } => {
-            for (_, t) in record.iter().flatten() {
+        Decl::Type { name, record, variants, signal, .. } => {
+            for t in record.iter().flatten().map(|(_, t)| t).chain(signal) {
                 w.ty(t, Some(name));
             }
             for (_, ts) in variants.iter().flatten() {

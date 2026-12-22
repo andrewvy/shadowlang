@@ -414,6 +414,9 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         // which `shadow edit` reads back from the code store.
         return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
     }
+    if let Some(t) = &d.signal {
+        return format!("signal {name}: {}", print_type(t, names, None, &[]));
+    }
     let tps: Vec<String> = d.params.clone().unwrap_or_default();
     // Printed without who may see inside, the type would be read back open to nobody, or to all.
     let (opaque, friends) = match d.opaque.as_deref() {
@@ -1131,7 +1134,7 @@ impl<'a> Printer<'a> {
             ExprKind::List { items } => format!("[{}]", all(items, scope, depth).join(", ")),
             ExprKind::Hole { name } => format!("?{}", if name.is_empty() { "hole" } else { name }),
             ExprKind::Op { eff, op } => format!("{}.{op}", trait_name(eff, self.names)),
-            ExprKind::Origin { h } | ExprKind::Asset { h } => trait_name(h, self.names),
+            ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => trait_name(h, self.names),
             ExprKind::Resume { v, s } => {
                 format!("resume({}{})", self.expr(v, scope, depth), s.as_ref().map_or(String::new(), |s| format!(", {}", self.expr(s, scope, depth))))
             }

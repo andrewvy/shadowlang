@@ -74,6 +74,7 @@ async fn a_renamed_definition_saves_again_as_itself() {
         ("Fail2", "effect Fail2<x> { fn stop(why: x): Never }"),
         ("Loud", "trait Loud<a> { fn loud(x: a): Text }"),
         ("api", "origin api = \"https://api.example.com\""),
+        ("approved", "signal approved: Bool"),
         ("counts", "table counts: Table<Text, Int>"),
         ("tree", "type tree = Leaf | Node(tree, Int, tree)"),
         ("Token", "opaque type Token = { raw: Text } for token.make\nfn token.make(raw: Text): Token { Token { raw: raw } }"),

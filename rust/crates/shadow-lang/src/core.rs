@@ -538,6 +538,11 @@ pub fn table_effects(t: &Type) -> Option<Vec<String>> {
     }
 }
 
+/// The type that a declared signal has in code: `Signal<a>`, for what is sent with it.
+pub fn signal_type(sent: &Type) -> Type {
+    named_args("Signal", vec![sent.clone()])
+}
+
 /// The type of a table with these effects, written the short way if it can be.
 pub fn table_of(key: Type, row: Type, eff: Vec<String>) -> Type {
     let mut args = vec![key, row];
@@ -849,6 +854,7 @@ pub fn map_term_types(d: &TermDef, f: &mut dyn FnMut(Type) -> Type) -> TermDef {
             ExprKind::Op { eff, op } => ExprKind::Op { eff: tk(eff, f), op },
             ExprKind::Origin { h } => ExprKind::Origin { h: tk(h, f) },
             ExprKind::Asset { h } => ExprKind::Asset { h: tk(h, f) },
+            ExprKind::Signal { h } => ExprKind::Signal { h: tk(h, f) },
             ExprKind::Handle { eff, args, state, body, ops, ret } => ExprKind::Handle {
                 eff: tk(eff, f),
                 args: args.map(|a| a.into_iter().map(|t| map_type(t, f)).collect()),
@@ -910,6 +916,9 @@ pub fn direct_deps(d: &Def) -> (BTreeSet<String>, BTreeSet<String>) {
                 for t in ts {
                     add_type(t, &mut types);
                 }
+            }
+            if let Some(t) = &td.signal {
+                add_type(t, &mut types);
             }
         }
         Def::Lib(l) => terms.extend(l.exports.values().cloned()),
@@ -996,7 +1005,7 @@ pub fn walk_term_types(d: &TermDef, f: &mut dyn FnMut(&Type)) {
     walk_expr(&d.body, &mut |e| match &e.k {
         ExprKind::Method { trait_, .. } => tk(trait_, f),
         ExprKind::Op { eff, .. } => tk(eff, f),
-        ExprKind::Origin { h } | ExprKind::Asset { h } => tk(h, f),
+        ExprKind::Origin { h } | ExprKind::Asset { h } | ExprKind::Signal { h } => tk(h, f),
         ExprKind::Handle { eff, args, state, .. } => {
             tk(eff, f);
             for t in args.iter().flatten() {
