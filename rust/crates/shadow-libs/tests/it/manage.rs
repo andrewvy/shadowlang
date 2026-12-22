@@ -777,7 +777,12 @@ async fn a_library_that_compares_a_shared_type_agrees_on_its_eq() {
             "acme/folder",
             "type Tin = { of: List<color.Color> }\npub fn first(cs: List<color.Color>): Bool { let tin = Tin { of: cs }; Some(tin) != Some(Tin { of: [] }) }",
         ),
-        ("acme/paint", "pub fn red(c: color.Color): Bool { c.r == 255 && [c.g] == [0] && c.name != \"\" }"),
+        (
+            "acme/paint",
+            "pub fn red(c: color.Color): Bool { c.r == 255 && [c.g] == [0] && c.name != \"\" }\n\
+             // A test performs effects without saying so.\n\
+             test redIsKept { Db.put(\"red\", if red(color.Color { r: 255, g: 0, name: \"red\" }) { \"yes\" } else { \"no\" }); Db.get(\"red\") == Some(\"yes\") }",
+        ),
     ] {
         let mut lib = fresh().await;
         add_library(&mut lib, old()).await.unwrap();
