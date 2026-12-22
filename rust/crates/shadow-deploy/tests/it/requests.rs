@@ -12,7 +12,9 @@ async fn fresh() -> Codebase {
     cb
 }
 
+/// An edit at a time of its own: changes made in the same millisecond go in the order of their ids.
 async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str, author: &str) {
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let req = EditRequest { source: Some(src.into()), author: author.into(), intent: intent.into(), ..Default::default() };
     cb.edit(branch, &req).await.unwrap();
 }

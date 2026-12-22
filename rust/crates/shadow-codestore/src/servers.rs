@@ -52,8 +52,8 @@ impl Servers {
         let mut all = self.0.lock().unwrap();
         let here = all.entry(env.to_string()).or_default();
         here.retain(|k, seen| {
-            // The same one, from before it had an address or said anything.
-            let before = says && k.by == key.by && (!seen.says || k.at.is_none() && key.at.is_some() && k.host == key.host);
+            // The same one, from before it said anything, or before it started again: only then has it no address yet.
+            let before = says && k.by == key.by && (!seen.says || k.at.is_none() != key.at.is_none() && k.host == key.host);
             seen.when.elapsed() < GONE && !before
         });
         // Someone uses the token of a server for a command.
@@ -109,6 +109,9 @@ mod tests {
         let one = json!({ "name": "web1", "by": web1, "host": "vm", "ns": "sh2_ab", "seq": 7, "at": at, "shared": true, "stays": null });
         assert_eq!(all.of("prod"), [one]);
         assert!(all.of("dev").is_empty());
+        // It starts again, and has no address until it listens.
+        say(json!(null));
+        assert_eq!(all.of("prod").iter().map(|s| s["at"].clone()).collect::<Vec<_>>(), [json!(null)]);
 
         // One behind a translation of addresses is where its requests come from, if that is known.
         for (env, from, at) in [("a", None, None), ("b", Some("10.0.0.7"), None), ("c", Some("1.2.3.4"), Some("http://1.2.3.4:8080"))] {
