@@ -78,6 +78,16 @@ pub fn Text.endsWith(t: Text, suffix: Text): Bool {
   Text.length(suffix) <= Text.length(t) && Text.join(List.drop(Text.chars(t), Text.length(t) - Text.length(suffix)), "") == suffix
 }
 
+/// Where `part` first starts in `t`, counting characters from 0.
+///
+/// ```
+/// Text.indexOf("a=b=c", "=") == Some(1)
+/// Text.indexOf("abc", "=") == None
+/// ```
+pub fn Text.indexOf(t: Text, part: Text): Option<Int> {
+  if part == "" { Some(0) } else { if Text.contains(t, part) { Option.map(List.get(Text.split(t, part), 0), Text.length) } else { None } }
+}
+
 /// Whether `t` has `part` in it, taking capitals and small letters as the same.
 ///
 /// ```

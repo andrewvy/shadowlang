@@ -578,7 +578,7 @@ pub async fn std_release() -> Result<Arc<StdRelease>> {
 /// every std file: a large part of `shadow lib add` or `lib publish`). tests/known_std.rs
 /// builds std and checks these.
 pub const TOOLCHAIN_STD: &[(&str, &str)] =
-    &[("sh1", "sh1_8b50fc31377d57d2664cef69d98386b6"), ("sh2", "sh2_2eb57874d4dc07003ce24c9ae156d5b99895012ed5a183a2db7a34ae07ba1d8e")];
+    &[("sh1", "sh1_4ee22ffd8a9c9bad5aff278d911fc9ed"), ("sh2", "sh2_deae8a16b31d40c957ffe3555e2344f51ea5fef68d7957c49f22c43ec04f83d4")];
 
 /// The hash of the std this toolchain builds, when it is known without building it (not with
 /// SHADOW_STD_SOURCE, which builds std from another folder).

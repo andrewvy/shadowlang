@@ -135,6 +135,19 @@ pub fn Option.okOr<a, x>(o: Option<a>, err: x): Result<a, x> {
   }
 }
 
+/// What a [Patch] sets, or `old` when the request left the field out.
+///
+/// ```
+/// Patch.or(Set("new"), "old") == "new"
+/// Patch.or(Keep, "old") == "old"
+/// ```
+pub fn Patch.or<a>(p: Patch<a>, old: a): a {
+  match p {
+    Set(x) => x,
+    Keep => old,
+  }
+}
+
 /// Whether a result is `Ok`.
 ///
 /// ```
