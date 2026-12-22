@@ -101,6 +101,22 @@ like any other object. The cache keeps `packs/` and `dicts/` too, and serves a c
 while it still matches its name; a copy that doesn't is dropped and read again, and bytes that
 don't match their name are never kept.
 
+### Names that share a hash
+
+Code refers to code by hash, and names whose definitions have the same body hold the same hash.
+Where that leaves open which of them a definition was written with, the namespace keeps the name
+beside its map (`rust/crates/shadow-codebase/src/names.rs`), so that an edit of one name moves
+that name's callers and nobody else's:
+
+```json
+{"v":1,"names":{"a":"sh2_1...","b":"sh2_1...","c":"sh2_2..."},"written":{"c":{"sh2_1...":"b"}}}
+```
+
+Without an entry, a definition is taken to call a hash by the first name that holds it. The key
+of a namespace with `written` is the hash of `{"ns": names, "written": written}`; most have
+nothing to keep, and are stored and hashed as their names alone. Builds from before this read
+those, and refuse one that has `written`. A library release has the names only.
+
 ### Namespaces as changes
 
 A namespace maps every name of a branch to a hash, so each edit writes the whole map again
@@ -111,9 +127,9 @@ as the change from one written or read before (`rust/crates/shadow-store/src/nsd
 {"v":2,"base":"<ns hash>","add":{"name":"sh1_...",...},"remove":["name",...]}
 ```
 
-Its key is still `ns/<hash_of({"ns": full map})>`. The store rebuilds the full namespace,
-`{"v":1,"names":{...}}` with names in UTF-16 order, before anything else sees it, so the
-codebase checks its hash as it always has, and code that copies objects to another store
+Its `written`, if it has any, goes along whole. Its key is still the hash of the full namespace.
+The store rebuilds that, `{"v":1,"names":{...}}` with names in UTF-16 order, before anything else
+sees it, so the codebase checks its hash as it always has, and code that copies objects to another store
 (library publishing, a server's kept copies, a Hub) gets the whole namespace. A namespace is
 stored whole when its chain of bases would pass 32 links, when the change is more than half the
 map, or when rebuilding it would not give back the exact same bytes. A namespace is never a

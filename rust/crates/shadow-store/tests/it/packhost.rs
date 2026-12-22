@@ -187,38 +187,67 @@ async fn namespaces_stored_as_changes_are_checked_in_full() {
     let n1 = names(&[("a", "h1"), ("b", "h2"), ("c", "h3"), ("d", "h4")]);
     let h1 = ns_hash(&n1);
     // The base goes up whole; later ones as changes from it, from the store and in one pack.
-    h.accept(pack_of(&[(format!("ns/{h1}"), nsdelta::render_full(&n1))]), anyone).await.unwrap();
+    h.accept(pack_of(&[(format!("ns/{h1}"), nsdelta::render_full(&n1, None))]), anyone).await.unwrap();
     let n2 = nsdelta::apply(&n1, &names(&[("e", "h5")]), &["d".to_string()]);
     let h2 = ns_hash(&n2);
     let n3 = nsdelta::apply(&n2, &names(&[("b", "h9")]), &[]);
     let h3 = ns_hash(&n3);
-    let c2 = nsdelta::render_change(&h1, &names(&[("e", "h5")]), &["d".to_string()]);
-    let c3 = nsdelta::render_change(&h2, &names(&[("b", "h9")]), &[]);
+    let c2 = nsdelta::render_change(&h1, &names(&[("e", "h5")]), &["d".to_string()], None);
+    let c3 = nsdelta::render_change(&h2, &names(&[("b", "h9")]), &[], None);
     let r = h.accept(pack_of(&[(format!("ns/{h2}"), c2.clone()), (format!("ns/{h3}"), c3)]), anyone).await.unwrap();
     assert_eq!(r.written, 2);
-    assert_eq!(h.store().get(&format!("ns/{h3}")).await.unwrap().unwrap().body, nsdelta::render_full(&n3));
+    assert_eq!(h.store().get(&format!("ns/{h3}")).await.unwrap().unwrap().body, nsdelta::render_full(&n3, None));
     // A fresh reader of the bucket rebuilds them too.
     let fresh = PackHost::new(mem.clone());
-    assert_eq!(fresh.store().get(&format!("ns/{h2}")).await.unwrap().unwrap().body, nsdelta::render_full(&n2));
+    assert_eq!(fresh.store().get(&format!("ns/{h2}")).await.unwrap().unwrap().body, nsdelta::render_full(&n2, None));
 
     // A change whose result is not its key.
     let n4 = nsdelta::apply(&n3, &names(&[("z", "h0")]), &[]);
-    let lie = nsdelta::render_change(&h3, &names(&[("z", "other")]), &[]);
+    let lie = nsdelta::render_change(&h3, &names(&[("z", "other")]), &[], None);
     let e = h.accept(pack_of(&[(format!("ns/{}", ns_hash(&n4)), lie)]), anyone).await.unwrap_err();
     assert_eq!((e.status, e.code), (422, "hash"), "{e}");
     // A change from a namespace nobody has.
-    let orphan = nsdelta::render_change("sh9_nothing", &names(&[("z", "h0")]), &[]);
+    let orphan = nsdelta::render_change("sh9_nothing", &names(&[("z", "h0")]), &[], None);
     let e = h.accept(pack_of(&[(format!("ns/{}", ns_hash(&n4)), orphan)]), anyone).await.unwrap_err();
     assert_eq!(e.status, 422);
     assert!(e.message.contains("not in the store"), "{e}");
+}
+
+/// What a namespace's code was written with goes along with a change, and is checked with it.
+#[tokio::test]
+async fn a_change_keeps_what_the_code_was_written_with() {
+    let (mem, h) = host().await;
+    let n1 = names(&[("a", "h1"), ("b", "h1"), ("c", "h3"), ("d", "h4")]);
+    h.accept(pack_of(&[(format!("ns/{}", ns_hash(&n1)), nsdelta::render_full(&n1, None))]), anyone).await.unwrap();
+    let add = names(&[("c", "h5")]);
+    let n2 = nsdelta::apply(&n1, &add, &[]);
+    let written = json!({ "c": { "h1": "b" } });
+    let obj: serde_json::Map<String, Value> = n2.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    let h2 = shadow_core::hash_of(&shadow_core::verify::namespace_value(Value::Object(obj), Some(written.clone())));
+    let change = |w: Option<&Value>| nsdelta::render_change(&ns_hash(&n1), &add, &[], w);
+    for other in [None, Some(json!({ "c": { "h1": "a" } }))] {
+        let e = h.accept(pack_of(&[(format!("ns/{h2}"), change(other.as_ref()))]), anyone).await.unwrap_err();
+        assert_eq!((e.status, e.code), (422, "hash"), "{e}");
+    }
+    h.accept(pack_of(&[(format!("ns/{h2}"), change(Some(&written)))]), anyone).await.unwrap();
+    let whole = nsdelta::render_full(&n2, Some(&written));
+    for host in [h, PackHost::new(mem.clone())] {
+        assert_eq!(host.store().get(&format!("ns/{h2}")).await.unwrap().unwrap().body, whole);
+    }
+    // The next change builds on it without taking its written names along.
+    let h = PackHost::new(mem.clone());
+    let more = names(&[("e", "h6")]);
+    let n3 = nsdelta::apply(&n2, &more, &[]);
+    h.accept(pack_of(&[(format!("ns/{}", ns_hash(&n3)), nsdelta::render_change(&h2, &more, &[], None))]), anyone).await.unwrap();
+    assert_eq!(h.store().get(&format!("ns/{}", ns_hash(&n3))).await.unwrap().unwrap().body, nsdelta::render_full(&n3, None));
 }
 
 #[tokio::test]
 async fn a_chain_of_changes_inside_one_pack_is_bounded() {
     let (_, h) = host().await;
     // A loop of changes, each the other's base.
-    let a = nsdelta::render_change("x2", &names(&[("a", "1")]), &[]);
-    let b = nsdelta::render_change("x1", &names(&[("b", "1")]), &[]);
+    let a = nsdelta::render_change("x2", &names(&[("a", "1")]), &[], None);
+    let b = nsdelta::render_change("x1", &names(&[("b", "1")]), &[], None);
     let e = h.accept(pack_of(&[("ns/x1".into(), a), ("ns/x2".into(), b)]), anyone).await.unwrap_err();
     assert_eq!(e.status, 422, "{e}");
 }
@@ -260,12 +289,12 @@ async fn a_namespace_the_store_has_is_counted_as_the_store_keeps_it() {
     let (_, h) = host().await;
     let n1 = names(&[("a", "h1"), ("b", "h2"), ("c", "h3"), ("d", "h4")]);
     let h1 = ns_hash(&n1);
-    h.accept(pack_of(&[(format!("ns/{h1}"), nsdelta::render_full(&n1))]), anyone).await.unwrap();
+    h.accept(pack_of(&[(format!("ns/{h1}"), nsdelta::render_full(&n1, None))]), anyone).await.unwrap();
     // Sent again as a change from itself (what a client once did): the store's copy stands.
-    let own = nsdelta::render_change(&h1, &names(&[]), &[]);
+    let own = nsdelta::render_change(&h1, &names(&[]), &[], None);
     let r = h.accept(pack_of(&[(format!("ns/{h1}"), own)]), anyone).await.unwrap();
     assert_eq!(r.written, 0);
-    assert_eq!(h.store().get(&format!("ns/{h1}")).await.unwrap().unwrap().body, nsdelta::render_full(&n1));
+    assert_eq!(h.store().get(&format!("ns/{h1}")).await.unwrap().unwrap().body, nsdelta::render_full(&n1, None));
 }
 
 #[tokio::test]
@@ -273,20 +302,20 @@ async fn a_change_past_the_chain_limit_is_kept_whole() {
     let (mem, h) = host().await;
     let mut n: Names = names(&[("a", "0"), ("b", "0"), ("c", "0"), ("d", "0")]);
     let mut prev = ns_hash(&n);
-    h.accept(pack_of(&[(format!("ns/{prev}"), nsdelta::render_full(&n))]), anyone).await.unwrap();
+    h.accept(pack_of(&[(format!("ns/{prev}"), nsdelta::render_full(&n, None))]), anyone).await.unwrap();
     let mut sent = vec![];
     for i in 1..=nsdelta::MAX_CHAIN + 2 {
         let add = names(&[("a", &i.to_string())]);
         let next = nsdelta::apply(&n, &add, &[]);
         let hn = ns_hash(&next);
-        h.accept(pack_of(&[(format!("ns/{hn}"), nsdelta::render_change(&prev, &add, &[]))]), anyone).await.unwrap_or_else(|e| panic!("link {i}: {e}"));
+        h.accept(pack_of(&[(format!("ns/{hn}"), nsdelta::render_change(&prev, &add, &[], None))]), anyone).await.unwrap_or_else(|e| panic!("link {i}: {e}"));
         sent.push((format!("ns/{hn}"), next.clone()));
         (n, prev) = (next, hn);
     }
     // Every one reads back whole, from a fresh reader of the bucket too.
     let fresh = PackHost::new(mem.clone());
     for (k, names) in &sent {
-        assert_eq!(fresh.store().get(k).await.unwrap().unwrap().body, nsdelta::render_full(names), "{k}");
+        assert_eq!(fresh.store().get(k).await.unwrap().unwrap().body, nsdelta::render_full(names, None), "{k}");
     }
     // Links 1-32 are kept as sent; the 33rd whole, and the 34th a change from it again.
     let mut raw = std::collections::HashMap::new();

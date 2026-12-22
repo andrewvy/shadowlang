@@ -298,13 +298,13 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let exports = v.release.exports();
             cb.preload(exports.values()).await?;
             let rns: NsMap = cb.get_ns(v.release.ns()).await?;
-            let names = cb.names(&rns);
+            let naming = cb.naming(&rns);
             let rows: Vec<Value> = exports
                 .iter()
                 .map(|(n, h)| {
                     let d = cb.def(h);
                     let sig = match &*d {
-                        Def::Fn(t) | Def::Test(t) => print_sig(t, &names),
+                        Def::Fn(t) | Def::Test(t) => print_sig(t, &naming.of(cb, n)),
                         _ => String::new(),
                     };
                     json!({ "name": n, "hash": h, "kind": kind_of(&d), "sig": sig })
@@ -315,7 +315,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 Some(h) => match cb.get_doc(h).await {
                     Ok(o) => {
                         let shown_ns = cb.docs_ns_of(&rns, &shadow_codebase::DocMap { lib: Some(v.release.name().to_string()), ..Default::default() });
-                        Some(shadow_tools::docview::show_part(cb, &shown_ns, &o.part).plain().trim().to_string())
+                        Some(shadow_tools::docview::show_part(cb, &shown_ns, "notes", &o.part).plain().trim().to_string())
                     }
                     Err(_) => None,
                 },

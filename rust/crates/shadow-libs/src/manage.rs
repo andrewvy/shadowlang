@@ -326,8 +326,9 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
             &[],
         ));
     }
-    let ns_hash = cb.ns_hash_of(o.branch).await?;
-    let ns = cb.get_ns(&ns_hash).await?;
+    let ns = cb.get_ns(&cb.ns_hash_of(o.branch).await?).await?;
+    let ns_hash = cb.put_ns(&ns.names_only());
+    cb.flush().await?;
     cb.load_ns(&ns).await?;
     let public = cb.doc_map(o.branch).await?.public;
     let exports = exports_of(cb, &ns, Some(&public))?;

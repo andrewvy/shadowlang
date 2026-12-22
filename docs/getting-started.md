@@ -569,6 +569,8 @@ patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
 
 `~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
 
+Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
+
 ### When a change breaks callers
 
 Now try a change that breaks the callers: give `math.square` a second parameter.

@@ -4,7 +4,7 @@ use crate::LspWorkspace;
 use crate::control::{CONTROL_METHODS, control};
 use crate::doc::{CheckOptions, OverlayStore, check_workbench, doc_sites, read_lints};
 use crate::navx::{self, ReachCache};
-use crate::sites::{Site, SiteKind, site_at};
+use crate::sites::{Site, SiteKind, Target, site_at};
 use crate::uri::{def_uri, ns_def_uri, parse_shadow_uri, version_uri};
 use crate::util::{js_sort, len16, slice_from, slice_to, split_lines};
 use regex::Regex;
@@ -13,10 +13,10 @@ use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
-use shadow_lang::core::{builtin, direct_deps, effect_info, granted_effects, tables};
-use shadow_lang::print::{Names, print_def, print_type};
+use shadow_lang::core::{builtin, effect_info, granted_effects, tables};
+use shadow_lang::print::print_type;
 use shadow_tools::collate::locale_cmp;
-use shadow_tools::nav::{Hit, Navigator, Query, parse_query, route_status};
+use shadow_tools::nav::{Callers, Hit, Navigator, Query, parse_query, route_status};
 use shadow_tools::workbench::{
     Diag, SaveOptions, SaveResult, WorkbenchDoc, WorkbenchEntry, opened_texts, render_def, render_workbench, save_workbench, split_doc,
 };
@@ -170,7 +170,7 @@ pub struct Server {
     default_branch: String,
     /// Shown to the person once the editor has connected (e.g. "created an empty store").
     pub notice: Option<String>,
-    callers: HashMap<String, Arc<HashMap<String, Vec<String>>>>,
+    callers: HashMap<String, Arc<Callers>>,
     tests: HashMap<String, Arc<HashMap<String, Vec<String>>>>,
     reach: ReachCache,
     /// Messages waiting to be written, in order.
@@ -313,10 +313,13 @@ impl Server {
 
     /// The hash a site refers to, with doc-local names mapped through the namespace or their marker.
     fn target_hash(c: &Ctx, site: &Site) -> Option<String> {
-        let t = site.target.as_ref()?;
-        let Some(name) = t.strip_prefix("doc:") else { return Some(t.clone()) };
-        let chunk = c.doc.chunks.iter().find(|k| k.name.as_deref() == Some(name));
-        chunk.and_then(|k| k.marker.as_ref().map(|m| m.hash.clone())).or_else(|| c.ns.get(name).cloned())
+        match site.target.as_ref()? {
+            Target::Stored(_, hash) => Some(hash.clone()),
+            Target::Doc(name) => {
+                let chunk = c.doc.chunks.iter().find(|k| k.name.as_deref() == Some(name));
+                chunk.and_then(|k| k.marker.as_ref().map(|m| m.hash.clone())).or_else(|| c.ns.get(name).cloned())
+            }
+        }
     }
 
     fn name_range(c: &Ctx, name: &str) -> Option<(i64, i64, i64)> {
@@ -336,8 +339,8 @@ impl Server {
             let ns = self.cb().get_ns(&h).await?;
             self.cb().load_ns(&ns).await?;
             let cb = &self.ws.envs.cb;
-            let d = def_of(cb, &hash)?;
-            return Ok((format!("//@ {name} {hash}\n{}\n", print_def(&name, &d, &hash, &cb.names(&ns))), true));
+            def_of(cb, &hash)?;
+            return Ok((format!("//@ {name} {hash}\n{}\n", render_def(cb, &ns, &name, &hash)), true));
         }
         let ns_hash = match &su.ns {
             Some(n) => n.clone(),
@@ -584,35 +587,27 @@ impl Server {
 
     async fn definition(&mut self, uri: &str, pos: Position) -> F<Value> {
         let (c, site) = self.site_at_pos(uri, pos).await?;
-        let Some(target) = site.and_then(|s| s.target) else { return Ok(Value::Null) };
-        if let Some(local) = target.strip_prefix("doc:") {
-            return Ok(match Self::name_range(&c, local) {
+        match site.and_then(|s| s.target) {
+            None => Ok(Value::Null),
+            Some(Target::Stored(name, hash)) => self.location_of(&c, &name, &hash),
+            Some(Target::Doc(name)) => Ok(match Self::name_range(&c, &name) {
                 Some((l, col, len)) => json!({ "uri": uri, "range": range(l, col, len) }),
                 None => Value::Null,
-            });
-        }
-        self.location_of(&c, &target)
-    }
-
-    /// Where a hash is shown: its definition document, with the name selected.
-    fn location_of(&self, c: &Ctx, hash: &str) -> F<Value> {
-        let cb = &self.ws.envs.cb;
-        let names = cb.names(&c.ns);
-        let d = def_of(cb, hash)?;
-        let name = names.term(hash).or_else(|| if matches!(*d, Def::Type(_)) { names.type_(hash) } else { None });
-        match name {
-            Some(name) if c.ns.get(&name).map(String::as_str) == Some(hash) => {
-                let kw = if matches!(*d, Def::Type(_) | Def::Test(_)) { 5 } else { 3 };
-                Ok(json!({ "uri": c.uri_for.uri(&name), "range": range(1, kw, len16(&name) as i64) }))
-            }
-            name => {
-                let n = name.unwrap_or_else(|| short_hash(hash).to_string());
-                Ok(json!({ "uri": version_uri(hash, &n), "range": range(1, 0, 0) }))
-            }
+            }),
         }
     }
 
-    async fn callers_index(&mut self, ns_hash: &str) -> F<Arc<HashMap<String, Vec<String>>>> {
+    /// Where a version of a name is shown: its definition document, with the name selected.
+    fn location_of(&self, c: &Ctx, name: &str, hash: &str) -> F<Value> {
+        let d = def_of(&self.ws.envs.cb, hash)?;
+        if c.ns.get(name).map(String::as_str) != Some(hash) {
+            return Ok(json!({ "uri": version_uri(hash, name), "range": range(1, 0, 0) }));
+        }
+        let kw = if matches!(*d, Def::Type(_) | Def::Test(_)) { 5 } else { 3 };
+        Ok(json!({ "uri": c.uri_for.uri(name), "range": range(1, kw, len16(name) as i64) }))
+    }
+
+    async fn callers_index(&mut self, ns_hash: &str) -> F<Arc<Callers>> {
         if let Some(i) = self.callers.get(ns_hash) {
             return Ok(i.clone());
         }
@@ -633,11 +628,9 @@ impl Server {
     async fn references(&mut self, uri: &str, pos: Position, include_decl: bool) -> F<Value> {
         let (c, site) = self.site_at_pos(uri, pos).await?;
         let Some(site) = site else { return Ok(json!([])) };
-        let target = Self::target_hash(&c, &site);
-        let local_name = match site.target.as_deref().and_then(|t| t.strip_prefix("doc:")) {
-            Some(n) => Some(n.to_string()),
-            None if site.kind == SiteKind::Decl => Some(site.name.clone()),
-            None => None,
+        // What it means, by name: another name may hold the same code.
+        let Some(name) = site.target.as_ref().map(|t| t.name().to_string()).or_else(|| (site.kind == SiteKind::Decl).then(|| site.name.clone())) else {
+            return Ok(json!([]));
         };
         let mut out: Vec<Value> = vec![];
         // Uses inside this document.
@@ -645,38 +638,33 @@ impl Server {
             if s.kind == SiteKind::Decl && !include_decl {
                 continue;
             }
-            let t = Self::target_hash(&c, s);
-            let hit = (target.is_some() && t == target)
-                || local_name.as_ref().is_some_and(|l| s.target.as_deref() == Some(&format!("doc:{l}")))
-                || (s.kind == SiteKind::Decl && Some(&s.name) == local_name.as_ref());
-            if hit {
+            if s.target.as_ref().map_or(s.kind == SiteKind::Decl && s.name == name, |t| t.name() == name) {
                 out.push(json!({ "uri": uri, "range": range(s.line as i64 - 1, s.col as i64 - 1, s.len as i64) }));
             }
         }
-        let Some(target) = target else { return Ok(Value::Array(out)) };
+        let Some(target) = Self::target_hash(&c, &site) else { return Ok(Value::Array(out)) };
         // Uses everywhere else on the branch: exact, from the hash graph.
         let in_doc: HashSet<Option<String>> = c.doc.chunks.iter().map(|k| k.marker.as_ref().map(|m| m.name.clone()).or_else(|| k.name.clone())).collect();
         let idx = self.callers_index(&c.ns_hash).await?;
-        let callers = idx.get(&target).cloned().unwrap_or_default();
         let cb = &self.ws.envs.cb;
-        for name in callers {
-            if in_doc.contains(&Some(name.clone())) {
+        for caller in idx.of(&c.ns, &name, &target) {
+            if in_doc.contains(&Some(caller.clone())) {
                 continue;
             }
-            let curi = c.uri_for.uri(&name);
-            let h = c.ns.get(&name).cloned().unwrap_or_else(|| "undefined".into());
+            let curi = c.uri_for.uri(caller);
+            let h = c.ns.get(caller).cloned().unwrap_or_else(|| "undefined".into());
             def_of(cb, &h)?;
-            let text = format!("//@ {name} {h}\n{}\n", render_def(cb, &c.ns, &name, &h));
+            let text = format!("//@ {caller} {h}\n{}\n", render_def(cb, &c.ns, caller, &h));
             let cdoc = split_doc(&text, "main");
             for s in doc_sites(cb, &c.ns, &cdoc) {
-                if s.kind != SiteKind::Decl && s.target.as_deref() == Some(target.as_str()) {
+                if matches!(&s.target, Some(Target::Stored(n, h)) if *n == name && *h == target) {
                     out.push(json!({ "uri": curi, "range": range(s.line as i64 - 1, s.col as i64 - 1, s.len as i64) }));
                 }
             }
         }
         if include_decl
-            && !in_doc.contains(&Some(cb.names(&c.ns).term(&target).unwrap_or_default()))
-            && let Ok(loc) = self.location_of(&c, &target)
+            && !in_doc.contains(&Some(name.clone()))
+            && let Ok(loc) = self.location_of(&c, &name, &target)
         {
             out.push(loc);
         }
@@ -684,9 +672,9 @@ impl Server {
     }
 
     /// Code that uses this definition directly, and the tests that reach it (directly or through other code), kept apart.
-    async fn callers_and_tests(&mut self, c: &Ctx, hash: &str) -> F<(Vec<String>, Vec<String>)> {
+    async fn callers_and_tests(&mut self, c: &Ctx, name: &str, hash: &str) -> F<(Vec<String>, Vec<String>)> {
         let idx = self.callers_index(&c.ns_hash).await?;
-        let all = idx.get(hash).cloned().unwrap_or_default();
+        let all = idx.of(&c.ns, name, hash).to_vec();
         let cb = &self.ws.envs.cb;
         let mut callers = vec![];
         for n in all {
@@ -703,14 +691,14 @@ impl Server {
     async fn describe(&mut self, c: &Ctx, hash: &str, name: &str) -> F<Vec<String>> {
         self.cb().preload([hash]).await?;
         let d = def_of(&self.ws.envs.cb, hash)?;
-        let sig = Navigator::sig_of(&self.ws.envs.cb, &c.ns, &d, name);
+        let sig = Navigator::sig_of(&self.ws.envs.cb, &self.ws.envs.cb.naming(&c.ns), &d, name);
         let head = match &*d {
             Def::Type(_) => format!("type {name} = {sig}"),
             Def::Table(_) => format!("table {name}: {sig}"),
             Def::Test(_) => format!("test {name}"),
             _ => format!("{name} : {sig}"),
         };
-        let (callers, tests) = self.callers_and_tests(c, hash).await?;
+        let (callers, tests) = self.callers_and_tests(c, name, hash).await?;
         let deps = navx::deployments(&mut self.ws.envs, &mut self.reach, hash).await?;
         let list = |xs: &[String]| {
             if xs.is_empty() {
@@ -772,30 +760,18 @@ impl Server {
         }
         let Some(target) = &site.target else { return Ok(markdown(vec![format!("unknown name `{}`", site.name)])) };
         let hash = Self::target_hash(&c, &site);
-        let local_name = target.strip_prefix("doc:").map(str::to_string);
+        let local_name = if let Target::Doc(name) = target { Some(name.clone()) } else { None };
         let md = match hash {
             Some(hash) => {
-                let name = match &local_name {
-                    Some(l) => l.clone(),
-                    None if site.kind == SiteKind::Ctor => self.ws.envs.cb.names(&c.ns).type_(&hash).unwrap_or_else(|| site.name.clone()),
-                    // A name written short through a `use` line shows its full name.
-                    None if c.ns.get(&site.name) != Some(&hash) && !c.doc.imports.is_empty() => {
-                        c.ns.iter()
-                            .find(|(n, h)| **h == hash && shadow_lang::print::shorten(n, &c.doc.imports) == site.name)
-                            .map(|(n, _)| n.clone())
-                            .unwrap_or_else(|| site.name.clone())
-                    }
-                    None => site.name.clone(),
-                };
+                let name = target.name().to_string();
                 let mut md = self.describe(&c, &hash, &name).await?;
                 // The `///` doc, as stored for the branch's version (a doc written for another version says so).
-                // A library name (`List.take` for `std.List.take`) shows the library's doc.
                 let name = if c.ns.get(&name) == Some(&hash) { name } else { c.ns.iter().find(|(_, h)| **h == hash).map(|(n, _)| n.clone()).unwrap_or(name) };
                 if c.ns.get(&name) == Some(&hash) {
                     shadow_tools::docview::use_toolchain_docs(&mut self.ws.envs.cb).await?;
                     let map = self.ws.envs.cb.doc_map(c.branch.as_deref().unwrap_or("main")).await?;
                     if let Some(f) = self.ws.envs.cb.find_doc(&c.ns, &map, &name).await? {
-                        let shown = shadow_tools::docview::show_part(&self.ws.envs.cb, &c.ns, &f.obj.part);
+                        let shown = shadow_tools::docview::show_part(&self.ws.envs.cb, &c.ns, &name, &f.obj.part);
                         if !f.obj.part.md.is_empty() {
                             md.push(String::new());
                             md.push(shown.markdown(&|_| None));
@@ -805,7 +781,7 @@ impl Server {
                         if is_fn && !f.obj.members.is_empty() {
                             md.push("\n**Parameters**\n".into());
                             for (m, p) in &f.obj.members {
-                                let shown = shadow_tools::docview::show_part(&self.ws.envs.cb, &c.ns, p);
+                                let shown = shadow_tools::docview::show_part(&self.ws.envs.cb, &c.ns, &format!("{name}.{m}"), p);
                                 md.push(format!("- `{m}`: {}", shown.markdown(&|_| None).replace('\n', "\n  ")));
                             }
                         }
@@ -952,12 +928,14 @@ impl Server {
                 // A test: does the stored version pass, and what code does it exercise?
                 let d = def_of(&self.ws.envs.cb, &hash)?;
                 let mut exercised: Vec<String> = if matches!(*d, Def::Test(_)) {
-                    let names = self.ws.envs.cb.names(&c.ns);
-                    direct_deps(&d).0.into_iter().map(|h| names.term(&h).unwrap_or_else(|| short_hash(&h).to_string())).collect()
+                    let cb = &self.ws.envs.cb;
+                    let used = cb.refers(&cb.naming(&c.ns), &kname, &hash).into_iter().filter(|(h, _)| !cb.is_type_hash(h));
+                    used.flat_map(|(h, names)| names.into_iter().map(move |n| n.map_or_else(|| short_hash(&h), str::to_string))).collect()
                 } else {
                     vec![]
                 };
                 js_sort(&mut exercised);
+                exercised.dedup();
                 let (pass, error) = match self.ws.envs.run_test(&kname, &hash).await {
                     Ok(t) => (t.pass, t.error),
                     Err(e) => (false, Some(e.message())),
@@ -975,7 +953,7 @@ impl Server {
                 lenses.push(json!({ "range": r, "command": { "title": short_hash(&hash), "command": "shadowlang.noop" } }));
                 continue;
             }
-            let (callers, tests) = self.callers_and_tests(&c, &hash).await?;
+            let (callers, tests) = self.callers_and_tests(&c, &kname, &hash).await?;
             let n = callers.len();
             lenses.push(json!({ "range": r, "command": { "title": format!("{n} caller{}", if n == 1 { "" } else { "s" }), "command": "shadowlang.showReferences", "arguments": [uri, at_pos] } }));
             lenses.push(json!({
@@ -1123,6 +1101,7 @@ impl Server {
         let r = json!({ "start": { "line": pos.line, "character": pos.character - len16(&prefix) as i64 }, "end": raw_pos });
         let ok = |name: &str| name.starts_with(&prefix) || (!prefix.contains('.') && name.rsplit('.').next().unwrap_or("").starts_with(&prefix));
         let cb = &self.ws.envs.cb;
+        let naming = cb.naming(&c.ns);
         let mut items: Vec<Value> = vec![];
         for (name, hash) in &c.ns {
             if !ok(name) {
@@ -1135,7 +1114,7 @@ impl Server {
             items.push(json!({
                 "label": name,
                 "kind": if matches!(*d, Def::Type(_)) { COMPLETION_STRUCT } else { COMPLETION_FUNCTION },
-                "detail": Navigator::sig_of(cb, &c.ns, &d, name),
+                "detail": Navigator::sig_of(cb, &naming, &d, name),
                 "textEdit": { "range": r, "newText": name },
                 "filterText": name,
             }));
@@ -1153,7 +1132,7 @@ impl Server {
             items.push(json!({
                 "label": short,
                 "kind": if matches!(*d, Def::Type(_)) { COMPLETION_STRUCT } else { COMPLETION_FUNCTION },
-                "detail": format!("{} ({full})", Navigator::sig_of(cb, &c.ns, &d, full)),
+                "detail": format!("{} ({full})", Navigator::sig_of(cb, &naming, &d, full)),
                 "textEdit": { "range": r, "newText": short },
                 "filterText": short,
             }));
@@ -1281,7 +1260,7 @@ impl Server {
         } else if let Some(of) = callers_of {
             let Some(hash) = ns.get(&of).cloned() else { return Err(shadow("missing", format!("no definition named '{of}'"))) };
             let ns_hash = self.cb().ns_hash_of(&branch).await?;
-            let callers = self.callers_index(&ns_hash).await?.get(&hash).cloned().unwrap_or_default();
+            let callers = self.callers_index(&ns_hash).await?.of(&ns, &of, &hash).to_vec();
             entries.push(WorkbenchEntry::new(&of));
             entries.extend(callers.iter().map(|n| WorkbenchEntry::note(n, format!("uses {of}"))));
             title = format!("{of} and everything that uses it");

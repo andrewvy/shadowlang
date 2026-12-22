@@ -113,8 +113,9 @@ pub async fn guides_in(cb: &mut Codebase, ns: &NsMap, map: &DocMap, prefix: &str
     for g in map.guide_order(readme.as_ref()) {
         let Some(h) = map.guides.get(&g) else { continue };
         let Ok(o) = cb.get_doc(h).await else { continue };
-        let shown = show_part(cb, ns, &o.part);
-        out.push(GuideItem { title: shown.title().unwrap_or_else(|| g.clone()), summary: shown.summary(), name: format!("{prefix}{g}") });
+        let name = format!("{prefix}{g}");
+        let shown = show_part(cb, ns, &name, &o.part);
+        out.push(GuideItem { title: shown.title().unwrap_or(g), summary: shown.summary(), name });
     }
     out
 }
@@ -163,7 +164,7 @@ fn kind_of(d: &Def) -> &'static str {
     }
 }
 
-fn shown_link(cb: &Codebase, ns: &NsMap, rev: &std::collections::HashMap<&str, &str>, l: &shadow_codebase::DocLink) -> ShownLink {
+fn shown_link(cb: &Codebase, ns: &NsMap, rev: &std::collections::HashMap<&str, &str>, owner: &str, l: &shadow_codebase::DocLink) -> ShownLink {
     if let LinkTo::Guide { name } = &l.to {
         return ShownLink { name: name.clone(), kind: "guide".into(), hash: None };
     }
@@ -177,7 +178,7 @@ fn shown_link(cb: &Codebase, ns: &NsMap, rev: &std::collections::HashMap<&str, &
         LinkTo::Lint { .. } => ("lint", None),
         LinkTo::Guide { .. } => ("guide", None),
     };
-    match cb.link_name(ns, rev, l) {
+    match cb.link_name(ns, rev, owner, l) {
         // Found by its old name after an edit: point at today's hash.
         Some(n) => {
             let hash = hash.map(|h| if kind == "def" { ns.get(&n).cloned().unwrap_or(h) } else { h });
@@ -188,10 +189,11 @@ fn shown_link(cb: &Codebase, ns: &NsMap, rev: &std::collections::HashMap<&str, &
     }
 }
 
-/// Show a stored doc part against a branch: links get today's names.
-pub fn show_part(cb: &Codebase, ns: &NsMap, part: &DocPart) -> ShownDoc {
+/// Show a stored doc part of `owner` (a definition, page or guide) against a branch: links get
+/// today's names.
+pub fn show_part(cb: &Codebase, ns: &NsMap, owner: &str, part: &DocPart) -> ShownDoc {
     let rev = reverse(ns);
-    let links = part.links.iter().map(|l| shown_link(cb, ns, &rev, l)).collect();
+    let links = part.links.iter().map(|l| shown_link(cb, ns, &rev, owner, l)).collect();
     ShownDoc { blocks: shadow_docs::parse(&part.md), links }
 }
 
@@ -204,8 +206,8 @@ pub fn shown_hashes(obj: &shadow_codebase::DocObj) -> Vec<String> {
 }
 
 /// Show a stored part with its examples' values under their code blocks.
-pub fn show_part_with(cb: &Codebase, ns: &NsMap, part: &DocPart, results: &Results) -> ShownDoc {
-    let mut shown = show_part(cb, ns, part);
+pub fn show_part_with(cb: &Codebase, ns: &NsMap, owner: &str, part: &DocPart, results: &Results) -> ShownDoc {
+    let mut shown = show_part(cb, ns, owner, part);
     let mut per: std::collections::HashMap<usize, Vec<String>> = std::collections::HashMap::new();
     let several: std::collections::HashMap<usize, usize> = part.examples.iter().fold(Default::default(), |mut m, e| {
         *m.entry(e.block).or_default() += 1;
@@ -233,7 +235,7 @@ pub fn show_text(cb: &Codebase, ns: &NsMap, owner: &str, md: &str) -> ShownDoc {
     let links = written
         .iter()
         .map(|w| match cb.resolve_link(ns, owner, &w.name) {
-            Some(to) => shown_link(cb, ns, &rev, &shadow_codebase::DocLink { name: w.name.clone(), to }),
+            Some(to) => shown_link(cb, ns, &rev, owner, &shadow_codebase::DocLink { name: w.name.clone(), to }),
             None => ShownLink { name: w.name.clone(), kind: "missing".into(), hash: None },
         })
         .collect();
@@ -271,7 +273,7 @@ async fn items_under(cb: &mut Codebase, ns: &NsMap, map: &DocMap, prefix: &str) 
         let sig = cb.signature(ns, &n).await.unwrap_or_default();
         let sig = sig.split_once(" : ").map(|x| x.1.to_string()).unwrap_or(sig);
         let summary = match cb.find_doc(ns, map, &n).await? {
-            Some(f) => show_part(cb, ns, &f.obj.part).summary(),
+            Some(f) => show_part(cb, ns, &n, &f.obj.part).summary(),
             None => String::new(),
         };
         items.push(Item { name: n, kind: kind_of(&d).into(), sig, summary });
@@ -375,7 +377,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         v.name = shadow_codebase::docs::README.into();
         if let Some(h) = map.readme.clone() {
             let o = cb.get_doc(&h).await?;
-            let shown = show_part_with(cb, ns, &o.part, &results);
+            let shown = show_part_with(cb, ns, shadow_codebase::docs::README, &o.part, &results);
             v.sig = shown.title();
             v.readme = Some(shown);
         }
@@ -390,7 +392,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         None => None,
     };
     if let Some(p) = &page {
-        v.page = Some(show_part_with(cb, ns, &p.part, &results));
+        v.page = Some(show_part_with(cb, ns, name, &p.part, &results));
     }
     let has_items = ns.keys().any(|n| n.starts_with(&format!("{name}."))) || tables().builtins.iter().any(|(n, _)| n.starts_with(&format!("{name}.")));
     if ns.contains_key(name) || (shadow_core::hash::has_hash_prefix(name) || name.starts_with('#')) && cb.lookup(ns, name).await.is_ok() {
@@ -406,7 +408,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         {
             if let Some(rh) = &m.readme {
                 let o = cb.get_doc(rh).await?;
-                v.readme = Some(show_part_with(cb, ns, &o.part, &results).under_alias(&n));
+                v.readme = Some(show_part_with(cb, ns, &n, &o.part, &results).under_alias(&n));
             }
             v.guides = guides_in(cb, ns, &m, &format!("{n}.")).await;
         }
@@ -414,9 +416,9 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         if let Some(f) = cb.find_doc(ns, map, &n).await? {
             v.stale = f.stale;
             if !f.obj.part.md.is_empty() {
-                v.doc = Some(show_part_with(cb, ns, &f.obj.part, &results));
+                v.doc = Some(show_part_with(cb, ns, &n, &f.obj.part, &results));
             }
-            v.members = f.obj.members.iter().map(|(m, p)| (m.clone(), show_part_with(cb, ns, p, &results))).collect();
+            v.members = f.obj.members.iter().map(|(m, p)| (m.clone(), show_part_with(cb, ns, &format!("{n}.{m}"), p, &results))).collect();
         }
     } else if let Some((sig, eff)) = builtin_sig(cb, ns, name) {
         v.kind = "builtin".into();
@@ -442,7 +444,7 @@ pub async fn doc_view(envs: &mut shadow_deploy::env::Environments, ns: &NsMap, m
         && let Some(h) = cb.find_guide(ns, map, name).await?
     {
         let g = cb.get_doc(&h).await?;
-        let mut shown = show_part_with(cb, ns, &g.part, &results);
+        let mut shown = show_part_with(cb, ns, name, &g.part, &results);
         // A pinned library's guide (`ui.getting-started`): its links to guides are the library's.
         if !map.guides.contains_key(name)
             && let Some((alias, _)) = name.split_once('.')
@@ -662,23 +664,25 @@ pub struct DocProblem {
 /// Stale docs and links whose target is gone, for `shadow doc --check`.
 pub async fn check_docs(cb: &mut Codebase, ns: &NsMap, map: &DocMap) -> Result<Vec<DocProblem>> {
     let mut out = vec![];
-    let targets: Vec<(String, String)> = map
+    // Each doc as it is listed, and what its links are looked up beside.
+    let targets: Vec<(String, String, String)> = map
         .names
         .iter()
-        .map(|(n, e)| (n.clone(), e.doc.clone()))
-        .chain(map.pages.iter().map(|(n, h)| (format!("doc {n}"), h.clone())))
-        .chain(map.guides.iter().map(|(n, h)| (format!("guide {n}"), h.clone())))
-        .chain(map.readme.iter().map(|h| ("README".to_string(), h.clone())))
+        .map(|(n, e)| (n.clone(), n.clone(), e.doc.clone()))
+        .chain(map.pages.iter().map(|(n, h)| (format!("doc {n}"), n.clone(), h.clone())))
+        .chain(map.guides.iter().map(|(n, h)| (format!("guide {n}"), n.clone(), h.clone())))
+        .chain(map.readme.iter().map(|h| ("README".to_string(), "README".to_string(), h.clone())))
         .collect();
-    for (name, h) in targets {
+    for (name, owner, h) in targets {
         let obj = cb.get_doc(&h).await?;
         if let Some(e) = map.names.get(&name)
             && e.for_.as_ref() != ns.get(&name)
         {
             out.push(DocProblem { name: name.clone(), kind: "stale".into(), message: format!("{name} changed after its doc was written") });
         }
-        for part in std::iter::once(&obj.part).chain(obj.members.values()) {
-            for l in show_part(cb, ns, part).links {
+        let members = obj.members.iter().map(|(m, p)| (format!("{owner}.{m}"), p));
+        for (owner, part) in std::iter::once((owner.clone(), &obj.part)).chain(members) {
+            for l in show_part(cb, ns, &owner, part).links {
                 if l.kind == "missing" {
                     out.push(DocProblem { name: name.clone(), kind: "dangling".into(), message: format!("{name} links to {}, which is gone", l.name) });
                 }

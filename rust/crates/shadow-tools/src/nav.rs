@@ -8,14 +8,14 @@
 
 use crate::collate::locale_cmp;
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, NsMap};
+use shadow_codebase::{Codebase, Naming, NsMap};
 use shadow_core::ast::{Def, ExprKind, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_deploy::env::Environments;
 use shadow_deploy::records::EnvRecord;
-use shadow_lang::core::{direct_deps, granted_effects, tables, walk_expr};
+use shadow_lang::core::{granted_effects, tables, walk_expr};
 use shadow_lang::parser::parse_type;
 use shadow_lang::print::{Names, print_sig, print_type};
 use shadow_lang::resolve::suggest;
@@ -173,6 +173,24 @@ fn by_score(a: &Hit, b: &Hit) -> std::cmp::Ordering {
     a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| locale_cmp(&a.name, &b.name))
 }
 
+/// Who refers to each definition of a namespace directly.
+#[derive(Debug, Default)]
+pub struct Callers {
+    /// A name -> the definitions that call it by that name.
+    by_name: HashMap<String, Vec<String>>,
+    /// A hash -> the definitions that refer to it, by whatever name.
+    by_hash: HashMap<String, Vec<String>>,
+}
+
+impl Callers {
+    /// Who refers to the version `hash` of `name`: where that is what the name holds, only the
+    /// code that calls it by this name, since another may hold the same code.
+    pub fn of(&self, ns: &NsMap, name: &str, hash: &str) -> &[String] {
+        let found = if ns.get(name).is_some_and(|h| h == hash) { self.by_name.get(name) } else { self.by_hash.get(hash) };
+        found.map_or(&[], Vec::as_slice)
+    }
+}
+
 pub struct Navigator<'a> {
     pub envs: &'a mut Environments,
 }
@@ -193,8 +211,8 @@ impl<'a> Navigator<'a> {
         Ok((hash, ns))
     }
 
-    pub fn sig_of(cb: &Codebase, ns: &NsMap, d: &Def, name: &str) -> String {
-        let names = cb.names(ns);
+    pub fn sig_of(cb: &Codebase, naming: &Naming, d: &Def, name: &str) -> String {
+        let names = naming.of(cb, name);
         match d {
             Def::Type(t) => type_summary(t, &names, name),
             Def::Test(_) => "test".into(),
@@ -205,59 +223,36 @@ impl<'a> Navigator<'a> {
     }
 
     /// A hit for one name, as the searches make them.
-    pub fn hit_of(cb: &Codebase, ns: &NsMap, name: &str, hash: &str, score: f64, why: Option<String>) -> Hit {
-        Self::hit(cb, ns, name, hash, score, why)
-    }
-
-    fn hit(cb: &Codebase, ns: &NsMap, name: &str, hash: &str, score: f64, why: Option<String>) -> Hit {
+    pub fn hit(cb: &Codebase, naming: &Naming, name: &str, hash: &str, score: f64, why: Option<String>) -> Hit {
         let d = cb.def(hash);
-        Hit { name: name.into(), hash: Some(hash.into()), kind: kind_of(&d).into(), sig: Self::sig_of(cb, ns, &d, name), score, why }
+        Hit { name: name.into(), hash: Some(hash.into()), kind: kind_of(&d).into(), sig: Self::sig_of(cb, naming, &d, name), score, why }
     }
 
     // ---------- callers index ----------
 
-    /// hash -> names of definitions that refer to it directly.
-    pub async fn callers_index(&mut self, ns_hash: &str) -> Result<HashMap<String, Vec<String>>> {
+    /// Who refers to each definition of a namespace directly.
+    pub async fn callers_index(&mut self, ns_hash: &str) -> Result<Callers> {
         let ns = self.cb().get_ns(ns_hash).await?;
         self.cb().load_ns(&ns).await?;
         let cb = &self.envs.cb;
-        let mut idx: HashMap<String, Vec<String>> = HashMap::new();
-        let mut add = |h: String, n: &str| {
-            let l = idx.entry(h).or_default();
-            if !l.iter().any(|x| x == n) {
-                l.push(n.to_string());
-            }
-        };
+        let naming = cb.naming(&ns);
+        let mut out = Callers::default();
         for (n, h) in &ns {
-            let d = cb.def(h);
-            if matches!(*d, Def::Lib(_)) {
+            if matches!(*cb.def(h), Def::Lib(_)) {
                 continue; // a pin is not a caller of the names it mounts
             }
-            let (terms, types) = direct_deps(&d);
-            for x in terms.into_iter().chain(types) {
-                add(x, n);
-            }
-            if let Some(i) = h.rfind('.')
-                && let Def::Fn(t) | Def::Test(t) = &*d
-            {
-                let comp = &h[..i];
-                let mut crefs = vec![];
-                walk_expr(&t.body, &mut |e| {
-                    if let ExprKind::CRef { i, .. } = &e.k {
-                        crefs.push(format!("{comp}.{i}"));
-                    }
-                });
-                for c in crefs {
-                    if c != *h {
-                        add(c, n);
-                    }
+            for (x, names) in cb.refers(&naming, n, h) {
+                for by in names.into_iter().flatten() {
+                    out.by_name.entry(by.to_string()).or_default().push(n.clone());
                 }
+                out.by_hash.entry(x).or_default().push(n.clone());
             }
         }
-        for l in idx.values_mut() {
+        for l in out.by_name.values_mut().chain(out.by_hash.values_mut()) {
             l.sort_by(|a, b| utf16_cmp(a, b));
+            l.dedup();
         }
-        Ok(idx)
+        Ok(out)
     }
 
     // ---------- by name ----------
@@ -293,12 +288,13 @@ impl<'a> Navigator<'a> {
         };
         let mut out = vec![];
         let names = cb.names(ns);
+        let naming = cb.naming(ns);
         for (name, hash) in ns {
             let s = if q.is_empty() { Some(5.0) } else { score(name) };
             // Code first: a test ranks after code whose name matches as well or one step worse.
             if let Some(s) = s {
                 let test = matches!(*cb.def(hash), Def::Test(_));
-                out.push(Self::hit(cb, ns, name, hash, if test { s + 1.5 } else { s }, None));
+                out.push(Self::hit(cb, &naming, name, hash, if test { s + 1.5 } else { s }, None));
             }
         }
         for (name, b) in &tables().builtins {
@@ -321,6 +317,7 @@ impl<'a> Navigator<'a> {
     pub fn find_by_type(cb: &Codebase, ns: &NsMap, text: &str, limit: usize) -> Result<Vec<Hit>> {
         let query = parse_type_query(text, ns, cb)?;
         let names = cb.names(ns);
+        let naming = cb.naming(ns);
         let mut out = vec![];
         let fits = |sig: &Type| -> Option<(f64, String)> {
             let Type::Fn { eff, .. } = sig else { return None };
@@ -335,7 +332,7 @@ impl<'a> Navigator<'a> {
             let d = cb.def(hash);
             let Def::Fn(t) = &*d else { continue };
             if let Some((score, why)) = fits(&t.sig) {
-                out.push(Self::hit(cb, ns, name, hash, score, Some(why)));
+                out.push(Self::hit(cb, &naming, name, hash, score, Some(why)));
             }
         }
         for (name, b) in &tables().builtins {
@@ -373,7 +370,7 @@ impl<'a> Navigator<'a> {
                 DiagParts::default(),
             )));
         };
-        let names = cb.names(ns);
+        let naming = cb.naming(ns);
         let mut out = vec![];
         for (name, hash) in ns {
             let d = cb.def(hash);
@@ -393,13 +390,14 @@ impl<'a> Navigator<'a> {
                     ops.insert(name.clone());
                 }
             });
-            let mut via: Vec<String> = direct_deps(&d)
-                .0
+            let mut via: Vec<String> = cb
+                .refers(&naming, name, hash)
                 .into_iter()
-                .filter(|h| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(TermDef { sig: Type::Fn { eff: e, .. }, .. })) if has(e)))
-                .map(|h| names.term(&h).unwrap_or_else(|| short_hash(&h).to_string()))
+                .filter(|(h, _)| matches!(cb.try_def(h).as_deref(), Some(Def::Fn(TermDef { sig: Type::Fn { eff: e, .. }, .. })) if has(e)))
+                .flat_map(|(h, names)| names.into_iter().map(move |n| n.map_or_else(|| short_hash(&h), str::to_string)))
                 .collect();
             via.sort_by(|a, b| utf16_cmp(a, b));
+            via.dedup();
             let mut ops: Vec<String> = ops.into_iter().collect();
             ops.sort_by(|a, b| utf16_cmp(a, b));
             let parts: Vec<String> = [
@@ -410,7 +408,7 @@ impl<'a> Navigator<'a> {
             .filter(|s| !s.is_empty())
             .collect();
             let why = if parts.is_empty() { "declares it".to_string() } else { parts.join("; ") };
-            out.push(Self::hit(cb, ns, name, hash, if ops.is_empty() { 1.0 } else { 0.0 }, Some(why)));
+            out.push(Self::hit(cb, &naming, name, hash, if ops.is_empty() { 1.0 } else { 0.0 }, Some(why)));
         }
         out.sort_by(by_score);
         Ok(out)
@@ -464,13 +462,13 @@ impl<'a> Navigator<'a> {
                     continue;
                 }
                 let hash = r.pinned.clone().or_else(|| branch_ns.get(&r.name).cloned());
-                let reaches = match &hash {
-                    Some(h) => self.reach_names(h, if r.pinned.is_some() { &env_ns } else { &branch_ns }).await?,
-                    None => vec![],
-                };
                 let shown = match &r.pinned {
-                    Some(p) => self.envs.cb.names(&env_ns).term(p).unwrap_or_else(|| r.name.clone()),
+                    Some(p) => served_name(&self.envs.cb, &env_ns, &r.name, p),
                     None => r.name.clone(),
+                };
+                let reaches = match &hash {
+                    Some(h) => self.reach_names(if r.pinned.is_some() { &env_ns } else { &branch_ns }, &shown, h).await?,
+                    None => vec![],
                 };
                 let staged_name = if r.staged.as_deref() == Some("changed") { Some(r.name.clone()) } else { None };
                 out.push(RouteHit { env: env.clone(), route: r.route, name: shown, hash, live: r.pinned.is_some(), reaches, staged: r.staged, staged_name });
@@ -511,13 +509,23 @@ impl<'a> Navigator<'a> {
             .collect())
     }
 
-    async fn reach_names(&mut self, hash: &str, ns: &NsMap) -> Result<Vec<String>> {
-        let closure = self.cb().closure(&[hash.to_string()]).await?;
-        let names = self.envs.cb.names(ns);
-        let mut out: Vec<String> = closure.iter().map(|h| names.term(h).unwrap_or_else(|| short_hash(h).to_string())).collect();
+    /// The code `name` runs at `hash`, itself included: the names it is called by, in order.
+    pub async fn reach_names(&mut self, ns: &NsMap, name: &str, hash: &str) -> Result<Vec<String>> {
+        let all = self.cb().reach(ns, name, hash).await?;
+        let mut out: Vec<String> = all.into_iter().filter(|(_, h)| !self.envs.cb.is_type_hash(h)).map(|(n, _)| n).collect();
         out.sort_by(|a, b| utf16_cmp(a, b));
+        out.dedup();
         Ok(out)
     }
+}
+
+/// The name of the function a route serves at `hash`: the one it was configured with where the
+/// version served has that code under it, else the first name that does.
+pub fn served_name(cb: &Codebase, ns: &NsMap, configured: &str, hash: &str) -> String {
+    if ns.get(configured).is_some_and(|h| h == hash) {
+        return configured.to_string();
+    }
+    cb.names(ns).term(hash).unwrap_or_else(|| configured.to_string())
 }
 
 struct RouteRow {

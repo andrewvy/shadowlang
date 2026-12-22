@@ -22,6 +22,7 @@ use hyper::header::HeaderValue;
 use indexmap::IndexMap;
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
+use shadow_codebase::docs::README;
 use shadow_codebase::{DocMap, NsMap, libs_of};
 use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
@@ -284,7 +285,7 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
                     && let Ok(o) = envs.cb.get_doc(n).await
                 {
                     let shown_ns = envs.cb.docs_ns_of(&ns, &map);
-                    v["notes"] = docview::show_part(&envs.cb, &shown_ns, &o.part).flat();
+                    v["notes"] = docview::show_part(&envs.cb, &shown_ns, "notes", &o.part).flat();
                 }
             }
             v
@@ -502,7 +503,7 @@ async fn add_readme(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: Op
     let Ok(o) = envs.cb.get_doc(&h).await else { return };
     let values = envs.doc_results(&docview::shown_hashes(&o)).await;
     let shown_ns = envs.cb.docs_ns_of(ns, map);
-    let mut shown = docview::show_part_with(&envs.cb, &shown_ns, &o.part, &values);
+    let mut shown = docview::show_part_with(&envs.cb, &shown_ns, alias.unwrap_or(README), &o.part, &values);
     if let Some(a) = alias {
         shown = shown.under_alias(a);
     }
@@ -533,7 +534,7 @@ fn md_link(up: &str, l: &docview::ShownLink) -> Option<String> {
 /// A name's doc, briefly: its first sentence, and whether it says it is deprecated.
 async fn brief(envs: &mut Environments, ns: &NsMap, map: &DocMap, name: &str) -> Option<(String, bool)> {
     let f = envs.cb.find_doc(ns, map, name).await.ok()??;
-    let shown = docview::show_part(&envs.cb, ns, &f.obj.part);
+    let shown = docview::show_part(&envs.cb, ns, name, &f.obj.part);
     Some((shown.summary(), shown.deprecated()))
 }
 
@@ -601,9 +602,11 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
     let row = envs.cb.listed(ns, &name, &hash);
     let effects = envs.effects_of(&hash);
     let effect_refs = effect_refs(envs, ns, &hash);
-    let mut deps = envs.cb.deps(ns, &hash).await?;
+    // By its name, where it has one: another name may hold the same code.
+    let of = if ns.contains_key(&name) { &name } else { &hash };
+    let mut deps = envs.cb.deps(ns, of).await?;
     deps.truncate(MAX_REFS);
-    let mut callers = envs.cb.callers(ns, &hash).await?;
+    let mut callers = envs.cb.callers(ns, of).await?;
     callers.truncate(MAX_REFS);
     let tests: Vec<(String, String)> = callers
         .iter()
@@ -850,7 +853,7 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
                 && let Ok(o) = envs.cb.get_doc(n).await
             {
                 let shown_ns = envs.cb.docs_ns_of(ns, &DocMap { lib: Some(r.name().to_string()), ..Default::default() });
-                let shown = docview::show_part(&envs.cb, &shown_ns, &o.part).under_alias(alias);
+                let shown = docview::show_part(&envs.cb, &shown_ns, alias, &o.part).under_alias(alias);
                 row["notes"] = shown.flat();
             }
         }
@@ -899,7 +902,7 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
                 && let Some(e) = m.names.get(export)
                 && let Ok(o) = envs.cb.get_doc(&e.doc).await
             {
-                let shown = docview::show_part(&envs.cb, ns, &o.part);
+                let shown = docview::show_part(&envs.cb, ns, &format!("{alias}.{export}"), &o.part);
                 row["summary"] = json!(shown.summary());
             }
             exports.push(row);
@@ -973,9 +976,9 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
                 continue;
             }
             let Ok(Some(f)) = envs.cb.find_doc(ns, map, name).await else { continue };
-            let plain = docview::show_part(&envs.cb, ns, &f.obj.part).plain();
+            let plain = docview::show_part(&envs.cb, ns, name, &f.obj.part).plain();
             if let Some(at) = snippet(&plain, &want) {
-                hits.push(Navigator::hit_of(&envs.cb, ns, name, hash, 6.0, Some(at)));
+                hits.push(Navigator::hit(&envs.cb, &envs.cb.naming(ns), name, hash, 6.0, Some(at)));
             }
         }
         // Guides, by their title or their text.
@@ -984,7 +987,7 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
                 break;
             }
             let Ok(o) = envs.cb.get_doc(h).await else { continue };
-            let shown = docview::show_part(&envs.cb, ns, &o.part);
+            let shown = docview::show_part(&envs.cb, ns, g, &o.part);
             let title = shown.title().unwrap_or_else(|| g.clone());
             if let Some(at) = snippet(&shown.plain(), &want) {
                 hits.push(shadow_tools::nav::Hit { name: g.clone(), hash: None, kind: "guide".into(), sig: title, score: 5.5, why: Some(at) });

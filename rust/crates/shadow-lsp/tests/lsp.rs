@@ -369,3 +369,43 @@ async fn imported_names_hover_go_to_definition_and_complete_body() {
     let labels: Vec<&str> = items["items"].as_array().unwrap().iter().filter_map(|i| i["label"].as_str()).collect();
     assert!(labels.contains(&"List.take"), "{labels:?}");
 }
+
+#[test]
+fn names_with_the_same_code_are_told_apart() {
+    big_stack(names_with_the_same_code_are_told_apart_body);
+}
+
+/// Two names for one body: every feature follows the name in the text.
+async fn names_with_the_same_code_are_told_apart_body() {
+    let home = tempfile::tempdir().unwrap();
+    let mut ws = init(home.path(), "human:morgan").await;
+    let src = "fn maxTags(): Int { 20 }\nfn pageSize(): Int { 20 }\nfn rows(): Int { pageSize() + 1 }\nfn tags(): Int { maxTags() + 1 }\ntest pages { pageSize() > 1 }";
+    edit(&mut ws, src, "human:morgan", "limits").await;
+    let mut c = Client::in_process(home.path(), "human:morgan", None);
+    c.request("initialize", json!({ "capabilities": {} })).await;
+    c.notify("initialized", json!({})).await;
+    // How `rows` reads, and where its call leads.
+    let uri = "shadow://main/rows.shd";
+    let rows = c.request("shadow/read", json!({ "uri": uri })).await["text"].as_str().unwrap().to_string();
+    assert!(rows.contains("  pageSize() + 1\n"), "{rows}");
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "shadowlang", "version": 1, "text": rows } })).await;
+    assert_eq!(c.diagnostics(uri).await, Vec::<Value>::new());
+    let call = json!({ "textDocument": { "uri": uri }, "position": at(&rows, "pageSize(", 0) });
+    assert_eq!(c.request("textDocument/definition", call.clone()).await["uri"], "shadow://main/pageSize.shd");
+    let hover = c.request("textDocument/hover", call).await;
+    let v = hover["contents"]["value"].as_str().unwrap();
+    assert!(v.contains("pageSize : fn() -> Int") && v.contains("1 caller: rows"), "{v}");
+    // Who refers to each.
+    for (name, users) in [("maxTags", vec!["tags"]), ("pageSize", vec!["pages", "rows"])] {
+        let uri = format!("shadow://main/{name}.shd");
+        let text = c.request("shadow/read", json!({ "uri": uri })).await["text"].as_str().unwrap().to_string();
+        c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "shadowlang", "version": 1, "text": text } })).await;
+        let at = json!({ "textDocument": { "uri": uri }, "position": at(&text, name, 1), "context": { "includeDeclaration": false } });
+        let refs = c.request("textDocument/references", at).await;
+        let mut uris: Vec<&str> = refs.as_array().unwrap().iter().map(|r| r["uri"].as_str().unwrap()).collect();
+        uris.sort();
+        assert_eq!(uris, users.iter().map(|u| format!("shadow://main/{u}.shd")).collect::<Vec<_>>());
+        let lenses = c.request("textDocument/codeLens", json!({ "textDocument": { "uri": uri } })).await;
+        assert_eq!(lenses[0]["command"]["title"], "1 caller", "{lenses}");
+    }
+}
