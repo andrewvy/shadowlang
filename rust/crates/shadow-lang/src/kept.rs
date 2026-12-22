@@ -31,6 +31,12 @@ impl Kept {
     }
 }
 
+/// Whether this built-in function hands its last argument to a job, a workflow or a signal. Its
+/// bound `Eq` keeps functions out of generic code; two of the values are never compared.
+pub fn carries(name: &str) -> bool {
+    matches!(name, "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" | "Workflows.start" | "Workflows.signal")
+}
+
 /// How [unkept] names a secret.
 pub const SECRET: &str = "a secret";
 

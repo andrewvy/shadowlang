@@ -81,7 +81,7 @@ fn internal.scaled(n: Int, step: Int, units: List<Text>): Text {
 /// format.percent(std.Dec.of(125, 3)) == "12.5%" && format.percent(std.Dec.of(1, 0)) == "100%"
 /// ```
 pub fn percent(share: std.Dec): Text {
-  std.Dec.toText(std.Dec.round(std.Dec.mul(share, std.Dec.fromInt(100)), 1)) ++ "%"
+  std.Dec.toText(std.Dec.shortest(std.Dec.round(std.Dec.mul(share, std.Dec.fromInt(100)), 1))) ++ "%"
 }
 
 // ---------- money ----------

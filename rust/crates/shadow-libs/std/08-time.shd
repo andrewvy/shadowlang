@@ -661,6 +661,73 @@ pub fn Time.fromLocal(t: DateTime, z: Zone): Instant {
   Time.fromMs(if aOk && bOk { Int.min(a, b) } else { if bOk { b } else { a } })
 }
 
+// ---------- comparing ----------
+// `==` and `<` work on all of these: an earlier time is less than a later one.
+
+/// The same moment.
+impl Eq<Instant> { fn eq(a: Instant, b: Instant): Bool { Time.toMs(a) == Time.toMs(b) } }
+
+/// The earlier first.
+impl Order<Instant> { fn compare(a: Instant, b: Instant): Ordering { Order.compare(Time.toMs(a), Time.toMs(b)) } }
+
+impl Hash<Instant> { fn hash(i: Instant): Int { Hash.hash(Time.toMs(i)) } }
+
+impl Show<Instant> { fn show(i: Instant): Text { Time.iso(i) } }
+
+/// The same length: 60 seconds equal 1 minute.
+impl Eq<Duration> { fn eq(a: Duration, b: Duration): Bool { Duration.toMs(a) == Duration.toMs(b) } }
+
+/// The shorter first.
+impl Order<Duration> { fn compare(a: Duration, b: Duration): Ordering { Order.compare(Duration.toMs(a), Duration.toMs(b)) } }
+
+impl Hash<Duration> { fn hash(d: Duration): Int { Hash.hash(Duration.toMs(d)) } }
+
+impl Show<Duration> { fn show(d: Duration): Text { Duration.toText(d) } }
+
+/// The same day.
+impl Eq<Date> { fn eq(a: Date, b: Date): Bool { Date.day(a) == Date.day(b) && Date.month(a) == Date.month(b) && Date.year(a) == Date.year(b) } }
+
+/// The earlier first.
+impl Order<Date> {
+  fn compare(a: Date, b: Date): Ordering {
+    if Date.year(a) != Date.year(b) { Order.compare(Date.year(a), Date.year(b)) } else {
+      if Date.month(a) != Date.month(b) { Order.compare(Date.month(a), Date.month(b)) } else { Order.compare(Date.day(a), Date.day(b)) }
+    }
+  }
+}
+
+impl Hash<Date> { fn hash(d: Date): Int { Hash.hash([Date.year(d), Date.month(d), Date.day(d)]) } }
+
+impl Show<Date> { fn show(d: Date): Text { Date.iso(d) } }
+
+/// The same reading: hour 24 is midnight of the next day.
+impl Eq<DateTime> { fn eq(a: DateTime, b: DateTime): Bool { DateTime.toLocalMs(a) == DateTime.toLocalMs(b) } }
+
+/// The earlier reading first.
+impl Order<DateTime> { fn compare(a: DateTime, b: DateTime): Ordering { Order.compare(DateTime.toLocalMs(a), DateTime.toLocalMs(b)) } }
+
+impl Hash<DateTime> { fn hash(t: DateTime): Int { Hash.hash(DateTime.toLocalMs(t)) } }
+
+/// The same name, the same changes and the same yearly rule.
+impl Eq<Zone> { fn eq(a: Zone, b: Zone): Bool { Zone.name(a) == Zone.name(b) && Zone.first(a) == Zone.first(b) && Zone.changes(a) == Zone.changes(b) && Zone.rule(a) == Zone.rule(b) } }
+
+/// By name.
+impl Order<Zone> {
+  fn compare(a: Zone, b: Zone): Ordering {
+    if Zone.name(a) != Zone.name(b) { Order.compare(Zone.name(a), Zone.name(b)) } else {
+      // Two zones of one name are still in one order: by the offsets they are made of.
+      if Zone.changes(a) != Zone.changes(b) { Order.compare(Zone.changes(a), Zone.changes(b)) } else {
+        if Zone.first(a) != Zone.first(b) { Order.compare(Zone.first(a), Zone.first(b)) } else { Order.compare(Zone.rule(a), Zone.rule(b)) }
+      }
+    }
+  }
+}
+
+impl Hash<Zone> { fn hash(z: Zone): Int { Hash.hash(Zone.name(z)) } }
+
+/// Its name.
+impl Show<Zone> { fn show(z: Zone): Text { Zone.name(z) } }
+
 // ---------- JSON and tables ----------
 // An instant is written as ISO text, a date as "2026-12-20", a duration as its
 // milliseconds and a Dec as text ("9.99"), which keeps every digit. They also read from
@@ -779,6 +846,22 @@ test datesWork {
   ], fn(ok: Bool) => ok)
 }
 
+test timesCompare {
+  let day = fn(t: Text) => Option.withDefault(Date.parse(t), Date.fromDays(0));
+  let at = fn(d: Text, h: Int, s: Int, ms: Int) => DateTime { date: day(d), hour: h, minute: 0, second: s, ms: ms };
+  List.all([
+    Time.fromMs(1) < Time.fromMs(2) && Time.fromMs(0 - 1) < Time.epoch() && Time.fromMs(2) >= Time.fromMs(2) && Time.fromSeconds(1) == Time.fromMs(1000),
+    Duration.seconds(59) < Duration.minutes(1) && Duration.seconds(60) == Duration.minutes(1) && Duration.zero() > Duration.ms(0 - 1),
+    day("2026-12-31") < day("2027-01-01") && day("2026-09-30") < day("2026-10-01") && day("2026-10-02") > day("2026-10-01") && day("2026-10-01") == day("2026-10-01"),
+    List.sort([day("2027-01-01"), day("2026-02-28"), day("2026-02-03")]) == [day("2026-02-03"), day("2026-02-28"), day("2027-01-01")],
+    // A second counts for more than a millisecond, and hour 24 is midnight of the next day.
+    at("2026-12-20", 1, 1, 900) < at("2026-12-20", 1, 2, 0) && at("2026-12-20", 24, 0, 0) == at("2026-12-21", 0, 0, 0) && at("2026-12-20", 23, 0, 0) < at("2026-12-21", 1, 0, 0),
+    Hash.hash(day("2026-12-20")) == Hash.hash(day("2026-12-20")) && Hash.hash(at("2026-12-20", 24, 0, 0)) == Hash.hash(at("2026-12-21", 0, 0, 0)),
+    Zone.utc() == Zone.fixed("UTC", 0) && Zone.utc() != Zone.fixed("UTC", 60) && Zone.fixed("A", 9) < Zone.fixed("B", 1) && Zone.fixed("A", 1) < Zone.fixed("A", 9),
+    Show.show(Pair.of(day("2026-12-20"), Duration.minutes(5))) == "Pair { first: 2026-12-20, second: 5m }" && Show.show(Time.epoch()) == "1970-01-01T00:00:00.000Z",
+  ], fn(ok: Bool) => ok)
+}
+
 test zonesWork {
   let oslo = Option.withDefault(Zone.posix("Europe/Oslo", "CET-1CEST,M3.5.0,M10.5.0/3"), Zone.utc());
   let ny = Option.withDefault(Zone.posix("America/New_York", "EST5EDT,M3.2.0,M11.1.0"), Zone.utc());
@@ -841,5 +924,6 @@ test timesAreJson {
     List.map(durations, Result.toOption) == [Some(Duration.ms(1500)), Some(Duration.ms(1500))],
     Result.toOption(day) == Date.parse("2026-12-20") && Result.toOption(roundTrip) == Date.of(2026, 1, 2) && !Result.isOk(badDay),
     List.map(decs, Result.toOption) == [Some(Dec.of(999, 2)), Some(Dec.of(999, 2)), Some(Dec.of(999, 2))],
+    Json.encode([Dec.of(350, 2), Dec.of(3, 0)]) == "[\"3.50\",\"3\"]",
   ], fn(ok: Bool) => ok)
 }

@@ -2108,7 +2108,7 @@ fn describeAll<a: Describe>(xs: List<a>): Text {
 
 The built-in traits of a record use the impls of the types inside: with an `impl Show<Planet>`, a list or a record of planets shows them that way too. In the few cases where there is no end to the types inside, `S0323` asks for an impl of the record's own.
 
-A generic function may only do with an `a` what its bounds say, so one that writes it as JSON needs `<a: Encode>`, as one that sorts needs `<a: Order>`.
+A generic function may only do with an `a` what its bounds say. One that writes it as JSON needs `<a: Encode>`, one that compares it with `==` needs `<a: Eq>`, and one that sorts it or compares it with `<` needs `<a: Order>`.
 
 Each trait and type has at most one impl that everyone gets (`S0322` if you write a second). It is stored under the name `Describe.Planet`. When the checker picks an impl, it writes that impl's hash into the caller, so an impl you add later doesn't change how existing code shows a value. `Eq`, `Order`, `Hash`, `Encode` and `Decode` are different, because all code has to agree on them: a `std.Map` is kept in the order of its keys, and can't be read in another. When you write one of those for a type, the code that used the built-in one moves to yours, for the type or for one that holds it. For the same reason `using` can't give one call of `std.Map.insert` an `Order` of its own (`S0325`), and a library's type keeps the built-in one its library was made with (`S0323`). When a type changes and its impl can't move with it, the code that uses that impl stays on the old version too, as a to-do: the built-in one never quietly takes its place. For another way of doing it, write a **named impl** and ask for it with `using`:
 
@@ -2119,6 +2119,20 @@ impl byName: Order<Planet> {
 
 fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
+
+`==` asks a type's `Eq`, and `<`, `<=`, `>` and `>=` ask its `Order`: the same ones `List.contains` and `List.sort` go by. With this impl two addresses are equal however they are capitalized, and so are two records that differ in nothing else:
+
+```shadow
+type Email = { address: Text }
+
+impl Eq<Email> {
+  fn eq(x: Email, y: Email): Bool { Text.lower(x.address) == Text.lower(y.address) }
+}
+```
+
+`std.Dec.of(350, 2) == std.Dec.of(35, 1)` is true for the same reason, since 3.50 and 3.5 are the same price, and `<` works on prices, dates, times and durations. A type without an impl of its own is compared by its structure: numbers by size, texts by their code points (so `"Z" < "a"`), lists item by item, variants in the order they are declared (`None` before any `Some`), and records field by field, in the alphabetical order of the field names. When that is not the order you want, write an `impl Order`.
+
+A function can't be compared, nor can a record that holds one, nor a `Secret` (`S0321`; `Secret.equals` compares a secret with a text). `x == None` and `xs == []` ask only whether there is anything, so they work whatever the type inside. An `eq` compares what is inside its two values, as the one above does. `x == y` in there would ask the same `eq` again and never end, so an edit that says so is refused (`endless_recursion`).
 
 An `opaque type Token = { .. } for issue, spend` can be built, read and matched only by the definitions listed after `for`. `Secret<a>` is opaque to everyone. It has no `Show`, so a secret can't end up in text by accident. Read one with `declassify(s, "reason")`, which performs the irreversible `Declassify` effect.
 
@@ -2424,7 +2438,7 @@ An import nothing in the file uses gets an `unused_import` warning. Writing `Lis
 | `std.Text` | `isBlank`, `repeat`, `replace`, `padStart`, `padEnd`, `words`, `lines`, `endsWith`, `truncate`, `slug` |
 | `std.Map` | an opaque sorted map: `empty`, `insert`, `get`, `remove`, `has`, `size`, `isEmpty`, `keys`, `values`, `toList`, `fromList`, `update`, `map`, `filter`, `merge` |
 | `std.Set` | an opaque sorted set: `empty`, `insert`, `remove`, `has`, `size`, `isEmpty`, `toList`, `fromList`, `union`, `intersect`, `difference` |
-| `std.Dec` | exact decimal numbers for money: `of(999, 2)` is 9.99, `parse`, `add`, `sub`, `mul`, `div(a, b, places)`, `round`, `fixed(d, 2)` ("9.90"), `toUnits` (cents), `fromJson`, `toJson` |
+| `std.Dec` | exact decimal numbers for money: `of(999, 2)` is 9.99, `parse`, `add`, `sub`, `mul`, `div(a, b, places)`, `round`, `fixed(d, 2)` ("9.90"), `shortest` (3.50 as 3.5), `toUnits` (cents), `fromJson`, `toJson` |
 | `std.Time`, `std.Duration`, `std.Date` | instants and durations (`Time.iso`, `Time.parseIso`, `Time.add`, `Duration.minutes(5)`), calendar dates (`Date.of`, `Date.addMonths`, `Date.weekday`), and time zones (`Zone`, `Time.inZone`, `Time.fromLocal`) |
 | `std.Url` | `encode`, `decode`, `query(pairs)`, `parseQuery`, `parse` into parts, `isLocalPath` (the check before a redirect) |
 | `std.Validate` | `required`, `minLength`, `maxLength`, `email`, `range`, `oneOf`, `problem`, `all` (collects every problem), `messages` |
@@ -2441,6 +2455,8 @@ fn receipt(prices: List<Text>): Text {
   "Total: ${std.Dec.fixed(total, 2)} (${std.Dec.toUnits(total, 2)} cents)"
 }
 ```
+
+A `Dec` keeps the zeros at its end, so a price of 3.50 is written `3.50`, in text and in JSON. They make no difference to its value, so `==` and `<` ignore them.
 
 Times work the same way: `std.Time.fromMs(Clock.now())` is the instant now (std itself never reads the clock), `std.Time.iso` writes it as `2026-12-20T15:03:19.000Z`, and `std.Time.add(t, std.Duration.days(30))` is a month of days later. A named time zone such as `Europe/Oslo` comes from the `shadowlang/tzdata` library, which ships the IANA time zone data as `std.Zone` values.
 
@@ -2608,6 +2624,7 @@ trait Describe<a> { fn describe(x: a): Text }        // trait
 impl Describe<Planet> { fn describe(p: Planet): Text { p.name } }   // the impl everyone gets
 impl Encode<Token> { fn encode(t: Token): Text { t.raw } }          // how an opaque type is written as JSON
 impl byName: Order<Planet> { ... }                   // named impl: List.sort(xs, using byName)
+impl Eq<Email> { fn eq(x: Email, y: Email): Bool { ... } }   // what == goes by, as < goes by Order
 fn describeAll<a: Describe>(xs: List<a>): Text { ... }   // bound
 effect Counter { fn next(): Int }                    // your own effect
 origin stripe = "https://api.stripe.com"             // a website, for Http<stripe> (Net<public>: any public address)
@@ -2646,13 +2663,13 @@ handle body() with Span { enter(n) => { let rest = resume(()); rest } }   // car
 handle body() with Users(seen: List<User> = []) { ... }   // state with a written type
 ```
 
-Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `+` `-` `++`, `*` `/` `%`. Unary: `!` and `-`. Integer division rounds toward zero.
+Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `+` `-` `++`, `*` `/` `%`. Unary: `!` and `-`. Integer division rounds toward zero. `==` and `!=` go by the type's `Eq`, and `<`, `<=`, `>` and `>=` by its `Order`.
 
 ### Types
 
 `Int`, `Text`, `Bool`, `Unit`, `List<T>`, `Option<T>`, `Result<T, E>`, `Secret<T>`, `Ordering` (`Less`, `Equal`, `Greater`), `Request`, `Response`, `Json`, `Table<K, R>`, `Bytes`, `SocketMessage` (`TextMessage`, `BinaryMessage`), `Html<msg>`, `Attribute<msg>` (bare `Html` in a signature: any message type; elsewhere: none), `Sub<msg>`, `Never`, your own record and variant types (generic or not), and function types like `fn(Int, Int) -> Int` or `fn(Text) -> Unit / {Log}`. Any type can carry a label: `Text @Personal`, `Text @Secret`.
 
-Built-in traits: `Eq`, `Order`, `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, and `Respond` for your own types a handler returns. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
+Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, and `Respond` for your own types a handler returns. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
 
 ### Built-in functions
 

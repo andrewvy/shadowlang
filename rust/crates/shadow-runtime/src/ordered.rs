@@ -1,5 +1,6 @@
-//! `List.sort`, `List.contains`, `List.dedup`, `List.max` and `List.min`, the builtins that
-//! compare a list's values many times, and the search of std's Map and Set.
+//! Comparing by the Eq or the Order of a type: `==`, `<` and the other operators, `List.sort`,
+//! `List.contains`, `List.dedup`, `List.max` and `List.min`, which do it many times, and the
+//! search of std's Map and Set.
 //!
 //! Where the values' Order or Eq is derived, they are compared right here, by their structure,
 //! instead of by a call of the dictionary's method for each pair; the answer is the same. Each
@@ -47,6 +48,23 @@ impl<'a> By<'a> {
             By::Written(rt, f) => Ok(By::ask(rt, f, a, b)?.truthy()),
         }
     }
+}
+
+/// `==`, `<` and the like, by the dictionary of what they compare.
+pub(crate) fn compare(rt: &Runtime, name: &str, a: &Value, b: &Value, dicts: &[Value]) -> R<Value> {
+    let seen = Visits::new(rt);
+    if matches!(name, "==" | "!=") {
+        let same = By::method(rt, &seen, dicts, "eq")?.same(a, b)?;
+        return Ok(Value::Bool(same == (name == "==")));
+    }
+    let c = By::method(rt, &seen, dicts, "compare")?.order(a, b)?;
+    Ok(Value::Bool(match name {
+        "<" => c < 0,
+        "<=" => c <= 0,
+        ">" => c > 0,
+        ">=" => c >= 0,
+        _ => return fail("runtime", format!("{name} does not compare")),
+    }))
 }
 
 pub(crate) fn call(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<Value>> {

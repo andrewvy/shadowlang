@@ -232,6 +232,7 @@ pub(crate) fn of(name: &str) -> Cost {
     match name {
         // ---------- texts ----------
         "++" => before(|a| joined(text(a, 0), text(a, 1))),
+        "<" | "<=" | ">" | ">=" => before(|a| text(a, 0).len().min(text(a, 1).len()) / 4),
         "Text.length" | "Text.trim" | "Text.substring" | "Text.contains" | "Text.upper" | "Text.lower" => before(|a| chars(text(a, 0))),
         "Text.split" | "Text.chars" | "Text.codePoints" => both(|a| chars(text(a, 0)), made_pieces),
         "Text.startsWith" => before(|a| {

@@ -137,14 +137,17 @@ impl IntText {
     }
 }
 
-/// An operator (`+`, `==`, `++`, ..), as `call` answers it, without finding its group.
-pub(crate) fn operator(rt: &Runtime, name: &str, args: &[Value]) -> Option<R<Value>> {
+/// An operator (`+`, `==`, `++`, ..), as `call` answers it, without finding its group. A comparison
+/// has a dictionary where the structure of what it compares doesn't say it all.
+pub(crate) fn operator(rt: &Runtime, name: &str, args: &[Value], dicts: &[Value]) -> Option<R<Value>> {
     let arg = |i: usize| args.get(i).unwrap_or(&Value::Unit);
+    if !dicts.is_empty() {
+        return Some(crate::ordered::compare(rt, name, arg(0), arg(1), dicts));
+    }
     match name {
         "==" => Some(rt.equal(arg(0), arg(1)).map(Value::Bool)),
         "!=" => Some(rt.equal(arg(0), arg(1)).map(|same| Value::Bool(!same))),
-        "++" => answers_of(name).and_then(|k| answer(rt, k, name, args, &[])),
-        _ => pure(name, args),
+        _ => answers_of(name).and_then(|k| answer(rt, k, name, args, &[])),
     }
 }
 

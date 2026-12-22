@@ -4,17 +4,19 @@
 /// Arithmetic that goes past that fails the way Int does on overflow, rather
 /// than quietly losing digits. There is no Float: 0.1 + 0.2 is 0.3 here.
 ///
-/// A Dec is always kept in its shortest form (1.50 is stored as 1.5), so `==`,
-/// Hash and table keys agree with the number, and `<`-style ordering comes
-/// from its Order impl.
+/// A Dec keeps the zeros at its end: 3.50 stays 3.50, in text and in JSON.
+/// They make no difference to the number, so `==`, `<`, Hash and Order all say
+/// that 3.50 and 3.5 are the same.
 doc Dec
 
 /// An exact decimal number, for money and anything else written with a point: 9.99 is 999 units at 2 places. It holds at most 18 digits and 18 places; arithmetic past that fails, as `Int` does on overflow, rather than quietly losing digits.
 ///
-/// A Dec is kept in its shortest form (1.50 is 1.5), so `==`, hashing and table keys agree with the number.
+/// A Dec keeps the zeros at its end, so a price of 3.50 is written "3.50". They make no difference to the number: `==`, `<` and hashing go by its value.
 ///
 /// ```
 /// Dec.add(Dec.of(1, 1), Dec.of(2, 1)) == Dec.of(3, 1)
+/// Dec.of(350, 2) == Dec.of(35, 1)
+/// Dec.of(149, 2) < Dec.of(15, 1)
 /// ```
 pub opaque type Dec = { units: Int, places: Int } for Dec.internal.make, Dec.units, Dec.places
 
@@ -53,14 +55,30 @@ fn Dec.internal.divRound(n: Int, d: Int, mode: Dec.Rounding): Int {
   }
 }
 
-// The one place a Dec is built: trailing zeros dropped, places between 0 and 18
-// (more are rounded HalfEven, fewer are multiplied out).
+// The one place a Dec is built: places between 0 and 18 (more are rounded
+// HalfEven, fewer are multiplied out).
 fn Dec.internal.make(units: Int, places: Int): Dec {
-  if places < 0 { Dec.internal.make(units * Dec.internal.ten(0 - places), 0) } else {
-    if places > Dec.internal.maxPlaces() { Dec.internal.make(Dec.internal.divRound(units, Dec.internal.ten(places - Dec.internal.maxPlaces()), HalfEven), Dec.internal.maxPlaces()) } else {
-      if units == 0 { Dec { units: 0, places: 0 } } else {
-        if places > 0 && units % 10 == 0 { Dec.internal.make(units / 10, places - 1) } else { Dec { units: units, places: places } }
-      }
+  if places < 0 { Dec { units: units * Dec.internal.ten(0 - places), places: 0 } } else {
+    let past = places - Dec.internal.maxPlaces();
+    if past > 0 { Dec { units: Dec.internal.divRound(units, Dec.internal.ten(past), HalfEven), places: Dec.internal.maxPlaces() } } else {
+      Dec { units: units, places: places }
+    }
+  }
+}
+
+// Whether `units` has at most `n` digits.
+fn Dec.internal.within(units: Int, n: Int): Bool { units < Dec.internal.ten(n) && units > 0 - Dec.internal.ten(n) }
+
+fn Dec.internal.shorten(units: Int, places: Int): Dec {
+  if places > 0 && units % 10 == 0 { Dec.internal.shorten(units / 10, places - 1) } else { Dec.internal.make(units, places) }
+}
+
+// `d` with zeros after it up to `places` places, or as many as 18 digits have room for.
+fn Dec.internal.widen(d: Dec, places: Int): Dec {
+  let more = Int.min(places, Dec.internal.maxPlaces()) - Dec.places(d);
+  if more <= 0 { d } else {
+    if Dec.internal.within(Dec.units(d), Dec.internal.maxPlaces() - more) { Dec.internal.make(Dec.units(d) * Dec.internal.ten(more), Dec.places(d) + more) } else {
+      Dec.internal.widen(d, places - 1)
     }
   }
 }
@@ -68,11 +86,18 @@ fn Dec.internal.make(units: Int, places: Int): Dec {
 /// The digits, with the point taken out: Dec.units(9.99) is 999.
 pub fn Dec.units(d: Dec): Int { d.units }
 
-/// How many digits are after the point: Dec.places(9.99) is 2, Dec.places(1.50) is 1.
+/// How many digits are after the point: Dec.places(9.99) is 2, and so is Dec.places(1.50).
 pub fn Dec.places(d: Dec): Int { d.places }
 
+/// The same number without zeros at the end of its digits after the point: 1.50 as 1.5, and 2.00 as 2.
+///
+/// ```
+/// Dec.toText(Dec.shortest(Dec.of(150, 2))) == "1.5"
+/// ```
+pub fn Dec.shortest(d: Dec): Dec { Dec.internal.shorten(Dec.units(d), Dec.places(d)) }
+
 /// `units` with the point `places` digits from the right: Dec.of(999, 2) is 9.99,
-/// Dec.of(5, 0) is 5, Dec.of(5, -2) is 500.
+/// Dec.of(350, 2) is 3.50, Dec.of(5, 0) is 5, Dec.of(5, -2) is 500.
 pub fn Dec.of(units: Int, places: Int): Dec { Dec.internal.make(units, places) }
 
 /// A whole number as a [Dec].
@@ -89,7 +114,11 @@ pub fn Dec.zero(): Dec { Dec.internal.make(0, 0) }
 /// Dec.toUnits(9.995, 2, HalfUp) is 1000 (cents), so a price can be stored as an Int.
 pub fn Dec.toUnitsWith(d: Dec, places: Int, mode: Dec.Rounding): Int {
   let p = Dec.places(d);
-  if places >= p { Dec.units(d) * Dec.internal.ten(places - p) } else { Dec.internal.divRound(Dec.units(d), Dec.internal.ten(p - places), mode) }
+  if places >= p { Dec.units(d) * Dec.internal.ten(places - p) } else {
+    // Zeros at the end of `d` can put the digit that is cut off further away than an Int reaches.
+    let s = if p - places > Dec.internal.maxPlaces() { Dec.shortest(d) } else { d };
+    Dec.internal.divRound(Dec.units(s), Dec.internal.ten(Dec.places(s) - places), mode)
+  }
 }
 
 /// The digits of `d` at `places` places, rounded half up: the inverse of [Dec.of], to store a price as an `Int` of cents.
@@ -99,14 +128,14 @@ pub fn Dec.toUnitsWith(d: Dec, places: Int, mode: Dec.Rounding): Int {
 /// ```
 pub fn Dec.toUnits(d: Dec, places: Int): Int { Dec.toUnitsWith(d, places, HalfUp) }
 
-/// `d` with at most `places` digits after the point, rounded by `mode`. Negative
+/// `d` with `places` digits after the point, rounded by `mode`. Negative
 /// places round to tens, hundreds and so on.
 pub fn Dec.roundWith(d: Dec, places: Int, mode: Dec.Rounding): Dec {
   let to = Int.clamp(places, 0 - Dec.internal.maxPlaces(), Dec.internal.maxPlaces());
-  if to >= Dec.places(d) { d } else { Dec.internal.make(Dec.toUnitsWith(d, to, mode), to) }
+  if to >= Dec.places(d) { Dec.internal.widen(d, to) } else { Dec.internal.make(Dec.toUnitsWith(d, to, mode), to) }
 }
 
-/// Rounded HalfUp (a 5 goes away from zero): Dec.round(2.345, 2) is 2.35.
+/// Rounded HalfUp (a 5 goes away from zero): Dec.round(2.345, 2) is 2.35, and Dec.round(2.5, 2) is 2.50.
 pub fn Dec.round(d: Dec, places: Int): Dec { Dec.roundWith(d, places, HalfUp) }
 
 /// The whole number at or below `d`, and at or above it.
@@ -130,55 +159,108 @@ pub fn Dec.sign(d: Dec): Int { Int.sign(Dec.units(d)) }
 /// Whether `d` is zero.
 pub fn Dec.isZero(d: Dec): Bool { Dec.units(d) == 0 }
 
-/// `a + b`, exactly.
+// Zeros at the end of a number are kept only as far as there is room, so they never make a sum or a
+// product fail that is exact without them: where the numbers as they are could go past an Int, the
+// shortest forms are worked with.
+
+// Whether `units` has at most 18 digits, so that two of them have a sum in an Int.
+fn Dec.internal.fits(units: Int): Bool { units < 1000000000000000000 && units > 0 - 1000000000000000000 }
+
+fn Dec.internal.addUneven(a: Dec, b: Dec): Dec {
+  let p = Int.max(Dec.places(a), Dec.places(b));
+  let x = Dec.internal.widen(a, p);
+  let y = Dec.internal.widen(b, p);
+  if Dec.places(x) == p && Dec.places(y) == p && Dec.internal.fits(Dec.units(x)) && Dec.internal.fits(Dec.units(y)) { Dec.internal.make(Dec.units(x) + Dec.units(y), p) } else {
+    let s = Dec.shortest(a);
+    let t = Dec.shortest(b);
+    let q = Int.max(Dec.places(s), Dec.places(t));
+    Dec.internal.widen(Dec.internal.make(Dec.toUnits(s, q) + Dec.toUnits(t, q), q), p)
+  }
+}
+
+/// `a + b`, exactly, with as many digits after the point as the longer of the two: 1.50 + 2 is 3.50.
 ///
 /// ```
 /// Dec.toText(Dec.add(Dec.of(1, 1), Dec.of(2, 1))) == "0.3"
 /// ```
 pub fn Dec.add(a: Dec, b: Dec): Dec {
-  let p = Int.max(Dec.places(a), Dec.places(b));
-  Dec.internal.make(Dec.toUnits(a, p) + Dec.toUnits(b, p), p)
+  let x = Dec.units(a);
+  let y = Dec.units(b);
+  let p = Dec.places(a);
+  if p == Dec.places(b) && Dec.internal.fits(x) && Dec.internal.fits(y) { Dec.internal.make(x + y, p) } else { Dec.internal.addUneven(a, b) }
 }
 
 /// `a - b`, exactly.
 pub fn Dec.sub(a: Dec, b: Dec): Dec { Dec.add(a, Dec.neg(b)) }
 
-/// Exact, unless the product has more than 18 places (then rounded HalfEven).
-pub fn Dec.mul(a: Dec, b: Dec): Dec { Dec.internal.make(Dec.units(a) * Dec.units(b), Dec.places(a) + Dec.places(b)) }
+/// `a * b`, with as many digits after the point as both have together: 3.50 * 2 is 7.00. Exact, unless
+/// the product has more than 18 places (then rounded HalfEven).
+///
+/// ```
+/// Dec.toText(Dec.mul(Dec.of(350, 2), Dec.fromInt(2))) == "7.00"
+/// ```
+pub fn Dec.mul(a: Dec, b: Dec): Dec {
+  let p = Dec.places(a) + Dec.places(b);
+  let short = fn(units: Int) => units < 1000000000 && units > 0 - 1000000000;
+  if p <= Dec.internal.maxPlaces() && short(Dec.units(a)) && short(Dec.units(b)) { Dec.internal.make(Dec.units(a) * Dec.units(b), p) } else {
+    let x = Dec.shortest(a);
+    let y = Dec.shortest(b);
+    Dec.internal.widen(Dec.internal.make(Dec.units(x) * Dec.units(y), Dec.places(x) + Dec.places(y)), p)
+  }
+}
 
 /// `a / b` with `places` digits after the point, rounded by `mode`. None when `b` is zero.
 pub fn Dec.divWith(a: Dec, b: Dec, places: Int, mode: Dec.Rounding): Option<Dec> {
   if Dec.isZero(b) { None } else {
     let to = Int.clamp(places, 0, Dec.internal.maxPlaces());
-    // a / b = (ua / 10^pa) / (ub / 10^pb); the answer's units at `to` places are ua * 10^(pb + to - pa) / ub.
-    let e = Dec.places(b) + to - Dec.places(a);
-    let n = if e >= 0 { Dec.units(a) * Dec.internal.ten(e) } else { Dec.units(a) };
-    let d = if e >= 0 { Dec.units(b) } else { Dec.units(b) * Dec.internal.ten(0 - e) };
+    let x = Dec.shortest(a);
+    let y = Dec.shortest(b);
+    // x / y = (ux / 10^px) / (uy / 10^py); the answer's units at `to` places are ux * 10^(py + to - px) / uy.
+    let e = Dec.places(y) + to - Dec.places(x);
+    let n = if e >= 0 { Dec.units(x) * Dec.internal.ten(e) } else { Dec.units(x) };
+    let d = if e >= 0 { Dec.units(y) } else { Dec.units(y) * Dec.internal.ten(0 - e) };
     Some(Dec.internal.make(Dec.internal.divRound(n, d, mode), to))
   }
 }
 
-/// `a / b` rounded HalfUp to `places`: Dec.div(10, 3, 2) is Some(3.33). None when `b` is zero.
+/// `a / b` rounded HalfUp to `places`: Dec.div(10, 3, 2) is Some(3.33) and Dec.div(5, 2, 2) is Some(2.50). None when `b` is zero.
 pub fn Dec.div(a: Dec, b: Dec, places: Int): Option<Dec> { Dec.divWith(a, b, places, HalfUp) }
 
 /// The total of a list; zero for an empty list.
 ///
 /// ```
-/// Dec.toText(Dec.sum([Dec.of(999, 2), Dec.of(1, 2)])) == "10"
+/// Dec.toText(Dec.sum([Dec.of(999, 2), Dec.of(1, 2)])) == "10.00"
 /// ```
 pub fn Dec.sum(ds: List<Dec>): Dec { List.fold(ds, Dec.zero(), Dec.add) }
 
-// Compared by value, so 1.5 sorts before 10. Whole parts first, then the
-// fractions at 18 places, which keeps every step inside an Int.
+/// By value, so 1.5 comes before 10, and 1.5 and 1.50 are the same.
 impl Order<Dec> {
   fn compare(a: Dec, b: Dec): Ordering {
-    let wa = Dec.units(a) / Dec.internal.ten(Dec.places(a));
-    let wb = Dec.units(b) / Dec.internal.ten(Dec.places(b));
-    if wa != wb { Order.compare(wa, wb) } else {
-      let fa = (Dec.units(a) % Dec.internal.ten(Dec.places(a))) * Dec.internal.ten(Dec.internal.maxPlaces() - Dec.places(a));
-      let fb = (Dec.units(b) % Dec.internal.ten(Dec.places(b))) * Dec.internal.ten(Dec.internal.maxPlaces() - Dec.places(b));
-      Order.compare(fa, fb)
+    let ua = Dec.units(a);
+    let ub = Dec.units(b);
+    let pa = Dec.places(a);
+    let pb = Dec.places(b);
+    if pa == pb { Order.compare(ua, ub) } else {
+      // Whole parts first, then the fractions at 18 places, which keeps every step inside an Int.
+      let ta = Dec.internal.ten(pa);
+      let tb = Dec.internal.ten(pb);
+      if ua / ta != ub / tb { Order.compare(ua / ta, ub / tb) } else {
+        Order.compare(ua % ta * Dec.internal.ten(Dec.internal.maxPlaces() - pa), ub % tb * Dec.internal.ten(Dec.internal.maxPlaces() - pb))
+      }
     }
+  }
+}
+
+/// By value: 1.5 and 1.50 are equal.
+impl Eq<Dec> {
+  fn eq(a: Dec, b: Dec): Bool { if Dec.places(a) == Dec.places(b) { Dec.units(a) == Dec.units(b) } else { Order.compare(a, b) == Equal } }
+}
+
+/// By value, as `==`.
+impl Hash<Dec> {
+  fn hash(d: Dec): Int {
+    let s = Dec.shortest(d);
+    Hash.hash([Dec.units(s), Dec.places(s)])
   }
 }
 
@@ -194,7 +276,7 @@ pub fn Dec.min(a: Dec, b: Dec): Dec { if Order.compare(a, b) == Greater { b } el
 /// The larger of two decimals.
 pub fn Dec.max(a: Dec, b: Dec): Dec { if Order.compare(a, b) == Less { b } else { a } }
 
-/// "9.99", "-0.5", "100": the shortest text that reads back as the same number.
+/// "9.99", "3.50", "-0.5", "100": all its digits after the point ([Dec.shortest] drops the zeros at the end).
 pub fn Dec.toText(d: Dec): Text {
   let u = Dec.units(d);
   let p = Dec.places(d);
@@ -230,8 +312,8 @@ fn Dec.internal.dropTrailingZeros(t: Text): Text {
 }
 
 /// "9.99", "-12", "+0.5", "1.5e3", "2E-2": the forms JSON numbers take, with an
-/// optional "+". None for anything else (".5", "5.", "1,000", " 1", "NaN"), and
-/// for numbers a Dec can't hold exactly (more than 18 digits or 18 places).
+/// optional "+". "3.50" keeps its zero. None for anything else (".5", "5.", "1,000",
+/// " 1", "NaN"), and for numbers a Dec can't hold exactly (more than 18 digits or 18 places).
 pub fn Dec.parse(t: Text): Option<Dec> {
   let neg = Text.startsWith(t, "-");
   let unsigned = if neg || Text.startsWith(t, "+") { Text.substring(t, 1, Text.length(t)) } else { t };
@@ -250,11 +332,12 @@ pub fn Dec.parse(t: Text): Option<Dec> {
     let fracKept = Dec.internal.dropTrailingZeros(frac);
     let digits = Dec.internal.dropLeadingZeros(whole ++ fracKept);
     let places = Text.length(fracKept) - exp;
-    if digits == "" { Some(Dec.zero()) } else {
+    let written = Text.length(frac) - exp;
+    if digits == "" { Some(Dec.internal.widen(Dec.zero(), written)) } else {
       // Exponent zeros count as digits once multiplied out (1e3 is 1000).
       let size = Text.length(digits) + Int.max(0, 0 - places);
       if size > Dec.internal.maxPlaces() || places > Dec.internal.maxPlaces() { None } else {
-        Option.map(Text.toInt(digits), fn(n: Int) => Dec.internal.make(if neg { 0 - n } else { n }, places))
+        Option.map(Text.toInt(digits), fn(n: Int) => Dec.internal.widen(Dec.internal.make(if neg { 0 - n } else { n }, places), written))
       }
     }
   }
@@ -276,6 +359,10 @@ impl ToText<Dec> {
   fn toText(d: Dec): Text { Dec.toText(d) }
 }
 
+impl Show<Dec> {
+  fn show(d: Dec): Text { Dec.toText(d) }
+}
+
 impl Render<Dec> {
   fn render(d: Dec): Html { Html.text(Dec.toText(d)) }
 }
@@ -283,12 +370,30 @@ impl Render<Dec> {
 test decimalsAreExact {
   let tenth = Dec.of(1, 1);
   List.all([
-    Dec.add(tenth, Dec.of(2, 1)) == Dec.of(3, 1) && Dec.of(150, 2) == Dec.of(15, 1) && Dec.places(Dec.of(150, 2)) == 1,
+    Dec.add(tenth, Dec.of(2, 1)) == Dec.of(3, 1) && Dec.of(150, 2) == Dec.of(15, 1) && Dec.of(150, 2) != Dec.of(151, 2),
     Dec.toText(Dec.of(999, 2)) == "9.99" && Dec.toText(Dec.of(0 - 5, 1)) == "-0.5" && Dec.toText(Dec.of(5, 0 - 2)) == "500",
     Dec.toText(Dec.of(7, 3)) == "0.007" && Dec.toText(Dec.zero()) == "0",
     Dec.mul(Dec.of(199, 2), Dec.fromInt(3)) == Dec.of(597, 2) && Dec.sub(Dec.of(1, 0), Dec.of(1, 2)) == Dec.of(99, 2),
     Dec.sum([Dec.of(1, 1), Dec.of(1, 1), Dec.of(1, 1)]) == Dec.of(3, 1),
-    "${Dec.of(1250, 3)} EUR" == "1.25 EUR",
+    "${Dec.of(1250, 3)} EUR" == "1.250 EUR" && Show.show(Dec.of(5, 1)) == "0.5",
+  ], fn(ok: Bool) => ok)
+}
+
+test decimalsKeepTheirPlaces {
+  let price = Dec.of(350, 2);
+  // Ones and tens with 18 places: past what an Int holds, unless the zeros give way.
+  let one = Option.withDefault(Dec.div(Dec.fromInt(1), Dec.fromInt(1), 18), Dec.zero());
+  let ten = Dec.sum(List.map(List.range(0, 10), fn(_i: Int) => one));
+  let big = Dec.of(123456789012345678, 0);
+  List.all([
+    List.map([price, Dec.neg(price), Dec.shortest(price), Dec.of(0, 2), Dec.of(200, 2), Dec.shortest(Dec.of(200, 2)), Dec.shortest(Dec.of(0, 2))], Dec.toText) == ["3.50", "-3.50", "3.5", "0.00", "2.00", "2", "0"],
+    List.map([Dec.add(price, Dec.fromInt(2)), Dec.sub(price, price), Dec.mul(price, Dec.fromInt(2)), Dec.mul(price, Dec.of(125, 2)), Dec.sum([price, price])], Dec.toText) == ["5.50", "0.00", "7.00", "4.3750", "7.00"],
+    List.map([Dec.round(Dec.of(25, 1), 2), Dec.round(Dec.of(4375, 3), 2), Dec.round(price, 0), Dec.roundWith(price, 1, Down), Dec.floor(price)], Dec.toText) == ["2.50", "4.38", "4", "3.5", "3"],
+    Option.map(Dec.div(Dec.fromInt(5), Dec.fromInt(2), 2), Dec.toText) == Some("2.50") && Option.map(Dec.div(Dec.of(900, 2), Dec.of(300, 2), 0), Dec.toText) == Some("3"),
+    List.map(["3.50", "-0.10", "1.50e1", "0.00", "7.0e0", "1e3", "0e5"], fn(t: Text) => Option.map(Dec.parse(t), Dec.toText)) == [Some("3.50"), Some("-0.10"), Some("15.0"), Some("0.00"), Some("7.0"), Some("1000"), Some("0")],
+    ten == Dec.fromInt(10) && Dec.places(ten) == 16 && Dec.mul(ten, ten) == Dec.fromInt(100) && Dec.div(ten, one, 2) == Some(Dec.fromInt(10)),
+    Dec.add(big, Dec.of(0, 18)) == big && Dec.sub(big, big) == Dec.zero() && Dec.round(big, 2) == big && Dec.fixed(big, 2) == "123456789012345678.00",
+    Dec.roundWith(Dec.of(500, 2), 0 - 17, Ceiling) == Dec.of(1, 0 - 17) && Option.map(Dec.parse("1.0000000000000000000000"), Dec.places) == Some(17),
   ], fn(ok: Bool) => ok)
 }
 
@@ -310,6 +415,8 @@ test decimalsCompare {
     List.sort([Dec.fromInt(10), Dec.of(15, 1), Dec.of(0 - 1, 0), Dec.of(149, 2)]) == [Dec.of(0 - 1, 0), Dec.of(149, 2), Dec.of(15, 1), Dec.fromInt(10)],
     Dec.compare(Dec.of(0 - 15, 1), Dec.of(0 - 1, 0)) == Less && Dec.compare(Dec.of(1, 18), Dec.zero()) == Greater,
     Dec.max(Dec.of(5, 1), Dec.of(49, 2)) == Dec.of(5, 1) && Dec.lessThan(Dec.of(1, 2), Dec.of(1, 1)),
+    Dec.of(149, 2) < Dec.of(15, 1) && !(Dec.of(150, 2) < Dec.of(15, 1)) && Dec.of(150, 2) >= Dec.of(15, 1) && Dec.fromInt(10) > Dec.of(99, 1) && Dec.of(0 - 15, 1) < Dec.of(0 - 149, 2),
+    Hash.hash(Dec.of(150, 2)) == Hash.hash(Dec.of(15, 1)) && Hash.hash(Dec.of(0, 2)) == Hash.hash(Dec.zero()) && List.dedup([Dec.of(150, 2), Dec.of(15, 1), Dec.of(3, 0)]) == [Dec.of(15, 1), Dec.of(3, 0)],
   ], fn(ok: Bool) => ok)
 }
 

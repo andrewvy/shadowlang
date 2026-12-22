@@ -3,6 +3,7 @@
 
 use crate::edit::{PatchObj, PatchOp};
 use crate::env::{Env, Pending, table_type};
+use crate::impls::by_hash;
 use crate::names::Naming;
 use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -11,7 +12,7 @@ use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::{nested, short_hash};
 use shadow_lang::core::{direct_deps, walk_expr};
-use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_term, lint_type};
+use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
 use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;
 use shadow_lang::typecheck::check_term;
@@ -167,9 +168,10 @@ impl Codebase {
                 }
                 Def::Fn(t) | Def::Test(t) => {
                     let is_test = matches!(&*d, Def::Test(_));
-                    let performed = check_term(name, t, is_test, &env).ok().map(|r| r.performed);
+                    let performed = check_term(name, &by_hash(h, t), is_test, &env).ok().map(|r| r.performed);
                     let lenv = LintEnv { effects_of: &effects_of, source: None, performed: performed.as_deref(), names: &env };
-                    for f in lint_term(name, t, is_test, &lenv) {
+                    let member = h.rsplit_once('.').and_then(|(_, i)| i.parse().ok());
+                    for f in lint_term(name, t, is_test, &lenv).into_iter().chain(lint_recursion(name, t, member, &lenv)) {
                         findings.push((name.clone(), f));
                     }
                 }

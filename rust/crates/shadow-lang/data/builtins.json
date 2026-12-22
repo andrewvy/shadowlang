@@ -1651,17 +1651,25 @@
      "t": "fn",
      "params": [
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       },
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       }
      ],
      "ret": {
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
    }
   ],
   [
@@ -1671,17 +1679,25 @@
      "t": "fn",
      "params": [
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       },
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       }
      ],
      "ret": {
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
    }
   ],
   [
@@ -1691,17 +1707,25 @@
      "t": "fn",
      "params": [
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       },
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       }
      ],
      "ret": {
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
    }
   ],
   [
@@ -1711,17 +1735,25 @@
      "t": "fn",
      "params": [
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       },
       {
-       "t": "Int"
+       "t": "gen",
+       "n": "a"
       }
      ],
      "ret": {
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Order"
+     ]
+    ]
    }
   ],
   [
@@ -1743,7 +1775,13 @@
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
    }
   ],
   [
@@ -1765,7 +1803,13 @@
       "t": "Bool"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Eq"
+     ]
+    ]
    }
   ],
   [
@@ -11230,15 +11274,12 @@
  ],
  "opaqueTraits": [
   [
-   "Secret",
-   [
-    "Eq"
-   ]
-  ],
-  [
    "Bytes",
    [
     "Eq",
+    "Order",
+    "Show",
+    "Hash",
     "Decode",
     "Encode"
    ]
@@ -11259,6 +11300,12 @@
   ],
   [
    "TableRef",
+   [
+    "Eq"
+   ]
+  ],
+  [
+   "Origin",
    [
     "Eq"
    ]

@@ -259,7 +259,7 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // shadow_lint and shadow_edit; this build's do not there.
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward|readStream|sendStream) :|Origin\.parse :|(Auth|Stream|EventDecoder)\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode|stream) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
-    let newer_codes = Regex::new(r#"(\\n|\n)(S0109  |S0112  |S033[3-7]  |S0507  |S091[1-7]  |unused_import +)[^\\\n"]*"#).unwrap();
+    let newer_codes = Regex::new(r#"(\\n|\n)(S0109  |S0112  |S033[3-7]  |S0507  |S091[1-7]  |unused_import +|endless_recursion +)[^\\\n"]*"#).unwrap();
     let doc_tool = Regex::new(r#"\{"name":"shadow_doc",.*?\{"name":"shadow_query""#).unwrap();
     let doc_explain = Regex::new(r#"(\\n|\n)(S100[123]  [^\\\n"]*|((stale|missing)_docs|deprecated) +[^\\\n"]*)"#).unwrap();
     // Email and Payments came out of the runtime after it (they are libraries on Http.send): its
@@ -301,7 +301,8 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
                 .replace("S0108  invalid escape in text\n", "");
             // Imports and `pub` came after it too: S0911-S0916 and the unused_import lint in the explain
             // index; and so did the limits on nesting and numbers, S0109 and S0112, the rules on which
-            // handler an effect goes to, S0333-S0337, and new code that uses an old version, S0507.
+            // handler an effect goes to, S0333-S0337, new code that uses an old version, S0507, and the
+            // endless_recursion lint.
             let s = newer_codes.replace_all(&s, "").to_string();
             // Builtins added after it: Text.substring, which `shadow find` by type can list.
             let s = newer_builtins.replace_all(&s, "").to_string();
