@@ -128,6 +128,113 @@ fn asked(): Html<Counter> / {Ask<Html<Counter>>} { <div>{Ask.ask()}</div> }
     assert!(e.contains("S0302") && e.contains("Html<Counter>"), "{e}");
 }
 
+/// Edit `src`, which has a match that leaves something out, and give what it says is missing.
+/// With the arms that the error offers it is complete.
+async fn missing(cb: &mut Codebase, src: &str) -> String {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let Err(e) = cb.edit("main", &req).await else { panic!("expected {src} to fail to check") };
+    let e = &e.to_json()["errors"][0];
+    assert_eq!(e["id"], "S0306", "{e}");
+    let (help, line) = (&e["help"][0]["edits"][0], src.lines().last().unwrap());
+    let at = help["span"]["start"]["col"].as_u64().unwrap() as usize - 1;
+    let completed = src.replace(line, &format!("{}{}{}", &line[..at], help["text"].as_str().unwrap(), &line[at..]));
+    edit(cb, &completed).await.unwrap_or_else(|e| panic!("{completed}\n{e}"));
+    let missing: Vec<&str> = e["missing"].as_array().unwrap().iter().map(|m| m.as_str().unwrap()).collect();
+    let message = e["message"].as_str().unwrap();
+    assert!(missing == ["_"] || message.ends_with(&format!("missing: {}", missing.join(", "))), "{message}");
+    missing.join(" | ")
+}
+
+#[tokio::test]
+async fn a_match_is_complete_when_its_patterns_take_every_value_together() {
+    let mut cb = codebase().await;
+    let types = "type Light = Red | Amber | Green
+type Tree = Leaf | Node(Tree, Int, Tree)
+type Two<a, b> = Two(a, b)
+opaque type Id = Num(Int) | Name(Text) for id.shown";
+    let complete = "fn a(r: Result<Bool, Text>): Int { match r { Ok(true) => 1, Ok(false) => 2, Err(_) => 3 } }
+fn b(o: Option<Option<Int>>): Int { match o { None => 1, Some(None) => 2, Some(Some(0)) => 3, Some(Some(n)) => n } }
+fn c(x: Two<Light, Bool>): Int { match x { Two(Red, _) => 1, Two(_, true) => 2, Two(Amber, false) => 3, Two(Green, false) => 4 } }
+fn d(t: Tree): Int { match t { Leaf => 0, Node(Leaf, n, Leaf) => n, Node(l, n, Leaf) => d(l) + n, Node(l, n, r) => d(l) + n + d(r) } }
+fn e<a>(x: Two<Option<a>, Option<a>>): Int { match x { Two(None, None) => 0, Two(Some(_), None) => 1, Two(None, Some(_)) => 1, Two(Some(_), Some(_)) => 2 } }
+fn id.shown(i: Id): Text { match i { Num(0) => \"none\", Num(n) => \"${n}\", Name(\"\") => \"empty\", Name(t) => t } }";
+    assert_eq!(edit(&mut cb, &format!("{types}\n{complete}")).await, Ok(false));
+    round_trips(&mut cb, &["a", "b", "c", "d", "e", "id.shown"]).await;
+
+    for (src, left) in [
+        ("fn f(r: Result<Bool, Text>): Int { match r { Ok(true) => 1, Err(_) => 3 } }", "Ok(false)"),
+        ("fn f(r: Result<Bool, Text>): Int { match r { Ok(true) => 1 } }", "Ok(false) | Err"),
+        ("fn f(r: Result<Bool, Text>): Int { match r { Err(\"\") => 1, Ok(false) => 3 } }", "Ok(true) | Err(_)"),
+        ("fn f(o: Option<Option<Int>>): Int { match o { Some(Some(n)) => n, None => 1 } }", "Some(None)"),
+        ("fn f(o: Option<Int>): Int { match o { Some(1) => 1, Some(2) => 2 } }", "Some(_) | None"),
+        // What no arm names goes by its name, as before.
+        ("fn f(l: Light): Int { match l { Amber => 1 } }", "Red | Green"),
+        ("fn f(t: Tree): Int { match t { Leaf => 1 } }", "Node"),
+        ("fn f(b: Bool): Int { match b { true => 1 } }", "false"),
+        ("fn f(n: Int): Int { match n { 1 => 1 } }", "_"),
+        (
+            "fn f(x: Two<Light, Light>): Int { match x { Two(Red, Red) => 1, Two(Green, _) => 2, Two(_, Amber) => 3 } }",
+            "Two(Red, Green) | Two(Amber, Red) | Two(Amber, Green)",
+        ),
+        // More than four are one.
+        ("fn f(x: Two<Light, Light>): Int { match x { Two(Red, Red) => 1, Two(Green, Green) => 2, Two(Amber, Amber) => 3 } }", "Two(_, _)"),
+        ("fn f(t: Tree): Int { match t { Leaf => 1, Node(Node(_, 1, _), _, Leaf) => 2, Node(Leaf, _, _) => 3 } }", "Node(Node(_, _, _), _, _)"),
+        ("fn f<a>(x: Two<a, Option<a>>): Int { match x { Two(_, None) => 1 } }", "Two(_, Some(_))"),
+    ] {
+        assert_eq!(missing(&mut cb, src).await, left, "{src}");
+    }
+    let e = edit_err(&mut cb, "fn f(t: Tree): Int { match t { } }").await;
+    assert!(e.contains("missing: Leaf, Node") && e.contains("`Leaf` and `Node` not covered"), "{e}");
+    let e = edit_err(&mut cb, "fn f(r: Result<Bool, Text>): Int { match r { Ok(true) => 1, Err(_) => 3 } }").await;
+    assert!(e.contains("`Ok(false)` not covered") && e.contains("add an arm for `Ok(false)`") && e.contains(", Ok(false) => ?todo"), "{e}");
+}
+
+/// The arms that a match says are never reached, by the code of each.
+async fn never_reached(cb: &mut Codebase, src: &str) -> Vec<String> {
+    let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+    let r = cb.edit("main", &req).await.unwrap_or_else(|e| panic!("{src}\n{}", e.to_json()));
+    let found = r.warnings.iter().filter(|w| w["lint"] == "unreachable_pattern");
+    found
+        .map(|w| {
+            let at = |end: &str| w["span"][end]["col"].as_u64().unwrap() as usize - 1;
+            format!("{}: {}", src[at("start")..at("end")].trim_end_matches(','), w["label"].as_str().unwrap())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_arm_that_the_earlier_ones_leave_nothing_for_is_said_to_be_unreachable() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type Light = Red | Amber | Green\ntype Two<a, b> = Two(a, b)\ntype Id = Id(Int)").await, Ok(false));
+    for (src, never) in [
+        (
+            "fn f(r: Result<Bool, Text>): Int { match r { Ok(true) => 1, Ok(false) => 2, Ok(_) => 3, Err(_) => 4 } }",
+            &["Ok(_) => 3: the earlier arms already match all of this"][..],
+        ),
+        ("fn f(l: Light): Int { match l { Red => 1, Amber => 2, Green => 3, _ => 4 } }", &["_ => 4: the earlier arms already match all of this"]),
+        (
+            "fn f(x: Two<Light, Bool>): Int { match x { Two(Red, _) => 1, Two(_, true) => 2, Two(Red, false) => 3, Two(_, false) => 4 } }",
+            &["Two(Red, false) => 3: an earlier arm already matches this"],
+        ),
+        ("fn f(n: Int): Int { match n { 1 => 1, x => x, 2 => 2 } }", &["2 => 2: an earlier arm matches everything"]),
+        (
+            "fn f(b: Bool): Int { match (match b { true => false, false => true, _ => b }) { true => 1, false => 2 } }",
+            &["_ => b: the earlier arms already match all of this"],
+        ),
+        ("fn f(r: Result<Bool, Text>): Int { match r { Ok(true) => 1, Ok(false) => 2, Err(_) => 4 } }", &[]),
+        ("fn f(n: Int): Int { match n { 1 => 1, 2 => 2, _ => 3 } }", &[]),
+        // Its `else` has to be there.
+        ("fn f(i: Id): Int { let Id(n) = i else { 0 }; n }", &[]),
+    ] {
+        assert_eq!(never_reached(&mut cb, src).await, never, "{src}");
+        // `shadow lint` finds the same in what is stored.
+        let h = cb.ns_hash_of("main").await.unwrap();
+        let ns = cb.get_ns(&h).await.unwrap();
+        let stored = cb.lint_namespace(&ns, &LintConfig::default()).await.unwrap().warnings;
+        assert_eq!(stored.iter().filter(|w| w["lint"] == "unreachable_pattern").count(), never.len(), "{src}");
+    }
+}
+
 #[tokio::test]
 async fn a_let_annotation_prints_and_reads_back() {
     let mut cb = codebase().await;

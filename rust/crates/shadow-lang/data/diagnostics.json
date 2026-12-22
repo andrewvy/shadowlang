@@ -188,7 +188,7 @@
    "S0306",
    {
     "title": "non-exhaustive match",
-    "text": "A `match` must handle every constructor of the type, or end with `_ =>`. The help adds an arm per missing constructor with a typed hole as its result:\n\n    match s { Circle(r) => 3 * r * r, Rect(_, _) => ?todo }",
+    "text": "A `match` must handle every value of the type, or end with `_ =>`. The arms are looked at together, also inside of what they name: `Ok(true)`, `Ok(false)` and `Err(e)` take every `Result<Bool, Text>`. The help adds an arm for each missing pattern with a typed hole as its result:\n\n    match s { Circle(r) => 3 * r * r, Rect(_, _) => ?todo }",
     "next": "add the arms the help lists"
    }
   ],
@@ -951,7 +951,7 @@
    {
     "group": "suspicious",
     "summary": "a match arm can never be reached",
-    "text": "Arms are tried in order. An arm after a catch-all (`_` or a plain name), or one that repeats an earlier pattern, never runs:\n\n    match p { High => 3, _ => 1, Low => 0 }   // Low is unreachable\n\nRemove the arm, or move it before the catch-all."
+    "text": "Arms are tried in order. An arm after a catch-all (`_` or a plain name), or one that repeats an earlier pattern, never runs:\n\n    match p { High => 3, _ => 1, Low => 0 }   // Low is unreachable\n\nNor does one that the earlier arms together leave nothing for, such as `Ok(_)` after `Ok(true)` and `Ok(false)`. Remove the arm, or move it before the catch-all."
    }
   ],
   [

@@ -353,7 +353,7 @@ not a number: abc
 - `let { title, done: finished } = t;` reads fields into names in one step.
 - `type Priority = Low | Medium | High` is a **variant** (also called an enum, a tagged union or a sum type). `Low`, `Medium` and `High` are its *constructors*, and they can carry values too: `type Shape = Circle(Int) | Rect(Int, Int)`.
 - `match` picks the first arm whose pattern fits. Patterns can be constructors (`Some(n)`), literals (`0`, `"yes"`, `true`), a name that captures the value, or `_` for "anything".
-- `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`.
+- `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`. The arms are looked at together, also inside of what they name: `Ok(true)`, `Ok(false)` and `Err(e)` take every `Result<Bool, Text>`, and without the second it says `missing: Ok(false)`.
 - `Option<T>` is either `Some(value)` or `None`. Functions that might not have an answer, like `Text.toInt` or `List.get`, return one.
 - `let Some(n) = Text.toInt(input) else { "not a number" };` takes the value out, or makes the whole block the `else` value when it doesn't match. It works with any one pattern, as in `let Ok(user) = load(id) else { Response.notFound() };`.
 
