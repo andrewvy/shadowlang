@@ -2832,7 +2832,7 @@ dependencies = [
 
 [[package]]
 name = "shadow-db-postgres"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rand 0.8.8",
  "shadow-codebase",

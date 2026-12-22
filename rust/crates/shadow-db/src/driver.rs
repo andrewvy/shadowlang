@@ -19,7 +19,8 @@ use shadow_core::error::ShadowError;
 
 /// The interface version this runtime speaks. Bumped only for a change drivers must follow.
 /// 2: statements as data ([`Stmt`]) instead of SQL text, and databases that pool connections.
-pub const DRIVER_API: u32 = 2;
+/// 3: [`Stmt::InsertMany`], and [`Order`] says whether the column can be NULL.
+pub const DRIVER_API: u32 = 3;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +108,9 @@ pub struct Order {
     pub col: String,
     pub kind: Kind,
     pub desc: bool,
+    /// Whether the column can be NULL. Where it can't, a driver need not say where NULLs go, so
+    /// that an index in the database's own order serves.
+    pub nullable: bool,
 }
 
 /// What an insert does when a row with the same key is there.
@@ -174,6 +178,13 @@ pub enum Stmt {
         values: Vec<SqlValue>,
         key: Vec<String>,
         conflict: Conflict,
+    },
+    /// Insert these rows, or fail. A migration writes this way: a database server takes many
+    /// rows in one round trip.
+    InsertMany {
+        table: String,
+        columns: Vec<ColumnSpec>,
+        rows: Vec<Vec<SqlValue>>,
     },
     Delete {
         table: String,

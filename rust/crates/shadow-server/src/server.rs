@@ -162,6 +162,8 @@ pub(crate) struct State {
     pub(crate) rt: tokio::runtime::Handle,
     pub(crate) kept: Option<Arc<KeptStore>>,
     pub(crate) tables: Option<Arc<SqlTables>>,
+    /// Held while tables go to another version's shapes, until that version serves.
+    migrating: tokio::sync::Mutex<()>,
     /// The last version whose tables failed to migrate: its record's etag, when, and why.
     pub(crate) migration_failed: Mutex<Option<(String, Instant, String)>>,
     pub(crate) always_secure_cookies: bool,
@@ -332,10 +334,19 @@ impl State {
         {
             return Ok(cur);
         }
+        let _one;
         if cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
             self.warm(&rec).await;
+            // Reads that come during a long migration wait for it here, not on a database lock
+            // that gives up on them, and find the version served.
+            _one = self.migrating.lock().await;
+            if let Some(h) = self.current()
+                && rec.seq <= h.rec.seq
+            {
+                return Ok(Some(h));
+            }
             if !self.prepare_tables(&etag, &rec).await {
-                return Ok(cur);
+                return Ok(self.current());
             }
         }
         // Open the secrets the record names before serving it. A secret that can't be fetched,
@@ -357,7 +368,7 @@ impl State {
                         (self.log)(&format!("{}: not serving seq {}: {}; the server stays on {on}", self.env, rec.seq, e.message()));
                         *f = Some(fp);
                     }
-                    return Ok(cur);
+                    return Ok(self.current());
                 }
             }
         }
@@ -2086,6 +2097,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             rt: tokio::runtime::Handle::current(),
             kept: opts.kept.clone(),
             tables,
+            migrating: tokio::sync::Mutex::new(()),
             migration_failed: Mutex::new(None),
             always_secure_cookies: opts.always_secure_cookies,
             client_ip_header: opts.client_ip_header.as_ref().map(|h| h.to_ascii_lowercase()),

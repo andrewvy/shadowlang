@@ -165,6 +165,9 @@ const META_PREFIX: &str = "_shadow";
 /// Rows read at a time when a table is rewritten.
 const PAGE: usize = 500;
 
+/// Rows are written that way too, or fewer at a time once they come to this many bytes.
+const WRITE_BYTES: usize = 1 << 20;
+
 /// Keys one `Table.getMany` statement asks for (SQLite allows 32,766 parameters, Postgres 65,535).
 const GET_MANY_CHUNK: usize = 500;
 
@@ -297,8 +300,28 @@ fn select(table: &str, columns: Vec<String>, cond: Expr, order: Vec<Order>) -> S
     Stmt::Select { table: table.into(), columns, cond, order, limit: None, offset: 0, lock: false }
 }
 
+/// Insert these rows in as few statements as their size allows.
+fn insert_many(c: &mut Conn, table: &str, columns: &[ColumnSpec], rows: Vec<Vec<SqlValue>>) -> Result<(), Error> {
+    let size = |v: &SqlValue| match v {
+        SqlValue::Text(t) => t.len(),
+        SqlValue::Bytes(b) => b.len() * 2,
+        _ => 8,
+    };
+    let (mut some, mut bytes) = (vec![], 0);
+    let mut rows = rows.into_iter().peekable();
+    while let Some(r) = rows.next() {
+        bytes += r.iter().map(size).sum::<usize>();
+        some.push(r);
+        if bytes >= WRITE_BYTES || rows.peek().is_none() {
+            run(c, Stmt::InsertMany { table: table.into(), columns: columns.to_vec(), rows: std::mem::take(&mut some) })?;
+            bytes = 0;
+        }
+    }
+    Ok(())
+}
+
 fn by(col: &str, kind: Kind) -> Vec<Order> {
-    vec![Order { col: col.into(), kind, desc: false }]
+    vec![Order { col: col.into(), kind, desc: false, nullable: false }]
 }
 
 fn run(c: &mut Conn, s: Stmt) -> Result<Answer, Error> {
@@ -747,7 +770,8 @@ impl SqlTables {
         run(c, Self::create_stmt(&tmp, &to.layout))?;
         // Nothing is kept for the shape it leaves, unless a build that didn't know of this left some.
         self.forget_kept(c, name, &at.shape)?;
-        let cols = to.layout.names();
+        let cols = to.layout.specs();
+        let kept_cols = ["name", "key", "shape", "fields"].map(|n| spec(n, Kind::Text, false));
         let kq = at.layout.key.name.clone();
         let kk = at.layout.key.kind;
         let (mut done, mut kept, mut restored) = (0, 0, 0);
@@ -764,6 +788,7 @@ impl SqlTables {
             )?;
             let keys: Vec<SqlValue> = page.iter().map(|r| r.get(&kq).cloned().unwrap_or(SqlValue::Null)).collect();
             let had = if to.left.is_some() { self.kept(c, name, &to.shape, Some(&keys))? } else { HashMap::new() };
+            let (mut moving, mut keeping) = (vec![], vec![]);
             for (row, key) in page.iter().zip(&keys) {
                 let k = decode_key(&at.layout, key);
                 let moved = decode_row(&self.types, &at.layout, row).and_then(|v| {
@@ -783,14 +808,14 @@ impl SqlTables {
                 })?;
                 let mut values = vec![encode_key(&to.layout, &k)?];
                 values.extend(encode_row(&self.types, &to.layout, &next)?);
-                run(c, Stmt::Insert { table: tmp.clone(), columns: cols.clone(), values, key: vec![to.layout.key.name.clone()], conflict: Conflict::Fail })?;
-                if fields.is_some() {
-                    self.keep(c, name, key, &at.shape, fields)?;
-                    kept += 1;
-                }
-                done += 1;
+                moving.push(values);
+                keeping.extend(fields.map(|f| vec![txt(name), txt(&text(Some(key))), txt(&at.shape), txt(&f)]));
                 restored += usize::from(given);
             }
+            done += moving.len();
+            kept += keeping.len();
+            insert_many(c, &tmp, &cols, moving)?;
+            insert_many(c, "_shadow_kept", &kept_cols, keeping)?;
             if page.len() < PAGE {
                 break;
             }
@@ -951,7 +976,7 @@ impl SqlTables {
             tables.insert(text(r.get("name")), json!({ "shape": text(r.get("shape")), "key": key, "def": text(r.get("def")) }));
         }
         let mut edges = Map::new();
-        let order = ["name", "src", "dst"].iter().map(|c| Order { col: c.to_string(), kind: Kind::Text, desc: false }).collect();
+        let order = ["name", "src", "dst"].iter().map(|c| Order { col: c.to_string(), kind: Kind::Text, desc: false, nullable: false }).collect();
         for r in rows(&mut c, select("_shadow_edges", strs(&["name", "src", "dst", "fn"]), Expr::True, order))? {
             let list = edges.entry(text(r.get("name"))).or_insert_with(|| Json::Array(vec![]));
             if let Json::Array(xs) = list {
@@ -1384,7 +1409,7 @@ impl SqlTables {
             table: "_shadow_migrations".into(),
             columns: strs(&["at", "name", "src", "dst", "action", "rows", "version"]),
             cond: Expr::True,
-            order: vec![Order { col: "at".into(), kind: Kind::Text, desc: true }],
+            order: vec![Order { col: "at".into(), kind: Kind::Text, desc: true, nullable: false }],
             limit: Some(limit.max(1) as i64),
             offset: 0,
             lock: false,
