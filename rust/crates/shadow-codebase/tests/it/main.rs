@@ -14,6 +14,7 @@ mod effects;
 mod friends;
 mod history;
 mod impls;
+mod labels;
 mod language;
 mod later;
 mod made;

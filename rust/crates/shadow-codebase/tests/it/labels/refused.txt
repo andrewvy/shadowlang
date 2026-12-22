@@ -1,0 +1,526 @@
+// Programs that let labelled data out. Each is refused with the error after its name, which has
+// these words. They all start with what comes before the first one.
+
+type User = { id: Int, name: Text, email: Text @Personal, pin: Text @Secret }
+
+fn note(t: Text): Unit / {Log} { Log.info(t) }
+
+fn email(u: User): Text @Personal { u.email }
+
+type Logger = { log: fn(Text) -> Unit / {Log}, n: Int }
+
+type MailLogger = { log: fn(Text @Personal) -> Unit / {Log}, n: Int }
+
+=== named in map: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, email), note); () }
+
+=== path in map: S0340 | personal data reaches `Log.info`
+fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, .email), fn(e) => Log.info(e)); () }
+
+=== path in variable: S0340 | personal data reaches `Log.info`
+fn pick(p: Field<User, Text>): fn(User) -> Text { fn(u) => Field.get(p, u) }
+fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, pick(.email)), Log.info); () }
+
+=== variable: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(u: User): Unit / {Log} { let say = note; say(u.email) }
+
+=== either variable: S0340
+fn other(t: Text): Unit / {Log} { () }
+fn go(u: User, b: Bool): Unit / {Log} { let say = if b { note } else { other }; say(u.email) }
+
+=== record field: S0345 | personal data is given to `log`, whose type has no label
+fn go(h: Logger, u: User): Unit / {Log} { h.log(u.email) }
+
+=== record field labelled too low: S0345 | secret data is given to `log`, whose type says `@Personal` at most
+fn go(h: MailLogger, u: User): Unit / {Log} { h.log(u.pin) }
+
+=== record field given a logger: S0340 | personal data reaches `Log.info`
+fn go(): MailLogger { MailLogger { log: fn(t) => Log.info(t), n: 1 } }
+
+=== record made here: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(u: User): Unit / {Log} { let h = Logger { log: note, n: 1 }; h.log(u.email) }
+
+=== returned function: S0345
+fn mk(): fn(Text) -> Unit / {Log} { note }
+fn go(u: User): Unit / {Log} { let f = mk(); f(u.email) }
+
+=== parameter: S0345 | personal data is given to `f`, whose type has no label | f: fn(Text @Personal) -> Unit / {Log}
+fn go(f: fn(Text) -> Unit / {Log}, u: User): Unit / {Log} { f(u.email) }
+
+=== parameter labelled, given a logger: S0340 | personal data reaches `Log.info`
+fn go(f: fn(Text @Personal) -> Unit / {Log}, u: User): Unit / {Log} { f(u.email) }
+fn all(u: User): Unit / {Log} { go(fn(t) => Log.info(t), u) }
+
+=== parameter labelled, given note: S0340 | personal data reaches `note`, which logs or publishes its parameter 1
+fn go(f: fn(Text @Personal) -> Unit / {Log}, u: User): Unit / {Log} { f(u.email) }
+fn all(u: User): Unit / {Log} { go(note, u) }
+
+=== trait method: S0345 | personal data is given to `Say.say`
+trait Say<a> { fn say(x: a): Unit / {Log} }
+impl Say<Text> { fn say(x: Text): Unit / {Log} { Log.info(x) } }
+fn go(u: User): Unit / {Log} { Say.say(u.email) }
+
+=== operation: S0345 | personal data is given to `Tell.tell`, whose parameter 1 has no label
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Unit / {Tell} { Tell.tell(u.email) }
+
+=== operation too low: S0345 | secret data is given to `Tell.tell`, whose declaration says `@Personal` at most
+effect Tell { fn tell(t: Text @Personal): Unit }
+fn go(u: User): Unit / {Tell} { Tell.tell(u.pin) }
+
+=== clause logs: S0340 | personal data reaches `Log.info`
+effect Tell { fn tell(t: Text @Personal): Unit }
+fn go(u: User): Unit / {Log} { handle Tell.tell(u.email) with Tell { tell(t) => { Log.info(t); resume(()) } } }
+
+=== resume says no label: S0343
+effect Ask { fn ask(): Text }
+fn go(u: User): Text / {} { handle Ask.ask() with Ask { ask() => resume(u.email) } }
+
+=== operation gives labelled: S0341
+effect Ask { fn ask(): Text @Personal }
+fn go(): Text / {Ask} { Ask.ask() }
+
+=== operation gives labelled, logged: S0340
+effect Ask { fn ask(): Text @Personal }
+fn go(): Unit / {Ask, Log} { Log.info(Ask.ask()) }
+
+=== handled result: S0341
+effect Ask { fn ask(): Text @Personal }
+fn go(u: User): Text / {} { handle Ask.ask() with Ask { ask() => resume(u.email) } }
+
+=== new state: S0340
+effect Count { fn add(t: Text @Personal): Unit }
+fn go(u: User): Unit / {Log} {
+  let all = handle { Count.add(u.email); Count.add("b"); () } with Count(s = "") { add(t) => resume((), "${s}${t}"), return(x) => s };
+  Log.info(all)
+}
+
+=== fail: S0345 | personal data is given to `Fail.fail`
+fn go(u: User): Int / {Fail<Text>} { Fail.fail(u.email) }
+
+=== generic whole: S0340
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn go(u: User): Unit / {Log} { Log.info(toText(u)) }
+
+=== generic whole in map: S0340
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn go(us: List<User>): Unit / {Log} { List.map(List.map(us, toText), note); () }
+
+=== generic logs whole: S0340
+fn logAll<a: Encode>(x: a): Unit / {Log} { Log.info(Json.encode(x)) }
+fn go(u: User): Unit / {Log} { logAll(u) }
+
+=== generic logs whole, in variable: S0340
+fn logAll<a: Encode>(x: a): Unit / {Log} { Log.info(Json.encode(x)) }
+fn go(u: User): Unit / {Log} { let f: fn(User) -> Unit / {Log} = logAll; f(u) }
+
+=== generic logger from nothing: S0340
+fn logAll<a: Encode>(x: a): Unit / {Log} { Log.info(Json.encode(x)) }
+fn getLogger<a: Encode>(): fn(a) -> Unit / {Log} { logAll }
+fn go(u: User): Unit / {Log} { let f = getLogger(); f(u) }
+
+=== generic lambda from nothing: S0340
+fn getLogger<a: Encode>(): fn(a) -> Unit / {Log} { fn(x) => Log.info(Json.encode(x)) }
+fn go(u: User): Unit / {Log} { let f = getLogger(); f(u) }
+
+=== generic encoder from nothing: S0340
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn getEncoder<a: Encode>(): fn(a) -> Text { toText }
+fn go(u: User): Unit / {Log} { let f = getEncoder(); Log.info(f(u)) }
+
+=== generic operation: S0340
+effect Give<a> { fn give(): a }
+fn enc<a: Encode>(): Text / {Give<a>} { Json.encode(Give.give()) }
+fn go(u: User): Unit / {Log} { let t = handle enc() with Give<User> { give() => resume(u) }; Log.info(t) }
+
+=== generic clause: S0340
+effect Take<a> { fn take(x: a): Unit }
+fn logs<a: Encode, b>(f: fn() -> b / {Take<a>}): b / {Log} { handle f() with Take<a> { take(x) => { Log.info(Json.encode(x)); resume(()) } } }
+fn go(u: User): Unit / {Log} { logs(fn() => Take.take(u)) }
+
+=== generic decode: S0340
+fn echo<a: Decode + Encode>(j: Json): Unit / {Log} { match Json.decode(j) { Ok(x) => Log.info(both(x)), Err(e) => () } }
+fn both<a: Encode>(x: a): Text { Json.encode(x) }
+fn go(j: Json): Unit / {Log} { match one(j) { Some(u) => logU(u), None => () } }
+fn one(j: Json): Option<User> { match Json.decode(j) { Ok(x) => Some(x), Err(e) => None } }
+fn logU(u: User): Unit / {Log} { Log.info(Json.encode(u)) }
+
+=== try: S0341 | `?` returns what this fails with, which is personal
+fn check(t: Text): Result<Int, Text> { if Text.length(t) > 3 { Ok(1) } else { Err(t) } }
+fn go(u: User): Result<Int, Text> { let n = check(u.email)?; Ok(n) }
+
+=== fold: S0340
+fn go(us: List<User>): Unit / {Log} { Log.info(List.fold(us, "", fn(all, u) => "${all}${u.email}")) }
+
+=== limit passed on: S0342 | secret data passed to `send`, which passes its parameter 1 on to one that takes personal data at most
+fn mail(to: Text @Personal): Int { Text.length(to) }
+fn send(to: Text): Int { mail(to) }
+fn go(u: User): Int { send(u.pin) }
+
+=== limit: S0342 | secret data passed to `mail`, whose parameter 1 is labelled `@Personal`
+fn mail(to: Text @Personal): Int { Text.length(to) }
+fn go(u: User): Int { mail(u.pin) }
+
+=== with json: S0340
+fn go(r: Request, u: User): Unit / {Log} { Log.info(Request.body(Request.withJson(r, u))) }
+
+=== each: S0340
+fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { List.map(xs, f); () }
+fn go(us: List<User>): Unit / {Log} { each(List.map(us, .email), note) }
+
+=== apply: S0340
+fn apply<a, b, e>(f: fn(a) -> b / {e}, x: a): b / {e} { f(x) }
+fn go(u: User): Unit / {Log} { apply(note, u.email) }
+
+=== twice: S0340
+fn twice(f: fn(Text) -> Text, x: Text): Text { f(f(x)) }
+fn go(u: User): Unit / {Log} { Log.info(twice(fn(x) => "${x}${u.email}", "")) }
+
+=== twice logs: S0340
+fn twice<e>(f: fn(Text) -> Text / {e}, x: Text): Text / {e} { f(f(x)) }
+fn go(u: User): Text / {Log} { twice(fn(x) => { Log.info(x); u.email }, ""); "" }
+
+=== list of functions: S0345
+fn go(u: User): Unit / {Log} { List.map([note, fn(t) => ()], fn(f) => f(u.email)); () }
+
+=== option of function: S0340
+fn go(u: User): Unit / {Log} { match Some(note) { Some(f) => f(u.email), None => () } }
+
+=== curried: S0340
+fn go(u: User): Unit / {Log} { let mk = fn(p: Text) => fn(x: Text) => Log.info("${p}${x}"); mk(u.email)("x") }
+
+=== captured: S0340
+fn go(u: User): Unit / {Log} { let t = u.email; let f = fn() => t; Log.info(f()) }
+
+=== alias: S0340
+fn go(u: User): Unit / {Log} { let g = email; Log.info(g(u)) }
+
+=== job: S0340
+fn go(u: User): Unit / {Jobs, Log} { Jobs.enqueue(note, u.email); () }
+
+=== tasks: S0340
+fn go(us: List<User>): Unit / {Log} { Task.map(List.map(us, .email), note); () }
+
+=== task both: S0340
+fn go(u: User): Unit / {Log} { let b = Task.both(fn() => u.email, fn() => 1); Log.info(b.first) }
+
+=== catch gives: S0340
+fn go(u: User): Unit / {Log} { match catch(fn() => if u.id > 1 { u.email } else { Fail.fail("no") }) { Ok(t) => Log.info(t), Err(e) => Log.info(e) } }
+
+=== option map: S0340
+fn go(u: Option<User>): Unit / {Log} { Option.map(Option.map(u, .email), Log.info); () }
+
+=== field get: S0340
+fn go(u: User): Unit / {Log} { Log.info(Field.get(.email, u)) }
+
+=== field update: S0340
+fn go(u: User): Unit / {Log} { let v = Field.update(.email, u, fn(e) => { Log.info(e); e }); () }
+
+=== layer logs bodies: S0340 | personal data reaches `app.log`, which logs or publishes what its parameter 2 gives back | what the routes behind a layer answer counts as personal data
+fn app.me(r: Request): Response @Personal { Response.text(200, "me@example.org") }
+fn app.log<e>(r: Request, next: fn(Request) -> Response / {e}): Response / {Log, e} { let a = next(r); Log.info(Response.body(a)); a }
+fn app(): Router { Router.layer(Router.routes([Route.get("/me", app.me)]), app.log) }
+
+=== guard passes on: S0345 | personal data is given to the routes behind this guard
+fn who(r: Request): Result<Text, HttpError> @Personal { Ok("me@example.org") }
+fn app.me(t: Text, r: Request): Response / {Log} { Log.info(t); Response.text(200, "a") }
+fn app(): Router { Router.routes([Route.with(who, Router.routes([Route.get("/me", app.me)]))]) }
+
+=== generic impl method: S0341
+type Box<a> = { x: a }
+trait Txt<a> { fn txt(x: a): Text }
+impl<a: Encode> Txt<Box<a>> { fn txt(x: Box<a>): Text { Json.encode(x) } }
+
+=== hash: S0340
+fn go(u: User): Unit / {Log} { Log.info("${Hash.hash(u)}") }
+
+=== label on a variable: S0344 | `@Personal` does nothing on a variable
+fn go(): Int { let x: Text @Personal = "a"; 1 }
+
+=== label on a lambda's parameter: S0344 | `@Personal` does nothing on a lambda's parameter
+fn go(): Int { let f = fn(x: Text @Personal) => 1; f("a") }
+
+=== label in a variable's type: S0344 | `@Personal` does nothing on a variable
+fn go(): Int { let f: fn(Text @Personal) -> Int = fn(x) => 1; f("a") }
+
+=== label on a handler's state: S0344 | `@Secret` does nothing on a handler's state
+effect Ask { fn ask(): Text }
+fn go(): Text { handle Ask.ask() with Ask(s: Text @Secret = "a") { ask() => resume(s, s) } }
+
+=== label on what a constructor holds: S0344 | `@Personal` does nothing on what a constructor holds | give the constructor a record
+type Contact = Mail(Text @Personal) | Nobody
+
+=== label on a trait's method: S0344 | `@Personal` does nothing on a trait's method
+trait Mails<a> { fn mails(x: a): List<Text @Personal> }
+
+=== label on an impl's method: S0344 | `@Personal` does nothing on an impl's method
+trait Mails<a> { fn mails(x: a): List<Text> }
+impl Mails<User> { fn mails(u: User): List<Text @Personal> { [u.email] } }
+
+=== label in a table's type: S0344 | `@Personal` does nothing in a table's type | label the field in the type of the row
+table mails: Table<Int, Text @Personal>
+
+=== label on what an effect is for: S0344 | `@Personal` does nothing on what an effect is for
+effect Give<a> { fn give(): a }
+fn go(): Text / {Give<Text @Personal>} { Give.give() }
+
+=== path given to a function: S0340 | personal data reaches `Log.info`
+fn show(p: Field<User, Text>, u: User): Text { Field.get(p, u) }
+fn go(u: User): Unit / {Log} { Log.info(show(.email, u)) }
+
+=== recursion through values: S0340
+fn walk(f: fn(Text) -> Text / {Log}, n: Int, t: Text): Text / {Log} { if n == 0 { f(t) } else { walk(fn(x) => f("${x}."), n - 1, t) } }
+fn go(u: User): Text / {Log} { walk(fn(x) => { Log.info(x); "" }, 3, u.email); "" }
+
+=== continuation: S0340 | personal data reaches `Log.info`
+fn withEmail<a, e>(u: User, f: fn(Text @Personal) -> a / {e}): a / {e} { f(u.email) }
+fn go(u: User): Unit / {Log} { withEmail(u, fn(e) => Log.info(e)) }
+
+=== handler in a helper: S0340
+effect Tell { fn tell(t: Text @Personal): Unit }
+fn logged<a, e>(f: fn() -> a / {Tell, e}): a / {Log, e} { handle f() with Tell { tell(t) => { Log.info(t); resume(()) } } }
+
+=== event message: S0341 | : Response @Personal
+type Msg = Set(Text) | Clear
+fn page(u: User): Response { Live.app("Me", fn() => u.email, fn(m, msg) => m, fn(m) => <p>{m}</p>) }
+
+=== html: S0341 | : Response @Personal
+fn page(u: User): Response { Response.html(200, <p>{u.email}</p>) }
+
+=== html through a list: S0341 | : Response @Personal
+fn page(us: List<User>): Response { Response.html(200, <ul>{List.map(us, fn(u) => <li>{u.email}</li>)}</ul>) }
+
+=== socket: S0341 | : Response @Personal
+fn live(u: User): Response { Response.socket([], fn(t) => [u.email]) }
+
+=== updates in a row: S0340
+table users: Table<Int, User>
+fn go(id: Int): Unit / {Db, Log} { List.map(List.map(Table.rows(users), .email), Log.info); () }
+
+=== type without a label: S0345 | f: fn(Text @Personal) -> a / {e}
+fn withEmail<a, e>(u: User, f: fn(Text) -> a / {e}): a / {e} { f(u.email) }
+
+=== encode method: S0340 | personal data reaches `Log.info`
+type Pers = { id: Int, email: Text @Personal }
+fn go(p: Pers): Unit / {Log} { Log.info(Json.encode(Encode.encode(p))) }
+
+=== encode as a value: S0340
+type Pers = { id: Int, email: Text @Personal }
+fn go(ps: List<Pers>): Unit / {Log} { List.map(List.map(ps, Json.encode), Log.info); () }
+
+=== encode impl of an opaque type: S0340 | personal data reaches `Log.info`
+opaque type Mail = { at: Text @Personal } for mail
+fn mail(t: Text): Mail { Mail { at: t } }
+impl Encode<Mail> { fn encode(m: Mail): Text { "a mail" } }
+fn go(m: Mail): Unit / {Log} { Log.info(Json.encode(m)) }
+
+=== show impl: S0341 | the impl method `show` returns personal data
+type Mail = { at: Text @Personal }
+impl Show<Mail> { fn show(m: Mail): Text { m.at } }
+
+=== respond impl, called: S0340
+type Mail = { at: Text @Personal }
+impl Respond<Mail> { fn respond(m: Mail): Response { Response.text(200, m.at) } }
+fn go(m: Mail): Unit / {Log} { Log.info(Response.body(Respond.respond(m))) }
+
+=== impl that logs: S0340
+type Mail = { at: Text @Personal }
+trait Note<a> { fn note(x: a): Unit / {Log} }
+impl Note<Mail> { fn note(m: Mail): Unit / {Log} { Log.info(m.at) } }
+
+=== generic impl that logs: S0340 | passes on all that is in a value of any type
+type Box<a> = { x: a }
+trait Note<a> { fn note(x: a): Unit / {Log} }
+impl<a: Encode> Note<Box<a>> { fn note(b: Box<a>): Unit / {Log} { Log.info(Json.encode(b.x)) } }
+
+=== written encoder kept: S0341
+type Enc = { enc: fn(User) -> Text }
+fn hold(): Enc { Enc { enc: Json.encode } }
+
+=== written encoder from nothing: S0340
+fn enc<a: Encode>(): fn(a) -> Text { Json.encode }
+fn go(u: User): Unit / {Log} { let f = enc(); Log.info(f(u)) }
+
+=== encode method kept: S0341
+type Enc = { enc: fn(User) -> Json }
+fn hold(): Enc { Enc { enc: Encode.encode } }
+
+=== path given back: S0341
+fn by(): Field<User, Text> { .email }
+
+=== operation given back: S0341
+effect Ask { fn ask(): Text @Personal }
+fn by(): fn() -> Text / {Ask} { Ask.ask }
+
+=== state logged by the next clause: S0340 | personal data reaches `Log.info`
+effect Tell { fn tell(t: Text): Unit }
+fn go(u: User): Unit / {Log} {
+  handle { Tell.tell(""); Tell.tell("") } with Tell(s = "") { tell(t) => { Log.info(s); resume((), u.email) } }
+}
+
+=== state given to a callback: S0340 | personal data reaches `Log.info`
+effect Tell { fn tell(t: Text): Unit }
+fn run(f: fn(Text) -> Unit / {Log}, e: Text): Unit / {Log} {
+  handle { Tell.tell(""); Tell.tell("") } with Tell(s = "") { tell(t) => { f(s); resume((), e) } }
+}
+fn go(u: User): Unit / {Log} { run(fn(t) => Log.info(t), u.email) }
+
+=== state failed with: S0341
+effect Tell { fn tell(t: Text): Unit }
+fn long(t: Text): Result<Int, Text> { if Text.length(t) > 100 { Ok(1) } else { Err(t) } }
+fn go(u: User): Result<Text, Text> {
+  handle { Tell.tell(""); Tell.tell(""); Ok("") } with Tell(s = "") { tell(t) => { let n = long(s)?; resume((), u.email) } }
+}
+
+=== state it starts with: S0340
+effect Ask { fn ask(): Text }
+fn go(u: User): Unit / {Log} { let t = handle { Ask.ask(); "" } with Ask(s = u.email) { ask() => resume("", s), return(v) => s }; Log.info(t) }
+
+=== what a clause gives: S0340
+effect Stop { fn stop(): Never }
+fn go(u: User): Unit / {Log} { Log.info(handle { Stop.stop(); "" } with Stop { stop() => u.email }) }
+
+=== callback gives back what it gets: S0340 | personal data reaches `Log.info`
+fn call(f: fn(Text) -> Text, x: Text): Text { f(x) }
+fn go(u: User): Unit / {Log} { Log.info(call(fn(x) => x, u.email)) }
+
+=== callback that is called in a lambda: S0340 | personal data reaches `run`, which logs or publishes what its parameter 1 gives back
+fn run(f: fn() -> Text): Unit / {Log} { let g = fn() => f(); Log.info(g()) }
+fn go(u: User): Unit / {Log} { run(fn() => u.email) }
+
+=== callback given on by a lambda: S0340 | personal data reaches `Log.info`
+fn twice(f: fn(Text) -> Unit / {Log}, t: Text): Unit / {Log} { let g = fn(x: Text) => f(x); g(t); g(t) }
+fn go(u: User): Unit / {Log} { twice(fn(t) => Log.info(t), u.email) }
+
+=== callback called later: S0340 | personal data reaches `Log.info`
+fn later(f: fn(Text) -> Unit / {Log}, t: Text): fn() -> Unit / {Log} { fn() => f(t) }
+fn go(u: User): Unit / {Log} { let run = later(fn(t) => Log.info(t), u.email); run() }
+
+=== lambda that takes a function: S0340 | personal data reaches `Log.info`
+fn go(u: User): Unit / {Log} { let call = fn(f: fn(Text) -> Text) => f(u.email); Log.info(call(fn(x) => x)) }
+
+=== lambda that takes a function and a text: S0340 | personal data reaches `Log.info`
+fn go(u: User): Unit / {Log} { let call = fn(f: fn(Text) -> Text, x: Text) => f(x); Log.info(call(fn(x) => x, u.email)) }
+
+=== lambda that takes a logger and a text: S0340 | personal data reaches `Log.info`
+fn go(u: User): Unit / {Log} { let call = fn(f: fn(Text) -> Unit / {Log}, x: Text) => f(x); call(fn(x) => Log.info(x), u.email) }
+
+=== lambda that gives back a function: S0340 | personal data reaches `Log.info`
+fn go(u: User): Unit / {Log} { let mk = fn(x: Text) => fn() => x; let f = mk(u.email); Log.info(f()) }
+
+=== lambda that fails: S0340 | personal data reaches `Log.info`
+fn long(t: Text): Result<Int, Text> { if Text.length(t) > 100 { Ok(1) } else { Err(t) } }
+fn go(u: User): Unit / {Log} {
+  let f = fn(x: Text) => { let n = long(x)?; Ok("") };
+  match f(u.email) { Ok(t) => (), Err(t) => Log.info(t) }
+}
+
+=== function with a labelled parameter, given back: S0340 | personal data reaches `Log.info`
+fn same(f: fn(Text @Personal) -> Text): fn(Text @Personal) -> Text { f }
+fn go(u: User): Unit / {Log} { let mail = u.email; let f = same(fn(x) => mail); Log.info(f("")) }
+
+=== function with a labelled parameter, called: S0340 | personal data reaches `Log.info`
+fn call(f: fn(Text @Personal) -> Text, x: Text): Text { f(x) }
+fn go(u: User): Unit / {Log} { Log.info(call(fn(x) => x, u.email)) }
+
+=== function given to an operation: S0340 | personal data reaches `Log.info`
+effect Reg { fn reg(f: fn(Text @Personal) -> Unit / {Log}): Unit }
+fn go(): Unit / {Reg} { Reg.reg(fn(t) => Log.info(t)) }
+
+=== function given by an operation: S0340 | personal data reaches `Log.info`
+effect Lend { fn lend(): fn(Text @Personal) -> Unit / {Log} }
+fn go(f: fn() -> Unit / {Lend}): Unit / {Log} { handle f() with Lend { lend() => resume(fn(t) => Log.info(t)) } }
+
+=== function given back: S0340 | personal data reaches `Log.info`
+fn mk(): fn(Text @Personal) -> Unit / {Log} { fn(t) => Log.info(t) }
+
+=== function gives back more than its type says: S0342 | this function gives back secret data, but the type of parameter 1 of `take` says `@Personal` at most
+fn take(f: fn() -> Text @Personal): Text @Personal { f() }
+fn go(u: User): Text @Personal { take(fn() => u.pin) }
+
+=== path into a record made here: S0340 | personal data reaches `note`
+fn go(u: User): Unit / {Log} { List.map(List.map([User { id: 1, name: u.email, email: "", pin: "" }], .name), note); () }
+
+=== path of two fields: S0340 | personal data reaches `note`
+type Order = { by: User, n: Int }
+fn go(o: Order): Unit / {Log} { List.map(List.map([o], .by.email), note); () }
+
+=== joined path: S0340 | personal data reaches `Log.info`
+type Order = { by: User, n: Int }
+fn go(o: Order): Unit / {Log} { Log.info(Field.get(Field.then(.by, .email), o)) }
+
+=== field set: S0340 | personal data reaches `Log.info`
+fn go(u: User, v: User): Unit / {Log} { Log.info(Field.set(.name, v, u.email).name) }
+
+=== constructor in map: S0340 | personal data reaches `Log.info`
+fn go(u: User): Unit / {Log} { List.map(List.map([u.email], Some), fn(x) => Log.info(Option.withDefault(x, ""))); () }
+
+=== record with a quiet function and a logger: S0345 | personal data is given to
+fn both(k: Kit, x: Text): Unit / {Log} { let n = k.len(x); k.log(x) }
+type Kit = { len: fn(Text) -> Int, log: fn(Text) -> Unit / {Log} }
+fn go(u: User, k: Kit): Unit / {Log} { both(k, u.email) }
+
+=== what a server answers: S0340 | personal data reaches `Log.info`
+fn go(at: Origin, u: User): Unit / {Log, Net} {
+  let r = Http.sendStream(at, Request.withHeader(Request.post("/x"), "x-who", u.email), fn(r) => Continue(0), fn(s, b) => { Log.info(Option.withDefault(Bytes.toText(b), "")); Continue(s) });
+  ()
+}
+
+=== built-in layer called by hand: S0341 | : Response @Personal
+fn go(r: Request, u: User): Response { let l = Layer.timeout(5); l(r, fn(r) => Response.text(200, u.email)) }
+
+=== built-in layer made with it: S0341 | : Response @Personal
+fn go(r: Request, u: User): Response {
+  let l = Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: [], referrerPolicy: u.email });
+  l(r, fn(r) => Response.text(200, ""))
+}
+
+=== more functions than are followed: S0345 | personal data is given to a function
+fn go(u: User, n: Int): Unit / {Log} {
+  let all = [fn(t: Text) => Log.info("1"), fn(t: Text) => Log.info("2"), fn(t: Text) => Log.info("3"), fn(t: Text) => Log.info("4"),
+    fn(t: Text) => Log.info("5"), fn(t: Text) => Log.info("6"), fn(t: Text) => Log.info("7"), fn(t: Text) => Log.info("8"),
+    fn(t: Text) => Log.info("9"), fn(t: Text) => Log.info("10"), fn(t: Text) => Log.info("11"), fn(t: Text) => Log.info("12"),
+    fn(t: Text) => Log.info("13"), fn(t: Text) => Log.info("14"), fn(t: Text) => Log.info("15"), fn(t: Text) => Log.info("16"),
+    fn(t: Text) => Log.info("17"), fn(t: Text) => Log.info(t)];
+  let f = Option.withDefault(List.get(all, n), fn(t: Text) => Log.info("0"));
+  f(u.email)
+}
+
+=== type that is only named elsewhere: S0340 | personal data reaches `Log.info`
+fn user(): User { User { id: 1, name: "Ann", email: "ann@a.example", pin: "1234" } }
+fn go(): Unit / {Log} { Log.info(user().email) }
+
+=== encode impl that calls a function, logged: S0340 | secret data reaches `Log.info`
+type Lazy = { of: fn() -> User }
+impl Encode<Lazy> { fn encode(l: Lazy): Json { Encode.encode(l.of()) } }
+fn go(l: Lazy): Unit / {Log} { Log.info(Json.encode(l)) }
+
+=== record for a pure function that has another: S0345 | personal data is given to `t`
+type Tools<a> = { it: a, say: fn(Text) -> Unit / {Log} }
+fn say<a>(t: Tools<a>, m: Text): Unit / {Log} { t.say(m) }
+fn go(t: Tools<fn(Text) -> Text>, u: User): Unit / {Log} { say(t, u.email) }
+
+=== record for no effects that has some: S0345 | personal data is given to `s`
+type Setup<e> = { deliver: fn(Text) -> Unit / {e}, say: fn(Text) -> Unit / {Log} }
+fn say<e>(s: Setup<{e}>, m: Text): Unit / {Log, e} { s.say(m) }
+fn go(s: Setup<{}>, u: User): Unit / {Log} { say(s, u.email) }
+
+=== record for effects, given a logger: S0340 | personal data reaches `Log.info`
+type Mailer<e> = { deliver: fn(Text @Personal) -> Unit / {e} }
+fn send<e>(m: Mailer<{e}>, u: User): Unit / {e} { m.deliver(u.email) }
+fn go(u: User): Unit / {Log} { send(Mailer { deliver: fn(t) => Log.info(t) }, u) }
+
+=== generic record made here: S0340 | which logs or publishes all of a value that it gets
+type Both<a> = { it: a, n: Int }
+fn say<a: Encode>(x: a): Unit / {Log} { let p = Both { it: x, n: 1 }; Log.info(Json.encode(p)) }
+fn go(u: User): Unit / {Log} { say(u) }
+
+=== generic inside itself: S0340 | which logs or publishes all of a value that it gets
+type Tree<a> = { it: Option<a>, kids: List<Tree<a>> }
+fn say<a: Encode>(t: Tree<a>): Unit / {Log} { Log.info(Json.encode(t.kids)) }
+fn go(t: Tree<User>): Unit / {Log} { say(t) }
+
+=== generic in a pattern: S0340 | which logs or publishes all of a value that it gets
+type Found<a> = Nothing | It(a, Int)
+fn say<a: Encode>(f: Found<a>): Unit / {Log} { match f { Nothing => (), It(x, n) => Log.info(Json.encode(x)) } }
+fn go(u: User): Unit / {Log} { say(It(u, 1)) }

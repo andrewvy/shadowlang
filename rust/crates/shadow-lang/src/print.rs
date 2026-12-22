@@ -7,7 +7,7 @@ use serde_json::Value;
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Names for hashes, at view time.
 pub trait Names {
@@ -95,38 +95,76 @@ pub const IN_SIGNATURE: &str = "\u{0}sig";
 
 /// `tparams` names the type parameters in scope, so `param` types print as the names the author wrote.
 pub fn print_type(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams: &[String]) -> String {
-    let p = |x: &Type| print_type(x, names, self_name, tparams);
+    print_labelled(t, names, self_name, tparams, None)
+}
+
+/// The labels of a type where it is declared.
+#[derive(Clone)]
+struct Labels<'a> {
+    /// Those of the declaration, by where they are (`TermLabels::inside`).
+    all: Option<&'a BTreeMap<String, Label>>,
+    /// Where the type is.
+    at: String,
+    /// The label of the type as a whole.
+    whole: Option<Label>,
+}
+
+impl<'a> Labels<'a> {
+    fn new(all: Option<&'a BTreeMap<String, Label>>, at: String, whole: Option<Label>) -> Labels<'a> {
+        Labels { all, at, whole }
+    }
+
+    /// Those of a field or an operation's part, which has its own label under its name.
+    fn of(all: Option<&'a BTreeMap<String, Label>>, at: String) -> Labels<'a> {
+        let whole = all.and_then(|l| l.get(&at)).copied();
+        Labels { all, at, whole }
+    }
+
+    fn step(&self, step: String) -> Labels<'a> {
+        Labels { all: self.all, at: format!("{}{step}", self.at), whole: None }
+    }
+
+    /// Those of what a function type takes or gives back. A label on all of the function is on these.
+    fn part(&self, step: String) -> Labels<'a> {
+        let of = Labels::of(self.all, format!("{}{step}", self.at));
+        Labels { whole: of.whole.max(self.whole), ..of }
+    }
+}
+
+fn print_labelled(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams: &[String], labels: Option<Labels>) -> String {
+    let p = |x: &Type, l: Option<Labels>| print_labelled(x, names, self_name, tparams, l);
+    let step = |i: usize| labels.as_ref().map(|l| l.step(format!("<{i}>")));
+    if let Some(eff) = t.as_effects() {
+        return print_effect_set(eff, tparams, Some(names));
+    }
+    if let Type::Fn { params, ret, eff } = t {
+        let ps: Vec<String> = params.iter().enumerate().map(|(i, x)| p(x, labels.as_ref().map(|l| l.part(format!("({i})"))))).collect();
+        return format!("fn({}) -> {}{}", ps.join(", "), p(ret, labels.as_ref().map(|l| l.part("()".into()))), effs(eff, tparams, Some(names)));
+    }
     let args_of = |args: &Option<Vec<Type>>| match args {
-        Some(a) if !a.is_empty() => format!("<{}>", a.iter().map(p).collect::<Vec<_>>().join(", ")),
+        Some(a) if !a.is_empty() => format!("<{}>", a.iter().enumerate().map(|(i, x)| p(x, step(i))).collect::<Vec<_>>().join(", ")),
         _ => String::new(),
     };
-    match t {
-        Type::List { a } => format!("List<{}>", p(a)),
-        Type::Option { a } => format!("Option<{}>", p(a)),
+    let text = match t {
+        Type::List { a } => format!("List<{}>", p(a, step(0))),
+        Type::Option { a } => format!("Option<{}>", p(a, step(0))),
         Type::Named { h, args } => {
             // `Html<Never>` prints bare, and so does a function's implicit message parameter.
+            let mut bare = false;
             if (h == "Html" || h == "Attribute") && args.as_ref().is_some_and(|a| a.len() == 1) {
                 let m = &args.as_ref().unwrap()[0];
-                let bare = match m {
+                bare = match m {
                     Type::Never => !tparams.iter().any(|x| x == IN_SIGNATURE),
                     Type::Param { i } => tparams.get(*i as usize).is_some_and(|x| x == IMPLICIT_MSG),
                     _ => false,
                 };
-                if bare {
-                    return h.clone();
-                }
             }
             // `Router<Unit>` prints bare: a router that needs no guard's value.
-            if (h == "Router" || h == "Route") && matches!(args.as_deref(), Some([Type::Unit])) {
-                return h.clone();
-            }
-            format!("{}{}", names.type_(h).unwrap_or_else(|| short_hash(h)), args_of(args))
+            bare |= (h == "Router" || h == "Route") && matches!(args.as_deref(), Some([Type::Unit]));
+            if bare { h.clone() } else { format!("{}{}", names.type_(h).unwrap_or_else(|| short_hash(h)), args_of(args)) }
         }
         Type::SelfRef { args } => format!("{}{}", self_name.unwrap_or("Self"), args_of(args)),
-        t if let Some(eff) = t.as_effects() => print_effect_set(eff, tparams, Some(names)),
-        Type::Fn { params, ret, eff } => {
-            format!("fn({}) -> {}{}", params.iter().map(p).collect::<Vec<_>>().join(", "), p(ret), effs(eff, tparams, Some(names)))
-        }
+        Type::Fn { .. } => unreachable!("printed above"),
         Type::Param { i } => tparams.get(*i as usize).cloned().unwrap_or_else(|| format!("t{i}")),
         Type::Var { .. } => "_".into(),
         Type::Gen { n } => n.clone(),
@@ -138,7 +176,8 @@ pub fn print_type(t: &Type, names: &dyn Names, self_name: Option<&str>, tparams:
         Type::Response => "Response".into(),
         Type::Json => "Json".into(),
         Type::Never => "Never".into(),
-    }
+    };
+    text + lab(labels.and_then(|l| l.whole))
 }
 
 pub fn effs(e: &[String], tparams: &[String], names: Option<&dyn Names>) -> String {
@@ -282,9 +321,13 @@ fn print_trait(name: &str, d: &TypeDef, names: &dyn Names) -> String {
                 let ps: Vec<String> = params
                     .iter()
                     .enumerate()
-                    .map(|(i, p)| format!("{}: {}", ARG_NAMES.get(i).map_or(format!("x{i}"), |s| s.to_string()), print_type(p, names, None, &tps)))
+                    .map(|(i, p)| {
+                        let labels = Labels::of(d.labels.as_ref(), format!("{m}({i})"));
+                        format!("{}: {}", ARG_NAMES.get(i).map_or(format!("x{i}"), |s| s.to_string()), print_labelled(p, names, None, &tps, Some(labels)))
+                    })
                     .collect();
-                format!("  fn {m}({}): {}{}", ps.join(", "), print_type(ret, names, None, &tps), effs(eff, &tps, Some(names)))
+                let ret = print_labelled(ret, names, None, &tps, Some(Labels::of(d.labels.as_ref(), format!("{m}()"))));
+                format!("  fn {m}({}): {ret}{}", ps.join(", "), effs(eff, &tps, Some(names)))
             }
             _ => format!("  fn {m}(): {}", print_type(t, names, None, &tps)),
         })
@@ -405,11 +448,11 @@ fn markup_escape(s: &str) -> String {
 }
 
 /// A sensitivity label as written after a type: ` @Personal`. Public is never written.
-fn lab(l: Option<&Label>) -> String {
+fn lab(l: Option<Label>) -> &'static str {
     match l {
-        Some(Label::Personal) => " @Personal".into(),
-        Some(Label::Secret) => " @Secret".into(),
-        _ => String::new(),
+        Some(Label::Personal) => " @Personal",
+        Some(Label::Secret) => " @Secret",
+        _ => "",
     }
 }
 
@@ -431,8 +474,8 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
     };
     let head = format!("{opaque}type {name}{}", print_tparams(&tps, None, None));
     if let Some(rec) = &d.record {
-        let fs: Vec<String> =
-            rec.iter().map(|(f, t)| format!("  {f}: {}{}", print_type(t, names, Some(name), &tps), lab(d.labels.as_ref().and_then(|l| l.get(f))))).collect();
+        let labels = |f: &String| Some(Labels::of(d.labels.as_ref(), f.clone()));
+        let fs: Vec<String> = rec.iter().map(|(f, t)| format!("  {f}: {}", print_labelled(t, names, Some(name), &tps, labels(f)))).collect();
         return format!("{head} = {{\n{}\n}}{friends}", fs.join(",\n"));
     }
     let vs: Vec<String> = d
@@ -475,19 +518,22 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
         Some(i) => tps[..i].to_vec(),
         None => tps.clone(),
     };
-    let plabels = d.labels.as_ref().and_then(|l| l.params.as_ref());
+    let labels = d.labels.as_ref();
+    let inside = labels.and_then(|l| l.inside.as_ref());
     let ps: Vec<String> = params
         .iter()
         .enumerate()
-        .map(|(i, x)| format!("{}: {}{}", x.n, print_type(&x.t, names, None, &stps), lab(plabels.and_then(|p| p.get(i)).and_then(|l| l.as_ref()))))
+        .map(|(i, x)| {
+            let whole = labels.and_then(|l| *l.params.as_ref()?.get(i)?);
+            format!("{}: {}", x.n, print_labelled(&x.t, names, None, &stps, Some(Labels::new(inside, format!("({i})"), whole))))
+        })
         .collect();
     let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
     format!(
-        "fn {name}{}({}): {}{}{} {{\n{text}\n}}",
+        "fn {name}{}({}): {}{} {{\n{text}\n}}",
         print_tparams(&shown, d.tparams.as_deref(), Some(names)),
         ps.join(", "),
-        print_type(ret, names, None, &stps),
-        lab(d.labels.as_ref().and_then(|l| l.ret.as_ref())),
+        print_labelled(ret, names, None, &stps, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
         effs(eff, &tps, Some(names))
     )
 }

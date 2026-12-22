@@ -156,53 +156,54 @@ fn internal.isDesc<r>(s: Sort<r>): Bool { s.sort.desc }
 // ---------- queries ----------
 
 /// A query over one table: what to keep, in which order, and how much of it. It reads nothing until
-/// one of [db.all], [db.rows], [db.first], [db.count] or [db.page] runs it.
-pub opaque type Query<k, r> = { table: Table<k, r>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, page, eval
+/// one of [db.all], [db.rows], [db.first], [db.count] or [db.page] runs it. `e` is what reading the
+/// table performs: `Db<todos>` for the table `todos`.
+pub opaque type Query<k, r, e> = { table: Table<k, r, {e}>, conds: List<Cond<r>>, sorts: List<Sort<r>>, limit: Option<Int>, offset: Int, after: Option<internal.After> } for from, where, orderBy, limit, offset, plan, all, rows, first, count, page, eval
 
 /// Every query starts from one table, and keeps every row until told otherwise.
-pub fn from<k, r>(t: Table<k, r>): Query<k, r> {
+pub fn from<k, r, e>(t: Table<k, r, {e}>): Query<k, r, {e}> {
   Query { table: t, conds: [], sorts: [], limit: None, offset: 0, after: None }
 }
 
 /// Keep the rows the condition holds for. Several `where`s must all hold.
-pub fn where<k, r>(q: Query<k, r>, c: Cond<r>): Query<k, r> {
+pub fn where<k, r, e>(q: Query<k, r, {e}>, c: Cond<r>): Query<k, r, {e}> {
   Query { conds: List.append(q.conds, c), ..q }
 }
 
 /// Sort by a field; call again to break ties by another. The key always breaks the last tie.
-pub fn orderBy<k, r>(q: Query<k, r>, s: Sort<r>): Query<k, r> {
+pub fn orderBy<k, r, e>(q: Query<k, r, {e}>, s: Sort<r>): Query<k, r, {e}> {
   Query { sorts: List.append(q.sorts, s), ..q }
 }
 
 /// At most n rows (n at most 10,000).
-pub fn limit<k, r>(q: Query<k, r>, n: Int): Query<k, r> { Query { limit: Some(n), ..q } }
+pub fn limit<k, r, e>(q: Query<k, r, {e}>, n: Int): Query<k, r, {e}> { Query { limit: Some(n), ..q } }
 
 /// Leave out the first n rows. To show pages, [db.page] is faster and misses no row when others are
 /// added meanwhile.
-pub fn offset<k, r>(q: Query<k, r>, n: Int): Query<k, r> { Query { offset: n, ..q } }
+pub fn offset<k, r, e>(q: Query<k, r, {e}>, n: Int): Query<k, r, {e}> { Query { offset: n, ..q } }
 
 fn internal.condOf<r>(cs: List<Cond<r>>): internal.Node {
   if List.isEmpty(cs) { internal.condNode(always()) } else { internal.node("and", [], Json.from(()), [], List.map(cs, internal.condNode)) }
 }
 
 /// The plan the runtime gets: plain JSON, never SQL.
-pub fn plan<k, r>(q: Query<k, r>): Json {
+pub fn plan<k, r, e>(q: Query<k, r, {e}>): Json {
   Json.from(internal.Plan { cond: internal.condOf(q.conds), order: List.map(q.sorts, internal.sortBy), after: q.after, limit: q.limit, offset: q.offset })
 }
 
 /// The rows, without their keys.
-pub fn all<k, r>(q: Query<k, r>): List<r> / {Db} {
+pub fn all<k, r, e>(q: Query<k, r, {e}>): List<r> / {e} {
   List.map(Table.query(q.table, plan(q)), fn(row) => row.value)
 }
 
 /// Rows with their keys.
-pub fn rows<k, r>(q: Query<k, r>): List<TableRow<k, r>> / {Db} { Table.query(q.table, plan(q)) }
+pub fn rows<k, r, e>(q: Query<k, r, {e}>): List<TableRow<k, r>> / {e} { Table.query(q.table, plan(q)) }
 
 /// The first row, if there is one.
-pub fn first<k, r>(q: Query<k, r>): Option<r> / {Db} { List.get(all(limit(q, 1)), 0) }
+pub fn first<k, r, e>(q: Query<k, r, {e}>): Option<r> / {e} { List.get(all(limit(q, 1)), 0) }
 
 /// How many rows the conditions keep (order, limit and offset don't count).
-pub fn count<k, r>(q: Query<k, r>): Int / {Db} { Table.queryCount(q.table, plan(q)) }
+pub fn count<k, r, e>(q: Query<k, r, {e}>): Int / {e} { Table.queryCount(q.table, plan(q)) }
 
 // ---------- paging ----------
 
@@ -214,7 +215,7 @@ pub type Page<r> = { rows: List<r>, next: Option<Cursor> }
 
 /// One page of n rows after the cursor (the first page with None), in the query's order.
 /// Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
-pub fn page<k: Encode, r>(q: Query<k, r>, n: Int, after: Option<Cursor>): Page<r> / {Db} {
+pub fn page<k: Encode, r, e>(q: Query<k, r, {e}>, n: Int, after: Option<Cursor>): Page<r> / {e} {
   let at = Option.map(after, fn(c) => c.at);
   let got = Table.query(q.table, plan(Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
   let rows = std.List.take(got, n);
@@ -243,7 +244,7 @@ pub fn cursorFrom(t: Text): Option<Cursor> {
 
 /// The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
 /// for tables they hold in a list, and every driver must answer the same.
-pub fn eval<k: Encode, r>(q: Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+pub fn eval<k: Encode, r, e>(q: Query<k, r, {e}>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
   let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !internal.holds(c, row.value))) && internal.isAfter(q.sorts, q.after, row));
   let sorted = internal.sortWith(kept, fn(a, b) => internal.cmpRows(q.sorts, a, b));
   let skipped = std.List.drop(sorted, q.offset);

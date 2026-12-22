@@ -16,9 +16,11 @@ use sha2::{Digest, Sha256};
 use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{hash_of, short_hash};
+use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
+use shadow_deploy::requests;
 use shadow_deploy::review::format_review;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
@@ -286,7 +288,7 @@ fn re(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
 }
 
 static NAMED: OnceLock<Regex> = OnceLock::new();
-fn named(p: &str) -> bool {
+pub(crate) fn named(p: &str) -> bool {
     re(&NAMED, r"^(human|agent):[A-Za-z0-9_.@-]+$").is_match(p)
 }
 static HUMAN: OnceLock<Regex> = OnceLock::new();
@@ -627,6 +629,9 @@ impl ProjectService {
             if p.starts_with("/v1/deploy/") && method == "GET" {
                 return crate::deployview::handle(&self.guarded, &self.envs, &tok, p, &query).await;
             }
+            if p.starts_with("/v1/deploy/") && method == "POST" {
+                return crate::deployview::say(&self.guarded, &tok, p, &read_body(req).await?).await;
+            }
             if ["/v1/requests", "/v1/compare"].iter().any(|r| p == *r || p.starts_with(&format!("{r}/"))) {
                 let body = if method == "POST" { read_body(req).await? } else { String::new() };
                 if let Some(r) = crate::requestview::handle(self, &tok, &method, p, &query, &body).await? {
@@ -664,6 +669,7 @@ impl ProjectService {
                         wc(tok.clone(), key.clone(), body.clone()).await?;
                     }
                     check_change_author(&tok, &key, &body)?;
+                    self.check_voice(&tok, &key, &body).await?;
                     self.check_branch_move(&tok, &key, &body).await?;
                     let store = self.store_for(&tok);
                     let etag = match (inm.as_deref(), im) {
@@ -738,6 +744,7 @@ impl ProjectService {
                         wc(tok.clone(), k.to_string(), body.to_string()).await?;
                     }
                     check_change_author(&tok, k, body)?;
+                    self.check_voice(&tok, k, body).await?;
                     self.check_branch_move(&tok, k, body).await?;
                     items.push((k.to_string(), body.to_string()));
                 }
@@ -1024,6 +1031,27 @@ impl ProjectService {
             )
             .await?;
         Ok(json_res(200, &json!({ "record": p.record.to_value(), "evidence": p.evidence, "evidenceHash": p.evidence_hash })))
+    }
+
+    /// What people say about a merge request, a promotion or a trust change is theirs: an
+    /// agent's or a runtime's token can't say it for them, take it back or reopen what they
+    /// rejected. (`check_change_author` keeps their name off its comments.)
+    async fn check_voice(&self, tok: &TokenRecord, key: &str, body: &str) -> R<()> {
+        if !machine_principal(tok) {
+            return Ok(());
+        }
+        let store: &dyn ObjectStore = self.guarded.as_ref();
+        let why = if let Some((about, _)) = comments::place(key) {
+            let reopens = serde_json::from_str::<Comment>(body).is_ok_and(|c| c.verdict == Some(Verdict::Reopened));
+            let was = if reopens { comments::rejection(store, &about).await? } else { None };
+            was.and_then(|was| comments::may_not_reopen(&was, &tok.principal))
+        } else if let Some(n) = requests::number_of_key(key) {
+            let old = requests::get(store, n).await?.map(|(r, _)| r);
+            serde_json::from_str::<requests::Request>(body).ok().and_then(|new| requests::speaks_for_people(old.as_ref(), &new))
+        } else {
+            None
+        };
+        why.map_or(Ok(()), |why| Err(err("guard", why)))
     }
 
     /// A branch the trust log gives a rule moves through the store API only as that rule
@@ -1345,6 +1373,7 @@ impl ProjectService {
                     err("stale", format!("trust change {id} no longer follows the trust log: another entry landed first. Propose it again."))
                 });
             }
+            comments::refuse_rejected(self.guarded.as_ref(), &About::Trust(id.clone())).await?;
             let lines = trust.describe_change(&e);
             let (signed_by, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
             let needs = trust.policy.threshold;
@@ -1444,17 +1473,13 @@ impl ProjectService {
             };
         }
         if p.starts_with("/ui/review-merge/") || p.starts_with("/ui/approve-merge/") {
-            let n = p
-                .rsplit('/')
-                .next()
-                .and_then(|x| shadow_deploy::requests::number_of_key(&format!("requests/{x}")))
-                .ok_or_else(|| err("missing", "no such request"))?;
+            let n = p.rsplit('/').next().and_then(|x| requests::number_of_key(&format!("requests/{x}"))).ok_or_else(|| err("missing", "no such request"))?;
             if !self.link_ok(&format!("merge/{n}"), k) {
                 return Err(err("auth", "this link is not valid"));
             }
             let mut envs = self.envs.lock().await;
             let trust = envs.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
-            let v = shadow_deploy::requests::view(&mut envs.cb, Some(&trust), n).await?;
+            let v = requests::view(&mut envs.cb, Some(&trust), n).await?;
             let Some(state) = v.approval.clone() else {
                 return Err(err(
                     "usage",
@@ -1471,11 +1496,11 @@ impl ProjectService {
             if p.starts_with("/ui/review-merge/") {
                 let creds: Vec<String> =
                     trust.keys.values().filter(|x| x.kind == "human").filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone())).collect();
-                let payload = shadow_deploy::requests::approval_payload(&v.request, &v.changes);
+                let payload = requests::approval_payload(&v.request, &v.changes);
                 let challenge = self.issue(payload, NS_MERGE, json!({ "n": n }));
                 return Ok(Some(json_res(
                     200,
-                    &json!({ "screen": shadow_deploy::requests::review_text(&v), "title": v.request.title, "target": v.request.target, "approvedBy": state.approved_by, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow request approve {n}") }),
+                    &json!({ "screen": requests::review_text(&v), "title": v.request.title, "target": v.request.target, "approvedBy": state.approved_by, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow request approve {n}") }),
                 )));
             }
             let a: Assertion = serde_json::from_value(b["assertion"].clone()).map_err(|e| err("usage", format!("bad assertion: {e}")))?;
@@ -1489,14 +1514,14 @@ impl ProjectService {
             };
             self.issued.lock().unwrap().shift_remove(&ch);
             // The request must still offer what the person saw.
-            if payload["evidence"].as_str() != Some(shadow_deploy::requests::evidence(&v.request).as_str()) || v.request.state != "open" {
+            if payload["evidence"].as_str() != Some(requests::evidence(&v.request).as_str()) || v.request.state != "open" {
                 return Err(err("stale", "the request changed while the page was open; reload it"));
             }
             let Some(key) = trust.keys.get(&format!("webauthn:{}", a.credential_id)) else { return Err(err("auth", "this passkey is not enrolled")) };
             let principal = key.principal.clone();
             let sig = json!({ "keyId": key.key_id, "format": "webauthn", "authenticatorData": a.authenticator_data, "clientDataJSON": a.client_data_json, "signature": a.signature });
             let approval = Approval { principal: principal.clone(), payload, sig };
-            shadow_deploy::requests::submit_approval(self.guarded.as_ref(), &trust, &approval).await?;
+            requests::submit_approval(self.guarded.as_ref(), &trust, &approval).await?;
             return Ok(Some(json_res(
                 200,
                 &json!({ "ok": true, "message": format!("Approved by {principal}. Request #{n} can merge into {} once its approvals are enough: shadow request merge {n}", v.request.target) }),
@@ -1740,15 +1765,14 @@ fn hub_results_key(key: &str) -> Fail {
 /// changes an agent wrote. A person's token may bring anyone's (their local agent's included):
 /// that can only ask for more approval, never less.
 fn check_change_author(tok: &TokenRecord, key: &str, body: &str) -> R<()> {
-    if !key.starts_with("patches/") || !machine_principal(tok) {
-        return Ok(());
-    }
+    let what = [("patches/", "change"), ("comments/", "comment")].iter().find(|(p, _)| key.starts_with(p)).map(|x| x.1);
+    let Some(what) = what.filter(|_| machine_principal(tok)) else { return Ok(()) };
     let author = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("author").and_then(Value::as_str).map(str::to_string));
     match author {
         Some(a) if !a.starts_with("agent:") => Err(err(
             "guard",
             format!(
-                "{key}: token {} can't write a change by {a}: what an agent's token writes is an agent's. Set SHADOW_AS={} (or `identity` in the workspace config)",
+                "{key}: token {} can't write a {what} by {a}: what an agent's token writes is an agent's. Set SHADOW_AS={} (or `identity` in the workspace config)",
                 tok.principal, tok.principal
             ),
         )),

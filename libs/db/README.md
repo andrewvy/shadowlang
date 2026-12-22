@@ -7,7 +7,7 @@ A query is a value made from a table and field paths, never SQL text. A misspelt
 ## Install
 
 ```sh
-shadow lib add shadowlang/db --allow Db
+shadow lib add shadowlang/db
 ```
 
 ## Asking
@@ -53,4 +53,8 @@ It may run the function more than once, so requests to other services are refuse
 
 ## Permissions
 
-A query performs `Db` for the whole database, because a table handed to a library isn't told apart by name yet. A function that must stay within one table can use `Table.*` itself.
+The library itself reaches no table, so there is nothing to allow when you add it. A query performs `Db` for the table it reads and no other: `db.all(db.from(todos))` performs `Db<todos>`. A function that takes any query names what the query performs:
+
+```text
+fn titles<e>(q: db.Query<Text, Todo, {e}>): List<Text> / {e} { List.map(db.all(q), fn(t) => t.title) }
+```

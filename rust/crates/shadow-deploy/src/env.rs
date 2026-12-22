@@ -8,6 +8,7 @@
 //! "prod". A change to what a strict environment serves needs approvals from
 //! enrolled humans over a payload that binds the exact change.
 
+use crate::comments::{self, About};
 use crate::hub::verify_hub;
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
@@ -931,6 +932,7 @@ impl Environments {
             return record_of(&r);
         }
         let req = self.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
+        comments::refuse_rejected(self.store().as_ref(), &About::promotion(env, id)).await?;
         let Some((cur, etag)) = self.get(env).await? else { return Err(err("missing", format!("no environment {env}"))) };
         if req.kind != "configure" {
             return Err(err("usage", format!("request {id} is a {}: finish it with shadow {} {env}", req.kind, req.kind)));
@@ -2237,6 +2239,8 @@ impl Environments {
             self.store().put_if_absent(&format!("pending/{env}/{id}"), &body).await.map_err(store_err)?;
         }
         let req = self.pending(&env, &id).await?.ok_or_else(|| err("missing", format!("pending request {id} vanished")))?;
+        // Asking again doesn't reopen it: whoever asks reads why it was rejected first.
+        comments::refuse_rejected(self.store().as_ref(), &About::promotion(&env, &id)).await?;
         let approvals = self.approvals_for(&env, &id).await?;
         let usable: Vec<Approval> =
             approvals.iter().filter(|a| a.field("evidence") == Some(core.as_str()) && a.field("prev") == Some(prev.as_str())).cloned().collect();
@@ -2295,7 +2299,9 @@ impl Environments {
         Ok(get_json::<PendingRequest>(&self.cb, &format!("pending/{env}/{id}")).await?.map(|x| x.0))
     }
 
+    /// The requests that wait: not the ones someone rejected.
     pub async fn pending_requests(&self, env: Option<&str>) -> Result<Vec<PendingRequest>> {
+        let said = comments::overview(self.store().as_ref(), true).await?;
         let prefix = match env {
             Some(e) => format!("pending/{e}/"),
             None => "pending/".into(),
@@ -2304,8 +2310,9 @@ impl Environments {
         for k in self.store().list(&prefix).await.map_err(store_err)? {
             let Ok(Some((r, _))) = get_json::<PendingRequest>(&self.cb, &k).await else { continue };
             let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
+            let rejected = said.get(&format!("{}/{}", r.env, r.id)).is_some_and(|(_, no)| no.is_some());
             // requests for an older state can never be used
-            if cur.is_some_and(|(c, _)| record_hash_is(&r.prev, &c)) {
+            if !rejected && cur.is_some_and(|(c, _)| record_hash_is(&r.prev, &c)) {
                 out.push(r);
             }
         }
@@ -2363,6 +2370,7 @@ impl Environments {
         if !record_hash_is(&req.prev, &cur) {
             return Err(err("stale", format!("{env} has changed since request {id} was made; ask for a new one")));
         }
+        comments::refuse_rejected(self.store().as_ref(), &About::promotion(env, id)).await?;
         let evidence = self.evidence_of(&cur, &req, true).await?;
         let core = evidence_core_hash(&evidence);
         let intents = match (&req.kind[..], &req.ns) {

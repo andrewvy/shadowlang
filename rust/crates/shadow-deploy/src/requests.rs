@@ -3,8 +3,8 @@
 //!
 //! - `requests/seq`: the last number given out (a compare-and-swap counter);
 //! - `requests/<n>`: the request (`Request`), a mutable record;
-//! - `comments/<n>/<id>`: one comment each, written once (beside `requests/`, not below a
-//!   request: a folder store can't hold `requests/<n>` and keys under it).
+//! - `comments/<n>/<id>`: what people say about it (`comments`), beside `requests/` and not below
+//!   a request: a folder store can't hold `requests/<n>` and keys under it.
 //!
 //! A request offers what its source branch held when it was opened or last revised (the
 //! revision's heads), not whatever the branch holds later: a merge brings exactly the changes
@@ -12,6 +12,11 @@
 //!
 //! `author` is who the writer says it is (as for pending promotion requests); on a Hub the
 //! store stamps `responsible`, the person answerable for the token that wrote it.
+//!
+//! Someone who reads a request can ask for changes (`Ask`) or reject it, both with a comment that
+//! says why. An ask stands until whoever asked says "Looks good" or approves: meanwhile no agent
+//! can merge the request, whatever approvals it has, but a person still can. A request that a
+//! person rejected is reopened by a person.
 //!
 //! A branch the trust log gives a rule (`BranchRule`; a new trust root gives `main` one) takes
 //! an agent's changes only through a request that enough people approved with a passkey or
@@ -21,6 +26,7 @@
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
+use crate::comments::{self, About, MAX_CUT, MAX_TALK, begin, is_person};
 use crate::compare::{Comparison, Outline, Wrote, is_zero};
 use crate::records::{Approval, TestResult, safe_key_id};
 use crate::trust::{BranchRule, NS_MERGE, Trust};
@@ -33,28 +39,23 @@ use shadow_codebase::{Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::collections::{HashMap, HashSet};
 
+pub use crate::comments::{Comment, MAX_COMMENTS, MAX_TEXT, Verdict};
 pub use crate::compare::{Entry, NameChange, for_tests};
 pub use crate::diff::{Line, Part, line_diff};
 
 /// Requests `list` returns at most, newest first.
 pub const MAX_LIST: usize = 200;
-/// Comments read per request, the newest ones.
-pub const MAX_COMMENTS: usize = 500;
 /// What `View::shorten` keeps: changes, the newest ones, and names that hold the request up.
 pub const MAX_CHANGES: usize = 500;
 pub const MAX_STUCK: usize = 200;
-/// Characters it keeps of what people wrote in comments, and of why changes were made.
-const MAX_TALK: usize = 60_000;
-/// Characters a text keeps that is cut, and what an error says at most.
-const MAX_CUT: usize = 200;
+/// Characters an error says at most.
 const MAX_ERROR: usize = 2_000;
 /// Names a view shows with their source.
 pub const MAX_NAMES: usize = 200;
 /// Failing tests named at most.
 const MAX_FAILING: usize = 50;
-/// Longest title and description, and comment.
+/// Longest title. A description is at most as long as a comment.
 pub const MAX_TITLE: usize = 200;
-pub const MAX_TEXT: usize = 20_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +80,9 @@ pub struct Request {
     pub revisions: Vec<Revision>,
     #[serde(default)]
     pub looks_good: Vec<String>,
+    /// Who asked for changes and hasn't said since that it is fine now: one each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<Ask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed: Option<Done>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,10 +97,22 @@ pub struct Revision {
     pub by: String,
 }
 
+/// Someone asked for changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub by: String,
+    pub at: String,
+    /// The revision they read, counted from 1.
+    pub rev: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Done {
     pub by: String,
     pub at: String,
+    /// Rejected by someone who read it, not withdrawn or left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rejected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,30 +130,6 @@ pub struct Merged {
     /// The people whose approvals let it land, when the target's rule asked for any.
     #[serde(default, rename = "approvedBy", skip_serializing_if = "Vec::is_empty")]
     pub approved_by: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Comment {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub id: String,
-    pub author: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub responsible: Option<String>,
-    pub text: String,
-    /// The definition it is about, by name and the hash it had.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
-    pub at: String,
-    /// The text as blocks a page can lay out, its names linked (`shadow_docs::render::message`):
-    /// only in a `View`.
-    #[serde(skip_deserializing, skip_serializing_if = "Value::is_null")]
-    pub doc: Value,
-    /// Only how it begins, in plain text: `View::shorten` left the rest out.
-    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
-    pub cut: bool,
 }
 
 /// What opening a request needs.
@@ -197,15 +189,7 @@ impl View {
     /// changes, all but the first names that hold it up, and the rest of older comments, which
     /// `comments_of` reads whole. After `kept_checks`, which counts them all.
     pub fn shorten(&mut self) {
-        let mut left = MAX_TALK;
-        for c in self.comments.iter_mut().rev() {
-            let n = c.text.chars().count();
-            if n <= left {
-                left -= n;
-            } else if n > MAX_CUT {
-                (c.text, c.doc, c.cut) = (gist(&c.text), Value::Null, true);
-            }
-        }
+        comments::shorten(&mut self.comments);
         self.more_changes = self.changes.len().saturating_sub(MAX_CHANGES);
         self.changes.drain(..self.more_changes);
         self.more_held = self.held.len().saturating_sub(MAX_STUCK);
@@ -215,20 +199,6 @@ impl View {
         for t in &mut self.todos {
             t.error = begin(&t.error, MAX_ERROR);
         }
-    }
-}
-
-/// How a message in Markdown begins, as one line of plain text.
-fn gist(md: &str) -> String {
-    let text = shadow_docs::render::plain(&shadow_docs::tree::parse(md), &|_| Default::default());
-    begin(&text.split_whitespace().collect::<Vec<_>>().join(" "), MAX_CUT)
-}
-
-/// The first characters of a text that is longer.
-fn begin(text: &str, most: usize) -> String {
-    match text.char_indices().nth(most) {
-        Some((at, _)) => text[..at].trim_end().to_string(),
-        None => text.to_string(),
     }
 }
 
@@ -371,12 +341,21 @@ pub fn check_approval(trust: &Trust, key: &str, a: &Approval, now: i64) -> std::
     Ok(())
 }
 
-/// Store an approval after checking it.
+/// Store an approval after checking it. Whoever gives it no longer asks for changes.
 pub async fn submit_approval(store: &dyn ObjectStore, trust: &Trust, a: &Approval) -> Result<()> {
     let key = approval_key(a);
     check_approval(trust, &key, a, now_ms()).map_err(|e| err("auth", e))?;
     let body = serde_json::to_string(a).map_err(|e| err("internal", e.to_string()))?;
     store.put_if_absent(&key, &body).await.map_err(store_err)?;
+    let n = a.payload.get("request").and_then(Value::as_u64).unwrap_or_default();
+    if get(store, n).await?.is_some_and(|(r, _)| r.asks.iter().any(|x| x.by == a.principal)) {
+        let who = a.principal.clone();
+        update(store, n, &move |r: &mut Request| {
+            r.asks.retain(|x| x.by != who);
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -392,7 +371,8 @@ pub async fn approvals(store: &dyn ObjectStore, n: u64) -> Result<Vec<Approval>>
 }
 
 /// What the target's rule asks of a request bringing `incoming`, and whether the approvals
-/// given cover it. None when the target has no rule, or its rule doesn't apply.
+/// given cover it. None when the target has no rule, or its rule doesn't apply. The approval of
+/// someone who asked for changes since doesn't count.
 pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], given: &[Approval], now: i64) -> Option<ApprovalState> {
     let trust = trust?;
     let rule: &BranchRule = trust.branch_rule(&r.target)?;
@@ -412,7 +392,7 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
         }
         let c = trust.check(&a.payload, NS_MERGE, &a.sig, Some(now), false);
         let Some(k) = c.key.filter(|k| c.ok && c.human && k.principal == a.principal) else { continue };
-        if !approved_by.contains(&k.principal) {
+        if !approved_by.contains(&k.principal) && !r.asks.iter().any(|x| x.by == k.principal) {
             approved_by.push(k.principal);
         }
     }
@@ -437,15 +417,6 @@ pub fn number_of_key(k: &str) -> Option<u64> {
     rest.parse().ok()
 }
 
-/// The request number and comment id in `comments/<n>/<id>`.
-pub fn comment_key(k: &str) -> Option<(u64, &str)> {
-    let rest = k.strip_prefix("comments/")?;
-    let (n, id) = rest.split_once('/')?;
-    let n = number_of_key(&format!("requests/{n}"))?;
-    let ok = !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    ok.then_some((n, id))
-}
-
 fn check_title(t: &str) -> Result<String> {
     let t = t.trim();
     if t.is_empty() {
@@ -457,11 +428,12 @@ fn check_title(t: &str) -> Result<String> {
     Ok(t.to_string())
 }
 
-fn check_text(t: &str, what: &str) -> Result<()> {
-    if t.chars().count() > MAX_TEXT {
-        return Err(err("usage", format!("{what} is at most {MAX_TEXT} characters")));
+fn check_open(r: &Request) -> Result<()> {
+    match &r.closed {
+        _ if r.state == "open" => Ok(()),
+        Some(d) if d.rejected => Err(comments::rejected(&About::Request(r.n), &d.by, "")),
+        _ => Err(err("usage", format!("request #{} is {}", r.n, r.state))),
     }
-    Ok(())
 }
 
 /// The next request number.
@@ -529,7 +501,9 @@ async fn heads_of(cb: &mut Codebase, branch: &str) -> Result<Option<Vec<String>>
 /// Open a request to merge `o.source` into `o.target`.
 pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Option<&str>) -> Result<Request> {
     let title = check_title(&o.title)?;
-    check_text(&o.description, "a description")?;
+    if o.description.chars().count() > MAX_TEXT {
+        return Err(err("usage", format!("a description is at most {MAX_TEXT} characters")));
+    }
     if o.source == o.target {
         return Err(err("usage", "a request merges one branch into another"));
     }
@@ -557,6 +531,7 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
         state: "open".into(),
         revisions: vec![Revision { heads, at, by: author.into() }],
         looks_good: vec![],
+        asks: vec![],
         closed: None,
         merged: None,
     };
@@ -567,15 +542,13 @@ pub async fn open(cb: &mut Codebase, o: &Opening, author: &str, responsible: Opt
     Ok(r)
 }
 
-/// Offer what the source branch holds now.
+/// Offer what the source branch holds now. Who asked for changes looks again: their ask stays.
 pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let Some(heads) = heads_of(cb, &r.source).await? else { return Err(err("missing", format!("branch '{}' is gone", r.source))) };
     let by = by.to_string();
     update(cb.store.as_ref(), n, &move |r: &mut Request| {
-        if r.state != "open" {
-            return Err(err("usage", format!("request #{} is {}", r.n, r.state)));
-        }
+        check_open(r)?;
         if r.revisions.last().is_some_and(|l| l.heads == heads) {
             return Err(err("usage", format!("request #{} already offers everything on '{}'", r.n, r.source)));
         }
@@ -587,12 +560,12 @@ pub async fn revise(cb: &mut Codebase, n: u64, by: &str) -> Result<Request> {
     .await
 }
 
+/// It is fine as it is: who says so no longer asks for changes.
 pub async fn looks_good(store: &dyn ObjectStore, n: u64, who: &str) -> Result<Request> {
     let who = who.to_string();
     update(store, n, &move |r: &mut Request| {
-        if r.state != "open" {
-            return Err(err("usage", format!("request #{} is {}", r.n, r.state)));
-        }
+        check_open(r)?;
+        r.asks.retain(|a| a.by != who);
         if !r.looks_good.contains(&who) {
             r.looks_good.push(who.clone());
         }
@@ -601,24 +574,63 @@ pub async fn looks_good(store: &dyn ObjectStore, n: u64, who: &str) -> Result<Re
     .await
 }
 
-pub async fn close(store: &dyn ObjectStore, n: u64, who: &str) -> Result<Request> {
-    let who = who.to_string();
+/// Ask for changes: `c` says which. It takes back what the same person said was fine.
+pub async fn ask_changes(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Request> {
+    let (r, _) = need(store, n).await?;
+    check_open(&r)?;
+    if r.author == c.author {
+        return Err(err("usage", format!("request #{n} is your own: change its branch, then shadow request revise {n}")));
+    }
+    let c = comments::add(store, &About::Request(n), Comment { verdict: Some(Verdict::Changes), ..c }).await?;
     update(store, n, &move |r: &mut Request| {
-        if r.state != "open" {
-            return Err(err("usage", format!("request #{} is {}", r.n, r.state)));
-        }
-        r.state = "closed".into();
-        r.closed = Some(Done { by: who.clone(), at: iso_now() });
+        check_open(r)?;
+        r.looks_good.retain(|w| *w != c.author);
+        r.asks.retain(|a| a.by != c.author);
+        r.asks.push(Ask { by: c.author.clone(), at: c.at.clone(), rev: r.revisions.len() });
         Ok(())
     })
     .await
 }
 
-pub async fn reopen(store: &dyn ObjectStore, n: u64) -> Result<Request> {
-    update(store, n, &|r: &mut Request| {
+/// Close a request without merging it: its author takes it back, or nobody needs it any more.
+pub async fn close(store: &dyn ObjectStore, n: u64, who: &str) -> Result<Request> {
+    end(store, n, Done { by: who.into(), at: iso_now(), rejected: false }).await
+}
+
+/// Close a request because it should not merge: `c` says why, when it says anything.
+pub async fn reject(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Request> {
+    let (r, _) = need(store, n).await?;
+    check_open(&r)?;
+    let c = comments::add(store, &About::Request(n), Comment { verdict: Some(Verdict::Rejected), ..c }).await?;
+    end(store, n, Done { by: c.author, at: c.at, rejected: true }).await
+}
+
+async fn end(store: &dyn ObjectStore, n: u64, done: Done) -> Result<Request> {
+    update(store, n, &move |r: &mut Request| {
+        check_open(r)?;
+        r.state = "closed".into();
+        r.closed = Some(done.clone());
+        Ok(())
+    })
+    .await
+}
+
+/// Open a closed request again. What a person rejected, only a person reopens.
+pub async fn reopen(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Request> {
+    let who = c.author.clone();
+    let check = move |r: &Request| {
         if r.state != "closed" {
             return Err(err("usage", format!("request #{} is {}", r.n, r.state)));
         }
+        match rejected_by_person(r).filter(|_| !is_person(&who)) {
+            Some(by) => Err(err("guard", format!("{by} rejected request #{}. Only a person can reopen it", r.n))),
+            None => Ok(()),
+        }
+    };
+    check(&need(store, n).await?.0)?;
+    comments::add(store, &About::Request(n), Comment { verdict: Some(Verdict::Reopened), ..c }).await?;
+    update(store, n, &move |r: &mut Request| {
+        check(r)?;
         r.state = "open".into();
         r.closed = None;
         Ok(())
@@ -626,51 +638,44 @@ pub async fn reopen(store: &dyn ObjectStore, n: u64) -> Result<Request> {
     .await
 }
 
-pub async fn comment(store: &dyn ObjectStore, n: u64, author: &str, responsible: Option<&str>, text: &str, about: Option<(&str, &str)>) -> Result<Comment> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(err("usage", "a comment needs some text"));
-    }
-    check_text(text, "a comment")?;
-    need(store, n).await?;
-    let mut c = Comment {
-        id: String::new(),
-        author: author.into(),
-        responsible: responsible.map(str::to_string),
-        text: text.into(),
-        name: about.map(|a| a.0.to_string()),
-        hash: about.map(|a| a.1.to_string()),
-        at: iso_now(),
-        doc: Value::Null,
-        cut: false,
-    };
-    // Numbered in the order they are written: the next free number.
-    for _ in 0..8 {
-        let have = store.list(&format!("comments/{n}/")).await.map_err(store_err)?.iter().filter(|k| comment_key(k).is_some()).count();
-        c.id = format!("{:06}", have + 1);
-        let body = serde_json::to_string(&c).expect("comment json");
-        if store.put_if_absent(&format!("comments/{n}/{}", c.id), &body).await.map_err(store_err)? {
-            return Ok(c);
-        }
-    }
-    Err(err("contention", format!("too many comments on #{n} at once; try again")))
+fn rejected_by_person(r: &Request) -> Option<&str> {
+    r.closed.as_ref().filter(|d| d.rejected && is_person(&d.by)).map(|d| d.by.as_str())
 }
 
-pub async fn comments(store: &dyn ObjectStore, n: u64) -> Result<Vec<Comment>> {
-    let mut keys: Vec<String> =
-        store.list(&format!("comments/{n}/")).await.map_err(store_err)?.into_iter().filter(|k| comment_key(k).is_some_and(|(m, _)| m == n)).collect();
-    keys.sort();
-    keys.drain(..keys.len().saturating_sub(MAX_COMMENTS));
-    let mut out = vec![];
-    for some in keys.chunks(PARALLEL_READS) {
-        for (k, o) in some.iter().zip(join_all(some.iter().map(|k| store.get(k))).await) {
-            let Some(o) = o.map_err(store_err)? else { continue };
-            let Ok(mut c) = serde_json::from_str::<Comment>(&o.body) else { continue };
-            c.id = comment_key(k).map(|(_, id)| id.to_string()).unwrap_or_default();
-            out.push(c);
-        }
+/// Why an agent can't make this change to a request by writing its record: what people said
+/// about it is theirs, and stands until they take it back.
+pub fn speaks_for_people(old: Option<&Request>, new: &Request) -> Option<String> {
+    let n = new.n;
+    let (asks, marks): (&[Ask], &[String]) = old.map_or((&[], &[]), |r| (&r.asks, &r.looks_good));
+    if let Some(a) = asks.iter().find(|a| is_person(&a.by) && !new.asks.contains(a)) {
+        return Some(format!("{} asked for changes to request #{n}, and only they can say it is fine now", a.by));
     }
-    Ok(out)
+    if let Some(who) =
+        new.asks.iter().filter(|a| !asks.contains(a)).map(|a| &a.by).chain(new.looks_good.iter().filter(|w| !marks.contains(w))).find(|w| is_person(w))
+    {
+        return Some(format!("only {who} can say what {who} thinks of request #{n}"));
+    }
+    let old = old?;
+    if let Some(by) = rejected_by_person(old).filter(|_| new.state != "closed" || new.closed != old.closed) {
+        return Some(format!("{by} rejected request #{n}. Only a person can reopen it"));
+    }
+    if old.closed != new.closed && new.closed.as_ref().is_some_and(|d| is_person(&d.by)) {
+        return Some(format!("only a person can close request #{n} in a person's name"));
+    }
+    (new.state == "merged").then(|| asked(old)).flatten()
+}
+
+/// Why a request that someone asked to change can't merge yet.
+fn asked(r: &Request) -> Option<String> {
+    let a = r.asks.first()?;
+    let next = if a.rev < r.revisions.len() { format!("it was revised since, and {} looks again", a.by) } else { "change it, then revise the request".into() };
+    Some(format!("{} asked for changes: {next}", a.by))
+}
+
+/// Say something about a request, or about one definition or line it changes.
+pub async fn comment(store: &dyn ObjectStore, n: u64, c: Comment) -> Result<Comment> {
+    need(store, n).await?;
+    comments::add(store, &About::Request(n), Comment { verdict: None, ..c }).await
 }
 
 /// Why a merge of what the preview shows wouldn't go through.
@@ -685,11 +690,13 @@ fn blocked(p: &shadow_codebase::Preview) -> Option<String> {
 }
 
 /// Merge what the request's last revision offers into its target. With a trust log, the
-/// target's rule must be met by the approvals stored for the request.
+/// target's rule must be met by the approvals stored for the request. While someone asks for
+/// changes, only a person can merge it.
 pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) -> Result<(Request, Option<EditResult>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
-    if r.state != "open" {
-        return Err(err("usage", format!("request #{n} is {}", r.state)));
+    check_open(&r)?;
+    if let Some(why) = asked(&r).filter(|_| !is_person(who)) {
+        return Err(err("pending", format!("request #{n} can't merge yet: {why}")));
     }
     let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
     let p = cb.preview(&r.target, &heads).await?;
@@ -713,9 +720,7 @@ pub async fn merge(cb: &mut Codebase, trust: Option<&Trust>, n: u64, who: &str) 
     };
     let who = who.to_string();
     let req = update(cb.store.as_ref(), n, &move |r: &mut Request| {
-        if r.state != "open" {
-            return Err(err("usage", format!("request #{} is {}", r.n, r.state)));
-        }
+        check_open(r)?;
         r.state = "merged".into();
         r.merged = Some(Merged {
             by: who.clone(),
@@ -870,7 +875,7 @@ pub async fn comments_of(cb: &mut Codebase, trust: Option<&Trust>, n: u64, ids: 
 /// what changed for someone who read that revision.
 async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
-    let comments = comments(cb.store.as_ref(), n).await?;
+    let comments = comments::read(cb.store.as_ref(), &About::Request(n)).await?;
     let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
     let source_moved = heads_of(cb, &r.source).await?.map(|h| h != offered);
     let earlier = match since {
@@ -881,8 +886,7 @@ async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Optio
         }
         None => None,
     };
-    // Comments are numbered from 1.
-    let more_comments = comments.first().and_then(|c| c.id.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1));
+    let more_comments = comments::before(&comments);
     let mut v = View {
         request: r,
         about: json!([]),
@@ -948,7 +952,5 @@ fn lay_out(v: &mut View, diff: Option<&Comparison>) {
         _ => shadow_lang::mark::is_builtin(n).then_some("builtin"),
     };
     v.about = shadow_docs::render::message(&v.request.description, &kind);
-    for c in &mut v.comments {
-        c.doc = shadow_docs::render::message(&c.text, &kind);
-    }
+    comments::lay_out(&mut v.comments, &kind);
 }

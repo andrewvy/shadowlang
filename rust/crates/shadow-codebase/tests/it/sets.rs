@@ -188,3 +188,19 @@ async fn an_impl_for_a_set_is_for_its_tables() {
     let e = edit(&mut cb, "fn no(): Int / {Db<acct.*>} { Size.size(other) }").await.unwrap_err();
     assert!(e.contains("S0321"), "{e}");
 }
+
+/// Labels are on the fields of the rows, where every table made from the declaration has them.
+#[tokio::test]
+async fn labels_belong_to_the_rows_of_a_set() {
+    let mut cb = codebase(&[]).await;
+    for ty in ["Table<Text, User> @Personal", "Table<Text, User @Personal>", "Table<Text @Secret, User>"] {
+        let e = edit(&mut cb, &format!("type User = {{ email: Text }}\ntables Store {{ users: {ty} }}")).await.unwrap_err();
+        assert!(e.contains("S0344"), "{ty}: {e}");
+    }
+    let base = "type User = { email: Text @Personal }\ntables Store { users: Table<Text, User> }\ntables acct: Store\nfn first<e>(s: Store<{e}>): Text @Personal / {e} { match Table.get(s.users, \"a\") { Some(u) => u.email, None => \"\" } }";
+    edit(&mut cb, base).await.unwrap();
+    let e = edit(&mut cb, "fn shown(): Text / {Db<acct.*>} { first(acct) }").await.unwrap_err();
+    assert!(e.contains("Personal"), "{e}");
+    let e = edit(&mut cb, "fn shown(): Text / {Db<acct.*>} { match Table.get(acct.users, \"a\") { Some(u) => u.email, None => \"\" } }").await.unwrap_err();
+    assert!(e.contains("Personal"), "{e}");
+}

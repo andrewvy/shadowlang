@@ -38,6 +38,7 @@ use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, walk_expr};
+use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -771,11 +772,10 @@ impl Codebase {
     }
 
     /// Load what these definitions call directly, by hash or by a name in `ns` (and the types
-    /// those use), to check them. Where one puts a handler of a built-in effect around anything,
-    /// the checker follows what runs inside (`shadow_lang::later`), so then all code they reach.
-    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef> + Clone>(&mut self, ns: &NsMap, defs: I) -> CbResult<()> {
+    /// those use), to check them.
+    pub(crate) async fn load_callees<'a, I: IntoIterator<Item = &'a TermDef>>(&mut self, ns: &NsMap, defs: I) -> CbResult<()> {
         let mut want: IndexSet<String> = IndexSet::new();
-        for d in defs.clone() {
+        for d in defs {
             walk_expr(&d.body, &mut |e| match &e.k {
                 ExprKind::Ref { h, .. } => {
                     want.insert(h.clone());
@@ -791,16 +791,31 @@ impl Codebase {
                 }
             });
         }
-        self.load_shallow(&want).await?;
-        let called = |e: &shadow_core::ast::Expr| match &e.k {
-            ExprKind::Ref { h, .. } => self.term(h),
-            ExprKind::BRef { name, .. } => self.term(ns.get(name)?),
-            _ => None,
-        };
-        if defs.into_iter().any(|d| shadow_lang::later::has_handlers(d, &called)) {
-            self.preload(want).await?;
+        self.load_shallow(&want).await
+    }
+
+    /// The signatures of what a definition calls are enough to check most. For some of `pending`
+    /// and `also`, the checker follows the code into whatever it calls (`check_goes_on`). Load
+    /// all of what these reach. What they call directly is loaded already.
+    pub(crate) async fn load_reached_by(&mut self, ns: &NsMap, pending: &Pending, tables: &PendingTables, base: &EnvBase, also: &[&TermDef]) -> CbResult<()> {
+        let env = Env::with_base(self, ns, pending, tables, base);
+        let checked = pending.values().filter(|p| !p.test).map(|p| &*p.d).chain(also.iter().copied());
+        let mut due: Vec<&TermDef> = checked.filter(|d| check_goes_on(d, &env)).collect();
+        let (mut seen, mut want): (HashSet<&str>, IndexSet<String>) = Default::default();
+        while let Some(d) = due.pop() {
+            walk_expr(&d.body, &mut |e| match &e.k {
+                ExprKind::Ref { h, .. } => {
+                    want.insert(h.clone());
+                }
+                ExprKind::BRef { name, .. } => match pending.get_key_value(name) {
+                    Some((name, p)) if seen.insert(name) => due.push(&p.d),
+                    Some(_) => {}
+                    None => want.extend(ns.get(name).cloned()),
+                },
+                _ => {}
+            });
         }
-        Ok(())
+        self.preload(want).await
     }
 
     /// A stored definition by full hash or unique prefix (`#3fa2b1c0de` or `sh2_3fa2…`).

@@ -423,12 +423,20 @@ pub enum Label {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct TermLabels {
+    /// What each parameter is labelled in the signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<Option<Label>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ret: Option<Label>,
+    /// The labels written inside the function types of the signature, by where they are: `(1)(0)`
+    /// for the first thing that parameter 1 takes, `(1)()` for what it gives back, and `()(0)` for
+    /// what the function takes that this one gives back. `<0>` steps into a type's argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<BTreeMap<String, Label>>,
+    /// The parameters that flow into the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flows: Option<Vec<u32>>,
+    /// The parameters that it logs or publishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sinks: Option<Vec<u32>>,
     /// The effect parameters whose effects may be performed after a call has ended, by functions

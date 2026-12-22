@@ -3,6 +3,7 @@
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
 use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
+use crate::resolve::{NoLabel, no_label};
 use crate::surface::*;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, Label, Pos, ShadowError, Span};
@@ -1027,7 +1028,9 @@ impl Parser {
                 self.next();
                 let mut args = Vec::new();
                 while !self.is_sym(">") {
-                    args.push(self.type_arg()?);
+                    let t = self.type_arg()?;
+                    no_label(&t, NoLabel::Effect)?;
+                    args.push(t);
                     if !self.is_sym(">") {
                         self.expect_sym(",", Some("between type arguments"))?;
                     }

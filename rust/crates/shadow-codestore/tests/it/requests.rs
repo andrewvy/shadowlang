@@ -6,7 +6,7 @@ use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
-use shadow_deploy::requests::Request;
+use shadow_deploy::requests::{Comment, Request};
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
 use std::path::PathBuf;
@@ -101,6 +101,68 @@ async fn a_request_is_opened_discussed_and_merged_through_the_store() {
     assert_eq!(v["request"]["looksGood"], json!(["agent:a"]));
     let (s, _) = call(&w, &reader, "GET", "/v1/requests/7", None).await;
     assert_eq!(s, 404);
+}
+
+#[tokio::test]
+async fn a_person_asks_for_changes_and_rejects_and_no_agent_takes_it_back() {
+    let w = world().await;
+    let (agent, store) = (w.writer.clone(), w.cb.store.clone());
+    let ada = add_token(&w.dir, "human:ada", &["write".into()], None).unwrap();
+    let post = |token: &str, op: &str, body: Value| {
+        let (token, p) = (token.to_string(), format!("/v1/requests/1/{op}"));
+        let w = &w;
+        async move { call(w, &token, "POST", &p, Some(body)).await }
+    };
+    call(&w, &agent, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    let (_, v) = call(&w, &ada, "GET", "/v1/requests/1?outline=10", None).await;
+    let f = &v["names"][0]["after"];
+
+    // A form sends the line as text; the comment keeps what the line said, before or after.
+    let (s, r) = post(&ada, "ask-changes", json!({ "text": "Eleven, please", "name": "f", "hash": f, "line": "2" })).await;
+    assert_eq!((s, &r["asks"][0]["by"], &r["asks"][0]["rev"]), (200, &json!("human:ada"), &json!(1)), "{r}");
+    let was = &v["names"][0]["before"];
+    assert_eq!(post(&ada, "comment", json!({ "text": "Why not this?", "name": "f", "hash": was, "line": 2 })).await.1["quote"], json!("  1"));
+    let (_, c) = post(&ada, "comment", json!({ "text": "Gone since", "name": "f", "hash": "sh2_old", "line": 2 })).await;
+    assert_eq!((&c["line"], &c["quote"]), (&json!(2), &Value::Null), "{c}");
+    let (_, v) = call(&w, &ada, "GET", "/v1/requests/1?outline=0", None).await;
+    let c = &v["comments"][0];
+    assert_eq!((&c["verdict"], &c["line"], &c["quote"]), (&json!("changes"), &json!(2), &json!("  10")), "{v}");
+    for line in ["one", "9"] {
+        assert!([400, 404].contains(&post(&ada, "comment", json!({ "text": "Here", "name": "f", "hash": f, "line": line })).await.0), "{line}");
+    }
+    assert_eq!(post(&ada, "ask-changes", json!({ "text": "" })).await.0, 400, "it says what should change");
+    // Nor can an agent in Ada's terminal, which says who it is; one with a token of its own is that one.
+    for (token, body) in [(&agent, json!({})), (&agent, json!({ "as": "human:ada" })), (&ada, json!({ "as": "agent:claude" }))] {
+        let (s, e) = post(token, "merge", body).await;
+        assert_eq!((s, e["error"]["message"].as_str().is_some_and(|m| m.contains("human:ada asked for changes"))), (400, true), "{e}");
+    }
+    let by = |c: &Value| (c["author"].clone(), c["responsible"].clone());
+    assert_eq!(by(&post(&ada, "comment", json!({ "text": "Eleven it is", "as": "agent:claude" })).await.1), (json!("agent:claude"), json!("human:ada")));
+    assert_eq!(by(&post(&agent, "comment", json!({ "text": "Hm", "as": "agent:claude" })).await.1).0, json!("agent:a"));
+
+    // The agent can't write around it, nor speak as Ada.
+    let o = store.get("requests/1").await.unwrap().unwrap();
+    let mut quiet: Request = serde_json::from_str(&o.body).unwrap();
+    quiet.asks.clear();
+    let e = store.put_if_match("requests/1", &serde_json::to_string(&quiet).unwrap(), Some(&o.etag)).await.unwrap_err();
+    assert!(e.to_string().contains("only they can say it is fine now"), "{e}");
+    let fake = json!({ "author": "human:ada", "text": "Fine by me", "at": "now" }).to_string();
+    let e = store.put_if_absent("comments/1/000009", &fake).await.unwrap_err();
+    assert!(e.to_string().contains("can't write a comment by human:ada"), "{e}");
+
+    // A rejection closes it, and only a person opens it again.
+    let (s, r) = post(&ada, "reject", json!({ "text": "" })).await;
+    assert_eq!((s, &r["state"], &r["closed"]["rejected"]), (200, &json!("closed"), &json!(true)), "{r}");
+    assert_eq!(post(&agent, "reopen", json!({})).await.0, 403);
+    let o = store.get("requests/1").await.unwrap().unwrap();
+    let mut open: Request = serde_json::from_str(&o.body).unwrap();
+    (open.state, open.closed) = ("open".into(), None);
+    assert!(store.put_if_match("requests/1", &serde_json::to_string(&open).unwrap(), Some(&o.etag)).await.is_err());
+    assert_eq!(post(&ada, "reopen", json!({})).await.0, 200);
+    let (_, r) = post(&ada, "looks-good", json!({})).await;
+    assert_eq!((&r["asks"], &r["looksGood"]), (&Value::Null, &json!(["human:ada"])), "{r}");
+    let (s, m) = post(&agent, "merge", json!({})).await;
+    assert_eq!((s, &m["request"]["state"]), (200, &json!("merged")), "{m}");
 }
 
 #[tokio::test]
@@ -253,6 +315,7 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
     assert!(l["requests"][0]["title"] == "Make f ten" && l["requests"][0].get("description").is_none(), "{l}");
     let offered = v["request"]["revisions"].as_array().unwrap();
     assert_eq!((offered.len(), &l["requests"][0]["revisions"]), (2, &json!([offered[1]])), "the last one");
+    assert_eq!(l["requests"][0]["revision"], json!(2));
     call(&w, &writer, "POST", "/v1/requests/1/merge", None).await;
     let (_, l) = get("/v1/requests?state=merged").await;
     assert!(l["requests"][0]["merged"]["result"].is_string() && l["requests"][0]["merged"].get("changes").is_none(), "{l}");
@@ -289,7 +352,7 @@ async fn raw_writes_to_requests_follow_the_same_rules() {
     let mut bad = stored.clone();
     bad.n = 2;
     bad.state = "closed".into();
-    bad.closed = Some(shadow_deploy::requests::Done { by: "agent:a".into(), at: "now".into() });
+    bad.closed = Some(shadow_deploy::requests::Done { by: "agent:a".into(), at: "now".into(), rejected: false });
     assert!(store.put_if_match("requests/2", &put(&bad), None).await.is_err());
     // The counter only goes up.
     let seq = store.get("requests/seq").await.unwrap().unwrap();
@@ -304,7 +367,7 @@ async fn raw_writes_to_requests_follow_the_same_rules() {
     assert!(store.put_if_match("requests/1", &put(&back), Some(&o.etag)).await.is_err());
 
     // A comment is written once.
-    let c = shadow_deploy::requests::comment(store.as_ref(), 1, "agent:a", None, "Nice", None).await.unwrap();
+    let c = shadow_deploy::requests::comment(store.as_ref(), 1, Comment::by("agent:a", None, "Nice")).await.unwrap();
     let k = format!("comments/1/{}", c.id);
     let o = store.get(&k).await.unwrap().unwrap();
     assert!(store.put_if_match(&k, &json!({ "author": "agent:a", "text": "Changed", "at": "now" }).to_string(), Some(&o.etag)).await.is_err());
