@@ -12,6 +12,7 @@ providers (`Net` for one host each).
 | [`shadowlang/highlight`](highlight/highlight.shd) | css | Shadowlang source split into pieces (keywords, text, comments, type names, labels, numbers) and shown marked: `highlight.source(text)` |
 | [`shadowlang/markdown`](markdown/markdown.shd) | css | Markdown to safe `Html` for text from strangers: `markdown.render(text)`. No raw HTML, links through Html's URL check, images shown as links |
 | [`shadowlang/assets`](assets/assets.shd) | | Images and stylesheets as recipes the runtime makes once and serves for good: `assets.cover(photo, 400, 300)`, `assets.contain(..)`, responsive `assets.picture(..)` and `assets.srcset(..)`, `assets.stylesheet([site, more])`, `assets.preloadFont(..)`, and `assets.warm` to make an upload's sizes when it is saved. The one library that performs an effect (`Derive`), so an app adds it with `shadow lib add shadowlang/assets --allow Derive` |
+| [`shadowlang/parts`](parts/parts.shd) | | Between a plain page and a live view: a form, link or search with `live="parts"` changes the pieces of the page that its answer names, `parts.answer(req, "/todos", [parts.append("rows", row), parts.inside("count", n)])`, and works as a plain page without the script |
 | [`shadowlang/format`](format/format.shd) | | Values as people read them: `format.ago`, `format.count(3, "file", "files")`, `format.money`, `format.bytes`, dates with the month as a word |
 | [`shadowlang/tzdata`](tzdata/tzdata.shd) | | The IANA time zones as `std.Zone` values: `tzdata.zone("Europe/Oslo")`, and `tzdata.names()` for a menu. Written by [`generate.py`](tzdata/generate.py) from an IANA release |
 | [`shadowlang/email`](email/email.shd) | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
@@ -25,7 +26,8 @@ Two more are about databases:
 | [`shadowlang/postgres`](../rust/crates/shadow-libs/libs/postgres/postgres.shd) | The Postgres wire protocol over `Net`: TLS upgrade (done by the runtime), SCRAM-SHA-256 sign-in, statements with bound parameters. `shadow serve --db postgres://...` runs it in a sandbox of its own, with its own fuel and only the database's origin. Apps don't call it |
 
 [`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's
-page from them; [`example/mail.shd`](example/mail.shd) sends mail.
+page from them; [`example/mail.shd`](example/mail.shd) sends mail,
+and [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them
 

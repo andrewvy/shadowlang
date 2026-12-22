@@ -1541,12 +1541,26 @@ A function that shows whatever has a look says so with a bound, as in `fn box<t:
 | `live-refresh="entries count"` | On a form (or on one of its submit buttons): after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied. |
 | `live-show="new-token"` | On a form: after a 2xx answer, shows the element with this id (give it `hidden`) instead of loading the page again. Each element in it with `live-value="token"` holds the answer's `token`, as text. For what is shown once and belongs in no address, such as a new key. Works together with `live-refresh`. |
 | `<form live live-auto action="/done">` | Sends the form whenever one of its fields changes, such as a checkbox. If the server refuses, the field goes back to what it was and the form says why. |
+| `<form live="parts" action="/todos" method="post">` | Sends the form as the browser would, plus the header `x-live: 1`, and changes the parts of the page that the answer names. See below. |
+| `<a live="parts" href="/todos?page=2">` | The same for a link, or for a form with `method="get"`. The address changes with it, so reload and Back work; `live-address="off"` leaves it. With `live-auto`, a `get` form asks while someone types. |
 | `<button type="button" live-copy="command">` | Copies the text of the element with this id, or, with `live-copy=""`, of the element before the button. For two seconds the button has `live-copied`, for the stylesheet to show it. |
 | `<form action="/find" live-into="found">` | Asks for the form's `action` with its fields (`/find?q=ada`) while someone types in it, and shows the newest answer in the element with this id. The server sees the header `x-live: 1` and answers with that part alone. The arrow keys go from the field to the links in the answer, Escape leaves. Sent with Enter, or without the script, it opens `/find?q=ada` as a page. |
 | `<input type="search" live-key="/">` | Pressing that key goes to the field while nothing is being typed. On a link or a button, it presses it. |
 | `<nav live-prefetch>` | Links to paths on this site inside it (or a link with the attribute itself) are fetched while the pointer rests on one, so the next page is usually there by the click. Put it on a part whose links only show pages: a `GET` that changes something would run on hover. `live-prefetch="off"` opts a link or a part back out. Browsers without speculation rules (Firefox today) load the page on click as before. |
 
 So a form can call the same JSON API your tests and scripts use, and a list can follow `Events.publish` without any code of your own in the browser.
+
+**Changing parts of a page.** For pages that should react without being loaded again, but need no state of their own on the server, use `live="parts"`. The answer to such a form or link is HTML that says where each piece goes: `<template live-to="count" live-how="inside">3 left</template>`. `live-how` is `inside` (all that the element with that id holds), `swap` (the element itself), `append`, `prepend` or `remove`, and one answer may hold any number of them. Elements that are still there stay the same ones, so focus, scrolling and typed text survive. An answer without such pieces is a page, and the browser goes there. The library [`shadowlang/parts`](../libs/parts/README.md) writes these answers and gives browsers without the script a plain page:
+
+```shadow
+fn todos.remove(req: Request): Response / {Db} {
+  let id = Option.withDefault(Request.param(req, "id"), "");
+  Table.delete(todos, id);
+  parts.answer(req, "/todos", [parts.remove("todo-" ++ id), todos.count()])
+}
+```
+
+[`libs/example/todos.shd`](../libs/example/todos.shd) is a whole page made this way. Use a live view (next) when the page keeps state between clicks that belongs in no table and no address.
 
 ### Live views: pages that keep state
 
