@@ -65,7 +65,8 @@ pub(crate) async fn start(st: &Arc<State>, t: Tells, scheme: &'static str) {
         let st = st.upgrade()?;
         let at = at.clone().or_else(|| st.listens.get().and_then(|on| seen_from(there, on, here, scheme)));
         let (ns, seq) = st.current().map(|h| (h.rec.ns.clone(), h.rec.seq)).unzip();
-        let says = json!({ "host": t.host, "ns": ns.flatten(), "seq": seq, "at": at, "shared": t.shared, "stays": st.stays() }).to_string();
+        let newest = st.newest();
+        let says = json!({ "host": t.host, "ns": ns.flatten(), "seq": seq, "at": at, "shared": t.shared, "newest": newest, "stays": st.stays() }).to_string();
         says.is_ascii().then_some(says)
     });
 }

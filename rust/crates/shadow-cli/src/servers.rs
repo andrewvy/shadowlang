@@ -20,6 +20,8 @@ struct Server {
     /// Whether others can use the database that its rows are in. None: its `shadow` is from
     /// before servers told anything but their name.
     shared: Option<bool>,
+    /// The newest record that it has read: what `stays` says is about that one.
+    newest: Option<i64>,
     stays: Option<String>,
 }
 
@@ -40,9 +42,9 @@ impl Server {
         self.seq.is_some_and(|seq| seq >= r.seq)
     }
 
-    /// Why it goes on without this record. None: it doesn't, or not for long.
+    /// Why it goes on without this record. None: it doesn't, or not for long, or it hasn't read it yet.
     fn stays(&self, r: &EnvRecord) -> Option<String> {
-        let why = match self.stays.as_deref()? {
+        let why = match self.stays.as_deref().filter(|_| self.newest.is_none_or(|n| n >= r.seq))? {
             "update" => "its shadow is too old for it".into(),
             "tables" => "its tables couldn't be changed, its log says why".into(),
             _ => format!("it can't open the secrets of {}, its log says why", r.env),
@@ -108,7 +110,7 @@ async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> Vec<String> {
         }
         all.retain(|s| s.shared.is_some());
         let (on, off): (Vec<_>, Vec<_>) = all.iter().partition(|s| s.is_on(r));
-        let (stuck, late): (Vec<_>, Vec<_>) = off.into_iter().partition(|s| s.stays.is_some());
+        let (stuck, late): (Vec<_>, Vec<_>) = off.into_iter().partition(|s| s.stays(r).is_some());
         if late.is_empty() || t0.elapsed() > SWITCHING {
             let mut lines: Vec<String> = said(&on, says.0, says.1).into_iter().collect();
             lines.extend(stuck.iter().filter_map(|s| s.stays(r)));

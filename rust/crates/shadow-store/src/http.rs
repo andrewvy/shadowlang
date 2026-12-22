@@ -35,8 +35,9 @@ pub struct HttpStore {
 type Says = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// The header a server says what it serves in, whenever it reads its environment's record: JSON
-/// with the `host` it runs on, the version (`ns`), `at` which address, whether its rows are
-/// `shared` with other servers, and why it `stays` on that version when there is a newer one.
+/// with the `host` it runs on, the version (`ns`) and the number (`seq`) of the record that has it,
+/// `at` which address, whether its rows are `shared` with other servers, the `newest` record it has
+/// read, and why it `stays` without that one.
 pub const SERVING: &str = "x-shadow-serving";
 
 /// Percent-encode like JavaScript's encodeURIComponent.

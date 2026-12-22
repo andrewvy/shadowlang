@@ -210,8 +210,8 @@ pub(crate) struct State {
     explain: bool,
     /// The secrets fingerprint that last failed to open, so the reason is logged once.
     secrets_failed: Mutex<Option<String>>,
-    /// The etag of the record as last read, which this server may not serve (yet).
-    newest: Mutex<Option<String>>,
+    /// The record as last read, which this server may not serve (yet): its etag and its number.
+    newest: Mutex<Option<(String, Option<i64>)>>,
     /// The address it listens on, once it does.
     pub(crate) listens: OnceLock<SocketAddr>,
 }
@@ -295,7 +295,7 @@ impl State {
     /// Why this server stays on what it serves though its environment has a newer record: it needs
     /// an `update`, or it couldn't change its `tables` or open the `secrets`.
     pub(crate) fn stays(&self) -> Option<&'static str> {
-        let newest = self.newest.lock().unwrap().clone()?;
+        let (newest, _) = self.newest.lock().unwrap().clone()?;
         if self.current().is_some_and(|h| h.etag == newest) {
             None
         } else if self.too_old.lock().unwrap().as_ref() == Some(&newest) {
@@ -304,6 +304,23 @@ impl State {
             Some("tables")
         } else {
             self.secrets_failed.lock().unwrap().as_ref().map(|_| "secrets")
+        }
+    }
+
+    /// The number of the newest record that it has read.
+    pub(crate) fn newest(&self) -> Option<i64> {
+        self.newest.lock().unwrap().as_ref()?.1
+    }
+
+    /// This is the newest record. Only its number is read here: the rest may ask for a newer server.
+    fn note_newest(&self, etag: &str, record: &str) {
+        #[derive(serde::Deserialize)]
+        struct Numbered {
+            seq: i64,
+        }
+        let mut newest = self.newest.lock().unwrap();
+        if newest.as_ref().is_none_or(|(had, _)| had != etag) {
+            *newest = Some((etag.into(), serde_json::from_str(record).ok().map(|r: Numbered| r.seq)));
         }
     }
 
@@ -378,7 +395,7 @@ impl State {
     async fn read_inner(&self) -> Read {
         let key = format!("refs/env/{}", self.env);
         let Some(o) = self.store.get(&key).await.map_err(|e| e.to_string())? else { return Ok(None) };
-        *self.newest.lock().unwrap() = Some(o.etag.clone());
+        self.note_newest(&o.etag, &o.body);
         let cur = self.current();
         if cur.as_ref().is_some_and(|h| h.etag == o.etag) || self.too_old.lock().unwrap().as_ref() == Some(&o.etag) {
             return Ok(cur);

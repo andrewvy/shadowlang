@@ -63,10 +63,11 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, tells: Some(tells), ..Default::default() };
     let srv = serve(Codebase::new(its), its_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
     let at = format!("http://localhost:{}", srv.addr.port());
-    let on = |(ns, seq): &(String, i64), stays: Value| json!([{ "name": "web1", "by": "runtime:web1", "host": "vm", "ns": ns, "seq": seq, "at": at, "shared": false, "stays": stays }]);
-    says(on(&one, Value::Null)).await;
+    // What it serves, the newest record that it has read, and why it goes on without that one.
+    let on = |(ns, seq): &(String, i64), newest: i64, stays: Value| json!([{ "name": "web1", "by": "runtime:web1", "host": "vm", "ns": ns, "seq": seq, "at": at, "shared": false, "newest": newest, "stays": stays }]);
+    says(on(&one, one.1, Value::Null)).await;
     let two = promote(&mut envs, "two").await;
-    says(on(&two, Value::Null)).await;
+    says(on(&two, two.1, Value::Null)).await;
 
     // Prod gets a secret, sealed to a key that this server doesn't have.
     let (_, public) = secrets::generate();
@@ -77,14 +78,14 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     let sealed = json!({ "apiKey": { "hash": digest, "for": ["https://api.example.com"], "by": "human:morgan", "at": 1 } });
     // Naming the key changed nothing that it needs one for.
     let two = (two.0, two.1 + 1);
-    says(on(&two, Value::Null)).await;
+    says(on(&two, two.1, Value::Null)).await;
     envs.set_config("prod", set("secrets", sealed), "human:morgan", None).await.unwrap();
-    says(on(&two, json!("secrets"))).await;
+    says(on(&two, two.1 + 1, json!("secrets"))).await;
     let three = promote(&mut envs, "three").await;
-    says(on(&two, json!("secrets"))).await;
+    says(on(&two, three.1, json!("secrets"))).await;
     // The environment's own view has the same.
     let (_, view) = api(&svc.url, &admin, "GET", "/v1/deploy/envs?env=prod", None).await;
-    assert_eq!((&view["envs"][0]["ns"], &view["envs"][0]["servers"]), (&json!(three.0), &on(&two, json!("secrets"))));
+    assert_eq!((&view["envs"][0]["ns"], &view["envs"][0]["servers"]), (&json!(three.0), &on(&two, three.1, json!("secrets"))));
 
     // Only those who may see the environment are told.
     let dev = add_token(&dir, "agent:claude", &["read".into()], Some(vec!["dev".into()])).unwrap();

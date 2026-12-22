@@ -85,7 +85,7 @@ fn read(by: &str, name: &str, said: &str, from: Option<&CameFrom>) -> Option<(Ke
     let at = at.map(|u| u.as_str().trim_end_matches('/').to_string());
     let stays = v["stays"].as_str().filter(|s| ["update", "tables", "secrets"].contains(s));
     let (ns, seq) = (word("ns", b"_"), v["seq"].as_u64());
-    let shown = json!({ "name": name, "by": by, "host": host, "ns": ns, "seq": seq, "at": at, "shared": v["shared"] == true, "stays": stays });
+    let shown = json!({ "name": name, "by": by, "host": host, "ns": ns, "seq": seq, "at": at, "shared": v["shared"] == true, "newest": v["newest"].as_u64(), "stays": stays });
     Some((Key { by: by.into(), host: host.into(), at }, shown))
 }
 
@@ -100,13 +100,13 @@ mod tests {
         // One from before servers said anything only has its token's name.
         all.note("prod", web1, None, None);
         assert_eq!(all.of("prod"), [json!({ "name": "web1", "by": web1 })]);
-        let says = |at: Value| json!({ "host": "vm", "ns": "sh2_ab", "seq": 7, "at": at, "shared": true }).to_string();
+        let says = |at: Value| json!({ "host": "vm", "ns": "sh2_ab", "seq": 7, "at": at, "shared": true, "newest": 8 }).to_string();
         let say = |at: Value| all.note("prod", web1, Some(&says(at)), None);
         say(json!(null));
         say(json!("http://203.0.113.7:8080/"));
         all.note("prod", web1, None, None);
         let at = "http://203.0.113.7:8080";
-        let one = json!({ "name": "web1", "by": web1, "host": "vm", "ns": "sh2_ab", "seq": 7, "at": at, "shared": true, "stays": null });
+        let one = json!({ "name": "web1", "by": web1, "host": "vm", "ns": "sh2_ab", "seq": 7, "at": at, "shared": true, "newest": 8, "stays": null });
         assert_eq!(all.of("prod"), [one]);
         assert!(all.of("dev").is_empty());
         // It starts again, and has no address until it listens.
@@ -122,8 +122,8 @@ mod tests {
         // A person who looks at an environment isn't a server of it, and neither a script for an
         // address nor a made-up reason gets to a page.
         all.note("dev", "human:morgan", None, None);
-        all.note("dev", "agent:x", Some(r#"{"host": "a", "ns": "<b>", "seq": "<b>", "at": "javascript:alert(1)", "stays": "because"}"#), None);
-        let x = json!({ "name": "x", "by": "agent:x", "host": "a", "ns": null, "seq": null, "at": null, "shared": false, "stays": null });
+        all.note("dev", "agent:x", Some(r#"{"host": "a", "ns": "<b>", "seq": "<b>", "at": "javascript:alert(1)", "newest": -1, "stays": "because"}"#), None);
+        let x = json!({ "name": "x", "by": "agent:x", "host": "a", "ns": null, "seq": null, "at": null, "shared": false, "newest": null, "stays": null });
         assert_eq!(all.of("dev"), [x]);
         for no in ["", "web1", r#"{"host": "<b>"}"#, r#"{"ns": "sh2_ab"}"#, &format!(r#"{{"host": "a", "x": "{}"}}"#, "x".repeat(LONGEST))] {
             all.note("live", web1, Some(no), None);

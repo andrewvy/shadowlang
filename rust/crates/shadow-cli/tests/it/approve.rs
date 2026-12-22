@@ -704,7 +704,7 @@ async fn a_promote_says_which_servers_are_on_it() {
     let _web2 = w.server("runtime:web2", move |r| {
         let back = r["rolledBack"].as_array().is_some_and(|b| !b.is_empty());
         let (on, why) = (if back { r } else { &had }, if r["ns"] == had["ns"] { "secrets" } else { "tables" });
-        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "stays": (r["seq"] != on["seq"]).then_some(why) })
+        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "newest": r["seq"], "stays": (r["seq"] != on["seq"]).then_some(why) })
     });
     let without = "web2 goes on without the last change to prod: it can't open the secrets of prod, its log says why";
     assert_eq!(last(&w.ok(&["env", "set", "prod", "--grant", "Clock"])), format!("  web1 has it\n  {without}\n"));
