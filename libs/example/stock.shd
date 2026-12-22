@@ -1,0 +1,136 @@
+// The stock of a shop with two branches: pages to list, search, add, change and remove what
+// each branch has, over one table. The records library draws them.
+
+type stock.Item = { name: Text, branch: Text, count: Int, price: std.Dec, checked: Option<std.Date> }
+table stock.items: Table<Text, stock.Item>
+
+/// Every change, and which branch made it.
+type stock.Entry = { branch: Text, item: Text, what: Text }
+table stock.log: Table<Text, stock.Entry>
+
+fn stock.page(title: Text, body: Html): Html { ui.page(title, ui.topBar(ui.bar("Stock")), ui.noHead(), <div class={ui.styles.stack()}><h1>{title}</h1>{body}</div>) }
+
+fn stock.form(x: stock.Item): form.Form<stock.Item> {
+  form.over(x)
+    |> form.field(.name, "Name", [form.longest(80)])
+    |> form.field(.count, "In stock", [form.atLeast(0)])
+    |> form.field(.price, "Price", [form.atLeast(std.Dec.of(0, 0))])
+    |> form.field(.checked, "Last counted", [])
+}
+
+/// The pages of one branch. An app would take the branch from who is signed in; here the
+/// browser says it, to keep the example short.
+fn stock.of(branch: Text): records.Pages<{Db<stock.items>, Db<stock.log>, Random}> {
+  records.over(stock.items, "/items", "Stock", stock.page)
+    |> records.only(db.eq(.branch, branch))
+    |> records.column(.name, "Name")
+    |> records.column(.count, "In stock") |> records.drawn(fn(x) => if x.count == 0 { ui.badge(Attention, "none") } else { <>{x.count}</> })
+    |> records.column(.price, "Price")
+    |> records.column(.checked, "Last counted")
+    |> records.computed("Worth", fn(x: stock.Item) => <>{std.Dec.toText(std.Dec.mul(x.price, std.Dec.fromInt(x.count)))}</>)
+    |> records.search(.name)
+    |> records.orderBy(db.asc(.name))
+    |> records.perPage(8)
+    |> records.edits(stock.form)
+    |> records.adds("Add an item", stock.form, stock.Item { name: "", branch, count: 0, price: std.Dec.of(0, 0), checked: None }, fn(_x: stock.Item) => Bytes.hex(Random.bytes(6)))
+    |> records.removes()
+    |> records.tell(fn(c) => Table.put(stock.log, Bytes.hex(Random.bytes(6)), stock.Entry { branch, item: c.key, what: match c.before { None => "added", Some(_) => if c.after == None { "removed" } else { "changed" } } }))
+    |> records.pages
+}
+
+fn stock.mine(req: Request): Result<records.Pages<{Db<stock.items>, Db<stock.log>, Random}>, HttpError> {
+  Ok(stock.of(Option.withDefault(Request.cookie(req, "branch"), "north")))
+}
+
+fn stock.home(): Response { Response.redirect("/items") }
+
+fn stock.router(): Router {
+  Router.routes([Route.get("/", stock.home), Route.with(stock.mine, Router.routes([Router.nest("/items", records.routes())]))])
+}
+
+// ---------- tests ----------
+
+fn stock.has(branch: Text, name: Text, count: Int): stock.Item { stock.Item { name, branch, count, price: std.Dec.of(150, 2), checked: None } }
+
+fn stock.fill(): Unit / {Db<stock.items>} {
+  Table.put(stock.items, "a", stock.has("north", "Apples", 5));
+  Table.put(stock.items, "b", stock.has("north", "Bread", 0));
+  Table.put(stock.items, "c", stock.has("north", "Cheese", 9));
+  Table.put(stock.items, "d", stock.has("north", "Dates", 2));
+  List.map(["Figs", "Grapes", "Honey", "Jam", "Milk"], fn(n) => Table.put(stock.items, n, stock.has("north", n, 4)));
+  Table.put(stock.items, "e", stock.has("south", "Eggs", 30))
+}
+
+fn stock.ask(method: Text, path: Text, body: Text): Response / {Test} {
+  Router.handle(stock.router(), Request.new(method, path, body) |> Request.withHeader("content-type", "application/x-www-form-urlencoded"))
+}
+
+// What someone's browser would send back from the row's own page.
+fn stock.was(key: Text): Text / {Test} {
+  let page = Response.body(stock.ask("GET", "/items/edit/${key}", ""));
+  Option.withDefault(List.get(Text.split(Option.withDefault(List.get(Text.split(page, "name=\"was\" value=\""), 1), ""), "\""), 0), "")
+}
+
+test stock.aPageOfTheBranchsOwn {
+  stock.fill();
+  let first = Response.body(stock.ask("GET", "/items", ""));
+  let second = Response.body(stock.ask("GET", "/items?page=2", ""));
+  Text.contains(first, "Apples") && Text.contains(first, "9 in all") && !Text.contains(first, "Milk") && Text.contains(second, "Milk") && !Text.contains(second, "Eggs")
+}
+
+test stock.sortsAndSearches {
+  stock.fill();
+  let most = Response.body(stock.ask("GET", "/items?sort=-count", ""));
+  let found = Response.body(stock.ask("GET", "/items?q=re", ""));
+  Text.contains(most, "Cheese") && !Text.contains(most, "Bread") && Text.contains(found, "Bread") && Text.contains(found, "1 found")
+}
+
+test stock.addsChangesAndRemoves {
+  let added = stock.ask("POST", "/items/new", "name=Figs&count=3&price=2.50&branch=south");
+  let key = Option.withDefault(List.get(Table.keys(stock.items), 0), "");
+  let changed = stock.ask("POST", "/items/edit/${key}", "name=Figs&count=4&price=2.50&was=${stock.was(key)}");
+  let now = Table.get(stock.items, key);
+  let removed = stock.ask("POST", "/items/remove/${key}", "");
+  List.map([added, changed, removed], Response.status) == [303, 303, 303]
+    && Option.map(now, fn(x) => "${x.branch} ${x.count}") == Some("north 4") && Table.count(stock.items) == 0
+    && List.sort(List.map(Table.rows(stock.log), fn(x) => x.what)) == ["added", "changed", "removed"]
+}
+
+test stock.wrongAnswersComeBack {
+  let r = stock.ask("POST", "/items/new", "name=&count=-1&price=x");
+  Response.status(r) == 422 && Text.contains(Response.body(r), "Give 0 or more") && Table.count(stock.items) == 0
+}
+
+test stock.anotherBranchsItemIsNotThere {
+  stock.fill();
+  List.map([stock.ask("GET", "/items/edit/e", ""), stock.ask("POST", "/items/edit/e", "name=X&count=1&price=1"), stock.ask("POST", "/items/remove/e", "")], Response.status) == [404, 404, 404]
+    && Table.get(stock.items, "e") == Some(stock.has("south", "Eggs", 30))
+}
+
+test stock.twoAtOnce {
+  stock.fill();
+  let mine = stock.was("a");
+  let theirs = stock.ask("POST", "/items/edit/a", "name=Apples&count=6&price=1.50&was=${mine}");
+  let late = stock.ask("POST", "/items/edit/a", "name=Pears&count=5&price=1.50&was=${mine}");
+  Response.status(theirs) == 303 && Response.status(late) == 409 && Text.contains(Response.body(late), "value=\"Pears\"") && Option.map(Table.get(stock.items, "a"), fn(x) => x.count) == Some(6)
+}
+
+test stock.aMistakeDoesNotHideAChange {
+  stock.fill();
+  let mine = stock.was("a");
+  Table.put(stock.items, "a", stock.has("north", "Apples", 6));
+  let wrong = stock.ask("POST", "/items/edit/a", "name=Apples&count=x&price=1.50&was=${mine}");
+  Response.status(wrong) == 422 && Text.contains(Response.body(wrong), "name=\"was\" value=\"${mine}\"")
+}
+
+fn stock.look(_req: Request): Result<records.Pages<{Db<stock.items>}>, HttpError> {
+  Ok(records.over(stock.items, "/items", "Stock", stock.page) |> records.column(.name, "Name") |> records.pages)
+}
+
+test stock.onlyWhatIsOffered {
+  stock.fill();
+  let look = Router.routes([Route.with(stock.look, Router.routes([Router.nest("/items", records.routes())]))]);
+  let ask = fn(method: Text, path: Text) => Response.status(Router.handle(look, Request.new(method, path, "")));
+  ask("GET", "/items") == 200 && ask("GET", "/items/new") == 404 && ask("POST", "/items/new") == 404 && ask("GET", "/items/edit/a") == 404 && ask("POST", "/items/edit/a") == 404
+    && ask("POST", "/items/remove/a") == 404 && Table.get(stock.items, "a") != None
+}
