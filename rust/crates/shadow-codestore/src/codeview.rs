@@ -5,6 +5,10 @@
 //! functions such as `List.map`, types such as `Result`): the same for every project and
 //! branch, so they read no namespace.
 //!
+//! With `marked=1` a definition comes as `code`, its lines in pieces that say what is a keyword, a
+//! text or a name with a page, for a page to colour and link. One too long for that has its
+//! `source` all the same.
+//!
 //! Every answer is JSON. `at` picks the code: a branch (`main`, the default), `env:<name>` (what
 //! that environment serves) or a namespace hash (`sh1_..`). Nothing here writes.
 //!
@@ -26,9 +30,11 @@ use shadow_codebase::docs::README;
 use shadow_codebase::{DocMap, NsMap, libs_of};
 use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
+use shadow_deploy::compare::json_size;
 use shadow_deploy::env::Environments;
 use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
+use shadow_lang::mark::{Mark, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_tools::docview;
 use shadow_tools::nav::{Navigator, Query, parse_query};
@@ -55,6 +61,8 @@ const MAX_ROUTES: usize = 500;
 const MAX_TESTS: usize = 200;
 /// Callers and dependencies listed by `def`.
 const MAX_REFS: usize = 2_000;
+/// The most `def`'s marked code may take, in bytes of JSON.
+const MAX_MARKED: usize = 400_000;
 /// Versions `history` returns at most (default 50).
 const MAX_HISTORY: usize = 200;
 /// Search hits.
@@ -292,6 +300,9 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
         }
         "def" => {
             let mut v = def(envs, tok, &ns, &need_name()?).await?;
+            if truthy(q.get("marked")) {
+                mark_code(&ns, &mut v);
+            }
             if let Some(n) = v["name"].as_str().map(str::to_string) {
                 if let Ok(d) = docview::doc_view(envs, &ns, &map, &n).await {
                     add_docs(&mut v, &d);
@@ -675,6 +686,18 @@ async fn def(envs: &mut Environments, tok: &TokenRecord, ns: &NsMap, asked: &str
         "name": name, "hash": hash, "kind": row.kind, "sig": row.sig, "source": source, "effects": effects, "effectRefs": effect_refs,
         "deps": deps, "callers": callers, "tests": tests, "routes": routes, "envs": env_rows,
     }))
+}
+
+/// A definition's source as marked lines: `code` in place of `source`, unless it is too long.
+fn mark_code(ns: &NsMap, v: &mut Value) {
+    let known = |x: &str| if ns.contains_key(x) { Some(Mark::Name) } else { is_builtin(x).then_some(Mark::Builtin) };
+    let lines = marked(v["source"].as_str().unwrap_or_default(), &known);
+    if json_size(&lines) <= MAX_MARKED
+        && let Value::Object(m) = v
+    {
+        m.remove("source");
+        m.insert("code".into(), json!(lines));
+    }
 }
 
 /// A definition's effects, each with the page it links to: a built-in effect's (`builtin`), or

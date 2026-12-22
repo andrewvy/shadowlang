@@ -88,7 +88,15 @@ async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
     let cb = &envs.cb;
     assert_eq!(Navigator::find_by_name(cb, &ns, "notes.add", 50)[0].name, "notes.add");
     assert_eq!(Navigator::find_by_name(cb, &ns, "checkout", 50)[0].name, "shop.checkout");
-    assert!(Navigator::find_by_name(cb, &ns, "ntsadd", 50).iter().any(|h| h.name == "notes.add"), "fuzzy subsequence");
+    let found = |q: &str| Navigator::find_by_name(cb, &ns, q, 50).into_iter().map(|h| h.name).collect::<Vec<_>>();
+    for by_words in ["noad", "na", "no.a"] {
+        assert!(found(by_words).contains(&"notes.add".to_string()), "the beginnings of its words: {by_words}");
+    }
+    assert_eq!(found("agu"), ["api.getUser"]);
+    // The letters in order, as `greet` has those of `get`, only when nothing matches better.
+    assert!(found("ntsadd").contains(&"notes.add".to_string()));
+    let get = found("get");
+    assert!(get.contains(&"notes.get".to_string()) && get.contains(&"api.getUser".to_string()) && !get.contains(&"greet".to_string()), "{get:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
