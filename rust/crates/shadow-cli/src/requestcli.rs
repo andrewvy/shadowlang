@@ -3,6 +3,7 @@
 //! and `reopen`: what someone says about a merge request, a promotion or a trust change.
 
 use crate::format::pad;
+use crate::hublink::count;
 use crate::workspace::{R, Workspace, err};
 use crate::{Args, out, to_v};
 use shadow_core::short_hash;
@@ -161,7 +162,7 @@ pub(crate) async fn show(ws: &mut Workspace, a: &Args, n: u64, asked: &[String],
     if !v.request.description.is_empty() {
         t.push(format!("\n{}", v.request.description));
     }
-    t.push(format!("\n{} change(s):", v.changes.len()));
+    t.push(format!("\n{}:", count(v.changes.len(), "change")));
     t.extend(v.changes.iter().map(|c| format!("  {}  {}  {}", short_hash(&c.id), c.author, c.intent)));
     t.extend(names(&o, n));
     t.extend(standing(&v));
@@ -199,7 +200,8 @@ fn names(o: &Outline, n: u64) -> Vec<String> {
     }
     match o.follows.len() {
         0 => {}
-        k @ 1..=5 => t.push(format!("\n{k} only follow(s) what changed: {}", o.follows.join(", "))),
+        1 => t.push(format!("\n1 only follows what changed: {}", o.follows[0])),
+        k @ 2..=5 => t.push(format!("\n{k} only follow what changed: {}", o.follows.join(", "))),
         k => t.push(format!("\n{k} only follow what changed: {}, ..", o.follows[..5].join(", "))),
     }
     if !whole && let Some(e) = o.names.first() {
@@ -273,16 +275,18 @@ fn standing(v: &View) -> Vec<String> {
         t.push(format!("\nlooks good to {}", v.request.looks_good.join(", ")));
     }
     if let Some(c) = &v.checks {
-        t.push(format!(
-            "\nchecks on {} plus this request: {} definitions, {} that no longer check; tests {} of {} pass ({} ran, {} from the cache)",
-            short_hash(&c.against),
-            c.definitions,
-            c.errors,
-            c.passed,
-            c.tests,
-            c.ran,
-            c.tests - c.ran
-        ));
+        let code = match c.errors {
+            0 => "everything checks".to_string(),
+            1 => "1 definition no longer checks".to_string(),
+            n => format!("{n} definitions no longer check"),
+        };
+        let tests = match c.tests {
+            0 => "no tests".to_string(),
+            1 if c.passed == 1 => "its test passes".to_string(),
+            n if c.passed == n => format!("all {n} tests pass"),
+            n => format!("{} of {} pass", c.passed, count(n, "test")),
+        };
+        t.push(format!("\nmerged into {} as it is now ({}): {code}, {tests}", v.request.target, short_hash(&c.against)));
         for f in &c.failing {
             t.push(format!("  fails{}: {}{}", if f.new { " (new)" } else { "" }, f.name, f.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default()));
         }

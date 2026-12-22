@@ -13,7 +13,7 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_docs::{Block, Resolved};
-use shadow_lang::core::{builtin_typedef, effect_info, is_eff_param, tables, written_builtin, written_builtins};
+use shadow_lang::core::{builtin_typedef, effect_info, tables, written_builtin, written_builtins};
 use shadow_lang::print::{print_def, print_type};
 
 pub type Result<T> = std::result::Result<T, Box<ShadowError>>;
@@ -247,7 +247,7 @@ fn builtin_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(String, Vec<(St
     let b = written_builtin(name)?;
     let names = cb.names(ns);
     let eff = match &b.sig {
-        Type::Fn { eff, .. } => effects_in(eff),
+        Type::Fn { eff, .. } => named_effects(eff),
         _ => vec![],
     };
     Some((format!("{name} : {}", print_type(&b.sig, &names, None, &[])), eff))
@@ -270,15 +270,14 @@ fn builtin_type_sig(cb: &Codebase, ns: &NsMap, name: &str) -> Option<(&'static s
 fn effects_of(d: &Def) -> Vec<(String, bool)> {
     let Def::Fn(f) = d else { return vec![] };
     match &f.sig {
-        Type::Fn { eff, .. } => effects_in(eff),
+        Type::Fn { eff, .. } => named_effects(eff),
         _ => vec![],
     }
 }
 
-/// The effects of a function type that go by a name, and whether each can be undone: not those of
-/// a function it is given.
-fn effects_in(eff: &[String]) -> Vec<(String, bool)> {
-    eff.iter().filter(|e| !is_eff_param(e)).filter_map(|e| Some((e.clone(), effect_info(e)?.reversible))).collect()
+/// The effects among these that have a name, not variables, and whether each can be undone.
+fn named_effects(eff: &[String]) -> Vec<(String, bool)> {
+    eff.iter().filter(|e| !e.starts_with('$')).filter_map(|e| Some((e.clone(), effect_info(e)?.reversible))).collect()
 }
 
 /// The items under a namespace prefix: the branch's names, then built-ins.

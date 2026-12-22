@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/in
 irm https://raw.githubusercontent.com/andrewvy/shadowlang/main/scripts/install.ps1 | iex
 ```
 
-Check with `shadow version`, in a new terminal if the script added a folder to your PATH. Run the same command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
+If the script prints a line that adds a folder to your PATH, run that line, then open a new terminal and check with `shadow version`. `shadow` alone shows the commands to start with, and `shadow help <command>` says all that one does. Run the install command again to update. The builds are also on the repository's [releases page](https://github.com/andrewvy/shadowlang/releases), one release per build, each with a `.gz` binary and its `.sha256` for every platform, if you'd rather download one yourself. The Linux build needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 or later).
 
 **Building from source.** On any other platform, or to run a version you changed, you need a **Rust toolchain** (install it from [rustup.rs](https://rustup.rs); Shadowlang uses the 2024 edition):
 
@@ -573,6 +573,8 @@ patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
   ↻ showTask  #a8142374cc -> #7e69c81962  (dependency changed)
   ↻ report  #ac41be9dfa -> #26be6c409d  (dependency changed)
 ```
+
+Without a file that has the function, `shadow scratch priorityLabel --out edit.shd` writes its source to one, and `shadow save edit.shd` saves what you change there.
 
 `~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
 
@@ -2930,12 +2932,13 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 
 | Task | Command |
 | --- | --- |
+| Help | `shadow` (the commands to start with), `shadow help <command>`, `shadow help all` |
 | Start | `shadow init` (branch `main` with `std` pinned, and a `dev` environment) |
-| Add or change code | `shadow edit file.shd [--intent "why"]` |
+| Add or change code | `shadow edit file.shd [--intent "why"]`; without a file of it, `shadow scratch name --out edit.shd`, then `shadow save edit.shd` |
 | Warnings and fixes | `shadow fix file.shd [--maybe] [--dry-run]`, `shadow lint [file]`, `shadow lint list`, `shadow lint set <lint> allow/warn/deny`, `-A/-W/-D <lint>` |
 | Explain | `shadow explain S0302`, `shadow explain unused_effect` |
 | Rename / delete | `shadow rename old new` (or `shadow rename '#hash' Name` to name an old version), `shadow delete name` |
-| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
+| Look around | `shadow ls` (names only once there are many; `shadow ls <text>` finds some, `--long` prints every type), `shadow find ': Text -> Int'` (by type, or by effect: `'!Net'`), `shadow view name`, `shadow callers name`, `shadow deps name`, `shadow pack name` |
 | Run and test | `shadow run name args...`, `shadow test` |
 | Doing things at once | `Task.both(f, g)`, `Task.all(fs)`, `Task.map(xs, f)` (8 at a time), `Task.mapUpTo(n, xs, f)`, `Task.race(fs)`, `Task.timeout(ms, f)` (an `Option`, adds `Clock`), `Table.getMany(t, keys)`, `Sub.task(key, work, done)` in live views |
 | Docs | `/// text` above a definition (code blocks are checked, `[name]` links follow renames), `doc namespace` for an overview page, guides in `docs/*.md`, `shadow doc name`; `shadow guide words` for this guide |

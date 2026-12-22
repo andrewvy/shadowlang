@@ -360,6 +360,12 @@ impl Gutter {
     }
 }
 
+/// Whether `shadow explain` has more to say about a code than the error itself. A command used
+/// wrongly, or one that couldn't be carried out here, has only a code of its kind.
+fn says_more(id: &str) -> bool {
+    !matches!(id, "S0801" | "S0802")
+}
+
 /// Render one diagnostic the way rustc does.
 pub fn render(input: &Value, opts: &RenderOpts) -> String {
     let d = to_diag(input);
@@ -368,7 +374,7 @@ pub fn render(input: &Value, opts: &RenderOpts) -> String {
     let lines: Option<Vec<Vec<u16>>> = opts.source.map(|s| s.split('\n').map(u16s).collect());
     let sev = s(&d, "severity").unwrap_or("error");
     let mut out: Vec<String> = vec![];
-    let id = s(&d, "id").map(|i| format!("[{i}]")).unwrap_or_default();
+    let id = s(&d, "id").filter(|i| says_more(i)).map(|i| format!("[{i}]")).unwrap_or_default();
     out.push(format!(
         "{}{}",
         paint(c, if sev == "error" { Style::Red } else { Style::Yellow }, &format!("{sev}{id}")),
@@ -555,7 +561,7 @@ pub fn render_all(input: &Value, opts: &RenderOpts) -> String {
         parts.push(render(&d, opts));
         add(s(&d, "id"));
     }
-    let list: Vec<&String> = ids.iter().filter(|i| error_entry(i).is_some() || lint_entry(i).is_some()).collect();
+    let list: Vec<&String> = ids.iter().filter(|i| says_more(i) && (error_entry(i).is_some() || lint_entry(i).is_some())).collect();
     if list.len() == 1 {
         parts.push(format!("For more information about this error, try `shadow explain {}`.", list[0]));
     } else if list.len() > 1 {

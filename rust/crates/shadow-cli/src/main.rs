@@ -49,9 +49,39 @@ use workspace::{
     workspace_root, write_config,
 };
 
-const HELP: &str = "shadow: a live, content-addressed codebase where deploys are pointer moves
+/// What `shadow` says by itself: enough to start with, and where the rest is.
+const START: &str = r#"Shadowlang: a language and runtime for building web applications
 
-Codebase
+Start
+  shadow init                         make a project in this folder
+  shadow guide [words]                the language's guide, by topic
+  shadow doc <name>                   what a function, type or module is for
+
+Write
+  shadow edit <file>                  add or replace what the file defines
+  shadow ls [text]                    what there is
+  shadow find <query>                 by name, type (": Text -> Int") or effect ("!Net")
+  shadow view <name>                  its source
+  shadow scratch <name> --out <file>  its source in a file; change that, then `shadow save <file>`
+  shadow run <name> [args]            run a function
+  shadow test                         run the tests
+
+Serve
+  shadow env set dev --route "GET /hello/:name=hello"    which function answers an address
+  shadow promote [env]                put main on an environment (dev, unless you name one)
+  shadow serve [env]                  run its server on this machine
+  shadow rollback <env>               go back to the version before
+
+Share
+  shadow hub login <address>          sign in to a Hub, then `shadow hub project create`
+  shadow fork main <branch>           make a branch; `--on <branch>` works on it
+  shadow request open <branch>        offer its changes for review
+  shadow lib add <owner/name>         use a library; `shadow lib search` finds one
+
+shadow help <command>                 all that a command does
+shadow help all                       every command"#;
+
+const HELP: &str = "Codebase
   shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
               [--no-agents]                 AGENTS.md that tells coding agents how to work in it
   shadow edit <file|-> [--intent ..] [--base <ns>]   add or replace the definitions in a file
@@ -63,6 +93,12 @@ Codebase
   shadow ls [<text>] [--long]               the names, or only those whose name or type has the text; a long
                                             list leaves types and hashes out unless --long
   shadow view <name> | deps <name> | callers <name> | pack <name>
+  shadow find <query> [--env <env>]         by name, type (': Text -> Int'), effect ('!Net': what can change
+                                            things elsewhere) or address ('GET /notes/42': what answers it)
+  shadow scratch <name>.. [--out <file>]    the source of these in one file, to change and save again; or of
+                 [--find <query>]           what a query finds, or of a name and everything that uses it
+                 [--callers <name>]
+  shadow save <file>                        save what you changed in such a file
   shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
   shadow doc <name> [--md]                  a definition's, built-in's, namespace's or library's docs
   shadow guide [words..]                    what the language's guide says about them; alone, its topics
@@ -105,6 +141,7 @@ Environments
   shadow schedules [<env>]                 when each schedule runs next, and how its last runs went
   shadow jobs [<env>] | jobs retry <env> <n> | jobs drop <env> <n|function>   the job queue (with --data: the app's own store)
   shadow workflows [<env>] | workflows cancel <env> <run>   workflow runs that have not ended: what each waits for
+  shadow gc [<env>] [--events 7d] [--files 1d] [--dry-run]   delete old events and files that nothing uses
   shadow check [env] [--from main] | promote [env] [--from main] [--one-way] [--drop-pending <function>] [--notify <urls>]
   shadow rollback <env> [--to <version>]    serve the version before again, or an earlier one (env show lists them)
   shadow forward <env> [--to <version>]     serve a version again that a rollback left (a promote: checks, approvals)
@@ -218,14 +255,20 @@ Running a Hub: the service in front of a store (shadow store is the old name)
                                             write fly.toml and Dockerfiles (images that build shadow from this toolchain's source)
                                             (Shadow Hub keeps its own Fly files)
 
-Common flags: --on <branch> (default main), --as <principal>, --json. shadow help <command> prints its lines alone";
+Common flags: --on <branch> (default main), --as <principal>, --json";
 
 /// The part of HELP about one command: its entries with the lines that continue them; for `hub`,
 /// what a person does with one (running a Hub is in the full help).
 fn help_for(cmd: &str) -> Option<String> {
-    if cmd == "hub" {
-        let part = HELP.split("\n\n").find(|p| p.starts_with("Hub: "))?;
-        return Some(format!("{part}\n\nTo run a Hub yourself: shadow help"));
+    match cmd {
+        "" | "help" => return Some(START.into()),
+        "all" => return Some(format!("{HELP}\n\n{}", libcli::LIB_HELP)),
+        "lib" => return Some(libcli::LIB_HELP.into()),
+        "hub" => {
+            let part = HELP.split("\n\n").find(|p| p.starts_with("Hub: "))?;
+            return Some(format!("{part}\n\nTo run a Hub yourself: shadow help all"));
+        }
+        _ => {}
     }
     let mut out: Vec<&str> = vec![];
     let mut on = false;
@@ -454,13 +497,21 @@ fn commands() -> Vec<String> {
     OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
 }
 
+fn unknown_command(cmd: &str) -> Box<ShadowError> {
+    let help = match close_matches(cmd, &commands()).first() {
+        Some(c) => format!("a command with a similar name exists: `shadow {c}`"),
+        None => "`shadow help all` lists the commands".into(),
+    };
+    err_help("usage", format!("unknown command `{cmd}`"), "S0802", &[&help])
+}
+
 fn usage_error(cmd: &str, have: usize) -> Box<ShadowError> {
     let (_, args, _) = USAGE.iter().find(|u| u.0 == cmd).expect("a usage line");
     let missing: Vec<String> = args.iter().skip(have).filter(|a| a.starts_with('<') || a.contains('|')).map(|a| format!("`{a}`")).collect();
     let mut e = ShadowError::simple("usage", format!("`shadow {cmd}` needs {}", missing.join(" and ")));
     e.id = Some("S0801".into());
     e.notes.push(format!("usage: shadow {cmd} {}", args.join(" ")));
-    e.help.push(Help::msg("`shadow help` lists every command with its arguments"));
+    e.help.push(Help::msg(format!("`shadow help {cmd}` says what it does")));
     Box::new(e)
 }
 
@@ -650,10 +701,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         return Ok(0);
     }
     // `shadow help hub`, `shadow hub help`, `shadow hub --help`: that command's lines alone.
-    let asked =
-        if cmd == "help" { a.pos.get(1).map(String::as_str) } else { (a.has("help") || a.pos.get(1).is_some_and(|p| p == "help")).then_some(cmd.as_str()) };
-    if cmd.is_empty() || cmd == "help" || asked.is_some() {
-        println!("{}", asked.and_then(help_for).unwrap_or_else(|| HELP.to_string()));
+    let asked = if cmd == "help" { a.pos.get(1).unwrap_or(&cmd) } else { &cmd };
+    if cmd.is_empty() || cmd == "help" || a.has("help") || a.pos.get(1).is_some_and(|p| p == "help") {
+        println!("{}", help_for(asked).ok_or_else(|| unknown_command(asked))?);
         return Ok(0);
     }
     flags::check(&a)?;
@@ -701,14 +751,8 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     if cmd == "store" && matches!(a.pos.get(1).map(String::as_str), Some("upgrade" | "repack" | "info")) {
         return storecli::command(&a, json).await;
     }
-    let all = commands();
-    if !all.contains(&cmd) {
-        let close = close_matches(&cmd, &all);
-        let help = match close.first() {
-            Some(c) => format!("a command with a similar name exists: `shadow {c}`"),
-            None => "`shadow help` lists the commands".into(),
-        };
-        return Err(err_help("usage", format!("unknown command `{cmd}`"), "S0802", &[&help]));
+    if !commands().contains(&cmd) {
+        return Err(unknown_command(&cmd));
     }
     if let Some((_, _, min)) = USAGE.iter().find(|u| u.0 == cmd)
         && a.pos.len() - 1 < *min
@@ -738,10 +782,11 @@ async fn main_inner(argv: &[String]) -> R<u8> {
                 format!("created environment {DEV_ENV}: serves main, grants {{{}}}, no approvals needed", d.config.grants.join(", ")),
                 String::new(),
                 "next:".into(),
-                "  shadow edit app.shd                                   add definitions to main".into(),
-                format!("  shadow env set {DEV_ENV} --route \"GET /hello/:name=hello\"   map a route (live at the next promote)"),
-                format!("  shadow promote                                        promote main to {DEV_ENV}"),
-                format!("  shadow serve                                          serve {DEV_ENV} on http://localhost:8080"),
+                "  write app.shd: fn hello(name: Text): Text { \"Hello, ${name}!\" }".into(),
+                "  shadow edit app.shd                                   add it to main".into(),
+                format!("  shadow env set {DEV_ENV} --route \"GET /hello/:name=hello\"   let it answer an address"),
+                format!("  shadow promote                                        put main on {DEV_ENV}"),
+                "  shadow serve                                          and open http://localhost:8080/hello/you".into(),
             ]);
         }
         let v = json!({ "root": ws.root.display().to_string(), "branch": "main", "identity": ws.identity, "env": if dev.is_some() { json!(DEV_ENV) } else { Value::Null } });
@@ -3404,5 +3449,10 @@ mod tests {
         let hub = help_for("hub").unwrap();
         assert!(hub.contains("shadow hub login") && hub.contains("shadow hub use") && !hub.contains("shadow hub serve"), "{hub}");
         assert_eq!(help_for("nothing"), None);
+        for c in crate::commands() {
+            assert!(help_for(&c).is_some(), "`shadow help all` leaves out `shadow {c}`");
+        }
+        assert!(help_for("all").unwrap().contains("shadow lib add"));
+        assert!(crate::START.lines().all(|l| l.chars().count() <= 100));
     }
 }
