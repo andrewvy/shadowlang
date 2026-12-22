@@ -18,6 +18,7 @@ LIBS=(
   "css:"
   "ui:css"
   "form:ui"
+  "token:db"
   "highlight:css"
   "markdown:css"
   "assets:"
@@ -65,6 +66,7 @@ app() {
       resend) allow='Net<https://api.resend.com>' ;;
       anthropic) allow='Net<https://api.anthropic.com>' ;;
       stripe) allow='Net<https://api.stripe.com>,Secrets,Clock' ;;
+      token) allow='Clock,Random' ;;
       accounts) allow='Clock,Log,Random,RateLimit,Test' ;;
       *) allow= ;;
     esac
@@ -77,7 +79,7 @@ app() {
   echo "$res" | grep -v '^✓' && fail=1
   return 0
 }
-app example $HERE/example ui highlight markdown format parts db resend anthropic stripe accounts
+app example $HERE/example ui highlight markdown format parts db token resend anthropic stripe accounts
 app booking $HERE/../examples/booking ui form format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail
