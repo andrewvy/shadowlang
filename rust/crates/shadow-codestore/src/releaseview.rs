@@ -18,12 +18,12 @@ use crate::tenancy::PUBLISH;
 use hyper::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shadow_codebase::Codebase;
 use shadow_core::StoredObject;
 use shadow_core::hash::hash_of;
 use shadow_deploy::webauthn::{Assertion, WebAuthnCredential, known_credential};
 use shadow_libs::{NS_RELEASE, Proposal, Registry, Release, check_lib_name, check_version, publish_signed, release_by_passkeys, signed_with_passkey};
 use shadow_store::{MemoryStore, ObjectStore, StoreError};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Where proposals are kept: `pendingreleases/<org>/<name>/<version>`.
@@ -222,15 +222,15 @@ async fn review(svc: &ProjectService, tok: &TokenRecord, w: Waiting, passkeys: V
     let beside: Arc<dyn ObjectStore> = Arc::new(Beside { registry: svc.objects(), more });
     let seen = shadow_libs::review_proposal(&Registry::new(beside.clone(), "this registry"), release).await?;
     let notes = match r.notes() {
-        Some(h) => beside.get(&format!("docs/{h}")).await.map_err(store_fail)?.and_then(|o| serde_json::from_str::<Value>(&o.body).ok()),
-        None => None,
+        Some(h) => notes_of(Codebase::new(beside).get_doc(h).await?),
+        None => Value::Null,
     };
+    let (diff, performs) = (seen.diff, seen.verified.footprint);
     let mut out = json!({
-        "name": r.name(), "version": r.version(), "by": w.by, "at": w.at, "summary": r.summary(),
-        "notes": notes.and_then(|n| n["md"].as_str().map(str::to_string)).unwrap_or_default(),
-        "follows": seen.previous.as_ref().map(|(v, _)| v.clone()), "exports": r.exports().len(),
-        "performs": seen.verified.footprint, "diff": seen.diff,
-        "uses": r.deps().into_values().map(|(name, version, _)| (name, version)).collect::<BTreeMap<_, _>>(),
+        "name": r.name(), "version": r.version(), "by": w.by, "at": w.at, "summary": r.summary(), "notes": notes,
+        "follows": seen.previous.map(|(v, _)| v), "exports": r.exports().len(), "performs": performs, "newEffects": diff.footprint.added,
+        "added": diff.added, "removed": diff.removed, "retyped": diff.retyped, "changed": diff.reimplemented,
+        "uses": r.deps().into_iter().map(|(alias, (name, version, _))| json!({ "alias": alias, "name": name, "version": version })).collect::<Vec<_>>(),
     });
     match Registry::new(svc.objects(), "this registry").may_sign(r.name(), &mine).await {
         Ok((usable, _)) if usable.is_empty() => out["problem"] = json!("You have no passkey to sign it with."),
@@ -244,6 +244,12 @@ async fn review(svc: &ProjectService, tok: &TokenRecord, w: Waiting, passkeys: V
         Err(e) => out["problem"] = json!(explained(&e)),
     }
     Ok(json_res(200, &out))
+}
+
+/// Release notes as the Hub's pages take docs: blocks, with the names that they mention as text.
+fn notes_of(doc: shadow_codebase::DocObj) -> Value {
+    let named = |i: usize| shadow_docs::Resolved { name: doc.part.links.get(i).map(|l| l.name.clone()).unwrap_or_default(), ..Default::default() };
+    shadow_docs::flat(&shadow_docs::parse(&doc.part.md), &named)
 }
 
 fn explained(e: &Fail) -> String {

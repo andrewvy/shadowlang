@@ -131,7 +131,8 @@ async fn an_agent_proposes_a_release_and_a_person_publishes_it_with_a_passkey() 
 
     let (s, r) = hub.review(MORGAN, "1.0.0", &[&key]).await;
     assert_eq!(s, 200, "{r}");
-    assert_eq!((&r["by"], &r["follows"], &r["diff"]["added"], &r["notes"]), (&json!(AGENT.0), &Value::Null, &json!(["shout"]), &json!("What is new.")));
+    assert_eq!((&r["by"], &r["follows"], &r["added"]), (&json!(AGENT.0), &Value::Null, &json!(["shout"])));
+    assert_eq!(r["notes"][0]["spans"][0]["t"], json!("What is new."), "{r}");
     let answer = key.assert(&r["request"]);
     let (s, done) = hub.approve(MORGAN, "1.0.0", answer.clone()).await;
     assert_eq!(s, 200, "{done}");
@@ -148,7 +149,7 @@ async fn an_agent_proposes_a_release_and_a_person_publishes_it_with_a_passkey() 
     let (s, r) = hub.review(MORGAN, "1.1.0", &[&stranger]).await;
     assert!(s == 200 && r["request"].is_null() && r["problem"].as_str().unwrap().contains("someone else's passkeys"), "{r}");
     let (_, r) = hub.review(MORGAN, "1.1.0", &[&stranger, &key]).await;
-    assert_eq!((&r["follows"], &r["diff"]["added"]), (&json!("1.0.0"), &json!(["hush"])));
+    assert_eq!((&r["follows"], &r["added"], &r["changed"]), (&json!("1.0.0"), &json!(["hush"]), &json!(["shout"])));
     assert_eq!(r["request"]["publicKey"]["allowCredentials"].as_array().unwrap().len(), 1, "a passkey no release names yet can't sign this one");
     assert_eq!(hub.approve(MORGAN, "1.1.0", key.assert(&r["request"])).await.0, 200);
     let up = UpgradeOptions { branch: "main", author: "human:me", alias: "text", version: None, registry: Some(&hub.registry), allow: None };

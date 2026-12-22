@@ -13,8 +13,9 @@ use shadow_deploy::keys::{Sign, SshKeygenSigner, expand_home};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, PublishOptions, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release, is_earlier_std, library_tests,
-    plan_upgrade, publish_library, remove_library, required_bump, std_release, upgrade_library, verified_before, verify_pins, verify_release,
+    AddOptions, ApiDiff, ProposeOptions, PublishOptions, Registry, Release, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release,
+    hand_over, is_earlier_std, library_tests, plan_upgrade, propose_library, publish_library, remove_library, required_bump, std_release, upgrade_library,
+    verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -39,6 +40,14 @@ pub const LIB_HELP: &str = r#"Libraries (shadow lib)
                  [--notes <changes.md>]     sign this branch as a release; the version number must
                                             match the API change (removed or retyped = major); the
                                             README's first paragraph is its summary, --notes its release notes
+  shadow lib propose <owner/name> <version> [--notes <changes.md>]
+                                            make the same release for a person to sign: they read what
+                                            it changes on the Hub and approve it with their passkey
+  shadow lib proposed [--withdraw <owner/name> <version>]
+                                            releases waiting for an approval
+  shadow lib handover <owner/name> [--key <its key>]
+                                            the key that signed its releases gives the library to your
+                                            passkeys; needed once, where that key is
   shadow lib search [text]                  names and summaries in the registry
   registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json"#;
 
@@ -53,7 +62,16 @@ fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
     if publisher == "toolchain" {
         return if is_earlier_std(version) { "built by an earlier toolchain" } else { "built by this toolchain from source" }.into();
     }
-    format!("signed by {publisher}{}", if human { " with a security key" } else { " (software key)" })
+    format!(
+        "signed by {publisher}{}",
+        if publisher.starts_with("passkeys:") {
+            ""
+        } else if human {
+            " with a security key"
+        } else {
+            " (software key)"
+        }
+    )
 }
 
 fn diff_lines(d: &ApiDiff) -> Vec<String> {
@@ -93,7 +111,7 @@ pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> 
         shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, publish and read private registries as you.
-        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| !v.is_empty()).or_else(|| crate::hubaccount::hub_token_for(&w, "r"));
+        let token = registry_token(ws, &w);
         shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| crate::workspace::err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
@@ -109,6 +127,22 @@ pub fn open_registry(ws: &Workspace, flag: Option<&str>) -> R<Option<Registry>> 
         store
     };
     Ok(Some(Registry::new(store, w)))
+}
+
+fn registry_token(ws: &Workspace, registry: &str) -> Option<String> {
+    std::env::var("SHADOW_REGISTRY_TOKEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| crate::hubaccount::hub_token_for(registry, "r"))
+        .or_else(|| project_token_for(ws, registry))
+}
+
+/// The token of this folder's project, for a registry of the Hub that the project is on: an agent
+/// has no other sign-in, and proposes releases with it.
+fn project_token_for(ws: &Workspace, registry: &str) -> Option<String> {
+    let (hub, _) = shadow_libs::hub_registry(registry)?;
+    let store = ws.config.get("store").and_then(Value::as_str).filter(|u| u.starts_with(&format!("{hub}/p/")))?;
+    crate::workspace::store_token(&ws.root, store)
 }
 
 /// The registry to find `name` in: on a Hub, the first of its owner's registry, the public one
@@ -133,6 +167,47 @@ async fn pin_source(cb: &mut shadow_codebase::Codebase, branch: &str, alias: &st
     let ns = cb.get_ns(&cb.ns_hash_of(branch).await.ok()?).await.ok()?;
     cb.load_ns(&ns).await.ok()?;
     libs_of(&ns, cb).get(alias)?.source.clone()
+}
+
+/// A Hub's registry, for what only a Hub keeps: releases waiting for an approval.
+struct HubRegistry {
+    /// The Hub's address.
+    address: String,
+    /// `public`, or the organization whose own registry this is.
+    name: String,
+    url: String,
+    token: Option<String>,
+}
+
+fn on_hub(ws: &Workspace, reg: &Registry) -> R<HubRegistry> {
+    let Some((address, name)) = shadow_libs::hub_registry(&reg.r#where) else {
+        return Err(usage(&format!(
+            "people approve releases on a Shadow Hub, and the registry at {} isn't one's: pass --registry https://<hub>/r/public",
+            reg.r#where
+        )));
+    };
+    let url = reg.r#where.trim_end_matches('/').to_string();
+    Ok(HubRegistry { address, name, token: registry_token(ws, &url), url })
+}
+
+impl HubRegistry {
+    /// The page where a person reads a proposed release and approves it.
+    fn page(&self, name: &str, version: &str) -> String {
+        let of = if self.name == "public" { String::new() } else { format!("?in={}", self.name) };
+        format!("{}/registry/{name}/proposed/{version}{of}", self.address)
+    }
+    async fn post(&self, what: &str, body: &Value) -> R<Value> {
+        self.call("POST", what, Some(body.clone())).await
+    }
+    async fn get(&self, what: &str) -> R<Value> {
+        self.call("GET", what, None).await
+    }
+    async fn call(&self, method: &str, what: &str, body: Option<Value>) -> R<Value> {
+        let Some(token) = &self.token else {
+            return Err(crate::workspace::err("auth", "sign in first (`shadow hub login`), or work in a folder that uses a project of the library's org"));
+        };
+        crate::hubaccount::call_api(&self.url, token, method, &format!("/v1/releases/{what}"), body).await
+    }
 }
 
 /// An edit summary without the hundreds of mounted names a library brings.
@@ -161,6 +236,68 @@ fn allow_of(a: &Args) -> Option<Vec<String>> {
 
 fn kind_of(d: &Def) -> String {
     to_v(d)["kind"].as_str().unwrap_or_default().to_string()
+}
+
+/// What a release says for itself, for whoever made it.
+fn about_release(r: &Release, undocumented: &[String], readme: bool) -> Vec<String> {
+    let mut lines = vec![];
+    // Coverage once a library has docs (publishing never needs them).
+    if r.0["docs"].is_string() && !undocumented.is_empty() {
+        let all = r.exports().len();
+        lines.push(format!("  {} of {all} exports have docs", all - undocumented.len()));
+    }
+    if !r.summary().is_empty() {
+        lines.push(format!("  {}", r.summary()));
+    }
+    if !readme {
+        lines.push(
+            "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)".into(),
+        );
+    }
+    lines
+}
+
+/// What stops a release before it is made: docs whose examples fail or whose links lead nowhere.
+/// Answers the release notes (`--notes <file>`).
+async fn ready_to_release(ws: &mut Workspace, a: &Args, branch: &str, name: &str, version: &str) -> R<Option<String>> {
+    // Doc examples that are checks must pass: a release's docs say what its code does.
+    let map = ws.envs.cb.doc_map(branch).await?;
+    let failing: Vec<String> = ws
+        .envs
+        .run_doc_tests(&map)
+        .await?
+        .into_iter()
+        .filter(|t| !t.pass)
+        .map(|t| format!("{}{}", t.name, t.error.map(|e| format!(": {e}")).unwrap_or_default()))
+        .collect();
+    if !failing.is_empty() {
+        let mut e = ShadowError::simple(
+            "lib",
+            format!("{} doc example{} failed, so {name} {version} was not published", failing.len(), if failing.len() == 1 { "" } else { "s" }),
+        );
+        e.id = Some("S1003".into());
+        e.notes.extend(failing);
+        e.help.push(Help::msg("fix the example or the code, then publish again; `shadow test` runs them"));
+        return Err(Box::new(e));
+    }
+    // Links in its docs must lead somewhere: readers of a release can't follow a broken one.
+    let ns_now = ws.envs.cb.get_ns(&ws.envs.cb.ns_hash_of(branch).await?).await?;
+    let dangling: Vec<String> =
+        shadow_tools::docview::check_docs(&mut ws.envs.cb, &ns_now, &map).await?.into_iter().filter(|p| p.kind == "dangling").map(|p| p.message).collect();
+    if !dangling.is_empty() {
+        let mut e = ShadowError::simple(
+            "lib",
+            format!("{} link{} in the docs lead nowhere, so {name} {version} was not published", dangling.len(), if dangling.len() == 1 { "" } else { "s" }),
+        );
+        e.id = Some("S1002".into());
+        e.notes.extend(dangling);
+        e.help.push(Help::msg("save the missing guides or fix the links, then publish again; `shadow doc --check` lists them"));
+        return Err(Box::new(e));
+    }
+    Ok(match a.flag("notes") {
+        Some(f) => Some(std::fs::read_to_string(expand_home(f)).map_err(|e| usage(&format!("can't read the release notes {f}: {e}")))?),
+        None => None,
+    })
 }
 
 pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> R<u8> {
@@ -474,52 +611,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 Some(k) => Some(Box::new(SshKeygenSigner::new(&identity, k)?)),
                 None => None,
             };
-            // Doc examples that are checks must pass: a release's docs say what its code does.
-            let map = ws.envs.cb.doc_map(branch).await?;
-            let failing: Vec<String> = ws
-                .envs
-                .run_doc_tests(&map)
-                .await?
-                .into_iter()
-                .filter(|t| !t.pass)
-                .map(|t| format!("{}{}", t.name, t.error.map(|e| format!(": {e}")).unwrap_or_default()))
-                .collect();
-            if !failing.is_empty() {
-                let mut e = ShadowError::simple(
-                    "lib",
-                    format!("{} doc example{} failed, so {name} {version} was not published", failing.len(), if failing.len() == 1 { "" } else { "s" }),
-                );
-                e.id = Some("S1003".into());
-                e.notes.extend(failing);
-                e.help.push(Help::msg("fix the example or the code, then publish again; `shadow test` runs them"));
-                return Err(Box::new(e));
-            }
-            // Links in its docs must lead somewhere: readers of a release can't follow a broken one.
-            let ns_now = ws.envs.cb.get_ns(&ws.envs.cb.ns_hash_of(branch).await?).await?;
-            let dangling: Vec<String> = shadow_tools::docview::check_docs(&mut ws.envs.cb, &ns_now, &map)
-                .await?
-                .into_iter()
-                .filter(|p| p.kind == "dangling")
-                .map(|p| p.message)
-                .collect();
-            if !dangling.is_empty() {
-                let mut e = ShadowError::simple(
-                    "lib",
-                    format!(
-                        "{} link{} in the docs lead nowhere, so {name} {version} was not published",
-                        dangling.len(),
-                        if dangling.len() == 1 { "" } else { "s" }
-                    ),
-                );
-                e.id = Some("S1002".into());
-                e.notes.extend(dangling);
-                e.help.push(Help::msg("save the missing guides or fix the links, then publish again; `shadow doc --check` lists them"));
-                return Err(Box::new(e));
-            }
-            let notes = match flag("notes") {
-                Some(f) => Some(std::fs::read_to_string(expand_home(f)).map_err(|e| usage(&format!("can't read the release notes {f}: {e}")))?),
-                None => None,
-            };
+            let notes = ready_to_release(ws, a, branch, name, version).await?;
             let cb = &mut ws.envs.cb;
             let r = publish_library(
                 cb,
@@ -535,21 +627,8 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                     r.previous.as_ref().map(|(v, _)| format!(", follows {v}")).unwrap_or_default()
                 ),
             ];
-            // Coverage once a library has docs (publishing never needs them).
             let has_docs = r.release.0["docs"].is_string();
-            if has_docs && !r.undocumented.is_empty() {
-                let n = r.undocumented.len();
-                lines.push(format!("  {} of {} exports have docs", r.release.exports().len() - n, r.release.exports().len()));
-            }
-            if !r.release.summary().is_empty() {
-                lines.push(format!("  {}", r.release.summary()));
-            }
-            if !r.readme {
-                lines.push(
-                    "  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)"
-                        .into(),
-                );
-            }
+            lines.extend(about_release(&r.release, &r.undocumented, r.readme));
             if r.previous.is_some() {
                 lines.extend(diff_lines(&r.diff));
             }
@@ -563,6 +642,84 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 }
                 v
             });
+            Ok(0)
+        }
+        Some("propose") => {
+            let (Some(name), Some(version)) = (arg, a.pos.get(3).map(String::as_str)) else {
+                return Err(usage("`shadow lib propose` needs a name and a version: shadow lib propose acme/text 1.0.0"));
+            };
+            let reg = require_registry(registry.as_ref(), "propose to")?;
+            let hub = on_hub(ws, reg)?;
+            let notes = ready_to_release(ws, a, branch, name, version).await?;
+            let r = propose_library(&mut ws.envs.cb, ProposeOptions { branch, name, version, registry: reg, notes }).await?;
+            hub.post("propose", &json!(r.proposal)).await?;
+            let page = hub.page(name, version);
+            let release = &r.verified.release;
+            let mut lines = vec![
+                format!("proposed {name} {version}; it is published once someone who may publish it approves it: {page}"),
+                format!(
+                    "  {} exports, performs {{{}}}{}",
+                    release.exports().len(),
+                    r.verified.footprint.join(", "),
+                    r.previous.as_ref().map(|(v, _)| format!(", follows {v}")).unwrap_or_default()
+                ),
+            ];
+            lines.extend(about_release(release, &r.undocumented, r.readme));
+            if r.previous.is_some() {
+                lines.extend(diff_lines(&r.diff));
+            }
+            out(
+                json,
+                &lines.join("\n"),
+                json!({ "name": name, "version": version, "approve": page, "footprint": r.verified.footprint, "summary": release.summary(), "readme": r.readme, "undocumented": r.undocumented, "previous": r.previous.as_ref().map(|(v, h)| json!({ "version": v, "hash": h })), "diff": to_v(&r.diff) }),
+            );
+            Ok(0)
+        }
+        Some("proposed") => {
+            let reg = require_registry(registry.as_ref(), "look in")?;
+            let hub = on_hub(ws, reg)?;
+            if a.has("withdraw") {
+                let named: Vec<&str> = a.flag("withdraw").filter(|v| *v != "true").into_iter().chain(a.pos.iter().skip(2).map(String::as_str)).collect();
+                let [name, version] = named[..] else {
+                    return Err(usage("which release? shadow lib proposed --withdraw acme/text 1.0.0"));
+                };
+                hub.post("withdraw", &json!({ "name": name, "version": version })).await?;
+                out(json, &format!("withdrew {name} {version}"), json!({ "withdrawn": { "name": name, "version": version } }));
+                return Ok(0);
+            }
+            let r = hub.get("pending").await?;
+            let all = r["pending"].as_array().cloned().unwrap_or_default();
+            let lines: Vec<String> = all
+                .iter()
+                .map(|x| {
+                    let (n, v) = (x["name"].as_str().unwrap_or_default(), x["version"].as_str().unwrap_or_default());
+                    format!("{n} {v}  {}", hub.page(n, v))
+                })
+                .collect();
+            out(json, &if lines.is_empty() { "no release waits for an approval".to_string() } else { lines.join("\n") }, r);
+            Ok(0)
+        }
+        Some("handover") => {
+            let Some(name) = arg else { return Err(usage("which library? shadow lib handover acme/text")) };
+            let reg = require_registry(registry.as_ref(), "hand it over in")?;
+            on_hub(ws, reg)?;
+            // The key that signed its releases: never one made now.
+            let signer: Box<dyn Sign> = match a.flag("key") {
+                Some(k) => Box::new(SshKeygenSigner::new(&identity, k)?),
+                None => Box::new(ws.envs.keys.load(&identity)?),
+            };
+            let (who, passkeys) = crate::hubaccount::my_passkeys().await?;
+            hand_over(reg, name, signer.as_ref(), &passkeys).await?;
+            out(
+                json,
+                &format!(
+                    "handed {name} over to {who}'s {} passkey{}; approve its next release on the Hub (`shadow lib propose {name} <version>`). The key {} has no part in it after that release",
+                    passkeys.len(),
+                    if passkeys.len() == 1 { "" } else { "s" },
+                    signer.key_id()
+                ),
+                json!({ "name": name, "from": signer.key_id(), "to": who, "passkeys": passkeys.iter().map(|c| c.credential_id.clone()).collect::<Vec<_>>() }),
+            );
             Ok(0)
         }
         Some("search") => {

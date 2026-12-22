@@ -15,7 +15,7 @@
 pub mod render;
 pub mod tree;
 
-pub use render::{Resolved, html, markdown, plain, summary, terminal, to_json};
+pub use render::{Resolved, flat, html, markdown, plain, summary, terminal, to_json};
 pub use tree::{Block, Inline, attach_results, parse};
 
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};

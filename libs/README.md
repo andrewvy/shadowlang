@@ -120,6 +120,16 @@ page, or `POST /v1/hub/orgs/shadowlang/projects/<name>/visibility {"visibility":
 anyone can read its code. Installing goes through the registry either way.
 
 The release is the project's branch, so the code people install is the code they can browse on
-the project's Code tab. While the project bootstraps, an agent's key may sign `shadowlang/*`
-releases; later releases should be signed by a person's key
-(`shadow lib publish --key <security key>`), with `--handoff-key` moving the name to it.
+the project's Code tab.
+
+`shadow lib publish` signs with a key on the machine that runs it. A library can belong to a
+person's passkeys instead, so an agent anywhere prepares a release and the person approves it:
+
+```sh
+shadow lib handover shadowlang/ui              # once, where the key that signed its releases is
+shadow lib propose shadowlang/ui 0.2.0         # by an agent, with its project's token
+shadow lib proposed                            # what waits; --withdraw takes one back
+```
+
+`propose` prints the page where they read what the release changes and approve it with a passkey.
+Nothing is published before that.
