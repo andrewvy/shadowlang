@@ -2951,8 +2951,26 @@ impl<'e> Checker<'e> {
                 let ta = ta.as_deref().unwrap_or_default();
                 pa.len() == ta.len() && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
             }
+            (Type::Fn { params: pa, ret: pr, eff: pe }, Type::Fn { params: ta, ret: tr, eff: te }) => {
+                pa.len() == ta.len()
+                    && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
+                    && self.match_head(pr, tr, sub)
+                    && self.match_effects(pe, te, sub)
+            }
             _ => true,
         }
+    }
+
+    /// Match the effects of a function in an impl head: the same ones, no more and no fewer.
+    fn match_effects(&self, pat: &[String], effects: &[String], sub: &mut HashMap<u32, Type>) -> bool {
+        let mut same = |p: &String, e: &String| {
+            if !is_local_eff(p) || !is_local_eff(e) {
+                return p == e && !is_eff_param(p);
+            }
+            let ((ph, pa), (eh, ea)) = (parse_local_eff(p), parse_local_eff(e));
+            ph == eh && pa.len() == ea.len() && pa.iter().zip(&ea).all(|(p, x)| self.match_head(p, x, sub))
+        };
+        pat.iter().all(|p| effects.iter().any(|e| same(p, e))) && effects.iter().all(|e| pat.iter().any(|p| same(p, e)))
     }
 
     /// A builtin trait from a type's structure.
