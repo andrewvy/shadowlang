@@ -10,7 +10,7 @@
 use crate::diff::{Line, line_diff};
 use serde::Serialize;
 use serde_json::json;
-use shadow_codebase::{Change, Codebase, Kind, Move, NsMap, PatchObj};
+use shadow_codebase::{Change, Codebase, Kind, Move, NsMap, PatchObj, PatchOp};
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use std::collections::{HashMap, HashSet};
 
@@ -72,35 +72,48 @@ pub struct Wrote {
     pub id: String,
     pub names: Vec<String>,
     pub renames: Vec<(String, String)>,
+    /// The opaque types it says who may look inside of, by the names they were made with.
+    pub lists: Vec<String>,
 }
 
 impl Wrote {
     pub fn change(c: &Change) -> Wrote {
-        let renames = c.moves.iter().filter_map(|m| match m {
-            Move::Rename { from, to, .. } => Some((from.clone(), to.clone())),
-            _ => None,
-        });
-        Wrote { id: c.id.clone(), names: c.touches().into_keys().collect(), renames: renames.collect() }
+        let mut w = Wrote { id: c.id.clone(), ..Default::default() };
+        w.moves(c.told());
+        w
+    }
+
+    fn moves<'a>(&mut self, moves: impl Iterator<Item = &'a Move>) {
+        for m in moves {
+            self.names.extend(m.names().into_iter().map(str::to_string));
+            match m {
+                Move::Rename { from, to, .. } => self.renames.push((from.clone(), to.clone())),
+                Move::Open { ty, .. } | Move::Close { ty, .. } => self.lists.push(ty.clone()),
+                _ => {}
+            }
+        }
     }
 
     /// A patch: the changes it brought in, when it merged some, else its own ops. What it only
     /// moved to follow them is left out.
     pub async fn patch(cb: &Codebase, id: &str, p: &PatchObj) -> Wrote {
         let mut w = Wrote { id: id.into(), ..Default::default() };
-        let mut moves: Vec<Move> = vec![];
         for c in p.set.iter().flat_map(|s| &s.added) {
             if let Ok(c) = cb.get_change(c).await {
-                moves.extend(c.moves);
+                w.moves(c.told());
             }
         }
-        if moves.is_empty() {
-            moves = p.ops.iter().filter_map(Move::from_op).collect();
-        }
-        for m in &moves {
-            w.names.extend(m.names().into_iter().map(str::to_string));
-            if let Move::Rename { from, to, .. } = m {
-                w.renames.push((from.clone(), to.clone()));
-            }
+        if w.names.is_empty() && w.lists.is_empty() {
+            let own = p.ops.iter().filter(|op| !matches!(op, PatchOp::Propagate { .. }));
+            w.names = own.flat_map(|op| op.names()).map(str::to_string).collect();
+            w.renames = p
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    PatchOp::Rename { from, to, .. } => Some((from.clone(), to.clone())),
+                    _ => None,
+                })
+                .collect();
         }
         w
     }
@@ -162,23 +175,31 @@ impl Comparison {
     pub async fn new(cb: &mut Codebase, before: NsMap, after: NsMap, wrote: &[Wrote]) -> Comparison {
         let _ = cb.load_ns(&before).await;
         let _ = cb.load_ns(&after).await;
+        let (was, is) = (cb.opaque_types(&before), cb.opaque_types(&after));
         let mut by: HashMap<String, Vec<String>> = HashMap::new();
         let mut order: HashMap<&String, usize> = HashMap::new();
         for w in wrote {
-            for n in &w.names {
+            let listed = w.lists.iter().filter_map(|made| is.get(made).or(was.get(made))).map(|t| &t.name);
+            for n in w.names.iter().chain(listed) {
                 let at = order.len();
                 order.entry(n).or_insert(at);
-                by.entry(n.clone()).or_default().push(w.id.clone());
+                let by = by.entry(n.clone()).or_default();
+                if by.last() != Some(&w.id) {
+                    by.push(w.id.clone());
+                }
             }
         }
-        // Code that only calls things by other names now keeps its hash: its text changed all the same.
-        let mut calls_by_name: HashSet<String> = HashSet::new();
-        for (n, h) in after.iter().filter(|(n, h)| by.contains_key(*n) && before.get(*n) == Some(h)) {
-            if before.written().get(n) != after.written().get(n)
+        // Code that only calls things by other names now keeps its hash, and so does a type that
+        // others may look inside: their text changed all the same.
+        let relisted: HashSet<String> = cb.relisted(&before, &after).await.unwrap_or_default().into_iter().collect();
+        let mut same_hash: HashSet<String> = HashSet::new();
+        for (n, h) in after.iter().filter(|(n, h)| before.get(*n) == Some(h)) {
+            let listed = relisted.contains(n);
+            if (by.contains_key(n) && (listed || before.written().get(n) != after.written().get(n)) || wrote.is_empty() && listed)
                 && cb.preload([h]).await.is_ok()
                 && source_of(cb, &before, n).await != source_of(cb, &after, n).await
             {
-                calls_by_name.insert(n.clone());
+                same_hash.insert(n.clone());
             }
         }
         let libs = [cb.naming(&before), cb.naming(&after)];
@@ -187,7 +208,7 @@ impl Comparison {
             .chain(after.keys())
             .collect::<HashSet<_>>()
             .into_iter()
-            .filter(|n| before.get(*n) != after.get(*n) || calls_by_name.contains(*n))
+            .filter(|n| before.get(*n) != after.get(*n) || same_hash.contains(*n))
             // A pinned library is one name (its alias): what it brings along changed with it.
             .filter(|n| !n.contains('.') || !libs.iter().any(|l| l.is_library(n)))
             .collect();

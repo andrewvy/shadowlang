@@ -202,9 +202,9 @@ impl PackHost {
         let mut whole: HashMap<String, Vec<u8>> = HashMap::new();
         for (k, body) in &bodies {
             let full = match k.strip_prefix("ns/").map(|h| (h, nsdelta::parse(body))) {
-                Some((h, Some(Stored::Change { written, .. }))) => {
+                Some((h, Some(Stored::Change { parts, .. }))) => {
                     let (names, depth) = self.rebuild(h, &raw_ns, &mut rebuilt).await?;
-                    let full = nsdelta::render_full(&names, written.as_ref());
+                    let full = nsdelta::render_full(&names, &parts);
                     if depth > nsdelta::MAX_CHAIN {
                         rebuilt.insert(h.to_string(), (names, 0));
                         whole.insert(k.clone(), full.clone().into_bytes());

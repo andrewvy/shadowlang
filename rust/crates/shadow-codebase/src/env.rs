@@ -408,9 +408,9 @@ fn impl_index_of<'n>(
 }
 
 /// The checker's view of a namespace. Code being checked refers to things by name: a table of
-/// the patch, a term of the patch, or what the namespace holds under the name now. Sealed
-/// opaque types of pinned libraries have their friend lists renamed `library:friend`, which no
-/// definition here can be.
+/// the patch, a term of the patch, or what the namespace holds under the name now. Who may look
+/// inside an opaque type is up to the namespace. For the types that pinned libraries seal it is
+/// `library:friend`, or just `library:`, which no definition here can be.
 pub struct Env<'a> {
     pub cb: &'a Codebase,
     pub ns: &'a NsMap,
@@ -434,20 +434,9 @@ pub struct EnvBase {
 
 impl EnvBase {
     pub fn new(cb: &Codebase, ns: &NsMap) -> EnvBase {
-        let mut sealed = HashMap::new();
-        for (n, h) in ns {
-            if n.contains('.') || !cb.is_lib_hash(h) {
-                continue;
-            }
-            if let Def::Lib(lib) = &*cb.def(h) {
-                for (h, owner) in lib.sealed.iter().flatten() {
-                    sealed.insert(h.clone(), owner.clone());
-                }
-            }
-        }
         let impls = ns.iter().filter(|(_, h)| cb.kind_of(h) == Some(crate::Kind::Impl)).map(|(n, h)| (n.clone(), h.clone())).collect();
         let NsNames { rev, tables, .. } = NsNames::new(cb, ns, &[]);
-        EnvBase { rev, tables, sealed: Arc::new(sealed), impls: Arc::new(impls) }
+        EnvBase { rev, tables, sealed: Arc::new(cb.sealed_types(ns)), impls: Arc::new(impls) }
     }
 
     /// The namespace's trait impls (name, hash), in namespace order.
@@ -528,14 +517,15 @@ impl TypeEnv for Env<'_> {
     fn type_def(&self, h: &str) -> Option<TypeDef> {
         let d = self.cb.try_def(h)?;
         let Def::Type(t) = &*d else { return None };
-        match (self.sealed.get(h), &t.opaque) {
-            (Some(owner), Some(op)) => {
-                let mut t = t.clone();
-                t.opaque = Some(op.iter().map(|f| format!("{owner}:{f}")).collect());
-                Some(t)
-            }
-            _ => Some(t.clone()),
+        let mut t = t.clone();
+        if let Some(stored) = &t.opaque {
+            t.opaque = Some(match self.sealed.get(h) {
+                Some(owner) if stored.is_empty() => vec![format!("{owner}:")],
+                Some(owner) => stored.iter().map(|f| format!("{owner}:{f}")).collect(),
+                None => self.ns.friends_of(&t).to_vec(),
+            });
         }
+        Some(t)
     }
     fn type_name(&self, h: &str) -> String {
         self.names.type_(h).unwrap_or_else(|| short_hash(h))

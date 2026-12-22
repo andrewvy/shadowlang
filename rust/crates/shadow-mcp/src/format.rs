@@ -1,7 +1,7 @@
 //! Edit summaries, word for word as the CLI prints them (the same function as shadow-cli's
 //! format.rs, which this crate cannot depend on).
 
-use shadow_codebase::{EditResult, PatchOp};
+use shadow_codebase::EditResult;
 use shadow_core::short_hash;
 
 pub fn format_edit(r: &EditResult) -> String {
@@ -11,16 +11,7 @@ pub fn format_edit(r: &EditResult) -> String {
     }
     let rebased = r.rebased_from.as_deref().map(|h| format!("  (auto-rebased from {})", short_hash(h))).unwrap_or_default();
     let mut lines = vec![format!("patch {}  {} -> {}{rebased}", short_hash(r.patch.as_deref().unwrap_or("")), short_hash(&r.base), short_hash(&r.result))];
-    for o in &r.ops {
-        lines.push(match o {
-            PatchOp::Add { name, hash } => format!("  + {name}  {}", short_hash(hash)),
-            PatchOp::Replace { name, from, to } if from == to => format!("  ~ {name}  calls things by other names  (hash unchanged)"),
-            PatchOp::Replace { name, from, to } => format!("  ~ {name}  {} -> {}", short_hash(from), short_hash(to)),
-            PatchOp::Propagate { name, from, to } => format!("  ↻ {name}  {} -> {}  (dependency changed)", short_hash(from), short_hash(to)),
-            PatchOp::Rename { from, to, .. } => format!("  → {from} renamed to {to}  (hash unchanged)"),
-            PatchOp::Delete { name, .. } => format!("  - {name}"),
-        });
-    }
+    lines.extend(r.ops.iter().map(|o| format!("  {}", o.line())));
     if !r.unchanged.is_empty() {
         lines.push(format!("  = unchanged: {}", r.unchanged.join(", ")));
     }

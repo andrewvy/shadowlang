@@ -20,7 +20,7 @@
 use crate::{Codebase, Kind, NsMap};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr, table_eff};
@@ -485,6 +485,10 @@ impl Codebase {
         let d = match &*d {
             Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named)),
             Def::Test(t) => Def::Test(by_name(t, hash, &mut named)),
+            // Who may look inside is up to the namespace; for a library's type, to the library.
+            Def::Type(t) if t.opaque.is_some() && !self.sealed_types(naming.ns).contains_key(hash) => {
+                Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..t.clone() })
+            }
             other => other.clone(),
         };
         Some(print_def(name, &d, hash, &Imported { names: &naming.of(self, of), imports }))

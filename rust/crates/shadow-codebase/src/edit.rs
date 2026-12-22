@@ -2,9 +2,9 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch};
-use crate::env::{Ctx, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, table_type};
+use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, table_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
-use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Written, err, err_with, lib_alias_of, obj, store_err};
+use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -19,6 +19,7 @@ use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, resolve_table_decl, resolve_term_decl, resolve_type_decl};
 use shadow_lang::surface::Import;
 use shadow_lang::surface::{Decl, SType};
+use shadow_lang::typecheck::check_term;
 use shadow_lang::{parse_program, parse_program_imports};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -26,11 +27,66 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum PatchOp {
-    Add { name: String, hash: String },
-    Replace { name: String, from: String, to: String },
-    Propagate { name: String, from: String, to: String },
-    Rename { from: String, to: String, hash: String },
-    Delete { name: String, hash: String },
+    Add {
+        name: String,
+        hash: String,
+    },
+    Replace {
+        name: String,
+        from: String,
+        to: String,
+    },
+    Propagate {
+        name: String,
+        from: String,
+        to: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        hash: String,
+    },
+    Delete {
+        name: String,
+        hash: String,
+    },
+    /// The definition `by` may look inside the opaque type `type` from now on.
+    Open {
+        #[serde(rename = "type")]
+        ty: String,
+        by: String,
+    },
+    /// It no longer may.
+    Close {
+        #[serde(rename = "type")]
+        ty: String,
+        by: String,
+    },
+}
+
+impl PatchOp {
+    /// What it did, as a line of an edit's summary.
+    pub fn line(&self) -> String {
+        match self {
+            PatchOp::Add { name, hash } => format!("+ {name}  {}", short_hash(hash)),
+            PatchOp::Replace { name, from, to } if from == to => format!("~ {name}  calls things by other names  (hash unchanged)"),
+            PatchOp::Replace { name, from, to } => format!("~ {name}  {} -> {}", short_hash(from), short_hash(to)),
+            PatchOp::Propagate { name, from, to } => format!("↻ {name}  {} -> {}  (dependency changed)", short_hash(from), short_hash(to)),
+            PatchOp::Rename { from, to, .. } => format!("→ {from} renamed to {to}  (hash unchanged)"),
+            PatchOp::Delete { name, .. } => format!("- {name}"),
+            PatchOp::Open { ty, by } => format!("+ {by} may look inside {ty}"),
+            PatchOp::Close { ty, by } => format!("- {by} may no longer look inside {ty}"),
+        }
+    }
+
+    /// The names it is about: both of a rename, and the type whose list it changes.
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            PatchOp::Add { name, .. } | PatchOp::Replace { name, .. } | PatchOp::Propagate { name, .. } | PatchOp::Delete { name, .. } => vec![name],
+            PatchOp::Rename { from, to, .. } => vec![from, to],
+            PatchOp::Open { ty, .. } | PatchOp::Close { ty, .. } => vec![ty],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +151,9 @@ pub struct EditRequest {
     pub skip_docs: bool,
     /// Guides written in this edit: (name, Markdown). Empty Markdown removes the guide.
     pub guides: Vec<(String, String)>,
+    /// Store who may look inside an opaque type with the type, as part of its hash, instead of
+    /// with the namespace. Only for building what older versions built, to the same hashes.
+    pub lists_in_types: bool,
 }
 
 fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<ShadowError> {
@@ -715,6 +774,7 @@ impl Codebase {
             self.preload(lib_defs).await?;
         }
         let mut ns: NsMap = base.clone();
+        let opaque = self.opaque_types(base);
         for (from, to) in &req.renames {
             self.guard(base, from, "rename", None)?;
             self.guard(base, to, "rename into", None)?;
@@ -778,8 +838,9 @@ impl Codebase {
                 }
                 ns.insert(n.clone(), h.clone());
             }
-            if next.is_some() {
+            if let Some(l) = &next {
                 ns.insert(ch.alias.clone(), ch.def.clone().unwrap());
+                self.check_sealed(&ns, &ch.alias, l)?;
             }
             match (&old_h, &ch.def) {
                 (Some(o), Some(d)) => {
@@ -868,6 +929,7 @@ impl Codebase {
             }
             ns.shift_remove(from);
             ns.insert(to.clone(), h.clone());
+            self.rename_friend(&mut ns, from, to);
             ops.push(PatchOp::Rename { from: from.clone(), to: to.clone(), hash: h });
         }
 
@@ -903,8 +965,12 @@ impl Codebase {
             let table_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::Table { .. })).collect();
 
             // 1. Types, in dependency order.
-            let made_types = self.made_as(&ns, Kind::Type, &type_decls);
+            let mut made_types = self.made_as(&ns, Kind::Type, &type_decls);
             let made_tables = self.made_as(&ns, Kind::Table, &table_decls);
+            let sealed = if type_decls.is_empty() { HashMap::new() } else { self.sealed_types(&ns) };
+            // Who may look inside the opaque types declared here.
+            let mut friends: IndexMap<String, Vec<String>> = IndexMap::new();
+            let opaque_before = self.opaque_types(&ns);
             let mut batch_types: IndexMap<String, String> = IndexMap::new();
             let none_terms: IndexSet<String> = IndexSet::new();
             for d in topo_types(&type_decls)? {
@@ -913,6 +979,18 @@ impl Codebase {
                     _ => resolve_type_decl(d, &self.name_ctx(&ns, &none_terms, &batch_types, &made_tables, &imports, &lookups))?,
                 };
                 td.name = made_types[d.name()].clone();
+                if !req.lists_in_types
+                    && let Some(list) = td.opaque.as_mut().map(std::mem::take)
+                {
+                    friends.insert(d.name().to_string(), list);
+                    // One stored with a list of its own stays the type it is.
+                    if let Some(Def::Type(old)) = ns.get(d.name()).and_then(|h| self.try_def(h)).as_deref()
+                        && old.opaque.is_some()
+                        && *old == (TypeDef { opaque: old.opaque.clone(), ..td.clone() })
+                    {
+                        td.opaque = old.opaque.clone();
+                    }
+                }
                 written.insert(d.name().to_string(), lookups.types());
                 // An asset is a value, named like one: the type-name lint is not for it.
                 if !td.trait_ && td.asset.is_none() {
@@ -921,8 +999,21 @@ impl Codebase {
                         findings.push((d.name().to_string(), f));
                     }
                 }
-                let def = Def::Type(td);
-                let h = def_hash(&def);
+                let mut def = Def::Type(td);
+                let mut h = def_hash(&def);
+                // A library's type of the same name and shape is the library's: this is another.
+                for i in 2u32.. {
+                    let Def::Type(td) = &mut def else { break };
+                    if td.opaque.is_none() || !sealed.contains_key(&h) {
+                        break;
+                    }
+                    let name = format!("{}~{i}", d.name());
+                    if made_types.values().all(|m| *m != name) && !opaque_before.contains_key(&name) {
+                        td.name = name.clone();
+                        made_types.insert(d.name().to_string(), name);
+                        h = def_hash(&def);
+                    }
+                }
                 self.put_def(&h, StoredDef::One { v: 1, def });
                 batch_types.insert(d.name().to_string(), h);
             }
@@ -946,6 +1037,9 @@ impl Codebase {
             }
             for (n, h) in &mut batch_types {
                 *h = ns[n].clone();
+            }
+            for (n, list) in friends {
+                ns.set_friends(&made_types[&n], list);
             }
 
             // 2b. Tables: declared in this patch, or stored tables whose key or row type moved.
@@ -1171,6 +1265,9 @@ impl Codebase {
             for r in s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n)) {
                 todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
             }
+            if !type_decls.is_empty() {
+                self.check_shut_out(&ns, &pending, &table_types, &env_base, &opaque_before, &type_decls).await?;
+            }
 
             // 6. Hash everything and record the changes. Terms that use a table in this batch are
             // hashed after it, and the table after its migration functions.
@@ -1383,11 +1480,56 @@ impl Codebase {
         }
         let written = self.settle(&ns, &refs, &now).await?;
         ns.set_written(written);
+        self.tidy_friends(&mut ns);
+        let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
+        unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
+        ops.extend(lists);
         Ok(Edited { ns, ops, unchanged, todos, holes, warnings })
     }
 
+    /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
+    /// definition that the edit writes, or derives again, was checked with the rest; one that
+    /// stays as it is has to check without the list too.
+    async fn check_shut_out(
+        &mut self,
+        ns: &NsMap,
+        pending: &Pending,
+        tables: &PendingTables,
+        base: &EnvBase,
+        before: &IndexMap<String, Opaque>,
+        decls: &[&Decl],
+    ) -> CbResult<()> {
+        let after = self.opaque_types(ns);
+        for (was, now) in before.iter().filter_map(|(made, was)| Some((was, after.get(made)?))) {
+            for f in was.friends.iter().filter(|f| !now.friends.contains(f) && !pending.contains_key(*f)) {
+                let Some(h) = ns.get(f) else { continue };
+                self.load_shallow([h]).await?;
+                let d = self.def(h);
+                let Some(t) = d.as_term() else { continue };
+                let t = by_name(t, h, &mut |_, _| None);
+                self.load_callees(ns, [&t]).await?;
+                let Err(e) = check_term(f, &t, matches!(*d, Def::Test(_)), &Env::with_base(self, ns, pending, tables, base)) else { continue };
+                let ty = &now.name;
+                let how = if e.id.as_deref() == Some("S0326") { "still looks inside it" } else { "does not check without that" };
+                let mut stay = now.friends.clone();
+                stay.push(f.clone());
+                return Err(Box::new(ShadowError::new(
+                    "check",
+                    format!("`{f}` is no longer on the list of `{ty}`, but {how}"),
+                    decls.iter().find(|d| d.name() == ty).map(|d| d.pos()),
+                    obj(&[("def", json!(ty)), ("by", json!(f))]),
+                    DiagParts::default().id("S0326").label(format!("`{f}` is not on this list")).notes(vec![e.text.clone()]).help(vec![
+                        Help::msg(format!("change `{f}` in the same edit")),
+                        Help::msg(format!("or leave it on the list: `opaque type {ty} = ... for {}`", stay.join(", "))),
+                    ]),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Is this name a pinned library's?
-    fn is_pinned(&self, ns: &NsMap, name: &str) -> bool {
+    pub(crate) fn is_pinned(&self, ns: &NsMap, name: &str) -> bool {
         let alias = name.split_once('.').map_or(name, |(a, _)| a);
         ns.get(alias).is_some_and(|h| self.is_lib_hash(h))
     }
@@ -1694,7 +1836,8 @@ impl Codebase {
             let mut rebased_from = None;
             if let Some(b) = req.base.clone().filter(|b| *b != cur.ns) {
                 let base_ns = self.get_ns(&b).await?;
-                let conflicts: Vec<&String> = touched.iter().filter(|n| base_ns.get(*n) != cur_ns.get(*n)).collect();
+                let lists = self.other_friends(&base_ns, &cur_ns, &touched).await?;
+                let conflicts: Vec<&String> = touched.iter().filter(|n| base_ns.get(*n) != cur_ns.get(*n) || lists.contains(*n)).collect();
                 if !conflicts.is_empty() {
                     let names: Vec<&str> = conflicts.iter().map(|s| s.as_str()).collect();
                     let detail: Vec<Value> = conflicts.iter().map(|n| json!({ "name": n, "expected": base_ns.get(*n), "actual": cur_ns.get(*n) })).collect();
@@ -1829,6 +1972,18 @@ impl Codebase {
             }
         }
         Err(err("contention", format!("branch '{branch}' is too contended; try again")))
+    }
+
+    /// The names of these that are the same opaque type in both namespaces, with other
+    /// definitions let inside.
+    async fn other_friends(&mut self, a: &NsMap, b: &NsMap, names: &[String]) -> CbResult<Vec<String>> {
+        if a.friends() == b.friends() {
+            return Ok(vec![]);
+        }
+        let same: Vec<(&String, &String)> = names.iter().filter_map(|n| Some((n, a.get(n).filter(|h| b.get(n) == Some(h))?))).collect();
+        self.load_shallow(same.iter().map(|(_, h)| h)).await?;
+        let differ = |h: &str| matches!(&*self.def(h), Def::Type(t) if t.opaque.is_some() && a.friends_of(t) != b.friends_of(t));
+        Ok(same.into_iter().filter(|(_, h)| differ(h)).map(|(n, _)| n.clone()).collect())
     }
 
     /// Names this edit added or changed that use a deprecated name, with the callout's text.

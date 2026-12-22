@@ -7,7 +7,7 @@ use fakehub::{FakeHubOptions, READ_TOKEN, fake_hub};
 use serde_json::{Value, json};
 use shadow_core::hash::hash_of;
 use shadow_store::http::HttpStore;
-use shadow_store::nsdelta::{self, Names};
+use shadow_store::nsdelta::{self, Names, Parts};
 use shadow_store::pack::{Pack, builtin_dictionary, write_pack};
 use shadow_store::packed::{FORMAT_KEY, INDEX_KEY, PackedStore};
 use shadow_store::packhost::Limits;
@@ -33,7 +33,7 @@ fn client(url: &str) -> PackedStore {
 
 fn ns_object(n: &Names) -> (String, String) {
     let m: serde_json::Map<String, Value> = n.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    (format!("ns/{}", hash_of(&json!({ "ns": m }))), nsdelta::render_full(n, None))
+    (format!("ns/{}", hash_of(&json!({ "ns": m }))), nsdelta::render_full(n, &Parts::new()))
 }
 
 #[tokio::test]
@@ -142,7 +142,7 @@ async fn namespaces_go_up_as_changes_and_come_back_whole() {
     assert_eq!(changes, 5);
     let fresh = client(&hub.url);
     let last = fresh.get(keys.last().unwrap()).await.unwrap().unwrap().body;
-    assert_eq!(last, nsdelta::render_full(&n, None));
+    assert_eq!(last, nsdelta::render_full(&n, &Parts::new()));
     shadow_core::verify::check_object(keys.last().unwrap(), &last).unwrap();
 }
 

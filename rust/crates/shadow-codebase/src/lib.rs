@@ -12,6 +12,7 @@ pub mod docs;
 mod edit;
 mod env;
 pub mod fix;
+mod friends;
 pub mod index;
 mod names;
 mod queries;
@@ -21,6 +22,7 @@ pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph,
 pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
+pub use friends::{Friends, Opaque};
 pub use index::Kind;
 pub use names::{Called, Naming, TableNames, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
@@ -38,11 +40,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// A namespace: names to hashes, in insertion order (stored namespaces are sorted), and what
-/// its code calls the hashes it refers to where the names leave that open (see [`names`]).
+/// A namespace: names to hashes, in insertion order (stored namespaces are sorted), who may
+/// look inside its opaque types (see [`friends`]), and what its code calls the hashes it refers
+/// to where the names leave that open (see [`names`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NsMap {
     names: IndexMap<String, String>,
+    friends: Friends,
     written: Written,
     /// Where a library's docs are read against its namespace ([`docs::docs_ns`]): the alias
     /// its own names are there under as well.
@@ -64,10 +68,10 @@ impl NsMap {
         self.written = written;
     }
 
-    /// The names alone, as a library release has them: what its code calls things matters to
-    /// whoever edits it, and nobody edits a release.
-    pub fn names_only(&self) -> NsMap {
-        self.names.clone().into()
+    /// The namespace as a library release has it. What its code calls things is left out: that
+    /// matters to whoever edits it, and nobody edits a release.
+    pub fn for_release(&self) -> NsMap {
+        NsMap { names: self.names.clone(), friends: self.friends.clone(), ..NsMap::default() }
     }
 
     /// Every name that holds `hash`: definitions with the same body share one.
@@ -145,13 +149,19 @@ struct StoredNs {
     v: u32,
     names: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    friends: Friends,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     written: Written,
+    /// Parts that a newer version of Shadowlang keeps there.
+    #[serde(flatten)]
+    newer: IndexMap<String, Value>,
 }
 
 impl StoredNs {
     /// What the namespace's key is the hash of.
     fn hashed(&self) -> Value {
-        shadow_core::verify::namespace_value(json!(self.names), Some(json!(self.written)))
+        let known = [("friends", json!(self.friends)), ("written", json!(self.written))].map(|(k, v)| (k.to_string(), v));
+        shadow_core::verify::namespace_value(json!(self.names), known.into_iter().chain(self.newer.clone()))
     }
 }
 
@@ -643,22 +653,29 @@ impl Codebase {
         if !shadow_core::hash::hashes_to(h, &s.hashed()) {
             return Err(bad());
         }
-        let ns = NsMap { names: s.names, written: s.written, alias: None };
+        if let Some(part) = s.newer.keys().next() {
+            return Err(err(
+                "integrity",
+                format!("namespace {} keeps `{part}`, which this version of Shadowlang does not know; use a newer one", short_hash(h)),
+            ));
+        }
+        let ns = NsMap { names: s.names, friends: s.friends, written: s.written, alias: None };
         self.ns_cache.insert(h.to_string(), ns.clone());
         Ok(ns)
     }
 
     /// Store a namespace (sorted by name). Returns its hash.
     pub fn put_ns(&mut self, ns: &NsMap) -> String {
-        let NsMap { mut names, mut written, .. } = ns.clone();
+        let NsMap { mut names, mut friends, mut written, .. } = ns.clone();
         names.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        friends.sort_by(|a, _, b, _| utf16_cmp(a, b));
         written.sort_by(|a, _, b, _| utf16_cmp(a, b));
         // A namespace takes its definitions' hash version (see `version_for`).
         let v = shadow_core::hash::version_for(names.values().map(String::as_str));
-        let s = StoredNs { v: 1, names, written };
+        let s = StoredNs { v: 1, names, friends, written, newer: IndexMap::new() };
         let h = shadow_core::hash::try_hash_with(v, &s.hashed()).expect("names always hash");
         self.put_object(format!("ns/{h}"), serde_json::to_string(&s).unwrap());
-        self.ns_cache.insert(h.clone(), NsMap { names: s.names, written: s.written, alias: None });
+        self.ns_cache.insert(h.clone(), NsMap { names: s.names, friends: s.friends, written: s.written, alias: None });
         h
     }
 

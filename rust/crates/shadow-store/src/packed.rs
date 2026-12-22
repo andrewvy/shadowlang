@@ -337,9 +337,9 @@ impl PackedStore {
         let Some((raw, as_stored)) = self.get_packed(key).await? else { return Ok(None) };
         let Some(h) = key.strip_prefix("ns/") else { return Ok(Some(raw)) };
         match nsdelta::parse(&raw) {
-            Some(Stored::Change { written, .. }) => {
+            Some(Stored::Change { parts, .. }) => {
                 let (names, _) = self.read_ns(h).await?.expect("read just now");
-                Ok(Some(nsdelta::render_full(&names, written.as_ref())))
+                Ok(Some(nsdelta::render_full(&names, &parts)))
             }
             Some(Stored::Full { names, .. }) => {
                 self.remember_ns(h, Arc::new(names), if as_stored { 0 } else { UNKNOWN_DEPTH });
@@ -352,14 +352,13 @@ impl PackedStore {
     /// How a namespace written in a pack is stored: as a change when that is worth it.
     fn encode_ns(&self, key: &str, body: String) -> String {
         let Some(h) = key.strip_prefix("ns/") else { return body };
-        let Some(Stored::Full { names, written }) = nsdelta::parse(&body) else { return body };
-        let written = written.as_ref();
+        let Some(Stored::Full { names, parts }) = nsdelta::parse(&body) else { return body };
         let names = Arc::new(names);
         // Only if the reader gives back these very bytes.
         // Never as a change from itself: written again after a read (an edit that leaves the
         // names as they were), that would be a loop no store can rebuild.
         let bases: Vec<(String, Arc<Names>, usize)> = self.known.lock().unwrap().iter().filter(|(x, _, _)| x != h).cloned().collect();
-        let change = (nsdelta::render_full(&names, written) == body).then(|| nsdelta::encode(&names, written, &bases)).flatten();
+        let change = (nsdelta::render_full(&names, &parts) == body).then(|| nsdelta::encode(&names, &parts, &bases)).flatten();
         match change {
             Some((change, depth)) => {
                 self.remember_ns(h, names, depth);

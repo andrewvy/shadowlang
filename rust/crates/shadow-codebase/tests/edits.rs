@@ -490,6 +490,11 @@ fn kept_names(step: &str) -> Value {
     }
 }
 
+/// An edit as the corpus has it, when who may look inside an opaque type was part of its hash.
+fn request(source: String) -> EditRequest {
+    EditRequest { source: Some(source), author: "corpus".into(), intent: "corpus".into(), lists_in_types: true, ..Default::default() }
+}
+
 #[test]
 fn edits_match_the_corpus() {
     shadow_core::hash::set_write_version("sh1").unwrap(); // fixtures recorded with sh1 hashes
@@ -509,9 +514,7 @@ fn edits_match_the_corpus() {
             let source = std::fs::read_to_string(root.join(step["file"].as_str().unwrap())).unwrap();
             let got = rt.block_on(async {
                 let base = cb.get_ns(step["base"].as_str().unwrap()).await?;
-                let r = cb
-                    .compute_edit(&base, &EditRequest { source: Some(source), author: "corpus".into(), intent: "corpus".into(), ..Default::default() })
-                    .await?;
+                let r = cb.compute_edit(&base, &request(source)).await?;
                 let kept = json!(r.ns.written());
                 assert_eq!(kept, kept_names(step["file"].as_str().unwrap()), "{}", step["file"]);
                 let names = without_newer_facts(&cb, r.ns.into_iter().collect());
@@ -539,9 +542,7 @@ fn edits_match_the_corpus() {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             rt.block_on(async {
                 let base: NsMap = cb.get_ns(&base_h).await.unwrap();
-                let r = cb
-                    .compute_edit(&base, &EditRequest { source: Some(source.clone()), author: "corpus".into(), intent: "corpus".into(), ..Default::default() })
-                    .await;
+                let r = cb.compute_edit(&base, &request(source.clone())).await;
                 match r {
                     Ok(r) => {
                         let recorded = without_newer_facts(&cb, r.ns.clone());

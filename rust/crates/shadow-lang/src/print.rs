@@ -362,7 +362,7 @@ fn print_type_def(name: &str, d: &TypeDef, names: &dyn Names) -> String {
         return format!("asset {name} = {}", lit_text(&Value::String(format!("sha256:{}", a.sha256))));
     }
     let tps: Vec<String> = d.params.clone().unwrap_or_default();
-    // Who may see inside is part of the type: printed without it, the type would be read back open.
+    // Printed without who may see inside, the type would be read back open to nobody, or to all.
     let (opaque, friends) = match d.opaque.as_deref() {
         None => ("", String::new()),
         Some([]) => ("opaque ", String::new()),

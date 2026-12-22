@@ -991,6 +991,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     (Some(a1), Some(b1)) => rows.push(format!("~ {n}  {} -> {}", short_hash(a1), short_hash(b1))),
                 }
             }
+            rows.extend(ws.envs.cb.list_ops(&x, &y).await?.iter().map(|op| op.line()));
             out(json, &if rows.is_empty() { "(identical)".into() } else { rows.join("\n") }, json!(rows));
             Ok(0)
         }
