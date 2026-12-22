@@ -1,7 +1,7 @@
 //! A set of changes gives one namespace, whatever order they arrive in and whatever the clocks of
 //! those who made them say.
 
-use shadow_codebase::{Candidate, Change, Codebase, EditRequest, EditResult, Held, Move, NsMap};
+use shadow_codebase::{Candidate, Change, Codebase, EditRequest, EditResult, Held, Move, NsMap, Undo};
 use shadow_store::MemoryStore;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -204,8 +204,16 @@ async fn code_without(made: &[(String, EditRequest)], gone: &BTreeSet<String>) -
     Some(code(&mut cb, "main").await)
 }
 
+/// The change that took others back or brought them back, and what it says of them.
+async fn undone(cb: &mut Codebase, r: &EditResult) -> (String, Undo) {
+    let id = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
+    let c = cb.get_change(&id).await.unwrap();
+    (id, c.undo.unwrap())
+}
+
 /// A change that is taken back, with what builds on it, leaves what there would be if nobody had
-/// made them, and brought back, what there was. It is refused where the rest couldn't have been made.
+/// made them, and brought back, what there was. It is refused only where the rest couldn't have
+/// been made. (Where that is so and it works, what needed them has been written again since.)
 #[tokio::test]
 async fn a_change_taken_back_might_as_well_not_have_been_made() {
     let mut compared = [0, 0];
@@ -226,14 +234,22 @@ async fn a_change_taken_back_might_as_well_not_have_been_made() {
                 r = cb.back_out(id, &on, true, "agent:a").await;
             }
             let without = code_without(&made, &gone).await;
-            compared[r.is_ok() as usize] += 1;
-            if let Err(e) = r {
-                assert!(e.code == "conflict" && without.is_none(), "{at}\n{}\n{without:#?}", e.message());
-                continue;
-            }
-            assert_eq!(Some(code(&mut cb, &on).await), without, "{at}");
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    assert!(e.code == "conflict" && without.is_none(), "{at}\n{}\n{without:#?}", e.message());
+                    compared[0] += 1;
+                    continue;
+                }
+            };
             adds_up(&mut cb, &on, &log).await;
-            cb.pick(id, &on, "agent:a").await.unwrap();
+            if without.is_some() {
+                assert_eq!(Some(code(&mut cb, &on).await), without, "{at}");
+                compared[1] += 1;
+            }
+            let (out, undo) = undone(&mut cb, &r).await;
+            assert_eq!((undo.change, undo.out.into_iter().collect(), undo.back), (id.clone(), gone, vec![]), "{at}");
+            cb.back_out(&out, &on, false, "agent:a").await.unwrap();
             assert_eq!(cb.ns_hash_of(&on).await.unwrap(), end, "{at}, and back");
         }
     }
@@ -253,32 +269,90 @@ async fn changes_go_and_come_back_one_after_the_other() {
         for _ in 0..14 {
             let i = rng.below(made.len());
             let id = &made[i].0;
-            let mut then = gone.clone();
-            let back = then.remove(id);
-            let r = if back {
-                cb.pick(id, "main", "agent:a").await
-            } else {
-                then.insert(id.clone());
-                cb.back_out(id, "main", false, "agent:a").await
-            };
+            let back = gone.contains(id);
+            let r = if back { cb.pick(id, "main", "agent:a").await } else { cb.back_out(id, "main", false, "agent:a").await };
             let what = format!("{} {i}", if back { "back with" } else { "without" });
             let at = format!("round {round}: {log:#?}\n{what}");
-            if r.as_ref().is_err_and(|e| e.code == "dependents") {
-                continue;
+            let mut then = gone.clone();
+            match &r {
+                Err(e) if e.code == "dependents" => continue,
+                Err(_) if back => _ = then.remove(id),
+                Err(_) => _ = then.insert(id.clone()),
+                Ok(r) => {
+                    let (_, undo) = undone(&mut cb, r).await;
+                    // One that comes back brings the ones it was made on, and nothing else goes along.
+                    let (needs, _) = (cb.explore(std::slice::from_ref(id)).await.unwrap(), assert_eq!(undo.out.is_empty(), back, "{at}"));
+                    assert!(undo.out.iter().all(|c| c == id) && undo.back.iter().all(|c| gone.contains(c) && needs.nodes.contains_key(c)), "{at}");
+                    then.extend(undo.out);
+                    undo.back.iter().for_each(|c| _ = then.remove(c));
+                    assert_eq!(then.contains(id), !back);
+                }
             }
             let left = code_without(&made, &then).await;
-            compared[r.is_ok() as usize] += 1;
             if let Err(e) = r {
                 assert!(e.code == "conflict" && left.is_none(), "{at}\n{}\n{left:#?}", e.message());
+                compared[0] += 1;
                 continue;
             }
-            assert_eq!(Some(code(&mut cb, "main").await), left, "{at}");
             adds_up(&mut cb, "main", &log).await;
+            if left.is_some() {
+                assert_eq!(Some(code(&mut cb, "main").await), left, "{at}");
+                compared[1] += 1;
+            }
             log.push(what);
             gone = then;
         }
     }
     assert!(compared[0] > 0 && compared[1] > 200, "{compared:?}");
+}
+
+/// Any change of a branch goes elsewhere with what it needs, and gives there what those of them
+/// give that nothing of it takes back.
+#[tokio::test]
+async fn a_change_goes_elsewhere_with_what_it_needs() {
+    let mut compared = 0;
+    for round in 1..=30 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ round);
+        let mut cb = fresh().await;
+        cb.fork("main", "start").await.unwrap();
+        let (made, mut log) = any_history(&mut cb, &mut rng, 9).await;
+        let start = change_ids(&mut cb, "main").await.into_iter().find(|id| !made.iter().any(|(c, _)| c == id)).unwrap();
+        cb.pick(&start, "start", "agent:a").await.unwrap();
+        for _ in 0..8 {
+            let mut all = change_ids(&mut cb, "main").await;
+            all.retain(|id| *id != start);
+            let with_dependents = rng.below(3) == 0;
+            log.extend(any_back_out(&mut cb, &mut rng, "main", &all, with_dependents).await);
+        }
+        for id in change_ids(&mut cb, "main").await {
+            let on = format!("with {id}");
+            cb.fork("start", &on).await.unwrap();
+            cb.pick(&id, &on, "agent:a").await.unwrap();
+            adds_up(&mut cb, &on, &log).await;
+            let (ptr, _) = cb.get_branch(&on).await.unwrap().unwrap();
+            let heads = cb.branch_heads(&ptr).await.unwrap();
+            let g = cb.explore(&heads).await.unwrap();
+            // The last word on each change counts.
+            let mut left: BTreeSet<&String> = BTreeSet::new();
+            for c in g.order(&g.closure(&heads)).iter().map(|c| &g.nodes[c]) {
+                match &c.undo {
+                    None => _ = left.insert(&c.id),
+                    Some(u) => {
+                        u.out.iter().for_each(|c| _ = left.remove(c));
+                        left.extend(&u.back);
+                    }
+                }
+            }
+            let gone: BTreeSet<String> = made.iter().map(|(c, _)| c).filter(|c| !left.contains(c)).cloned().collect();
+            let without = code_without(&made, &gone).await;
+            if without.is_some() {
+                let what = cb.get_change(&id).await.unwrap().intent;
+                assert_eq!(Some(code(&mut cb, &on).await), without, "round {round}: {log:#?}\n{what}, elsewhere");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 200, "{compared}");
 }
 
 /// Two people whose changes touch different names, and call each other's.

@@ -55,16 +55,17 @@
 //! too. While it lasts, the name follows that one candidate and what led to it, and nothing the
 //! others did to the name is applied.
 //!
-//! A change is taken back by another one ([`Codebase::back_out`]), which writes the names it
-//! moved again as they were before, and says so (`undo`: the change, and all that was taken
-//! back). So a set only grows: that a change was backed out goes where any change goes, with a
-//! merge, a request or a pick, and a branch that still has the change doesn't bring it back.
-//! (Before, a back-out took the change out of the branch's set, which only the branch's patch
-//! says: `SetInfo::removed`.)
+//! A change is taken back by another one, which says so (`undo`, see [`undo`]). Where one side
+//! took a change back, the other side's version of a name is no conflict if it was made without
+//! that change. If it was made on it, it is one.
 
-use crate::edit::{Arrived, Edited, PatchObj, PatchOp, Todo};
-use crate::friends::{Lists, is_pair, pair};
-use crate::names::{Came, Refs};
+mod undo;
+
+pub use undo::Undo;
+
+use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
+use crate::friends::{Lists, in_pair, is_pair, pair};
+use crate::names::Came;
 use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Naming, NsMap, Written, err, err_with, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
@@ -75,9 +76,11 @@ use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, short_hash};
 use shadow_lang::core::direct_deps;
+use std::cell::LazyCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
+use undo::Standing;
 
 /// How many objects to read from the store at once while walking a set.
 const PARALLEL_READS: usize = 16;
@@ -204,18 +207,6 @@ pub struct ChangeRecord {
     pub undo: Option<Undo>,
 }
 
-/// What a change says that takes others back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Undo {
-    /// The change it backs out, or brings back when it isn't `out`.
-    pub change: String,
-    pub out: bool,
-    /// All that it takes back, in UTF-16 order: that change, or what kept it out, and whatever
-    /// went along.
-    pub took: Vec<String>,
-}
-
 /// A change as read: a change record, or a patch from before change sets read as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
@@ -266,7 +257,8 @@ impl Change {
     }
 
     /// Each name the change touches, in the order its moves touch them, with its effect. Who may
-    /// look inside what is there as [`pair`]s, open or not at all.
+    /// look inside what is there as [`pair`]s, open or not at all. Last the names it keeps as
+    /// they are ([`Undo::kept`]).
     pub fn touches(&self) -> IndexMap<String, Effect> {
         fn put(out: &mut IndexMap<String, Effect>, name: &str, prior: Option<&str>, result: Option<&str>) {
             let e = out.entry(name.to_string()).or_insert((prior.map(str::to_string), None));
@@ -286,19 +278,14 @@ impl Change {
                 Move::Close { ty, by } => put(&mut out, &pair(ty, by), Some("open"), None),
             }
         }
+        for (name, is) in self.undo.iter().flat_map(|u| &u.kept) {
+            out.entry(name.clone()).or_insert_with(|| (is.clone(), is.clone()));
+        }
         out
     }
 
     fn order_key(&self) -> (String, String) {
         (self.time.clone(), self.id.clone())
-    }
-
-    /// Whether it moved something that `other`, which it depends on, had moved. What a patch from
-    /// before change sets relies on isn't kept, so that is taken to be all before it.
-    fn is_on(&self, other: &Change) -> bool {
-        let (mine, theirs) = (self.touches(), other.touches());
-        let lets_in = |by: &String| other.moves.iter().any(|m| matches!(m, Move::Open { by: b, .. } if b == by));
-        self.legacy || other.legacy || mine.keys().any(|n| theirs.contains_key(n) || lets_in(n))
     }
 }
 
@@ -337,7 +324,8 @@ pub struct SetInfo {
     pub legacy: Vec<String>,
     /// Hash of the map (stored as a namespace) from each name to the change that last moved it.
     pub by: String,
-    /// The other changes that last moved a name, where independent ones left it the same.
+    /// The other changes that last moved a name, where independent ones are not in conflict
+    /// ([`Moved::also`]).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub also: IndexMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -399,10 +387,34 @@ pub struct Moved {
     /// The change that last moved each name: of several, the one made first, or for who may
     /// look inside what, one that lets them in.
     pub by: NsMap,
-    /// The others that last moved it, where they left it the same.
+    /// The others that last moved it, where they left it the same, or where what one of them took
+    /// back is all that they differ by.
     pub also: IndexMap<String, Vec<String>>,
     /// The names that independent changes last moved to different results.
     pub held: Vec<Held>,
+}
+
+impl Moved {
+    /// From the changes that moved each name last. Where they left a name at different things,
+    /// `settles` may put the one first that it follows.
+    fn of(last: IndexMap<String, Vec<Candidate>>, settles: impl Fn(&str, &mut Vec<Candidate>) -> bool) -> Moved {
+        let mut out = Moved::default();
+        for (name, mut last) in last {
+            let mut held = false;
+            if is_pair(&name) {
+                last.sort_by_key(|c| c.hash.is_none());
+            } else if last.iter().any(|c| c.hash != last[0].hash) {
+                held = !settles(&name, &mut last);
+            }
+            out.by.insert(name.clone(), last[0].change.clone());
+            if held {
+                out.held.push(Held { name, candidates: last });
+            } else if last.len() > 1 {
+                out.also.insert(name, last.into_iter().skip(1).map(|c| c.change).collect());
+            }
+        }
+        out
+    }
 }
 
 /// Changes read from the store, with their dependencies.
@@ -484,165 +496,10 @@ impl Graph {
         sorted(out)
     }
 
-    /// The changes of `all` that build on some of them, directly or not: what they moved had been
-    /// moved by one of those, or what they wrote uses a name that is there only because of those.
-    /// Code that uses what one of them changed is not meant: it goes by the name.
-    fn building_on(&self, some: &HashSet<String>, all: &HashSet<String>) -> HashSet<String> {
-        let order = self.order(all);
-        let touched: HashMap<&String, _> = order.iter().map(|id| (id, self.nodes[id].touches())).collect();
-        let mut movers: HashMap<&String, Vec<&String>> = HashMap::new();
-        order.iter().for_each(|id| touched[id].keys().for_each(|n| movers.entry(n).or_default().push(id)));
-        let leaves = |id: &String, n: &String| touched[id][n].1.is_some();
-        let mut under = some.clone();
-        loop {
-            let found = under.len();
-            for id in &order {
-                let c = &self.nodes[id];
-                let on: Vec<&String> = c.deps.iter().filter(|d| under.contains(*d)).collect();
-                if on.is_empty() || under.contains(id) {
-                    continue;
-                }
-                // Whether what is called `n` after `d` was there before those that go.
-                let was_there = |n: &String, d: &String| {
-                    let (mut n, mut d) = (n, d);
-                    while under.contains(d) {
-                        let of = &self.nodes[d];
-                        for m in of.moves.iter().rev() {
-                            if let Move::Rename { from, to, .. } = m
-                                && to == n
-                            {
-                                n = from;
-                            }
-                        }
-                        match of.deps.iter().find(|d| touched.get(d).is_some_and(|t| t.contains_key(n))) {
-                            Some(before) => d = before,
-                            None => return false,
-                        }
-                    }
-                    leaves(d, n)
-                };
-                let brought = |n: &String| {
-                    let mut by = on.iter().filter(|d| touched[**d].contains_key(n)).peekable();
-                    let there = || movers[n].iter().rev().find(|id| !under.contains(**id)).is_some_and(|id| leaves(id, n));
-                    by.peek().is_some() && !by.any(|d| was_there(n, d)) && !there()
-                };
-                let mut uses = c.uses.values().chain(c.written.values().flat_map(|m| m.values()).flat_map(Called::names));
-                if uses.any(brought) || on.iter().any(|d| c.is_on(&self.nodes[*d])) {
-                    under.insert(id.clone());
-                }
-            }
-            if under.len() == found {
-                return under.difference(some).cloned().collect();
-            }
-        }
-    }
-
-    /// What these changes did to the names, all together.
-    fn did(&self, changes: &HashSet<String>) -> Did {
-        let mut out = Did::default();
-        self.order(changes).iter().for_each(|id| out.add(&self.nodes[id]));
-        out
-    }
-
-    /// The changes of a set that backed others out or brought them back.
-    fn turns(&self, set: &HashSet<String>) -> Turns {
-        let mut out = Turns::default();
-        for id in self.order(set) {
-            let c = &self.nodes[&id];
-            let Some(u) = &c.undo else { continue };
-            let before = self.closure(&c.deps);
-            let after = out.0.iter().filter(|(t, x)| x.of == u.change && before.contains(*t)).map(|(t, _)| t.clone()).collect();
-            out.0.insert(id, Turn { of: u.change.clone(), out: u.out, after, took: u.took.iter().cloned().collect() });
-        }
-        out
-    }
-
-    /// How a branch that has the changes `all`, and these names, loses what `gone` did.
-    fn back(&self, gone: &HashSet<String>, all: &HashSet<String>, ns: &NsMap) -> CbResult<Back> {
-        let cancelled = self.turns(all).cancelled(gone, all);
-        let did = self.did(&gone.difference(&cancelled).cloned().collect());
-        let (now, was) = (self.last_moved(all), self.last_moved(&all.difference(gone).cloned().collect()));
-        let held = |last: &IndexMap<String, Vec<Candidate>>, n: &str| last.get(n).is_some_and(|c| c.iter().any(|x| x.hash != c[0].hash));
-        if let Some(n) = did.names.iter().find(|n| held(&was, n)) {
-            return Err(err_with(
-                "conflict",
-                format!("without what is to be backed out, `{n}` is changed two ways again"),
-                obj(&[("name", json!(n))]),
-                DiagParts::default().help(vec![shadow_core::error::Help::msg(format!("write `{n}` as it should be instead"))]),
-            ));
-        }
-        let before = |n: &str| was.get(n).map(|c| &c[0]).filter(|c| c.hash.is_some());
-        let mut here = ns.clone();
-        let mut out = Back { lists: did.lists, ..Back::default() };
-        // Names first: what calls these definitions keeps calling them.
-        let mut renamed = did.renamed;
-        renamed.retain(|to, from| here.contains_key(to) && before(from).is_some());
-        let mut wrote: HashSet<&str> = did.wrote.iter().filter(|n| now[*n].first().is_some_and(|c| gone.contains(&c.change))).map(String::as_str).collect();
-        let back: Vec<(String, String)> = renamed.iter().map(|(to, from)| (to.clone(), from.clone())).collect();
-        for (to, from) in &back {
-            if wrote.remove(to.as_str()) {
-                wrote.insert(from);
-            }
-        }
-        while !renamed.is_empty() {
-            let free = renamed.iter().position(|(_, from)| !renamed.contains_key(from));
-            let Some((to, from)) = free.and_then(|i| renamed.shift_remove_index(i)) else {
-                let names: Vec<String> = renamed.keys().map(|n| format!("`{n}`")).collect();
-                return Err(err("conflict", format!("{} traded names in what is to be backed out: rename them by hand", names.join(" and "))));
-            };
-            if let Some(hash) = here.shift_remove(&from) {
-                out.renames.push(Move::Delete { name: from.clone(), hash });
-            }
-            let hash = here.shift_remove(&to).expect("a name that is there");
-            here.insert(from.clone(), hash.clone());
-            out.renames.push(Move::Rename { from: to, to: from, hash });
-        }
-        for name in did.names {
-            let (is, then) = (here.get(&name).cloned(), before(&name));
-            match (is, then) {
-                (Some(hash), None) => out.moves.push(Move::Delete { name, hash }),
-                (Some(from), Some(c)) if wrote.contains(name.as_str()) => {
-                    out.wrote.insert(name.clone(), c.change.clone());
-                    out.moves.push(Move::Move { name, from, to: c.hash.clone().expect("a definition") });
-                }
-                (None, Some(c)) => {
-                    out.wrote.insert(name.clone(), c.change.clone());
-                    out.moves.push(Move::Add { name, hash: c.hash.clone().expect("a definition") });
-                }
-                // It stays as another change left it, which one of `gone` was in conflict with.
-                (is, _) if held(&now, &name) => {
-                    let other = || now[&name].iter().find_map(|c| c.hash.clone());
-                    out.settles.extend(
-                        is.map(|h| PatchOp::Replace { name: name.clone(), from: h.clone(), to: h })
-                            .or_else(|| Some(PatchOp::Delete { name: name.clone(), hash: other()? })),
-                    );
-                }
-                _ => {}
-            }
-        }
-        Ok(out)
-    }
-
-    /// The change of a set that `name` is gone since, whatever it was called last.
-    fn taken_by(&self, set: &HashSet<String>, name: &str) -> Option<&Change> {
-        let last = self.last_moved(set);
-        let mut name = name.to_string();
-        let mut seen = HashSet::new();
-        loop {
-            let c = last.get(&name)?.first().filter(|c| c.hash.is_none())?;
-            let c = &self.nodes[&c.change];
-            let to = c.moves.iter().find_map(|m| if let Move::Rename { from, to, .. } = m { (*from == name).then_some(to) } else { None });
-            match to {
-                Some(to) if seen.insert(name) => name = to.clone(),
-                _ => return Some(c),
-            }
-        }
-    }
-
     /// For each name the changes of `subset` touch, the ones that touched it last, with what each
     /// left there: none of them depends on another. More than one means independent changes
-    /// moved the same name.
-    fn last_moved(&self, subset: &HashSet<String>) -> IndexMap<String, Vec<Candidate>> {
+    /// moved the same name. Only what those did counts that `counts` says so of.
+    fn last_moved(&self, subset: &HashSet<String>, counts: &dyn Fn(&Change) -> bool) -> IndexMap<String, Vec<Candidate>> {
         // Newest first, so every change is seen after all the changes that depend on it, each
         // passing down the names it and those above it touched.
         let mut covered: HashMap<&str, Marks> = HashMap::new();
@@ -650,7 +507,7 @@ impl Graph {
         for id in self.order(subset).iter().rev() {
             let c = &self.nodes[id];
             let mut down = covered.remove(id.as_str()).unwrap_or_default();
-            for (n, (_, hash)) in c.touches() {
+            for (n, (_, hash)) in if counts(c) { c.touches() } else { IndexMap::new() } {
                 let last = out.entry(n);
                 let new = down.mark(last.index());
                 let last = last.or_default();
@@ -673,19 +530,9 @@ impl Graph {
 
     /// Which changes of a set last moved each name, and the conflicts among them.
     pub fn analyze(&self, subset: &HashSet<String>) -> Moved {
-        let mut out = Moved::default();
-        for (name, mut last) in self.last_moved(subset) {
-            if is_pair(&name) {
-                last.sort_by_key(|c| c.hash.is_none());
-            }
-            out.by.insert(name.clone(), last[0].change.clone());
-            if !is_pair(&name) && last.iter().any(|c| c.hash != last[0].hash) {
-                out.held.push(Held { name, candidates: last });
-            } else if last.len() > 1 {
-                out.also.insert(name, last.into_iter().skip(1).map(|c| c.change).collect());
-            }
-        }
-        out
+        let undone = subset.iter().any(|id| self.nodes[id].undo.is_some());
+        let standing = LazyCell::new(|| Standing::new(self, subset));
+        Moved::of(self.last_moved(subset, &|_| true), |name, last| undone && standing.settles(name, last))
     }
 
     /// The names that several changes of a set last moved.
@@ -698,9 +545,17 @@ impl Graph {
         for h in &moved.held {
             of(&h.name, &h.candidates[0].change, false);
         }
-        for n in moved.also.keys().filter(|n| !is_pair(n)) {
+        // Without a back-out among them they left it the same.
+        let undone = self.nodes.values().any(|c| c.undo.is_some());
+        let mut touched: HashMap<&String, IndexMap<String, Effect>> = HashMap::new();
+        let mut leaves = |c: &'a String, n: &String| {
+            let touched = touched.entry(c).or_insert_with(|| self.nodes.get(c).map(Change::touches).unwrap_or_default());
+            touched.get(n).and_then(|e| e.1.clone())
+        };
+        for (n, others) in moved.also.iter().filter(|(n, _)| !is_pair(n)) {
             if let Some(holder) = moved.by.get(n) {
-                of(n, holder, true);
+                let is = undone.then(|| leaves(holder, n));
+                of(n, holder, others.iter().all(|c| is.as_ref().is_none_or(|is| leaves(c, n) == *is)));
             }
         }
         out
@@ -711,23 +566,34 @@ impl Graph {
     fn lists(&self, by: &NsMap) -> Lists {
         let mut out = Lists::new();
         for (name, c) in by.iter().filter(|(n, _)| is_pair(n)) {
-            for m in self.nodes.get(c).into_iter().flat_map(|c| &c.moves) {
+            let Some(c) = self.nodes.get(c) else { continue };
+            for m in &c.moves {
                 if let Move::Open { ty, by } | Move::Close { ty, by } = m
                     && pair(ty, by) == *name
                 {
                     out.entry(ty.clone()).or_default().insert(by.clone(), matches!(m, Move::Open { .. }));
                 }
             }
+            if let (Some(is), Some((ty, by))) = (c.undo.as_ref().and_then(|u| u.kept.get(name)), in_pair(name)) {
+                out.entry(ty.to_string()).or_default().insert(by.to_string(), is.is_some());
+            }
         }
         out
     }
 }
 
-/// Which of the names, or of the renames, of a set are marked, by number.
+/// Which of the names, the renames or the changes of a set are marked, by number.
 #[derive(Clone, Default)]
 struct Marks(Vec<u64>);
 
 impl Marks {
+    /// The first `n`.
+    fn first(n: usize) -> Marks {
+        let mut out = Marks::default();
+        (0..n).for_each(|i| _ = out.mark(i));
+        out
+    }
+
     /// Mark one. False if it was already.
     fn mark(&mut self, i: usize) -> bool {
         if self.0.len() <= i / 64 {
@@ -748,134 +614,11 @@ impl Marks {
         all.iter_mut().zip(some).for_each(|(a, b)| *a |= b);
         self.0 = all;
     }
-}
 
-/// A change that backed another one out or brought it back, as its [`Undo`] says.
-struct Turn {
-    of: String,
-    out: bool,
-    took: HashSet<String>,
-    /// The turns of the same one that came before it.
-    after: HashSet<String>,
-}
-
-/// The turns of a set, in order.
-#[derive(Default)]
-struct Turns(IndexMap<String, Turn>);
-
-impl Turns {
-    /// The changes of a set that are taken back there, each with the turn that did it.
-    fn taken_back(&self, set: &HashSet<String>) -> HashMap<&String, &String> {
-        let mut out: HashMap<&String, &String> = HashMap::new();
-        for (id, t) in self.0.iter().rev().filter(|(id, _)| set.contains(*id)) {
-            if !out.contains_key(id) {
-                t.took.iter().for_each(|c| _ = out.entry(c).or_insert(id));
-            }
-        }
-        out
+    /// What both mark.
+    fn both(&self, other: &Marks) -> Marks {
+        Marks(self.0.iter().zip(&other.0).map(|(a, b)| a & b).collect())
     }
-
-    /// Those of `some` changes of a set that come to nothing together: the ones that took back
-    /// only others of them, with those.
-    fn cancelled(&self, some: &HashSet<String>, set: &HashSet<String>) -> HashSet<String> {
-        let gone = self.taken_back(set);
-        let both = self.0.iter().filter(|(id, t)| some.contains(*id) && !gone.contains_key(id) && t.took.is_subset(some));
-        both.flat_map(|(id, t)| t.took.iter().chain([id])).cloned().collect()
-    }
-
-    /// The others that went along with a change where these turns of it backed it out, or where
-    /// what they took back did.
-    fn along(&self, turns: &HashSet<String>) -> HashSet<String> {
-        let (mut todo, mut seen, mut out) = (turns.iter().collect::<Vec<_>>(), HashSet::new(), HashSet::new());
-        while let Some(id) = todo.pop() {
-            let Some(t) = self.0.get(id).filter(|_| seen.insert(id)) else { continue };
-            for c in t.took.iter().filter(|c| **c != t.of) {
-                if self.0.get(c).is_some_and(|x| x.of == t.of) {
-                    todo.push(c);
-                } else if t.out {
-                    out.insert(c.clone());
-                }
-            }
-        }
-        out
-    }
-
-    /// Where a set has what change `id` did: in the change itself, or in the last ones that brought
-    /// it back. Or, for `out`, the last ones that keep it out.
-    fn last(&self, id: &str, out: bool, set: &HashSet<String>) -> HashSet<String> {
-        let gone = self.taken_back(set);
-        let of: Vec<(&String, &Turn)> = self.0.iter().filter(|(t, x)| x.of == id && x.out == out && set.contains(*t) && !gone.contains_key(t)).collect();
-        let last = of.iter().filter(|(t, _)| !of.iter().any(|(_, x)| x.after.contains(*t)));
-        let mut last: HashSet<String> = last.map(|(t, _)| t.to_string()).collect();
-        if last.is_empty() && !out && !gone.contains_key(&id.to_string()) {
-            last.insert(id.to_string());
-        }
-        last
-    }
-}
-
-/// What some changes did to the names of a set, all together.
-#[derive(Default)]
-struct Did {
-    /// The names they moved, in order.
-    names: IndexSet<String>,
-    /// What had a name before them and has another now: its name now, and the one it had.
-    renamed: IndexMap<String, String>,
-    /// The names that are there because of them.
-    added: HashSet<String>,
-    /// The names whose code they wrote.
-    wrote: HashSet<String>,
-    /// The opaque types they said who may look inside of, by the names they were made with.
-    lists: HashSet<String>,
-}
-
-impl Did {
-    /// What the next one of them did.
-    fn add(&mut self, c: &Change) {
-        for m in &c.moves {
-            self.names.extend(m.names().into_iter().map(str::to_string));
-            match m {
-                Move::Add { name, .. } => {
-                    self.renamed.shift_remove(name);
-                    self.wrote.insert(name.clone());
-                    self.added.insert(name.clone());
-                }
-                Move::Move { name, .. } => _ = self.wrote.insert(name.clone()),
-                Move::Rename { from, to, .. } => {
-                    let was = self.renamed.shift_remove(from).unwrap_or_else(|| from.clone());
-                    if self.added.remove(from) {
-                        self.added.insert(to.clone());
-                    } else if was != *to {
-                        self.renamed.insert(to.clone(), was);
-                    }
-                    if self.wrote.remove(from) {
-                        self.wrote.insert(to.clone());
-                    }
-                }
-                Move::Delete { name, .. } => {
-                    self.renamed.shift_remove(name);
-                    self.wrote.remove(name);
-                    self.added.remove(name);
-                }
-                Move::Open { ty, .. } | Move::Close { ty, .. } => _ = self.lists.insert(ty.clone()),
-            }
-        }
-    }
-}
-
-/// How a branch loses what some of its changes did.
-#[derive(Default)]
-struct Back {
-    /// The names that go back to what had them before.
-    renames: Vec<Move>,
-    /// The names that are written again as they were, or go.
-    moves: Vec<Move>,
-    /// The changes that wrote what is there again, by name.
-    wrote: IndexMap<String, String>,
-    /// Names held as conflicts that go on as they are here.
-    settles: Vec<PatchOp>,
-    /// The opaque types that let the same definitions look inside as before.
-    lists: HashSet<String>,
 }
 
 /// What a set makes of a move of one of its changes.
@@ -939,6 +682,14 @@ impl<'a> Renames<'a> {
             let (name, to) = match m {
                 Move::Rename { from, to, .. } => (from, Some(to.as_str())),
                 Move::Delete { name, .. } => (name, None),
+                // What was deleted goes on by its name where that was taken back.
+                Move::Add { name, .. } if c.undo.is_some() => {
+                    let gone = self.of.get(name.as_str()).into_iter().flatten().rev().find(|i| self.all[**i].to.is_none());
+                    if let Some(i) = gone {
+                        self.all[*i].to = Some(name);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let does = contested.does(&c.id, m);
@@ -948,12 +699,6 @@ impl<'a> Renames<'a> {
                 self.all.push(Left { name, to, whole: does == Does::All });
             }
         }
-        self.known.insert(&c.id, known);
-    }
-
-    /// Leave out what a change did, but not what it knew of.
-    fn skip(&mut self, c: &'a Change) {
-        let known = self.known_to(c.deps.iter());
         self.known.insert(&c.id, known);
     }
 
@@ -994,6 +739,15 @@ struct Wrote<'a> {
     by: &'a Change,
     /// The name it wrote it under.
     name: &'a str,
+    /// The change that added the definition, and as what: which one it is, whatever its name.
+    since: (&'a str, &'a str),
+}
+
+impl Wrote<'_> {
+    /// Is this what the same change wrote?
+    fn same(&self, other: &Wrote) -> bool {
+        self.by.id == other.by.id && self.name == other.name
+    }
 }
 
 /// A namespace that changes are applied to, before the callers of what they move follow.
@@ -1010,13 +764,15 @@ impl<'a> Step<'a> {
         match m {
             _ if *does == Does::Nothing => return,
             Move::Add { name, hash } | Move::Move { name, to: hash, .. } => {
+                let before = self.wrote.get(name).filter(|_| matches!(m, Move::Move { .. }));
+                let since = before.map_or((by.id.as_str(), name.as_str()), |w| w.since);
                 self.ns.insert(name.clone(), hash.clone());
-                self.wrote.insert(name.clone(), Wrote { by, name });
+                self.wrote.insert(name.clone(), Wrote { by, name, since });
             }
             Move::Rename { from, to, hash } => {
                 let here = if whole { self.ns.shift_remove(from) } else { None };
                 let wrote = if whole { self.wrote.shift_remove(from) } else { None };
-                match wrote.or(here.is_none().then_some(Wrote { by, name: to })) {
+                match wrote.or(here.is_none().then_some(Wrote { by, name: to, since: (&by.id, to) })) {
                     Some(w) => self.wrote.insert(to.clone(), w),
                     None => self.wrote.shift_remove(to),
                 };
@@ -1441,6 +1197,10 @@ impl Codebase {
         let written = self.written_in(&moves, &uses, &r.ns);
         let (author, intent, time) = (author.to_string(), intent.to_string(), time.to_string());
         let mut rec = ChangeRecord { v: 1, kind: "change".into(), author, intent, time, moves, uses, written, deps: vec![], undo: r.undo.clone() };
+        if rec.undo.is_some() {
+            let moved = Change::from_record(String::new(), ChangeRecord { undo: None, ..rec.clone() }).touches();
+            rec.undo.iter_mut().for_each(|u| u.kept.retain(|n, _| !moved.contains_key(n)));
+        }
         let touched: Vec<String> = Change::from_record(String::new(), rec.clone()).touches().into_keys().collect();
         let mut deps: Vec<String> = Vec::new();
         let written: IndexSet<&str> = rec.moves.iter().filter(|m| m.new_hash().is_some()).flat_map(Move::names).collect();
@@ -1458,8 +1218,7 @@ impl Codebase {
             let used = t.friends.iter().filter(|f| written.contains(f.as_str())).map(|f| pair(&made, f));
             deps.extend(moved.into_iter().chain(used).filter_map(|p| set.movers(&p)).flatten());
         }
-        // Wherever it goes, what it takes back is there too.
-        deps.extend(rec.undo.iter().flat_map(|u| u.took.iter().cloned()));
+        deps.extend(r.on.iter().cloned());
         rec.deps = sorted(deps);
         let body = serde_json::to_value(&rec).expect("change json");
         let id = hash_of(&body);
@@ -1517,7 +1276,8 @@ impl Codebase {
             c.moves.iter().for_each(|m| step.apply(c, m, &contested.does(&c.id, m)));
             renames.add(c, &contested);
         }
-        let came = self.came(&step.ns, &step.wrote, &renames).await?;
+        let now = |c: &Change, n: &str| renames.now(n, &renames.known[c.id.as_str()], &step.ns).to_string();
+        let came = self.came(&step.ns, &step.wrote, &now).await?;
         let gone = renames.all.iter().map(|l| l.name).filter(|n| before.contains_key(*n));
         let renamed = gone.map(|n| (n.to_string(), renames.now(n, &known, &step.ns).to_string())).filter(|(was, now)| was != now).collect();
         self.follow(before, step, renamed, came, &lists).await
@@ -1535,8 +1295,9 @@ impl Codebase {
         Ok((e.ns, e.todos))
     }
 
-    /// The definitions that changes wrote, with what they call the hashes they refer to by now.
-    async fn came(&mut self, ns: &NsMap, wrote: &IndexMap<String, Wrote<'_>>, renames: &Renames<'_>) -> CbResult<Came> {
+    /// The definitions that changes wrote, with what they call the hashes they refer to: `now` says
+    /// what that is by now which a change calls something.
+    async fn came(&mut self, ns: &NsMap, wrote: &IndexMap<String, Wrote<'_>>, now: &(dyn Fn(&Change, &str) -> String + Sync)) -> CbResult<Came> {
         let mut out = Came::default();
         // What each change calls things.
         let mut says: HashMap<&str, HashMap<String, String>> = HashMap::new();
@@ -1546,8 +1307,8 @@ impl Codebase {
                 let uses = if c.legacy { self.legacy_uses(c).await? } else { c.uses.clone() };
                 says.insert(&c.id, names_in(&c.moves, &uses));
             }
-            let (names, known) = (&says[c.id.as_str()], &renames.known[c.id.as_str()]);
-            let now = |n: &String| renames.now(n, known, ns).to_string();
+            let names = &says[c.id.as_str()];
+            let now = |n: &String| now(c, n);
             let h = &ns[name];
             self.load_shallow([h]).await?;
             let (terms, types) = direct_deps(&self.def(h));
@@ -1854,188 +1615,6 @@ impl Codebase {
     async fn has_change(&mut self, branch: &str, id: &str) -> CbResult<bool> {
         let Some((ptr, _)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
         Ok(self.changes_on(&ptr).await?.contains(id))
-    }
-
-    /// Take back what a change did to a branch: the names it moved are what they were without it
-    /// again, as they would be written now, and what calls them follows. A change of its own does
-    /// that, so it goes wherever the branch's changes go, and backing that one out brings the
-    /// first one back. Changes that build on it are backed out too when `with_dependents`;
-    /// otherwise they are listed and nothing changes.
-    pub async fn back_out(&mut self, change: &str, branch: &str, with_dependents: bool, author: &str) -> CbResult<EditResult> {
-        let id = self.change_id(change).await?;
-        if !self.has_change(branch, &id).await? {
-            return Err(err("missing", format!("change {} is not on '{branch}'", short_hash(&id))));
-        }
-        self.turn(&id, branch, false, with_dependents, author).await
-    }
-
-    /// Have the names of a branch as change `id`, which it has, left them (`keep`), or as they
-    /// would be without it.
-    async fn turn(&mut self, id: &str, branch: &str, keep: bool, with_dependents: bool, author: &str) -> CbResult<EditResult> {
-        for _ in 0..8 {
-            let Some((dst, etag)) = self.get_branch(branch).await? else { return Err(err("missing", format!("no branch named '{branch}'"))) };
-            let set = self.branch_set(&dst).await?;
-            let g = self.explore(&set.heads).await?;
-            let all = g.closure(&set.heads);
-            let turns = g.turns(&all);
-            // Of one that backed a change out, or brought it back, it is that change that counts.
-            let (id, backed_out) = turns.0.get(id).map_or((id, false), |t| (&t.of, t.out));
-            let on = keep != backed_out;
-            let (c, short) = (&g.nodes[id], short_hash(id));
-            let taken_back = turns.taken_back(&all);
-            let undo = turns.last(id, on, &all);
-            if undo.is_empty() {
-                let by = taken_back.get(&c.id).map(|t| (&g.nodes[*t], turns.0[*t].of != *id));
-                let already = if keep { "" } else { " already" };
-                return match by {
-                    Some((t, true)) => {
-                        let t_short = short_hash(&t.id);
-                        let msg = format!("{short} is backed out of '{branch}'{already}, along with a change it builds on: {t_short} {}", t.intent);
-                        let help = format!("bring them back together: `shadow back-out {t_short} --on {branch}`");
-                        let help = if keep { vec![shadow_core::error::Help::msg(help)] } else { vec![] };
-                        Err(err_with("usage", msg, obj(&[]), DiagParts::default().help(help)))
-                    }
-                    _ if keep => Ok(nothing(&dst)),
-                    by => Err(err("usage", format!("{short} is {} '{branch}' already: {}", if by.is_some() { "backed out of" } else { "on" }, c.intent))),
-                };
-            }
-            let above = g.building_on(&undo, &all);
-            let gone: HashSet<String> = undo.union(&above).cloned().collect();
-            // One that was taken back is no reason to ask, nor is what did that.
-            let cancelled = turns.cancelled(&gone, &all);
-            let above: HashSet<String> = above.into_iter().filter(|c| !taken_back.contains_key(c) && !cancelled.contains(c)).collect();
-            let (n, builds) = (above.len(), if above.len() == 1 { "builds" } else { "build" });
-            if n > 0 && !with_dependents {
-                let list: Vec<&Change> = g.order(&above).iter().map(|d| &g.nodes[d]).collect();
-                let mut lines: Vec<String> = list.iter().take(MAX_LISTED).map(|c| format!("{} {}", short_hash(&c.id), c.intent)).collect();
-                if n > MAX_LISTED {
-                    lines.push(format!("and {} more", n - MAX_LISTED));
-                }
-                let detail: Vec<Value> = list.iter().map(|c| json!({ "change": c.id, "intent": c.intent })).collect();
-                let help = if keep {
-                    let out = undo.iter().map(|u| short_hash(u)).min().unwrap_or_default();
-                    format!("back them out too: `shadow back-out {out} --on {branch} --with-dependents`")
-                } else {
-                    "back them out too with `--with-dependents`".into()
-                };
-                let (s, says, what) = (if n == 1 { "" } else { "s" }, if on { "bring back" } else { "back out" }, if on { "its back-out" } else { "it" });
-                return Err(err_with(
-                    "dependents",
-                    format!("cannot {says} {short}: {n} change{s} on '{branch}' {builds} on {what}: {}", lines.join("; ")),
-                    obj(&[("dependents", Value::Array(detail))]),
-                    DiagParts::default().help(vec![shadow_core::error::Help::msg(help)]),
-                ));
-            }
-            // Those that went along with it before do so again.
-            let mut with = turns.along(&undo);
-            with.retain(|c| taken_back.get(c).is_none_or(|t| undo.contains(*t)));
-            if !on {
-                with.extend(above.iter().cloned());
-            }
-            let need = |n: usize| if n == 1 { "needs" } else { "need" };
-            let mut title = format!("{} \"{}\"", if on { "Bring back" } else { "Back out" }, c.intent);
-            if !with.is_empty() {
-                title += &format!(" and {} that {} it", with.len(), need(with.len()));
-            }
-            if on && n > 0 {
-                title += &format!(" without {n} that {} it gone", need(n));
-            }
-            let undo = Undo { change: id.to_string(), out: !on, took: sorted(undo.union(&above).cloned().collect()) };
-            let ns = self.get_ns(&dst.ns).await?;
-            let made = self.without(branch, ns, set, &g, &all, &gone, author, &title, undo).await;
-            let Some((r, info)) = made.inspect_err(|_| self.unsent.clear())? else { return Ok(nothing(&dst)) };
-            if let Some(mut r) = self.move_branch(branch, &dst, &etag, r.ns, r.ops, r.todos, author, title, info).await? {
-                r.docs = self.merge_docs(None, branch, &r.result, &r.ops).await?;
-                return Ok(r);
-            }
-        }
-        Err(err("contention", format!("branch '{branch}' is too contended; try again")))
-    }
-
-    /// The change that takes back what the changes `gone` did to a branch, and the names after
-    /// it. None if they did nothing that others didn't do, too.
-    #[allow(clippy::too_many_arguments)]
-    async fn without(
-        &mut self,
-        branch: &str,
-        ns: NsMap,
-        set: BranchSet,
-        g: &Graph,
-        all: &HashSet<String>,
-        gone: &HashSet<String>,
-        author: &str,
-        intent: &str,
-        undo: Undo,
-    ) -> CbResult<Option<(Edited, SetInfo)>> {
-        let back = g.back(gone, all, &ns)?;
-        let moves = back.renames.iter().chain(&back.moves).cloned().collect();
-        let (author, intent, time) = (author.to_string(), intent.to_string(), (self.clock)());
-        let (uses, written, deps) = (IndexMap::new(), Written::new(), set.heads.clone());
-        let c = Change::from_record(String::new(), ChangeRecord { v: 1, kind: "change".into(), author, intent, time, moves, uses, written, deps, undo: None });
-        let mut step = Step { ns: ns.clone(), applied: vec![], wrote: IndexMap::new() };
-        c.moves.iter().for_each(|m| step.apply(&c, m, &Does::All));
-
-        // What is there again calls things as whoever wrote it did, by the names that those have
-        // now without what is taken back, here or by one of the others.
-        let left: HashSet<String> = all.difference(gone).cloned().collect();
-        let (others, turns) = (g.analyze(&left), g.turns(&left));
-        let (contested, taken_back) = (g.contested(&others), turns.taken_back(&left));
-        let mut names = Renames::default();
-        for c in g.order(all).iter().map(|id| &g.nodes[id]) {
-            if gone.contains(&c.id) || taken_back.contains_key(&c.id) { names.skip(c) } else { names.add(c, &contested) }
-        }
-        for (name, by) in &back.wrote {
-            step.wrote.insert(name.clone(), Wrote { by: &g.nodes[by], name });
-        }
-        let came = self.came(&step.ns, &step.wrote, &names).await?;
-        if let Some((of, name)) = came.lost(&step.ns) {
-            let by = g.taken_by(all, name);
-            let since = by.map(|c| format!(" since {} {}", short_hash(&c.id), c.intent)).unwrap_or_default();
-            let help = by.map(|c| shadow_core::error::Help::msg(format!("back that out first: `shadow back-out {} --on {branch}`", short_hash(&c.id))));
-            return Err(err_with(
-                "conflict",
-                format!("`{of}` would call `{name}` again, which is gone{since}"),
-                obj(&[("name", json!(of)), ("uses", json!(name))]),
-                DiagParts::default().help(help.into_iter().collect()),
-            ));
-        }
-        // Who may look inside a type is what the others say of it.
-        let mut lists = g.lists(&others.by);
-        back.lists.iter().for_each(|ty| _ = lists.entry(ty.clone()).or_default());
-        step.applied.extend(gone.iter().flat_map(|id| &g.nodes[id].moves).filter(|m| matches!(m, Move::Open { .. } | Move::Close { .. })));
-        let renamed: Vec<(String, String)> =
-            back.renames.iter().filter_map(|m| if let Move::Rename { from, to, .. } = m { Some((from.clone(), to.clone())) } else { None }).collect();
-        let (after, todos) = self.follow(ns.clone(), step, renamed.iter().cloned().collect(), came, &lists).await?;
-
-        let mut ops: Vec<PatchOp> = vec![];
-        let mut before = ns.clone();
-        for m in back.renames {
-            match m {
-                Move::Rename { from, to, hash } => {
-                    before.shift_remove(&from);
-                    before.insert(to.clone(), hash.clone());
-                    ops.push(PatchOp::Rename { from, to, hash });
-                }
-                Move::Delete { name, hash } => {
-                    before.shift_remove(&name);
-                    ops.push(PatchOp::Delete { name, hash });
-                }
-                _ => {}
-            }
-        }
-        let (was, is) = (Refs::new(self.naming(&ns), renamed.iter().cloned().collect(), Came::default()), self.naming(&after));
-        ops.extend(ns_ops(&before, &after, &back.wrote.into_keys().collect(), |n| self.reworded(&was, &is, n)));
-        ops.extend(back.settles);
-        if ns.friends != after.friends {
-            let (was, is) = (self.load_opaque_types(&ns).await?, self.load_opaque_types(&after).await?);
-            ops.extend(self.friend_ops(&was, &is, &renamed));
-        }
-        if ops.is_empty() {
-            return Ok(None);
-        }
-        let r = Edited { ns: after, ops, todos, undo: Some(undo), ..Edited::default() };
-        let info = self.record_change(set, &ns, &r, &c.author, &c.intent, &c.time).await?;
-        Ok(Some((r, info)))
     }
 
     /// Write the patch for a set operation and move the branch with compare-and-swap. None if

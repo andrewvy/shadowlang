@@ -28,7 +28,7 @@ use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr
 use shadow_lang::print::{Names, print_def, print_head, shorten};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 /// What a definition calls one hash it refers to.
@@ -342,10 +342,11 @@ pub(crate) struct Came {
 }
 
 impl Came {
-    /// The first definition that calls something by a name that `ns` doesn't have, and that name.
-    pub(crate) fn lost(&self, ns: &NsMap) -> Option<(&str, &str)> {
+    /// The definitions that call something by a name that `ns` doesn't have, each with that name, in
+    /// order.
+    pub(crate) fn lost(&self, ns: &NsMap) -> BTreeSet<(&str, &str)> {
         let calls = self.calls.iter().flat_map(|(of, m)| m.values().flat_map(Called::names).map(move |n| (of.as_str(), n.as_str())));
-        calls.filter(|(_, n)| !ns.contains_key(*n)).min()
+        calls.filter(|(_, n)| !ns.contains_key(*n)).collect()
     }
 
     fn says(&self, of: &str, h: &str) -> &[String] {

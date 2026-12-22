@@ -132,7 +132,7 @@ async fn a_change_is_backed_out_and_brought_back_by_name() {
     let out = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
     let out = cb.get_change(&out).await.unwrap();
     assert_eq!(out.intent, "Back out \"in cents\"");
-    assert_eq!(out.undo, Some(Undo { change: bad.clone(), out: true, took: vec![bad.clone()] }));
+    assert_eq!(out.undo, Some(Undo { change: bad.clone(), out: vec![bad.clone()], ..Undo::default() }));
     let out = out.id;
     let without = r.result;
     let e = cb.back_out(&bad, "main", false, "human:me").await.unwrap_err();
@@ -146,7 +146,7 @@ async fn a_change_is_backed_out_and_brought_back_by_name() {
         let back = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
         let c = cb.get_change(&back).await.unwrap();
         assert_eq!(c.intent, "Bring back \"in cents\"");
-        assert_eq!(c.undo, Some(Undo { change: bad.clone(), out: false, took: vec![out.clone()] }));
+        assert_eq!(c.undo, Some(Undo { change: bad.clone(), back: vec![bad.clone()], ..Undo::default() }));
         assert!(cb.pick(&bad, how, "human:me").await.unwrap().noop);
         let e = cb.back_out(&out, how, false, "human:me").await.unwrap_err();
         assert_eq!(e.message(), format!("{short} is on '{how}' already: in cents"));
@@ -212,21 +212,27 @@ async fn only_what_builds_on_a_change_holds_it() {
     let intent = "Back out \"in cents\" and 2 that need it";
     assert_eq!(says(&mut cb, "main").await, intent);
 
-    // Those that went along come back with it, and not without it.
-    let by = shadow_core::short_hash(&cb.changes("main", 1).await.unwrap().changes[0].id);
-    for id in [&tax, &shown] {
-        let e = cb.pick(id, "main", "human:me").await.unwrap_err();
-        assert_eq!(e.message(), format!("{id} is backed out of 'main', along with a change it builds on: {by} {intent}"));
-        let e = cb.back_out(id, "main", false, "human:me").await.unwrap_err();
-        assert_eq!(e.message(), format!("{id} is backed out of 'main' already, along with a change it builds on: {by} {intent}"));
+    // All of them are out now, and each comes back with what it needs.
+    for (id, is) in [(&bad, "in cents"), (&tax, "with tax"), (&shown, "show the tax")] {
+        let e = cb.back_out(id, "main", true, "human:me").await.unwrap_err();
+        assert_eq!(e.message(), format!("{id} is backed out of 'main' already: {is}"));
     }
-    let e = cb.back_out(&bad, "main", true, "human:me").await.unwrap_err();
-    assert_eq!(e.message(), format!("{bad} is backed out of 'main' already: in cents"));
-    assert_eq!(cb.pick(&bad, "main", "human:me").await.unwrap().result, before);
-    assert_eq!(says(&mut cb, "main").await, "Bring back \"in cents\" and 2 that need it");
-    adds_up(&mut cb, "main").await;
+    let by = shadow_core::short_hash(&cb.changes("main", 1).await.unwrap().changes[0].id);
+    for (id, did, called) in [
+        (&bad, vec!["↻ half", "~ price", "↻ total"], "Bring back \"in cents\""),
+        (&tax, vec!["↻ half", "~ price", "+ tax", "↻ total"], "Bring back \"with tax\" and 1 more"),
+        (&shown, vec!["↻ half", "~ price", "+ shown", "+ tax", "↻ total"], "Bring back \"show the tax\" and 2 more"),
+        (&by, vec!["↻ half", "~ price", "+ shown", "+ tax", "↻ total"], "Bring back \"in cents\" and 2 more"),
+    ] {
+        cb.fork("main", called).await.unwrap();
+        let r = if id == &by { back_out(&mut cb, id, called).await } else { cb.pick(id, called, "human:me").await.unwrap() };
+        assert_eq!(ops(&r), did);
+        assert_eq!(r.result == before, did.len() == 5);
+        assert_eq!(says(&mut cb, called).await, called);
+        adds_up(&mut cb, called).await;
+    }
     // Now each of them is one that can be backed out.
-    let r = back_out(&mut cb, &shown, "main").await;
+    let r = back_out(&mut cb, &shown, "Bring back \"in cents\" and 2 more").await;
     assert_eq!(ops(&r), ["- shown"]);
 }
 
@@ -245,16 +251,16 @@ async fn changes_are_backed_out_one_after_the_other() {
         back_out(&mut cb, id, "main").await;
     }
     assert_eq!(cb.ns_hash_of("main").await.unwrap(), start);
-    // Back again in the order they were made. The other way there is nothing to put them on.
-    let e = cb.pick(&more, "main", "human:me").await.unwrap_err();
-    assert_eq!(e.code, "dependents", "{}", e.message());
-    let short = shadow_core::short_hash(&more);
-    assert!(e.message().starts_with(&format!("cannot bring back {short}: 2 changes on 'main' build on its back-out: ")), "{}", e.message());
+    // Back again one after the other, or all at once with the last one.
+    cb.fork("main", "at once").await.unwrap();
     for id in [&bad, &tax, &more] {
         cb.pick(id, "main", "human:me").await.unwrap();
+        assert_eq!(says(&mut cb, "main").await, format!("Bring back \"{}\"", cb.get_change(id).await.unwrap().intent));
         adds_up(&mut cb, "main").await;
     }
     assert_eq!(cb.ns_hash_of("main").await.unwrap(), end);
+    assert_eq!(cb.pick(&more, "at once", "human:me").await.unwrap().result, end);
+    assert_eq!(says(&mut cb, "at once").await, "Bring back \"more\" and 2 more");
 }
 
 #[tokio::test]
@@ -264,16 +270,26 @@ async fn what_came_after_a_back_out_goes_with_it() {
     let out = cb.change_id(out.patch.as_deref().unwrap()).await.unwrap();
     let four = edit(&mut cb, "main", "fn price(): Int { 4 }", "four").await;
     let [short, out, four_short] = [&bad, &out, &four].map(|id| shadow_core::short_hash(id));
-    let e = cb.pick(&bad, "main", "human:me").await.unwrap_err();
-    assert_eq!(e.message(), format!("cannot bring back {short}: 1 change on 'main' builds on its back-out: {four_short} four"));
-    let help = format!("back them out too: `shadow back-out {out} --on main --with-dependents`");
-    assert_eq!(e.help.iter().map(|h| h.message.as_str()).collect::<Vec<_>>(), [help]);
+    let help = async |cb: &mut Codebase, id: &str| {
+        let e = cb.pick(id, "main", "human:me").await.unwrap_err();
+        (e.message(), e.help.into_iter().map(|h| h.message).collect::<Vec<_>>().join("\n"))
+    };
+    let says_why = format!("cannot bring back {short}: 1 change on 'main' is in the way: {four_short} four");
+    assert_eq!(help(&mut cb, &bad).await, (says_why.clone(), format!("back that out first: `shadow back-out {four_short} --on main`")));
+    let e = cb.back_out(&out, "main", false, "human:me").await.unwrap_err();
+    assert_eq!((e.message(), e.help[0].message.as_str()), (says_why, "back them out too with `--with-dependents`"));
     cb.back_out(&out, "main", true, "human:me").await.unwrap();
     adds_up(&mut cb, "main").await;
     assert_eq!(body(&mut cb, "main", "price").await.unwrap(), "300");
-    assert_eq!(says(&mut cb, "main").await, "Bring back \"in cents\" without 1 that needs it gone");
-    let e = cb.pick(&four, "main", "human:me").await.unwrap_err();
-    assert!(e.message().starts_with(&format!("{four_short} is backed out of 'main', along with a change it builds on: ")), "{}", e.message());
+    assert_eq!(says(&mut cb, "main").await, "Bring back \"in cents\" instead of 1 other");
+    // And the other way around: that one was made without this one.
+    let says_why = format!("cannot bring back {four_short}: 1 change on 'main' is in the way: {short} in cents");
+    assert_eq!(help(&mut cb, &four).await, (says_why, format!("back that out first: `shadow back-out {short} --on main`")));
+    let last = cb.changes("main", 1).await.unwrap().changes.remove(0).id;
+    cb.back_out(&last, "main", false, "human:me").await.unwrap();
+    adds_up(&mut cb, "main").await;
+    assert_eq!(body(&mut cb, "main", "price").await.unwrap(), "4");
+    assert_eq!(says(&mut cb, "main").await, "Back out \"in cents\" and bring back 1 other");
 }
 
 #[tokio::test]
@@ -454,15 +470,20 @@ async fn who_may_look_inside_goes_back_too() {
 }
 
 #[tokio::test]
-async fn one_that_others_did_as_well_changes_nothing() {
+async fn what_others_did_as_well_stays_until_theirs_is_taken_back_too() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base").await;
+    let start = cb.ns_hash_of("main").await.unwrap();
     cb.fork("main", "work").await.unwrap();
     let mine = edit(&mut cb, "main", "fn price(): Int { 4 }", "four").await;
-    edit(&mut cb, "work", "fn price(): Int { 4 }", "four as well").await;
-    merge(&mut cb, "work", "main").await;
-    let before = cb.ns_hash_of("main").await.unwrap();
-    let r = cb.back_out(&mine, "main", false, "human:me").await.unwrap();
-    assert!(r.noop, "{:?}", ops(&r));
-    assert_eq!(cb.ns_hash_of("main").await.unwrap(), before);
+    let theirs = edit(&mut cb, "work", "fn price(): Int { 4 }", "four as well").await;
+    let four = merge(&mut cb, "work", "main").await.base;
+    assert_eq!(back_out(&mut cb, &mine, "main").await.result, four);
+    assert_eq!(back_out(&mut cb, &theirs, "main").await.result, start);
+    // Each of them is enough to have it back.
+    for id in [&mine, &theirs] {
+        cb.fork("main", id).await.unwrap();
+        assert_eq!(cb.pick(id, id, "human:me").await.unwrap().result, four);
+        adds_up(&mut cb, id).await;
+    }
 }

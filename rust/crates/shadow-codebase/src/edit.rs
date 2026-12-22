@@ -250,6 +250,8 @@ pub struct Edited {
     pub impls: HashMap<String, String>,
     /// Of one that only takes changes back: which.
     pub undo: Option<Undo>,
+    /// Changes that it comes after, whatever it writes.
+    pub on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1610,7 +1612,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, undo: None })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, undo: None, on: vec![] })
     }
 
     /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
@@ -1696,7 +1698,7 @@ impl Codebase {
     }
 
     /// Load every term of `ns` that was hashed in one cycle with one of `hashes`.
-    async fn load_members(&mut self, ns: &NsMap, hashes: &HashSet<&str>) -> CbResult<()> {
+    pub(crate) async fn load_members(&mut self, ns: &NsMap, hashes: &HashSet<&str>) -> CbResult<()> {
         let comps: HashSet<&str> = hashes.iter().filter_map(|h| comp_of(h)).collect();
         if comps.is_empty() {
             return Ok(());
