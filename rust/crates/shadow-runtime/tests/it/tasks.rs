@@ -71,6 +71,17 @@ fn t.timeout(limit: Int, ms: Int): Text / {Clock, Http<t.Site>} {
   }
 }
 
+// A code store's answer: a GET can be left, a request that may write is waited for.
+fn t.store(req: Request, limit: Int): Text / {Clock, CodeStore} {
+  let at = CodeStoreRef { location: "p/a/", state: "projects/a/files", kind: "code", name: "acme/shop", owner: "acme", url: "/p/acme/shop", names: [], maxStreams: 0, bucket: None };
+  match Task.timeout(limit, fn() => Response.body(CodeStore.serve(req, at, "/sleep/300", None))) {
+    Some(body) => body,
+    None => "too slow",
+  }
+}
+fn t.storeRead(limit: Int): Text / {Clock, CodeStore} { t.store(Request.get("/"), limit) }
+fn t.storeWrite(limit: Int): Text / {Clock, CodeStore} { t.store(Request.new("POST", "/", ""), limit) }
+
 fn t.busy(n: Int): Int { if n == 0 { 0 } else { 1 + t.busy(n - 1) } }
 fn t.spin(): List<Int> { Task.all([fn() => t.busy(5000), fn() => t.busy(5000)]) }
 
@@ -110,8 +121,8 @@ fn t.many(): List<Option<Text>> / {Db<t.notes>} {
 }
 "#;
 
-/// The test handler, with `Http.read` of `/sleep/<ms>` answering after that long and a `Db.put`
-/// of the key "slow" taking 150 ms. Counts the reads waiting at once.
+/// The test handler, with `Http.read` and `CodeStore.serve` of `/sleep/<ms>` answering after that
+/// long and a `Db.put` of the key "slow" taking 150 ms. Counts the reads waiting at once.
 struct Slow {
     inner: TestHandler,
     waiting: AtomicUsize,
@@ -132,6 +143,12 @@ impl EffectHandler for Slow {
                 self.waiting.fetch_sub(1, Ordering::SeqCst);
                 self.log.lock().unwrap().push(format!("got {ms}"));
                 Ok(Value::ctor("Ok", vec![shadow_runtime::http::resp(200, vec![], &format!("slept {ms}"), vec![])]))
+            }
+            "CodeStore.serve" => {
+                let ms: u64 = s(2).rsplit('/').next().unwrap().parse().unwrap();
+                co::co_await(tokio::time::sleep(Duration::from_millis(ms)));
+                self.log.lock().unwrap().push("served".into());
+                Ok(shadow_runtime::http::resp(200, vec![], &format!("slept {ms}"), vec![]))
             }
             "Db.put" if s(0) == "slow" => {
                 co::co_await(tokio::time::sleep(Duration::from_millis(150)));
@@ -272,6 +289,20 @@ fn race_and_timeout() {
     assert_eq!(r.unwrap(), r#""slept 10""#);
     let (r, _, _) = served(&f, "t.timeout", vec![Value::Int(0), Value::Int(10)]);
     assert!(r.unwrap_err().contains("Task.timeout: ms is 1 to 600000, not 0"));
+}
+
+#[test]
+fn a_stopped_branch_leaves_a_code_stores_get_and_nothing_else() {
+    let f = fixture();
+    let (r, _, _) = served(&f, "t.storeRead", vec![Value::Int(2000)]);
+    assert_eq!(r.unwrap(), r#""slept 300""#);
+    let (r, took, h) = served(&f, "t.storeRead", vec![Value::Int(20)]);
+    assert_eq!(r.unwrap(), r#""too slow""#);
+    assert!(took < ms(250), "it did not wait for the store: {took:?}");
+    assert!(h.log.lock().unwrap().is_empty());
+    let (_, took, h) = served(&f, "t.storeWrite", vec![Value::Int(20)]);
+    assert!(took >= ms(300), "what may write is not cut off: {took:?}");
+    assert_eq!(*h.log.lock().unwrap(), ["served"]);
 }
 
 #[test]
