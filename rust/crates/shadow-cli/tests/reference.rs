@@ -286,6 +286,10 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             .replace("\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n", "\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n")
             .replace("names and summaries in the registry", "names in the registry")
             .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)\n", "");
+        // `shadow init` writes an AGENTS.md since then.
+        let s = s
+            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n", "")
+            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\\n", "");
         // An approved configure is finished with `shadow env finish <env> <request>` now (a
         // secret sealed again would be another ciphertext, so running the command again can't).
         let s = finish.replace_all(&s, "Finish with: the same shadow env set command").to_string();
