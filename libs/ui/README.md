@@ -22,6 +22,10 @@ Text.contains(html, "Your changes are live.") == true
 
 [ui.page] takes the title, a top bar, a head band and the body. The head band is [ui.band] (a title with tabs), [ui.crumbs] (a path of links) or [ui.noHead]; the body is built from the components below.
 
+Going from one such page to another feels like staying in one app: what is the same on both, such as the top bar, stays still, and the rest fades quickly. This is the browser's own work (Chrome, Safari and Firefox since 2026), so there is no script, and the address, Back and the scroll position are the browser's too. For a page you lay out yourself, put [ui.steady] in it.
+
+Put `live-prefetch` on a part whose links only show pages, and the next page is usually there by the click.
+
 ## Components
 
 | For | Use |
