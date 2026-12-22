@@ -240,9 +240,19 @@ fn trait_def_of(ctx: &dyn NameCtx, key: &str) -> Option<Arc<TypeDef>> {
     }
 }
 
+/// The key of the trait or the effect with this name: the program's own, or else the language's.
+/// Something else that the program calls so, such as a type `Order`, doesn't hide it.
+fn key_of_kind(ctx: &dyn NameCtx, name: &str, kind: fn(&TypeDef) -> bool) -> Option<String> {
+    let own = ctx.type_(name).filter(|h| ctx.type_def(h).is_some_and(|t| kind(&t)));
+    own.or_else(|| {
+        let name = name.strip_prefix("builtin.").unwrap_or(name);
+        builtin_typedef(name).filter(|t| kind(t)).map(|_| name.to_string())
+    })
+}
+
 /// The key of the trait with this name, or None if the name is not a trait.
 fn trait_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
-    type_named(ctx, name).filter(|h| trait_def_of(ctx, h).is_some_and(|t| t.trait_))
+    key_of_kind(ctx, name, |t| t.trait_)
 }
 
 /// What an impl is for: its trait, and the type as written. None where a name is unknown.
@@ -292,7 +302,7 @@ pub fn effect_def_of(ctx: &dyn NameCtx, h: &str) -> Option<Arc<TypeDef>> {
 
 /// The key of the local effect with this name, or None.
 fn effect_key_of(ctx: &dyn NameCtx, name: &str) -> Option<String> {
-    type_named(ctx, name).filter(|h| effect_def_of(ctx, h).is_some())
+    key_of_kind(ctx, name, |t| t.effect)
 }
 
 /// Canonical order of an effect set: granted effects by name, then parameters by position.
@@ -808,7 +818,7 @@ fn tparam_kinds(tps: &[STParam], types: &[&SType], effects: &[String], ctx: Opti
             out.push(TParam { n: tp.name.clone(), eff: false, bounds: None });
             continue;
         };
-        let keys = tp.bounds.iter().map(|b| trait_key(ctx, b, tp.pos)).collect::<RResult<Vec<_>>>()?;
+        let keys = tp.bounds.iter().zip(&tp.bounds_at).map(|(b, at)| trait_key(ctx, b, *at)).collect::<RResult<Vec<_>>>()?;
         out.push(TParam { n: tp.name.clone(), eff: false, bounds: Some(dedup_keep_order(keys)) });
     }
     Ok(out)
@@ -834,7 +844,7 @@ fn resolve_declared(t: &SType, ctx: &dyn NameCtx, params: &[String]) -> RResult<
 
 /// The parameters of the type declaration `d` whose parts are these types, each with what it stands for.
 fn type_params(names: &Option<Vec<String>>, parts: &[&SType], pos: Pos) -> RResult<Vec<TParam>> {
-    let names: Vec<STParam> = names.iter().flatten().map(|n| STParam { name: n.clone(), bounds: vec![], pos }).collect();
+    let names: Vec<STParam> = names.iter().flatten().map(|n| STParam { name: n.clone(), bounds: vec![], bounds_at: vec![], pos }).collect();
     tparam_kinds(&names, parts, &[], None)
 }
 
@@ -1097,9 +1107,9 @@ fn is_scalar(t: &Type) -> bool {
 
 /// An impl becomes a term that takes no parameters and returns the trait's dictionary.
 fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
-    let Decl::Impl { name, named, trait_, head: shead, tparams: stps, methods: smethods, pos } = d else { unreachable!() };
+    let Decl::Impl { name, named, trait_, trait_at, head: shead, tparams: stps, methods: smethods, pos } = d else { unreachable!() };
     let pos = *pos;
-    let tk = trait_key(ctx, trait_, pos)?;
+    let tk = trait_key(ctx, trait_, *trait_at)?;
     let td = trait_def_of(ctx, &tk).expect("trait");
     let tparams = tparam_kinds(stps.as_deref().unwrap_or_default(), &[shead], &[], Some(ctx))?;
     let tnames: Vec<String> = tparams.iter().map(|p| p.n.clone()).collect();
@@ -1394,7 +1404,7 @@ fn implicit_msg(
     }
     let ps: Vec<SType> = params.iter().map(|p| fix(&p.ty, &msg_types, &name, &mut used)).collect();
     let mut tps = tparams.clone().unwrap_or_default();
-    tps.push(STParam { name, bounds: vec![], pos });
+    tps.push(STParam { name, bounds: vec![], bounds_at: vec![], pos });
     Some((ps, r, tps))
 }
 
