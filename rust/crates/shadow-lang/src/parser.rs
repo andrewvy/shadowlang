@@ -766,10 +766,12 @@ impl Parser {
             self.next();
             let tparams = self.tparams_opt()?;
             let mut given: Option<String> = None;
+            let mut trait_at = self.p().pos;
             let mut tr = self.dotted_name("a trait name")?;
             if self.is_sym(":") {
                 self.next();
                 given = Some(tr);
+                trait_at = self.p().pos;
                 tr = self.dotted_name("a trait name")?;
             }
             self.expect_sym("<", Some("after the trait name"))?;
@@ -799,6 +801,7 @@ impl Parser {
                 name: given.unwrap_or_else(|| format!("{tr}.{head_name}")),
                 named,
                 trait_: tr,
+                trait_at,
                 head,
                 tparams: (!tparams.is_empty()).then_some(tparams),
                 methods,
@@ -909,10 +912,11 @@ impl Parser {
                         )]),
                 );
             }
-            let mut bounds = Vec::new();
+            let (mut bounds, mut bounds_at) = (vec![], vec![]);
             if self.is_sym(":") {
                 self.next();
                 loop {
+                    bounds_at.push(self.p().pos);
                     bounds.push(self.dotted_name("a trait name")?);
                     if self.is_sym("+") {
                         self.next();
@@ -921,7 +925,7 @@ impl Parser {
                     }
                 }
             }
-            out.push(STParam { name, bounds, pos });
+            out.push(STParam { name, bounds, bounds_at, pos });
             if !self.is_sym(">") {
                 self.expect_sym(",", Some("between type parameters"))?;
             }
@@ -1397,8 +1401,8 @@ impl Parser {
                 let start = e.first();
                 let using = (!using.is_empty()).then_some(using);
                 e = SExpr::new(SExprKind::Call { f: Box::new(e), args, using, pipe: false }, pos).with_start(start).with_end(self.last_end());
-            } else if self.is_sym("?") && self.peek(1).t != T::Ident {
-                // `e?`: unwrap Ok/Some or return early. A `?` followed by a name is a hole.
+            } else if self.is_try() {
+                // `e?`: unwrap Ok/Some or return early.
                 let q = self.next();
                 let start = e.first();
                 e = SExpr::new(SExprKind::Try { e: Box::new(e) }, q.pos).with_start(start).with_end(self.last_end());
@@ -1418,6 +1422,14 @@ impl Parser {
             }
             e = self.sized(e, at, "chain")?;
         }
+    }
+
+    /// Whether the `?` here belongs to the expression before it. One that touches the name after it
+    /// is a hole, `?rest`.
+    fn is_try(&self) -> bool {
+        let (q, name) = (self.p(), self.peek(1));
+        let hole = name.t == T::Ident && name.pos == q.end && !matches!(name.v.as_str(), "else" | "with");
+        self.is_sym("?") && !hole
     }
 
     /// `x |> f(a, b)` is the call `f(x, a, b)`, and `x |> f` is `f(x)`: the value on the left

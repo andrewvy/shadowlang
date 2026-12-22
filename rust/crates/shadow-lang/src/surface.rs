@@ -54,6 +54,9 @@ impl SType {
 pub struct STParam {
     pub name: String,
     pub bounds: Vec<String>,
+    /// Where each bound is written.
+    #[serde(skip)]
+    pub bounds_at: Vec<Pos>,
     pub pos: Pos,
 }
 
@@ -399,6 +402,9 @@ pub enum Decl {
         named: bool,
         #[serde(rename = "trait")]
         trait_: String,
+        /// Where the trait's name is.
+        #[serde(skip)]
+        trait_at: Pos,
         head: SType,
         #[serde(skip_serializing_if = "Option::is_none")]
         tparams: Option<Vec<STParam>>,
