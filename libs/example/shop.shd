@@ -5,7 +5,7 @@ use stripe.{Stripe}
 /// Sends the buyer to a checkout page for two mugs.
 fn shop.pay(order: Text): Response / {Stripe} {
   match stripe.checkout(stripe.buy(order, [stripe.costing("Mug", 1250, "eur", 2)], "https://example.com/thanks") |> stripe.withBack("https://example.com/cart")) {
-    Ok(s) => Response.redirectWith(303, Option.withDefault(s.url, "/cart")),
+    Ok(s) => stripe.go(Option.withDefault(s.url, "/cart")),
     Err(_) => Response.text(502, "Paying doesn't work right now"),
   }
 }
@@ -29,7 +29,7 @@ fn shop.page(paid: Text): Json {
 
 test theBuyerGoesToTheCheckoutPage {
   let r = stripe.scripted([Ok(shop.page("unpaid"))], fn() => shop.pay("order-7"));
-  Response.header(r.value, "location") == Some("https://checkout.stripe.com/c/pay/cs_1")
+  Response.header(r.value, "refresh") == Some("0; url=https://checkout.stripe.com/c/pay/cs_1")
 }
 
 test onlyAPaidPageCounts {

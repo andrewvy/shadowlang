@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build each blessed library in a fresh workspace, in dependency order, run its tests, publish
-# it to a throwaway registry, and pin it in the next library that needs it. Then a consumer app
-# pins them all and runs its own tests (libs/example).
+# it to a throwaway registry, and pin it in the next library that needs it. Then the apps in
+# libs/example and examples/booking pin them and run their own tests.
 #   libs/test.sh                  # uses rust/target/release/shadow
 #   SHADOW=shadow libs/test.sh    # any other build
 set -e
@@ -51,21 +51,32 @@ for entry in "${LIBS[@]}"; do
   [ $bad -gt 0 ] && { echo "$res" | grep -v '^✓'; fail=1; }
   $S lib publish shadowlang/$name 0.1.0 | head -2 | sed 's/^/  /'
 done
-if [ -d $HERE/example ]; then
-  W=$ROOT/example; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
-  # css comes with ui: ui's API uses css types, so adding ui pins css too.
-  for d in ui highlight markdown format parts db; do [ -d $HERE/$d ] && $S lib add shadowlang/$d | grep "^also" | sed "s/^/  /"; done
-  # email comes with resend, which may reach one host and no other.
-  $S lib add shadowlang/resend --allow 'Net<https://api.resend.com>' | grep "^also" | sed "s/^/  /"
-  # ai comes with anthropic, in the same way.
-  $S lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>' | grep "^also" | sed "s/^/  /"
-  $S lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock' >/dev/null
-  $S lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test' >/dev/null
-  files=($HERE/example/*.shd)
-  out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: example"; exit 1; }
+# An app that uses them, in a workspace of its own: $1 is its name, $2 its folder, then the
+# libraries it adds. What an app allows a library is the same everywhere.
+app() {
+  local name=$1 dir=$2; shift 2
+  [ -d $dir ] || return 0
+  W=$ROOT/$name; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
+  for d in "$@"; do
+    [ -d $HERE/$d ] || continue
+    case $d in
+      # css comes with ui (its API uses css types), email with resend and ai with anthropic.
+      resend) allow='Net<https://api.resend.com>' ;;
+      anthropic) allow='Net<https://api.anthropic.com>' ;;
+      stripe) allow='Net<https://api.stripe.com>,Secrets,Clock' ;;
+      accounts) allow='Clock,Log,Random,RateLimit,Test' ;;
+      *) allow= ;;
+    esac
+    $S lib add shadowlang/$d ${allow:+--allow "$allow"} | grep "^also" | sed "s/^/  /" || true
+  done
+  files=($dir/*.shd)
+  out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: $name"; exit 1; }
   res=$($S test 2>&1) || true
-  echo "example: $(echo "$res" | grep -c '^✓') tests pass"
+  echo "$name: $(echo "$res" | grep -c '^✓') tests pass"
   echo "$res" | grep -v '^✓' && fail=1
-fi
+  return 0
+}
+app example $HERE/example ui highlight markdown format parts db resend anthropic stripe accounts
+app booking $HERE/../examples/booking ui format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail

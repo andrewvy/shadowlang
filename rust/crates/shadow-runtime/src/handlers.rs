@@ -242,6 +242,7 @@ pub struct TestHandler {
     limits: RateLimits,
     db: Mutex<HashMap<String, String>>,
     seed: Mutex<f64>,
+    bytes: Mutex<u64>,
     tables: Option<Arc<MemTables>>,
     once: Mutex<std::collections::HashSet<String>>,
     /// `Objects`: an empty store in memory for each run.
@@ -265,6 +266,7 @@ impl TestHandler {
             limits: RateLimits::default(),
             db: Mutex::new(HashMap::new()),
             seed: Mutex::new(1.0),
+            bytes: Mutex::new(1),
             once: Mutex::new(Default::default()),
             objects: Arc::new(MemoryStore::new()),
             seal: crate::seal::MasterKey::fixed(TEST_MASTER_KEY),
@@ -279,11 +281,16 @@ impl TestHandler {
 impl TestHandler {
     /// `n` seeded bytes, drawn as `Random.bytes` draws them.
     fn seeded(&self, n: usize) -> Vec<u8> {
-        let mut seed = self.seed.lock().unwrap();
+        let mut state = self.bytes.lock().unwrap();
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
-            *seed = (*seed * 1103515245.0 + 12345.0) % 2147483648.0;
-            out.push((*seed % 256.0) as u8);
+            // SplitMix64. The sequence of Random.int repeats after a few thousand numbers, so ids
+            // made from it would too.
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            out.push((z ^ (z >> 31)) as u8);
         }
         out
     }
@@ -434,15 +441,8 @@ impl EffectHandler for TestHandler {
                 Value::Int((*seed % n) as i64)
             }
             "Random.bytes" => {
-                // Seeded like Random.int, one draw per byte, so tests see the same bytes every run.
-                let n = random_bytes_count(args)?;
-                let mut seed = self.seed.lock().unwrap();
-                let mut out = Vec::with_capacity(n);
-                for _ in 0..n {
-                    *seed = (*seed * 1103515245.0 + 12345.0) % 2147483648.0;
-                    out.push((*seed % 256.0) as u8);
-                }
-                Value::Bytes(Arc::new(out))
+                // Seeded, so tests see the same bytes every run.
+                Value::Bytes(Arc::new(self.seeded(random_bytes_count(args)?)))
             }
             // Tests queue jobs but never run them: a test checks what the request did.
             "Log.info" | "Events.publish" | "Jobs.enqueue" | "Jobs.enqueueAt" => Value::Unit,
@@ -553,10 +553,10 @@ mod tests {
         let a = draw(16).unwrap();
         assert!(matches!(&a, Value::Bytes(b) if b.len() == 16));
         assert_eq!(to_json(&a), to_json(&draw(16).unwrap()), "the same bytes on every run");
-        // One draw per byte, from the same sequence as Random.int(256).
+        // Ids made of a few bytes don't repeat, as they wouldn't outside a test.
         let h = TestHandler::new(None);
-        let first = h.perform("Random.int", &[Value::Int(256)]).unwrap().as_int().unwrap();
-        assert!(matches!(&a, Value::Bytes(b) if b[0] as i64 == first));
+        let ids: std::collections::HashSet<String> = (0..1000).map(|_| to_json(&h.perform("Random.bytes", &[Value::Int(4)]).unwrap()).to_string()).collect();
+        assert_eq!(ids.len(), 1000);
         assert!(draw(0).is_ok());
         assert!(draw(MAX_RANDOM_BYTES + 1).is_err());
         assert!(draw(-1).is_err());

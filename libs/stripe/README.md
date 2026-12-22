@@ -24,11 +24,15 @@ use stripe.{Stripe}
 fn shop.buy(order: Text): Response / {Stripe} {
   let page = stripe.buy(order, [stripe.costing("Mug", 1250, "eur", 2)], "https://example.com/thanks") |> stripe.withBack("https://example.com/cart");
   match stripe.checkout(page) {
-    Ok(s) => Response.redirectWith(303, Option.withDefault(s.url, "/cart")),
+    Ok(s) => stripe.go(Option.withDefault(s.url, "/cart")),
     Err(p) => Response.text(502, "Paying doesn't work right now"),
   }
 }
 ```
+
+Use [stripe.go] rather than a redirect. A page's security policy keeps its forms on its own site, so in Chrome a form that ends in a redirect to Stripe does nothing at all.
+
+If you hold something while the buyer pays, such as a seat, close the page before you let go of it: [stripe.openUntil] takes 30 minutes to 24 hours from now.
 
 [stripe.subscribe] does the same for a subscription, with prices from your account ([stripe.priced]). [stripe.billing] opens the page where a customer changes their card or cancels.
 
