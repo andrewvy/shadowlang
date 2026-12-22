@@ -4,6 +4,7 @@
 //! The Hub's app page and the OpenAPI export are drawn from this.
 
 use crate::docview::show_part;
+use crate::nav::served_name;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, DocMap, NsMap};
@@ -112,7 +113,7 @@ fn label_word(l: Label) -> Option<String> {
 
 async fn summary(cb: &mut Codebase, ns: &NsMap, map: &DocMap, name: &str) -> String {
     match cb.find_doc(ns, map, name).await {
-        Ok(Some(f)) => show_part(cb, ns, &f.obj.part).summary(),
+        Ok(Some(f)) => show_part(cb, ns, name, &f.obj.part).summary(),
         _ => String::new(),
     }
 }
@@ -158,19 +159,19 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     let ns = envs.cb.get_ns(&ns_hash).await?;
     envs.cb.load_ns(&ns).await?;
     envs.cb.preload(rec.entries.values()).await?;
-    let rev = shadow_codebase::docs::reverse(&ns);
     let mut routes = vec![];
     let mut schedules = vec![];
     for (route, hash) in &rec.entries {
         if route == router::ROUTER {
             continue;
         }
-        let name = rev.get(hash.as_str()).map(|s| s.to_string()).unwrap_or_else(|| shadow_core::hash::short_hash(hash));
+        let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
         let effects = envs.effects_of(hash);
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         let d = envs.cb.get_def(hash).await?;
         let Def::Fn(t) = &*d else { continue };
-        let names = envs.cb.names(&ns);
+        let naming = envs.cb.naming(&ns);
+        let names = naming.of(&envs.cb, &name);
         let show = |x: &Type| print_type(x, &names, None, &[]);
         let sig = show(&t.sig);
         if schedule::is_schedule_key(route) {
@@ -214,7 +215,8 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     for (name, hash) in table_names {
         let d = envs.cb.get_def(&hash).await?;
         let Def::Table(t) = &*d else { continue };
-        let names = envs.cb.names(&ns);
+        let naming = envs.cb.naming(&ns);
+        let names = naming.of(&envs.cb, &name);
         let show = |x: &Type| print_type(x, &names, None, &[]);
         let mut fields = vec![];
         if let Type::Named { h, .. } = &t.row

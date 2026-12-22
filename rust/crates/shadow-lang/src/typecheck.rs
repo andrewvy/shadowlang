@@ -40,6 +40,14 @@ pub trait TypeEnv {
     fn term_def(&self, _e: &Expr) -> Option<Arc<TermDef>> {
         None
     }
+    /// The hash of the stored definition a ref / bref stands for. None for one of the patch
+    /// being checked, which has no hash yet.
+    fn stored_hash(&self, e: &Expr) -> Option<String> {
+        match &e.k {
+            ExprKind::Ref { h, .. } => Some(h.clone()),
+            _ => None,
+        }
+    }
     /// The canonical impl of a trait for a type head, as a ref (or bref, in the same patch).
     fn impl_for(&self, _trait: &str, _head: &str) -> Option<(Expr, Arc<TermDef>)> {
         None
@@ -209,6 +217,8 @@ struct Want {
     items: Vec<WantItem>,
     at: Option<Arc<NodeSpan>>,
     via: String,
+    /// For a `{x}` hole, the markup around it: that sends the messages x sends.
+    around: Option<Type>,
 }
 
 /// An inclusion to check once the effects of its variable are known.
@@ -496,7 +506,8 @@ impl<'e> Checker<'e> {
     }
 
     /// A `{x}` hole in markup renders x through Render, which forgets message types. When x is
-    /// itself Html (or a list or option of it), its messages must fit the markup around it.
+    /// itself Html (or a list or option of it), its messages must fit the markup around it. This
+    /// lets them decide its type; `keep_messages` looks again once all types are known.
     fn check_html_holes(&mut self) -> CR<()> {
         fn msg_of(c: &Checker, t0: &Type) -> Option<Type> {
             match c.resolve(t0) {
@@ -1582,7 +1593,11 @@ impl<'e> Checker<'e> {
                 Value::String(_) => Type::Text,
                 _ => Type::Bool,
             }),
-            ExprKind::Local { i } => Ok(locals.get(locals.len().wrapping_sub(1 + *i as usize)).cloned().unwrap_or(Type::Var { id: u32::MAX })),
+            ExprKind::Local { i } => match locals.len().checked_sub(1 + *i as usize) {
+                Some(at) => Ok(locals[at].clone()),
+                // Code from source never does this; stored code could.
+                None => Err(self.fail("S0201", "this code uses a variable that is not in scope", DiagParts::default(), &[])),
+            },
             ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
                 let mut m = HashMap::new();
                 let sig = self.env.term_sig(e)?;
@@ -2084,6 +2099,7 @@ impl<'e> Checker<'e> {
                     };
                     (td.name.clone(), td.record.clone().unwrap_or_default(), args)
                 };
+                self.clauses_fit(&name, &opsig, ops, wrap)?;
                 let st = match state {
                     Some(s) => {
                         let it = self.infer(&s.init, locals, effs)?;
@@ -2117,9 +2133,7 @@ impl<'e> Checker<'e> {
                     None => bt.clone(),
                 };
                 for c in ops {
-                    let Some((_, Type::Fn { params: sp, ret: sr, .. })) = opsig.iter().find(|(n, _)| *n == c.op) else {
-                        return Err(self.fail("S0331", format!("{} has no operation {}", tick(&name), tick(&c.op)), DiagParts::default(), &[]));
-                    };
+                    let Some((_, Type::Fn { params: sp, ret: sr, .. })) = opsig.iter().find(|(n, _)| *n == c.op) else { continue };
                     let never = matches!(**sr, Type::Never);
                     self.resume_tail(&c.body, true, &c.op, never)?;
                     self.clauses.push(ClauseCx {
@@ -2398,6 +2412,9 @@ impl<'e> Checker<'e> {
         self.check_paths(false)?;
         if matches!(&f.k, ExprKind::Builtin { name, .. } if name == "Html.of") {
             self.html_holes.push((args.first().and_then(|a| a.span.clone()), arg_types.first().cloned().unwrap_or(Type::Unit), (**ret).clone()));
+            if let Some(w) = self.wants.get_mut(&key(f)) {
+                w.around = Some((**ret).clone());
+            }
         }
         let _ = e;
         Ok((**ret).clone())
@@ -2492,6 +2509,27 @@ impl<'e> Checker<'e> {
             return eff.iter().map(|x| if x == base { format!("{base}<{target}>") } else { x.clone() }).collect();
         }
         eff.to_vec()
+    }
+
+    /// A handler has one clause per operation, each with one name per parameter (S0331). Source is
+    /// checked for this when it is read; a stored handler is checked here, because its effect may
+    /// have changed since, and its clauses' variables are counted from these names.
+    fn clauses_fit(&self, name: &str, sigs: &[(String, Type)], clauses: &[HandleClause], wrap: bool) -> CR<()> {
+        let bad = |msg: String| Err(self.fail("S0331", msg, DiagParts::default(), &[]));
+        for (i, c) in clauses.iter().enumerate() {
+            let Some((_, Type::Fn { params, .. })) = sigs.iter().find(|(n, _)| *n == c.op) else {
+                return bad(format!("{} has no operation {}", tick(name), tick(&c.op)));
+            };
+            if clauses[..i].iter().any(|b| b.op == c.op) {
+                return bad(format!("{} is handled twice", tick(&c.op)));
+            }
+            if c.names.len() != params.len() {
+                let s = if params.len() == 1 { "" } else { "s" };
+                return bad(format!("{} takes {} parameter{s}, the clause names {}", tick(&c.op), params.len(), c.names.len()));
+            }
+        }
+        let missing: Vec<String> = sigs.iter().filter(|(n, _)| !wrap && !clauses.iter().any(|c| c.op == *n)).map(|(n, _)| tick(n)).collect();
+        if missing.is_empty() { Ok(()) } else { bad(format!("the handler does not handle {}", list(&missing))) }
     }
 
     /// Where `resume` may go in an operation clause: as its last step, or as the value of a
@@ -2612,7 +2650,7 @@ impl<'e> Checker<'e> {
     }
 
     fn want(&mut self, node: &Expr, items: Vec<WantItem>, via: String) {
-        self.wants.insert(key(node), Want { items, at: self.at.clone(), via });
+        self.wants.insert(key(node), Want { items, at: self.at.clone(), via, around: None });
     }
 
     /// `f(x, using byPlan)`: a named impl fills the first matching bound of f.
@@ -2918,9 +2956,10 @@ impl<'e> Checker<'e> {
             return Ok(None);
         }
         let mut ds = Vec::new();
+        let inside = Want { around: None, ..w.clone() };
         for (i, tr) in flat_bounds(def.tparams.as_deref()) {
             let ty = sub.get(&(i as u32)).cloned().unwrap_or(Type::Var { id: u32::MAX });
-            ds.push(self.dict_for(&tr, &ty, w)?);
+            ds.push(self.dict_for(&tr, &ty, &inside)?);
         }
         let k = match r.k {
             ExprKind::Ref { h, .. } => ExprKind::Ref { h, d: (!ds.is_empty()).then_some(ds) },
@@ -2953,8 +2992,26 @@ impl<'e> Checker<'e> {
                 let ta = ta.as_deref().unwrap_or_default();
                 pa.len() == ta.len() && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
             }
+            (Type::Fn { params: pa, ret: pr, eff: pe }, Type::Fn { params: ta, ret: tr, eff: te }) => {
+                pa.len() == ta.len()
+                    && pa.iter().zip(ta).all(|(p, x)| self.match_head(p, x, sub))
+                    && self.match_head(pr, tr, sub)
+                    && self.match_effects(pe, te, sub)
+            }
             _ => true,
         }
+    }
+
+    /// Match the effects of a function in an impl head: the same ones, no more and no fewer.
+    fn match_effects(&self, pat: &[String], effects: &[String], sub: &mut HashMap<u32, Type>) -> bool {
+        let mut same = |p: &String, e: &String| {
+            if !is_local_eff(p) || !is_local_eff(e) {
+                return p == e && !is_eff_param(p);
+            }
+            let ((ph, pa), (eh, ea)) = (parse_local_eff(p), parse_local_eff(e));
+            ph == eh && pa.len() == ea.len() && pa.iter().zip(&ea).all(|(p, x)| self.match_head(p, x, sub))
+        };
+        pat.iter().all(|p| effects.iter().any(|e| same(p, e))) && effects.iter().all(|e| pat.iter().any(|p| same(p, e)))
     }
 
     /// A builtin trait from a type's structure.
@@ -3083,11 +3140,37 @@ impl<'e> Checker<'e> {
                     return Ok(Type::Param { i: (d.len() - 1) as u32 });
                 }
                 if spec.leaves.contains(h) {
+                    if trait_ == "Render" {
+                        self.keep_messages(&x, w)?;
+                    }
                     return Ok(x);
                 }
                 Err(self.refuse_leaf(trait_, &x, w))
             }
             _ => Err(self.refuse_leaf(trait_, &x, w)),
+        }
+    }
+
+    /// `Render` forgets which messages markup sends, so markup goes through it only where the
+    /// markup around it sends them too (a `{x}` hole), or if it sends none.
+    fn keep_messages(&mut self, x: &Type, w: &Want) -> CR<()> {
+        if let Some(around) = &w.around {
+            return self.expect(x, around, Expectation::new(None, "the `{...}` in markup"));
+        }
+        match self.unify(x, &named_of("Html", vec![Type::Never]), 1) {
+            Err(CErr::Mismatch) => {
+                let shown = self.show(x);
+                Err(self.fail(
+                    "S0321",
+                    format!("{} has no `Render` here", tick(&shown)),
+                    DiagParts::default()
+                        .label(format!("{} needs {}", tick(&w.via), tick(&format!("Render<{shown}>"))))
+                        .note("`Render` gives markup that sends no messages, so the ones this markup sends would be forgotten")
+                        .help(vec![Help::msg("take the markup as `Html`, as in `fn card(body: Html): Html { <div>{body}</div> }`")]),
+                    &[],
+                ))
+            }
+            r => r,
         }
     }
 
@@ -3493,10 +3576,10 @@ impl<'e> Checker<'e> {
 }
 
 /// Visit the effect set of every function type in `t`.
-fn each_set(t: &Type, f: &mut dyn FnMut(&[String])) {
+pub(crate) fn each_set(t: &Type, f: &mut dyn FnMut(&[String])) {
     match t {
         Type::List { a } | Type::Option { a } => each_set(a, f),
-        Type::Named { args, .. } => args.iter().flatten().for_each(|a| each_set(a, f)),
+        Type::Named { args, .. } | Type::SelfRef { args } => args.iter().flatten().for_each(|a| each_set(a, f)),
         Type::Fn { params, ret, eff } => {
             f(eff);
             for e in eff.iter().filter(|e| is_local_eff(e)) {

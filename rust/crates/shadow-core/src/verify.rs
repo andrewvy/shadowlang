@@ -68,6 +68,17 @@ pub fn pub_key_path(blob: &[u8]) -> String {
     format!("keys/{id}.pub")
 }
 
+/// What a namespace's key is the hash of: its names (`{"name": "hash", ...}`), and what its code
+/// was written with where those hashes leave that open (the codebase crate's `written`). A
+/// namespace that keeps nothing there hashes as its names alone.
+pub fn namespace_value(names: Value, written: Option<Value>) -> Value {
+    let mut v = json!({ "ns": names });
+    if let Some(w) = written.filter(|w| w.as_object().is_none_or(|m| !m.is_empty())) {
+        v["written"] = w;
+    }
+    v
+}
+
 /// Check that an object's body matches what its key promises.
 pub fn check_object(key: &str, body: &str) -> Result<(), String> {
     let kind = kind_of(key);
@@ -140,7 +151,7 @@ fn check_json(key: &str, kind: Kind, value: &Value) -> Result<(), String> {
             if canonical(&sorted) != canonical(&Value::Object(names.clone())) {
                 return Err(format!("{key}: names must be sorted"));
             }
-            addressed(hash(&json!({ "ns": sorted })))
+            addressed(hash(&namespace_value(sorted, value.get("written").cloned())))
         }
         Kind::Patch | Kind::Evidence => addressed(hash(value)),
         Kind::Release => match value.get("release") {
@@ -165,6 +176,24 @@ mod tests {
         }
         assert!(check_object("patches/sh1_00000000000000000000000000000000", body).is_err());
         assert!(check_object("patches/sh9_00000000000000000000000000000000", body).is_err());
+    }
+
+    /// The names code was written with are part of a namespace, so nobody can add or change them
+    /// under its key.
+    #[test]
+    fn a_namespace_hashes_with_what_its_code_was_written_with() {
+        let names = json!({ "a": "sh2_1", "b": "sh2_1", "c": "sh2_2" });
+        let written = json!({ "c": { "sh2_1": "b" } });
+        let hash = |v: &Value| try_hash_with(crate::hash::write_version(), v).unwrap();
+        let plain = hash(&json!({ "ns": names }));
+        assert_eq!(hash(&namespace_value(names.clone(), None)), plain);
+        assert_eq!(hash(&namespace_value(names.clone(), Some(json!({})))), plain);
+        let named = hash(&namespace_value(names.clone(), Some(written.clone())));
+        assert_ne!(named, plain);
+        let body = json!({ "v": 1, "names": names, "written": written }).to_string();
+        check_object(&format!("ns/{named}"), &body).unwrap();
+        assert!(check_object(&format!("ns/{plain}"), &body).is_err());
+        assert!(check_object(&format!("ns/{named}"), &body.replace(r#":"b"}"#, r#":"a"}"#)).is_err());
     }
 
     /// A definition of the most levels that stored JSON may nest is checked on any thread's stack.

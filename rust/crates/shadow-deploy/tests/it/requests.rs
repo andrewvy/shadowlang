@@ -164,6 +164,30 @@ async fn a_request_shows_renames_type_changes_and_new_effects() {
     assert!(area.effects_removed.is_empty() && area.tested_by.is_empty());
 }
 
+/// Two names for one body: calling the other one is a change like any, though no hash moves.
+#[tokio::test]
+async fn a_request_shows_code_that_calls_the_same_code_by_another_name() {
+    let mut cb = fresh().await;
+    let base = "fn pageSize(): Int { 20 }\nfn maxTags(): Int { 20 }\nfn rows(): Int { pageSize() }\nfn tags(): Int { pageSize() }\n";
+    edit(&mut cb, "main", base, "base", "human:ada").await;
+    cb.fork("main", "b").await.unwrap();
+    edit(&mut cb, "b", "fn tags(): Int { maxTags() }", "Tags have a limit of their own", "agent:claude").await;
+    requests::open(&mut cb, &opening("b", "Limit tags apart"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    let [tags] = &v.names[..] else { panic!("{:?}", v.names.iter().map(|n| &n.name).collect::<Vec<_>>()) };
+    assert_eq!((tags.name.as_str(), tags.derived), ("tags", false));
+    assert_eq!(tags.before, tags.after);
+    let line = |op: &str| tags.lines.iter().filter(|l| l.op == op).map(|l| l.text.trim()).collect::<Vec<_>>();
+    assert_eq!((line("-"), line("+")), (vec!["pageSize()"], vec!["maxTags()"]));
+    // Merged, it follows the name it calls now.
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+    let before = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    edit(&mut cb, "main", "fn maxTags(): Int { 5 }", "Fewer tags", "human:ada").await;
+    let after = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let moved: Vec<&String> = after.iter().filter(|(n, h)| before[*n] != **h).map(|(n, _)| n).collect();
+    assert_eq!(moved, ["maxTags", "tags"]);
+}
+
 #[tokio::test]
 async fn revising_offers_the_branch_again_and_clears_marks() {
     let mut cb = fresh().await;

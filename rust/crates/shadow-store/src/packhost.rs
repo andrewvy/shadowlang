@@ -201,10 +201,10 @@ impl PackHost {
         let mut rebuilt: HashMap<String, (Arc<Names>, usize)> = HashMap::new();
         let mut whole: HashMap<String, Vec<u8>> = HashMap::new();
         for (k, body) in &bodies {
-            let full = match k.strip_prefix("ns/") {
-                Some(h) if matches!(nsdelta::parse(body), Some(Stored::Change { .. })) => {
+            let full = match k.strip_prefix("ns/").map(|h| (h, nsdelta::parse(body))) {
+                Some((h, Some(Stored::Change { written, .. }))) => {
                     let (names, depth) = self.rebuild(h, &raw_ns, &mut rebuilt).await?;
-                    let full = nsdelta::render_full(&names);
+                    let full = nsdelta::render_full(&names, written.as_ref());
                     if depth > nsdelta::MAX_CHAIN {
                         rebuilt.insert(h.to_string(), (names, 0));
                         whole.insert(k.clone(), full.clone().into_bytes());
@@ -229,7 +229,7 @@ impl PackHost {
         Ok(PackAccepted { pack, objects: n, written, index })
     }
 
-    /// A namespace in full, following its changes through this pack and then the store.
+    /// A namespace's names, following its changes through this pack and then the store.
     async fn rebuild(
         &self,
         h: &str,
@@ -253,8 +253,8 @@ impl PackHost {
             };
             match sent {
                 Some(body) => match nsdelta::parse(body) {
-                    Some(Stored::Full(n)) => break (Arc::new(n), 0),
-                    Some(Stored::Change { base, add, remove }) => {
+                    Some(Stored::Full { names, .. }) => break (Arc::new(names), 0),
+                    Some(Stored::Change { base, add, remove, .. }) => {
                         changes.push((add, remove));
                         cur = base;
                     }

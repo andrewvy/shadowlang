@@ -491,10 +491,7 @@ impl Analysis<'_, '_> {
         }
         let flows: Vec<usize> = match l.and_then(|l| l.flows.as_ref()) {
             Some(fl) => fl.iter().map(|&i| i as usize).collect(),
-            None => match &f.k {
-                ExprKind::Ref { h, .. } => infer_flows(h, def, self.cx).unwrap_or_else(|| (0..args.len()).collect()),
-                _ => (0..args.len()).collect(),
-            },
+            None => self.cx.env.stored_hash(f).and_then(|h| infer_flows(&h, def, self.cx)).unwrap_or_else(|| (0..args.len()).collect()),
         };
         let mut parts = vec![at(l.and_then(|l| l.ret).unwrap_or(Label::Public))];
         parts.extend(flows.iter().filter_map(|&i| args.get(i).cloned()));

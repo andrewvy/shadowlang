@@ -799,7 +799,21 @@ async fn name_changes(cb: &mut Codebase, before: &NsMap, after: &NsMap, changes:
             written.entry(n).or_default().push(c.id.clone());
         }
     }
-    let mut names: Vec<&String> = before.keys().chain(after.keys()).collect::<HashSet<_>>().into_iter().filter(|n| before.get(*n) != after.get(*n)).collect();
+    // Code that only calls things by other names now keeps its hash: its text changed all the same.
+    let mut renames_calls: HashSet<&String> = HashSet::new();
+    for (n, h) in after.iter().filter(|(n, h)| written.contains_key(*n) && before.get(*n) == Some(h)) {
+        if before.written().get(n) != after.written().get(n) && cb.preload([h]).await.is_ok() && source_of(cb, before, n).await != source_of(cb, after, n).await
+        {
+            renames_calls.insert(n);
+        }
+    }
+    let mut names: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|n| before.get(*n) != after.get(*n) || renames_calls.contains(n))
+        .collect();
     // What the changes wrote first, then what followed them; by name within each.
     names.sort_by(|a, b| written.contains_key(*b).cmp(&written.contains_key(*a)).then_with(|| shadow_core::hash::utf16_cmp(a, b)));
     // A name a change renamed (or that went away while another came with the same hash) shows

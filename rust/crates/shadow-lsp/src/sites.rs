@@ -30,17 +30,33 @@ pub struct Site {
     /// The name as written (for ctor sites, the constructor).
     pub name: String,
     pub kind: SiteKind,
-    /// What the name resolves to: a hash, "doc:<name>" for a definition in the same document, or None (builtins, unknown names).
-    pub target: Option<String>,
+    /// What the name resolves to (None: builtins, unknown names).
+    pub target: Option<Target>,
+}
+
+/// A definition a name resolves to, by its full name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// One in the same document.
+    Doc(String),
+    /// One of the namespace, with its hash there.
+    Stored(String, String),
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match self {
+            Target::Doc(name) | Target::Stored(name, _) => name,
+        }
+    }
 }
 
 pub trait SiteLookup {
-    /// A term name -> hash or "doc:<name>".
-    fn term(&self, name: &str) -> Option<String>;
-    /// A type name -> hash or "doc:<name>".
-    fn type_(&self, name: &str) -> Option<String>;
-    /// A constructor name (bare or Type.Ctor) -> its type's hash or "doc:<name>".
-    fn ctor(&self, name: &str) -> Option<String>;
+    /// The function, test, table or trait a term name means.
+    fn term(&self, name: &str) -> Option<Target>;
+    fn type_(&self, name: &str) -> Option<Target>;
+    /// The type a constructor name (bare or Type.Ctor) belongs to.
+    fn ctor(&self, name: &str) -> Option<Target>;
 }
 
 /// Every reference site in a declaration, including the declared name itself.
@@ -136,7 +152,7 @@ impl Walker<'_> {
             SType::Name { name, args, pos, .. } => {
                 if !is_builtin_type(name) {
                     let target = if Some(name.as_str()) == self_name {
-                        Some(self.lookup.type_(name).unwrap_or_else(|| format!("doc:{name}")))
+                        Some(self.lookup.type_(name).unwrap_or_else(|| Target::Doc(name.clone())))
                     } else {
                         self.lookup.type_(name)
                     };

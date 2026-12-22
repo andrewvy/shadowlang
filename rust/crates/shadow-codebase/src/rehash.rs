@@ -246,7 +246,8 @@ impl Rehash {
             }
             "ns" => {
                 let names = value.get("names").cloned().unwrap_or(Value::Object(Map::new()));
-                hash::try_hash_with(self.to, &json!({ "ns": names })).map_err(|e| bad(&e.to_string()))?
+                let whole = shadow_core::verify::namespace_value(names, value.get("written").cloned());
+                hash::try_hash_with(self.to, &whole).map_err(|e| bad(&e.to_string()))?
             }
             "patches" | "evidence" => hash::try_hash_with(self.to, value).map_err(|e| bad(&e.to_string()))?,
             "releases" => hash::try_hash_with(self.to, &value["release"]).map_err(|e| bad(&e.to_string()))?,

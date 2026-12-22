@@ -82,6 +82,51 @@ test shellServesAPage { Response.status(page()) == 200 && size(<b>x</b>) == 8 }
 }
 
 #[tokio::test]
+async fn markup_keeps_the_messages_it_sends() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Counter = Set(Int) | Reset
+
+type Form = Rename(Text) | Clear
+
+type Boxed<a> = { v: a }
+
+impl<a: Render> Render<Boxed<a>> { fn render(b: Boxed<a>): Html { <p>{b.v}</p> } }
+
+effect Ask<a> { fn ask(): a }
+
+fn button(): Html<Counter> { <button on:click={Set(41)}>set</button> }
+
+fn card<a: Render>(x: a): Html { <div>{x}</div> }
+
+fn frame<m>(x: Html<m>): Html<m> { <div>{x}{[x]}{Some(x)}</div> }
+
+fn plain(): Html { card([card("a"), <b>b</b>]) }
+
+fn boxed(): Html<Form> { <div>{Boxed { v: <b>b</b> }}{card(3)}</div> }
+
+fn framed(): Html<Counter> { <div>{frame(button())}{Boxed { v: 1 }}</div> }
+
+fn asked(): Html<Counter> / {Ask<Html<Counter>>} { <div>{Ask.ask()}</div> }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for body in [
+        "Html<Form> { card(button()) }",
+        "Html<Counter> { card(button()) }",
+        "Html { card([Some(button())]) }",
+        "Html { Render.render(button()) }",
+        "List<Html<Form>> { List.map([button()], Html.of) }",
+        "Html<Counter> { <div>{Boxed { v: button() }}</div> }",
+    ] {
+        let e = edit_err(&mut cb, &format!("fn bad(): {body}")).await;
+        assert!(e.contains("S0321") && e.contains("`Html<Counter>` has no `Render` here"), "{body}: {e}");
+    }
+    // A type that only the signature's effects settle counts too.
+    let e = edit_err(&mut cb, "fn bad(): Html<Form> / {Ask<Html<Counter>>} { <div>{Ask.ask()}</div> }").await;
+    assert!(e.contains("S0302") && e.contains("Html<Counter>"), "{e}");
+}
+
+#[tokio::test]
 async fn a_let_annotation_prints_and_reads_back() {
     let mut cb = codebase().await;
     let src = r#"
@@ -256,6 +301,30 @@ async fn bad_decodes_say_what_to_write() {
     // A query parameter is text.
     let e = edit_err(&mut cb, "type S = { q: Text, tags: List<Text> }\nfn a(req: Request): Result<S, HttpError> { Request.decodeQuery(req) }").await;
     assert!(e.contains("`S` has no `Form`") && e.contains("a query parameter is text") && e.contains("`tags: List<Text>`"), "{e}");
+}
+
+#[tokio::test]
+async fn a_declared_type_has_no_parameter_for_effects() {
+    let mut cb = codebase().await;
+    for src in [
+        "type Box<e> = { run: fn() -> Int / {e} }",
+        "type Box<a, e> = Full(a, List<fn(a) -> Int / {Db, e}>) | Empty",
+        "type Box<e> = { run: fn() -> Int / {Fail<fn() -> Int / {e}>} }",
+        "type Box<a, e> = { x: a, next: Option<Box<fn() -> Int / {e}, a>> }",
+        "effect Run<e> { fn run(f: fn() -> Int / {e}): Int }",
+        "effect Run<e> { fn next(): fn() -> Int / {e} }",
+        "trait Go<e> { fn go(x: Int, f: fn() -> Int / {e}): Int }",
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(e.contains("S0311") && e.contains("`e` can't stand for effects here"), "{src}: {e}");
+    }
+    // The type arguments of a local effect are types.
+    let src = r#"
+type Step<a, x> = { run: fn(a) -> a / {Fail<x>} }
+
+fn go(s: Step<Int, Text>): Int / {Fail<Text>} { s.run(1) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
 }
 
 #[tokio::test]
@@ -532,4 +601,34 @@ async fn a_large_number_that_an_older_build_stored_prints_as_it_runs() {
     assert!(old != body && key != hash);
     store.put_if_absent(&format!("defs/{key}"), &old).await.unwrap();
     assert_eq!(cb.view(&NsMap::from([("big".to_string(), key)]), "big").await.unwrap(), now);
+}
+
+#[tokio::test]
+async fn an_impl_for_a_function_type_is_for_that_one_alone() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Both<a, b> = { x: a, f: b }
+
+trait Run<a> { fn run(x: a): Int }
+
+impl Run<Option<fn(Int) -> Int / {Log}>> { fn run(x: Option<fn(Int) -> Int / {Log}>): Int { match x { Some(_) => 1, None => 0 } } }
+
+impl<a> Run<Both<a, fn(a) -> a>> { fn run(x: Both<a, fn(a) -> a>): Int { let _y = x.f(x.x); 2 } }
+
+fn logged(n: Int): Int / {Log} { Log.info("hi"); n }
+
+fn one(): Int { Run.run(Some(logged)) + Run.run(Both { x: 1, f: fn(n: Int) => n + 1 }) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (value, ty) in [
+        ("Some(fn(t: Text) => { Log.info(t); 1 })", "Option<fn(Text) -> Int / {Log}>"),
+        ("Some(fn(n: Int) => { Log.info(\"hi\"); \"a\" })", "Option<fn(Int) -> Text / {Log}>"),
+        ("Some(fn(n: Int, m: Int) => logged(n + m))", "Option<fn(Int, Int) -> Int / {Log}>"),
+        ("Some(fn(n: Int) => { Db.put(\"a\", \"b\"); logged(n) })", "Option<fn(Int) -> Int / {Db, Log}>"),
+        ("Some(fn(n: Int) => n)", "Option<fn(Int) -> Int>"),
+        ("Both { x: 1, f: fn(t: Text) => t }", "Both<Int, fn(Text) -> Text>"),
+    ] {
+        let e = edit_err(&mut cb, &format!("fn two(): Int {{ Run.run({value}) }}")).await;
+        assert!(e.contains(&format!("no impl of `Run` for `{ty}`")), "{e}");
+    }
 }

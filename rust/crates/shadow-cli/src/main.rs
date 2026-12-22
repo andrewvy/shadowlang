@@ -2291,9 +2291,9 @@ async fn scratch_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
     } else if let Some(name) = a.flag("callers") {
         let (_, hash) = nav.envs.cb.lookup(&ns, name).await?;
         let ns_hash = nav.envs.cb.ns_hash_of(branch).await?;
-        let callers = nav.callers_index(&ns_hash).await?.remove(&hash).unwrap_or_default();
+        let callers = nav.callers_index(&ns_hash).await?;
         entries.push(WorkbenchEntry::new(name));
-        entries.extend(callers.into_iter().map(|c| WorkbenchEntry::note(c, format!("uses {name}"))));
+        entries.extend(callers.of(&ns, name, &hash).iter().map(|c| WorkbenchEntry::note(c, format!("uses {name}"))));
         title = format!("{name} and everything that uses it");
     } else {
         for n in &a.pos[1..] {

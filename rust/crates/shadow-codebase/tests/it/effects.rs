@@ -195,3 +195,25 @@ async fn handlers_stay_apart_from_functions_only_where_they_can() {
         edit(&mut cb, &format!("fn run<e>({params}): Int / {{e}} {{ {own} }}")).await.unwrap_or_else(|e| panic!("{params}\n{e}"));
     }
 }
+
+/// A handler that was saved before its effect changed is checked against the effect as it is now:
+/// it stays on the old version when it no longer answers every operation, by the right names.
+#[tokio::test]
+async fn a_saved_handler_has_to_fit_its_effect_as_it_is_now() {
+    let before = "effect Ask { fn ask(n: Int): Int }
+fn helper(): Int / {Ask} { Ask.ask(1) }
+fn run(): Int { let x = 5; handle helper() with Ask { ask(n) => resume(n + x) } }";
+    for (after, why) in [
+        ("effect Ask { fn ask(n: Int): Int  fn more(): Int }\nfn helper(): Int / {Ask} { Ask.more() }", "the handler does not handle `more`"),
+        ("effect Ask { fn ask(): Int }\nfn helper(): Int / {Ask} { Ask.ask() }", "`ask` takes 0 parameters, the clause names 1"),
+        ("effect Ask { fn ask(n: Int, m: Int): Int }\nfn helper(): Int / {Ask} { Ask.ask(1, 2) }", "`ask` takes 2 parameters, the clause names 1"),
+        ("effect Ask { fn tell(n: Int): Int }\nfn helper(): Int / {Ask} { Ask.tell(1) }", "`Ask` has no operation `ask`"),
+    ] {
+        let mut cb = codebase().await;
+        edit(&mut cb, before).await.unwrap();
+        let req = EditRequest { source: Some(after.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+        let r = cb.edit("main", &req).await.unwrap();
+        let todos: Vec<(&str, &str)> = r.todos.iter().map(|t| (t.name.as_str(), t.error.as_str())).collect();
+        assert!(matches!(&todos[..], [("run", e)] if e.contains(why)), "{after}: {todos:?}");
+    }
+}

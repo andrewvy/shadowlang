@@ -33,7 +33,7 @@ fn client(url: &str) -> PackedStore {
 
 fn ns_object(n: &Names) -> (String, String) {
     let m: serde_json::Map<String, Value> = n.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    (format!("ns/{}", hash_of(&json!({ "ns": m }))), nsdelta::render_full(n))
+    (format!("ns/{}", hash_of(&json!({ "ns": m }))), nsdelta::render_full(n, None))
 }
 
 #[tokio::test]
@@ -142,7 +142,7 @@ async fn namespaces_go_up_as_changes_and_come_back_whole() {
     assert_eq!(changes, 5);
     let fresh = client(&hub.url);
     let last = fresh.get(keys.last().unwrap()).await.unwrap().unwrap().body;
-    assert_eq!(last, nsdelta::render_full(&n));
+    assert_eq!(last, nsdelta::render_full(&n, None));
     shadow_core::verify::check_object(keys.last().unwrap(), &last).unwrap();
 }
 

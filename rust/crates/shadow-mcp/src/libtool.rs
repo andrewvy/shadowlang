@@ -271,7 +271,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
             let exports = v.release.exports();
             cb.preload(exports.values()).await?;
             let rns: NsMap = cb.get_ns(v.release.ns()).await?;
-            let names = cb.names(&rns);
+            let naming = cb.naming(&rns);
             let deps = v.release.deps();
             let mut lines = vec![
                 format!(
@@ -298,7 +298,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
             for (n, h) in exports.iter() {
                 let d = cb.def(h);
                 let sig = match &*d {
-                    Def::Fn(t) | Def::Test(t) => print_sig(t, &names),
+                    Def::Fn(t) | Def::Test(t) => print_sig(t, &naming.of(cb, n)),
                     _ => String::new(),
                 };
                 let prefix = if pin.is_some() { format!("{arg}.") } else { String::new() };

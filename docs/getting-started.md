@@ -569,6 +569,8 @@ patch #bee9eab9ed  #007cecbc82 -> #f5ba15fdfb
 
 `~` is your change. Each `↻` line is a definition that *uses* `priorityLabel`, directly or indirectly. They were updated to point at the new version automatically, which gives them new hashes too. You didn't touch them, and you didn't have to.
 
+Two functions with the same body have the same hash, but they are still two functions. A caller stays with the name it was written with: editing one of them moves that one's callers and leaves the other's alone.
+
 ### When a change breaks callers
 
 Now try a change that breaks the callers: give `math.square` a second parameter.
@@ -1505,6 +1507,8 @@ impl Render<Tag> { fn render(t: Tag): Html { <span class="badge">{t.name}</span>
 ```
 
 `AttributeValue` is the same idea for attribute values.
+
+A function that shows whatever has a look says so with a bound, as in `fn box<t: Render>(x: t): Html { <div>{x}</div> }`. `Render` gives markup without events, so markup with `on:` attributes (below) goes to a function that takes it as `Html`: `fn card(body: Html): Html { <div>{body}</div> }`.
 
 **Forms and live updates.** Pages get their behaviour from a few `live` attributes, read by the live script. Without the script, the page still works as a plain page.
 

@@ -1,0 +1,434 @@
+//! A namespace, and the names its code was written with.
+//!
+//! A definition refers to others by hash. Names whose definitions have the same body hold the
+//! same hash, so the hash can't say which of them a caller was written with, and an edit of one
+//! of them must reach that name's callers and nobody else's. So a namespace keeps, beside its
+//! names, what its definitions call the hashes they refer to ([`Written`]).
+//!
+//! Only what the names leave open is kept. A definition is taken to call a hash by the first
+//! name (in UTF-16 order) that holds it, and itself by its own name; what it was written with is
+//! kept where that is another one. A namespace whose names all hold different code keeps
+//! nothing, and is stored and hashed as it was before namespaces kept this.
+//!
+//! A name that is kept and holds another hash by now marks code that was left on an older
+//! version (a to-do): it is shown as a hash, and never follows the other names that hold it.
+//! Where no name holds a hash there is nothing to choose, and nothing is kept.
+//!
+//! A library's code is nobody's to edit here. What it calls things is not kept either: it is
+//! read with the library's own names, never with this codebase's.
+
+use crate::{Codebase, NsMap};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef};
+use shadow_core::hash::utf16_cmp;
+use shadow_core::short_hash;
+use shadow_lang::core::{direct_deps, is_builtin_typedef, map_expr};
+use shadow_lang::print::{Imported, Names, print_def};
+use shadow_lang::surface::Import;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// What a definition calls one hash it refers to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Called {
+    /// By one name.
+    By(String),
+    /// By several: a name for each time it refers to the hash, in the order its code is walked.
+    Each(Vec<String>),
+}
+
+impl Called {
+    fn nth(&self, i: usize) -> Option<&str> {
+        match self {
+            Called::By(n) => Some(n),
+            Called::Each(ns) => ns.get(i).map(String::as_str),
+        }
+    }
+
+    /// Every name in it, in order.
+    pub fn names(&self) -> &[String] {
+        match self {
+            Called::By(n) => std::slice::from_ref(n),
+            Called::Each(ns) => ns,
+        }
+    }
+}
+
+/// Definition name -> hash it refers to -> what it calls it.
+pub type Written = IndexMap<String, IndexMap<String, Called>>;
+
+/// What one definition refers to: each hash, and the name it goes by there (None: just the
+/// hash). One entry stands for every reference to the hash; several are one each, in the order
+/// the code is walked.
+pub(crate) type Uses = IndexMap<String, Vec<Option<String>>>;
+
+/// The names of a library's own code: the first name of each hash in each library, and in any.
+#[derive(Default)]
+struct LibNames<'a> {
+    of: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    any: HashMap<&'a str, &'a str>,
+}
+
+/// What the definitions of a namespace call the hashes they refer to.
+pub struct Naming<'a> {
+    pub(crate) ns: &'a NsMap,
+    /// The first name of each hash.
+    first: HashMap<&'a str, &'a str>,
+    /// The aliases of the libraries pinned here.
+    libs: Vec<&'a str>,
+    lib_names: OnceLock<LibNames<'a>>,
+}
+
+/// Keep the earlier of two names of one hash.
+fn earlier<'a>(map: &mut HashMap<&'a str, &'a str>, h: &'a str, n: &'a str) {
+    map.entry(h).and_modify(|f| *f = if utf16_cmp(n, f).is_lt() { n } else { *f }).or_insert(n);
+}
+
+impl<'a> Naming<'a> {
+    pub fn new(cb: &Codebase, ns: &'a NsMap) -> Naming<'a> {
+        let mut first = HashMap::with_capacity(ns.len());
+        let mut libs = vec![];
+        for (n, h) in ns {
+            if !n.contains('.') && cb.is_lib_hash(h) {
+                libs.push(n.as_str());
+            }
+            earlier(&mut first, h, n);
+        }
+        Naming { ns, first, libs, lib_names: OnceLock::new() }
+    }
+
+    /// The alias of the library a name is mounted from.
+    fn library(&self, name: &str) -> Option<&'a str> {
+        let alias = name.split_once('.').map_or(name, |(a, _)| a);
+        self.libs.iter().copied().find(|a| *a == alias)
+    }
+
+    /// Is this name a pinned library's (its alias, or a name mounted under it)?
+    pub fn is_library(&self, name: &str) -> bool {
+        self.library(name).is_some()
+    }
+
+    fn lib_names(&self) -> &LibNames<'a> {
+        self.lib_names.get_or_init(|| {
+            let mut out = LibNames::default();
+            for (n, h) in self.ns {
+                if let Some(alias) = self.library(n) {
+                    earlier(out.of.entry(alias).or_default(), h, n);
+                    earlier(&mut out.any, h, n);
+                }
+            }
+            out
+        })
+    }
+
+    /// The name `of` is taken to call `h` by when nothing says otherwise.
+    pub(crate) fn assumed(&self, of: &str, h: &str) -> Option<&'a str> {
+        let ns: &'a NsMap = self.ns;
+        if let Some((n, own)) = ns.get_key_value(of)
+            && own == h
+        {
+            return Some(n);
+        }
+        match self.library(of) {
+            None => self.first.get(h).copied(),
+            Some(alias) => {
+                let l = self.lib_names();
+                l.of.get(alias).and_then(|m| m.get(h)).or_else(|| l.any.get(h)).copied()
+            }
+        }
+    }
+
+    /// What is kept for the `i`-th time `of` refers to `h`.
+    fn kept(&self, of: &str, h: &str, i: usize) -> Option<&'a str> {
+        let ns: &'a NsMap = self.ns;
+        ns.written().get(of)?.get(h)?.nth(i)
+    }
+
+    /// The name `of` calls `h` by, the `i`-th time it refers to it (from 0). None when it has
+    /// none: the name it was written with holds another version now, or no name holds the hash.
+    pub fn name(&self, of: &str, h: &str, i: usize) -> Option<&'a str> {
+        let ns: &'a NsMap = self.ns;
+        let name = match self.kept(of, h, i) {
+            Some(n) if ns.get(n).is_some_and(|now| now == h) => Some(n),
+            Some(n) if ns.contains_key(n) => None,
+            _ => self.assumed(of, h),
+        };
+        name.map(|n| ns.shown(n))
+    }
+
+    /// What `of` calls `h`: as [`Naming::name`] for each entry, but with the name of an older
+    /// version where that is what is kept.
+    pub(crate) fn called(&self, of: &str, h: &str) -> Vec<Option<&'a str>> {
+        let ns: &'a NsMap = self.ns;
+        let one = |n: Option<&'a str>| match n {
+            Some(n) if ns.contains_key(n) => Some(n),
+            _ => self.assumed(of, h),
+        };
+        match ns.written().get(of).and_then(|m| m.get(h)) {
+            Some(c) => c.names().iter().map(|n| one(Some(n))).collect(),
+            None => vec![one(None)],
+        }
+    }
+
+    /// The names `of` refers to `h` by now, each once (None: just the hash).
+    pub fn names(&self, of: &str, h: &str) -> Vec<Option<&'a str>> {
+        let times = self.ns.written().get(of).and_then(|m| m.get(h)).map_or(1, |c| c.names().len());
+        let mut out = vec![];
+        for n in (0..times).map(|i| self.name(of, h, i)) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// How a definition's types and tables read: by the names it was written with.
+    pub fn of<'b>(&'b self, cb: &'b Codebase, name: &'b str) -> WrittenNames<'b, 'a> {
+        WrittenNames { cb, naming: self, of: name }
+    }
+
+    /// What must be kept of what `of` calls things for it to read back from this namespace.
+    pub(crate) fn keep(&self, of: &str, uses: &Uses) -> IndexMap<String, Called> {
+        let mut out = IndexMap::new();
+        for (h, names) in uses {
+            let Some(assumed) = self.assumed(of, h) else { continue };
+            let names: Vec<&str> = names.iter().map(|n| n.as_deref().filter(|n| self.ns.contains_key(*n)).unwrap_or(assumed)).collect();
+            if names.iter().all(|n| *n == assumed) {
+                continue;
+            }
+            let called = if names.iter().all(|n| *n == names[0]) {
+                Called::By(names[0].to_string())
+            } else {
+                Called::Each(names.into_iter().map(str::to_string).collect())
+            };
+            out.insert(h.clone(), called);
+        }
+        out.sort_by(|a, _, b, _| utf16_cmp(a, b));
+        out
+    }
+}
+
+/// What the definitions a change wrote call the hashes they refer to.
+#[derive(Debug, Default)]
+pub(crate) struct Came {
+    /// The definitions, by name.
+    pub defs: HashSet<String>,
+    /// The name each hash goes by in them when `written` says nothing.
+    pub uses: HashMap<String, String>,
+    pub written: Written,
+}
+
+impl Came {
+    fn says(&self, of: &str, h: &str) -> &[String] {
+        match self.written.get(of).and_then(|m| m.get(h)) {
+            Some(c) => c.names(),
+            None => self.uses.get(h).map(std::slice::from_ref).unwrap_or_default(),
+        }
+    }
+}
+
+/// What code calls the hashes it refers to, as an edit finds it: what the namespace before the
+/// edit says, moved along with the names the edit renames.
+pub(crate) struct Refs<'a> {
+    before: Naming<'a>,
+    /// A name before the edit -> the name it has now, for the ones renamed.
+    now: HashMap<String, String>,
+    /// A name now -> the one it had before.
+    was: HashMap<String, String>,
+    /// Definitions that came with names of their own (a change being applied to a namespace).
+    came: Came,
+}
+
+impl<'a> Refs<'a> {
+    pub(crate) fn new(before: Naming<'a>, renames: &[(String, String)], came: Came) -> Refs<'a> {
+        let mut was: HashMap<String, String> = HashMap::new();
+        for (from, to) in renames {
+            let first = was.remove(from).unwrap_or_else(|| from.clone());
+            was.insert(to.clone(), first);
+        }
+        let now = was.iter().map(|(now, was)| (was.clone(), now.clone())).collect();
+        Refs { before, now, was, came }
+    }
+
+    fn now<'b>(&'b self, name: &'b str) -> &'b str {
+        self.now.get(name).map_or(name, String::as_str)
+    }
+
+    fn was<'b>(&'b self, name: &'b str) -> &'b str {
+        self.was.get(name).map_or(name, String::as_str)
+    }
+
+    /// The name `of` follows where it refers to `h` for the `i`-th time. None where it follows
+    /// nothing: it was left on an older version, or no name held the hash.
+    pub(crate) fn follows(&self, of: &str, h: &str, i: usize) -> Option<&str> {
+        if self.came(of) {
+            let names = self.came.says(of, h);
+            return names.get(i).or(names.first()).map(String::as_str);
+        }
+        self.before.name(self.was(of), h, i).map(|n| self.now(n))
+    }
+
+    /// What `of` calls `h`, also where the name holds another version of it.
+    pub(crate) fn called(&self, of: &str, h: &str) -> Vec<Option<String>> {
+        if self.came(of) {
+            let names = self.came.says(of, h);
+            return if names.is_empty() { vec![None] } else { names.iter().cloned().map(Some).collect() };
+        }
+        self.before.called(self.was(of), h).into_iter().map(|n| n.map(|n| self.now(n).to_string())).collect()
+    }
+
+    /// Did this definition come with names of its own?
+    pub(crate) fn came(&self, of: &str) -> bool {
+        self.came.defs.contains(of)
+    }
+
+    pub(crate) fn any_came(&self) -> bool {
+        !self.came.defs.is_empty()
+    }
+
+    /// What the namespace before the edit keeps of what `of` calls things.
+    pub(crate) fn kept(&self, of: &str) -> Option<&IndexMap<String, Called>> {
+        self.before.ns.written().get(self.was(of))
+    }
+
+    /// How many entries say what `of` calls `h`; None where it is taken to call it by the first
+    /// name that holds it.
+    pub(crate) fn says(&self, of: &str, h: &str) -> Option<usize> {
+        if self.came(of) {
+            return Some(self.came.says(of, h).len());
+        }
+        self.kept(of)?.get(h).map(|c| c.names().len())
+    }
+
+    /// The hash a name of now held before the edit.
+    pub(crate) fn held(&self, name: &str) -> Option<&String> {
+        self.before.ns.get(self.was(name))
+    }
+
+    /// Is this the name that code which says nothing else is taken to call `h` by?
+    pub(crate) fn stands_for(&self, name: &str, h: &str) -> bool {
+        self.before.first.get(h).is_some_and(|n| *n == self.was(name))
+    }
+
+    /// The names that hold another hash in `ns` than before the edit.
+    pub(crate) fn moved<'b>(&'b self, ns: &'b NsMap) -> impl Iterator<Item = &'b str> {
+        self.before.ns.iter().map(|(n, h)| (self.now(n), h)).filter(|(n, h)| ns.get(*n).is_some_and(|now| now != *h)).map(|(n, _)| n)
+    }
+
+    /// The hashes whose first name in `after` is not the one they had: code that says nothing
+    /// about them is now taken to call them something else.
+    pub(crate) fn reassumed<'b>(&self, after: &'b Naming) -> HashSet<&'b str> {
+        after.first.iter().filter(|(h, n)| self.before.first.get(*h).is_some_and(|b| self.now(b) != **n)).map(|(h, _)| *h).collect()
+    }
+}
+
+/// The names one definition was written with, for printing its types and tables.
+pub struct WrittenNames<'a, 'n> {
+    cb: &'a Codebase,
+    naming: &'a Naming<'n>,
+    of: &'a str,
+}
+
+impl Names for WrittenNames<'_, '_> {
+    fn term(&self, h: &str) -> Option<String> {
+        self.naming.name(self.of, h, 0).map(str::to_string)
+    }
+    fn type_(&self, h: &str) -> Option<String> {
+        if let Some(n) = self.naming.name(self.of, h, 0) {
+            return Some(n.to_string());
+        }
+        if is_builtin_typedef(h) {
+            return Some(h.to_string());
+        }
+        match self.cb.try_def(h).as_deref() {
+            Some(Def::Type(t)) => Some(t.name.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The hash a reference in code stored as `own` stands for (a member of its own cycle is
+/// written by position).
+pub(crate) fn hash_in(own: &str, e: &Expr) -> Option<String> {
+    match &e.k {
+        ExprKind::Ref { h, .. } => Some(h.clone()),
+        ExprKind::CRef { i, .. } => own.rfind('.').map(|dot| format!("{}.{i}", &own[..dot])),
+        _ => None,
+    }
+}
+
+/// `d`, stored as `own`, with what it refers to written by name (`BRef`). `name` is asked for
+/// each reference in the order the code is walked, with its hash and how many references to
+/// that hash came before it; where it knows none, the reference stays a hash.
+pub(crate) fn by_name(d: &TermDef, own: &str, name: &mut dyn FnMut(&str, usize) -> Option<String>) -> TermDef {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut out = d.clone();
+    out.body = map_expr(d.body.clone(), &mut |e| {
+        let Some(h) = hash_in(own, &e) else { return e };
+        let i = seen.entry(h.clone()).or_default();
+        *i += 1;
+        let d = match &e.k {
+            ExprKind::Ref { d, .. } | ExprKind::CRef { d, .. } => d.clone(),
+            _ => None,
+        };
+        e.keep(match name(&h, *i - 1) {
+            Some(name) => ExprKind::BRef { name, d },
+            None => ExprKind::Ref { h, d },
+        })
+    });
+    out
+}
+
+impl Codebase {
+    /// What the code of a namespace calls things.
+    pub fn naming<'a>(&self, ns: &'a NsMap) -> Naming<'a> {
+        Naming::new(self, ns)
+    }
+
+    /// Whose names an older version of `name` is read with: the current one's are not its own.
+    fn reads_as<'b>(naming: &Naming, name: &'b str, hash: &str) -> &'b str {
+        if naming.ns.get(name).is_some_and(|h| h == hash) { name } else { "" }
+    }
+
+    /// What the definition at `hash` refers to directly: terms, then types, then the others of
+    /// its own cycle. Empty if it is not loaded.
+    fn refers_to(&self, hash: &str) -> Vec<String> {
+        let Some(d) = self.try_def(hash) else { return vec![] };
+        let (terms, types) = direct_deps(&d);
+        terms.into_iter().chain(types).chain(self.members_used(hash)).collect()
+    }
+
+    /// What the definition of `name` at `hash` refers to directly: each hash, and the names the
+    /// code calls it by now, None where it is left on a version no name holds.
+    pub fn refers<'a>(&self, naming: &Naming<'a>, name: &str, hash: &str) -> Vec<(String, Vec<Option<&'a str>>)> {
+        let of = Codebase::reads_as(naming, name, hash);
+        self.refers_to(hash).into_iter().map(|h| (naming.names(of, &h), h)).map(|(names, h)| (h, names)).collect()
+    }
+
+    /// The names whose code refers to `hash` directly, in order. With `name`, only the code that
+    /// calls it that: another name may hold the same code.
+    pub(crate) fn callers_of(&self, naming: &Naming, name: Option<&str>, hash: &str) -> Vec<String> {
+        let calls = |n: &str| name.is_none_or(|name| naming.names(n, hash).contains(&Some(name)));
+        naming.ns.iter().filter(|(n, h)| self.refers_to(h).iter().any(|x| x == hash) && calls(n)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// The code of `name` at `hash` as it was written: each thing it refers to by the name it
+    /// was written with, shortened as a file with these `use` lines has it. None if the
+    /// definition is not loaded.
+    pub fn print(&self, naming: &Naming, name: &str, hash: &str, imports: &[Import]) -> Option<String> {
+        let d = self.try_def(hash)?;
+        let of = Codebase::reads_as(naming, name, hash);
+        let mut named = |h: &str, i: usize| {
+            let n = if h == hash { Some(name) } else { naming.name(of, h, i) };
+            Some(n.map_or_else(|| short_hash(h), str::to_string))
+        };
+        let d = match &*d {
+            Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named)),
+            Def::Test(t) => Def::Test(by_name(t, hash, &mut named)),
+            other => other.clone(),
+        };
+        Some(print_def(name, &d, hash, &Imported { names: &naming.of(self, of), imports }))
+    }
+}

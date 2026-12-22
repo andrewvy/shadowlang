@@ -42,7 +42,7 @@ fn run(defs: &Arc<dyn Defs>, h: &str, fuel: i64, compiled: bool) -> (String, Opt
 }
 
 /// Run each function of `src` that `want` names, and compare.
-fn check(src: &str, want: &[(&str, &str)]) {
+pub fn check(src: &str, want: &[(&str, &str)]) {
     const FUEL: i64 = 50_000_000;
     let (defs, ns) = saved(src);
     let mut wrong = vec![];
@@ -373,5 +373,52 @@ fn writes(): Int / {Db} { dry(fn() => { Db.put("a", "1"); Db.put("b", "2") }) }
 fn kept(): Option<Text> / {Db} { let n = writes(); Db.get("a") }
 "#,
         &[("writes", "3"), ("kept", "None")],
+    );
+}
+
+#[test]
+fn a_handler_of_reads_sees_rows_read_by_key() {
+    check(
+        r#"
+type Note = { text: Text }
+table notes: Table<Int, Note>
+fn filled(): Unit / {Db} { Table.put(notes, 1, Note { text: "one" }); Table.put(notes, 3, Note { text: "three" }) }
+fn texts(ks: List<Int>): List<Option<Text>> / {Db} { List.map(Table.getMany(notes, ks), fn(n) => Option.map(n, fn(n) => n.text)) }
+
+fn hidden(): List<Option<Text>> / {Db} { filled(); handle texts([1, 3]) with Db { read(t, plan) => resume([]) } }
+// One read, whose rows may come in any order, more of them than were asked for.
+fn passedOn(): List<Text> / {Db} {
+  filled();
+  handle List.map(texts([3, 2, 1, 3]), fn(t) => Option.withDefault(t, "none")) with Db(asked: List<Text> = []) {
+    read(t, plan) => resume(List.reverse(Db.read(t, plan)), List.concat(asked, [Json.encode(plan)])),
+    return(found) => List.concat(found, asked),
+  }
+}
+fn all(): List<Option<Text>> / {Db} { filled(); handle texts([3, 2]) with Db { read(t, plan) => resume(Db.read(t, Json.from(emptyPlan()))) } }
+type Empty = {}
+fn emptyPlan(): Empty { Empty {} }
+fn none(): Int / {Db} { handle { texts([]); 0 } with Db(n = 0) { read(t, plan) => resume([], n + 1), return(_) => n } }
+// A plan holds 1,000 values.
+fn many(): List<Int> / {Db} {
+  filled();
+  handle List.length(List.filter(texts(List.range(0, 2500)), Option.isSome)) with Db(n = 0) {
+    read(t, plan) => resume(Db.read(t, plan), n + 1),
+    return(found) => [found, n],
+  }
+}
+// A handler of writes alone leaves reads alone.
+fn dry(): List<Option<Text>> / {Db} {
+  filled();
+  handle { Table.put(notes, 1, Note { text: "new" }); texts([1]) } with Db { write(changes) => resume(true) }
+}
+"#,
+        &[
+            ("hidden", "[None, None]"),
+            ("passedOn", r#"["three", "none", "one", "three", "{\"cond\":{\"op\":\"in\",\"path\":[\"$key\"],\"values\":[3,2,1,3]}}"]"#),
+            ("all", r#"[Some("three"), None]"#),
+            ("none", "0"),
+            ("many", "[2, 3]"),
+            ("dry", r#"[Some("one")]"#),
+        ],
     );
 }
