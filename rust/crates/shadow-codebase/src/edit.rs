@@ -69,7 +69,7 @@ impl PatchOp {
     pub fn line(&self) -> String {
         match self {
             PatchOp::Add { name, hash } => format!("+ {name}  {}", short_hash(hash)),
-            PatchOp::Replace { name, from, to } if from == to => format!("~ {name}  calls things by other names  (hash unchanged)"),
+            PatchOp::Replace { name, from, to } if from == to => format!("~ {name}  written again  (hash unchanged)"),
             PatchOp::Replace { name, from, to } => format!("~ {name}  {} -> {}", short_hash(from), short_hash(to)),
             PatchOp::Propagate { name, from, to } => format!("↻ {name}  {} -> {}  (dependency changed)", short_hash(from), short_hash(to)),
             PatchOp::Rename { from, to, .. } => format!("→ {from} renamed to {to}  (hash unchanged)"),
@@ -222,6 +222,9 @@ pub struct EditResult {
     pub result: String,
     pub ops: Vec<PatchOp>,
     pub unchanged: Vec<String>,
+    /// The unchanged names that the branch still holds as conflicts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
     pub todos: Vec<Todo>,
     pub holes: Vec<Hole>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1878,13 +1881,21 @@ impl Codebase {
                 }
                 rebased_from = Some(b);
             }
-            let mut r = match self.compute_edit_held(&cur_ns, &req).await {
+            let set = self.branch_set(&cur).await?;
+            // Deleting a conflicted name that is not here, as one side deleted it, settles it so.
+            let other = |name: &String| set.held.iter().find(|h| h.name == *name)?.candidates.iter().find_map(|c| c.hash.clone());
+            let gone = |name: &String| if cur_ns.contains_key(name) { None } else { other(name) };
+            let settled = req.deletes.iter().filter_map(|n| Some(PatchOp::Delete { name: n.clone(), hash: gone(n)? }));
+            let settled: Vec<PatchOp> = settled.collect();
+            let here = EditRequest { deletes: req.deletes.iter().filter(|n| gone(n).is_none()).cloned().collect(), ..req.clone() };
+            let mut r = match self.compute_edit_held(&cur_ns, &here).await {
                 Ok(r) => r,
                 Err(e) => {
                     self.unsent.clear();
                     return Err(e);
                 }
             };
+            r.ops.extend(settled);
             // Docs: checked now, so a bad link rejects the edit; written beside the namespace after it.
             let written = match req.source.as_deref().filter(|_| !req.skip_docs).map(shadow_lang::parse_program_docs).transpose() {
                 Ok(d) => {
@@ -1927,10 +1938,20 @@ impl Codebase {
                 }
             };
             r.warnings.extend(stale_warnings(&saved.stale, req.source.as_deref(), &req.lints.clone().unwrap_or_default()));
+            // Writing a conflicted name as it is here settles it on this version, unless the edit is
+            // about something else: a file saved for another definition in it says nothing of this one.
+            let moved: HashSet<&str> = r.ops.iter().filter(|o| !matches!(o, PatchOp::Open { .. } | PatchOp::Close { .. })).flat_map(PatchOp::names).collect();
+            let as_here = |n: &&String| !moved.contains(n.as_str()) && r.ns.contains_key(*n) && r.ns.get(*n) == cur_ns.get(*n);
+            let lists = |n: &String| r.ops.iter().any(|o| matches!(o, PatchOp::Open { ty, by } | PatchOp::Close { ty, by } if ty == n || by == n));
+            let alone = r.ops.is_empty() && saved.changed.is_empty();
+            let (settled, held): (Vec<String>, Vec<String>) =
+                touched.iter().filter(|n| set.held.iter().any(|h| h.name == **n)).filter(as_here).cloned().partition(|n| alone || lists(n));
+            r.unchanged.retain(|n| !settled.contains(n));
+            r.ops.extend(settled.into_iter().map(|name| PatchOp::Replace { from: r.ns[&name].clone(), to: r.ns[&name].clone(), name }));
             let used = self.deprecated_uses(&r.ns, &doc_base, &built, &r.ops).await;
             r.warnings.extend(deprecated_warnings(&used, req.source.as_deref(), &req.lints.clone().unwrap_or_default()));
             let ns_hash = self.put_ns(&r.ns);
-            if ns_hash == cur.ns {
+            if ns_hash == cur.ns && r.ops.is_empty() {
                 self.flush().await?;
                 self.write_index(&ns_hash, &r.ns)?;
                 let docs = self.write_docs(branch, &r.ns, &built, &r.ops).await?;
@@ -1941,6 +1962,7 @@ impl Codebase {
                     result: ns_hash,
                     ops: vec![],
                     unchanged: r.unchanged,
+                    held,
                     todos: r.todos,
                     holes: r.holes,
                     rebased_from: None,
@@ -1948,10 +1970,10 @@ impl Codebase {
                     docs,
                 });
             }
-            let time = iso_now();
+            let time = (self.clock)();
             // What the author wrote, as a change in the branch's set (callers are left out: they
             // are derived again wherever the change is applied).
-            let set = match self.record_change(&cur, &cur_ns, &r, &req.author, &req.intent, &time).await {
+            let set = match self.record_change(set, &cur_ns, &r, &req.author, &req.intent, &time).await {
                 Ok(s) => s,
                 Err(e) => {
                     self.unsent.clear();
@@ -1987,6 +2009,7 @@ impl Codebase {
                     result: ns_hash,
                     ops: r.ops,
                     unchanged: r.unchanged,
+                    held,
                     todos: r.todos,
                     holes: r.holes,
                     rebased_from,

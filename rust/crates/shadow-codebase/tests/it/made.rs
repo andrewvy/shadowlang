@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 async fn fresh() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.clock = crate::ticking;
     cb.init().await.unwrap();
     cb
 }
@@ -229,16 +230,18 @@ async fn a_table_renamed_differently_on_two_branches_can_be_made_two() {
     let mut cb = fresh().await;
     edit(&mut cb, NOTES).await;
     cb.fork("main", "side").await.unwrap();
-    cb.edit("side", &request("", &[("notes", "memos")])).await.unwrap();
-    cb.edit("side", &request("fn mine(): Int / {Db<memos>} { Table.count(memos) }", &[])).await.unwrap();
     rename(&mut cb, "notes", "jots").await;
     edit(&mut cb, "fn yours(): Int / {Db<jots>} { Table.count(jots) }").await;
+    cb.edit("side", &request("", &[("notes", "memos")])).await.unwrap();
+    cb.edit("side", &request("fn mine(): Int / {Db<memos>} { Table.count(memos) }", &[])).await.unwrap();
     cb.merge("side", "main", "human:me").await.unwrap();
     let n = ns(&mut cb).await;
     assert_eq!(n["memos"], n["jots"]);
     assert_eq!(TableNames::new(&cb, &n).of("notes"), ["jots", "memos"]);
     assert!(view(&mut cb, "mine").await.contains("Table.count(memos)"));
     assert!(view(&mut cb, "yours").await.contains("Table.count(jots)"));
+    // What both branches had from before calls it what it was renamed to first.
+    assert!(view(&mut cb, "all").await.contains("jots"));
     let text = view(&mut cb, "jots").await;
     let r = edit(&mut cb, &format!("{text}\nfn yours(): Int / {{Db<jots>}} {{ Table.count(jots) }}")).await;
     let n = ns(&mut cb).await;
