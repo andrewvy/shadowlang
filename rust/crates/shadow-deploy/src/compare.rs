@@ -7,7 +7,9 @@
 //! written name with what to know about it, and carries the code of the first ones only, so a
 //! review of hundreds of names opens at once and shows the rest a few at a time (`entries`).
 
+use crate::data::{self, Compared, News};
 use crate::diff::{Line, line_diff};
+use crate::records::DataUse;
 use serde::Serialize;
 use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp};
@@ -60,6 +62,11 @@ pub struct NameChange {
     pub effects_added: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effects_removed: Vec<String>,
+    /// What a function may do with the program's data, and what it could in the version before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataUse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_was: Option<DataUse>,
     /// The tests that reach it in the later version, by name (empty for tests, types and what is removed).
     pub tested_by: Vec<String>,
     /// What someone who read this diff has seen (`Entry::seen`).
@@ -285,7 +292,7 @@ impl Comparison {
     /// The digest of a definition's source on both sides, `new` being the later one. `was`: what
     /// the version before calls things.
     fn seen(&self, cb: &Codebase, was: &Naming, name: &str, new: Option<&str>) -> String {
-        let old_name = self.renamed.get(name).map_or(name, String::as_str);
+        let old_name = self.old_name(name);
         let old = self.before.contains_key(old_name).then(|| cb.source(was, old_name));
         seen_of(old.as_deref(), new)
     }
@@ -297,6 +304,24 @@ impl Comparison {
 
     /// These names with their sources compared, and which tests reach each.
     pub async fn read<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S]) -> Vec<NameChange> {
+        let data = self.data(cb, names.iter().map(|n| n.as_ref())).await;
+        self.read_with(cb, names, data.uses).await
+    }
+
+    /// What the functions among these names do with the program's data, but for those kept for
+    /// tests.
+    async fn data(&self, cb: &mut Codebase, names: impl Iterator<Item = &str>) -> Compared {
+        let names: Vec<_> = names.filter(|n| !for_tests(n, "")).map(|n| (n, self.old_name(n))).collect();
+        let changed: Vec<_> = self.written.iter().chain(&self.follows).map(|n| (n.as_str(), self.old_name(n))).collect();
+        data::compare(cb, &self.before, &self.after, &names, &changed).await.unwrap_or_default()
+    }
+
+    /// What a name was in the version before.
+    fn old_name<'n>(&'n self, name: &'n str) -> &'n str {
+        self.renamed.get(name).map_or(name, String::as_str)
+    }
+
+    async fn read_with<S: AsRef<str>>(&self, cb: &mut Codebase, names: &[S], mut data: HashMap<String, [Option<DataUse>; 2]>) -> Vec<NameChange> {
         let (before, after) = (&self.before, &self.after);
         // Functions only: a type is reached through them.
         let targets: HashSet<String> =
@@ -334,6 +359,7 @@ impl Comparison {
             };
             let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
             let by = self.by.get(&name).cloned().unwrap_or_default();
+            let [data_was, data] = data.remove(&name).unwrap_or_default();
             out.push(NameChange {
                 renamed_from: from,
                 kind: kind.into(),
@@ -346,6 +372,8 @@ impl Comparison {
                 sig,
                 effects_added: ei.iter().filter(|e| !ew.contains(e)).cloned().collect(),
                 effects_removed: ew.iter().filter(|e| !ei.contains(e)).cloned().collect(),
+                data,
+                data_was,
                 tested_by,
                 seen,
                 name,
@@ -359,7 +387,9 @@ impl Comparison {
     /// `width`: how many characters a row holds, when lines wrap where they are shown.
     pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>) -> Outline {
         let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
-        let (same, changed): (Vec<NameChange>, Vec<NameChange>) = self.read(cb, some).await.into_iter().partition(|n| n.derived);
+        // One that nobody edited can do something new with data too: through a library's new version.
+        let Compared { uses, news } = self.data(cb, some.iter().chain(&self.follows).map(String::as_str)).await;
+        let (same, changed): (Vec<NameChange>, Vec<NameChange>) = self.read_with(cb, some, uses).await.into_iter().partition(|n| n.derived);
         let mut follows: Vec<String> = self.follows.iter().cloned().chain(same.into_iter().map(|n| n.name)).collect();
         follows.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
         let edits: Vec<Option<String>> = changed.iter().map(edit_of).collect();
@@ -379,7 +409,7 @@ impl Comparison {
             }
             names.push(x);
         }
-        Outline { names, follows, more_names: self.written.len() - some.len(), more_follows: 0 }
+        Outline { names, follows, more_names: self.written.len() - some.len(), more_follows: 0, data: news }
     }
 
     /// These names with their code; ones that don't differ are left out.
@@ -413,6 +443,9 @@ pub struct Outline {
     /// Names left out of `follows` by `fit`.
     #[serde(skip_serializing_if = "is_zero")]
     pub more_follows: usize,
+    /// What the code of all of them does with the program's data that it did not do before.
+    #[serde(skip_serializing_if = "News::is_empty")]
+    pub data: News,
 }
 
 impl Outline {
@@ -420,6 +453,7 @@ impl Outline {
     /// are only counted; followers get at most a tenth; code gets what is left, and a name whose
     /// code doesn't fit goes without, like the ones past an outline's `room`.
     pub fn fit(&mut self, most: usize) {
+        let most = most.saturating_sub(json_size(&self.data));
         let mut some = most / 10;
         let all = self.follows.len();
         let kept = self.follows.iter().take_while(|n| take(&mut some, json_size(n))).count();
@@ -481,6 +515,11 @@ pub struct Entry {
     pub effects_added: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub effects_removed: Vec<String>,
+    /// What a function may do with the program's data, and what it could in the version before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataUse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_was: Option<DataUse>,
     /// How many tests reach it (None: nothing a test could reach by itself, such as a type), and,
     /// for one name asked for alone, which.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -511,6 +550,8 @@ impl Entry {
             new_type: !n.sig.is_empty(),
             effects_added: n.effects_added.clone(),
             effects_removed: n.effects_removed.clone(),
+            data: n.data.clone(),
+            data_was: n.data_was.clone(),
             tests: code_fn.then_some(n.tested_by.len()),
             tested_by: n.tested_by.iter().take(MAX_TESTS).cloned().collect(),
             code: None,

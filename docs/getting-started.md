@@ -39,6 +39,7 @@ You can also read it from the terminal, a topic at a time: `shadow guide` lists 
    - [Work that takes days: workflows](#work-that-takes-days-workflows)
 10. [The safety net: approvals](#10-the-safety-net-approvals)
     - [Approvals: "should this code be allowed to do that?"](#approvals-should-this-code-be-allowed-to-do-that)
+    - [What a change does with your data](#what-a-change-does-with-your-data)
     - [New routes go live through promote too](#new-routes-go-live-through-promote-too)
     - [Where your app's data lives](#where-your-apps-data-lives)
     - [Hashes, signatures and how code is kept](#hashes-signatures-and-how-code-is-kept)
@@ -845,12 +846,15 @@ note: prod is not strict, so any principal can promote to it. For human approval
 promote prod: (empty) -> #e99a7e9e2d
   tests: 4/4 pass (4 run, 0 cached by hash)
   effects POST /notes/:id: {Db, Log}  (+Db +Log)
+    writes the key-value store
   effects GET /notes/:id: {Db}  (+Db)
+    reads the key-value store
   effects GET /notes: {Db}  (+Db)
+    reads the key-value store
 promoted: prod now serves #e99a7e9e2d (pointer swap in 15 ms incl. evidence)
 ```
 
-Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses, and checked that `prod` grants all of them. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
+Before moving the pointer, `promote` gathered **evidence**: it ran the tests, worked out which effects each route uses and what data it reads and writes, and checked that `prod` grants all of the effects. Every promotion is signed and chained to the one before, so the record shows what changed and when. The note about strictness comes back in section 10: for now `prod` is an ordinary environment. (A *principal* is whoever acts: a person such as `human:local`, or an agent such as `agent:claude`.)
 
 Start the server in a second terminal (same folder, same `SHADOW_HOME`) and send it some traffic:
 
@@ -1762,7 +1766,7 @@ fn onboarding.activate(run: Text, body: Text): Response / {Workflows} {
 
 ## 10. The safety net: approvals
 
-Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, holes still reachable from a route, route changes, and which definitions may newly look inside an opaque type. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
+Every promote gathers *evidence* before the pointer moves: the tests, which effects each route gains or loses, what it does with your data, holes still reachable from a route, route changes, and which definitions may newly look inside an opaque type. You've seen it print each time. Failing tests, holes and effects the environment doesn't grant all block a promote to `prod`.
 
 Shadowlang doesn't record or replay production traffic. For logs, metrics and request traces, use the observability tools you already have; `Log.info` writes to the server's log like any other program.
 
@@ -1987,6 +1991,20 @@ For real protection, run the service where the agent's files aren't: another mac
 Two more rules worth knowing: environments whose name starts with `sandbox` can never be granted an effect that can't be undone, and on `prod` a promote is blocked while any typed hole is reachable from a route.
 
 `shadow check prod` gathers all of this evidence without moving anything. It's a good habit before a promote.
+
+### What a change does with your data
+
+The effect `Db<bookings>` says that a route may use the table `bookings`. It doesn't say whether it reads the bookings or deletes them. So under a route's effects, the evidence says which tables it reads and which it writes, and which labelled data (section 12) leaves the server with it:
+
+```
+  effects POST /bookings: {Db<bookings>, Db<members>, Net<https://mail.example>}  (+Net<https://mail.example>)
+    reads members; writes bookings, +members; sends +Member.email (personal) to https://mail.example
+```
+
+- It is there for each route and schedule that is new or runs other code. A `+` marks what the version served now doesn't do. `approve` shows only that: `! POST /bookings now writes members; sends Member.email (personal) to https://mail.example`.
+- Everything that the route reaches counts: its guards and layers, the libraries it calls and the jobs it starts. Like the effects, it is what the code may do, so it can say too much but not too little.
+- `any table` stands for code that takes any table it is given (`Table<Text, r>`) or works on tables by itself with `Db.read` and `Db.write`. `Db.put` and `Db.get` use the key-value store.
+- A merge request says the same of each function that it changes. `shadow request show` starts with what is new, and where in the code: `writes members: booking.confirm`.
 
 ### New routes go live through promote too
 
@@ -2462,6 +2480,8 @@ The checker follows labelled data and enforces a few rules:
 - **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
+
+The review of a change says where labelled data goes: which fields a route answers with, which it sends to which server, and what the code calls public and why (section 10, *What a change does with your data*).
 
 Code without labels keeps exactly the hashes it had before labels existed.
 

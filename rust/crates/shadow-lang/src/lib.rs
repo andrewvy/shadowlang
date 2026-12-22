@@ -20,5 +20,6 @@ pub mod regions;
 pub mod resolve;
 pub mod surface;
 pub mod typecheck;
+pub mod uses;
 
 pub use parser::{parse_file, parse_program, parse_program_docs, parse_program_imports, parse_type};

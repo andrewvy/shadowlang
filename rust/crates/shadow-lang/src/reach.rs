@@ -17,13 +17,17 @@ pub type Memo<K> = LocalKey<RefCell<HashMap<String, K>>>;
 /// A definition that some code reaches.
 pub struct Found {
     pub def: Arc<TermDef>,
-    /// Its hash, or what it is called in the patch being checked.
     name: String,
     /// Those that use it, by number.
     users: BTreeSet<usize>,
 }
 
 impl Found {
+    /// Its hash, or what it is called in the patch being checked.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn stored(&self) -> bool {
         !self.name.starts_with(IN_PATCH)
     }

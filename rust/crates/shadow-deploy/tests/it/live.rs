@@ -1,0 +1,70 @@
+//! Environments of a program that starts empty, for tests that promote it to `live`.
+
+use shadow_codebase::{Codebase, EditRequest};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::records::Evidence;
+use shadow_store::{MemoryStore, ObjectStore};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub struct Live {
+    pub envs: Environments,
+    keys: PathBuf,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.keys);
+    }
+}
+
+impl Live {
+    /// An environment called `live` with these routes. It grants everything that they ask for here.
+    pub async fn new(routes: &[(&str, &str)]) -> Live {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let keys = std::env::temp_dir().join(format!("shadow-live-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let mut cb = Codebase::new(store.clone());
+        cb.init().await.unwrap();
+        let envs = Environments::new(cb, Keyring::new(&keys, store).unwrap(), EnvOptions::default());
+        let mut live = Live { envs, keys };
+        live.create("live", routes).await;
+        live
+    }
+
+    pub async fn create(&mut self, env: &str, routes: &[(&str, &str)]) {
+        let routes = routes.iter().map(|(r, f)| (r.to_string(), f.to_string())).collect();
+        let grants = ["Db", "Net", "Jobs", "Declassify"].map(String::from).to_vec();
+        self.envs.create(env, Some(routes), Some(grants), None, "agent:a").await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+    }
+
+    /// Edit `main`, and say what no longer checks because of it.
+    pub async fn edit(&mut self, source: &str) -> Vec<String> {
+        self.write(Some(source), &[]).await
+    }
+
+    pub async fn rename(&mut self, renames: &[(&str, &str)]) {
+        self.write(None, renames).await;
+    }
+
+    async fn write(&mut self, source: Option<&str>, renames: &[(&str, &str)]) -> Vec<String> {
+        let renames = renames.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let req = EditRequest { source: source.map(String::from), renames, author: "agent:a".into(), intent: "x".into(), ..Default::default() };
+        let r = self.envs.cb.edit("main", &req).await.unwrap_or_else(|e| panic!("{}", e.to_json()));
+        r.todos.into_iter().map(|t| t.name).collect()
+    }
+
+    /// The evidence of promoting `main` to `live`.
+    pub async fn promote(&mut self) -> Evidence {
+        let ns = self.envs.cb.ns_hash_of("main").await.unwrap();
+        self.envs.promote("live", &ns, "agent:a", PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).evidence
+    }
+
+    /// What keeps `main` from being promoted.
+    pub async fn blocked(&mut self, env: &str) -> Vec<String> {
+        let ns = self.envs.cb.ns_hash_of("main").await.unwrap();
+        self.envs.evaluate(env, &ns, &PromoteOptions::default()).await.unwrap_or_else(|e| panic!("{}", e.to_json())).0.blocked
+    }
+}

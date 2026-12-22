@@ -2,6 +2,7 @@
 
 pub mod comments;
 pub mod compare;
+pub mod data;
 pub mod diff;
 pub mod env;
 pub mod fly;
