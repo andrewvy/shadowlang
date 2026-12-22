@@ -681,12 +681,23 @@ pub async fn use_toolchain_docs(cb: &mut Codebase) -> Result<()> {
     if !cb.has_lib_docs(&std.hash) {
         let d = std.docs().await?;
         cb.set_lib_docs(&std.hash, &d.map, &d.objects)?;
-        cb.adopt_defs(&d.defs)?;
+        cb.adopt(&d.defs)?;
         for (_, earlier) in KNOWN_STD {
             cb.share_lib_docs(&std.hash, earlier);
         }
     }
     Ok(())
+}
+
+/// Give a codebase the standard library this toolchain builds, code and docs, to read without
+/// pinning it. Nothing is written to its store.
+pub async fn use_toolchain_std(cb: &mut Codebase) -> Result<Arc<StdRelease>> {
+    let std = std_release().await?;
+    if !cb.has_ns(std.release.ns()) {
+        cb.adopt(&std.objects().await?)?;
+    }
+    use_toolchain_docs(cb).await?;
+    Ok(std)
 }
 
 /// What a branch would export as a library: its names written `pub` (`public`), or, for a
@@ -826,6 +837,24 @@ pub fn grant_form(cb: &Codebase, e: &str) -> String {
         return format!("{base}<{o}>");
     }
     e.to_string()
+}
+
+/// What a release performs: the granted effects of the code its exports reach, as `--allow` takes
+/// them (`Net<https://api.example.com>`).
+pub async fn performs(cb: &mut Codebase, r: &Release) -> Result<Vec<String>> {
+    let roots: Vec<String> = r.exports().into_values().collect();
+    let mut out = BTreeSet::new();
+    for x in &closure_of(cb, &roots).await? {
+        if let Some(d) = cb.try_def(x)
+            && let Some(t) = d.as_term()
+            && let shadow_core::ast::Type::Fn { eff, .. } = &t.sig
+        {
+            for e in granted_effects(eff) {
+                out.insert(grant_form(cb, &e));
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// Verify a release already in the codebase's store: its signature (or, for the standard
@@ -1000,12 +1029,10 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                 sealed.insert(x.clone(), r.name().to_string());
             }
         }
-        // Footprint: granted effects performed by code the exports reach.
+        let footprint = performs(cb, &r).await?;
         let export_roots: Vec<String> = r.exports().into_values().collect();
-        let reach = closure_of(cb, &export_roots).await?;
-        let mut footprint = BTreeSet::new();
         let mut tables = BTreeMap::new();
-        for x in &reach {
+        for x in &closure_of(cb, &export_roots).await? {
             if let Some(Def::Table(t)) = cb.try_def(x).as_deref()
                 && let Some(other) = tables.insert(t.name.clone(), x.clone())
             {
@@ -1016,17 +1043,8 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
                     &[],
                 ));
             }
-            if let Some(d) = cb.try_def(x)
-                && let Some(t) = d.as_term()
-                && let shadow_core::ast::Type::Fn { eff, .. } = &t.sig
-            {
-                for e in granted_effects(eff) {
-                    footprint.insert(grant_form(cb, &e));
-                }
-            }
         }
-        let v =
-            Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint: footprint.into_iter().collect(), sealed, tables, closure };
+        let v = Verified { hash: h.to_string(), publisher: r.publisher(), release: r, human, footprint, sealed, tables, closure };
         memo.insert(h.to_string(), v.clone());
         Ok(v)
     })

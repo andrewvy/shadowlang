@@ -506,13 +506,18 @@ impl Codebase {
         Ok(())
     }
 
-    /// Hold definitions read elsewhere (a stored object's key and JSON), each checked against
-    /// its hash, without writing them to this store.
-    pub fn adopt_defs(&mut self, objects: &[(String, String)]) -> CbResult<()> {
-        for (k, body) in objects {
-            let k = k.strip_prefix("defs/").unwrap_or(k);
-            if !nested::read(body, |p: StoredDef| self.accept(k, p)).unwrap_or(false) {
-                return Err(err("integrity", format!("definition {} does not hash to its key; refusing to load it", short_hash(k))));
+    /// Hold definitions and namespaces read elsewhere (a stored object's key and JSON), each checked
+    /// against its hash, without writing them to this store. Objects of other kinds are left out.
+    pub fn adopt(&mut self, objects: &[(String, String)]) -> CbResult<()> {
+        for (key, body) in objects {
+            match key.split_once('/') {
+                Some(("ns", h)) => {
+                    self.accept_ns(h, body)?;
+                }
+                Some(("defs", h)) if !nested::read(body, |p: StoredDef| self.accept(h, p)).unwrap_or(false) => {
+                    return Err(err("integrity", format!("definition {} does not hash to its key; refusing to load it", short_hash(h))));
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -660,14 +665,24 @@ impl Codebase {
         h
     }
 
+    /// Whether a namespace was read already, or given ([`Codebase::adopt`]).
+    pub fn has_ns(&self, h: &str) -> bool {
+        self.ns_cache.contains_key(h)
+    }
+
     pub async fn get_ns(&mut self, h: &str) -> CbResult<NsMap> {
         if let Some(c) = self.ns_cache.get(h) {
             return Ok(c.clone());
         }
         let o = self.store.get(&format!("ns/{h}")).await.map_err(store_err)?;
         let Some(o) = o else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
+        self.accept_ns(h, &o.body)
+    }
+
+    /// Keep a namespace read as `body`, checked against its hash.
+    fn accept_ns(&mut self, h: &str, body: &str) -> CbResult<NsMap> {
         let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
-        let s: StoredNs = serde_json::from_str(&o.body).map_err(|_| bad())?;
+        let s: StoredNs = serde_json::from_str(body).map_err(|_| bad())?;
         if !shadow_core::hash::hashes_to(h, &s.hashed()) {
             return Err(bad());
         }
