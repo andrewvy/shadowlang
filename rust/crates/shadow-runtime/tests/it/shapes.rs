@@ -1,7 +1,7 @@
 //! What a type says about its values when code runs: derived traits and typed JSON walk a value
-//! by the type's declaration.
+//! by the type's declaration, and a table's rows fit its type also where they come as JSON.
 
-use crate::regions::check;
+use crate::regions::{check, check_stops};
 
 #[test]
 fn a_type_inside_itself_has_arguments_of_its_own() {
@@ -72,6 +72,81 @@ fn json(): Text { Json.encode(written()) }
             ("leavesFirst", "1"),
             ("same", "true"),
             ("json", r#""{\"a\":2,\"b\":3,\"c\":9,\"d\":1}""#),
+        ],
+    );
+}
+
+/// A table, with what its handlers answer and what `Db.write` is given as JSON.
+const ROWS: &str = r#"
+type State = Open | Held(Text, Int)
+type Who = { name: Text }
+type Item = { qty: Int, note: Option<Text>, tags: List<Text>, state: State, by: Who, any: Json, raw: Bytes }
+table items: Table<Int, Item>
+table counts: Table<Text, Int>
+fn item(): Item {
+  Item { qty: 41, note: Some("n"), tags: ["a", "b"], state: Held("x", 2), by: Who { name: "ada" }, any: Json.from([1, 2]), raw: Bytes.fromText("hi") }
+}
+
+fn answer(value: Json): Option<Item> / {Db} {
+  handle Table.get(items, 1) with Db { read(t, plan) => resume([DbRow { key: Json.from(1), value: value }]) }
+}
+fn put(value: Json): Bool / {Db} { Db.write([DbChange { table: Table.ref(items), key: Json.from(1), expect: ExpectAbsent, then: ThenPut(value) }]) }
+
+// A row as a handler was given it, and one made with Json.from.
+fn passedOn(): List<Bool> / {Db} {
+  Table.put(items, 1, item());
+  handle [Table.get(items, 1) == Some(item()), Table.rows(items) == [item()], Table.keys(items) == [1], Table.getMany(items, [2, 1]) == [None, Some(item())]]
+  with Db { read(t, plan) => resume(Db.read(t, plan)) }
+}
+fn made(): Bool / {Db} { answer(Json.from(item())) == Some(item()) }
+fn written(): List<Bool> / {Db} { [put(Json.from(item())), Table.get(items, 1) == Some(item()), put(Json.from(item()))] }
+fn expected(): List<Bool> / {Db} {
+  Table.put(items, 1, item());
+  List.map([Json.from("no item"), Json.from(item())], fn(row) => Db.write([DbChange { table: Table.ref(items), key: Json.from(1), expect: ExpectRow(row), then: ThenDelete }]))
+}
+
+fn json(t: Text): Json { Option.withDefault(Json.parse(t), Json.from("not JSON")) }
+// `item()` as a handler is given it, with one thing in it changed.
+fn changed(old: Text, new: Text): Json / {Db} {
+  Table.put(items, 1, item());
+  json(Text.join(Text.split(Text.join(List.map(Db.read(Table.ref(items), json("{}")), fn(r) => Json.encode(r.value)), ""), old), new))
+}
+fn wrongInt(): Option<Item> / {Db} { answer(changed("41", "\"41\"")) }
+fn wrongDeep(): Option<Item> / {Db} { answer(changed("\"ada\"", "[]")) }
+fn wrongVariant(): Option<Item> / {Db} { answer(changed("Held", "Gone")) }
+fn wrongSome(): Option<Item> / {Db} { answer(changed("Some", "None")) }
+fn extra(): Option<Item> / {Db} { answer(changed("\"qty\":", "\"more\":1,\"qty\":")) }
+fn less(): Option<Item> / {Db} { answer(json("{\"qty\": 1}")) }
+fn aFunction(): Option<Int> / {Db} {
+  handle Table.get(counts, "a") with Db { read(t, plan) => resume([DbRow { key: Json.from("a"), value: json("{\"$\":\"fn\",\"h\":\"sh2_0\"}") }]) }
+}
+fn wrongKey(): List<Text> / {Db} { handle Table.keys(counts) with Db { read(t, plan) => resume([DbRow { key: Json.from(1), value: Json.from(1) }]) } }
+fn wrongWrite(): Bool / {Db} { put(changed("41", "true")) }
+fn wrongWriteKey(): Bool / {Db} { Db.write([DbChange { table: Table.ref(counts), key: Json.from(1), expect: ExpectAny, then: ThenPut(Json.from(1)) }]) }
+"#;
+
+#[test]
+fn rows_made_as_json_are_read_by_the_tables_type() {
+    check(ROWS, &[("passedOn", "[true, true, true, true]"), ("made", "true"), ("written", "[true, true, false]"), ("expected", "[false, true]")]);
+}
+
+#[test]
+fn rows_of_another_type_are_refused() {
+    let read = |what: &str| format!("a row from Db.read is not one that table items holds: {what}");
+    let count = "a row from Db.read is not one that table counts holds: expected ";
+    check_stops(
+        ROWS,
+        &[
+            ("wrongInt", &read("qty: expected Int, found \"41\"")),
+            ("wrongDeep", &read("by.name: expected Text, found a list")),
+            ("wrongVariant", &read("state: expected State, found Gone")),
+            ("wrongSome", &read("note: expected an Option, found None")),
+            ("extra", &read("more: Item has no such field")),
+            ("less", &read("any: missing (expected any JSON)")),
+            ("aFunction", &format!("{count}Int, found something else")),
+            ("wrongKey", &format!("{count}Text, found 1")),
+            ("wrongWrite", "a row for Db.write is not one that table items holds: qty: expected Int, found true"),
+            ("wrongWriteKey", "a row for Db.write is not one that table counts holds: expected Text, found 1"),
         ],
     );
 }

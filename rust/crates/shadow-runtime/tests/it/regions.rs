@@ -64,6 +64,16 @@ pub fn check(src: &str, want: &[(&str, &str)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Run each function of `src` that `want` names, which stops with that error.
+pub fn check_stops(src: &str, want: &[(&str, &str)]) {
+    let (defs, ns) = saved(src);
+    for (name, want) in want {
+        for compiled in [true, false] {
+            assert_eq!(run(&defs, &ns[*name], 1_000_000, compiled), (want.to_string(), None), "{name}, compiled: {compiled}");
+        }
+    }
+}
+
 #[test]
 fn a_helper_leaves_its_callers_failures_alone() {
     check(

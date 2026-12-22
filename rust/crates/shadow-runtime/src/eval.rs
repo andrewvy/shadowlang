@@ -1201,7 +1201,7 @@ impl Runtime {
                 Ok(result)
             }
             "Db.write" => {
-                let changes = core_changes(args.first().unwrap_or(&Value::Unit)).map_err(|e| Ctl::Err(rt_error("runtime", e)))?;
+                let changes = self.core_changes(args.first().unwrap_or(&Value::Unit))?;
                 let n = changes.len();
                 let part = |c: &Value, i: usize| c.as_list().and_then(|l| l.get(i)).cloned().unwrap_or_default();
                 let (jobs, rows): (Vec<Value>, Vec<Value>) = changes.iter().cloned().partition(|c| is_jobs_table(&part(c, 0)));
@@ -1660,6 +1660,50 @@ impl Runtime {
         })())
     }
 
+    /// The definition of the table that `t` names.
+    fn table_def(&self, t: &Value) -> R<Arc<Def>> {
+        match t {
+            Value::Fn(f) => Ok(self.defs.get(&f.h)?),
+            _ => fail("runtime", "expected a table"),
+        }
+    }
+
+    /// A Db.write's changes as the environment's table store takes them: per change the table,
+    /// the key, what must be there first (Unit for anything, else an Option of the row) and what
+    /// to leave (an Option of the row, or Unit to only check). Keys and rows come as JSON that the
+    /// program may have written, and typed code reads what goes in, so they are read by their type.
+    fn core_changes(&self, list: &Value) -> R<Vec<Value>> {
+        let plain = |j: &Value| from_json(&crate::value::plain_json(j)).or_else(|e| fail("runtime", e));
+        // The JSON that `ExpectRow(j)` or `ThenPut(j)` holds.
+        let row = |v: Option<&Value>, name: &str| match v {
+            Some(Value::Ctor(c)) if &*c.c == name => c.a.first().cloned(),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for c in list.as_list().unwrap_or_default() {
+            let t = c.field("table").cloned().unwrap_or_default();
+            let (key, expect, then) = (c.field("key").cloned().unwrap_or_default(), c.field("expect"), c.field("then"));
+            let (expected, put) = (row(expect, "ExpectRow"), row(then, "ThenPut"));
+            let (key, expected, put) = if is_jobs_table(&t) {
+                (plain(&key)?, None, put.as_ref().map(plain).transpose()?)
+            } else {
+                let held = self.table_def(&t)?;
+                let Def::Table(d) = &*held else { return fail("runtime", "expected a table") };
+                let seen = crate::structural::Visits::new(self);
+                let typed = |j: &Value, t: &Type| seen.typed(&crate::value::plain_json(j), t);
+                let right =
+                    |v: Result<Value, String>| v.or_else(|e| fail("runtime", format!("a row for Db.write is not one that table {} holds: {e}", d.name)));
+                // A row that the table can't hold is never there.
+                let expected = expected.map(|j| typed(&j, &d.row)?.or_else(|_| plain(&j))).transpose()?;
+                (right(typed(&key, &d.key)?)?, expected, put.map(|j| right(typed(&j, &d.row)?)).transpose()?)
+            };
+            let expect = if expect.is_some_and(|e| e.is_ctor("ExpectAbsent")) { Value::none() } else { expected.map_or(Value::Unit, Value::some) };
+            let then = if then.is_some_and(|e| e.is_ctor("ThenDelete")) { Value::none() } else { put.map_or(Value::Unit, Value::some) };
+            out.push(Value::list(vec![t, key, expect, then]));
+        }
+        Ok(out)
+    }
+
     /// The jobs that changes to `JOBS_TABLE` stand for, given their keys and rows; of two with one
     /// key, the last. A handler may leave a job out, but what runs is what `Jobs.enqueue` was
     /// given: its caller has the job's effects, and its argument the type the job takes.
@@ -1689,16 +1733,19 @@ impl Runtime {
         self.wrapper_for(core)?;
         let t = args.first().cloned().unwrap_or_default();
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
-        let back = |j: &Value| -> R<Value> {
-            let j = crate::value::plain_json(j);
-            crate::value::from_json(&j).map_err(|e| Ctl::Err(rt_error("runtime", format!("a row from Db.read is not one this table holds: {e}"))))
-        };
         Some((|| -> R<Value> {
             if read {
+                let held = self.table_def(&t)?;
+                let Def::Table(d) = &*held else { return fail("runtime", "expected a table") };
+                let seen = crate::structural::Visits::new(self);
+                let back = |j: &Value, t: &Type| {
+                    let v = seen.typed(&crate::value::plain_json(j), t)?;
+                    v.or_else(|e| fail("runtime", format!("a row from Db.read is not one that table {} holds: {e}", d.name)))
+                };
                 let wire = |k: &Value| crate::http::to_wire_json(k, 0).unwrap_or(serde_json::Value::Null);
                 let ask = |plan: serde_json::Value| self.perform("Db.read", vec![t.clone(), Value::json(plan)]);
-                let key = |r: &Value| back(r.field("key").unwrap_or(&Value::Unit));
-                let value = |r: &Value| back(r.field("value").unwrap_or(&Value::Unit));
+                let key = |r: &Value| back(r.field("key").unwrap_or(&Value::Unit), &d.key);
+                let value = |r: &Value| back(r.field("value").unwrap_or(&Value::Unit), &d.row);
                 if op == "Table.getMany" {
                     // The rows come in any order, and a key without one gives None.
                     let name = |k: &Value| crate::tables::key_name(k).unwrap_or_default();
@@ -2547,34 +2594,6 @@ pub(crate) fn job_entry(op: &str, args: &[Value]) -> R<(String, String)> {
     };
     let entry = crate::background::JobEntry { f: h, arg, at: at.unwrap_or(0), key, enqueued: 0, hole: None };
     Ok((id, serde_json::to_string(&entry).unwrap_or_default()))
-}
-
-/// A Db.write's changes as the environment's table store takes them: per change the table,
-/// the key, what must be there first (Unit for anything, else an Option of the row) and what
-/// to leave (an Option of the row, or Unit to only check).
-fn core_changes(list: &Value) -> Result<Vec<Value>, String> {
-    let back = |j: &Value| from_json(&crate::value::plain_json(j));
-    let mut out = Vec::new();
-    for c in list.as_list().unwrap_or_default() {
-        let t = c.field("table").cloned().unwrap_or_default();
-        let key = back(c.field("key").unwrap_or(&Value::Unit))?;
-        let arg0 = |v: &Value| match v {
-            Value::Ctor(x) => x.a.first().cloned(),
-            _ => None,
-        };
-        let expect = match c.field("expect") {
-            Some(e) if e.is_ctor("ExpectAbsent") => Value::none(),
-            Some(e) if e.is_ctor("ExpectRow") => Value::some(back(&arg0(e).unwrap_or_default())?),
-            _ => Value::Unit,
-        };
-        let then = match c.field("then") {
-            Some(e) if e.is_ctor("ThenPut") => Value::some(back(&arg0(e).unwrap_or_default())?),
-            Some(e) if e.is_ctor("ThenDelete") => Value::none(),
-            _ => Value::Unit,
-        };
-        out.push(Value::list(vec![t, key, expect, then]));
-    }
-    Ok(out)
 }
 
 /// The URL of the http(s) origin an Http call names.
