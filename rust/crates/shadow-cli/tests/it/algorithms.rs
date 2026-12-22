@@ -54,6 +54,8 @@ fn software_keys_are_hybrid_and_the_trust_log_says_which_algorithms_count() {
     let shown = shadow(&work, &["trust", "show"]);
     assert!(shown.contains("algorithms: agents ed25519+mldsa65; retired rsa"), "{shown}");
     assert!(shadow(&work, &["trust", "algorithms", "--agent", "ed25519+mldsa65", "--retire", "rsa"]).contains("unchanged"));
+    shadow(&work, &["trust", "algorithms", "--allow", "rsa"]);
+    assert!(!shadow(&work, &["trust", "show"]).contains("retired"));
     // A policy that would leave nobody able to sign is refused, and so is a name the registry lacks.
     let (ok, out) = run(&work, &["trust", "algorithms", "--human", "mldsa65"]);
     assert!(!ok && out.contains("leaves 0 of the 1"), "{out}");
