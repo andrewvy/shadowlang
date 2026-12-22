@@ -52,10 +52,6 @@ fn routes(rs: &[(&str, &str)]) -> indexmap::IndexMap<String, String> {
     rs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 struct Front {
     store: Arc<dyn ObjectStore>,
     envs: Environments,
@@ -78,7 +74,8 @@ async fn front_codebase(src: &str) -> Front {
 async fn a_request_is_forwarded_as_it_is_to_the_granted_origin() {
     let up_routes = [("GET /echo", "up.echo"), ("POST /echo", "up.echo"), ("GET /cookies", "up.cookies"), ("GET /away", "up.away"), ("GET /big", "up.big")];
     let (up, _up_dir) = web::serve_app_granting(&up_app(), &up_routes, &[], web::local()).await;
-    let (port, down) = (up.addr.port(), free_port());
+    let port = up.addr.port();
+    let (down, _held) = web::refusing_port();
     let mut f = front_codebase(&front(port, down)).await;
     let grants = vec![format!("Net<http://127.0.0.1:{port}>"), format!("Net<http://127.0.0.1:{down}>")];
     let rs = routes(&[
@@ -148,7 +145,8 @@ async fn the_program_strips_what_the_origin_must_not_see() {
     let up_routes = [("GET /stripped", "up.echo"), ("GET /cookies", "up.cookies")];
     let (up, _up_dir) = web::serve_app_granting(&up_app(), &up_routes, &[], web::local()).await;
     let port = up.addr.port();
-    let mut f = front_codebase(&front(port, free_port())).await;
+    let (down, _held) = web::refusing_port();
+    let mut f = front_codebase(&front(port, down)).await;
     let grants = vec![format!("Net<http://127.0.0.1:{port}>")];
     f.envs.create("prod", Some(routes(&[("GET /stripped", "front.bare"), ("GET /cookies", "front.bare")])), Some(grants), None, "human:morgan").await.unwrap();
     f.envs.promote("prod", &f.ns, "human:morgan", PromoteOptions::default()).await.unwrap();
