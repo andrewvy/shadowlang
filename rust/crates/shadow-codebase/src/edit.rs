@@ -2,7 +2,7 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch, Reverted};
-use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
+use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, chosen_impls, key_for, table_value_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::unnamed::unnamed;
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
@@ -851,6 +851,11 @@ impl Codebase {
             self.guard(base, n, "delete", None)?;
         }
 
+        // An impl that is deleted is gone for all that is checked here: the code that used it goes
+        // by the one that is left then.
+        let gone: IndexMap<String, String> =
+            req.deletes.iter().filter(|n| self.is_for(base, n).is_some()).filter_map(|n| Some((n.clone(), ns.shift_remove(n)?))).collect();
+
         // Libraries: unmount the old release and mount the new one.
         let mut ops: Vec<PatchOp> = vec![];
         let mut dropped: Vec<(String, String)> = vec![];
@@ -1017,7 +1022,7 @@ impl Codebase {
         }
 
         let source = req.source.as_deref().unwrap_or("");
-        if !source.is_empty() || !req.libs.is_empty() || deriving {
+        if !source.is_empty() || !req.libs.is_empty() || deriving || !gone.is_empty() {
             let (mut decls, imports) = parse_program_imports(source)?;
             impls = self.name_impls(&ns, &mut decls, &imports);
             for d in &decls {
@@ -1183,11 +1188,17 @@ impl Codebase {
                 let ctx = self.name_ctx(&ns, &edited, &batch_types, &made_tables, &imports, &lookups);
                 for d in term_decls.iter().filter(|d| matches!(d, Decl::Impl { named: false, .. })) {
                     if let Some(k) = impl_for(d, &ctx).filter(|(t, _)| has_to_agree(t)).and_then(|(t, head)| key_for(&t, &head)) {
-                        own.entry(k).or_default();
+                        // It takes the place of a library's.
+                        let here = own.get(&k).is_some_and(|h| ns.iter().any(|(n, x)| x == h && !self.is_pinned(&ns, n)));
+                        if !here {
+                            own.insert(k, String::new());
+                        }
                     }
                 }
-                let terms: Vec<_> = candidates.iter().map(|(n, h, _)| (*n, *h)).collect();
-                self.on_other_impls(&terms, &own_before, &own, &|n| refs.came(n)).await?
+                let terms: Vec<_> = candidates.iter().filter(|(n, ..)| !req.deletes.contains(n)).map(|(n, h, _)| (*n, *h)).collect();
+                let mut moved = self.on_other_impls(&terms, &own_before, &own, &|n| refs.came(n)).await?;
+                moved.extend(self.on_gone_impls(&ns, &terms, &refs).await?);
+                moved
             };
             // Early cutoff: in a plain edit of terms, the edited terms are checked and hashed
             // first, and only those whose hash moved send their callers through again.
@@ -1195,7 +1206,7 @@ impl Codebase {
             let quiet =
                 !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
             if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &other_impls).is_empty() {
-                early = self.early_cutoff(&term_decls, &edited, &ns, &batch_types, &imports, &lookups, &env_base, req).await?;
+                early = self.early_cutoff(&term_decls, &edited, &ns, &refs, &batch_types, &imports, &lookups, &env_base, req).await?;
             }
             let reached = |early: &Option<Early>| {
                 let edited = edited.iter().filter(|n| early.as_ref().is_none_or(|e| e.changed.contains(*n)));
@@ -1292,10 +1303,15 @@ impl Codebase {
                 pending.insert(n.clone(), Pend::new(d, test));
             }
 
-            // Each trait has at most one canonical impl per type on a branch.
+            // Each trait has one impl for a type that code goes by.
             let to_check: Vec<Arc<TermDef>> = pending.values().map(|p| p.d.clone()).collect();
             self.load_callees(&ns, to_check.iter().map(|d| &**d)).await?;
-            impl_index(self, &ns, pending, true)?;
+            let shadowed = {
+                let chosen = chosen_impls(self, &ns, env_base.impls().iter().map(|(n, h)| (n, h)), pending);
+                self.one_each(&ns, &chosen)?;
+                let news = |n: &str| edited.contains(n) || !base.contains_key(n);
+                self.shadowed(&ns, &chosen, &news, &|n| pending.get(n)?.d.spans.as_ref().map(|s| s.name))
+            };
 
             // Tables declared here: their types now, their hashes once their migrations are hashed.
             {
@@ -1329,7 +1345,7 @@ impl Codebase {
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
             // doesn't stays on its old hash, which its name still holds.
             self.load_reached_by(&ns, &batch.pending, &table_types, &env_base, &[]).await?;
-            let around = Around { cb: self, ns: &ns, tables: &table_types, base: &env_base, edited: &edited, source: req.source.as_deref() };
+            let around = Around { cb: self, ns: &ns, refs: &refs, tables: &table_types, base: &env_base, edited: &edited, source: req.source.as_deref() };
             if !checked {
                 batch.check_edited(&around);
             }
@@ -1338,6 +1354,7 @@ impl Codebase {
             }
             let errors = batch.errors(&around);
             batch.found(&around, &mut holes, &mut findings);
+            findings.extend(shadowed);
             // `unused_import`: a `use` line no name in the file went through.
             let used = lookups.imports();
             for i in imports.iter().filter(|i| !used.contains(&i.short)) {
@@ -1478,7 +1495,9 @@ impl Codebase {
                 }
                 now.insert(n.clone(), uses);
             }
-            for (n, old) in old_hash.iter().filter(|(n, old)| ns.get(*n) != Some(*old) && !now.contains_key(*n)).collect::<Vec<_>>() {
+            // One that goes by another impl refers to it by another name, even if it is the same code.
+            let moved = |n: &String, old: &String| ns.get(n) != Some(old) || other_impls.contains(n);
+            for (n, old) in old_hash.iter().filter(|(n, old)| moved(n, old) && !now.contains_key(*n)).collect::<Vec<_>>() {
                 let info = self.info(old).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(old))))?;
                 let (types, terms): (Vec<&String>, Vec<&String>) = info.deps.iter().partition(|x| self.is_type_hash(x));
                 let mut uses = self.type_uses(&ns[n], types.iter().map(|x| followed(&ns, &refs, n, x)));
@@ -1508,9 +1527,11 @@ impl Codebase {
             });
         }
 
-        let deleted: IndexMap<String, String> = req.deletes.iter().filter_map(|n| Some((n.clone(), ns.get(n)?.clone()))).collect();
+        let deleted: IndexMap<String, String> = req.deletes.iter().filter_map(|n| Some((n.clone(), ns.get(n).or_else(|| gone.get(n))?.clone()))).collect();
         for name in &req.deletes {
-            let Some(h) = ns.shift_remove(name) else { return Err(err("missing", format!("cannot delete '{name}': no such name"))) };
+            let Some(h) = ns.shift_remove(name).or_else(|| gone.get(name).cloned()) else {
+                return Err(err("missing", format!("cannot delete '{name}': no such name")));
+            };
             ops.push(PatchOp::Delete { name: name.clone(), hash: h });
         }
         let calls = |n: &str, x: &str| -> Vec<Option<String>> {
@@ -1523,22 +1544,30 @@ impl Codebase {
             // The other members of their cycles, to know which of them each refers to.
             self.load_members(&ns, &deleted.values().map(String::as_str).collect()).await?;
             let live: HashSet<&String> = ns.values().collect();
+            // Whatever uses an impl for an earlier version of its type was left behind with it.
+            let old = |n: &String, h: &String| gone.contains_key(n) && self.term(h).is_some_and(|d| self.outdated(&ns, &refs, n, &d).is_some());
+            let deleted: IndexMap<&String, &String> = deleted.iter().filter(|(n, h)| !old(n, h)).collect();
             let mut users: Vec<String> = vec![];
+            let mut why: Option<String> = None;
             for (n, h) in &ns {
                 if self.is_pinned(&ns, n) {
                     continue;
                 }
                 let info = self.info(h).ok_or_else(|| err("internal", format!("internal: {} is not loaded", short_hash(h))))?;
                 for x in info.deps.iter().cloned().chain(self.members_used(h)) {
-                    let names: Vec<&String> = deleted.iter().filter(|(_, d)| **d == x).map(|(n, _)| n).collect();
+                    let names: Vec<&String> = deleted.iter().filter(|(_, d)| ***d == x).map(|(n, _)| *n).collect();
                     if names.is_empty() {
                         continue;
                     }
                     // A table names the functions of its migrations by hash: any name will do.
                     let by_hash = info.kind == Kind::Table && !self.is_type_hash(&x);
-                    let gone = |w: &Option<String>| w.as_ref().filter(|_| !by_hash).map_or(!live.contains(&x), |w| names.contains(&w));
-                    if calls(n, &x).iter().any(gone) {
-                        users.push(format!("{n} uses {}", short_hash(&x)));
+                    let gone = |w: &&Option<String>| w.as_ref().filter(|_| !by_hash).map_or(!live.contains(&x), |w| names.contains(&w));
+                    let Some(called) = calls(n, &x).iter().find(gone).cloned() else { continue };
+                    let name = called.as_ref().filter(|w| names.contains(w)).unwrap_or(names[0]);
+                    users.push(format!("{n} uses `{name}`"));
+                    // It was checked without the impl.
+                    if let Some(t) = todos.iter().find(|t| why.is_none() && t.name == *n && self.kind_of(&x) == Some(Kind::Impl)) {
+                        why = Some(format!("`{n}` doesn't check without `{name}`: {}", t.error));
                     }
                 }
             }
@@ -1547,7 +1576,7 @@ impl Codebase {
                     "dangling",
                     format!("cannot delete: still referenced ({}). Replace or delete the dependents in the same patch.", users.join("; ")),
                     obj(&[("dependents", json!(users))]),
-                    DiagParts::default(),
+                    DiagParts::default().notes(why.into_iter().collect()),
                 ));
             }
         }
@@ -1593,12 +1622,12 @@ impl Codebase {
                 ));
             }
             for (n, u) in users {
-                let hash = ns[&n].clone();
-                todos.push(Todo {
-                    name: n,
-                    hash,
-                    error: format!("uses `{u}`, which the new release no longer exports; it keeps running the old version until you change it"),
-                });
+                let error = format!("uses `{u}`, which the new release no longer exports; it keeps running the old version until you change it");
+                // It may not fit the rest of the new release either: this is what to begin with.
+                match todos.iter_mut().find(|t| t.name == n) {
+                    Some(t) => t.error = error,
+                    None => todos.push(Todo { hash: ns[&n].clone(), name: n, error }),
+                }
             }
         }
         let written = self.settle(&ns, &refs, &now).await?;
@@ -1693,7 +1722,7 @@ impl Codebase {
     }
 
     /// Load every term of `ns` that was hashed in one cycle with one of `hashes`.
-    async fn load_members(&mut self, ns: &NsMap, hashes: &HashSet<&str>) -> CbResult<()> {
+    pub(crate) async fn load_members(&mut self, ns: &NsMap, hashes: &HashSet<&str>) -> CbResult<()> {
         let comps: HashSet<&str> = hashes.iter().filter_map(|h| comp_of(h)).collect();
         if comps.is_empty() {
             return Ok(());
@@ -1746,6 +1775,7 @@ impl Codebase {
         term_decls: &[&Decl],
         edited: &IndexSet<String>,
         ns: &NsMap,
+        refs: &Refs<'_>,
         batch_types: &IndexMap<String, String>,
         imports: &[Import],
         lookups: &Lookups,
@@ -1767,7 +1797,7 @@ impl Codebase {
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
         let tables = PendingTables::new();
         self.load_reached_by(ns, &batch.pending, &tables, env_base, &[]).await?;
-        let around = Around { cb: self, ns, tables: &tables, base: env_base, edited, source: req.source.as_deref() };
+        let around = Around { cb: self, ns, refs, tables: &tables, base: env_base, edited, source: req.source.as_deref() };
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);

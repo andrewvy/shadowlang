@@ -8,6 +8,7 @@
 
 use crate::edit::{Hole, tarjan};
 use crate::env::{Done, Env, EnvBase, Pend, Pending, PendingTables, impl_key};
+use crate::names::Refs;
 use crate::{Codebase, NsMap, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
@@ -21,11 +22,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// What a batch is checked against.
-pub(crate) struct Around<'a> {
+pub(crate) struct Around<'a, 'r> {
     pub cb: &'a Codebase,
     /// The namespace, with the edit's types and before its terms: what a name stands for that is
     /// not in the batch, such as a dependent that keeps its old version.
     pub ns: &'a NsMap,
+    /// What the code called things before the edit.
+    pub refs: &'a Refs<'r>,
     /// The tables in the batch.
     pub tables: &'a PendingTables,
     pub base: &'a EnvBase,
@@ -72,6 +75,14 @@ struct Stranded {
     impl_: String,
     /// The impl is for an older version of the type, not a newer one.
     behind: bool,
+}
+
+/// Where code goes by something else than an impl that is for another version of its type.
+struct Instead<'a> {
+    of: &'a Stranded,
+    /// The library's impl that it goes by. None: the structure of the type.
+    by: Option<&'a str>,
+    at: Option<Span>,
 }
 
 /// Which definitions of a batch refer to which.
@@ -251,11 +262,16 @@ impl Batch {
         let p = &self.pending[n];
         let r = check_term(n, &p.d, p.test, &self.env(cx))?;
         let edited = cx.edited.contains(n);
-        let plain = || r.plain.iter().find_map(|(trait_, ty, at)| self.stranded_in(cx, trait_, ty, &[]).map(|s| (s, *at)));
-        match self.built_in(cx, &r.def.body, None).or_else(plain) {
-            Some((s, at)) if edited && s.behind => Err(self.stays_behind(n, vec![(&s.impl_, at)])),
-            Some((s, _)) if edited || uses(&p.d, &s.impl_) => {
-                Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&s.impl_)))))
+        let plain = || r.plain.iter().find_map(|(trait_, ty, at)| Some(Instead { of: self.stranded_in(cx, trait_, ty, &[])?, by: None, at: *at }));
+        match self.instead(cx, &r.def.body, None).or_else(plain) {
+            Some(Instead { of, by, at }) if edited && of.behind => {
+                let mut e = self.stays_behind(n, vec![(&of.impl_, at)]);
+                let by = by.map_or_else(|| "the built-in one".to_string(), tick);
+                e.help.push(Help::msg(format!("to go by {by} from now on, delete the old one: `shadow delete {}`", of.impl_)));
+                Err(e)
+            }
+            Some(Instead { of, .. }) if edited || uses(&p.d, &of.impl_) => {
+                Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&of.impl_)))))
             }
             _ => Ok(r),
         }
@@ -337,30 +353,39 @@ impl Batch {
         self.reverted.push(Reverted { name: n.to_string(), hash, error: e.message(), why, moved });
     }
 
-    /// Note the impl `d` if its name, such as `Show.User`, is not for the type that is `User` now.
+    /// Note the impl `d`, one of this codebase's own, if it is for an earlier version of its trait or
+    /// its type.
     fn strand(&mut self, cx: &Around, n: &str, d: &TermDef) {
-        let Some(key) = impl_key(d) else { return };
-        let Some((trait_, head)) = key.split_once('|') else { return };
-        let ty = n.strip_prefix(trait_).and_then(|t| t.strip_prefix('.'));
-        if let Some(now) = ty.and_then(|t| cx.ns.get(t)).filter(|now| *now != head && cx.cb.is_type_hash(now)) {
-            self.stranded.insert(format!("{trait_}|{now}"), Stranded { impl_: n.to_string(), behind: true });
+        if !cx.cb.is_pinned(cx.ns, n)
+            && let Some(key) = cx.cb.outdated(cx.ns, cx.refs, n, d)
+        {
+            self.stranded.insert(key, Stranded { impl_: n.to_string(), behind: true });
         }
     }
 
-    /// Where the checker made a trait (`Show`, `Order`, `Decode` ...) from a type's structure,
-    /// though the type, or one inside it, has an impl of its own, only for another version of it.
-    /// The two can mean different things, so one never quietly takes the other's place.
-    fn built_in(&self, cx: &Around, e: &Expr, at: Option<Span>) -> Option<(&Stranded, Option<Span>)> {
+    /// Where the checker took a library's impl, or made one from a type's structure, though the
+    /// type, or one inside it, has one of this codebase, only for another version of it. The two
+    /// can mean different things, so one never quietly takes the other's place.
+    fn instead<'b>(&'b self, cx: &Around, e: &'b Expr, at: Option<Span>) -> Option<Instead<'b>> {
         if self.stranded.is_empty() {
             return None;
         }
         let at = e.span.as_ref().map(|s| s.span()).or(at);
-        let ExprKind::Derive { trait_, ty, d } = &e.k else { return children(e).into_iter().find_map(|c| self.built_in(cx, c, at)) };
-        let parts = DerivedDict::of(d);
         let written = |name: &String| self.pending.get(name).map(|p| p.d.clone()).or_else(|| cx.cb.term(cx.ns.get(name)?));
-        let inside: Vec<Arc<TermDef>> = parts.impls.iter().filter_map(|i| if let ExprKind::BRef { name, .. } = &i.k { written(name) } else { None }).collect();
-        let stranded = self.stranded_in(cx, trait_, ty, &inside);
-        stranded.map(|s| (s, at)).or_else(|| parts.dicts().find_map(|c| self.built_in(cx, c, at)))
+        let below = || children(e).into_iter().find_map(|c| self.instead(cx, c, at));
+        match &e.k {
+            ExprKind::Derive { trait_, ty, d } => {
+                let impls = DerivedDict::of(d).impls;
+                let inside: Vec<Arc<TermDef>> =
+                    impls.iter().filter_map(|i| if let ExprKind::BRef { name, .. } = &i.k { written(name) } else { None }).collect();
+                self.stranded_in(cx, trait_, ty, &inside).map(|of| Instead { of, by: None, at }).or_else(below)
+            }
+            ExprKind::BRef { name, .. } => {
+                let of = written(name).and_then(|d| self.stranded.get(&impl_key(&d)?)).filter(|s| s.impl_ != *name);
+                of.map(|of| Instead { of, by: Some(name), at }).or_else(below)
+            }
+            _ => below(),
+        }
     }
 
     /// The impl of `trait_` for another version of `ty`, or of a type inside that is not one of those

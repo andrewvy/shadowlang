@@ -20,7 +20,7 @@ pub(crate) async fn edit(cb: &mut Codebase, source: &str) -> shadow_codebase::Ed
     cb.edit("main", &EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() }).await.unwrap()
 }
 
-async fn delete(cb: &mut Codebase, name: &str) {
+pub(crate) async fn delete(cb: &mut Codebase, name: &str) {
     cb.edit("main", &EditRequest { deletes: vec![name.into()], author: "a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn add<'a>(name: &'a str, reg: Option<&'a Registry>, allow: &[&str]) 
     }
 }
 
-fn up<'a>(alias: &'a str, reg: &'a Registry) -> UpgradeOptions<'a> {
+pub(crate) fn up<'a>(alias: &'a str, reg: &'a Registry) -> UpgradeOptions<'a> {
     UpgradeOptions { branch: "main", author: "human:me", alias, version: None, registry: Some(reg), allow: None }
 }
 

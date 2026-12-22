@@ -173,9 +173,9 @@ async fn a_name_in_use_is_not_deleted_for_another_with_its_body() {
     let mut cb = fresh().await;
     edit(&mut cb, LIMITS).await;
     let delete = |name: &str| EditRequest { deletes: vec![name.into()], ..request() };
-    for name in ["maxTags", "pageSize"] {
+    for (name, user) in [("maxTags", "tags"), ("pageSize", "links")] {
         let e = cb.edit("main", &delete(name)).await.unwrap_err();
-        assert!(e.message().contains("still referenced"), "{}", e.message());
+        assert!(e.message().contains(&format!("still referenced ({user} uses `{name}`)")), "{}", e.message());
     }
     // Code that calls the other name now: the change is to its text alone, and its hash stays.
     let before = ns(&mut cb).await;

@@ -158,13 +158,22 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0322 is also for two libraries that bring an impl for a type of a third.
+        if e[0] == "S0322" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("takes the place of both") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         if got.as_deref() != e[1].as_str() {
             bad.push(format!("explain {}: want {:?} got {got:?}", e[0], e[1]));
         }
     }
     // S0406 (a job must be a named function) and S0108 (a bad `\u` escape in text) and S0407 (a recipe) came after the
     // corpus was written; the doc errors and lints (S1001, S1002, stale_docs,
-    // missing_docs, deprecated) came after the reference, and so did endless_recursion, imports and `pub` (S0911-S0916),
+    // missing_docs, deprecated) came after the reference, and so did endless_recursion, shadowed_impl, imports and `pub` (S0911-S0916),
     // an opaque type with two owners (S0917), rows a release leaves behind (S0918), the limits on nesting and numbers (S0109, S0112), the rules on which handler an effect goes to (S0333-S0337),
     // labels on types that need or can't have one (S0344, S0345), secrets that would leave the server (S0346), rows without a label (S0347), code that calls a test (S0408),
     // new code that uses an old version (S0507), a change someone rejected (S0611), and what a newer version made (S0612).
@@ -186,6 +195,7 @@ fn render_matches_the_corpus() {
                 && !l.starts_with("deprecated ")
                 && !l.starts_with("unused_import ")
                 && !l.starts_with("endless_recursion ")
+                && !l.starts_with("shadowed_impl ")
         })
         .map(|l| format!("{l}\n"))
         .collect();
