@@ -358,16 +358,19 @@ impl Codebase {
         out
     }
 
+    /// The code of a name, "" if the namespace lacks it: [`Codebase::view`] for someone who reads
+    /// many names of one namespace, and has loaded it (`load_ns`).
+    pub fn source(&self, naming: &Naming, name: &str) -> String {
+        naming.ns.get(name).and_then(|h| self.print(naming, name, h, &[])).unwrap_or_default()
+    }
+
     /// A function's type (`(a: Int) -> Int / {Db}`, generics first) and the effects it allows,
-    /// for a review to compare two versions of a name. None for types, tables and libraries.
-    pub async fn term_facts(&mut self, ns: &NsMap, name: &str) -> CbResult<Option<(String, Vec<String>)>> {
-        self.load_ns(ns).await?;
-        let Some(h) = ns.get(name).cloned() else { return Ok(None) };
-        self.preload([&h]).await?;
-        let d = self.def(&h);
-        let naming = self.naming(ns);
+    /// for a review to compare two versions of a name. None for types, tables and libraries. The
+    /// namespace is loaded (`load_ns`).
+    pub fn term_facts(&self, naming: &Naming, name: &str) -> Option<(String, Vec<String>)> {
+        let d = self.try_def(naming.ns.get(name)?)?;
         let names = naming.of(self, name);
-        Ok(match &*d {
+        match &*d {
             Def::Fn(t) | Def::Test(t) => {
                 let tps: Vec<String> =
                     t.tparams.iter().flatten().enumerate().map(|(i, x)| if x.n.is_empty() { format!("t{i}") } else { x.n.clone() }).collect();
@@ -378,7 +381,7 @@ impl Codebase {
                 Some((print_sig(t, &names), effects))
             }
             _ => None,
-        })
+        }
     }
 
     /// For each of these hashes, the tests of `ns` that reach it, directly or through what they

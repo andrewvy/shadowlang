@@ -10,7 +10,7 @@
 use crate::diff::{Line, line_diff};
 use serde::Serialize;
 use serde_json::{Value, json};
-use shadow_codebase::{Change, Codebase, Kind, Move, NsMap, PatchObj, PatchOp};
+use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp};
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -240,17 +240,16 @@ impl Comparison {
         // Code that only calls things by other names now keeps its hash, and so does a type that
         // others may look inside: their text changed all the same.
         let relisted: HashSet<String> = cb.relisted(&before, &after).await.unwrap_or_default().into_iter().collect();
+        let named = [cb.naming(&before), cb.naming(&after)];
         let mut same_hash: HashSet<String> = HashSet::new();
-        for (n, h) in after.iter().filter(|(n, h)| before.get(*n) == Some(h)) {
+        for (n, _) in after.iter().filter(|(n, h)| before.get(*n) == Some(h)) {
             let listed = relisted.contains(n);
             if (by.contains_key(n) && (listed || before.written().get(n) != after.written().get(n)) || wrote.is_empty() && listed)
-                && cb.preload([h]).await.is_ok()
-                && source_of(cb, &before, n).await != source_of(cb, &after, n).await
+                && cb.source(&named[0], n) != cb.source(&named[1], n)
             {
                 same_hash.insert(n.clone());
             }
         }
-        let libs = [cb.naming(&before), cb.naming(&after)];
         let mut names: Vec<&String> = before
             .keys()
             .chain(after.keys())
@@ -258,7 +257,7 @@ impl Comparison {
             .into_iter()
             .filter(|n| before.get(*n) != after.get(*n) || same_hash.contains(*n))
             // A pinned library is one name (its alias): what it brings along changed with it.
-            .filter(|n| !n.contains('.') || !libs.iter().any(|l| l.is_library(n)))
+            .filter(|n| !n.contains('.') || !named.iter().any(|v| v.is_library(n)))
             .collect();
         names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
         let renamed = renames(&before, &after, &names, wrote);
@@ -283,10 +282,11 @@ impl Comparison {
         self.after.contains_key(name) || self.before.contains_key(name)
     }
 
-    /// The digest of a definition's source on both sides, `new` being the later one.
-    async fn seen(&self, cb: &mut Codebase, name: &str, new: Option<&str>) -> String {
+    /// The digest of a definition's source on both sides, `new` being the later one. `was`: what
+    /// the version before calls things.
+    fn seen(&self, cb: &Codebase, was: &Naming, name: &str, new: Option<&str>) -> String {
         let old_name = self.renamed.get(name).map_or(name, String::as_str);
-        let old = if self.before.contains_key(old_name) { Some(source_of(cb, &self.before, old_name).await) } else { None };
+        let old = self.before.contains_key(old_name).then(|| cb.source(was, old_name));
         seen_of(old.as_deref(), new)
     }
 
@@ -302,28 +302,34 @@ impl Comparison {
         let targets: HashSet<String> =
             names.iter().filter_map(|n| after.get(n.as_ref())).filter(|h| matches!(cb.kind_of(h), Some(Kind::Fn | Kind::Impl) | None)).cloned().collect();
         let reaching = cb.tests_reaching(after, &targets).await.unwrap_or_default();
+        // A review can have thousands of names, so what takes a whole version is done once.
+        for ns in [before, after].into_iter().chain(self.whole.as_deref().map(|w| &w.before)) {
+            let _ = cb.load_ns(ns).await;
+        }
+        let cb = &*cb;
+        let (was, is) = (cb.naming(before), cb.naming(after));
+        let whole = self.whole.as_deref().map(|w| (w, cb.naming(&w.before)));
+        let follows: HashSet<&String> = self.follows.iter().collect();
         let mut out = vec![];
         for name in names.iter().map(|n| n.as_ref().to_string()) {
             let from = self.renamed.get(&name).cloned();
             let old_name = from.as_ref().unwrap_or(&name);
             let (b, a) = (before.get(old_name).cloned(), after.get(&name).cloned());
-            let old = if b.is_some() { source_of(cb, before, old_name).await } else { String::new() };
-            let new = if a.is_some() { source_of(cb, after, &name).await } else { String::new() };
+            let (old, new) = (cb.source(&was, old_name), cb.source(&is, &name));
             let kind = kind_name(a.as_deref().or(b.as_deref()).and_then(|h| cb.kind_of(h)));
-            let was = if b.is_some() { cb.term_facts(before, old_name).await.ok().flatten() } else { None };
-            let is = if a.is_some() { cb.term_facts(after, &name).await.ok().flatten() } else { None };
+            let facts = (cb.term_facts(&was, old_name), cb.term_facts(&is, &name));
             // Its type, when it changed (both versions are functions).
-            let sig = match (&was, &is) {
+            let sig = match &facts {
                 (Some((x, _)), Some((y, _))) if x != y => line_diff(x, y),
                 _ => vec![],
             };
-            let effs = |f: &Option<(String, Vec<String>)>| f.as_ref().map(|x| x.1.clone()).unwrap_or_default();
-            let (ew, ei) = (effs(&was), effs(&is));
+            let effs = |f: Option<(String, Vec<String>)>| f.map(|x| x.1).unwrap_or_default();
+            let (ew, ei) = (effs(facts.0), effs(facts.1));
             let lines = line_diff(&old, &new);
             let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && old == new;
             let is_now = a.is_some().then_some(new.as_str());
-            let seen = match &self.whole {
-                Some(w) => w.seen(cb, &name, is_now).await,
+            let seen = match &whole {
+                Some((w, was)) => w.seen(cb, was, &name, is_now),
                 None => seen_of(b.is_some().then_some(old.as_str()), is_now),
             };
             let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
@@ -334,7 +340,7 @@ impl Comparison {
                 for_tests: for_tests(&name, kind),
                 before: b,
                 after: a,
-                derived: same || self.follows.contains(&name),
+                derived: same || follows.contains(&name),
                 by,
                 lines,
                 sig,
@@ -711,8 +717,4 @@ fn kind_name(k: Option<Kind>) -> &'static str {
         Some(Kind::Lib) => "lib",
         Some(Kind::Fn | Kind::Impl) | None => "fn",
     }
-}
-
-async fn source_of(cb: &mut Codebase, ns: &NsMap, name: &str) -> String {
-    cb.view(ns, name).await.unwrap_or_default()
 }

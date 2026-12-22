@@ -1080,6 +1080,7 @@ impl Codebase {
             // 3. Dependents: unedited terms written with a name that moves, or that holds another
             // hash already (a type, or something a change or a library upgrade moved).
             let edited: IndexSet<String> = term_decls.iter().map(|d| d.name().to_string()).collect();
+            self.describe(&ns);
             let env_base = EnvBase::new(self, &ns);
             let candidates: Vec<Candidate> = ns
                 .iter()

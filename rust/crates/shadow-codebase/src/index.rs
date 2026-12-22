@@ -158,10 +158,22 @@ impl Codebase {
         self.try_def(h).map(|d| Arc::new(Info::of(&d)))
     }
 
+    /// Keep the facts about a namespace's loaded definitions: a merge asks for them once for
+    /// each change it brings, and working them out walks all their code.
+    pub(crate) fn describe(&mut self, ns: &NsMap) {
+        for h in ns.values() {
+            if !self.info.contains_key(h)
+                && let Some(d) = self.defs.get(h)
+            {
+                self.info.insert(h.clone(), Arc::new(Info::of(d)));
+            }
+        }
+    }
+
     /// A definition's kind, from its loaded definition or the index.
     pub fn kind_of(&self, h: &str) -> Option<Kind> {
-        match self.try_def(h) {
-            Some(d) => Some(Kind::of(&d)),
+        match self.defs.get(h) {
+            Some(d) => Some(Kind::of(d)),
             None => self.info.get(h).map(|i| i.kind),
         }
     }
