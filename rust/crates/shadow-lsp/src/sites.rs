@@ -61,7 +61,8 @@ pub trait SiteLookup {
 
 /// Every reference site in a declaration, including the declared name itself.
 pub fn decl_sites(d: &Decl, lookup: &dyn SiteLookup, first_line: Option<&str>) -> Vec<Site> {
-    static HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)(fn|type|test|trait)(\s+)([A-Za-z][A-Za-z0-9_'.]*)").unwrap());
+    static HEAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(\s*)((?:opaque\s+)?(?:fn|type|test|trait|table|effect|origin|asset|signal))(\s+)([A-Za-z][A-Za-z0-9_'.]*)").unwrap());
     let mut w = Walker { lookup, out: vec![] };
     let pos = d.pos();
     if let Some(first) = first_line
