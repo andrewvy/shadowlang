@@ -2,8 +2,8 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source. None has tables, and all are pure except assets (`Derive`) and the mail
-providers (`Net` for one host each).
+library's source. None has tables, and all are pure except assets (`Derive`) and the
+providers of mail and models (`Net` for one host each).
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
@@ -16,6 +16,8 @@ providers (`Net` for one host each).
 | [`shadowlang/tzdata`](tzdata/tzdata.shd) | | The IANA time zones as `std.Zone` values: `tzdata.zone("Europe/Oslo")`, and `tzdata.names()` for a menu. Written by [`generate.py`](tzdata/generate.py) from an IANA release |
 | [`shadowlang/email`](email/email.shd) | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
 | [`shadowlang/resend`](resend/resend.shd), [`shadowlang/postmark`](postmark/postmark.shd) | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
+| [`shadowlang/ai`](ai/ai.shd) | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
+| [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
 
 Two more are about databases:
 
@@ -25,7 +27,8 @@ Two more are about databases:
 | [`shadowlang/postgres`](../rust/crates/shadow-libs/libs/postgres/postgres.shd) | The Postgres wire protocol over `Net`: TLS upgrade (done by the runtime), SCRAM-SHA-256 sign-in, statements with bound parameters. `shadow serve --db postgres://...` runs it in a sandbox of its own, with its own fuel and only the database's origin. Apps don't call it |
 
 [`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's
-page from them; [`example/mail.shd`](example/mail.shd) sends mail.
+page from them; [`example/mail.shd`](example/mail.shd) sends mail, and
+[`example/assistant.shd`](example/assistant.shd) asks a model.
 
 ## Using them
 

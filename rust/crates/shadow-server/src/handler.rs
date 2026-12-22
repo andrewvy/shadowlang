@@ -284,7 +284,7 @@ impl LiveHandler {
 }
 
 /// How long an `Http.read` or `Http.send` waits for the whole answer before it fails with
-/// `TimedOut` (a shorter wait: `Request.withTimeout`).
+/// `TimedOut` (another wait: `Request.withTimeout`).
 pub const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 impl LiveHandler {
     /// `Http.read` and `Http.send`: [origin, request, public only]. The request's credentials

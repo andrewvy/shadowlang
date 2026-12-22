@@ -13,7 +13,7 @@ ROOT=$(mktemp -d)
 export SHADOW_REGISTRY=$ROOT/registry
 mkdir -p $SHADOW_REGISTRY
 # name deps... ; order matters
-LIBS=("css:" "ui:css" "highlight:css" "markdown:css" "assets:" "format:" "tzdata:" "email:" "resend:email" "postmark:email")
+LIBS=("css:" "ui:css" "highlight:css" "markdown:css" "assets:" "format:" "tzdata:" "email:" "resend:email" "postmark:email" "ai:" "anthropic:ai")
 fail=0
 for entry in "${LIBS[@]}"; do
   name=${entry%%:*}; deps=${entry#*:}
@@ -39,6 +39,8 @@ if [ -d $HERE/example ]; then
   for d in ui highlight markdown format; do [ -d $HERE/$d ] && $S lib add shadowlang/$d | grep "^also" | sed "s/^/  /"; done
   # email comes with resend, which may reach one host and no other.
   $S lib add shadowlang/resend --allow 'Net<https://api.resend.com>' | grep "^also" | sed "s/^/  /"
+  # ai comes with anthropic, in the same way.
+  $S lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>' | grep "^also" | sed "s/^/  /"
   files=($HERE/example/*.shd)
   out=$($S edit "${files[@]}" 2>&1) || { echo "$out" | grep -v "^  [+~-] " | head -30; echo "EDIT FAILED: example"; exit 1; }
   res=$($S test 2>&1) || true

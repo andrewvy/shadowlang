@@ -680,8 +680,9 @@ fn without(r: &Value, k: &str) -> Value {
 }
 
 const FORM_TYPE: &str = "application/x-www-form-urlencoded";
-/// The longest wait a request may ask for (`Request.withTimeout`), and the default.
-pub const MAX_TIMEOUT_MS: i64 = 30_000;
+/// The longest wait a request may ask for (`Request.withTimeout`); 30 s when it asks for none.
+/// A slow answer, such as a language model's, may leave a minute between its parts.
+pub const MAX_TIMEOUT_MS: i64 = 600_000;
 
 pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     let arg = |i: usize| a.get(i).cloned().unwrap_or_default();

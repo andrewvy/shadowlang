@@ -89,7 +89,7 @@ fn up.auth(req: Request): Text / {{Http<up.Site>, Secrets}} {{
   up.shown(basic) ++ up.shown(header) ++ up.shown(query)
 }}
 fn up.slow(req: Request): Text / {{Http<up.Site>}} {{ up.shown(Http.read(up.Site, Request.get("/sleep") |> Request.withTimeout(200))) }}
-fn up.big(req: Request): Text / {{Http<up.Site>}} {{ up.shown(Http.read(up.Site, Request.get("/big"))) }}
+fn up.big(req: Request): Text / {{Http<up.Site>}} {{ up.shown(Http.read(up.Site, Request.get("/big") |> Request.withTimeout(600000))) }}
 fn up.png(req: Request): Text / {{Http<up.Site>}} {{
   match Http.read(up.Site, Request.get("/png")) {{
     Ok(r) => Int.toText(Bytes.size(Response.bodyBytes(r))) ++ " " ++ Text.join(Response.headerValues(r, "set-cookie"), ","),

@@ -1,0 +1,45 @@
+// Asking a model, with an answer read into a type and a tool, and tests that need no key.
+
+use ai.{Model}
+use std.Map
+
+type help.Ticket = { kind: Text, urgent: Bool }
+type help.Order = { number: Int }
+
+/// Sorts a customer's mail.
+fn help.sort(mail: Text): Result<help.Ticket, ai.Problem> / {Model} {
+  ai.read(ai.ask(mail) |> ai.withSystem("Sort this mail from a customer.") |> ai.withEffort(ai.Low), ai.record([
+    ai.field("kind", "What it is about", ai.oneOf(["billing", "delivery", "other"])),
+    ai.field("urgent", "Whether someone waits for an answer today", ai.yesNo()),
+  ]))
+}
+
+/// Answers a question about an order. The customer's own orders are all the tool can see.
+fn help.answer(question: Text, orders: Map<Int, Text>): Result<Text, ai.Problem> / {Model} {
+  let find = ai.Tool { name: "find_order", about: "Where an order is", input: ai.record([ai.field("number", "The order's number", ai.whole())]) };
+  let done = ai.run(ai.ask(question) |> ai.withTools([find]), 5, fn(c: ai.Call) => {
+    let wanted: Result<help.Order, Text> = ai.input(c);
+    match wanted {
+      Ok(o) => match Map.get(orders, o.number) { Some(where) => Ok(where), None => Err("You have no order ${Int.toText(o.number)}") },
+      Err(why) => Err(why),
+    }
+  });
+  match done { Ok(f) => Ok(f.reply.text), Err(p) => Err(p) }
+}
+
+/// The same with Claude.
+fn help.withClaude(mail: Text): Result<help.Ticket, ai.Problem> / {Net<anthropic.Api>, Secrets} {
+  anthropic.with(Secrets.get("anthropic"), fn() => help.sort(mail))
+}
+
+test sortsMail {
+  ai.scripted([ai.says("""{"kind":"delivery","urgent":true}""")], fn() => help.sort("Where is my parcel? I leave tonight.")).value == Ok(help.Ticket { kind: "delivery", urgent: true })
+}
+
+test looksUpAnOrder {
+  let r = ai.scripted([ai.callsTool("find_order", help.Order { number: 7 }), ai.says("It arrives today.")], fn() => help.answer("Where is order 7?", Map.fromList([Pair { first: 7, second: "In the van" }])));
+  r.value == Ok("It arrives today.") && (match std.List.last(r.asked) {
+    Some(q) => std.List.any(q.turns, fn(t) => match t { Ran(outcomes) => List.map(outcomes, fn(o) => o.text) == ["In the van"], _ => false }),
+    None => false,
+  })
+}

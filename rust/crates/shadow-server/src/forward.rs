@@ -118,7 +118,7 @@ pub struct Forward {
     pub body: String,
     /// The body when it is bytes (`Request.withBytes`), sent in place of `body`.
     pub bytes: Option<std::sync::Arc<Vec<u8>>>,
-    /// A shorter wait for the whole answer (`Request.withTimeout`).
+    /// How long to wait (`Request.withTimeout`), when not the usual 30 s.
     pub timeout: Option<Duration>,
     /// Whether it may reach only public addresses.
     pub public_only: bool,
