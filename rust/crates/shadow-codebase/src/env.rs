@@ -180,9 +180,22 @@ impl Ctx<'_> {
         }
     }
 
-    /// Does a full name exist on its own (a definition on the branch or in the patch, or a prelude name)?
+    /// Does a full name exist on its own (a definition on the branch or in the patch)?
     fn exists_direct(&self, name: &str) -> bool {
         self.term_direct(name).is_some() || self.type_named(name).is_some()
+    }
+
+    /// The standard library's name for one that nothing else in the file, on the branch or built
+    /// in has: `std.List.take` for `List.take`. With a type of the branch's own at its head
+    /// (`Date`), a name is never std's.
+    fn in_std(&self, name: &str) -> Option<String> {
+        let head = name.split('.').next().unwrap_or(name);
+        let taken = shadow_lang::core::builtin(name).is_some()
+            || shadow_lang::core::versioned_builtin(name).is_some()
+            || shadow_lang::core::builtin_typedef(name).is_some()
+            || shadow_lang::core::builtin_ctor(name).is_some()
+            || self.own_type(head);
+        (!taken && self.is_library("std")).then(|| format!("std.{name}"))
     }
 
     /// Is this name mounted from a pinned library (`std.Dec.Rounding` under the pin `std`)?
@@ -192,7 +205,7 @@ impl Ctx<'_> {
 
     /// Does the branch or the patch define a type with this name itself?
     fn own_type(&self, name: &str) -> bool {
-        self.batch_types.contains_key(name) || self.ns.get(name).is_some_and(|h| is_type(self.cb, h))
+        self.type_named(name).is_some()
     }
 }
 
@@ -203,7 +216,7 @@ impl NameCtx for Ctx<'_> {
             if e.is_some() {
                 self.note(name);
             }
-            e
+            e.or_else(|| self.in_std(name).and_then(|f| self.term_direct(&f)))
         })
     }
     fn type_(&self, name: &str) -> Option<String> {
@@ -212,7 +225,7 @@ impl NameCtx for Ctx<'_> {
             if t.is_some() {
                 self.note(name);
             }
-            t
+            t.or_else(|| self.in_std(name).and_then(|f| self.type_direct(&f)))
         })
     }
     fn is_library(&self, name: &str) -> bool {
@@ -247,6 +260,12 @@ impl NameCtx for Ctx<'_> {
                     out.push(c);
                 }
             }
+        }
+        if out.is_empty()
+            && name.contains('.')
+            && let Some(f) = self.in_std(name)
+        {
+            out = self.ctors_direct(&f);
         }
         out
     }
@@ -301,37 +320,19 @@ impl Ctx<'_> {
         if self.batch_terms.contains(name) {
             return named(name.to_string());
         }
-        let Some(h) = self.ns.get(name) else {
-            // `Pair.of` for `std.Pair.of`, unless the branch has a `Pair` of its own.
-            let (full, ty) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name != *ty)?;
-            if self.own_type(ty) || is_type(self.cb, self.ns.get(&full)?) {
-                return None;
-            }
-            return named(full);
-        };
+        let h = self.ns.get(name)?;
         if is_type(self.cb, h) {
             return None;
         }
         named(name.to_string())
     }
-    /// A type by its full name: that name, and the type's hash.
-    fn type_named(&self, name: &str) -> Option<(String, &String)> {
-        if let Some(h) = self.batch_types.get(name) {
-            return Some((name.to_string(), h));
-        }
-        match self.ns.get(name) {
-            Some(h) => is_type(self.cb, h).then(|| (name.to_string(), h)),
-            // `Pair` for `std.Pair`: a few library types every file sees unqualified.
-            None => {
-                let (full, _) = shadow_lang::core::prelude_name(name).filter(|(_, ty)| name == *ty)?;
-                let h = self.ns.get(&full)?;
-                is_type(self.cb, h).then_some((full, h))
-            }
-        }
+    /// The hash of a type by its full name.
+    fn type_named(&self, name: &str) -> Option<&String> {
+        self.batch_types.get(name).or_else(|| self.ns.get(name).filter(|h| is_type(self.cb, h)))
     }
     fn type_direct(&self, name: &str) -> Option<String> {
-        let (full, h) = self.type_named(name)?;
-        self.lookups.type_by(h, &full);
+        let h = self.type_named(name)?;
+        self.lookups.type_by(h, name);
         Some(h.clone())
     }
     fn ctors_direct(&self, name: &str) -> Vec<(String, String)> {
