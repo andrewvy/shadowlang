@@ -691,6 +691,37 @@ async fn libraries_that_disagree_on_a_shared_type_are_refused() {
     remove_library(&mut app, "main", "a", "color").await.unwrap();
 }
 
+#[tokio::test]
+async fn a_library_may_give_its_own_trait_to_another_librarys_type() {
+    let reg = color_and_paint().await;
+    let signer = publisher("agent:acme").await;
+    let mut form = fresh().await;
+    let mut old = add("acme/color", Some(&reg), &[]);
+    old.version = Some("1.0.0");
+    add_library(&mut form, old).await.unwrap();
+    edit(
+        &mut form,
+        "pub trait Input<a> { fn write(x: a): Text }\n\
+         impl Input<color.Color> { fn write(c: color.Color): Text { Int.toText(c.r) } }\n\
+         pub fn field<a: Input>(x: a): Text { Input.write(x) }\n\
+         pub fn black(): Text { field(color.black()) }",
+    )
+    .await;
+    publish(&mut form, &reg, &signer, "acme/form", "1.0.0").await.unwrap();
+    // It has the same types in 1.1.0, which knows nothing of `Input` either.
+    let mut app = fresh().await;
+    let mut newer = add("acme/color", Some(&reg), &[]);
+    newer.version = Some("1.1.0");
+    add_library(&mut app, newer).await.unwrap();
+    add_library(&mut app, add("acme/form", Some(&reg), &[])).await.unwrap();
+    // The app gives the trait to a type of its own.
+    let own = "type Size = Small | Large\nimpl form.Input<Size> { fn write(s: Size): Text { \"S\" } }";
+    let req = EditRequest { source: Some(own.into()), author: "a".into(), intent: "x".into(), ..Default::default() };
+    let e = app.edit("main", &req).await.unwrap_err();
+    assert!(e.help[0].message.contains("`use form.{Input}`"), "{:?}", e.help);
+    edit(&mut app, "use form.{Input}\ntype Size = Small | Large\nimpl Input<Size> { fn write(s: Size): Text { match s { Small => \"S\", Large => \"L\" } } }\nfn both(): Text { form.field(Small) ++ form.field(color.white()) }").await;
+}
+
 /// `acme/color` 1.0.0, and 1.1.0 with an `Order` of its own for the same `Color`.
 async fn color_with_order() -> (Registry, SoftwareSigner) {
     let reg = registry();

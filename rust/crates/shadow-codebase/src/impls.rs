@@ -125,15 +125,18 @@ impl Codebase {
     /// A definition of `ns` that uses the `Eq`, `Order` or `Hash` of one of `types`, and not the one
     /// that `exports` (a library's definitions) would give it: its name, the trait and the type. What
     /// `ns` pins is left out, and all of `ns` has to be loaded. How each writes a type as JSON is
-    /// between it and who reads that.
+    /// between it and who reads that. An impl of a trait that `exports` doesn't know, for one of
+    /// their types, can only come from the trait's side: they have none that it could differ from.
     pub fn on_other_impl<'a>(&self, ns: &NsMap, types: &HashSet<&str>, exports: impl Iterator<Item = &'a String>) -> Option<(String, String, String)> {
+        let exports: HashSet<&String> = exports.collect();
         let of_types = |k: &str| k.split_once('|').is_some_and(|(t, h)| values_depend_on(t) && types.contains(h));
-        let theirs: OwnImpls = exports.filter_map(|h| Some((self.agreed(h)?, h.clone()))).filter(|(k, _)| of_types(k)).collect();
+        let known = |k: &str| k.split_once('|').is_some_and(|(t, _)| !self.is_type_hash(t) || exports.iter().any(|h| *h == t));
+        let theirs: OwnImpls = exports.iter().filter_map(|h| Some((self.agreed(h)?, (*h).clone()))).filter(|(k, _)| of_types(k)).collect();
         let find = |of: &dyn Fn(&HashSet<&String>) -> bool| theirs.keys().find(|k| of(&HashSet::from([*k]))).cloned();
         ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
             let d = self.term(h)?;
             let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
-            let stray = written.filter(|(k, x)| of_types(k) && theirs.get(k) != Some(x)).map(|(k, _)| k).next();
+            let stray = written.filter(|(k, x)| of_types(k) && theirs.get(k).map_or_else(|| known(k), |own| own != x)).map(|(k, _)| k).next();
             let key = stray.or_else(|| find(&|k| self.says_built_in(&d, k))).or_else(|| {
                 let may = find(&|k| self.may_go_by(h, &d, k))?;
                 // Only a check says which types it compares by their structure. Code of an earlier
