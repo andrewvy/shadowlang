@@ -13,6 +13,11 @@ pub fn people(n: i64) -> String {
     if n == 1 { "1 person".into() } else { format!("{n} people") }
 }
 
+/// A person by their handle, anyone else by the whole principal: "morgan", "agent:claude".
+pub fn handle(principal: &str) -> &str {
+    principal.strip_prefix("human:").unwrap_or(principal)
+}
+
 pub fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }

@@ -4,8 +4,8 @@
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
 use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent};
-use crate::util::{count, people};
-use indexmap::IndexMap;
+use crate::util::{count, handle, people};
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::Value;
 use shadow_core::ast::Label;
@@ -16,7 +16,7 @@ use shadow_runtime::schedule;
 use std::sync::LazyLock;
 
 fn uniq(xs: impl IntoIterator<Item = String>) -> Vec<String> {
-    let set: indexmap::IndexSet<String> = xs.into_iter().collect();
+    let set: IndexSet<String> = xs.into_iter().collect();
     set.into_iter().collect()
 }
 
@@ -356,7 +356,7 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
         .map(|b| {
             let u = |who, steps: Vec<String>| Unblock { blocker: b.clone(), who, steps };
             if HOLES.is_match(b) {
-                let mut seen = indexmap::IndexSet::new();
+                let mut seen = IndexSet::new();
                 for h in &e.holes {
                     seen.insert(format!("?{}", h.name));
                 }
@@ -510,12 +510,14 @@ pub fn format_evidence(e: &Evidence) -> String {
     }
     if let Some(a) = &e.approval
         && a.needed
+        && (e.approvals.len() as i64) < a.min
     {
         let ni = if a.not_initiator { ", not only the one who asked" } else { "" };
         lines.push(format!("  needs approval by {}{ni}: {}", people(a.min), a.reasons.join("; ")));
     }
-    for a in &e.approvals {
-        lines.push(format!("  approved by {} ({})", a.principal, a.key_id));
+    if !e.approvals.is_empty() {
+        let who: IndexSet<&str> = e.approvals.iter().map(|a| handle(&a.principal)).collect();
+        lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));
     }
     if !e.blocked.is_empty() {
         lines.push(format!("  BLOCKED ({}):", e.blocked.len()));

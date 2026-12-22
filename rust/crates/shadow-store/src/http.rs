@@ -28,7 +28,16 @@ pub struct HttpStore {
     info: tokio::sync::OnceCell<Value>,
     /// The pack index last read, for a conditional read next time.
     index: Mutex<Option<StoredObject>>,
+    /// What a server says of itself (see `say`).
+    says: std::sync::OnceLock<Says>,
 }
+
+type Says = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The header a server says what it serves in, whenever it reads its environment's record: JSON
+/// with the `host` it runs on, the version (`ns`), `at` which address, whether its rows are
+/// `shared` with other servers, and why it `stays` on that version when there is a newer one.
+pub const SERVING: &str = "x-shadow-serving";
 
 /// Percent-encode like JavaScript's encodeURIComponent.
 pub fn encode_component(s: &str) -> String {
@@ -90,7 +99,13 @@ impl HttpStore {
             machine: Mutex::new(None),
             info: tokio::sync::OnceCell::new(),
             index: Mutex::new(None),
+            says: Default::default(),
         })
+    }
+
+    /// Say this in `SERVING` with every read of an environment's record from now on.
+    pub fn say(&self, what: impl Fn() -> Option<String> + Send + Sync + 'static) {
+        let _ = self.says.set(Box::new(what));
     }
 
     fn with_headers(&self, mut b: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -337,7 +352,9 @@ impl ObjectStore for HttpStore {
         if key == INDEX_KEY {
             return if self.pack_support().await?.is_some() { self.pack_index().await } else { Ok(None) };
         }
-        let r = self.req(reqwest::Method::GET, &format!("/v1/o/{}", enc_key(key)), None, &[]).await?;
+        let says = self.says.get().filter(|_| key.starts_with("refs/env/")).and_then(|f| f());
+        let says: Vec<_> = says.into_iter().map(|s| (SERVING, s)).collect();
+        let r = self.req(reqwest::Method::GET, &format!("/v1/o/{}", enc_key(key)), None, &says).await?;
         let status = r.status().as_u16();
         if status == 404 {
             return Ok(None);

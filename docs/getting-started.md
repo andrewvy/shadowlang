@@ -2089,6 +2089,14 @@ SQLite serves one machine. To run several servers for one environment, point the
 
 The same store also keeps a copy of each version the server verifies: the signed environment record, the trust log and the code it serves. So a request never waits on the Hub. While the Hub is down, running servers keep serving, a machine that restarts or a new one starts from the kept copy, and the Hub is asked again at most once a second. The health check then adds `"hub": {"reachable": false, "downSince": "..."}`, and its status says `Hub unreachable since ...`.
 
+A server that follows a Hub tells it which version it runs. `shadow env show prod` lists prod's servers, and `shadow promote prod` waits until they are on the new version:
+
+```
+promoted: prod now serves #c2b96391f0
+  web1 runs it
+  web2 stays on #3567d1d9d1: its tables couldn't be changed, its log says why
+```
+
 Give `shadow check`, `promote`, `rollback` and `jobs` the same `--data` (or `SHADOW_DATA`), so the table checks count the rows where the app keeps them and `shadow jobs` reads the right queue.
 
 ### Hashes, signatures and how code is kept

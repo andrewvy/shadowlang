@@ -13,6 +13,7 @@ mod hubmigrate;
 mod libcli;
 mod rehash;
 mod requestcli;
+mod servers;
 mod standing;
 mod storecli;
 mod typed;
@@ -35,6 +36,7 @@ use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
 use shadow_deploy::renew;
 use shadow_deploy::trust::AlgPolicy;
+use shadow_deploy::util::handle;
 use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::core::table_library;
 use shadow_lang::diagnostics::{RenderOpts, close_matches, diagnostic_json, explain, explain_index, render_all, render_warnings};
@@ -1317,6 +1319,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     }
                     let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
                     out(json, &format!("{evidence}{}{notified}{rows}", r.did()), data);
+                    if r.changed() {
+                        servers::after(ws, &env, r.record.ns.as_deref(), json).await;
+                    }
                     Ok(0)
                 }
                 Err(e) if e.code == "blocked" => {
@@ -1361,6 +1366,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     data["moved"] = json!(moved);
                     let to = short_hash(r.ns.as_deref().unwrap_or(""));
                     out(json, &format!("rolled back {} to {to}{notified}{rows}", p(1)), data);
+                    servers::after(ws, p(1), r.ns.as_deref(), json).await;
                     Ok(0)
                 }
                 Err(e) => Err(e),
@@ -1799,7 +1805,14 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let rows: Vec<String> = refs
                 .iter()
                 .map(|(n, r)| {
-                    format!("{}  {}  for {}  set by {} at {}", pad(n, 20), short_hash(&r.hash), r.allowed.join(", "), r.by, shadow_deploy::util::iso(r.at))
+                    format!(
+                        "{}  {}  for {}  set by {} at {}",
+                        pad(n, 20),
+                        short_hash(&r.hash),
+                        r.allowed.join(", "),
+                        handle(&r.by),
+                        shadow_deploy::util::iso(r.at)
+                    )
                 })
                 .collect();
             let key = sec::env_public_key(&rec)
@@ -2058,10 +2071,6 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 let names = TableNames::new(&ws.envs.cb, &ns);
                 rule.writes = rule.writes.iter().map(|made| names.called(made)).collect();
             }
-            let signed_by = match (&r.key_id, &trust) {
-                (Some(k), Some(t)) => t.describe_key(k),
-                _ => format!("{}{}", r.signer, if r.key_id.is_some() { " (key not enrolled)" } else { "" }),
-            };
             // Which values answer through an impl, as the evidence of the last promote names them.
             let evidence = match &r.evidence {
                 Some(h) => ws
@@ -2077,8 +2086,12 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             };
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
             let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
-            let on = if json || r.ns.is_none() { None } else { standing::of(ws, &name, a.flag("on")).await? };
-            out(json, &env_show(&name, &r, on, &signed_by, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
+            let mut on = vec![];
+            if let Some(ns) = r.ns.as_deref().filter(|_| !json) {
+                on.extend(standing::of(ws, &name, a.flag("on")).await?);
+                on.extend(servers::of(ws, &name, ns).await);
+            }
+            out(json, &env_show(&name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
         "ls" | "" => return standing::environments(ws, a.flag("on"), json).await,
         "finish" => {
@@ -2103,6 +2116,9 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 _ => format!("updated {name}, as {id} asked for"),
             };
             out(json, &did, to_v(&r));
+            if matches!(kind.as_str(), "promote" | "rollback") {
+                servers::after(ws, &name, r.ns.as_deref(), json).await;
+            }
         }
         "rm" | "delete" => {
             if name.is_empty() {
@@ -2151,22 +2167,22 @@ fn names_only(rows: &[(&str, &str)]) -> String {
 fn env_show(
     name: &str,
     r: &EnvRecord,
-    on: Option<String>,
-    signed_by: &str,
+    on: Vec<String>,
     rule: Option<&shadow_deploy::EnvRule>,
     routed: &[shadow_deploy::records::Routed],
     responds: &[shadow_deploy::records::Responds],
     all_routes: bool,
 ) -> String {
     let through = |k: &str| responds.iter().find(|x| x.route == k).map(|x| format!("  answers through {}", x.impls.join(", "))).unwrap_or_default();
-    let mut lines = vec![format!("{name}  seq {}  ns {}  signed by {signed_by}", r.seq, r.ns.as_deref().map(short_hash).unwrap_or_else(|| "(empty)".into()))];
-    lines.extend(on.map(|on| format!("  {on}")));
+    let serves = r.ns.as_deref().map_or("nothing yet".into(), short_hash);
+    let mut lines = vec![format!("{name}  {serves}  last changed by {}", handle(&r.signer))];
+    lines.extend(on.iter().map(|on| format!("  {on}")));
     lines.push(match rule {
         Some(ru) => format!("  strict: approve {}, {}, rollback by {}", ru.asks(), shadow_deploy::util::people(ru.min), ru.rollback),
         None => "  relaxed: no human approval needed".into(),
     });
     if let Some(ap) = r.approvals.as_ref().filter(|a| !a.is_empty()) {
-        let who: indexmap::IndexSet<&str> = ap.iter().map(|a| a.principal.as_str()).collect();
+        let who: indexmap::IndexSet<&str> = ap.iter().map(|a| handle(&a.principal)).collect();
         lines.push(format!("  approved by {}", who.into_iter().collect::<Vec<_>>().join(", ")));
     }
     lines.push(format!("  grants {{{}}}", r.config.grants.join(", ")));
@@ -2209,7 +2225,7 @@ fn env_show(
         lines.push(format!("  secrets sealed to X-Wing key {}", shadow_deploy::secrets::key_fingerprint(&pk)));
     }
     for (n, s) in shadow_deploy::secrets::refs_of(r) {
-        lines.push(format!("  secret {n}  {}  for {}  set by {}", short_hash(&s.hash), s.allowed.join(", "), s.by));
+        lines.push(format!("  secret {n}  {}  for {}  set by {}", short_hash(&s.hash), s.allowed.join(", "), handle(&s.by)));
     }
     let hist: Vec<String> = r.history.iter().map(|h| short_hash(h)).collect();
     lines.push(format!("  rollback window: {}", if hist.is_empty() { "(none)".into() } else { hist.join(", ") }));
@@ -2824,6 +2840,12 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     // site program): cookies stay Secure though this server sees plain HTTP from loopback.
     opts.always_secure_cookies = a.on("secure-cookies");
     opts.explain = env == DEV_ENV;
+    opts.tells = fresh.hub.clone().map(|hub| shadow_server::tells::Tells {
+        hub,
+        host: hubaccount::server_name(None),
+        at: opts.config.get("publicUrl").cloned(),
+        shared: db_url.as_deref().is_some_and(|u| !u.starts_with("sqlite:")),
+    });
     if a.on("no-background") {
         opts.background_ms = 0;
     }

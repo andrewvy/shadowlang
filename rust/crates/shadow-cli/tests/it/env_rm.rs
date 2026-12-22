@@ -56,7 +56,7 @@ fn env_rm_deletes_relaxed_environments() {
     // The name can be used again, from the start.
     ok(work, &["env", "create", "staging"]);
     let show = ok(work, &["env", "show", "staging"]);
-    assert!(show.contains("seq 0"), "{show}");
+    assert!(show.contains("staging  nothing yet"), "{show}");
 
     // Nothing there, or no name.
     let e = fails(work, &["env", "rm", "nope"]);

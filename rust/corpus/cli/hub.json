@@ -36,7 +36,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  seq 1  ns #7390cde14a  signed by SHA256:HgkDkznJM5M0avOSJF5Yv7TOqmWAstaeH9O/zzxdCAM (not enrolled)\n  main, up to date: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
+    "stdout": "prod  #7390cde14a  last changed by local\n  main, up to date: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
     "stderr": ""
   },
   {
@@ -86,12 +86,12 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  needs approval by 1 person: effects widen: POST /users/:id +{Email}\n  approved by human:morgan (SHA256:ZNy84kq6BTcLGpIA9B2M1NCqoGC0uZuVk/k6LJjA32w)\npromoted: prod now serves #595d072d4a\n",
+    "stdout": "promote prod: #7390cde14a -> #595d072d4a\n  tests: 2/2 pass (<cache>)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Email, Log}  (+Email)\n  irreversible effects reachable: Email\n  approved by morgan\npromoted: prod now serves #595d072d4a\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  seq 3  ns #595d072d4a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  main, up to date: welcome email\n  strict: approve always, 1 person, rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #512c1d3f80\n  rollback window: #7390cde14a\n",
+    "stdout": "prod  #595d072d4a  last changed by agent:bot\n  main, up to date: welcome email\n  strict: approve always, 1 person, rollback by anyone\n  approved by morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #512c1d3f80\n  rollback window: #7390cde14a\n",
     "stderr": ""
   },
   {
@@ -101,7 +101,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  seq 4  ns #7390cde14a  signed by SHA256:jP7QzCySNTlx3pQXtYovmSlV3m5qsNM48CDbvWK+k/o (not enrolled)\n  main, 1 behind: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  approved by human:morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
+    "stdout": "prod  #7390cde14a  last changed by agent:bot\n  main, 1 behind: Add greet and 4 more\n  strict: approve always, 1 person, rollback by anyone\n  approved by morgan\n  grants {Db, Log, Email}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  rollback window: (none)\n",
     "stderr": ""
   },
   {

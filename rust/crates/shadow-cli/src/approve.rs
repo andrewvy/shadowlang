@@ -4,6 +4,7 @@
 
 use crate::admin::{Landed, load_pending_trust, parse_ttl, sign_and_land};
 use crate::hubaccount::{bold, dim, green, open_browser, red};
+use crate::servers;
 use crate::workspace::{R, Workspace, err, err_help, remember_trust_root};
 use crate::{Args, out, to_v};
 use serde_json::{Map, Value, json};
@@ -17,6 +18,7 @@ use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
+use shadow_deploy::util::handle;
 use shadow_deploy::waiting::brief;
 use shadow_store::StoreError;
 use std::cell::RefCell;
@@ -214,10 +216,6 @@ fn still(e: &ShadowError) -> String {
 }
 
 // ---------- asking ----------
-
-fn handle(principal: &str) -> &str {
-    principal.strip_prefix("human:").unwrap_or(principal)
-}
 
 /// People by their handles: "ada", "ada and bob", "ada, bob and carol".
 fn names(who: &[String]) -> String {
@@ -515,6 +513,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     };
     // Whether it was done as well, by the page.
     let approved = async |_: &mut Workspace| Ok(None);
+    let mut switched = None;
     let done = match about {
         About::Promotion { env, id } => {
             let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
@@ -529,7 +528,9 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let on = Asked::new(req);
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
             let settled = settle(ws, patience, seen, look, approved).await?;
-            settled.said(now, finish_with(env, &on.borrow().what.id))
+            let on = &on.borrow().what;
+            switched = (on.kind != "configure" && matches!(settled, Settled::Done(Some(())))).then(|| (env, on.ns.clone()));
+            settled.said(now, finish_with(env, &on.id))
         }
         About::Request(n) => {
             let r = requests::get(ws.store.as_ref(), *n).await?.map(|(r, _)| format!("Merge {} into {}: {}", r.source, r.target, r.title));
@@ -552,6 +553,9 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     match done {
         Ok(text) => {
             out(json, &text, json!({ "url": link, "approved": true }));
+            if let Some((env, ns)) = switched {
+                servers::after(ws, env, ns.as_deref(), json).await;
+            }
             Ok(0)
         }
         Err(Settled::Rejected(e)) => refused(*e, json),

@@ -18,6 +18,7 @@ mod releases;
 mod requests;
 mod router;
 mod secrets;
+mod servers;
 mod support;
 mod tenancy;
 mod tls;

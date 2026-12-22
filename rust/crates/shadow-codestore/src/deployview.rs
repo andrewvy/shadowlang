@@ -1,6 +1,7 @@
 //! Views of a project's environments, promotion requests and trust log, for the Hub's web pages
 //! (`GET /v1/deploy/*`). Everything here is built from objects the store already keeps
-//! (`refs/env/*`, `evidence/*`, `pending/*`, `approvals/*`, `comments/*`, `trust/*`, patches);
+//! (`refs/env/*`, `evidence/*`, `pending/*`, `approvals/*`, `comments/*`, `trust/*`, patches),
+//! and the servers from what they say (servers.rs);
 //! nothing is written, except that a review of an open promote request rebuilds its evidence
 //! with cached test results, as the store's approval page does with fresh ones. What people say
 //! about a promotion or a trust change, and a rule someone asks for, are the only things a call here
@@ -8,7 +9,8 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, secrets: [{name, for, by, at}], secretsKey, evidence, routes: [{route, handler, hash, effects}], staged: [{route, handler, state}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); `staged` is the routes set or taken away since the last promote, whose `state` is `"starts"` or `"stops"` as the next one does (`route` is `""` for all those of a router function, `handler`); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live; `secrets` says where each may go and who set it, never a value, and `secretsKey` is the fingerprint of the key they are sealed to |
+//! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, secrets: [{name, for, by, at}], secretsKey, evidence, routes: [{route, handler, hash, effects}], staged: [{route, handler, state}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}], servers: [{name, by, host, ns, at, shared, stays}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); `staged` is the routes set or taken away since the last promote, whose `state` is `"starts"` or `"stops"` as the next one does (`route` is `""` for all those of a router function, `handler`); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live; `secrets` says where each may go and who set it, never a value, and `secretsKey` is the fingerprint of the key they are sealed to; `servers` are those that run it now, as they say themselves: `by` is the principal of the token and `name` the part of it that names one, `host` the machine, `ns` what each serves (null for nothing yet), `at` its address if it knows one, `shared` whether its rows are in a database that others can use too, and `stays` why it goes on with an older version: it needs an `"update"` of `shadow`, or it couldn't change its `"tables"` or open the `"secrets"`; one whose `shadow` is from before servers said all this has only `name` and `by` |
+//! | `/v1/deploy/servers?env=` | `{servers}` of one environment alone, for someone who waits for them |
 //! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
 //! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done, overtaken}]}`, open ones, `comments` being how many there are, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange`, as evidence has them, only for a change of configuration, and for an open promotion that brings grants; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else changed its environment first and ended it (`overtaken` is `{author, at, text}`, the text saying why, null for one from before that was noted). One that goes on as another request since its environment changed is in neither list |
 //! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, overtaken, renewed, renews, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, of a closed one as it was when it was asked for (null for one from before requests kept that), `outcome`, `done` and `overtaken` of a closed one, as in the list; `renewed` the id of the request it goes on as, since its environment changed, and `renews` on that one `{id, by, at, env, approvedBy}`: the one it was, who changed the environment and when, and who had approved it until then; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
@@ -26,6 +28,7 @@
 
 use crate::guard::GuardedStore;
 use crate::requestview::{caller, may_write, names_of, read_json, said};
+use crate::servers::Servers;
 use crate::service::{Body, TokenRecord, json_res};
 use futures::future::try_join_all;
 use hyper::Response;
@@ -87,6 +90,7 @@ fn store_fail(e: shadow_store::StoreError) -> Fail {
 pub(crate) async fn handle(
     store: &Arc<GuardedStore>,
     envs: &tokio::sync::Mutex<Environments>,
+    servers: &Servers,
     tok: &TokenRecord,
     p: &str,
     query: &HashMap<String, String>,
@@ -101,7 +105,14 @@ pub(crate) async fn handle(
         return Err(err("usage", format!("bad environment name {e}")));
     }
     let v = match p {
-        "/v1/deploy/envs" => env_views(store, tok, only.as_deref()).await?,
+        "/v1/deploy/envs" => env_views(store, servers, tok, only.as_deref()).await?,
+        "/v1/deploy/servers" => {
+            let Some(env) = only else { return Err(err("usage", "servers needs ?env=<environment>")) };
+            if !sees(tok, &env) {
+                return Err(err("guard", format!("token {} may not see {env}", tok.principal)));
+            }
+            json!({ "servers": servers.of(&env) })
+        }
         "/v1/deploy/line" => line_view(store, tok, query).await?,
         "/v1/deploy/requests" => requests(store, tok, only.as_deref(), query.get("state").map(String::as_str) == Some("closed")).await?,
         "/v1/deploy/review" => {
@@ -334,7 +345,7 @@ async fn env_records(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<
     Ok(keys.iter().zip(recs).filter_map(|(k, rec)| Some((name(k), rec?))).collect())
 }
 
-async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
+async fn env_views(store: &Arc<GuardedStore>, servers: &Servers, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
     let recs = env_records(store, tok, only).await?;
     let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
     let mut cb = codebase(store);
@@ -380,6 +391,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
             "history": history,
             "rolledBack": rec.rolled_back.iter().rev().collect::<Vec<_>>(),
             "versions": in_order(&rec, &made),
+            "servers": servers.of(&env),
         }));
     }
     Ok(json!({ "envs": out }))
