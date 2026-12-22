@@ -20,7 +20,7 @@ pub(crate) fn unnamed(d: &Decl) -> bool {
 
 impl Codebase {
     /// What the impl `name` of `ns` is for (`trait|type`), if it has no name of its own.
-    fn is_for(&self, ns: &NsMap, name: &str) -> Option<String> {
+    pub(crate) fn is_for(&self, ns: &NsMap, name: &str) -> Option<String> {
         let h = ns.get(name).filter(|h| self.kind_of(h) == Some(Kind::Impl))?;
         impl_key(&*self.term(h)?)
     }

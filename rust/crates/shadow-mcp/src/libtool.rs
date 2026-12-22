@@ -3,7 +3,7 @@
 //! prints to stdout and so cannot be used while stdout carries JSON-RPC.
 
 use crate::format::format_edit;
-use crate::{HubToken, R, Workspace};
+use crate::{HubToken, R, Workspace, warning_text};
 use serde_json::Value;
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
 use shadow_core::ast::Def;
@@ -235,7 +235,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                     publisher_text(&v.publisher, v.release.version(), v.human)
                 ),
                 format!("  {} names under {}.*, every definition re-checked here; performs {{{}}}", v.release.exports().len(), r.alias, v.footprint.join(", ")),
-                r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit),
+                r.also.iter().map(|a| format!("{a}\n")).collect::<String>() + &format_edit_short(&r.edit) + &warning_text(&r.edit.warnings, None),
             ]
             .join("\n"))
         }
@@ -328,7 +328,7 @@ pub async fn lib_tool(ws: &mut Workspace, a: LibArgs<'_>) -> R<String> {
                 Some(e) => {
                     let mut lines = vec![head(&plan)];
                     lines.extend(diff_lines(&plan.diff));
-                    lines.push(format_edit_short(e));
+                    lines.push(format_edit_short(e) + &warning_text(&e.warnings, None));
                     lines.join("\n")
                 }
                 None => format!("{arg} is already at {}", plan.to.release.version()),

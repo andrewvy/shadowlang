@@ -30,7 +30,7 @@ use shadow_store::{DirStore, ObjectStore};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -384,6 +384,8 @@ struct Running {
     dir: PathBuf,
     files_key: String,
     last_used: AtomicI64,
+    /// Where that comes among all uses of all projects: a millisecond has room for several.
+    last_use: AtomicU64,
     /// How many requests use it ([InUse]).
     users: AtomicUsize,
     svc: Shared<BoxFuture<'static, Result<Arc<ProjectService>, ShadowError>>>,
@@ -394,7 +396,9 @@ struct Running {
 
 impl Running {
     fn used(&self) {
+        static USES: AtomicU64 = AtomicU64::new(0);
         self.last_used.store(now_ms(), Ordering::SeqCst);
+        self.last_use.store(USES.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 
@@ -981,6 +985,7 @@ impl Hub {
             dir,
             files_key,
             last_used: AtomicI64::new(now_ms()),
+            last_use: AtomicU64::new(0),
             users: AtomicUsize::new(0),
             svc: svc.clone(),
             state: tokio::sync::Mutex::new(FilesState::default()),
@@ -1096,12 +1101,11 @@ impl Hub {
         let map = self.running.lock().unwrap();
         let loaded: Vec<_> = map.values().filter(|r| r.stopped.get().is_none()).collect();
         let over = loaded.len().saturating_sub(self.max_loaded);
-        let last_used = |r: &&Arc<Running>| r.last_used.load(Ordering::SeqCst);
         let mut unused: Vec<_> = loaded.into_iter().filter(|r| r.users.load(Ordering::SeqCst) == 0).collect();
-        unused.sort_by_key(last_used);
+        unused.sort_by_key(|r| r.last_use.load(Ordering::SeqCst));
         let idle_since = now_ms() - self.idle_ms();
         for (i, r) in unused.iter().enumerate() {
-            if i < over || last_used(r) < idle_since {
+            if i < over || r.last_used.load(Ordering::SeqCst) < idle_since {
                 drop(self.stop(r));
             }
         }

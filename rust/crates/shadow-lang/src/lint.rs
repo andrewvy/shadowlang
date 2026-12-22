@@ -49,6 +49,7 @@ pub const LINTS: &[(&str, &str, &str)] = &[
     ("unused_value", "suspicious", "a statement computes a value without effects and throws it away"),
     ("unreachable_pattern", "suspicious", "a match arm can never be reached"),
     ("if_same_then_else", "suspicious", "both branches of an `if` are the same"),
+    ("shadowed_impl", "suspicious", "an `impl` takes the place of a library's for the same type"),
     ("bool_comparison", "complexity", "comparing a Bool with `true` or `false`"),
     ("needless_bool", "complexity", "`if c { true } else { false }`"),
     ("let_and_return", "style", "a `let` whose name is returned right away"),
