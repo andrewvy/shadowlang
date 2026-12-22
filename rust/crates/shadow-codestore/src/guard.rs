@@ -25,7 +25,7 @@ use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
 use shadow_core::{StoredObject, check_object};
 use shadow_deploy::comments::{self, About, Verdict};
-use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
+use shadow_deploy::env::{NextView, approval_needed_for, known_record, known_request, verify_record_sig};
 use shadow_deploy::records::{
     Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, check_vouched_for, entry_changes, record_hash, record_hash_is, request_id_matches,
     request_id_of,
@@ -676,7 +676,7 @@ impl GuardedStore {
                 Some(c) => Some(serde_json::from_str::<EnvRecord>(&c.body).map_err(|_| guard(format!("the pointer for {env} is not a record")))?),
                 None => None,
             };
-            let next: EnvRecord = serde_json::from_value(value).map_err(|e| guard(format!("{key}: not an environment record: {e}")))?;
+            let next = known_record(env, value).map_err(|e| guard(e.message()))?;
             return self.check_env(env, old.as_ref(), &next, r#as).await;
         }
         // A secret sealed to an environment's key: create-only and named by its digest, so a
@@ -700,7 +700,7 @@ impl GuardedStore {
             if !create_only {
                 return Err(guard("pending requests are immutable"));
             }
-            let r: PendingRequest = serde_json::from_value(value).map_err(|_| guard(format!("{key}: request id does not match its contents")))?;
+            let r = known_request(value).map_err(|e| guard(format!("{key}: {}", e.message())))?;
             if key != format!("pending/{}/{}", r.env, r.id) || !request_id_matches(&r.id, &r.env, &r.prev, r.ns.as_deref(), &r.entries, &r.config) {
                 return Err(guard(format!("{key}: request id does not match its contents")));
             }

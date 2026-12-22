@@ -38,11 +38,11 @@ use checked::{CHECKED, read_from};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Def, ExprKind, LibDef, StoredDef, TermDef, Type};
+use shadow_core::ast::{DEF_FORM, Def, ExprKind, LibDef, StoredDef, TermDef, Type};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, nested, short_hash};
-use shadow_lang::core::{direct_deps, is_builtin_typedef, walk_expr};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, unknown_builtin, walk_expr};
 use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
@@ -182,6 +182,11 @@ pub(crate) fn err_with(code: &str, message: impl Into<String>, detail: Map<Strin
     Box::new(ShadowError::new(code, message, None, detail, parts))
 }
 
+/// See [`ShadowError::newer`].
+pub(crate) fn newer(what: impl std::fmt::Display) -> Box<ShadowError> {
+    Box::new(ShadowError::newer(what))
+}
+
 pub(crate) fn store_err(e: shadow_store::StoreError) -> Box<ShadowError> {
     let code = match &e {
         shadow_store::StoreError::Auth(_) => "auth",
@@ -235,6 +240,21 @@ enum Checked {
     Bad,
     /// Nests too deep to read, and why.
     Deep(String),
+    /// Made by a newer version of Shadowlang, and what it has that this one doesn't know
+    /// ([`ShadowError::newer`]).
+    Newer(String),
+}
+
+/// The definition, or why it can't be used.
+fn usable(key: &str, checked: Checked) -> CbResult<Arc<StoredDef>> {
+    let h = short_hash(key);
+    Err(match checked {
+        Checked::Ok(o) => return Ok(o),
+        Checked::Missing => err("missing", format!("definition {h} is not in the store")),
+        Checked::Bad => err("integrity", format!("definition {h} in the store does not hash to its key; refusing to load it")),
+        Checked::Deep(why) => err("integrity", format!("definition {h} in the store can't be read: {why}")),
+        Checked::Newer(what) => newer(format!("definition {h} {what}")),
+    })
 }
 
 fn check_one(key: &str, body: Option<&str>) -> Checked {
@@ -243,14 +263,38 @@ fn check_one(key: &str, body: Option<&str>) -> Checked {
     if let Some(o) = CHECKED.lock().unwrap().get(key, from) {
         return Checked::Ok(o);
     }
-    match read_def(key, body) {
-        Some(o) => {
-            let o = Arc::new(o);
-            CHECKED.lock().unwrap().put(key, from, &o);
-            Checked::Ok(o)
+    if let Some(o) = read_def(key, body) {
+        if let Some(why) = made_later(&o) {
+            return Checked::Newer(why);
         }
-        None => nested::too_deep(body).map_or(Checked::Bad, Checked::Deep),
+        let o = Arc::new(o);
+        CHECKED.lock().unwrap().put(key, from, &o);
+        return Checked::Ok(o);
     }
+    if let Some(why) = nested::too_deep(body) {
+        return Checked::Deep(why);
+    }
+    if shadow_core::hash::split_hash(key).is_none() {
+        return Checked::Newer("has a kind of hash that".into());
+    }
+    let form = nested::read(body, |v: Value| v["v"].as_u64()).ok().flatten();
+    // Or it is what its key names, but this version left a part out as it read it.
+    if form > Some(DEF_FORM.into()) || shadow_core::verify::check_object(&format!("defs/{key}"), body).is_ok() {
+        return Checked::Newer("is stored in a form that".into());
+    }
+    Checked::Bad
+}
+
+/// What a definition has that only a newer version of Shadowlang knows.
+fn made_later(o: &StoredDef) -> Option<String> {
+    let (v, defs) = match o {
+        StoredDef::Members { v, members } => (v, members.as_slice()),
+        StoredDef::One { v, def } => (v, std::slice::from_ref(def)),
+    };
+    if *v > DEF_FORM {
+        return Some("is stored in a form that".into());
+    }
+    defs.iter().find_map(unknown_builtin).map(|name| format!("uses `{name}`, which"))
 }
 
 /// The definition that `body` holds, if it is the one `key` names.
@@ -260,13 +304,16 @@ fn read_def(key: &str, body: &str) -> Option<StoredDef> {
 
 /// The namespace that `body` holds, if it is the one with this hash.
 fn read_ns(h: &str, body: &str) -> CbResult<NsMap> {
+    if shadow_core::hash::split_hash(h).is_none() {
+        return Err(newer(format!("namespace {} has a kind of hash that", short_hash(h))));
+    }
     let bad = || err("integrity", format!("namespace {} in the store does not hash to its key; refusing to load it", short_hash(h)));
     let s: StoredNs = serde_json::from_str(body).map_err(|_| bad())?;
     if !shadow_core::hash::hashes_to(h, &s.hashed()) {
         return Err(bad());
     }
     if let Some(part) = s.newer.keys().next() {
-        return Err(err("integrity", format!("namespace {} keeps `{part}`, which this version of Shadowlang does not know; use a newer one", short_hash(h))));
+        return Err(newer(format!("namespace {} keeps `{part}`, which", short_hash(h))));
     }
     Ok(NsMap { names: s.names, friends: s.friends, written: s.written, alias: None })
 }
@@ -434,9 +481,10 @@ impl Codebase {
         self.defs.contains_key(h)
     }
 
-    /// Keep a stored definition if it hashes to `key`. Returns false (and keeps nothing) if not.
+    /// Keep a stored definition if it hashes to `key`, and this version has all it uses. Returns
+    /// false (and keeps nothing) if not.
     fn accept(&mut self, key: &str, o: StoredDef) -> bool {
-        if !hashes_to_key(key, &o) {
+        if !hashes_to_key(key, &o) || made_later(&o).is_some() {
             return false;
         }
         self.keep(key, Arc::new(o));
@@ -471,24 +519,16 @@ impl Codebase {
         for (k, r) in keys.into_iter().zip(self.store.get_bodies(&store_keys).await) {
             bodies.push((k, r.map_err(store_err)?));
         }
-        for (k, checked) in check_all(bodies) {
-            match checked {
-                Checked::Ok(o) => self.keep(&k, o),
-                Checked::Missing => return Err(err("missing", format!("definition {} is not in the store", short_hash(&k)))),
-                Checked::Bad => {
-                    // A local cached copy that fails its check is dropped and read again from the store.
-                    let key = format!("defs/{k}");
-                    if self.store.evict(&key)
-                        && let Some(body) = self.store.get_body(&key).await.map_err(store_err)?
-                        && let Some(o) = read_def(&k, &body)
-                    {
-                        self.keep(&k, Arc::new(o));
-                        continue;
-                    }
-                    return Err(err("integrity", format!("definition {} in the store does not hash to its key; refusing to load it", short_hash(&k))));
-                }
-                Checked::Deep(why) => return Err(err("integrity", format!("definition {} in the store can't be read: {why}", short_hash(&k)))),
+        for (k, mut checked) in check_all(bodies) {
+            // A local cached copy that fails its check is dropped and read again from the store.
+            let key = format!("defs/{k}");
+            if matches!(checked, Checked::Bad) && self.store.evict(&key) {
+                checked = match check_one(&k, self.store.get_body(&key).await.map_err(store_err)?.as_deref()) {
+                    Checked::Missing => Checked::Bad,
+                    c => c,
+                };
             }
+            self.keep(&k, usable(&k, checked)?);
         }
         Ok(())
     }
@@ -666,8 +706,10 @@ impl Codebase {
         match o {
             None => Ok(None),
             Some(o) => {
-                let ptr: BranchPtr = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("branch '{name}' is unreadable: {e}")))?;
-                Ok(Some((ptr, o.etag)))
+                let unreadable = |e: serde_json::Error| err("integrity", format!("branch '{name}' is unreadable: {e}"));
+                let v: Value = serde_json::from_str(&o.body).map_err(unreadable)?;
+                ShadowError::check_form(&v, 1, format!("branch '{name}'"))?;
+                Ok(Some((serde_json::from_value(v).map_err(unreadable)?, o.etag)))
             }
         }
     }
@@ -841,6 +883,7 @@ impl Codebase {
         if !shadow_core::hash::hashes_to(h, &v) {
             return Err(err("integrity", format!("patch {} in the store does not hash to its key; refusing to read it", short_hash(h))));
         }
+        ShadowError::check_form(&v, 1, format!("patch {}", short_hash(h)))?;
         serde_json::from_value(v).map_err(|e| err("integrity", format!("patch {} is unreadable: {e}", short_hash(h))))
     }
 

@@ -47,6 +47,7 @@ fn passkeys_in(publisher: &Value) -> std::result::Result<Vec<WebAuthnCredential>
 /// Ok(true) if a person was there to sign it.
 pub fn check_release_signature(signed: &Value) -> std::result::Result<bool, String> {
     let r = &signed["release"];
+    ShadowError::check_form(r, 1, "the release").map_err(|e| e.text)?;
     if r["v"] != json!(1) || !r["name"].is_string() || !r["version"].is_string() {
         return Err("not a release record".into());
     }

@@ -3,6 +3,8 @@
 //! Signatures (releases, trust entries, environment records) are checked by the
 //! deploy crate; this module checks only what the key promises about the body.
 
+use crate::ast::DEF_FORM;
+use crate::error::ShadowError;
 use crate::hash::{HashVersion, canonical, checkable_version, short_hash, try_hash_with, utf16_cmp, version_for};
 use crate::nested;
 use crate::strip::def_key_with;
@@ -123,7 +125,11 @@ fn check_json(key: &str, kind: Kind, value: &Value) -> Result<(), String> {
             if !ok_shape {
                 return Err(format!("{key}: not a stored definition"));
             }
-            addressed(def_key_with(v, value).map_err(|e| format!("{key}: {e}")))
+            let form = value.get("v").and_then(Value::as_u64);
+            addressed(def_key_with(v, value).map_err(|e| format!("{key}: {e}"))).map_err(|e| match form {
+                Some(v) if v > DEF_FORM.into() => format!("{key}: {}", ShadowError::newer("a definition in a form that").text),
+                _ => e,
+            })
         }
         Kind::Bundle => {
             let roots = value.get("roots").and_then(Value::as_array);

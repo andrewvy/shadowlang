@@ -287,6 +287,27 @@ fn mail(t: Text): Mail { Mail { at: t } }
 impl Encode<Mail> { fn encode(m: Mail): Text { "a mail" } }
 fn go(m: Mail): Unit / {Log} { Log.info(Json.encode(m)) }
 
+=== own Respond without it, that answers with JSON
+type Card = { name: Text, pin: Text @Secret }
+type Box<a> = { item: a }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl<a: Encode> Respond<Box<a>> { fn respond(b: Box<a>): Response { Response.json(200, b.item) } }
+fn show(r: Request): Box<Card> { Box { item: Card { name: "a", pin: "1" } } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== type that is only named
+type Id<a> = { id: Int }
+fn show(r: Request): Id<User> { Id { id: 1 } }
+fn go(i: Id<User>): Unit / {Log} { Log.info(Json.encode(i)) }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== type inside itself for larger arguments
+type Card = { name: Text, pin: Text @Secret }
+type Nest<a> = { item: a, more: Option<Nest<List<a>>> }
+impl<a: Encode> Encode<Nest<a>> { fn encode(n: Nest<a>): Json { Json.from(n.item) } }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+fn go(c: Card): Unit / {Log} { Log.info(Json.encode(Nest { item: c, more: None })) }
+
 === own Encode without it, through generic ones
 type Card = { name: Text, pin: Text @Secret }
 type Box<a> = { item: a, n: Int }
@@ -352,3 +373,39 @@ type NoteV1 = { by: Text, pin: Text @Secret }
 type Note = { by: Text @Personal, pin: Text @Secret, n: Int }
 fn noteFromV1(n: NoteV1): Note { Note { by: n.by, pin: n.pin, n: 0 } }
 table notes: Table<Text, Note> { from NoteV1 up noteFromV1 }
+
+=== opaque in the cell of a query, with its label
+opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
+impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
+impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
+impl Column<Token> {}
+type Session = { by: Text, token: Token }
+table sessions: Table<Text, Session>
+fn cell(f: Field<Session, Token>, t: Token): Json @Secret { Field.cell(f, t) }
+fn go(f: Field<Session, Token>, t: Token): List<Text> / {Db<sessions>} {
+  List.map(Table.query(sessions, cell(f, t)), fn(r) => r.value.by)
+}
+
+=== name of a recipe made from what is shown
+fn draw(name: Text): Text / {Derive} { name }
+fn go(u: User): Text { Derived.key(Derived.of(draw, u.name)) }
+
+=== rows that a query looks for by a labelled value
+type Session = { by: Text, token: Text @Secret }
+type Query<k, r, e> = { table: Table<k, r, {e}>, plan: Json }
+table sessions: Table<Text, Session>
+fn all<k, r, e>(q: Query<k, r, {e}>): List<r> / {e} { List.map(Table.query(q.table, q.plan), fn(row) => row.value) }
+fn go(u: User): List<Text> / {Db<sessions>} { List.map(all(Query { table: sessions, plan: Json.from(u.pin) }), .by) }
+
+=== own Encode without it, called by its name
+impl Encode<User> { fn encode(u: User): Json { Json.from(u.name) } }
+fn go(u: User): Json { Encode.User().encode(u) }
+
+=== only what a function asks an impl for is turned into JSON
+type Page<k, r> = { rows: List<r>, last: Json }
+fn page<k: Encode, r>(rows: List<TableRow<k, r>>, first: k): Page<k, r> {
+  let last = List.get(List.reverse(rows), 0);
+  Page { rows: List.map(rows, .value), last: Json.from(Option.withDefault(Option.map(last, .key), first)) }
+}
+fn go(rows: List<TableRow<Text, User>>): Json { page(rows, "").last }
+fn names(rows: List<TableRow<Text, User>>): List<Text> { List.map(page(rows, "").rows, .name) }

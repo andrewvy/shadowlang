@@ -657,6 +657,14 @@
    }
   ],
   [
+   "S0612",
+   {
+    "title": "made with a newer Shadowlang",
+    "text": "A newer version of Shadowlang made this code, rule, configuration or database, and it uses something that this version doesn't have. Rather than leave that part out or guess at it, this version stops. Nothing is damaged.\n\nA newer version reads everything that an older one made, so the way on is to update. Update the servers before the computers that promote to them: a server that is too old for a version keeps serving the one it has.",
+    "next": "update `shadow` (or the server, or the Hub) to the version that made it, or a newer one"
+   }
+  ],
+  [
    "S0701",
    {
     "title": "reached a hole",

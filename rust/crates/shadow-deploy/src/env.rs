@@ -15,7 +15,7 @@ use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
 use crate::review::{data_lines, lowered_line};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
-use crate::util::{count, iso, iso_now, now_ms, people};
+use crate::util::{count, iso, iso_now, now_ms, people, unknown_field};
 use crate::{Result, err, store_err};
 use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
@@ -735,7 +735,8 @@ impl Environments {
     }
 
     pub async fn get(&mut self, env: &str) -> Result<Option<(EnvRecord, String)>> {
-        let Some((rec, etag)) = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{env}")).await? else { return Ok(None) };
+        let Some((stored, etag)) = get_json::<Value>(&self.cb, &format!("refs/env/{env}")).await? else { return Ok(None) };
+        let rec = known_record(env, stored)?;
         let trust = self.trust().await?;
         if let Some(hub) = self.hub(trust.as_deref()).await?
             && let Err(why) = verify_hub(&rec.to_value(), &hub)
@@ -880,7 +881,8 @@ impl Environments {
         self.write(rec, None).await
     }
 
-    /// Change routes, grants or policy. Route changes are staged until the next promote.
+    /// Change routes, grants or policy. Route changes are staged until the next promote. One that
+    /// changes nothing writes nothing, as a new record ends the approvals given until then.
     pub async fn configure(
         &mut self,
         env: &str,
@@ -921,6 +923,9 @@ impl Environments {
             check_grant(g)?;
         }
         Self::sandbox_check(env, &config.grants)?;
+        if same_config(&config, &cur.config) {
+            return Ok(cur);
+        }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
         next.config = config.clone();
@@ -949,6 +954,9 @@ impl Environments {
             } else {
                 config.extra.insert(k, v);
             }
+        }
+        if same_config(&config, &cur.config) {
+            return Ok(cur);
         }
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
@@ -2432,7 +2440,8 @@ impl Environments {
     // ---------- pending requests and approvals ----------
 
     pub async fn pending(&self, env: &str, id: &str) -> Result<Option<PendingRequest>> {
-        Ok(get_json::<PendingRequest>(&self.cb, &format!("pending/{env}/{id}")).await?.map(|x| x.0))
+        let stored = get_json::<Value>(&self.cb, &format!("pending/{env}/{id}")).await?;
+        stored.map(|(r, _)| known_request(r)).transpose()
     }
 
     /// The requests that wait: not the ones someone rejected.
@@ -2444,7 +2453,12 @@ impl Environments {
         };
         let mut out = vec![];
         for k in self.store().list(&prefix).await.map_err(store_err)? {
-            let Ok(Some((r, _))) = get_json::<PendingRequest>(&self.cb, &k).await else { continue };
+            let Ok(Some((stored, _))) = get_json::<Value>(&self.cb, &k).await else { continue };
+            let r = match known_request(stored) {
+                Ok(r) => r,
+                Err(e) if e.code == "newer" => return Err(e),
+                Err(_) => continue,
+            };
             let cur = get_json::<EnvRecord>(&self.cb, &format!("refs/env/{}", r.env)).await?;
             let rejected = said.get(&format!("{}/{}", r.env, r.id)).is_some_and(|s| s.rejected.is_some());
             // requests for an older state can never be used
@@ -2962,12 +2976,25 @@ fn record_of(v: &Value) -> Result<EnvRecord> {
 /// The builtins of routers (HTTP library phase 2): an older Hub does not know them.
 const ROUTER_BUILTINS: &[&str] = &["Router", "Route", "Handler"];
 
-/// A Hub built before a builtin existed reads a definition that uses it as a reference to a
-/// missing definition, and refuses the promote with "definition Router is not in the store".
+/// A Hub that is too old for what a call sent. It says so itself (S0612), unless it was built before
+/// 1.0: that one reads a builtin it does not have as a reference to a missing definition, and
+/// refuses the promote with "definition Router is not in the store".
 /// A real missing definition shows as a hash (`#0a1b2c3d4e`); a builtin's name is the sign of
 /// an older Hub, so the error says that, and what to do.
 fn older_hub(e: crate::Error, env: &str, op: &str) -> crate::Error {
     let message = e.message();
+    if e.code == "newer" {
+        return Box::new(ShadowError::new(
+            "hub",
+            format!("the Hub is older than this shadow ({}): {message}", env!("CARGO_PKG_VERSION")),
+            None,
+            Map::new(),
+            DiagParts {
+                help: Some(vec![Help::msg("upgrade the Hub to a build of this version (or newer); nothing was changed by this call")]),
+                ..Default::default()
+            },
+        ));
+    }
     let Some(name) = message.strip_prefix("definition ").and_then(|m| m.strip_suffix(" is not in the store")) else { return e };
     let known = shadow_lang::core::is_builtin_typedef(name) || shadow_lang::core::is_builtin_type(name) || shadow_lang::core::builtin(name).is_some();
     if e.code != "missing" || name.starts_with('#') || !known {
@@ -3001,6 +3028,11 @@ fn promoted_of(v: &Value) -> Result<Promoted> {
         .map_err(|e| err("hub", format!("the hub answered with unreadable evidence: {e}")))?;
     let evidence_hash = v.get("evidenceHash").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(Promoted { record, evidence, evidence_hash })
+}
+
+/// Whether two configurations are the same. The order of grants says nothing.
+fn same_config(a: &EnvConfig, b: &EnvConfig) -> bool {
+    sorted(&a.grants) == sorted(&b.grants) && a.routes == b.routes && a.policy == b.policy && a.extra == b.extra
 }
 
 /// What it does to give an environment another configuration.
@@ -3056,6 +3088,36 @@ fn rehash_evidence(rec: &EnvRecord, to: String, entries: Entries) -> Evidence {
 
 /// The config keys beyond routes, grants and policy that `set_config` takes, and their shapes.
 pub const CONFIG_EXTRA_KEYS: [&str; 3] = ["secrets", "secretsKey", "settings"];
+
+/// An environment's record as it is stored, when this version knows all that it asks for (S0612).
+/// A server that left a part out would serve something else than was promoted.
+pub fn known_record(env: &str, stored: Value) -> Result<EnvRecord> {
+    let newer = |what: String| Box::new(ShadowError::newer(what));
+    ShadowError::check_form(&stored, 2, format!("the record of environment {env}"))?;
+    let rec: EnvRecord = serde_json::from_value(stored).map_err(|e| match unknown_field(&e) {
+        Some(k) => newer(format!("environment {env} sets `{k}` for a route, which")),
+        None => err("integrity", format!("the record of environment {env} is not readable: {e}")),
+    })?;
+    known_config(env, &rec.config)?;
+    Ok(rec)
+}
+
+/// Refuse a configuration that sets something this version doesn't know.
+fn known_config(env: &str, c: &EnvConfig) -> Result<()> {
+    match c.extra.keys().find(|k| !CONFIG_EXTRA_KEYS.contains(&k.as_str())) {
+        Some(k) => Err(Box::new(ShadowError::newer(format!("environment {env} sets `{k}`, which")))),
+        None => Ok(()),
+    }
+}
+
+/// A request as it is stored, when this version knows all that it asks for: what it can't show,
+/// nobody should approve.
+pub fn known_request(stored: Value) -> Result<PendingRequest> {
+    ShadowError::check_form(&stored, 1, "the request")?;
+    let r: PendingRequest = serde_json::from_value(stored).map_err(|e| err("integrity", format!("the request is not readable: {e}")))?;
+    known_config(&r.env, &r.config)?;
+    Ok(r)
+}
 
 fn check_config_extra(set: &Map<String, Value>) -> Result<()> {
     for (k, v) in set {

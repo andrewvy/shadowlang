@@ -13,6 +13,7 @@ use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
 use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
 use shadow_core::ast::Type;
+pub use shadow_lang::core::{ROUTER_RESPOND as RESPOND, ROUTER_SERVE as SERVE};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,11 +21,6 @@ use std::time::{Duration, Instant};
 pub const FALLBACK: &str = "FALLBACK";
 /// The key of an environment's router function in its configured routes.
 pub const ROUTER: &str = "ROUTER";
-/// The builtin a chained route's definition calls.
-pub const SERVE: &str = "Router.serve";
-/// The builtin a route's definition calls to answer its handler's value through the program's
-/// `impl Respond` (when nothing is in front of the handler; `Router.serve` does it otherwise).
-pub const RESPOND: &str = "Router.respond";
 const NEXT: &str = "Router.next";
 
 fn obj(tag: &str, pairs: Vec<(&str, Value)>) -> Value {
@@ -871,6 +867,7 @@ const CORS_METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"
 /// its CORS policy. Promote writes them into the environment record (`routeSettings`), signed
 /// with the routes they belong to.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<u64>,
@@ -911,7 +908,7 @@ fn bytes_text(b: u64) -> String {
 
 /// A `Cors { origins, methods, headers, credentials, maxAge }` policy, checked.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CorsPolicy {
     pub origins: Vec<String>,
     pub methods: Vec<String>,

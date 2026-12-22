@@ -655,6 +655,36 @@ type Box<a> = { item: a, pin: Text @Secret }
 impl Encode<Box<Int>> { fn encode(b: Box<Int>): Json { Json.from(b.item) } }
 fn go(b: Box<Text>): Unit / {Log} { Log.info(Json.encode(b)) }
 
+=== own Encode for one use of a generic type: S0340 | secret data reaches `Log.info`
+type Card = { name: Text, pin: Text @Secret }
+type Pair<a, b> = { left: a, right: b }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl Encode<Pair<Card, Int>> { fn encode(p: Pair<Card, Int>): Json { Json.from(p.left.pin) } }
+fn go(p: Pair<Card, Int>): Unit / {Log} { Log.info(Json.encode([p])) }
+
+=== own Encode for some uses of a generic type: S0340 | secret data reaches `Log.info`
+type Card = { name: Text, pin: Text @Secret }
+type Pair<a, b> = { left: a, right: b }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl<a: Hash> Encode<Pair<List<a>, Int>> { fn encode(p: Pair<List<a>, Int>): Json { Json.from(Hash.hash(p.left)) } }
+fn go(c: Card): Unit / {Log} { Log.info(Json.encode(Pair { left: [c], right: 1 })) }
+
+=== own Respond that answers with JSON: S0346 | `show` answers requests with secret data | holds `Card.pin`, which is secret
+type Card = { name: Text, pin: Text @Secret }
+type Box<a> = { item: a }
+impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, c.name) } }
+impl<a: Encode> Respond<Box<a>> { fn respond(b: Box<a>): Response { Response.json(200, b.item) } }
+fn show(r: Request): Box<Card> { Box { item: Card { name: "a", pin: "1" } } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Encode that asks for another trait: S0340 | secret data reaches `Log.info`
+type Card = { name: Text, pin: Text @Secret }
+type Box<a> = { item: a }
+type Desk<a> = { box: Box<a> }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl<a: Hash> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(Hash.hash(b.item)) } }
+fn go(c: Card): Unit / {Log} { Log.info(Json.encode(Desk { box: Box { item: c } })) }
+
 === own Encodes that use each other: S0346 | the impl for `Outer` gives out secret data
 type Low = { n: Int, pin: Text @Secret }
 type Mid = { low: Option<Low>, pin: Text @Secret }
@@ -762,3 +792,51 @@ type Note = { by: Text @Personal }
 fn noteFromV1(n: NoteV1): Note { Note { by: n.by } }
 fn noteToV1(n: Note): NoteV1 @Personal { NoteV1 { by: n.by } }
 table notes: Table<Text, Note> { from NoteV1 up noteFromV1 down noteToV1 }
+
+=== opaque in the cell of a query: S0341 | `cell` returns secret data
+opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
+impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
+impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
+impl Column<Token> {}
+type Session = { token: Token }
+fn cell(f: Field<Session, Token>, t: Token): Json { Field.cell(f, t) }
+
+=== opaque in the cell of a query by one: S0340 | secret data
+opaque type Token = { raw: Text @Secret } for Eq.Token, Order.Token, Column.Token
+impl Eq<Token> { fn eq(a: Token, b: Token): Bool { a.raw == b.raw } }
+impl Order<Token> { fn compare(a: Token, b: Token): Ordering { Order.compare(a.raw, b.raw) } }
+impl Column<Token> {}
+type Session = { token: Token }
+fn cell<r, a: Column>(f: Field<r, a>, x: a): Json { Field.cell(f, x) }
+fn go(f: Field<Session, Token>, t: Token): Unit / {Log} { Log.info(Json.encode(cell(f, t))) }
+
+=== name of a recipe made from a secret: S0341 | `go` returns secret data
+fn draw(u: User): Text / {Derive} { u.name }
+fn go(u: User): Text { Derived.key(Derived.of(draw, u)) }
+
+=== rows that a query looks for by a labelled value, with a label of their own: S0341 | `go` returns secret data
+type Session = { by: Text, token: Text @Secret }
+type Query<k, r, e> = { table: Table<k, r, {e}>, plan: Json }
+table sessions: Table<Text, Session>
+fn all<k, r, e>(q: Query<k, r, {e}>): List<r> / {e} { List.map(Table.query(q.table, q.plan), fn(row) => row.value) }
+fn go(name: Text): List<Text> / {Db<sessions>} { List.map(all(Query { table: sessions, plan: Json.from(name) }), .token) }
+
+=== own Encode called by its name: S0341 | `go` returns secret data
+impl Encode<User> { fn encode(u: User): Json { Json.from(u.pin) } }
+fn go(u: User): Json { Encode.User().encode(u) }
+
+=== own Encode passed on by its name: S0341 | `go` returns secret data
+impl Encode<User> { fn encode(u: User): Json { Json.from(u.pin) } }
+fn by<a>(e: Encode<a>, x: a): Json { e.encode(x) }
+fn go(u: User): Json { by(Encode.User(), u) }
+
+=== own Encode for any type called by its name: S0341 | `go` returns secret data
+type Box<a> = { it: a }
+impl<a: Encode> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(b.it) } }
+fn json<a: Encode>(x: a): Json { Encode.Box().encode(Box { it: x }) }
+fn go(u: User): Json { json(u) }
+
+=== recipe made from a value of any type: S0341 | `go` returns secret data
+fn draw(u: User): Text / {Derive} { u.name }
+fn name<a>(f: fn(a) -> Text / {Derive}, x: a): Text { Derived.key(Derived.of(f, x)) }
+fn go(u: User): Text { name(draw, u) }

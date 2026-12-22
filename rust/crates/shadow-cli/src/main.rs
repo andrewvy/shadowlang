@@ -4,6 +4,7 @@ mod admin;
 mod approve;
 mod background;
 mod call;
+mod flags;
 mod format;
 mod hubaccount;
 mod hubcli;
@@ -245,21 +246,30 @@ fn help_for(cmd: &str) -> Option<String> {
 struct Args {
     pos: Vec<String>,
     flags: HashMap<String, Vec<String>>,
+    /// Flags that take a value and have none.
+    bare: Vec<String>,
+    /// `--allow`, `--warn` and `--deny`, in their order.
     lint_flags: Vec<(Level, String)>,
 }
 
 impl Args {
     fn flag(&self, k: &str) -> Option<&str> {
-        self.flags.get(k).and_then(|v| v.last()).map(String::as_str)
+        self.all(k).last().map(String::as_str)
     }
     fn on(&self, k: &str) -> bool {
         self.flag(k) == Some("true")
     }
     fn has(&self, k: &str) -> bool {
-        self.flags.contains_key(k)
+        !self.all(k).is_empty()
     }
     fn all(&self, k: &str) -> &[String] {
+        debug_assert!(self.pos.first().is_none_or(|c| flags::takes(c, k)), "flags.rs doesn't say that `shadow {}` takes --{k}", self.pos[0]);
         self.flags.get(k).map(Vec::as_slice).unwrap_or(&[])
+    }
+    /// What `--allow a,b` names, where that isn't a lint.
+    fn allowed(&self) -> Vec<String> {
+        let named = self.lint_flags.iter().filter(|f| f.0 == Level::Allow).flat_map(|f| f.1.split(','));
+        named.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect()
     }
 }
 
@@ -302,8 +312,6 @@ const SWITCHES: &[&str] = &[
     "secure-cookies",
     "data-lease",
     "no-router",
-    "replace",
-    "no-check",
     "no-agents",
     "dry-run",
     "own-buckets-allow-http",
@@ -315,6 +323,10 @@ const SWITCHES: &[&str] = &[
     "always",
     "not-initiator",
     "off",
+    "require-human",
+    "withdraw",
+    "print-setup-link",
+    "admin-token-file",
 ];
 
 fn lint_flag(a: &str) -> Option<Level> {
@@ -327,7 +339,7 @@ fn lint_flag(a: &str) -> Option<Level> {
 }
 
 fn parse_args(argv: &[String]) -> Args {
-    let mut out = Args { pos: vec![], flags: HashMap::new(), lint_flags: vec![] };
+    let mut out = Args { pos: vec![], flags: HashMap::new(), bare: vec![], lint_flags: vec![] };
     let mut i = 0;
     while i < argv.len() {
         let a = match argv[i].as_str() {
@@ -336,25 +348,38 @@ fn parse_args(argv: &[String]) -> Args {
             "-V" => "--version",
             a => a,
         };
-        if let Some(lv) = lint_flag(a)
-            && i + 1 < argv.len()
-        {
-            out.lint_flags.push((lv, argv[i + 1].clone()));
-            i += 2;
+        let (name, inline) = a.split_once('=').map_or((a, None), |(k, v)| (k, Some(v)));
+        if let Some(level) = lint_flag(name) {
+            let next = argv.get(i + 1).map(String::as_str).filter(|v| inline.is_none() && !v.starts_with("--"));
+            match inline.or(next) {
+                Some(v) => out.lint_flags.push((level, v.to_string())),
+                None => out.bare.push(level.as_str().into()),
+            }
+            i += if next.is_some() { 2 } else { 1 };
             continue;
         }
+        if a == "--" {
+            // What follows are arguments, also those that begin with dashes.
+            out.pos.extend(argv[i + 1..].iter().cloned());
+            break;
+        }
         if let Some(rest) = a.strip_prefix("--") {
-            // JavaScript's split("=", 2): the key, and the text up to the next "=".
-            let mut parts = rest.split('=');
-            let k = parts.next().unwrap_or("").to_string();
-            let inline = parts.next().map(str::to_string);
+            let (k, inline) = match rest.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (rest.to_string(), None),
+            };
             let v = match inline {
                 Some(v) => v,
                 None if !SWITCHES.contains(&k.as_str()) && i + 1 < argv.len() && !argv[i + 1].starts_with("--") => {
                     i += 1;
                     argv[i].clone()
                 }
-                None => "true".into(),
+                None => {
+                    if !SWITCHES.contains(&k.as_str()) && k != "version" {
+                        out.bare.push(k.clone());
+                    }
+                    "true".into()
+                }
             };
             out.flags.entry(k).or_default().push(v);
         } else {
@@ -631,6 +656,7 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         println!("{}", asked.and_then(help_for).unwrap_or_else(|| HELP.to_string()));
         return Ok(0);
     }
+    flags::check(&a)?;
     if cmd == "explain" {
         let Some(code) = a.pos.get(1) else {
             println!("Error codes (shadow explain <code> for the long form):\n\n{}", explain_index());
@@ -779,8 +805,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     }
     // check, promote, rollback and forward see the environment's rows (and queued jobs) where its server
     // keeps them (--data / SHADOW_DATA, as `shadow serve` takes it), so the table checks count them.
-    let data = a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
-    let mut ws = match data.filter(|_| matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward")) {
+    let sees_rows = matches!(cmd.as_str(), "check" | "promote" | "rollback" | "forward") || (cmd == "edit" && a.has("promote"));
+    let data = || a.flag("data").map(str::to_string).or_else(|| std::env::var("SHADOW_DATA").ok()).filter(|d| !d.is_empty());
+    let mut ws = match sees_rows.then(data).flatten() {
         Some(d) => {
             let data_store = shadow_deploy::timing::data_store(open_data_store(&d)?);
             // Code in this workspace's own folder is read from there first (the kept copy is often a bucket).
@@ -936,8 +963,9 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
     let branch = a.flag("on").unwrap_or("main").to_string();
     let pos = &a.pos;
     let p = |i: usize| pos.get(i).map(String::as_str).unwrap_or("");
-    // `shadow lib` reads --allow as effects a library may perform, not as lints.
-    let lints = if cmd == "lib" { merge_lint_config(ws.config.get("lints"), &[])? } else { merge_lint_config(ws.config.get("lints"), &a.lint_flags)? };
+    // `shadow lib --allow` names effects and `shadow trust --allow` algorithms, not lints.
+    let levels: &[_] = if matches!(cmd, "lib" | "trust") { &[] } else { &a.lint_flags };
+    let lints = merge_lint_config(ws.config.get("lints"), levels)?;
     let color = stderr_color();
     match cmd {
         "edit" => {
@@ -1001,7 +1029,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                 let env = a.flag("promote").filter(|e| *e != "true").unwrap_or(DEV_ENV);
                 let mut flags = a.flags.clone();
                 flags.remove("promote");
-                let promote = Args { pos: vec!["promote".into(), env.into()], flags, lint_flags: a.lint_flags.clone() };
+                let promote = Args { pos: vec!["promote".into(), env.into()], flags, bare: vec![], lint_flags: a.lint_flags.clone() };
                 return Box::pin(command(ws, "promote", &promote, json)).await;
             }
             Ok(0)
@@ -1974,7 +2002,8 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     staged.join(", ")
                 )
             };
-            out(json, &format!("updated {name}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
+            let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
+            out(json, &format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
         }
         "show" => {
             let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
@@ -2784,6 +2813,7 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     // Behind a proxy on this machine that browsers reach over HTTPS (the Hub in front of its
     // site program): cookies stay Secure though this server sees plain HTTP from loopback.
     opts.always_secure_cookies = a.on("secure-cookies");
+    opts.explain = env == DEV_ENV;
     if a.on("no-background") {
         opts.background_ms = 0;
     }
@@ -3275,11 +3305,9 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             for v in a.all("distrust") {
                 pol.distrusted.extend(list(v));
             }
-            for v in a.all("allow") {
-                let back = list(v);
-                pol.retired.retain(|x| !back.contains(x));
-                pol.distrusted.retain(|x| !back.contains(x));
-            }
+            let back = a.allowed();
+            pol.retired.retain(|x| !back.contains(x));
+            pol.distrusted.retain(|x| !back.contains(x));
             pol.retired.dedup();
             pol.distrusted.dedup();
             match a.flag("require-post-quantum") {

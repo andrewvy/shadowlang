@@ -199,6 +199,11 @@ async fn relaxed_changes_written_by_rust_read_back() {
     assert_eq!(r.ns, dev.ns);
     let c2 = envs.configure("dev", None, Some(vec!["Db".into(), "Log".into()]), None, "agent:rust", None).await.unwrap();
     assert_eq!(c2.config.grants, vec!["Db", "Log"]);
+    // The same again, in another order, is no change: it writes nothing, so approvals stay good.
+    let same = envs.configure("dev", None, Some(vec!["Log".into(), "Db".into()]), None, "agent:b", None).await.unwrap();
+    assert_eq!(record_hash(&same), record_hash(&c2));
+    let same = envs.set_config("dev", serde_json::Map::from_iter([("settings".to_string(), serde_json::Value::Null)]), "agent:b", None).await.unwrap();
+    assert_eq!(record_hash(&same), record_hash(&c2));
     // A fresh reader (no memory of what it saw) trusts every record Rust wrote.
     let (_again, _s, _d) = world(w).await;
     let mut fresh = Environments::new(Codebase::new(envs.cb.store.clone()), Keyring::new(_d.path(), envs.cb.store.clone()).unwrap(), EnvOptions::default());

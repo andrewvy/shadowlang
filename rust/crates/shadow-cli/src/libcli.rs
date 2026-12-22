@@ -222,11 +222,7 @@ fn format_edit_short(r: &EditResult) -> String {
 }
 
 fn allow_of(a: &Args) -> Option<Vec<String>> {
-    let v: Vec<&String> = a.lint_flags.iter().filter(|(l, _)| *l == Level::Allow).map(|(_, v)| v).collect();
-    if v.is_empty() {
-        return None;
-    }
-    Some(v.iter().flat_map(|s| s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_string)).collect())
+    a.lint_flags.iter().any(|f| f.0 == Level::Allow).then(|| a.allowed())
 }
 
 fn kind_of(d: &Def) -> String {

@@ -170,6 +170,23 @@ impl ShadowError {
         ShadowError::new(code, message, None, Map::new(), DiagParts::default())
     }
 
+    /// What a newer version of Shadowlang made, and this one can't read in full (S0612). `what`
+    /// goes on with "this version": "definition #1a2b3c uses `Later.call`, which".
+    pub fn newer(what: impl fmt::Display) -> ShadowError {
+        let text = format!("{what} this version of Shadowlang ({}) doesn't know", env!("CARGO_PKG_VERSION"));
+        let help = vec![Help::msg("a newer version made it: update `shadow`")];
+        ShadowError::new("newer", text, None, Map::new(), DiagParts { help: Some(help), ..Default::default() })
+    }
+
+    /// Refuse a record in a newer form than `newest`, by the `v` it carries. So a part that readers
+    /// may not leave out comes with a new `v`, and one that they may comes without.
+    pub fn check_form(record: &Value, newest: u64, what: impl fmt::Display) -> Result<(), Box<ShadowError>> {
+        match record.get("v").and_then(Value::as_u64) {
+            Some(v) if v > newest => Err(Box::new(ShadowError::newer(format!("{what} is in a form that")))),
+            _ => Ok(()),
+        }
+    }
+
     /// The message with the position.
     pub fn message(&self) -> String {
         match self.pos {

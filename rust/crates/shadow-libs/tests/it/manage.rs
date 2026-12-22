@@ -175,6 +175,25 @@ async fn versions_are_immutable_and_their_numbers_must_match_the_api_change() {
     assert_eq!(reg.names().await.unwrap(), ["acme/text"]);
 }
 
+/// A release in a form that this version doesn't know is refused before anything of it is read.
+#[tokio::test]
+async fn a_release_in_a_newer_form_is_refused() {
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    let (reg, signer) = (registry(), publisher("agent:acme").await);
+    let made = publish(&mut lib, &reg, &signer, "acme/text", "1.0.0").await.unwrap();
+    let mut release = load_release(&*reg.store, &made.hash).await.unwrap()["release"].clone();
+    release["v"] = serde_json::json!(2);
+    let sig = signer.sign(shadow_core::hash::canonical(&release).as_bytes(), NS_RELEASE).unwrap();
+    let h = shadow_core::hash::hash_of(&release);
+    let signed = serde_json::json!({ "release": release, "sig": sig.to_value() });
+    reg.store.put_if_absent(&format!("releases/{h}"), &signed.to_string()).await.unwrap();
+    let e = load_release(&*reg.store, &h).await.unwrap_err();
+    assert_eq!(e.code, "newer");
+    assert!(e.text.contains("is in a form that this version of Shadowlang ("), "{}", e.text);
+    assert!(check_release_signature(&signed).unwrap_err().contains("the release is in a form that this version"));
+}
+
 #[tokio::test]
 async fn someone_else_cannot_publish_a_name_another_key_owns() {
     let mut lib = fresh().await;

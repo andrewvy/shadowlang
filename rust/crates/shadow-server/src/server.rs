@@ -19,6 +19,7 @@ use crate::files::Saved;
 use crate::handler::{LiveHandler, Log, Uploads, now_ms, rand36};
 use crate::kept::KeptStore;
 use crate::live::{LiveIo, LiveSession, Step, SubChange};
+use crate::own::Own;
 use crate::pool::Pool;
 use crate::wire::{BODY_METHODS, LiveSpec, MAX_BODY, MAX_UPLOAD, StreamSpec, TEXT, parse_multipart, render, render_as};
 use bytes::Bytes;
@@ -119,6 +120,9 @@ pub struct ServeOptions {
     pub request_memory: Option<usize>,
     /// How long a request may run where no `Layer.timeout` says otherwise, in ms.
     pub request_ms: i64,
+    /// Whether a page that says what went wrong also says why, to a browser on this machine: for an
+    /// environment that somebody develops in.
+    pub explain: bool,
 }
 
 /// What a request's code may hold unless `--request-memory` says otherwise: 256 MiB.
@@ -148,6 +152,7 @@ impl Default for ServeOptions {
             env_key: None,
             request_memory: Some(DEFAULT_REQUEST_MEMORY),
             request_ms: REQUEST_MS,
+            explain: false,
         }
     }
 }
@@ -185,6 +190,8 @@ pub(crate) struct State {
     migrating: tokio::sync::Mutex<()>,
     /// The last version whose tables failed to migrate: its record's etag, when, and why.
     pub(crate) migration_failed: Mutex<Option<(String, Instant, String)>>,
+    /// The etag of the newest record, while this server is too old for what that asks of it.
+    too_old: Mutex<Option<String>>,
     pub(crate) always_secure_cookies: bool,
     client_ip_header: Option<String>,
     pub(crate) assets: crate::assets::AssetCache,
@@ -197,6 +204,7 @@ pub(crate) struct State {
     env_key: Option<String>,
     request_memory: Option<usize>,
     request_ms: i64,
+    explain: bool,
     /// The secrets fingerprint that last failed to open, so the reason is logged once.
     secrets_failed: Mutex<Option<String>>,
 }
@@ -219,13 +227,17 @@ impl State {
         self.held.borrow().clone()
     }
 
-    /// Load a version's code before any request runs on it.
-    async fn warm(&self, rec: &EnvRecord) {
+    /// Load a version's code before any request runs on it. Fails only when a newer version of
+    /// Shadowlang made that code, and this server can't run it.
+    async fn warm(&self, rec: &EnvRecord) -> Result<(), Error> {
         if rec.ns.is_none() {
-            return;
+            return Ok(());
         }
         let entries: Vec<String> = rec.entries.values().cloned().collect();
-        let warmed = self.defs.warm(&entries).await;
+        let warmed = match self.defs.warm(&entries).await {
+            Err(e) if e.code == "newer" => return Err(e),
+            r => r,
+        };
         // The outputs promote made for the version's static recipes: noted, and their files read
         // ahead of requests like the assets.
         let mut outputs = vec![];
@@ -270,6 +282,15 @@ impl State {
                 e.text
             )),
         }
+        Ok(())
+    }
+
+    /// This server is too old for the record with this etag, so it stays on what it serves.
+    fn too_old(&self, etag: &str, why: &Error) -> Read {
+        *self.too_old.lock().unwrap() = Some(etag.to_string());
+        let on = self.current().and_then(|h| h.rec.ns.clone()).map_or("nothing".into(), |n| short_hash(&n));
+        (self.log)(&format!("{}: not serving the newest version: {}; the server stays on {on} until it is updated", self.env, why.text));
+        Ok(self.current())
     }
 
     /// Migrate on swap: bring the SQL tables to the version's shapes before any request
@@ -336,13 +357,14 @@ impl State {
         let key = format!("refs/env/{}", self.env);
         let Some(o) = self.store.get(&key).await.map_err(|e| e.to_string())? else { return Ok(None) };
         let cur = self.current();
-        if let Some(h) = &cur
-            && h.etag == o.etag
-        {
+        if cur.as_ref().is_some_and(|h| h.etag == o.etag) || self.too_old.lock().unwrap().as_ref() == Some(&o.etag) {
             return Ok(cur);
         }
         // Verified: signature, and approvals for strict environments.
-        let got = self.envs.lock().await.get(&self.env).await.map_err(|e| e.text.clone())?;
+        let got = match self.envs.lock().await.get(&self.env).await {
+            Err(e) if e.code == "newer" => return self.too_old(&o.etag, &e),
+            r => r.map_err(|e| e.text.clone())?,
+        };
         let Some((rec, etag)) = got else { return Ok(None) };
         // Two reads can overlap; never go back to an older record.
         if let Some(h) = &cur
@@ -352,7 +374,9 @@ impl State {
         }
         let _one;
         if cur.as_ref().is_none_or(|h| !same_version(&h.rec, &rec)) {
-            self.warm(&rec).await;
+            if let Err(e) = self.warm(&rec).await {
+                return self.too_old(&etag, &e);
+            }
             // Reads that come during a long migration wait for it here, not on a database lock
             // that gives up on them, and find the version served.
             _one = self.migrating.lock().await;
@@ -394,6 +418,7 @@ impl State {
         {
             (self.log)(&format!("{}: keeping the record in the app's own store failed: {e}", self.env));
         }
+        *self.too_old.lock().unwrap() = None;
         let new = Held { etag, rec: Arc::new(rec) };
         self.held.send_if_modified(|h| match h {
             Some(x) if new.rec.seq < x.rec.seq => false,
@@ -524,6 +549,10 @@ fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
             headers.extend(extra.iter().cloned());
             Outcome::Plain { status, headers, body }
         }
+        Outcome::Own(mut own) => {
+            own.headers.extend(extra.iter().cloned());
+            Outcome::Own(own)
+        }
         Outcome::Body { status, mut headers, body } => {
             headers.extend(extra.iter().cloned());
             Outcome::Body { status, headers, body }
@@ -536,17 +565,21 @@ fn with_headers(o: Outcome, extra: &[(String, String)]) -> Outcome {
 }
 
 /// The server's own answer for a request no route takes: `405` with `Allow`, `204` for
-/// `OPTIONS`, or the `404` (JSON, or plain text for a browser).
-fn unrouted(r: &Routing, method: &str, path: &str, accept: Option<&str>, base: Vec<(String, String)>) -> Outcome {
+/// `OPTIONS`, or the `404`.
+fn unrouted(rec: &EnvRecord, r: &Routing, method: &str, path: &str, accept: Option<&str>, base: Vec<(String, String)>) -> Outcome {
     let v = shadow_runtime::router::method_answer(r, method, path).unwrap_or_else(|| shadow_runtime::router::no_route(method, path, accept));
-    match v.ok().and_then(|v| render(&v).ok()) {
-        Some(a) => {
-            let mut headers = a.headers;
-            headers.extend(base);
-            Outcome::Plain { status: a.status, headers, body: Bytes::from(a.body) }
-        }
-        None => plain(404, "no route\n", base),
-    }
+    let mut own = match v.ok().and_then(|v| render(&v).ok()) {
+        Some(a) => Own::new(a.status, a.headers, a.body.into()),
+        None => Own::text(404, "no route\n", vec![]),
+    };
+    own.headers.extend(base);
+    own.routes = rec.entries.keys().filter(|k| k.contains(' ') && !shadow_runtime::schedule::is_schedule_key(k)).cloned().collect();
+    own.routes.sort_by(|a, b| a.split(' ').rev().cmp(b.split(' ').rev()));
+    let run = match rec.config.routes.get(shadow_runtime::router::ROUTER) {
+        Some(router) => format!("shadow view {router}"),
+        None => format!("shadow env set {} --route \"{method} {path}=<function>\"", rec.env),
+    };
+    own.explained(&format!("No route takes {method} {path}"), "", &run).into()
 }
 
 pub(crate) fn sig_params(d: &Def) -> Option<&[Type]> {
@@ -576,6 +609,8 @@ pub enum Outcome {
         headers: Vec<(String, String)>,
         body: Bytes,
     },
+    /// What the server says itself: a page, for a browser that asks for one.
+    Own(Box<Own>),
     /// A body CodeStore kept for this answer (a project's watch stream).
     Body {
         status: u16,
@@ -593,9 +628,7 @@ pub enum Outcome {
 }
 
 fn plain(status: u16, body: &str, extra: Vec<(String, String)>) -> Outcome {
-    let mut headers = vec![("content-type".to_string(), TEXT.to_string())];
-    headers.extend(extra);
-    Outcome::Plain { status, headers, body: Bytes::from(body.to_string()) }
+    Own::text(status, body, extra).into()
 }
 
 fn h(k: &str, v: impl Into<String>) -> (String, String) {
@@ -919,30 +952,46 @@ pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, re
         .memory_limit(st.request_memory)
 }
 
-fn fail_500(st: &State, route: &str, hash: &str, e: &Error, base: &[(String, String)]) -> Outcome {
+/// The command that shows a route's code to its developer.
+fn view_command(st: &State, ns: &str, hash: &str) -> String {
+    if !st.explain {
+        return String::new();
+    }
+    let (defs, ns, h) = (st.defs.clone(), ns.to_string(), hash.to_string());
+    let name = co_await(async move { defs.name(&ns, &h).await });
+    format!("shadow view {}", name.unwrap_or_else(|| format!("\"{}\"", short_hash(hash))))
+}
+
+fn fail_500(st: &State, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     // The message stays in the server log under an id; clients get the id and no internals.
     let id = error_id();
-    (st.log)(&format!("{} {route} failed (error {id}, {}): {}", st.env, short_hash(hash), e.text));
+    (st.log)(&format!("{} {} failed (error {id}, {}): {}", st.env, m.route, short_hash(&m.hash), e.text));
     let mut hs = base.to_vec();
     hs.push(h("x-shadow-error", id.clone()));
-    plain(500, &format!("internal error (error {id})\n"), hs)
+    let own = Own::text(500, &format!("internal error (error {id})\n"), hs);
+    own.explained(&format!("{} failed", m.route), &e.text, &view_command(st, ns, &m.hash)).into()
 }
 
 /// The answer to a request whose run failed: `503 timeout` if it ran out of the time a request
 /// has, as a `Layer.timeout` answers, else 500.
-fn failed(st: &State, rt: &Runtime, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
+fn failed(st: &State, rt: &Runtime, ns: &str, m: &Match, e: &Error, base: &[(String, String)]) -> Outcome {
     if e.code == TIMEOUT && rt.late() {
         rt.set_deadline(None);
         if let Ok(r) = timed_out(rt, st.request_ms, 0)
             && let Ok(r) = render(&r)
         {
             (st.log)(&format!("{} {} took longer than {} ms and was stopped (Layer.timeout sets another limit)", st.env, m.route, st.request_ms));
+            // It says when to try again if it had only read until then.
+            let stays = if header(&r.headers, "retry-after").is_some() { "" } else { " What it had changed by then stays changed." };
             let mut headers = base.to_vec();
             headers.extend(r.headers);
-            return Outcome::Plain { status: r.status, headers, body: Bytes::from(r.body) };
+            let says = Some(format!("This took too long and was stopped.{stays}"));
+            let own = Own { says, ..Own::new(r.status, headers, r.body.into()) };
+            let title = format!("{} took longer than {} ms", m.route, st.request_ms);
+            return own.explained(&title, "Layer.timeout sets another limit.", &view_command(st, ns, &m.hash)).into();
         }
     }
-    fail_500(st, &m.route, &m.hash, e, base)
+    fail_500(st, ns, m, e, base)
 }
 
 /// Run the route for one request and decide the answer (in an evaluation coroutine).
@@ -980,7 +1029,7 @@ fn evaluate(j: Job) -> EvalOut {
     }
     let d = match st.defs.get(&j.m.hash) {
         Ok(d) => d,
-        Err(e) => return EvalOut::Done(fail_500(&st, &j.m.route, &j.m.hash, &e, &base)),
+        Err(e) => return EvalOut::Done(fail_500(&st, &ns, &j.m, &e, &base)),
     };
     let whole = takes_request(&d);
     let mut args: Vec<Value> = if whole {
@@ -1025,7 +1074,7 @@ fn evaluate(j: Job) -> EvalOut {
             {
                 return EvalOut::Restart(now);
             }
-            return EvalOut::Done(failed(&st, &rt, &j.m, &e, &base));
+            return EvalOut::Done(failed(&st, &rt, &ns, &j.m, &e, &base));
         }
     };
     // A Result or HttpError the handler declared answers by its type: Err is the error's answer.
@@ -1036,10 +1085,7 @@ fn evaluate(j: Job) -> EvalOut {
     note_linked(&st, &rt);
     let r = match render_as(&out, rule) {
         Ok(r) => r,
-        Err(e) => {
-            (st.log)(&format!("{} {}: {}", st.env, j.m.route, e.text));
-            return EvalOut::Done(plain(500, "internal error\n", base));
-        }
+        Err(e) => return EvalOut::Done(fail_500(&st, &ns, &j.m, &e, &base)),
     };
     let mut headers = base.clone();
     headers.extend(r.headers.iter().cloned());
@@ -1058,7 +1104,7 @@ fn evaluate(j: Job) -> EvalOut {
                     headers.extend(p.headers);
                     EvalOut::Done(Outcome::Plain { status: 200, headers, body: Bytes::from(p.body) })
                 }
-                Err(e) => EvalOut::Done(failed(&st, &rt, &j.m, &e, &base)),
+                Err(e) => EvalOut::Done(failed(&st, &rt, &ns, &j.m, &e, &base)),
             }
         }
         Some(StreamSpec::Socket { .. }) if !j.upgrade => {
@@ -1222,12 +1268,15 @@ impl State {
         let env = self.env.clone();
         let Some(mut held) = pin.take().filter(|p| p.rec.ns.is_some()) else {
             let failed = self.migration_failed.lock().unwrap().is_some();
-            let msg = if failed {
+            let msg = if self.too_old.lock().unwrap().is_some() {
+                format!("{env} cannot serve yet: it needs a newer version of Shadowlang on this server (see the server log)\n")
+            } else if failed {
                 format!("{env} cannot serve yet: migrating its tables failed (see the server log)\n")
             } else {
                 format!("{env} has nothing promoted yet\n")
             };
-            return Ok(plain(503, &msg, vec![]));
+            let run = if failed { String::new() } else { format!("shadow promote {env}") };
+            return Ok(Own::text(503, &msg, vec![]).explained(msg.trim_end(), "", &run).into());
         };
         let (path, query) = path_and_query(&req.uri);
         if (method == "GET" || method == "HEAD")
@@ -1254,7 +1303,7 @@ impl State {
         let routed = routing(&held.rec, &method, &path);
         let Some(mut m) = found(&held.rec, &routed) else {
             let base = vec![h("x-shadow-env", env), h("x-shadow-ns", short_hash(held.rec.ns.as_deref().unwrap_or_default()))];
-            return Ok(unrouted(&routed, &method, &path, header(&req.headers, "accept"), base));
+            return Ok(unrouted(&held.rec, &routed, &method, &path, header(&req.headers, "accept"), base));
         };
         // The route's CORS headers, for an answer to a page on another origin.
         let cors = m.settings.cors.as_ref().map(|p| p.answer_headers(header(&req.headers, "origin"))).unwrap_or_default();
@@ -1320,6 +1369,7 @@ impl State {
                         }
                         _ => {
                             return Ok(unrouted(
+                                &held.rec,
                                 &routed,
                                 &method,
                                 &path,
@@ -1524,20 +1574,31 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>
     let relax = plain_loopback(&st, conn, &headers);
     let cookies = |hs: Vec<(String, String)>| if relax { without_secure(hs) } else { hs };
     let accept = header(&headers, "accept-encoding").map(String::from);
+    // Who reads what the server says itself: a person, if a browser asks for a page.
+    let page = shadow_runtime::router::prefers_html(header(&headers, "accept")).then(|| (method.clone(), path_and_query(&uri).0));
+    let said = |own: Own| {
+        let own = match &page {
+            Some((method, path)) if own.status >= 400 => own.page(method, path, st.explain && relax),
+            _ => own,
+        };
+        let (headers, body) = compress(own.status, cookies(own.headers), own.body, accept.as_deref());
+        response(own.status, &headers, full(body))
+    };
     match st.answer(Req { method, uri, headers, body, client_ip: ip }, false).await {
         Ok(Outcome::Plain { status, headers, body }) => {
             let (headers, body) = compress(status, cookies(headers), body, accept.as_deref());
             Ok(response(status, &headers, full(body)))
         }
+        Ok(Outcome::Own(own)) => Ok(said(*own)),
         Ok(Outcome::Body { status, headers, body }) => Ok(response(status, &cookies(headers), body)),
         Ok(Outcome::Stream { spec: StreamSpec::Events { topics, named }, headers, .. }) => Ok(serve_events(&st, topics, named, cookies(headers), last_event)),
         Ok(Outcome::Stream { spec: StreamSpec::Body { status, body }, headers, rec, route, incoming }) => {
             Ok(serve_body(&st, status, body, cookies(headers), rec, route, incoming))
         }
-        Ok(Outcome::Stream { .. }) => Ok(text_response(500, "internal error\n")),
+        Ok(Outcome::Stream { .. }) => Ok(said(Own::text(500, "internal error\n", vec![]))),
         Err(e) => {
             (st.log)(&format!("{}: {e}", st.env));
-            Ok(text_response(500, "internal error\n"))
+            Ok(said(Own::text(500, "internal error\n", vec![]).explained(&format!("{} can't answer", st.env), &e, "")))
         }
     }
 }
@@ -1646,6 +1707,9 @@ fn health(st: &Arc<State>) -> Response<Body> {
     if let Some(t) = down {
         status.push_str(&format!(", Hub unreachable since {}", shadow_deploy::util::iso(t)));
     }
+    if st.too_old.lock().unwrap().is_some() {
+        status.push_str(", needs an update to serve the newest version");
+    }
     let body = serde_json::json!({
         "env": st.env,
         "ns": ns,
@@ -1667,6 +1731,9 @@ async fn refresh_now(st: &Arc<State>) -> Response<Body> {
             // Only whether a migration failed, never its message: that stays in the server log.
             if st.migration_failed.lock().unwrap().is_some() {
                 body["migrationFailed"] = serde_json::Value::Bool(true);
+            }
+            if st.too_old.lock().unwrap().is_some() {
+                body["serverTooOld"] = serde_json::Value::Bool(true);
             }
             let body = body.to_string() + "\n";
             response(200, &[h("content-type", "application/json"), h("cache-control", "no-store")], full(body))
@@ -1814,6 +1881,7 @@ async fn upgrade(st: Arc<State>, mut req: Request<Incoming>, method: String, uri
     };
     let (spec, out_headers, rec, route) = match o {
         Outcome::Plain { status, headers, body } => return response(status, &headers, full(body)),
+        Outcome::Own(own) => return response(own.status, &own.headers, full(own.body)),
         Outcome::Body { status, headers, body } => return response(status, &headers, body),
         Outcome::Stream { spec, headers, rec, route, .. } => (spec, headers, rec, route),
     };
@@ -2348,6 +2416,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             tables,
             migrating: tokio::sync::Mutex::new(()),
             migration_failed: Mutex::new(None),
+            too_old: Mutex::new(None),
             always_secure_cookies: opts.always_secure_cookies,
             client_ip_header: opts.client_ip_header.as_ref().map(|h| h.to_ascii_lowercase()),
             assets: Default::default(),
@@ -2357,6 +2426,7 @@ pub async fn serve(cb: Codebase, mut envs: Environments, env: &str, mut opts: Se
             env_key: opts.env_key.clone(),
             request_memory: opts.request_memory,
             request_ms: opts.request_ms,
+            explain: opts.explain,
             secrets_failed: Mutex::new(None),
         }
     });

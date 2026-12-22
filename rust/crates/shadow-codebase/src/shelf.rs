@@ -4,7 +4,7 @@
 //! than what it uses of it, and nothing of it is written to the store.
 
 use crate::docs::DocMap;
-use crate::{CbResult, Checked, Codebase, NsMap, check_one, err, read_ns};
+use crate::{CbResult, Codebase, NsMap, check_one, err, read_ns, usable};
 use serde_json::Value;
 use shadow_core::ast::StoredDef;
 use shadow_core::short_hash;
@@ -28,10 +28,7 @@ impl Shelf {
         for (key, body) in objects {
             match key.split_once('/') {
                 Some(("ns", h)) => _ = self.namespaces.insert(h.to_string(), read_ns(h, body)?),
-                Some(("defs", h)) => match check_one(h, Some(body)) {
-                    Checked::Ok(o) => _ = self.defs.insert(h.to_string(), o),
-                    _ => return Err(err("integrity", format!("definition {} does not hash to its key; refusing to load it", short_hash(h)))),
-                },
+                Some(("defs", h)) => _ = self.defs.insert(h.to_string(), usable(h, check_one(h, Some(body)))?),
                 _ => {}
             }
         }

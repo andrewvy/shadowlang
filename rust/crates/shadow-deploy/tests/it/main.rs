@@ -10,6 +10,7 @@ mod fly;
 mod inside;
 mod lineage;
 mod live;
+mod newer;
 mod platform;
 mod requests;
 mod rules;
