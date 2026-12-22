@@ -1,7 +1,7 @@
 //! A set of changes gives one namespace, whatever order they arrive in and whatever the clocks of
 //! those who made them say.
 
-use shadow_codebase::{Candidate, Change, Codebase, EditRequest, Held, NsMap};
+use shadow_codebase::{Candidate, Change, Codebase, EditRequest, Held, Move, NsMap};
 use shadow_store::MemoryStore;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -102,6 +102,26 @@ fn any_edit(rng: &mut Rng, ns: &NsMap, step: usize, letters: &[&str], deletes: b
     }
 }
 
+/// Take a random one of these changes of a branch back, or bring it back, if nothing there builds on
+/// it (or with what does), and answer what was done.
+async fn any_back_out(cb: &mut Codebase, rng: &mut Rng, branch: &str, of: &[String], with_dependents: bool) -> Option<String> {
+    let id = of.get(rng.below(of.len()))?;
+    match cb.back_out(id, branch, with_dependents, "agent:a").await {
+        Ok(r) => Some(match r.patch {
+            Some(patch) => cb.get_change(&cb.change_id(&patch).await.unwrap()).await.unwrap().intent,
+            None => return None,
+        }),
+        Err(e) => {
+            assert!(["dependents", "usage", "conflict"].contains(&e.code.as_str()), "{}: {}", e.code, e.message());
+            None
+        }
+    }
+}
+
+async fn change_ids(cb: &mut Codebase, branch: &str) -> Vec<String> {
+    cb.changes(branch, 100).await.unwrap().changes.into_iter().map(|c| c.id).collect()
+}
+
 const START: &str = "fn a0(): Int { 1 }\nfn n0(): Int { 1 }\nfn b1(): Int { n0() }\nfn z2(): Int { a0() + b1() }\n";
 
 /// Where bodies are this small, many names share one, and a name comes to hold what another did.
@@ -112,7 +132,15 @@ async fn a_branch_is_what_its_changes_give() {
         let mut cb = fresh().await;
         cb.edit("main", &source(START)).await.unwrap();
         let mut log = vec![format!("round {round}")];
-        for step in 1..14 {
+        for step in 1..18 {
+            if rng.below(4) == 0 {
+                let (all, with_dependents) = (change_ids(&mut cb, "main").await, rng.below(4) == 0);
+                if let Some(what) = any_back_out(&mut cb, &mut rng, "main", &all, with_dependents).await {
+                    log.push(what);
+                    adds_up(&mut cb, "main", &log).await;
+                }
+                continue;
+            }
             let ns = ns_of(&mut cb, "main").await;
             let (req, what) = any_edit(&mut rng, &ns, step, &["a", "b", "n", "z"], true);
             // Deleting what others call is refused.
@@ -122,6 +150,78 @@ async fn a_branch_is_what_its_changes_give() {
             }
         }
     }
+}
+
+/// A change that is taken back leaves what there would be if nobody had made it, nor what builds on
+/// it: the same edits without those give the same code.
+#[tokio::test]
+async fn a_change_taken_back_might_as_well_not_have_been_made() {
+    async fn code(cb: &mut Codebase, branch: &str) -> Vec<String> {
+        let ns = ns_of(cb, branch).await;
+        let mut out = vec![];
+        for n in ns.keys() {
+            out.push(cb.view(&ns, n).await.unwrap().replace('\n', " "));
+        }
+        out.sort();
+        out
+    }
+    let mut compared = [0, 0];
+    for round in 1..=40 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ round);
+        let mut cb = fresh().await;
+        cb.edit("main", &source(START)).await.unwrap();
+        let mut made: Vec<(String, EditRequest)> = vec![];
+        let mut log = vec![format!("round {round}")];
+        for step in 1..12 {
+            let ns = ns_of(&mut cb, "main").await;
+            let (req, what) = any_edit(&mut rng, &ns, step, &["a", "b", "n", "z"], true);
+            if let Ok(shadow_codebase::EditResult { patch: Some(patch), .. }) = cb.edit("main", &req).await {
+                made.push((cb.change_id(&patch).await.unwrap(), req));
+                log.push(what);
+            }
+        }
+        for (i, (id, _)) in made.iter().enumerate() {
+            let on = format!("without {i}");
+            cb.fork("main", &on).await.unwrap();
+            let mut gone = vec![id.clone()];
+            if let Err(e) = cb.back_out(id, &on, false, "agent:a").await {
+                assert_eq!(e.code, "dependents", "{log:#?}\n{}", e.message());
+                let above = e.detail["dependents"].as_array().unwrap();
+                gone.extend(above.iter().map(|c| c["change"].as_str().unwrap().to_string()));
+                cb.back_out(id, &on, true, "agent:a").await.unwrap();
+            }
+            adds_up(&mut cb, &on, &log).await;
+
+            // The same edits, which call things by the names they keep.
+            let mut other = fresh().await;
+            other.edit("main", &source(START)).await.unwrap();
+            let mut named: HashMap<String, String> = HashMap::new();
+            let mut all = true;
+            for (id, req) in &made {
+                let now = |n: &String| named.get(n).unwrap_or(n).clone();
+                if gone.contains(id) {
+                    if let Some((from, to)) = req.renames.first() {
+                        let was = now(from);
+                        named.insert(to.clone(), was);
+                    }
+                    continue;
+                }
+                let source = req.source.as_ref().map(|s| {
+                    let words = s.split(' ').map(|w| w.strip_suffix("()").map_or(w.to_string(), |n| now(&n.to_string()) + "()"));
+                    words.collect::<Vec<_>>().join(" ")
+                });
+                let renames = req.renames.iter().map(|(from, to)| (now(from), to.clone())).collect();
+                let deletes = req.deletes.iter().map(now).collect();
+                // What was deleted once nothing called it can't be where something does.
+                all &= other.edit("main", &EditRequest { source, renames, deletes, ..req.clone() }).await.is_ok();
+            }
+            compared[all as usize] += 1;
+            if all {
+                assert_eq!(code(&mut cb, &on).await, code(&mut other, "main").await, "{log:#?}\nwithout {i}: {:?}", made[i].1);
+            }
+        }
+    }
+    assert!(compared[1] > 5 * compared[0], "{compared:?}");
 }
 
 /// Two people whose changes touch different names, and call each other's.
@@ -135,15 +235,26 @@ async fn changes_to_different_names_merge_the_same_in_any_order() {
             cb.fork("main", b).await.unwrap();
         }
         let mut log = vec![format!("round {round}")];
-        for step in 1..14 {
+        // What each has changed of their own that was there before.
+        let mut own: HashMap<&str, Vec<String>> = HashMap::new();
+        for step in 1..18 {
             let (branch, other, letters) = if rng.below(2) == 0 { ("a", "b", ["a", "z"]) } else { ("b", "a", ["b", "n"]) };
-            if rng.below(6) == 0 {
+            let act = rng.below(8);
+            if act == 0 {
                 cb.merge(other, branch, "agent:a").await.unwrap();
                 log.push(format!("{other} into {branch}"));
+            } else if act < 3 {
+                let Some(what) = any_back_out(&mut cb, &mut rng, branch, own.entry(branch).or_default(), false).await else { continue };
+                log.push(format!("{branch}: {what}"));
             } else {
                 let ns = ns_of(&mut cb, branch).await;
                 let (req, what) = any_edit(&mut rng, &ns, step, &letters, false);
-                cb.edit(branch, &req).await.unwrap();
+                if let Some(patch) = cb.edit(branch, &req).await.unwrap().patch {
+                    let id = cb.change_id(&patch).await.unwrap();
+                    if !cb.get_change(&id).await.unwrap().moves.iter().any(|m| matches!(m, Move::Add { .. })) {
+                        own.entry(branch).or_default().push(id);
+                    }
+                }
                 log.push(format!("{branch}: {what}"));
             }
             adds_up(&mut cb, branch, &log).await;
