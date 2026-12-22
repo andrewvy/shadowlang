@@ -453,29 +453,34 @@ impl Graph {
         out
     }
 
-    /// For each name the changes of `subset` touch, the ones that touched it last: none of them
-    /// depends on another. More than one means independent changes moved the same name.
-    pub fn last_moved(&self, subset: &HashSet<String>) -> IndexMap<String, Vec<String>> {
+    /// For each name the changes of `subset` touch, the ones that touched it last, with what each
+    /// left there: none of them depends on another. More than one means independent changes
+    /// moved the same name.
+    fn last_moved(&self, subset: &HashSet<String>) -> IndexMap<String, Vec<Candidate>> {
         // Newest first, so every change is seen after all the changes that depend on it, each
         // passing down the names it and those above it touched.
-        let mut covered: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut out: IndexMap<String, Vec<String>> = IndexMap::new();
+        let mut covered: HashMap<&str, Marks> = HashMap::new();
+        let mut out: IndexMap<String, Vec<Candidate>> = IndexMap::new();
         for id in self.order(subset).iter().rev() {
             let c = &self.nodes[id];
-            let mut down = covered.remove(id).unwrap_or_default();
-            for n in c.touches().into_keys() {
-                if !down.contains(&n) {
-                    out.entry(n.clone()).or_default().push(id.clone());
+            let mut down = covered.remove(id.as_str()).unwrap_or_default();
+            for (n, (_, hash)) in c.touches() {
+                let last = out.entry(n);
+                let new = down.mark(last.index());
+                let last = last.or_default();
+                if new {
+                    last.push(Candidate { change: id.clone(), hash });
                 }
-                down.insert(n);
             }
-            for d in c.deps.iter().filter(|d| subset.contains(*d)) {
-                covered.entry(d.clone()).or_default().extend(down.iter().cloned());
+            let mut deps = c.deps.iter().filter(|d| subset.contains(*d)).peekable();
+            while let Some(d) = deps.next() {
+                let passed = if deps.peek().is_some() { down.clone() } else { std::mem::take(&mut down) };
+                covered.entry(d).or_default().add(passed);
             }
         }
         out.sort_by(|a, _, b, _| utf16_cmp(a, b));
-        for v in out.values_mut() {
-            v.sort_by_key(|id| self.nodes[id].order_key());
+        for v in out.values_mut().filter(|v| v.len() > 1) {
+            v.sort_by_key(|c| self.nodes[&c.change].order_key());
         }
         out
     }
@@ -483,8 +488,7 @@ impl Graph {
     /// Which changes of a set last moved each name, and the conflicts among them.
     pub fn analyze(&self, subset: &HashSet<String>) -> Moved {
         let mut out = Moved::default();
-        for (name, heads) in self.last_moved(subset) {
-            let mut last: Vec<Candidate> = heads.iter().map(|id| Candidate { change: id.clone(), hash: self.nodes[id].touches()[&name].1.clone() }).collect();
+        for (name, mut last) in self.last_moved(subset) {
             if is_pair(&name) {
                 last.sort_by_key(|c| c.hash.is_none());
             }
@@ -530,6 +534,29 @@ impl Graph {
             }
         }
         out
+    }
+}
+
+/// Which of the names of a set, by number, are marked.
+#[derive(Clone, Default)]
+struct Marks(Vec<u64>);
+
+impl Marks {
+    /// Mark a name. False if it was already.
+    fn mark(&mut self, i: usize) -> bool {
+        if self.0.len() <= i / 64 {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        let was = self.0[i / 64];
+        self.0[i / 64] |= 1 << (i % 64);
+        was != self.0[i / 64]
+    }
+
+    /// Mark what `other` marks too.
+    fn add(&mut self, other: Marks) {
+        let (mut all, some) = if self.0.len() < other.0.len() { (other.0, &self.0) } else { (std::mem::take(&mut self.0), &other.0) };
+        all.iter_mut().zip(some).for_each(|(a, b)| *a |= b);
+        self.0 = all;
     }
 }
 

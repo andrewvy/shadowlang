@@ -1,8 +1,9 @@
 //! A set of changes gives one namespace, whatever order they arrive in and whatever the clocks of
 //! those who made them say.
 
-use shadow_codebase::{Codebase, EditRequest, NsMap};
+use shadow_codebase::{Candidate, Change, Codebase, EditRequest, Held, NsMap};
 use shadow_store::MemoryStore;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// A codebase in which all changes are made at one time, so that only what they depend on, and
@@ -156,4 +157,55 @@ async fn changes_to_different_names_merge_the_same_in_any_order() {
             adds_up(&mut cb, both, &log).await;
         }
     }
+}
+
+/// Three people who change the same few names, and take each other's changes: what is held, and
+/// which changes last moved a name, is what the words say. Of the changes that touch it, the ones
+/// that none of the others builds on.
+#[tokio::test]
+async fn the_last_changes_of_a_name_are_those_no_other_builds_on() {
+    let mut conflicts = 0;
+    for round in 1..=12 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ round);
+        let mut cb = fresh().await;
+        cb.edit("main", &source(START)).await.unwrap();
+        let branches = ["a", "b", "c"];
+        for b in branches {
+            cb.fork("main", b).await.unwrap();
+        }
+        for step in 1..30 {
+            let branch = branches[rng.below(3)];
+            if rng.below(3) == 0 {
+                cb.merge(branches[rng.below(3)], branch, "agent:a").await.unwrap();
+            } else {
+                let ns = ns_of(&mut cb, branch).await;
+                let (req, _) = any_edit(&mut rng, &ns, step, &["a", "b", "n", "z"], true);
+                // One that deletes what others call is refused.
+                _ = cb.edit(branch, &req).await;
+            }
+            let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
+            let heads = cb.branch_set(&ptr).await.unwrap().heads;
+            let g = cb.explore(&heads).await.unwrap();
+            let all = g.closure(&heads);
+            let moved = g.analyze(&all);
+
+            let builds_on: HashMap<&String, HashSet<String>> = all.iter().map(|id| (id, g.closure(&g.nodes[id].deps))).collect();
+            let names: BTreeSet<String> = all.iter().flat_map(|id| g.nodes[id].touches().into_keys()).collect();
+            assert_eq!(moved.by.len(), names.len(), "round {round}, step {step}");
+            for name in names {
+                let on: Vec<&Change> = g.nodes.values().filter(|c| c.touches().contains_key(&name)).collect();
+                let mut last: Vec<&Change> = on.iter().filter(|c| !on.iter().any(|x| builds_on[&x.id].contains(&c.id))).copied().collect();
+                last.sort_by_key(|c| (&c.time, &c.id));
+                let left: Vec<Candidate> = last.iter().map(|c| Candidate { change: c.id.clone(), hash: c.touches()[&name].1.clone() }).collect();
+                let held = left.iter().any(|c| c.hash != left[0].hash);
+                conflicts += held as usize;
+                let at = format!("round {round}, step {step}: {name}");
+                assert_eq!(moved.by[&name], left[0].change, "{at}");
+                assert_eq!(moved.held.iter().find(|h| h.name == name), held.then_some(&Held { name: name.clone(), candidates: left.clone() }), "{at}");
+                let others: Vec<String> = left.into_iter().skip(1).map(|c| c.change).collect();
+                assert_eq!(moved.also.get(&name), (!held && !others.is_empty()).then_some(&others), "{at}");
+            }
+        }
+    }
+    assert!(conflicts > 100, "only {conflicts} conflicts");
 }
