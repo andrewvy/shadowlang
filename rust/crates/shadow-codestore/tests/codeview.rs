@@ -510,13 +510,19 @@ async fn names_a_part_at_a_time() {
         |v: &Value| v["modules"].as_array().unwrap().iter().map(|m| (m["name"].as_str().unwrap().to_string(), m["n"].as_u64().unwrap())).collect::<Vec<_>>();
     let list = |v: &Value| (names_of(&v["names"]).join(" "), v["total"].as_u64().unwrap(), v["from"].as_u64().unwrap());
 
-    // Everything, when it is little: tests and libraries are only counted.
+    // Everything, when it is little: impls, tests and libraries are only counted.
     let v = ok(&w, &t, "/v1/code/tree").await;
     assert_eq!(v["all"], true);
-    assert_eq!(v["kinds"], json(r#"[{"kind":"type","n":2},{"kind":"table","n":1},{"kind":"fn","n":5},{"kind":"test","n":2},{"kind":"lib","n":1}]"#));
-    assert_eq!(modules(&v), [("Respond".to_string(), 1), ("shop".into(), 2), ("shop.cart".into(), 2), ("shop.cart.tax".into(), 1)]);
-    assert_eq!(v["modules"][2]["summary"], "What someone is about to buy, and what it costs.");
-    assert_eq!(list(&v).1, 8);
+    assert_eq!(
+        v["kinds"],
+        json(r#"[{"kind":"type","n":2},{"kind":"table","n":1},{"kind":"fn","n":4},{"kind":"impl","n":1},{"kind":"test","n":2},{"kind":"lib","n":1}]"#)
+    );
+    assert_eq!(modules(&v), [("shop".to_string(), 2), ("shop.cart".into(), 2), ("shop.cart.tax".into(), 1)]);
+    // What a module is for, or else what is in it.
+    let cart = &v["modules"][1];
+    assert_eq!((cart["summary"].as_str(), cart["names"].is_null()), (Some("What someone is about to buy, and what it costs."), true));
+    assert_eq!(v["modules"][0]["names"].to_string(), r#"["Item","Refusal"]"#);
+    assert_eq!(list(&v).1, 7);
     let refusal = v["names"].as_array().unwrap().iter().find(|n| n["name"] == "shop.Refusal").unwrap();
     assert_eq!((&refusal["kind"], &refusal["summary"]), (&Value::from("type"), &Value::from("Why a sale didn't happen.")));
     // A type says what it holds, unless that is its module's own business.
@@ -526,7 +532,7 @@ async fn names_a_part_at_a_time() {
     assert_eq!(sig(&ok(&w, &t, "/v1/code/tree?of=std").await, "std.Date").unwrap_or_default(), "");
 
     // No room for all of it: only what is in no module.
-    let v = ok(&w, &t, "/v1/code/tree?room=7").await;
+    let v = ok(&w, &t, "/v1/code/tree?room=6").await;
     assert_eq!((v["all"].as_bool(), list(&v)), (Some(false), ("home orders".to_string(), 2, 0)));
     assert_eq!(v["names"][0]["sig"], "(): Text");
 
@@ -537,9 +543,13 @@ async fn names_a_part_at_a_time() {
     assert_eq!(modules(&v), [("shop.cart.tax".to_string(), 1)]);
     assert!(v["page"].to_string().contains("about to buy"), "{v}");
     assert_eq!(modules(&ok(&w, &t, "/v1/code/tree?of=shop").await), [("shop.cart".to_string(), 2), ("shop.cart.tax".into(), 1)]);
-    let all = json(r#"[{"name":"Respond","n":1},{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
+    let all = json(r#"[{"name":"shop","n":2},{"name":"shop.cart","n":2},{"name":"shop.cart.tax","n":1}]"#);
     assert_eq!((&v["beside"], v["lib"].is_null()), (&all, true));
-    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?of=Respond").await).0, "Respond.shop.Refusal");
+    let v = ok(&w, &t, "/v1/code/tree?of=Respond").await;
+    assert_eq!(
+        (list(&v).0.as_str(), &v["names"][0]["kind"], &v["names"][0]["sig"]),
+        ("Respond.shop.Refusal", &json("\"impl\""), &json("\"impl Respond<shop.Refusal>\""))
+    );
     let v = ok(&w, &t, "/v1/code/tree?of=std.List&room=3&from=2").await;
     assert_eq!((v["names"].as_array().unwrap().len(), v["from"].as_u64()), (3, Some(2)));
     assert!(v["total"].as_u64().unwrap() > 9 && names_of(&v["names"]).iter().all(|n| n.starts_with("std.List.")), "{v}");
@@ -558,6 +568,7 @@ async fn names_a_part_at_a_time() {
     // A kind.
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=test").await).0, "anEmptyCartCostsNothing homeSaysHi");
     assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=lib").await).0, "std");
+    assert_eq!(list(&ok(&w, &t, "/v1/code/tree?kind=impl").await).0, "Respond.shop.Refusal");
     assert_eq!(get(&w, &t, "/v1/code/tree?kind=word").await.0, 400);
 
     // The names around one, names alone.

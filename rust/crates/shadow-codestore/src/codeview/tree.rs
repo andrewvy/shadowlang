@@ -1,13 +1,14 @@
 //! `GET /v1/code/tree`: a project's names a part at a time, the way its pages walk them. `names`
 //! sends every one, which a page about a large project can't take in.
 //!
-//! A name's module is what stands before its last dot, and a trait's impls are all in the trait's.
-//! A pinned library's names are in its own modules (`std.List`), which only a question about one of
-//! them lists.
+//! A name's module is what stands before its last dot. A trait's impls are all in the trait's, but
+//! nobody looks for one by its name: they are a kind of their own, which is no part of a module's
+//! count. A pinned library's names are in its own modules (`std.List`), which only a question about
+//! one of them lists.
 //!
 //! - Nothing asked: how many names there are of each kind, the modules, the guides and the README,
-//!   and the names. All of them (`all`) when there is room, else those in no module. Tests and
-//!   libraries are only counted.
+//!   and the names. All of them (`all`) when there is room, else those in no module. Impls, tests
+//!   and libraries are only counted.
 //! - `of=<module>`: its names, the modules below it and its page.
 //! - `kind=<kind>`: every name of that kind.
 //! - `near=<name>`: the names it stands among, its module's or its kind's, and as `inside` what is
@@ -19,7 +20,8 @@
 //! `room` is how many names to send (200 when left out), `from` the first of them, and `brief=0`
 //! leaves out all but their names and kinds. `total` counts the names that were asked for. A
 //! function's `sig` is the head of its source, `(n: Int): Text`, a type's what it holds, on one line
-//! (`{ name: Text, price: Int }`), and `module` is what a name is in.
+//! (`{ name: Text, price: Int }`), and `module` is what a name is in. A module that has no doc comes
+//! with the first `names` in it.
 
 use super::{R, add_brief, add_readme, err, guides_of};
 use serde_json::{Value, json};
@@ -33,8 +35,10 @@ const ROOM: usize = 200;
 const MOST: usize = 1_000;
 /// Modules listed at most. Where there are more, those deep down count for the one they are in.
 const MODULES: usize = 300;
+/// How many names stand for what a module without a doc is about.
+const FIRST: usize = 12;
 /// The kinds, in the order pages show them.
-const KINDS: [&str; 5] = ["type", "table", "fn", "test", "lib"];
+const KINDS: [&str; 6] = ["type", "table", "fn", "impl", "test", "lib"];
 
 struct Name<'a> {
     name: &'a str,
@@ -56,7 +60,7 @@ impl<'a> Name<'a> {
 #[derive(Clone, Copy)]
 enum Which<'a> {
     All,
-    /// The project's own names in no module, but for tests and libraries.
+    /// The project's own names in no module, but for impls, tests and libraries.
     Loose,
     Kind(&'a str),
     Module(&'a str),
@@ -64,7 +68,7 @@ enum Which<'a> {
 
 impl Which<'_> {
     fn has(self, n: &Name) -> bool {
-        let code = !n.pinned && !matches!(n.kind, "test" | "lib");
+        let code = !n.pinned && !matches!(n.kind, "impl" | "test" | "lib");
         match self {
             Which::All => code,
             Which::Loose => code && n.module.is_empty(),
@@ -163,11 +167,13 @@ fn read<'a>(envs: &Environments, ns: &'a NsMap, exports: Option<&[String]>) -> V
                 Def::Table(_) => ("table", above),
                 Def::Test(_) => ("test", above),
                 Def::Lib(_) => ("lib", above),
-                // `Respond.shop.Refusal` is in `Respond`.
-                Def::Fn(t) => {
-                    let of = t.impl_.as_ref().map(|i| i.trait_.as_str()).filter(|t| name.strip_prefix(*t).is_some_and(|rest| rest.starts_with('.')));
-                    ("fn", of.map_or(above, |t| &name[..t.len()]))
-                }
+                Def::Fn(t) => match &t.impl_ {
+                    // `Respond.shop.Refusal` is in `Respond`.
+                    Some(i) => {
+                        ("impl", if name.strip_prefix(i.trait_.as_str()).is_some_and(|rest| rest.starts_with('.')) { &name[..i.trait_.len()] } else { above })
+                    }
+                    None => ("fn", above),
+                },
             };
             Some(Name { name, kind, module, pinned: kind != "lib" && naming.is_library(name) })
         })
@@ -196,8 +202,13 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
         let naming = envs.cb.naming(ns);
         for (row, n) in envs.cb.ls_of(ns, some.iter().map(|n| n.name)).into_iter().zip(&some) {
             let mut r = serde_json::to_value(&row).unwrap_or_default();
+            r["kind"] = json!(n.kind);
             if let Some(head) = envs.cb.head(&naming, n.name, &row.hash) {
                 r["sig"] = json!(head.trim_start_matches("fn ").strip_prefix(n.name).unwrap_or(&head));
+            } else if n.kind == "impl"
+                && let Some(source) = envs.cb.print(&naming, n.name, &row.hash, &[])
+            {
+                r["sig"] = json!(source.lines().next().unwrap_or_default().trim_end_matches([' ', '{']));
             } else if n.kind == "type"
                 && let Some(holds) = envs.cb.print(&naming, n.name, &row.hash, &[]).as_deref().and_then(holds)
             {
@@ -234,7 +245,7 @@ fn holds(source: &str) -> Option<String> {
 
 /// The modules of the project, or of a library, for an answer about a part of it.
 fn beside(v: &mut Value, names: &[Name<'_>], lib: Option<&str>) {
-    let all: Vec<&str> = names.iter().filter(|n| n.lib() == lib && !n.module.is_empty()).map(|n| n.module).collect();
+    let all: Vec<&str> = names.iter().filter(|n| n.kind != "impl" && n.lib() == lib && !n.module.is_empty()).map(|n| n.module).collect();
     v["beside"] = rolled_up(&all, 0, MODULES).into_iter().map(|(m, n)| json!({ "name": m, "n": n })).collect();
     if let Some(l) = lib {
         v["lib"] = json!(l);
@@ -242,13 +253,14 @@ fn beside(v: &mut Value, names: &[Name<'_>], lib: Option<&str>) {
 }
 
 /// The modules below one ("" for all of the project's), with how many names each has and how its page
-/// starts, or the doc of what is named like it.
+/// starts, or the doc of what is named like it, or else the first names in it.
 async fn modules(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'_>], under: &str) -> Vec<Value> {
     let start = if under.is_empty() { 0 } else { under.len() + 1 };
     let below: Vec<&str> = names
         .iter()
         .filter(|n| {
-            !n.module.is_empty()
+            n.kind != "impl"
+                && !n.module.is_empty()
                 && if start == 0 { !n.pinned } else { n.module.len() > start && n.module.starts_with(under) && n.module.as_bytes()[start - 1] == b'.' }
         })
         .map(|n| n.module)
@@ -275,9 +287,20 @@ async fn modules(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Nam
             }
             None => {}
         }
+        if v.get("summary").is_none() {
+            v["names"] = json!(first_in(names, m));
+        }
         out.push(v);
     }
     out
+}
+
+/// The first names in a module, without what they have in common. It may have none itself, only
+/// ones further down.
+fn first_in<'a>(names: &[Name<'a>], module: &str) -> Vec<&'a str> {
+    let short = |n: &Name<'a>| n.name.strip_prefix(module).and_then(|rest| rest.strip_prefix('.')).filter(|_| n.kind != "impl");
+    let own: Vec<&str> = names.iter().filter(|n| n.module == module).filter_map(short).take(FIRST).collect();
+    if own.is_empty() { names.iter().filter_map(short).take(FIRST).collect() } else { own }
 }
 
 /// Each module with how many of `names` (their modules) it has. When that is more than `most`, the
