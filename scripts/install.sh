@@ -72,13 +72,34 @@ want="$(cut -d' ' -f1 < "$tmp/sha256")"
 got="$( (sha256sum "$tmp/shadow" 2>/dev/null || shasum -a 256 "$tmp/shadow") | cut -d' ' -f1)"
 [ -n "$want" ] && [ "$want" = "$got" ] || die "$found/$asset does not match its published SHA-256, so it was not installed"
 
-chmod +x "$tmp/shadow"
+# It has to run here before it takes the place of the one you have.
+first=""
+[ -e "$DIR/shadow" ] || first=1
 mkdir -p "$DIR"
-mv -f "$tmp/shadow" "$DIR/shadow"
-say "installed $("$DIR/shadow" version 2>/dev/null || echo shadow) ($found, $triple) to $DIR/shadow"
+new="$DIR/.shadow-new-$$"
+trap 'rm -rf "$tmp" "$new"' EXIT
+mv -f "$tmp/shadow" "$new"
+chmod +x "$new"
+version="$("$new" version 2>&1)" || die "the build for $triple doesn't run on this machine, so it was not installed:
+  $version
+On Linux it needs glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40). Elsewhere, build it from source:
+  cargo install --locked --git https://github.com/$REPO shadow-cli"
+mv -f "$new" "$DIR/shadow"
+say "installed $version ($found, $triple) to $DIR/shadow"
 
 case ":$PATH:" in
   *":$DIR:"*) ;;
-  *) say "$DIR is not on your PATH yet. Add it, for example in ~/.bashrc or ~/.zshrc:
-  export PATH=\"$DIR:\$PATH\"" ;;
+  *)
+    case "$DIR" in "$HOME"/*) shown="\$HOME${DIR#"$HOME"}" ;; *) shown="$DIR" ;; esac
+    case "${SHELL:-}" in
+      */fish) add="fish_add_path \"$shown\"" ;;
+      */zsh) add="echo 'export PATH=\"$shown:\$PATH\"' >> ~/.zshrc" ;;
+      *) add="echo 'export PATH=\"$shown:\$PATH\"' >> ~/.bashrc" ;;
+    esac
+    echo "
+Put it on your PATH, then open a new terminal:
+  $add" >&2 ;;
 esac
+[ -z "$first" ] || echo "
+Start a project:
+  mkdir hello && cd hello && shadow init" >&2
