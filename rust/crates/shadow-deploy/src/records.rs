@@ -537,6 +537,9 @@ pub struct Evidence {
     /// from the two versions too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<RouteData>,
+    /// Data that has lost its label, among what the entry points of both versions reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lowered: Vec<Lowered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<LibraryChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -574,6 +577,17 @@ pub struct Inside {
     #[serde(rename = "type")]
     pub ty: String,
     pub by: Vec<String>,
+}
+
+/// Data that has a label in the version served now, and in this one none, or a lesser one. The
+/// checks and the evidence say nothing any more of where it goes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Lowered {
+    /// `Member.key`, or `token()` for what a function gives back.
+    pub what: String,
+    pub was: Label,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<Label>,
 }
 
 /// What code does with the data of a program, by the names that a version has: which tables it may
@@ -713,6 +727,7 @@ impl Evidence {
             left: vec![],
             inside: vec![],
             data: vec![],
+            lowered: vec![],
             libraries: None,
             approval: None,
             routed: None,

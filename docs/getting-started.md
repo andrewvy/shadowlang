@@ -2006,6 +2006,29 @@ The effect `Db<bookings>` says that a route may use the table `bookings`. It doe
 - `any table` stands for code that takes any table it is given (`Table<Text, r>`) or works on tables by itself with `Db.read` and `Db.write`. `Db.put` and `Db.get` use the key-value store.
 - A merge request says the same of each function that it changes. `shadow request show` starts with what is new, and where in the code: `writes members: booking.confirm`.
 
+### Ask only about the changes that matter
+
+`shadow trust env prod --strict` has a person approve every change to `prod`. Once agents promote many small changes a day, most of them say nothing new to whoever reads them. A rule can ask for less:
+
+```sh
+shadow trust env prod --strict --approve widening --writes payments
+```
+
+Now a change waits for a person when it lets `prod` do more:
+
+- It has new effects, grants or routes, points a route at another function, brings in code from a new publisher, or changes the policy, a setting or a secret.
+- A route or a schedule writes a table that it didn't write before, sends labelled data somewhere new, or calls it public (`asPublic`). A table that is only read doesn't count.
+- A field, an operation or a function is no longer `@Secret` or `@Personal`. From then on nothing would tell you where that data goes, so the evidence does it now: `Member.key is no longer secret`.
+- A migration is one-way.
+
+`--writes` names the tables that are worth a look each time. Every change to the code that writes `payments` waits too, even if it does nothing new: the route itself, a function that it calls, a library, or a migration of the table's rows.
+
+```
+prod needs 1 human approval(s) for this change (the code that writes payments changes: POST /pay). Request req_0f3e1701cdcd898a is waiting.
+```
+
+Everything else lands as soon as its tests pass. `shadow check prod` says beforehand whether a change has to wait, and why. A rule holds for the table, not for its name, so renaming `payments` doesn't get around it.
+
 ### New routes go live through promote too
 
 Adding a route is a new way in from the outside, so it gets the same checks as a code change. `shadow env set` only stages it:
@@ -2481,7 +2504,7 @@ The checker follows labelled data and enforces a few rules:
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 
-The review of a change says where labelled data goes: which fields a route answers with, which it sends to which server, and what the code calls public and why (section 10, *What a change does with your data*).
+The review of a change says where labelled data goes: which fields a route answers with, which it sends to which server, and what the code calls public and why (section 10, *What a change does with your data*). It also says which data has lost its label.
 
 Code without labels keeps exactly the hashes it had before labels existed.
 
@@ -2900,7 +2923,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
 | Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
-| Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
+| Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
 | Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
 | Agents | `shadow mcp` |

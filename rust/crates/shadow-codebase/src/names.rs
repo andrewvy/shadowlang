@@ -110,6 +110,18 @@ impl TableNames {
         self.called.get(made).map(Vec::as_slice).unwrap_or_default()
     }
 
+    /// The name that the table called `name` was made with.
+    pub fn made(&self, name: &str) -> Option<&str> {
+        self.called.iter().find(|(_, names)| names.iter().any(|n| n == name)).map(|(made, _)| made.as_str())
+    }
+
+    /// What all tables are called. `acme.*` are those of the library `acme`.
+    pub fn all(&self) -> Vec<String> {
+        let mut all: Vec<String> = self.called.values().flatten().cloned().collect();
+        all.sort_by(|a, b| utf16_cmp(a, b));
+        all
+    }
+
     /// What the table made as `made` is called. One that is gone is called what it was made as,
     /// with a number where another table has that name by now.
     pub fn called(&self, made: &str) -> String {

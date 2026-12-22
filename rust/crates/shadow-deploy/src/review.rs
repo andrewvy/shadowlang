@@ -3,7 +3,7 @@
 
 use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
-use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Sent};
+use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Lowered, Sent};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
@@ -44,6 +44,11 @@ fn table_words(made: &str, called: Option<&str>) -> String {
 
 fn left_line(t: &LeftTable) -> String {
     format!("{} is not used any more; its rows stay in the database", table_words(&t.table, t.called.as_deref()))
+}
+
+pub(crate) fn lowered_line(x: &Lowered) -> String {
+    let word = |l: Label| format!("{l:?}").to_lowercase();
+    format!("{} is no longer {}{}", x.what, word(x.was), x.now.map(|l| format!(", only {}", word(l))).unwrap_or_default())
 }
 
 fn inside_line(x: &Inside) -> String {
@@ -135,6 +140,7 @@ pub fn format_review(r: &Review) -> String {
         && e.config_change.is_none()
         && e.left.is_empty()
         && e.inside.is_empty()
+        && e.lowered.is_empty()
         && back.is_empty()
         && e.data.iter().all(|d| d.news().is_empty())
     {
@@ -172,6 +178,9 @@ pub fn format_review(r: &Review) -> String {
             let news = d.news();
             out.push(format!("  {} {} {does}", if news.writes.is_empty() && news.sends.is_empty() { "~" } else { "!" }, d.route));
         }
+    }
+    for x in &e.lowered {
+        out.push(format!("  ! {}", lowered_line(x)));
     }
     for x in &e.inside {
         out.push(format!("  ! {}", inside_line(x)));
@@ -451,6 +460,7 @@ pub fn format_evidence(e: &Evidence) -> String {
         lines.push(format!("  {table}: {change}{drops}{older}{back}{one_way}"));
     }
     lines.extend(e.left.iter().map(|t| format!("  {}", left_line(t))));
+    lines.extend(e.lowered.iter().map(|x| format!("  {}", lowered_line(x))));
     lines.extend(e.inside.iter().map(|x| format!("  {}", inside_line(x))));
     for l in e.libraries.iter().flatten() {
         lines.push(format!("  library {}: {}", l.alias, library_line(l)));
