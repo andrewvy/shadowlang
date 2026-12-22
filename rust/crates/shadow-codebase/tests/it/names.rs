@@ -641,6 +641,8 @@ struct Sums {
     numbers: BTreeMap<String, i64>,
     /// What each calls: a name, or what that was if it is gone.
     sums: BTreeMap<String, Vec<Result<String, i64>>>,
+    /// The names that are called something else now, or nothing.
+    renamed: BTreeMap<String, Option<String>>,
 }
 
 impl Sums {
@@ -648,26 +650,48 @@ impl Sums {
         self.sums.values().flatten().any(|c| c.as_ref().is_ok_and(|c| c == name))
     }
 
-    /// An edit of the names with this letter: of a number, a sum, or one number less.
+    fn moves(&mut self, from: &str, to: Option<&str>) {
+        let was = self.renamed.iter().find(|(_, now)| now.as_deref() == Some(from)).map_or(from, |(was, _)| was).to_string();
+        self.renamed.insert(was, to.map(str::to_string));
+        let calls = self.sums.values_mut().flatten().filter_map(|c| c.as_mut().ok()).filter(|c| *c == from);
+        calls.for_each(|c| *c = to.expect("nothing calls what is deleted").to_string());
+    }
+
+    /// An edit of the names with this letter: a number less, one or a sum under another name, a
+    /// number that is written, or a sum.
     fn edit(&mut self, rng: &mut Rng, letter: char, new: &str) -> EditRequest {
         let all: Vec<String> = self.numbers.keys().cloned().collect();
         let own: Vec<String> = all.iter().filter(|n| n.starts_with(letter)).cloned().collect();
         let free: Vec<String> = own.iter().filter(|n| !self.is_called(n)).cloned().collect();
-        match rng.below(8) {
+        let sums: Vec<String> = self.sums.keys().filter(|n| n.contains(letter)).cloned().collect();
+        match rng.below(10) {
             0 | 1 if !free.is_empty() => {
                 let name = rng.pick(&free);
                 self.numbers.remove(name);
+                self.moves(name, None);
                 EditRequest { deletes: vec![name.clone()], ..request() }
             }
-            2..=4 => {
+            2 if !own.is_empty() => {
+                let (from, to) = (rng.pick(&own), format!("{letter}{new}"));
+                let n = self.numbers.remove(from).unwrap();
+                self.numbers.insert(to.clone(), n);
+                self.moves(from, Some(&to));
+                rename(from, &to)
+            }
+            3 if !sums.is_empty() => {
+                let (from, to) = (rng.pick(&sums), format!("sum.{letter}{new}"));
+                let calls = self.sums.remove(from).unwrap();
+                self.sums.insert(to.clone(), calls);
+                rename(from, &to)
+            }
+            4..=6 => {
                 let name = if own.is_empty() || rng.below(3) == 0 { format!("{letter}{new}") } else { rng.pick(&own).clone() };
                 let n = 1 + rng.below(3) as i64;
                 self.numbers.insert(name.clone(), n);
                 source(&format!("fn {name}(): Int {{ {n} }}"))
             }
             _ => {
-                let own: Vec<String> = self.sums.keys().filter(|n| n.contains(letter)).cloned().collect();
-                let name = if own.is_empty() || rng.below(3) > 0 { format!("sum.{letter}{new}") } else { rng.pick(&own).clone() };
+                let name = if sums.is_empty() || rng.below(3) > 0 { format!("sum.{letter}{new}") } else { rng.pick(&sums).clone() };
                 let calls: Vec<String> = (0..1 + rng.below(3)).map(|_| rng.pick(&all).clone()).collect();
                 let text = format!("fn {name}(): Int {{ 0{} }}", calls.iter().map(|c| format!(" + {c}()")).collect::<String>());
                 self.sums.insert(name, calls.into_iter().map(Ok).collect());
@@ -682,7 +706,7 @@ impl Sums {
 #[tokio::test]
 async fn any_merges_leave_code_on_what_is_gone() {
     let mut left = 0;
-    for seed in 1..=10u64 {
+    for seed in 1..=20u64 {
         let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
         let mut cb = fresh().await;
         let mut m = Sums { numbers: ["a1", "a2", "a3", "b1", "b2", "b3"].map(|n| (n.to_string(), 1 + rng.below(2) as i64)).into(), ..Sums::default() };
@@ -700,13 +724,20 @@ async fn any_merges_leave_code_on_what_is_gone() {
                 }
                 both.numbers.extend(here.numbers.into_iter().filter(|(n, _)| n.contains(letter)));
                 both.sums.extend(here.sums.into_iter().filter(|(n, _)| n.contains(letter)));
+                both.renamed.extend(here.renamed);
             }
+            let renamed = std::mem::take(&mut both.renamed);
             let mut todos = BTreeSet::new();
             for (name, calls) in &mut both.sums {
                 for c in calls {
-                    if let Some(n) = c.as_ref().ok().filter(|n| !both.numbers.contains_key(*n)) {
-                        *c = Err(m.numbers[n]);
-                        todos.insert(name.clone());
+                    let Ok(n) = c else { continue };
+                    match renamed.get(n) {
+                        Some(Some(now)) => *n = now.clone(),
+                        Some(None) => {
+                            todos.insert(name.clone());
+                            *c = Err(m.numbers[n]);
+                        }
+                        None => {}
                     }
                 }
             }

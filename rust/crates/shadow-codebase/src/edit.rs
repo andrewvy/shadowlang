@@ -1646,7 +1646,7 @@ impl Codebase {
                 }
             }
         }
-        let stranded = if deriving { self.stranded(&ns, &refs)? } else { vec![] };
+        let stranded = if deriving { self.stranded(&ns, &refs, &calls)? } else { vec![] };
         let left = todos.iter().map(|t| t.name.as_str()).chain(stranded.iter().map(|s| s.name.as_str())).collect();
         let written = self.settle(&ns, &refs, &now, &left).await?;
         ns.set_written(written);
@@ -1659,8 +1659,7 @@ impl Codebase {
 
     /// The definitions that changes left with a name that is gone: one side took it away, and the
     /// other's code uses it. Whoever left others behind before has said so.
-    fn stranded(&self, ns: &NsMap, refs: &Refs) -> CbResult<Vec<Stranded>> {
-        let live: HashSet<&String> = ns.values().collect();
+    fn stranded(&self, ns: &NsMap, refs: &Refs, calls: &dyn Fn(&str, &str) -> Vec<Option<String>>) -> CbResult<Vec<Stranded>> {
         let after = Naming::new(self, ns);
         let mut out = vec![];
         for (n, h) in ns {
@@ -1669,9 +1668,9 @@ impl Codebase {
             if matches!(info.kind, Kind::Lib | Kind::Table) || self.is_pinned(ns, n) {
                 continue;
             }
-            for x in info.deps.iter().filter(|x| !live.contains(x) || !self.nameless(x)) {
+            for x in &info.deps {
                 let gone = |w: &String| !ns.contains_key(w) && (refs.came(n) || refs.held(w).is_some()) && after.realiased(w, x).is_none();
-                if let Some(uses) = refs.called(n, x).into_iter().flatten().find(gone) {
+                if let Some(uses) = calls(n, x).into_iter().flatten().find(gone) {
                     out.push(Stranded { name: n.clone(), uses, hash: x.clone() });
                 }
             }
@@ -1772,18 +1771,19 @@ impl Codebase {
     }
 
     /// What must be kept of what the code of `ns` calls things (see [`crate::names`]): what an
-    /// edit wrote or derived again is in `now`, and the rest calls things as it did.
+    /// edit wrote or derived again is in `now`, what it `left` behind calls things as before, and
+    /// so does the rest.
     async fn settle(&mut self, ns: &NsMap, refs: &Refs<'_>, now: &Now, left: &HashSet<&str>) -> CbResult<Written> {
         let after = Naming::new(self, ns);
         let other = refs.reassumed(&after);
         self.load_members(ns, &other).await?;
-        let mut all: Vec<(&String, &String, Uses)> = vec![];
+        let mut out = Written::new();
         for (n, h) in ns {
             if after.is_library(n) {
                 continue;
             }
             let whole = refs.came(n) || left.contains(n.as_str());
-            let uses = match now.get(n) {
+            let mut uses: Uses = match now.get(n) {
                 Some(uses) => uses.clone(),
                 None if other.is_empty() && !whole && refs.kept(n).is_none() => continue,
                 None => {
@@ -1793,17 +1793,11 @@ impl Codebase {
                     deps.chain(kept).map(|x| (x.clone(), refs.called(n, &x))).collect()
                 }
             };
-            all.push((n, h, uses));
-        }
-        let unread: Vec<&String> = all.iter().flat_map(|(_, _, uses)| uses.keys()).filter(|x| self.kind_of(x).is_none()).collect();
-        self.load_shallow(unread).await?;
-        let mut out = Written::new();
-        for (n, h, mut uses) in all {
-            // A table doesn't follow its old shapes and migrations, and code doesn't name an impl that
-            // has no name of its own: any name that holds them will do.
-            let table = self.kind_of(h) == Some(Kind::Table);
-            for (x, names) in uses.iter_mut().filter(|(x, _)| table || self.nameless(x)) {
-                names.iter_mut().for_each(|w| *w = w.take().filter(|w| ns.get(w) == Some(x)));
+            // A table doesn't follow its old shapes and migrations: any name that holds them will do.
+            if self.kind_of(h) == Some(Kind::Table) {
+                for (x, names) in &mut uses {
+                    names.iter_mut().for_each(|w| *w = w.take().filter(|w| ns.get(w) == Some(x)));
+                }
             }
             let kept = after.keep(n, &uses);
             if !kept.is_empty() {
