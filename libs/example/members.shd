@@ -1,0 +1,31 @@
+// An app that people sign in to. The accounts library brings the tables and the pages; the app
+// says how mail goes out and what needs someone signed in. Its router is members.router.
+
+fn members.mail(m: email.Message @Personal): Result<Text, email.Problem> @Personal / {Net<resend.Api>, Secrets} {
+  resend.with(Secrets.get("resend"), "hi@example.com", fn() => email.Email.send(m))
+}
+
+fn members.accounts(_req: Request): Result<accounts.Setup<{Net<resend.Api>, Secrets}>, HttpError> / {Config} {
+  Ok(accounts.setup("Acme", Option.withDefault(Config.get("publicUrl"), "http://localhost:8080"), members.mail))
+}
+
+fn members.home(me: accounts.User, _req: Request): Response {
+  Response.html(200, ui.page("Home", ui.topBar(ui.bar("Acme")), ui.noHead(), <><h1>Hello, {me.name}</h1><p><a href="/account">Your account</a></p></>))
+}
+
+fn members.router(): Router {
+  Router.routes([
+    Route.with(members.accounts, accounts.routes()),
+    Route.with(accounts.signedIn, Router.routes([Route.get("/", members.home)])),
+  ])
+}
+
+test members.seeTheirName {
+  let res = Router.handle(members.router(), accounts.asUser(Request.new("GET", "/", ""), "ada@example.com"));
+  Text.contains(Response.body(res), "Hello, ada")
+}
+
+test members.othersSignInFirst {
+  let page = Request.new("GET", "/", "") |> Request.withHeader("accept", "text/html");
+  Response.header(Router.handle(members.router(), page), "location") == Some("/account/signin?next=%2F") && Response.status(Router.handle(members.router(), Request.new("GET", "/", ""))) == 401
+}
