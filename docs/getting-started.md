@@ -1529,6 +1529,8 @@ fn card(u: User): Html { <p>{u.name}</p> }                       // fine: name i
 fn me(u: User): Html @Personal { <p>{u.name} ({u.email})</p> }   // must be labelled
 ```
 
+A route may answer with a `@Personal` page, not with a `@Secret` one.
+
 **Your own types.** A record has no look of its own, so `{issue}` is an error with a hint. Show a field, or give the type one look for everyone with an impl:
 
 ```shadow
@@ -2366,7 +2368,14 @@ fn contact(m: Member): Text @Personal { m.email }
 
 The checker follows labelled data and enforces a few rules:
 
-- **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. The rule also holds through a function that logs or publishes its parameter, and through a callback.
+- **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. Where the type has an `impl Encode` of its own, what that gives out counts instead. The rule also holds through a function that logs or publishes its parameter, and through a callback.
+- **Secrets stay on the server** (`S0346`). What a route answers, and what a request to another server carries, may be personal but not secret. A handler that returns a `Member` answers with all of it, so no route can have one. Return a type without the key, or say once what a `Member` looks like from outside:
+
+  ```shadow
+  impl Encode<Member> { fn encode(m: Member): Json { Json.object(["id", "email"], [Json.from(m.id), Json.from(m.email)]) } }
+  ```
+
+  The same goes for a streamed answer, a socket, a live view and a guard's refusal. Promote checks it again, for a handler that only the environment names (`--route`) and for an impl that has changed since. A key that another server asks for is best kept as an environment secret: `Request.withAuth` sends it without your code reading it.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
 - **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
@@ -2379,7 +2388,7 @@ The checker follows labelled data and enforces a few rules:
 - **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
 
-Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere public, say why in the code with `asPublic(value, "reason")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
+Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere, say why in the code with `asPublic(value, "reason")`, as in `asPublic(Response.json(201, m), "a new key, shown once to its owner")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
 
 Code without labels keeps exactly the hashes it had before labels existed.
 

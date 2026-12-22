@@ -121,6 +121,38 @@ fn pad(t: Text, n: Int): Text { if n == 0 { \"\" } else { \" \" ++ pad(t, n - 1)
     assert_eq!(id_of(r).0, "S0340");
 }
 
+/// What a library's opaque type says that it looks like from outside counts in the code that pins
+/// the library, though that can't look inside the type itself.
+#[tokio::test]
+async fn a_librarys_type_says_what_leaves_the_server() {
+    let mut lib = fresh().await;
+    let source = "pub opaque type Key = { raw: Text @Secret } for key, shown
+pub fn key(raw: Text): Key { Key { raw: raw } }
+fn shown(k: Key): Text { \"a key of ${Text.length(k.raw)} letters\" }
+impl Encode<Key> { fn encode(k: Key): Text { shown(k) } }
+pub opaque type Open = { raw: Text @Secret } for open, Encode.Open
+pub fn open(raw: Text): Open { Open { raw: raw } }
+impl Encode<Open> { fn encode(k: Open): Text { k.raw } }";
+    edit(&mut lib, source).await;
+    let reg = registry();
+    let signer = publisher("agent:acme").await;
+    publish(&mut lib, &reg, &signer, "acme/keys", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    add_library(&mut app, add("acme/keys", Some(&reg), &[])).await.unwrap();
+    let member = |ty: &str, make: &str| {
+        format!(
+            "type Member = {{ id: Text, key: keys.{ty} }}
+fn show(r: Request): Member {{ Member {{ id: \"m1\", key: keys.{make}(\"k\") }} }}
+fn app(): Router {{ Router.routes([Route.get(\"/\", show)]) }}"
+        )
+    };
+    edit(&mut app, &member("Key", "key")).await;
+    let req = EditRequest { source: Some(member("Open", "open")), author: "agent:test".into(), intent: "test".into(), ..Default::default() };
+    let (id, msg) = id_of(app.edit("main", &req).await);
+    assert_eq!(id, "S0346");
+    assert!(msg.contains("the impl for `keys.Open` gives out secret data"), "{msg}");
+}
+
 #[tokio::test]
 async fn versions_are_immutable_and_their_numbers_must_match_the_api_change() {
     let mut lib = fresh().await;
