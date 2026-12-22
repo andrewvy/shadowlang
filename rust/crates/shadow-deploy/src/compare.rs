@@ -323,7 +323,7 @@ impl Comparison {
             .into_iter()
             .filter(|n| before.get(*n) != after.get(*n) || same_hash.contains(*n))
             // A pinned library is one name (its alias): what it brings along changed with it.
-            .filter(|n| !n.contains('.') || !named.iter().any(|v| v.is_library(n)))
+            .filter(|n| !n.contains('.') || [&before, &after].iter().zip(&named).any(|(ns, v)| ns.contains_key(*n) && !v.is_library(n)))
             .collect();
         names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
         let renamed = renames(&before, &after, &names, wrote);

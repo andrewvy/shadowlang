@@ -314,6 +314,19 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let (intents, o) = compare(&mut cb, Some(&offered), &served).await;
     assert_eq!(intents, None);
     assert_eq!((names(&o), o.follows.clone()), (vec!["geo", "price", "zebra"], vec!["total".to_string(), "totalIsTen".to_string()]));
+
+    // Code of the app's own is shown, also under the library's name: where an older build let it
+    // be, and where it took the place of a library that is gone.
+    let pinned = cb.get_ns(&offered).await.unwrap();
+    let mut own = pinned.clone();
+    own.insert("geo.mine".into(), f.clone());
+    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["geo.mine"]);
+    own.shift_remove("geo");
+    own.shift_remove("geo.side");
+    own.insert("geo.area".into(), pinned["price"].clone());
+    let o = Comparison::new(&mut cb, pinned, own, &[]).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["geo", "geo.area", "geo.mine"]);
 }
 
 /// A version that a merge brought to main was made on the branch first: what it says is the merge.
