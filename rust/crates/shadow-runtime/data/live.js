@@ -10,6 +10,9 @@ s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t)
 // `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
 let eye;
 function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){const t=e.target;eye.unobserve(t);refresh(t).then(ok=>{if(!ok)setTimeout(()=>{if(t.isConnected)eye.observe(t)},3000)})}},{rootMargin:"1000px 0px"});eye.observe(el)}
+// `live-when="back"`: loaded again when the reader comes back to this window, unless they are typing in it.
+const typing=t=>!!t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+addEventListener("focus",()=>{const a=document.activeElement;for(const el of document.querySelectorAll("[live-src][live-when=back]"))if(!(typing(a)&&el.contains(a)))refresh(el)});
 // `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself.
 let spying=0;
 function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
@@ -27,12 +30,22 @@ const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/
 const why=(text,r)=>{try{const j=JSON.parse(text);const m=j&&(j.error&&(j.error.message||j.error)||j.error_description||j.message);if(typeof m==="string"&&m)return m}catch(x){}return text.trim()||r.status+" "+r.statusText};
 const hashed=f=>{const o={},h=new URLSearchParams(location.hash.slice(1));for(const n of(f.getAttribute("live-hash")||"").split(/\s+/))if(n&&h.get(n)!==null)o[n]=h.get(n);return o};
 const same=t=>{try{const u=new URL(t,location.href);return u.origin===location.origin?u.href:null}catch(x){return null}};
+// Goes to a page of this site, else loads this one again. A part of this same page is loaded again too: an address that differs only after the # loads nothing by itself.
+const go=u=>{if(!u)return location.reload();const n=new URL(u);if(!n.hash||n.pathname!==location.pathname||n.search!==location.search)return location.assign(u);location.hash=n.hash;location.reload()};
 const creds=l=>(l||[]).map(c=>typeof c==="string"?{type:"public-key",id:unb64u(c)}:{...c,id:unb64u(c.id)});
 async function passkey(kind,opts){const k=opts.publicKey||opts;const pk={...k,challenge:unb64u(k.challenge)};
 if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentials=creds(k.excludeCredentials);
 const c=await navigator.credentials.create({publicKey:pk});return{registration:{credentialId:b64u(c.rawId),attestationObject:b64u(c.response.attestationObject),clientDataJSON:b64u(c.response.clientDataJSON)}}}
 pk.allowCredentials=creds(k.allowCredentials);const c=await navigator.credentials.get({publicKey:pk});
 return{assertion:{credentialId:b64u(c.rawId),authenticatorData:b64u(c.response.authenticatorData),clientDataJSON:b64u(c.response.clientDataJSON),signature:b64u(c.response.signature)}}}
+const closed=x=>{const n=x&&x.name;return n==="NotAllowedError"?"the passkey prompt was closed":n==="InvalidStateError"?"that passkey is already on this account":"the passkey did not answer"};
+// `live-copy="id"`: a button that copies the text of that element, or of the one before it when it names none.
+document.addEventListener("click",async e=>{const b=e.target&&e.target.closest&&e.target.closest("[live-copy]");if(!b)return;
+const id=b.getAttribute("live-copy"),el=id?document.getElementById(id):b.previousElementSibling;if(!el)return;
+try{await navigator.clipboard.writeText(el.textContent);b.setAttribute("live-copied","");setTimeout(()=>b.removeAttribute("live-copied"),2000)}catch(x){getSelection().selectAllChildren(el)}});
+// `live-key="/"`: that key goes to the field, or presses the link or button, while nothing is being typed.
+document.addEventListener("keydown",e=>{if(e.defaultPrevented||e.ctrlKey||e.metaKey||e.altKey||typing(e.target))return;
+for(const el of document.querySelectorAll("[live-key]"))if(el.getAttribute("live-key")===e.key){e.preventDefault();if(/^(A|BUTTON)$/.test(el.tagName))el.click();else el.focus();return}});
 // What a form holds now is what a reset goes back to.
 const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
 // `live-auto`: sent whenever one of its fields changes; what changes while it is being sent goes next.
@@ -50,26 +63,27 @@ if(!r.ok){say(f,why(text,r));return}
 const pk=f.getAttribute("live-passkey");
 if(pk!==null){if(!window.PublicKeyCredential||!navigator.credentials){say(f,"this browser has no passkeys");return}
 const kind=/^(signup|create|register)$/.test(pk)?"create":"get";let answer;
-try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+try{answer=await passkey(kind,JSON.parse(text))}catch(x){say(f,closed(x));return}
 const o=hashed(f);for(const[k,v]of fd)if(typeof v==="string"&&v!=="")o[k]=v;
 const finish=f.getAttribute("live-finish")||action.replace(/\/begin(?=$|\?)/,"/finish");
 r=await fetch(finish,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...answer}),credentials:"same-origin"});text=await r.text();
 if(!r.ok){say(f,why(text,r));return}
 const next=f.getAttribute("live-next");if(next!==null){const nu=same(next);if(!nu){say(f,"live-next is not on this site");return}let d={};try{d=JSON.parse(text)||{}}catch(x){}
 while(d.request&&d.done!==true){if(typeof d.message==="string")say(f,d.message);let more;
-try{more=await passkey("get",d.request)}catch(x){say(f,x&&x.name==="NotAllowedError"?"the passkey prompt was closed":"the passkey did not answer");return}
+try{more=await passkey("get",d.request)}catch(x){say(f,closed(x));return}
 r=await fetch(nu,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...more}),credentials:"same-origin"});text=await r.text();
 if(!r.ok){say(f,why(text,r));return}try{d=JSON.parse(text)||{}}catch(x){d={}}}
 if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet");return}}}
-sent=true;
+sent=true;let data={};try{data=JSON.parse(text)||{}}catch(x){}
+const val=k=>data[k]==null?"":String(data[k]);
+// `live-show="id"`: that element shows what the server answered, each `live-value="key"` in it one value. For what is seen once and belongs in no address.
+const show=attr("live-show"),box=show&&document.getElementById(show);if(box){for(const el of box.querySelectorAll("[live-value]"))el.textContent=val(el.getAttribute("live-value"));box.hidden=false}
 // `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
 const parts=attr("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
-const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
-const then=attr("live-then");if(!then){location.reload();return}
-let data={};try{data=JSON.parse(text)||{}}catch(x){}
-const val=k=>data[k]==null?"":String(data[k]),whole=/^\{(\w+)\}$/.exec(then);
-const u=same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k))));
-if(u)location.assign(u);else location.reload()}
+const done=attr("live-done");if(done!==null){go(same(done));return}
+const then=attr("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
+const whole=/^\{(\w+)\}$/.exec(then);
+go(same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k)))))}
 catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;
 const again=f.__again;f.__again=false;if(auto&&!sent)f.reset();else if(again)f.requestSubmit()}});
 function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
