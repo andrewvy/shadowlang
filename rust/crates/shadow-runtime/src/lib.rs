@@ -13,6 +13,7 @@ mod cost;
 pub mod crypto;
 pub mod durable;
 pub mod eval;
+pub mod grown;
 pub mod handlers;
 pub mod html;
 pub mod http;

@@ -1,0 +1,197 @@
+//! Rows whose type only got more optional fields move without a migration written for them.
+//!
+//! `type Task = { title: Text }` that becomes `type Task = { title: Text, due: Option<Text> }`
+//! has one way up, with `None` for `due`, and one way down, without it. So such a pair of shapes
+//! has edges between them as if the table had declared both migrations. What an edge does is
+//! written in place of its function's hash, so the database's own record of its migrations
+//! ([`crate::tables::Edge`]) is enough to go back along one:
+//!
+//!   +{"add":["due"]}                          up: due is None
+//!   -{"add":["due"]}                          down: no due
+//!   +{"in":{"lines":{"add":["note"]}}}        up: every row's lines get a note
+//!
+//! A type with a field less, a field of another type, or a new field that isn't optional has no
+//! such edges: what to do with those is the app's to say.
+
+use crate::tables::{Edge, row_tag};
+use crate::value::{Str, Value};
+use serde::{Deserialize, Serialize};
+use shadow_core::ast::{Def, Type, TypeDef, plain_name};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// The fields that a value's type got.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Grown {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    add: Vec<String>,
+    /// The fields with values that have new fields themselves.
+    #[serde(default, rename = "in", skip_serializing_if = "BTreeMap::is_empty")]
+    within: BTreeMap<String, Grown>,
+}
+
+/// Finds a definition by its hash.
+pub type Find<'a> = &'a dyn Fn(&str) -> Option<Arc<Def>>;
+
+/// The edges between two shapes, if `to` is `from` with more optional fields. None if it isn't.
+pub fn grown_edges(find: Find, from: &Type, to: &Type) -> Option<[Edge; 2]> {
+    let grown = grow(find, from, to, 0)?;
+    let how = serde_json::to_string(&grown).ok()?;
+    let (from, to) = (row_tag(from), row_tag(to));
+    Some([Edge { from: from.clone(), to: to.clone(), fn_: format!("+{how}") }, Edge { from: to, to: from, fn_: format!("-{how}") }])
+}
+
+/// `v` moved along an edge of [`grown_edges`]. None if `f` is a function's hash.
+pub fn along(f: &str, v: &Value) -> Option<Value> {
+    let (up, how) = match f.split_at_checked(1)? {
+        ("+", how) => (true, how),
+        ("-", how) => (false, how),
+        _ => return None,
+    };
+    Some(convert(&serde_json::from_str(how).ok()?, up, v))
+}
+
+/// Types nested deeper than this are left to the app.
+const DEPTH: usize = 32;
+
+fn grow(find: Find, from: &Type, to: &Type, depth: usize) -> Option<Grown> {
+    if from == to {
+        return Some(Grown::default());
+    }
+    match (from, to) {
+        (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => grow(find, a, b, depth),
+        (Type::Named { h, args }, Type::Named { h: h2, args: args2 }) if args == args2 && depth < DEPTH => {
+            let (was, now) = (find(h)?, find(h2)?);
+            let (Def::Type(was), Def::Type(now)) = (&*was, &*now) else { return None };
+            grow_record(find, was, now, depth)
+        }
+        _ => None,
+    }
+}
+
+fn grow_record(find: Find, was: &TypeDef, now: &TypeDef, depth: usize) -> Option<Grown> {
+    if plain_name(&was.name) != plain_name(&now.name) || was.params != now.params || was.opaque.is_some() || now.opaque.is_some() {
+        return None;
+    }
+    let (old, new) = (was.record.as_ref()?, now.record.as_ref()?);
+    let label = |t: &TypeDef, f: &str| t.labels.as_ref().and_then(|l| l.get(f)).copied();
+    let mut out = Grown::default();
+    for (f, t) in old {
+        let (_, t2) = new.iter().find(|(f2, _)| f2 == f)?;
+        // A type inside itself is another type than before all the way down.
+        if names_itself(t) || label(was, f) != label(now, f) {
+            return None;
+        }
+        let g = grow(find, t, t2, depth + 1)?;
+        if g != Grown::default() {
+            out.within.insert(f.clone(), g);
+        }
+    }
+    for (f, t) in new.iter().filter(|(f, _)| !old.iter().any(|(f2, _)| f2 == f)) {
+        if !matches!(t, Type::Option { .. }) {
+            return None;
+        }
+        out.add.push(f.clone());
+    }
+    Some(out)
+}
+
+fn names_itself(t: &Type) -> bool {
+    match t {
+        Type::SelfRef { .. } => true,
+        Type::List { a } | Type::Option { a } => names_itself(a),
+        Type::Named { args, .. } => args.iter().flatten().any(names_itself),
+        _ => false,
+    }
+}
+
+fn convert(g: &Grown, up: bool, v: &Value) -> Value {
+    match v {
+        Value::List(xs) => Value::list(xs.iter().map(|x| convert(g, up, x)).collect()),
+        // The value of an `Option`: `grow` goes into no other type with constructors.
+        Value::Ctor(c) => Value::ctor(&c.c, c.a.iter().map(|x| convert(g, up, x)).collect()),
+        Value::Rec(r) => {
+            let mut out: crate::value::Fields = r
+                .iter()
+                .filter(|(f, _)| up || !g.add.contains(f))
+                .map(|(f, x)| (Str::from(f.as_str()), g.within.get(f).map_or_else(|| x.clone(), |g| convert(g, up, x))))
+                .collect();
+            if up {
+                out.extend(g.add.iter().map(|f| (Str::from(f.as_str()), Value::none())));
+            }
+            Value::rec(out)
+        }
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn named(h: &str) -> Type {
+        Type::Named { h: h.into(), args: None }
+    }
+
+    fn option(a: Type) -> Type {
+        Type::Option { a: Box::new(a) }
+    }
+
+    fn list(a: Type) -> Type {
+        Type::List { a: Box::new(a) }
+    }
+
+    /// A type's hash, name and fields.
+    type Made<'a> = (&'a str, &'a str, &'a [(&'a str, Type)]);
+
+    fn defs(types: &[Made]) -> HashMap<String, Arc<Def>> {
+        let def = |name: &str, fields: &[(&str, Type)]| {
+            let fields: Vec<_> = fields.iter().map(|(f, t)| (f.to_string(), t.clone())).collect();
+            Def::Type(serde_json::from_value(serde_json::json!({ "name": name, "record": fields })).unwrap())
+        };
+        types.iter().map(|(h, name, fields)| (h.to_string(), Arc::new(def(name, fields)))).collect()
+    }
+
+    fn way(types: &[Made]) -> Option<[Edge; 2]> {
+        let defs = defs(types);
+        grown_edges(&|h| defs.get(h).cloned(), &named("old"), &named("new"))
+    }
+
+    #[test]
+    fn new_optional_fields_have_a_way_up_and_down_at_any_depth() {
+        let [up, down] = way(&[
+            ("old", "Order", &[("id", Type::Int), ("lines", list(named("line1")))]),
+            ("new", "Order", &[("note", option(Type::Text)), ("id", Type::Int), ("lines", list(named("line2")))]),
+            ("line1", "Line", &[("sku", Type::Text)]),
+            ("line2", "Line", &[("sku", Type::Text), ("size", option(Type::Int))]),
+        ])
+        .unwrap();
+        assert_eq!((up.from.as_str(), up.to.as_str(), up.fn_.as_str()), ("old", "new", r#"+{"add":["note"],"in":{"lines":{"add":["size"]}}}"#));
+        assert_eq!((down.from.as_str(), down.to.as_str()), ("new", "old"));
+        let rec = |fields: Vec<(&str, Value)>| Value::rec(fields.into_iter().map(|(f, v)| (Str::from(f), v)).collect::<crate::value::Fields>());
+        let old = rec(vec![("id", Value::Int(1)), ("lines", Value::list(vec![rec(vec![("sku", Value::text("a"))])]))]);
+        let new = along(&up.fn_, &old).unwrap();
+        let line = rec(vec![("sku", Value::text("a")), ("size", Value::none())]);
+        let want = rec(vec![("id", Value::Int(1)), ("lines", Value::list(vec![line])), ("note", Value::none())]);
+        assert!(crate::value::value_equals(&new, &want));
+        assert!(crate::value::value_equals(&along(&down.fn_, &new).unwrap(), &old));
+        assert!(along("sh2_00", &old).is_none(), "a function's hash is not such an edge");
+    }
+
+    #[test]
+    fn any_other_change_is_the_apps_to_say() {
+        let old: Made = ("old", "Task", &[("title", Type::Text)]);
+        for (what, name, new) in [
+            ("a field that isn't optional", "Task", &[("title", Type::Text), ("done", Type::Bool)][..]),
+            ("a field of another type", "Task", &[("title", option(Type::Text))]),
+            ("a field with another name", "Task", &[("name", Type::Text)]),
+            ("another type", "Note", &[("title", Type::Text), ("due", option(Type::Text))]),
+        ] {
+            assert_eq!(way(&[old, ("new", name, new)]), None, "{what}");
+        }
+        let parts = ("parts", list(Type::SelfRef { args: None }));
+        let tree = [parts.clone(), ("note", option(Type::Text))];
+        assert_eq!(way(&[("old", "Tree", &[parts]), ("new", "Tree", &tree)]), None, "a type inside itself");
+    }
+}

@@ -26,8 +26,9 @@
 //!   _shadow_meta        the environment this database belongs to
 //!   _shadow_jobs        jobs queued by transactions that went in, until the runner queues them
 //!   _shadow_tables      each table's current shape, key type, row type and columns
-//!   _shadow_edges       every migration a version declared, so an older version
-//!                       rolled back to can use a newer one's `down`
+//!   _shadow_edges       every migration a version declared, or that its optional fields needed
+//!                       (shadow_runtime::grown), so an older version rolled back to can use a
+//!                       newer one's `down`
 //!   _shadow_kept        fields a migration dropped, by table, key and shape, for the way back
 //!   _shadow_versions    the row shapes each version uses that the environment can go to
 //!   _shadow_migrations  a log of what migrated, when, and how many rows
@@ -55,6 +56,7 @@ use shadow_core::short_hash;
 use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, each_reached, rt_error, rt_error_with};
+use shadow_runtime::grown;
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
 use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
@@ -581,13 +583,24 @@ impl SqlTables {
     }
 
     fn record_edges(&self, c: &mut Conn, d: &TableDef) -> Result<(), Error> {
-        for e in def_edges(d).into_iter().filter(|e| e.fn_ != IDENTITY) {
+        self.record(c, &d.name, &def_edges(d))
+    }
+
+    /// The edges to `row` from the shapes a table has or had that lack only optional fields of it.
+    fn grown(&self, held: &Held, row: &Type) -> Vec<Edge> {
+        let find = |h: &str| self.defs.get(h).ok();
+        let shapes = held.left.iter().map(|l| &l.row_type).chain([&held.row_type]);
+        shapes.filter_map(|t| grown::grown_edges(&find, t, row)).flatten().collect()
+    }
+
+    fn record(&self, c: &mut Conn, table: &str, edges: &[Edge]) -> Result<(), Error> {
+        for e in edges.iter().filter(|e| e.fn_ != IDENTITY) {
             run(
                 c,
                 Stmt::Insert {
                     table: "_shadow_edges".into(),
                     columns: strs(&["name", "src", "dst", "fn"]),
-                    values: vec![txt(&d.name), txt(&e.from), txt(&e.to), txt(&e.fn_)],
+                    values: vec![txt(table), txt(&e.from), txt(&e.to), txt(&e.fn_)],
                     key: strs(&["name", "src", "dst"]),
                     conflict: Conflict::Ignore,
                 },
@@ -663,6 +676,9 @@ impl SqlTables {
     }
 
     fn pure(&self, f: &str, v: Value) -> Result<Value, Error> {
+        if let Some(v) = grown::along(f, &v) {
+            return Ok(v);
+        }
         let rt = Runtime::new(self.defs.clone(), RuntimeOptions { handler: Arc::new(NoEffects), granted: Some(HashSet::new()), fuel: Some(1_000_000) });
         rt.call(f, vec![v])
     }
@@ -762,10 +778,18 @@ impl SqlTables {
             self.set_held(c, &Held { def: h.into(), ..next })?;
             return Ok(vec![step]);
         }
-        let own = table_edges(self.defs.as_ref(), d);
+        let mut own = table_edges(self.defs.as_ref(), d);
         let mut edges = own.clone();
         edges.extend(self.stored_edges(c, &d.name)?);
-        let Some(way) = self.way(&cur, &edges, d, &tag)? else {
+        let mut way = self.way(&cur, &edges, d, &tag)?;
+        if way.is_none() {
+            let grown = self.grown(&cur, &d.row);
+            self.record(c, &d.name, &grown)?;
+            own.extend(grown.clone());
+            edges.extend(grown);
+            way = self.way(&cur, &edges, d, &tag)?;
+        }
+        let Some(way) = way else {
             // No migration leads there, which is fine for a table with no rows.
             let n = self.count(c, &d.name, Expr::True)?;
             if n > 0 {
