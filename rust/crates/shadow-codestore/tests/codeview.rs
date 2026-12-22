@@ -460,11 +460,12 @@ async fn names_a_part_at_a_time() {
     // No room for all of it: only what is in no module.
     let v = ok(&w, &t, "/v1/code/tree?room=7").await;
     assert_eq!((v["all"].as_bool(), list(&v)), (Some(false), ("home orders".to_string(), 2, 0)));
-    assert_eq!(v["names"][0]["sig"], "fn() -> Text");
+    assert_eq!(v["names"][0]["sig"], "(): Text");
 
     // A module: its names, those below it, its page. One of a library too.
     let v = ok(&w, &t, "/v1/code/tree?of=shop.cart").await;
     assert_eq!(list(&v), ("shop.cart.isEmpty shop.cart.total".to_string(), 2, 0));
+    assert_eq!((&v["names"][1]["sig"], &v["names"][1]["module"]), (&Value::from("(xs: List<shop.Item>): Int"), &Value::from("shop.cart")));
     assert_eq!(modules(&v), [("shop.cart.tax".to_string(), 1)]);
     assert!(v["page"].to_string().contains("about to buy"), "{v}");
     assert_eq!(modules(&ok(&w, &t, "/v1/code/tree?of=shop").await), [("shop.cart".to_string(), 2), ("shop.cart.tax".into(), 1)]);

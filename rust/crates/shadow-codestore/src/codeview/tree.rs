@@ -17,7 +17,8 @@
 //! has. For a part of a pinned library those are the library's, and `lib` is its alias.
 //!
 //! `room` is how many names to send (200 when left out), `from` the first of them, and `brief=0`
-//! leaves out all but their names and kinds. `total` counts the names that were asked for.
+//! leaves out all but their names and kinds. `total` counts the names that were asked for. A
+//! function's `sig` is the head of its source, `(n: Int): Text`, and `module` is what a name is in.
 
 use super::{R, add_brief, add_readme, err, guides_of};
 use serde_json::{Value, json};
@@ -191,8 +192,15 @@ async fn list(envs: &mut Environments, ns: &NsMap, map: &DocMap, names: &[Name<'
         }
         let docs = envs.cb.docs_of(ns, map, some.iter().map(|n| n.name.to_string()).collect()).await;
         envs.cb.preload_docs(docs).await;
-        for row in envs.cb.ls_of(ns, some.iter().map(|n| n.name)) {
+        let naming = envs.cb.naming(ns);
+        for (row, n) in envs.cb.ls_of(ns, some.iter().map(|n| n.name)).into_iter().zip(&some) {
             let mut r = serde_json::to_value(&row).unwrap_or_default();
+            if let Some(head) = envs.cb.head(&naming, n.name, &row.hash) {
+                r["sig"] = json!(head.trim_start_matches("fn ").strip_prefix(n.name).unwrap_or(&head));
+            }
+            if !n.module.is_empty() {
+                r["module"] = json!(n.module);
+            }
             add_brief(envs, ns, map, &row.name, &mut r).await;
             rows.push(r);
         }

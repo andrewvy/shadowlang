@@ -725,7 +725,7 @@ async fn about(envs: &mut Environments, ns: &NsMap, map: &DocMap, own: &str, cod
     let heads: Vec<Option<String>> = names
         .iter()
         .map(|n| match ns.get(*n) {
-            Some(h) => envs.cb.print(&naming, n, h, &[]).map(|s| head(&s)),
+            Some(h) => envs.cb.head(&naming, n, h).or_else(|| envs.cb.print(&naming, n, h, &[]).map(|s| first_lines(&s))),
             None => shadow_lang::core::builtin(n).map(|b| format!("{n}{}", builtin_sig(&b.sig))),
         })
         .collect();
@@ -743,14 +743,9 @@ async fn about(envs: &mut Environments, ns: &NsMap, map: &DocMap, own: &str, cod
     out
 }
 
-/// A function's source without its body, and at most the first lines of anything else's.
-fn head(source: &str) -> String {
+fn first_lines(source: &str) -> String {
     let mut lines = source.lines();
-    let first = lines.next().unwrap_or_default();
-    if first.starts_with("fn ") {
-        return first.strip_suffix(" {").unwrap_or(first).to_string();
-    }
-    let mut out: Vec<&str> = std::iter::once(first).chain(lines.by_ref().take(ABOUT_LINES - 1)).collect();
+    let mut out: Vec<&str> = lines.by_ref().take(ABOUT_LINES).collect();
     if lines.next().is_some() {
         out.push("…");
     }

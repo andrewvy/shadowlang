@@ -460,6 +460,17 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
     if test {
         return format!("test {name} {{\n{text}\n}}");
     }
+    match print_head(name, d, names) {
+        head if head.is_empty() => head,
+        head => format!("{head} {{\n{text}\n}}"),
+    }
+}
+
+/// A function's source without its body: what it is called with, and what it gives.
+pub fn print_head(name: &str, d: &TermDef, names: &dyn Names) -> String {
+    let tps = tps_of(d);
+    let ExprKind::Lam { params, .. } = &d.body.k else { return String::new() };
+    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
     let im = implicit_msg_param(d);
     let mut stps: Vec<String> = tps.iter().enumerate().map(|(i, n)| if Some(i) == im { IMPLICIT_MSG.to_string() } else { n.clone() }).collect();
     stps.push(IN_SIGNATURE.to_string());
@@ -477,9 +488,8 @@ fn print_term(name: &str, d: &TermDef, test: bool, h: &str, names: &dyn Names) -
             format!("{}: {}", x.n, print_labelled(&x.t, names, None, &stps, Some(Labels::new(inside, format!("({i})"), whole))))
         })
         .collect();
-    let Type::Fn { ret, eff, .. } = &d.sig else { return String::new() };
     format!(
-        "fn {name}{}({}): {}{} {{\n{text}\n}}",
+        "fn {name}{}({}): {}{}",
         print_tparams(&shown, d.tparams.as_deref(), Some(names)),
         ps.join(", "),
         print_labelled(ret, names, None, &stps, Some(Labels::new(inside, "()".into(), labels.and_then(|l| l.ret)))),
