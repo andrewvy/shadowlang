@@ -78,6 +78,67 @@ fn answers(): List<Bool> {
     );
 }
 
+/// Two buttons that look the same are not equal when a click sends something else. Where the
+/// function of an event is written makes no difference, nor does what else is in scope there.
+#[test]
+fn markup_is_the_same_only_when_its_events_send_the_same() {
+    check(
+        r#"
+type Msg = Typed(Text) | Sent(Text) | Named(Int, Text)
+fn same<a: Eq>(x: a, y: a): Bool { x == y }
+fn typed(): Html<Msg> { <input on:input={fn(t: Text) => Typed(t)} /> }
+fn sent(): Html<Msg> { <input on:input={fn(t: Text) => Sent(t)} /> }
+fn typedToo(n: Int): Html<Msg> { let m = n + 1; if m > 0 { <input on:input={fn(t: Text) => Typed(t)} /> } else { sent() } }
+fn code(): List<Bool> { [same(typed(), typed()), typed() == typedToo(1), typed() == sent(), [Some(typed())] == [Some(sent())], typed() != sent()] }
+
+fn ending(end: Text, _n: Int): Html<Msg> { <input on:input={fn(t: Text) => Typed(t ++ end)} /> }
+fn endingToo(end: Text): Html<Msg> { <input on:input={fn(t: Text) => Typed(t ++ end)} /> }
+fn starting(start: Text): Html<Msg> { <input on:input={fn(t: Text) => Typed(start ++ t)} /> }
+fn held(): List<Bool> {
+  [ending("a", 1) == ending("a", 2), ending("a", 1) == ending("b", 1), ending("a", 1) == endingToo("a"), endingToo("a") == endingToo("b"), endingToo("a") == starting("a")]
+}
+
+fn both(a: Int, b: Text): Html<Msg> { <input on:input={fn(t: Text) => match Text.toInt(t) { Some(n) => Named(n + a, b), None => Named(a, t ++ b) }} /> }
+fn bothToo(b: Text, a: Int): Html<Msg> { <input on:input={fn(t: Text) => match Text.toInt(t) { Some(n) => Named(n + a, b), None => Named(a, t ++ b) }} /> }
+fn inOrder(): List<Bool> { [both(1, "x") == bothToo("x", 1), both(1, "x") == bothToo("x", 2), both(1, "x") == bothToo("y", 1)] }
+
+// A lambda in a handler's clause is made by the evaluator, the others by compiled code.
+effect Ask { fn ask(): Html<Msg> }
+fn asked(end: Text): Html<Msg> {
+  handle Ask.ask() with Ask { ask() => resume(<input on:input={fn(t: Text) => Typed(t ++ end)} />) }
+}
+fn evaluated(): List<Bool> { [same(asked("a"), asked("a")), asked("a") == asked("b"), asked("a") == endingToo("a"), endingToo("b") == asked("a")] }
+
+fn shown<a: Show>(x: a): Html<Msg> { <input on:input={fn(t: Text) => Typed(t ++ Show.show(x))} /> }
+type Loud = { n: Int }
+impl Show<Loud> { fn show(l: Loud): Text { "!" ++ Int.toText(l.n) } }
+impl quiet: Show<Loud> { fn show(l: Loud): Text { Int.toText(l.n) } }
+fn byImpl(): List<Bool> {
+  let l = Loud { n: 1 };
+  let quietly = shown(l, using quiet);
+  [same(shown(1), shown(1)), shown(1) == shown(2), shown(l) == shown(Loud { n: 1 }), shown(l) == quietly]
+}
+
+fn evens(n: Int): Html<Msg> { if n == 0 { <input on:input={fn(t: Text) => if Html.render(odds(0)) == t { Typed("") } else { Typed(t) }} /> } else { odds(n - 1) } }
+fn odds(n: Int): Html<Msg> { if n == 0 { <input on:input={fn(t: Text) => if Html.render(evens(0)) == t { Typed("") } else { Typed(t) }} /> } else { evens(n - 1) } }
+fn inCycles(): List<Bool> { [evens(0) == odds(1), evens(0) == odds(0)] }
+
+fn files(): Response { Response.stream(200, "text/plain", fn() => Stream.write("a")) }
+fn files2(): Response { Response.stream(200, "text/plain", fn() => Stream.write("b")) }
+fn streams(): List<Bool> { [same(files(), files()), files() == files2()] }
+"#,
+        &[
+            ("code", "[true, true, false, false, true]"),
+            ("held", "[true, false, true, false, false]"),
+            ("inOrder", "[true, false, false]"),
+            ("evaluated", "[true, false, true, false]"),
+            ("byImpl", "[true, false, true, false]"),
+            ("inCycles", "[true, false]"),
+            ("streams", "[true, false]"),
+        ],
+    );
+}
+
 /// A price is the same however many places it is written with; a day comes as text.
 const PRICE_AND_DAY: &str = r#"
 opaque type Price = { units: Int, places: Int } for price.of, price.cents, Eq.Price

@@ -13,6 +13,7 @@ use base64::Engine;
 use indexmap::IndexMap;
 use shadow_core::ast::{Def, Expr, Type};
 use shadow_core::hash::{short_hash, write_number, write_string};
+use shadow_lang::core::{reads, settled};
 use std::fmt;
 use std::sync::Arc;
 
@@ -827,6 +828,14 @@ impl Drop for Fields {
 }
 
 impl Closure {
+    /// The local with this de Bruijn index around the lambda, if its code reads it.
+    fn local(&self, i: u32) -> Option<&Value> {
+        match &self.vm {
+            Some(vm) => vm.code.around.iter().position(|&a| a == i).and_then(|k| vm.caps.get(k)),
+            None => self.env.get(i),
+        }
+    }
+
     /// Move the captured values that hold others into `todo`.
     fn drain_into(&mut self, todo: &mut Vec<Value>) {
         let mut env = self.env.0.take();
@@ -1410,14 +1419,14 @@ pub fn value_equals(a: &Value, b: &Value) -> bool {
 /// The answer is None once `left` is used up. What it takes depends on what the values hold, never
 /// on whether they share memory.
 pub fn equals_within(a: &Value, b: &Value, left: &mut usize) -> Option<bool> {
-    Equality { left, later: Vec::new(), code: false }.run(a, b, false)
+    Equality { left, later: Vec::new() }.run(a, b, false)
 }
 
 /// Whether two functions are the same code and hold the same values, so that whatever one of
-/// them takes the other takes too. (`==` says so of a lambda only when it is one value.)
+/// them takes the other takes too.
 pub fn same_function(a: &Value, b: &Value) -> bool {
     let mut left = usize::MAX;
-    Equality { left: &mut left, later: Vec::new(), code: true }.run(a, b, true) == Some(true)
+    Equality { left: &mut left, later: Vec::new() }.run(a, b, true) == Some(true)
 }
 
 /// The levels of two values compared by recursion before the rest waits on a list.
@@ -1427,8 +1436,6 @@ struct Equality<'a, 'l> {
     left: &'l mut usize,
     /// Pairs found too deep to compare where they are.
     later: Vec<(&'a Value, &'a Value, bool)>,
-    /// Compare lambdas by their code and what they captured.
-    code: bool,
 }
 
 impl<'a> Equality<'a, '_> {
@@ -1459,8 +1466,34 @@ impl<'a> Equality<'a, '_> {
         }
     }
 
+    /// Whether two lambdas do the same: the same code, wherever it is written, with the same
+    /// values in what it reads of the code around it.
+    fn lambdas(&mut self, x: &'a Closure, y: &'a Closure, json: bool, depth: u32) -> Option<bool> {
+        let (p, q) = (reads(x.lam.get()), reads(y.lam.get()));
+        pay(self.left, p.nodes)?;
+        let same_code = || {
+            let alike = (p.nodes, p.locals.len(), p.dicts.len(), p.cycle) == (q.nodes, q.locals.len(), q.dicts.len(), q.cycle);
+            alike && (!p.cycle || x.comp == y.comp) && settled(x.lam.get(), &p) == settled(y.lam.get(), &q)
+        };
+        if !x.lam.is(&y.lam) && !same_code() {
+            return Some(false);
+        }
+        let locals = p.locals.iter().zip(&q.locals).map(|(&i, &j)| (x.local(i), y.local(j)));
+        let dicts = p.dicts.iter().zip(&q.dicts).map(|(&i, &j)| (x.dicts.get(i as usize), y.dicts.get(j as usize)));
+        for held in locals.chain(dicts) {
+            let same = match held {
+                (Some(a), Some(b)) => self.pair(a, b, json, depth)?,
+                (a, b) => a.is_none() && b.is_none(),
+            };
+            if !same {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// `json`: inside a request, response or Html, two values are equal when they write the
-    /// same JSON (so any two closures are, and a record's field order counts).
+    /// same JSON (so a record's field order counts).
     fn pair(&mut self, a: &'a Value, b: &'a Value, json: bool, depth: u32) -> Option<bool> {
         use Value as V;
         if depth >= COMPARE_ON_STACK {
@@ -1503,14 +1536,7 @@ impl<'a> Equality<'a, '_> {
                 }
                 x.len() == y.len() && x.keys().eq(y.keys()) && self.all(x.values().zip(y.values()), true, d)?
             }
-            (V::Clo(x), V::Clo(y)) if self.code => {
-                let caps = |c: &'a Closure| c.vm.iter().flat_map(|f| &f.caps).chain(c.env.iter());
-                x.lam.is(&y.lam)
-                    && x.vm.is_some() == y.vm.is_some()
-                    && self.all(x.dicts.iter().zip(y.dicts.iter()), json, d)?
-                    && self.all(caps(x).zip(caps(y)), json, d)?
-            }
-            (V::Clo(x), V::Clo(y)) => json || Arc::ptr_eq(x, y),
+            (V::Clo(x), V::Clo(y)) => self.lambdas(x, y, json, d)?,
             (V::Sd(x), V::Sd(y)) => {
                 let (p, q) = (&x.with, &y.with);
                 let others = |w: &'a With| w.others.iter().map(|(.., v)| v);

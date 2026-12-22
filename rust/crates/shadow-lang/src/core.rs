@@ -894,6 +894,82 @@ pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     f(e);
 }
 
+/// For each of [children], how many locals it has in scope beside those of `e`.
+fn child_binds(e: &Expr) -> Vec<u32> {
+    match &e.k {
+        ExprKind::Lam { params, .. } => vec![params.len() as u32],
+        ExprKind::Let { .. } => vec![0, 1],
+        ExprKind::Match { cases, .. } => std::iter::once(0).chain(cases.iter().map(|c| pat_binds(&c.pat).len() as u32)).collect(),
+        ExprKind::Handle { state, ops, ret, .. } => {
+            let kept = state.is_some() as u32;
+            let clauses = ops.iter().chain(ret.as_deref()).map(|c| kept + c.names.len() as u32);
+            state.iter().map(|_| 0).chain([0]).chain(clauses).collect()
+        }
+        _ => vec![0; children(e).len()],
+    }
+}
+
+/// What an expression takes from the code around it, in the order it does, each once.
+#[derive(Default)]
+pub struct Reads {
+    /// Locals, by their de Bruijn index around the expression.
+    pub locals: Vec<u32>,
+    /// Dictionaries of the definition it is in.
+    pub dicts: Vec<u32>,
+    /// Whether it names a member of that definition's own cycle.
+    pub cycle: bool,
+    /// How many nodes it has.
+    pub nodes: usize,
+}
+
+pub fn reads(e: &Expr) -> Reads {
+    fn add(to: &mut Vec<u32>, i: u32) {
+        if !to.contains(&i) {
+            to.push(i);
+        }
+    }
+    // `own`: how many locals in scope at `e` are the expression's.
+    fn go(e: &Expr, own: u32, r: &mut Reads) {
+        r.nodes += 1;
+        match &e.k {
+            ExprKind::Local { i } if *i >= own => add(&mut r.locals, i - own),
+            ExprKind::Dict { i } => add(&mut r.dicts, *i),
+            ExprKind::CRef { .. } => r.cycle = true,
+            _ => {}
+        }
+        for (c, n) in children(e).into_iter().zip(child_binds(e)) {
+            go(c, own + n, r);
+        }
+    }
+    let mut r = Reads::default();
+    go(e, 0, &mut r);
+    r
+}
+
+/// `e` with what it takes from the code around it numbered as in `r`, which [reads] found, and
+/// without its place in the source: the same code written at two places is the same then,
+/// whatever else is in scope there.
+pub fn settled(e: &Expr, r: &Reads) -> Expr {
+    fn unplaced(p: &mut Pat) {
+        if let Pat::Ctor { args, span, .. } = p {
+            *span = None;
+            args.iter_mut().for_each(unplaced);
+        }
+    }
+    fn go(mut e: Expr, own: u32, r: &Reads) -> Expr {
+        let nth = |all: &[u32], i: u32| all.iter().position(|&x| x == i).map_or(i, |k| k as u32);
+        match &mut e.k {
+            ExprKind::Local { i } if *i >= own => *i = own + nth(&r.locals, *i - own),
+            ExprKind::Dict { i } => *i = nth(&r.dicts, *i),
+            ExprKind::Match { cases, .. } => cases.iter_mut().for_each(|c| unplaced(&mut c.pat)),
+            _ => {}
+        }
+        let mut binds = child_binds(&e).into_iter();
+        map_children(e, &mut |c| go(c, own + binds.next().unwrap_or(0), r))
+    }
+    go(e.clone(), 0, r)
+}
+
 /// Flattened trait bounds of a definition's type parameters: dictionary i is for bounds[i].
 pub fn flat_bounds(tparams: Option<&[TParam]>) -> Vec<(usize, String)> {
     let mut out = Vec::new();
