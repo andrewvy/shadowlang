@@ -1,8 +1,8 @@
 // Runs data/live.js against a stub browser and checks what happens without a page load: parts
 // that load when they are seen (`live-when="seen"`) or when the reader comes back to the window
-// (`live-when="back"`), forms that refresh parts of the page
-// (`live-refresh`), show what the server answered (`live-show`) or send themselves when a field
-// changes (`live-auto`), buttons that copy (`live-copy`), and keys (`live-key`).
+// (`live-when="back"`), forms that refresh parts of the page (`live-refresh`), show what the
+// server answered (`live-show`), send themselves when a field changes (`live-auto`) or lead to a
+// part of the same page, buttons that copy (`live-copy`), and keys (`live-key`).
 // Usage: node live_parts.cjs <path to live.js>. Prints "ok" or throws.
 "use strict";
 const fs = require("fs");
@@ -11,6 +11,7 @@ const src = fs.readFileSync(process.argv[2], "utf8");
 
 const on = {}, win = {}, timers = [], calls = [], observed = new Set();
 let see, answers = [], reloads = 0;
+const gone = [];
 class El {
   constructor(attrs) { this.attrs = attrs; this.isConnected = true; this.innerHTML = "before"; }
   getAttribute(n) { return n in this.attrs ? this.attrs[n] : null; }
@@ -63,7 +64,7 @@ const g = {
     return { ok: a[0] < 300, status: a[0], statusText: "", text: async () => a[1] };
   },
   setTimeout: f => { timers.push(f); return timers.length; }, clearTimeout() {},
-  location: { href: "https://app.test/", origin: "https://app.test", hash: "", assign() {}, reload() { reloads++; } },
+  location: { href: "https://app.test/settings", origin: "https://app.test", pathname: "/settings", search: "", hash: "", assign(u) { gone.push(u); }, reload() { reloads++; } },
   navigator: { get clipboard() { return clipboard; } }, getSelection: () => ({ selectAllChildren(el) { selected.push(el); } }),
   URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener(t, f) { win[t] = f; }, requestAnimationFrame() {},
 };
@@ -148,5 +149,9 @@ const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => 
   const plain = new HTMLFormElement({ live: "", action: "/plain" }, { type: "text" });
   plain.requestSubmit(); await settle();
   assert.strictEqual(reloads, 1);
+  // One that leads to a part of this same page loads it again too: the address alone would load nothing.
+  const stay = new HTMLFormElement({ live: "", "live-then": "{next}", action: "/revoke" }, { type: "text" });
+  for (const to of ["/settings#tokens", "/settings?x=1#tokens", "/other#tokens", "/settings"]) { answers = [[200, JSON.stringify({ next: to })]]; stay.requestSubmit(); await settle(); }
+  assert.deepStrictEqual([reloads, g.location.hash, gone], [2, "#tokens", ["/settings?x=1#tokens", "/other#tokens", "/settings"].map(x => "https://app.test" + x)]);
   console.log("ok");
 })().catch(e => { console.error(e); process.exit(1); });

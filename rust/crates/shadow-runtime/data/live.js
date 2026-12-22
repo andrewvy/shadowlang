@@ -30,6 +30,8 @@ const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/
 const why=(text,r)=>{try{const j=JSON.parse(text);const m=j&&(j.error&&(j.error.message||j.error)||j.error_description||j.message);if(typeof m==="string"&&m)return m}catch(x){}return text.trim()||r.status+" "+r.statusText};
 const hashed=f=>{const o={},h=new URLSearchParams(location.hash.slice(1));for(const n of(f.getAttribute("live-hash")||"").split(/\s+/))if(n&&h.get(n)!==null)o[n]=h.get(n);return o};
 const same=t=>{try{const u=new URL(t,location.href);return u.origin===location.origin?u.href:null}catch(x){return null}};
+// Goes to a page of this site, else loads this one again. A part of this same page is loaded again too: an address that differs only after the # loads nothing by itself.
+const go=u=>{if(!u)return location.reload();const n=new URL(u);if(!n.hash||n.pathname!==location.pathname||n.search!==location.search)return location.assign(u);location.hash=n.hash;location.reload()};
 const creds=l=>(l||[]).map(c=>typeof c==="string"?{type:"public-key",id:unb64u(c)}:{...c,id:unb64u(c.id)});
 async function passkey(kind,opts){const k=opts.publicKey||opts;const pk={...k,challenge:unb64u(k.challenge)};
 if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentials=creds(k.excludeCredentials);
@@ -78,11 +80,10 @@ const val=k=>data[k]==null?"":String(data[k]);
 const show=attr("live-show"),box=show&&document.getElementById(show);if(box){for(const el of box.querySelectorAll("[live-value]"))el.textContent=val(el.getAttribute("live-value"));box.hidden=false}
 // `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
 const parts=attr("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
-const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
+const done=attr("live-done");if(done!==null){go(same(done));return}
 const then=attr("live-then");if(box&&!then){f.reset();return}if(!then){location.reload();return}
 const whole=/^\{(\w+)\}$/.exec(then);
-const u=same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k))));
-if(u)location.assign(u);else location.reload()}
+go(same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k)))))}
 catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;
 const again=f.__again;f.__again=false;if(auto&&!sent)f.reset();else if(again)f.requestSubmit()}});
 function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
