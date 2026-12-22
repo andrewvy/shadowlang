@@ -1,0 +1,27 @@
+// Mail in an app: what is sent says nothing of who delivers it, one route picks the provider,
+// and the test keeps the mail. Route: POST /invite = demo.invite
+
+use email.{Email}
+
+fn demo.sendInvite(address: Text, seats: Int): Result<Text, email.Problem> / {Email} {
+  let left = format.count(seats, "seat", "seats");
+  Email.send(email.message(address, "You're invited", "Come and see: ${left} left.") |> email.once("invite-" ++ address))
+}
+
+// It can reach Resend and no other host.
+fn demo.invite(req: Request): Response / {Net<resend.Api>, Secrets} {
+  let address = Option.withDefault(Request.form(req, "email"), "");
+  match resend.with(Secrets.get("resend"), "hi@example.com", fn() => demo.sendInvite(address, 3)) {
+    Ok(_) => Response.ok("Sent."),
+    Err(p) => Response.error(if email.canRetry(p) { 503 } else { 400 }, "The invitation wasn't sent."),
+  }
+}
+
+test demo.invitesByMail {
+  let ran = email.outbox(fn() => demo.sendInvite("ada@example.com", 1));
+  List.map(ran.sent, fn(m) => m.text) == ["Come and see: 1 seat left."]
+}
+
+test demo.aBusyProviderIsTriedAgain {
+  match email.failing(email.TryLater("busy"), fn() => demo.sendInvite("ada@example.com", 1)) { Err(p) => email.canRetry(p), Ok(_) => false }
+}

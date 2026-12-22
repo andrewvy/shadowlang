@@ -2,7 +2,8 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source; each is pure (no tables, and no effects except `Derive` in assets).
+library's source. None has tables, and all are pure except assets (`Derive`) and the mail
+providers (`Net` for one host each).
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
@@ -11,6 +12,9 @@ library's source; each is pure (no tables, and no effects except `Derive` in ass
 | [`shadowlang/highlight`](highlight/highlight.shd) | css | Shadowlang source split into pieces (keywords, text, comments, type names, labels, numbers) and shown marked: `highlight.source(text)` |
 | [`shadowlang/markdown`](markdown/markdown.shd) | css | Markdown to safe `Html` for text from strangers: `markdown.render(text)`. No raw HTML, links through Html's URL check, images shown as links |
 | [`shadowlang/assets`](assets/assets.shd) | | Images and stylesheets as recipes the runtime makes once and serves for good: `assets.cover(photo, 400, 300)`, `assets.contain(..)`, responsive `assets.picture(..)` and `assets.srcset(..)`, `assets.stylesheet([site, more])`, `assets.preloadFont(..)`, and `assets.warm` to make an upload's sizes when it is saved. The one library that performs an effect (`Derive`), so an app adds it with `shadow lib add shadowlang/assets --allow Derive` |
+| [`shadowlang/format`](format/format.shd) | | Values as people read them: `format.ago`, `format.count(3, "file", "files")`, `format.money`, `format.bytes`, dates with the month as a word |
+| [`shadowlang/email`](email/email.shd) | | A message, the `Email` effect that sends it, and `email.outbox`, which keeps mail for tests. A provider's library handles the effect |
+| [`shadowlang/resend`](resend/resend.shd), [`shadowlang/postmark`](postmark/postmark.shd) | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
 
 Two more are about databases:
 
@@ -19,7 +23,8 @@ Two more are about databases:
 | [`shadowlang/db`](db/db.shd) | Typed queries as values: field paths (`.done`, `.by.name`), conditions, order, paging with cursors, `db.atomic` transactions, and `db.eval`, the reference every database's answers are tested against |
 | [`shadowlang/postgres`](../rust/crates/shadow-libs/libs/postgres/postgres.shd) | The Postgres wire protocol over `Net`: TLS upgrade (done by the runtime), SCRAM-SHA-256 sign-in, statements with bound parameters. `shadow serve --db postgres://...` runs it in a sandbox of its own, with its own fuel and only the database's origin. Apps don't call it |
 
-[`example/app.shd`](example/app.shd) pins all four and builds a library's page from them.
+[`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's
+page from them; [`example/mail.shd`](example/mail.shd) sends mail.
 
 ## Using them
 
@@ -62,9 +67,9 @@ runs `shadow lib name shadowlang/<name>` before saving them.
 ## Building and testing them
 
 `libs/test.sh` builds each library in a fresh workspace in dependency order, saves its docs, runs its tests,
-publishes it to a throwaway registry, pins it in the next, and runs the example against all
-four. The Hub's own tests run the same loop through a Hub: each library's code is a project
-under the `shadowlang` org, edited and tested through the Hub, published from that project to
+publishes it to a throwaway registry, pins it in the next, and runs the example against them.
+The Hub's own tests run the same loop through a Hub: each library's code is a project under
+the `shadowlang` org, edited and tested through the Hub, published from that project to
 `/r/public`, pinned by the next library from there, and an app pins all four without signing in.
 
 ## Publishing a release on a Hub

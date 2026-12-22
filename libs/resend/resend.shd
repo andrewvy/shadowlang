@@ -1,0 +1,73 @@
+// shadowlang/resend: sends shadowlang/email messages through Resend (https://resend.com).
+// It reaches api.resend.com and nothing else.
+
+use email.{Email}
+
+/// Where Resend's API is. An app names it in its effects: `Net<resend.Api>`.
+pub origin Api = "https://api.resend.com"
+
+type Payload = { from: Text, to: List<Text>, cc: List<Text>, bcc: List<Text>, reply_to: Option<Text>, subject: Text, text: Text, html: Option<Text> }
+
+type Taken = { id: Text }
+
+type Wrong = { message: Text }
+
+/// Runs f and sends its mail through Resend, from `sender` unless a message says otherwise.
+/// `sender` is an address of a domain that Resend has verified for you, alone or with a name
+/// ([email.named]). A message with a key ([email.once]) is sent once in 24 hours.
+///
+/// ```shadow
+/// resend.with(Secrets.get("resend"), "hi@example.com", fn() => email.Email.send(email.message("ada@example.com", "Welcome", "Good to have you.")))
+/// ```
+pub fn with<a, e>(key: Secret<Text>, sender: Text, f: fn() -> a / {Email, e}): a / {Net<Api>, e} {
+  handle f() with Email {
+    send(m) => resume(match email.wrongWith(m) {
+      Some(why) => Err(email.Refused(why)),
+      None => match Http.send(Api, internal.request(sender, m) |> Request.withAuth(Auth.bearer(key))) {
+        Ok(r) => internal.answer(r),
+        Err(_) => Err(email.TryLater("Resend didn't answer")),
+      },
+    }),
+  }
+}
+
+// The request for a message, without the key.
+fn internal.request(sender: Text, m: email.Message): Request {
+  let body = Payload { from: Option.withDefault(m.sender, sender), to: m.to, cc: m.cc, bcc: m.bcc, reply_to: m.replyTo, subject: m.subject, text: m.text, html: m.html };
+  let req = Request.post("/emails") |> Request.withJson(internal.withoutNulls(Json.from(body)));
+  match m.once { Some(k) => Request.withHeader(req, "Idempotency-Key", k), None => req }
+}
+
+fn internal.withoutNulls(j: Json): Json {
+  List.fold(Json.keys(j), j, fn(acc, k) => match Json.get(j, k) {
+    Some(v) => if Json.isNull(v) { Json.without(acc, k) } else { acc },
+    None => acc,
+  })
+}
+
+// 409 is a message with the same key that is still on its way, or the key on another message.
+fn internal.answer(r: Response): Result<Text, email.Problem> {
+  let status = Response.status(r);
+  if Response.isOk(r) {
+    let taken: Result<Taken, HttpError> = Response.decode(r);
+    Ok(match taken { Ok(t) => t.id, Err(_) => "" })
+  } else {
+    let said: Result<Wrong, HttpError> = Response.decode(r);
+    let why = "Resend answered ${Int.toText(status)}: ${match said { Ok(w) => w.message, Err(_) => "no reason given" }}";
+    let busy = status == 429 || status >= 500 || Text.contains(Response.body(r), "concurrent_idempotent_requests");
+    Err(if busy { email.TryLater(why) } else { email.Refused(why) })
+  }
+}
+
+test writesWhatResendReads {
+  let req = internal.request("hi@example.com", email.message("ada@example.com", "Hi", "Hello") |> email.once("welcome-7"));
+  let want = Json.parse("""{"from":"hi@example.com","to":["ada@example.com"],"cc":[],"bcc":[],"subject":"Hi","text":"Hello"}""");
+  Request.json(req) == want && Request.header(req, "Idempotency-Key") == Some("welcome-7") && Request.path(req) == "/emails"
+}
+
+test readsAnswers {
+  let ok = internal.answer(Response.text(200, """{"id":"abc"}"""));
+  let bad = internal.answer(Response.text(422, """{"message":"Invalid to"}"""));
+  let busy = internal.answer(Response.text(429, """{"message":"Slow down"}"""));
+  ok == Ok("abc") && bad == Err(email.Refused("Resend answered 422: Invalid to")) && busy == Err(email.TryLater("Resend answered 429: Slow down"))
+}
