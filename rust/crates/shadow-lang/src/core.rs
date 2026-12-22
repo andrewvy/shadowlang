@@ -350,6 +350,21 @@ pub fn wrappable_ops(eff: &str) -> Vec<(String, Type)> {
         .collect()
 }
 
+/// The arguments of a built-in operation that a handler in the program sees as they are: all but a
+/// `Secret`. None for what no handler can answer.
+pub fn seen_args(name: &str) -> &'static [usize] {
+    static S: OnceLock<HashMap<String, Vec<usize>>> = OnceLock::new();
+    let all = S.get_or_init(|| {
+        let ops = tables().effects.iter().flat_map(|(eff, _)| wrappable_ops(eff).into_iter().map(move |(op, sig)| (format!("{eff}.{op}"), sig)));
+        let seen = |sig: Type| match sig {
+            Type::Fn { params, .. } => (0..params.len()).filter(|n| !matches!(&params[*n], Type::Named { h, .. } if h == "Secret")).collect(),
+            _ => vec![],
+        };
+        ops.map(|(name, sig)| (name, seen(sig))).collect()
+    });
+    all.get(name).map_or(&[], |ns| ns.as_slice())
+}
+
 /// The arguments of a built-in function that it keeps and runs once the call has ended, when the
 /// handlers around it are gone. (What takes a route's handler or guard does so too: that is the
 /// bound `Handler`.)

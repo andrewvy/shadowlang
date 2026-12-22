@@ -409,3 +409,22 @@ fn page<k: Encode, r>(rows: List<TableRow<k, r>>, first: k): Page<k, r> {
 }
 fn go(rows: List<TableRow<Text, User>>): Json { page(rows, "").last }
 fn names(rows: List<TableRow<Text, User>>): List<Text> { List.map(page(rows, "").rows, .name) }
+
+=== secret that is compared, signed and opened
+fn same(u: User): Bool / {Secrets} { Secrets.matches(Secrets.get("pin"), u.pin) }
+fn signed(u: User): Text @Secret / {Secrets} { Secrets.hmacSha256(Secrets.get("pin"), u.pin) }
+fn opened(u: User): Bool / {Seal} { match Seal.open("pin", u.pin) { Ok(_) => true, Err(_) => false } }
+fn counted(u: User): Int / {Secrets} { handle { same(u); 0 } with Secrets(n = 0) { matches(s, given) => resume(Secrets.matches(s, given), n + 1), return(_) => n } }
+
+=== handlers that pass on what is compared, signed and opened
+fn signed(u: User): Text @Secret / {Secrets} { handle Secrets.hmacSha256(Secrets.get("pin"), u.pin) with Secrets { hmacSha256(key, text) => resume(Secrets.hmacSha256(key, text)) } }
+fn opened(u: User): Bool / {Seal} {
+  let r = handle Seal.open("pin", u.pin) with Seal { open(name, sealed) => { let o = Seal.open(name, sealed); resume(o) } };
+  match r { Ok(_) => true, Err(_) => false }
+}
+
+=== personal data looked up and limited
+fn go(u: User): Option<Text> @Personal / {Db, RateLimit} { if RateLimit.take("mail:${u.email}", 5, 60) == 0 { Db.get("user:${u.email}") } else { None } }
+
+=== handler that logs what is looked up
+fn go(): Option<Text> / {Db, Log} { handle Db.get("a") with Db { get(k) => { Log.info("reads ${k}"); resume(Db.get(k)) } } }
