@@ -2,8 +2,9 @@
 
 Libraries written in Shadowlang that most apps want and std shouldn't carry, published as
 `shadowlang/*` from the Hub as public projects. Each folder is one
-library's source. None has tables, and all are pure except assets (`Derive`), db (`Db`)
-and the providers of mail and models (`Net` for one host each).
+library's source. None has tables, and all are pure except assets (`Derive`), db (`Db`),
+the providers of mail and models (`Net` for one host each), and stripe
+(`Net` for its host, `Secrets` and `Clock`).
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
@@ -20,6 +21,7 @@ and the providers of mail and models (`Net` for one host each).
 | [`shadowlang/resend`](resend/resend.shd), [`shadowlang/postmark`](postmark/postmark.shd) | email | `resend.with(key, sender, f)` sends the mail of `f` through that provider. Each may reach its own host and no other: `shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'` |
 | [`shadowlang/ai`](ai/ai.shd) | | Asking language models: `ai.text(question)`, `ai.read` for answers in your own types, `ai.run` for tools the model may call, and `ai.scripted`, which answers in tests. A provider's library handles its `Model` effect |
 | [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
+| [`shadowlang/stripe`](stripe/stripe.shd) | | Payments and subscriptions through Stripe: `stripe.checkout`, `stripe.billing`, `stripe.refund`, `stripe.event` for what Stripe reports, checked by its signature, and `stripe.scripted` for tests. It may reach its own host and no other: `shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'` |
 
 Two more are about databases:
 
@@ -31,7 +33,8 @@ Two more are about databases:
 [`example/app.shd`](example/app.shd) pins ui, css, highlight and markdown and builds a library's
 page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 [`example/queries.shd`](example/queries.shd) queries its own tables,
-[`example/assistant.shd`](example/assistant.shd) asks a model, and
+[`example/assistant.shd`](example/assistant.shd) asks a model,
+[`example/shop.shd`](example/shop.shd) takes a payment, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them
