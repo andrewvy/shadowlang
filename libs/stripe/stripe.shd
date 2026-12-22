@@ -60,12 +60,12 @@ pub fn priced(price: Text, count: Int): Item { Item { price: Known(price), count
 pub fn costing(name: Text, each: Int, currency: Text, count: Int): Item { Item { price: New(name, each, currency), count } }
 
 /// A checkout page that isn't open yet: see [buy] and [subscribe].
-pub type Checkout = { recurring: Bool, items: List<Item>, done: Text, back: Option<Text>, ref: Text, customer: Option<Text>, email: Option<Text>, codes: Bool }
+pub type Checkout = { recurring: Bool, items: List<Item>, done: Text, back: Option<Text>, ref: Text, customer: Option<Text>, email: Option<Text>, codes: Bool, until: Option<std.Instant> }
 
 /// A checkout for one payment. `ref` is your own id for who or what it is for, and comes back
 /// with the [Session]. `done` is the whole address to go to after paying; Stripe writes the
 /// session's id over a `{CHECKOUT_SESSION_ID}` in it.
-pub fn buy(ref: Text, items: List<Item>, done: Text): Checkout { Checkout { recurring: false, items, done, back: None, ref, customer: None, email: None, codes: false } }
+pub fn buy(ref: Text, items: List<Item>, done: Text): Checkout { Checkout { recurring: false, items, done, back: None, ref, customer: None, email: None, codes: false, until: None } }
 
 /// A checkout that starts a subscription. Its items are recurring prices of your account, and
 /// `ref` stays on the [Subscription].
@@ -83,16 +83,26 @@ pub fn withEmail(c: Checkout, email: Text): Checkout { Checkout { email: Some(em
 /// Lets people enter a promotion code.
 pub fn withCodes(c: Checkout): Checkout { Checkout { codes: true, ..c } }
 
+/// Closes the page at a moment, for something you hold only so long, such as a seat. Stripe takes
+/// 30 minutes to 24 hours from now, and closes a page after 24 hours by itself.
+pub fn openUntil(c: Checkout, at: std.Instant): Checkout { Checkout { until: Some(at), ..c } }
+
 /// A checkout page. `url` is where to send the buyer while it is open. `paid` is what to go by:
 /// anyone can open your thank-you page. A bank transfer can be paid days after the page is done.
 pub type Session = { id: Text, url: Option<Text>, paid: Bool, ref: Text, customer: Option<Text>, payment: Option<Text>, subscription: Option<Text> }
 
-/// Opens a checkout page. Send the buyer to its `url`.
+/// Opens a checkout page. [go] sends the buyer to its `url`.
 pub fn checkout(c: Checkout): Result<Session, Problem> / {Stripe} {
   match Stripe.call(Call { change: true, path: "/v1/checkout/sessions", fields: internal.checkout(c), once: None }) {
     Ok(j) => Ok(internal.session(j)),
     Err(p) => Err(p),
   }
+}
+
+/// Sends the browser to one of Stripe's pages. A redirect does nothing after a form: a page's
+/// security policy keeps its forms on its own site, and Chrome counts where a redirect leads.
+pub fn go(url: Text): Response {
+  Response.html(200, Html.page("Stripe", <p>Taking you to <a href={url}>Stripe</a>.</p>)) |> Response.withHeader("refresh", "0; url=" ++ url)
 }
 
 /// A checkout page as it is now.
@@ -242,6 +252,7 @@ fn internal.checkout(c: Checkout): List<Pair<Text, Text>> {
     [internal.f(if c.recurring { "subscription_data[metadata][ref]" } else { "payment_intent_data[metadata][ref]" }, c.ref)],
     maybe("cancel_url", c.back), maybe("customer", c.customer), maybe("customer_email", c.email),
     if c.codes { [internal.f("allow_promotion_codes", "true")] } else { [] },
+    maybe("expires_at", Option.map(c.until, fn(at) => Int.toText(std.Time.toSeconds(at)))),
     items,
   ])
 }
@@ -277,6 +288,17 @@ test opensACheckout {
   sent == ["mode=subscription", "success_url=https://example.com/thanks", "client_reference_id=user-7", "subscription_data[metadata][ref]=user-7", "customer_email=ada@example.com",
     "line_items[0][price]=price_1", "line_items[0][quantity]=2", "line_items[1][price_data][currency]=eur", "line_items[1][price_data][unit_amount]=1250",
     "line_items[1][price_data][product_data][name]=Setup", "line_items[1][quantity]=1"]
+}
+
+test closesACheckoutInTime {
+  let c = openUntil(buy("seat-7", [costing("Seat", 900, "EUR", 1)], "https://example.com/thanks"), std.Time.fromSeconds(1782907200));
+  let got = scripted([Err(TryLater("busy"))], fn() => checkout(c));
+  std.List.any(std.List.flatMap(got.calls, fn(x) => x.fields), fn(f) => f.first == "expires_at" && f.second == "1782907200")
+}
+
+test sendsTheBrowserOn {
+  let r = go("https://checkout.stripe.com/c/pay/cs_1");
+  Response.status(r) == 200 && Response.header(r, "refresh") == Some("0; url=https://checkout.stripe.com/c/pay/cs_1") && Text.contains(Response.body(r), "href=\"https://checkout.stripe.com/c/pay/cs_1\"")
 }
 
 test writesWhatStripeReads {
