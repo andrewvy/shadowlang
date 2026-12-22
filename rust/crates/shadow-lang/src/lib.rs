@@ -5,6 +5,7 @@
 
 pub mod column;
 pub mod core;
+mod cover;
 pub mod diagnostics;
 pub mod flows;
 pub mod kept;

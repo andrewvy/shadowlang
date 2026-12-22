@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::add_token;
 use shadow_core::short_hash;
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::records::{EnvRecord, NS_RECORD, record_hash};
 use shadow_deploy::trust::signed_bytes;
 use shadow_deploy::{Keyring, Sign};
@@ -26,7 +26,7 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
     let token = add_token(&dir, "agent:claude", &["write".into()], None).unwrap();
     let agent = store(&svc, &token);
     let s: Arc<dyn ObjectStore> = agent.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let _ = envs.cb.init().await;
     let entry = env_entry(&envs.trust().await.unwrap().unwrap(), "prod");
     agent.put_if_absent("trust/000001", &json!({ "entry": entry, "sigs": [pk.sign_entry(&entry)] }).to_string()).await.unwrap();
@@ -104,7 +104,8 @@ async fn an_environment_goes_back_several_versions_and_forward_again() {
     forged.key_id = Some(signer.key_id.clone());
     forged.sig = Value::Null;
     forged.sig = signer.sign(&signed_bytes(&forged.unsigned()), NS_RECORD).unwrap().to_value();
-    let e = agent.put_if_match("refs/env/prod", &serde_json::to_string(&forged).unwrap(), Some(&o.etag)).await.unwrap_err().to_string();
+    let forged = serde_json::to_string(&forged).unwrap();
+    let e = common::own_side(&dir).put_if_match("refs/env/prod", &forged, Some(&o.etag)).await.unwrap_err().to_string();
     assert!(e.contains("which it did not serve"), "{e}");
     svc.close().await;
 }

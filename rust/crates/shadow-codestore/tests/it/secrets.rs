@@ -139,7 +139,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     // An agent with a write token and no human keys.
     let agent = store(&svc, &add_token(&dir, "agent:claude", &["write".into()], None).unwrap());
     let s: Arc<dyn ObjectStore> = agent.clone();
-    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), EnvOptions::default());
+    let mut envs = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), common::asking(&agent));
     let _ = envs.cb.init().await;
     let trust = envs.trust().await.unwrap().unwrap();
     let entry = env_entry(&trust, "prod");
@@ -198,7 +198,8 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     let (other, _) = pending(envs.set_config("prod", secrets_set(&swapped), "agent:claude", None).await);
     assert_ne!(other, right, "a different secret is a different request");
 
-    // Or writes the record itself, carrying morgan's approval of the right one.
+    // A record that carries morgan's approval of the right one is refused too, whoever writes it.
+    let own = common::own_side(&dir);
     let approvals: Vec<shadow_deploy::records::Approval> = {
         let keys = agent.list(&format!("approvals/prod/{right}/")).await.unwrap();
         let mut out = vec![];
@@ -210,6 +211,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     assert_eq!(approvals.len(), 1);
     let o = agent.get("refs/env/prod").await.unwrap().unwrap();
     let cur: EnvRecord = serde_json::from_str(&o.body).unwrap();
+    let signer = envs.keys.ensure("agent:claude").await.unwrap();
     let forge = |extra: Map<String, Value>, approvals: Vec<shadow_deploy::records::Approval>| {
         let mut next = cur.clone();
         next.seq = cur.seq + 1;
@@ -218,7 +220,6 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
         next.approvals = Some(approvals);
         next.signer = "agent:claude".into();
         next.hub = None;
-        let signer = envs.keys.load("agent:claude").unwrap();
         next.key_id = Some(signer.key_id.clone());
         next.sig = Value::Null;
         next.sig = signer.sign(&signed_bytes(&next.unsigned()), NS_RECORD).unwrap().to_value();
@@ -226,16 +227,16 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     };
     let mut evil_extra = cur.config.extra.clone();
     evil_extra.insert("secrets".into(), serde_json::to_value(&swapped).unwrap());
-    let e = agent.put_if_match("refs/env/prod", &forge(evil_extra.clone(), approvals.clone()), Some(&o.etag)).await.unwrap_err().to_string();
+    let e = own.put_if_match("refs/env/prod", &forge(evil_extra.clone(), approvals.clone()), Some(&o.etag)).await.unwrap_err().to_string();
     assert!(e.contains("needs 1 human approval") && e.contains("secrets change"), "{e}");
     assert!(e.contains("for a different change"), "{e}");
     // With no approval at all, a change to secrets alone is refused the same way.
-    let e = agent.put_if_match("refs/env/prod", &forge(evil_extra, vec![]), Some(&o.etag)).await.unwrap_err().to_string();
+    let e = own.put_if_match("refs/env/prod", &forge(evil_extra, vec![]), Some(&o.etag)).await.unwrap_err().to_string();
     assert!(e.contains("needs 1 human approval") && e.contains("secrets change"), "{e}");
     // So is a setting.
     let mut with_setting = cur.config.extra.clone();
     with_setting.insert("settings".into(), json!({ "signups": "open" }));
-    let e = agent.put_if_match("refs/env/prod", &forge(with_setting, vec![]), Some(&o.etag)).await.unwrap_err().to_string();
+    let e = own.put_if_match("refs/env/prod", &forge(with_setting, vec![]), Some(&o.etag)).await.unwrap_err().to_string();
     assert!(e.contains("needs 1 human approval") && e.contains("settings change: +signups"), "{e}");
     // And the approved one goes in only as approved.
     let rec = envs.finish("prod", &right, "agent:claude", None).await.unwrap();
