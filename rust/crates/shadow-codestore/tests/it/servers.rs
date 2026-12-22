@@ -31,6 +31,7 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     };
     let (hub, mut envs) = envs_as(token("human:morgan", "write"));
     envs.cb.init().await.unwrap();
+    // The version, and the record that has it.
     let promote = async |envs: &mut Environments, says: &str| {
         let source = format!("fn home(): Text {{ \"{says}\" }}");
         envs.cb.edit("main", &EditRequest { source: Some(source), author: "human:morgan".into(), intent: says.into(), ..Default::default() }).await.unwrap();
@@ -38,8 +39,8 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
             envs.create("prod", Some([("GET /".to_string(), "home".to_string())].into_iter().collect()), None, None, "human:morgan").await.unwrap();
         }
         let ns = envs.cb.ns_hash_of("main").await.unwrap();
-        envs.promote("prod", &ns, "human:morgan", PromoteOptions::default()).await.unwrap();
-        ns
+        let seq = envs.promote("prod", &ns, "human:morgan", PromoteOptions::default()).await.unwrap().record.seq;
+        (ns, seq)
     };
     let one = promote(&mut envs, "one").await;
 
@@ -61,7 +62,8 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     let tells = Tells { hub: its.clone(), host: "vm".into(), at: None, shared: false };
     let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, tells: Some(tells), ..Default::default() };
     let srv = serve(Codebase::new(its), its_envs, "prod", opts, Arc::new(|_: &str| {})).await.unwrap();
-    let on = |ns: &str, stays: Value| json!([{ "name": "web1", "by": "runtime:web1", "host": "vm", "ns": ns, "at": format!("http://localhost:{}", srv.addr.port()), "shared": false, "stays": stays }]);
+    let at = format!("http://localhost:{}", srv.addr.port());
+    let on = |(ns, seq): &(String, i64), stays: Value| json!([{ "name": "web1", "by": "runtime:web1", "host": "vm", "ns": ns, "seq": seq, "at": at, "shared": false, "stays": stays }]);
     says(on(&one, Value::Null)).await;
     let two = promote(&mut envs, "two").await;
     says(on(&two, Value::Null)).await;
@@ -73,12 +75,16 @@ async fn a_server_tells_its_hub_which_version_it_runs_and_why_it_stays_on_it() {
     let (body, digest) = secrets::seal(&public, "prod", "apiKey", b"sk_1").unwrap();
     hub.put_if_absent(&secrets::object_key("prod", &digest), &body).await.unwrap();
     let sealed = json!({ "apiKey": { "hash": digest, "for": ["https://api.example.com"], "by": "human:morgan", "at": 1 } });
+    // Naming the key changed nothing that it needs one for.
+    let two = (two.0, two.1 + 1);
+    says(on(&two, Value::Null)).await;
     envs.set_config("prod", set("secrets", sealed), "human:morgan", None).await.unwrap();
+    says(on(&two, json!("secrets"))).await;
     let three = promote(&mut envs, "three").await;
     says(on(&two, json!("secrets"))).await;
     // The environment's own view has the same.
     let (_, view) = api(&svc.url, &admin, "GET", "/v1/deploy/envs?env=prod", None).await;
-    assert_eq!((&view["envs"][0]["ns"], &view["envs"][0]["servers"]), (&json!(three), &on(&two, json!("secrets"))));
+    assert_eq!((&view["envs"][0]["ns"], &view["envs"][0]["servers"]), (&json!(three.0), &on(&two, json!("secrets"))));
 
     // Only those who may see the environment are told.
     let dev = add_token(&dir, "agent:claude", &["read".into()], Some(vec!["dev".into()])).unwrap();

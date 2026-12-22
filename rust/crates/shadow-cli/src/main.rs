@@ -1320,7 +1320,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let evidence = if r.changed() { format!("{}\n", format_evidence(&r.evidence)) } else { String::new() };
                     out(json, &format!("{evidence}{}{notified}{rows}", r.did()), data);
                     if r.changed() {
-                        servers::after(ws, &env, r.record.ns.as_deref(), json).await;
+                        servers::after(ws, &r.record, servers::RUNS, json).await;
                     }
                     Ok(0)
                 }
@@ -1366,7 +1366,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     data["moved"] = json!(moved);
                     let to = short_hash(r.ns.as_deref().unwrap_or(""));
                     out(json, &format!("rolled back {} to {to}{notified}{rows}", p(1)), data);
-                    servers::after(ws, p(1), r.ns.as_deref(), json).await;
+                    servers::after(ws, &r, servers::RUNS, json).await;
                     Ok(0)
                 }
                 Err(e) => Err(e),
@@ -1791,14 +1791,10 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             };
             out(
                 json,
-                &format!(
-                    "{env}: {version} secret {name} ({}), for {} (seq {}; servers open it before serving the next request)",
-                    short_hash(&digest),
-                    allowed.join(", "),
-                    r.seq
-                ),
+                &format!("{env}: {version} secret {name} ({}), for {}", short_hash(&digest), allowed.join(", ")),
                 json!({ "env": env, "name": name, "hash": digest, "for": allowed, "seq": r.seq }),
             );
+            servers::after(ws, &r, servers::HAS, json).await;
         }
         "ls" => {
             let refs = sec::refs_of(&rec);
@@ -1832,10 +1828,12 @@ async fn secret_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             }
             let mut set = serde_json::Map::new();
             set.insert("secrets".into(), if refs.is_empty() { Value::Null } else { serde_json::to_value(&refs).unwrap_or(Value::Null) });
-            if let Change::Waits(code) = set_secrets(ws, a, json, &env, set).await? {
-                return Ok(code);
-            }
+            let r = match set_secrets(ws, a, json, &env, set).await? {
+                Change::Done(r) => r,
+                Change::Waits(code) => return Ok(code),
+            };
             out(json, &format!("{env}: removed secret {name}"), json!({ "env": env, "removed": name }));
+            servers::after(ws, &r, servers::HAS, json).await;
         }
         _ => return Err(err("usage", "shadow secret keygen|set|ls|rm <env> [name]")),
     }
@@ -2060,6 +2058,9 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             };
             let done = if r.seq == cur.seq { format!("{name} is like that already") } else { format!("updated {name}") };
             out(json, &format!("{done}: grants {{{}}}{tail}", r.config.grants.join(", ")), to_v(&r));
+            if r.seq != cur.seq && staged.is_empty() {
+                servers::after(ws, &r, servers::HAS, json).await;
+            }
         }
         "show" => {
             let (r, _) = ws.envs.get(&name).await?.ok_or_else(|| err("missing", format!("no environment {name}")))?;
@@ -2087,9 +2088,9 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
             let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
             let mut on = vec![];
-            if let Some(ns) = r.ns.as_deref().filter(|_| !json) {
+            if r.ns.is_some() && !json {
                 on.extend(standing::of(ws, &name, a.flag("on")).await?);
-                on.extend(servers::of(ws, &name, ns).await);
+                on.extend(servers::of(ws, &r).await);
             }
             out(json, &env_show(&name, &r, on, rule.as_ref(), &routed, &responds, a.on("routes")), to_v(&r));
         }
@@ -2116,9 +2117,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 _ => format!("updated {name}, as {id} asked for"),
             };
             out(json, &did, to_v(&r));
-            if matches!(kind.as_str(), "promote" | "rollback") {
-                servers::after(ws, &name, r.ns.as_deref(), json).await;
-            }
+            servers::after(ws, &r, if kind == "configure" { servers::HAS } else { servers::RUNS }, json).await;
         }
         "rm" | "delete" => {
             if name.is_empty() {

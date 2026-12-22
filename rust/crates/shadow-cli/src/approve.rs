@@ -529,7 +529,8 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
             let settled = settle(ws, patience, seen, look, approved).await?;
             let on = &on.borrow().what;
-            switched = (on.kind != "configure" && matches!(settled, Settled::Done(Some(())))).then(|| (env, on.ns.clone()));
+            let says = if on.kind == "configure" { servers::HAS } else { servers::RUNS };
+            switched = matches!(settled, Settled::Done(Some(()))).then_some((env, says));
             settled.said(now, finish_with(env, &on.id))
         }
         About::Request(n) => {
@@ -553,8 +554,10 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
     match done {
         Ok(text) => {
             out(json, &text, json!({ "url": link, "approved": true }));
-            if let Some((env, ns)) = switched {
-                servers::after(ws, env, ns.as_deref(), json).await;
+            if let Some((env, says)) = switched
+                && let Some((r, _)) = ws.envs.get(env).await?
+            {
+                servers::after(ws, &r, says, json).await;
             }
             Ok(0)
         }

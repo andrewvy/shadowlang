@@ -5,6 +5,7 @@ use crate::hublink::list;
 use crate::workspace::{DEV_ENV, Workspace};
 use serde::Deserialize;
 use shadow_core::short_hash;
+use shadow_deploy::records::EnvRecord;
 use shadow_store::http::encode_component;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ struct Server {
     #[serde(default)]
     host: String,
     ns: Option<String>,
+    seq: Option<i64>,
     at: Option<String>,
     /// Whether others can use the database that its rows are in. None: its `shadow` is from
     /// before servers told anything but their name.
@@ -21,26 +23,34 @@ struct Server {
     stays: Option<String>,
 }
 
-/// How long a promote or a rollback waits for servers to be on the version it brought.
+/// What a server that has taken a change over is said to do, for one of them and for more: it runs
+/// another version, or has other options for the one that it runs.
+pub type Says = (&'static str, &'static str);
+pub const RUNS: Says = ("runs it", "run it");
+pub const HAS: Says = ("has it", "have it");
+
+/// How long a command waits for servers to take over what it changed.
 const SWITCHING: Duration = Duration::from_secs(10);
 /// Servers named one by one, before they are only counted.
 const NAMED: usize = 5;
 
 impl Server {
-    fn runs(&self, ns: &str) -> bool {
-        self.ns.as_deref() == Some(ns)
+    /// Whether it serves this record, or one after it.
+    fn is_on(&self, r: &EnvRecord) -> bool {
+        self.seq.is_some_and(|seq| seq >= r.seq)
     }
 
-    /// Why it goes on with the version that it has. None: it doesn't, or not for long.
-    fn stays(&self, env: &str) -> Option<String> {
+    /// Why it goes on without this record. None: it doesn't, or not for long.
+    fn stays(&self, r: &EnvRecord) -> Option<String> {
         let why = match self.stays.as_deref()? {
-            "update" => "its shadow is too old for this version".into(),
+            "update" => "its shadow is too old for it".into(),
             "tables" => "its tables couldn't be changed, its log says why".into(),
-            _ => format!("it can't open the secrets of {env}, its log says why"),
+            _ => format!("it can't open the secrets of {}, its log says why", r.env),
         };
         Some(match &self.ns {
-            Some(ns) => format!("{} stays on {}: {why}", self.name, short_hash(ns)),
             None => format!("{} serves nothing yet: {why}", self.name),
+            on if *on == r.ns => format!("{} goes on without the last change to {}: {why}", self.name, r.env),
+            Some(on) => format!("{} stays on {}: {why}", self.name, short_hash(on)),
         })
     }
 }
@@ -59,15 +69,15 @@ async fn running(ws: &Workspace, env: &str) -> Option<Vec<Server>> {
     Some(all)
 }
 
-/// A line for each server of `env`, which should be on `ns`.
-pub async fn of(ws: &Workspace, env: &str, ns: &str) -> Vec<String> {
-    let Some(all) = running(ws, env).await else { return vec![] };
+/// A line for each server of the environment with this record.
+pub async fn of(ws: &Workspace, r: &EnvRecord) -> Vec<String> {
+    let Some(all) = running(ws, &r.env).await else { return vec![] };
     if all.is_empty() {
-        return none(ws, env).into_iter().collect();
+        return none(ws, &r.env).into_iter().collect();
     }
-    let line = |s: &Server| match s.stays(env) {
+    let line = |s: &Server| match s.stays(r) {
         _ if s.shared.is_none() => format!("{} runs, with a shadow too old to say which version", s.name),
-        _ if s.runs(ns) => format!("{} runs it{}", s.name, s.at.as_ref().map(|at| format!(" at {at}")).unwrap_or_default()),
+        _ if s.is_on(r) => format!("{} runs it{}", s.name, s.at.as_ref().map(|at| format!(" at {at}")).unwrap_or_default()),
         Some(why) => why,
         None => format!("{} is getting it ready", s.name),
     };
@@ -80,28 +90,28 @@ fn none(ws: &Workspace, env: &str) -> Option<String> {
     (env != DEV_ENV).then(|| format!("no server runs it yet, add one: {page}"))
 }
 
-/// Once `env` changed to `ns`: waits until its servers are on it, and says which ones are and which
-/// ones stay behind.
-pub async fn after(ws: &Workspace, env: &str, ns: Option<&str>, json: bool) {
-    // Who develops sees it in the browser.
-    if let Some(ns) = ns.filter(|_| !json && env != DEV_ENV) {
-        switched(ws, env, ns).await.iter().for_each(|l| println!("  {l}"));
+/// Once an environment has this record: waits until its servers do as well, and says which ones do
+/// and which ones stay behind.
+pub async fn after(ws: &Workspace, r: &EnvRecord, says: Says, json: bool) {
+    // Who develops sees it in the browser, and without a version there is nothing to run.
+    if !json && r.env != DEV_ENV && r.ns.is_some() {
+        switched(ws, r, says).await.iter().for_each(|l| println!("  {l}"));
     }
 }
 
-async fn switched(ws: &Workspace, env: &str, ns: &str) -> Vec<String> {
+async fn switched(ws: &Workspace, r: &EnvRecord, says: Says) -> Vec<String> {
     let t0 = Instant::now();
     loop {
-        let Some(mut all) = running(ws, env).await else { return vec![] };
+        let Some(mut all) = running(ws, &r.env).await else { return vec![] };
         if all.is_empty() {
-            return none(ws, env).into_iter().collect();
+            return none(ws, &r.env).into_iter().collect();
         }
         all.retain(|s| s.shared.is_some());
-        let (on, off): (Vec<_>, Vec<_>) = all.iter().partition(|s| s.runs(ns));
+        let (on, off): (Vec<_>, Vec<_>) = all.iter().partition(|s| s.is_on(r));
         let (stuck, late): (Vec<_>, Vec<_>) = off.into_iter().partition(|s| s.stays.is_some());
         if late.is_empty() || t0.elapsed() > SWITCHING {
-            let mut lines: Vec<String> = said(&on, "runs it", "run it").into_iter().collect();
-            lines.extend(stuck.iter().filter_map(|s| s.stays(env)));
+            let mut lines: Vec<String> = said(&on, says.0, says.1).into_iter().collect();
+            lines.extend(stuck.iter().filter_map(|s| s.stays(r)));
             lines.extend(said(&late, "is still getting it ready", "are still getting it ready"));
             return lines;
         }

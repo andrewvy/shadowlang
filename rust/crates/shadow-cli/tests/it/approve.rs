@@ -78,17 +78,16 @@ impl World {
         w
     }
 
-    /// A server of prod, which `says` this when prod is on that version. Until it is dropped.
-    fn server(&self, who: &str, says: impl Fn(&str) -> Value + Send + 'static) -> tokio::task::JoinSet<()> {
+    /// A server of prod, which `says` this when prod has that record. Until it is dropped.
+    fn server(&self, who: &str, says: impl Fn(&Value) -> Value + Send + 'static) -> tokio::task::JoinSet<()> {
         let token = self.tokens.iter().find(|(w, _)| *w == who).unwrap().1.clone();
         let url = format!("{}/v1/o/refs/env/prod", self.svc.url);
         let mut runs = tokio::task::JoinSet::new();
         runs.spawn(async move {
-            let mut ns = String::new();
+            let mut record = Value::Null;
             loop {
-                let r = client().get(&url).bearer_auth(&token).header(SERVING, says(&ns).to_string()).send().await.unwrap();
-                let record: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
-                ns = record["ns"].as_str().unwrap_or_default().into();
+                let r = client().get(&url).bearer_auth(&token).header(SERVING, says(&record).to_string()).send().await.unwrap();
+                record = serde_json::from_str(&r.text().await.unwrap()).unwrap();
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
@@ -694,15 +693,24 @@ async fn a_promote_says_which_servers_are_on_it() {
     w.ok(&["init"]);
     edit("one");
     w.ok(&["env", "create", "prod", "--route", "GET /=home"]);
-    let _web1 = w.server("runtime:web1", |ns| json!({ "host": "a", "ns": ns, "at": "http://203.0.113.7:8080", "shared": true }));
+    let _web1 = w.server("runtime:web1", |r| json!({ "host": "a", "ns": r["ns"], "seq": r["seq"], "at": "http://203.0.113.7:8080", "shared": true }));
     assert_eq!(last(&w.ok(&["promote", "prod"])), "  web1 runs it\n");
     assert_eq!(w.ok(&["env", "show", "prod"]).lines().nth(2), Some("  web1 runs it at http://203.0.113.7:8080"));
 
-    // One that can't change its tables goes on with the version that it has.
-    let show: Value = serde_json::from_str(&w.ok(&["env", "show", "prod", "--json"])).unwrap();
-    let first = show["ns"].as_str().unwrap().to_string();
-    let had = first.clone();
-    let _web2 = w.server("runtime:web2", move |ns| json!({ "host": "b", "ns": had, "stays": (ns != had).then_some("tables") }));
+    // One that can't take over what comes next goes on with what it has: other options for this
+    // version, then another version.
+    let had: Value = serde_json::from_str(&w.ok(&["env", "show", "prod", "--json"])).unwrap();
+    let first = had["ns"].as_str().unwrap().to_string();
+    let _web2 = w.server("runtime:web2", move |r| {
+        let back = r["rolledBack"].as_array().is_some_and(|b| !b.is_empty());
+        let (on, why) = (if back { r } else { &had }, if r["ns"] == had["ns"] { "secrets" } else { "tables" });
+        json!({ "host": "b", "ns": on["ns"], "seq": on["seq"], "stays": (r["seq"] != on["seq"]).then_some(why) })
+    });
+    let without = "web2 goes on without the last change to prod: it can't open the secrets of prod, its log says why";
+    assert_eq!(last(&w.ok(&["env", "set", "prod", "--grant", "Clock"])), format!("  web1 has it\n  {without}\n"));
+    assert_eq!(w.ok(&["env", "show", "prod"]).lines().nth(3), Some(format!("  {without}").as_str()));
+    // A route starts with the next version.
+    assert!(!w.ok(&["env", "set", "prod", "--route", "GET /again=home"]).contains("web1"));
     edit("two");
     let stays = format!("web2 stays on {}: its tables couldn't be changed, its log says why", shadow_core::short_hash(&first));
     assert_eq!(last(&w.ok(&["promote", "prod"])), format!("  web1 runs it\n  {stays}\n"));
