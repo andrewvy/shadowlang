@@ -59,7 +59,8 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
-const FUEL: i64 = 2_000_000;
+/// A job or a scheduled run has nobody waiting for its answer.
+const JOB_FUEL: i64 = 100_000_000;
 pub(crate) const RESTART: &str = "restart";
 
 pub struct ServeOptions {
@@ -796,14 +797,14 @@ fn grants(rec: &EnvRecord) -> HashSet<String> {
 pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: Some(FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: None })
         .keeping_time()
         .memory_limit(st.request_memory)
 }
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(JOB_FUEL) })
         .keeping_time()
         .memory_limit(st.request_memory)
 }
