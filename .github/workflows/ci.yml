@@ -31,9 +31,14 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # Catch-up: builds the newest main commit's missing binaries, e.g. when GitHub had no macOS
+  # runner for a push's Mac build and cancelled it. Builds nothing when every binary is there.
+  schedule:
+    - cron: "41 * * * *"
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  # (The event is part of the key, so a catch-up run never cancels the push run of the same commit.)
+  group: ci-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.sha) }}
   cancel-in-progress: true
 
 permissions:
@@ -88,6 +93,8 @@ jobs:
 
   test:
     name: Test (Linux)
+    # A catch-up run only fills in binaries: the push run of the same commit tested it.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     services:
@@ -173,6 +180,7 @@ jobs:
 
   lint:
     name: Lint (rustfmt, clippy)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -221,6 +229,13 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
+    # GitHub is often short of macOS arm64 runners, and a Mac build can wait in the queue until
+    # GitHub cancels it ("not acquired by Runner ... even after multiple attempts"). So at most one
+    # Mac build runs and one waits: a newer main commit's build replaces the waiting one, since only
+    # the newest commit's binary matters. Linux and Windows build for every push as before.
+    concurrency:
+      group: ${{ matrix.target == 'aarch64-apple-darwin' && 'release-mac' || format('release-{0}-{1}', matrix.target, github.run_id) }}
+      cancel-in-progress: false
     permissions:
       contents: write
     defaults:
@@ -289,7 +304,9 @@ jobs:
   fetch:
     name: Fetch check (${{ matrix.os }})
     needs: [plan, build]
-    if: always() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && needs.build.result != 'failure' && needs.build.result != 'cancelled'
+    if: >-
+      always() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && needs.build.result != 'failure' && needs.build.result != 'cancelled'
+      && (github.event_name != 'schedule' || needs.plan.outputs.matrix != '[]')
     strategy:
       fail-fast: false
       matrix:
@@ -303,8 +320,18 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: bin/shadow
+        id: bin
         shell: bash
         run: |
+          # A Mac build GitHub found no runner for, or that a newer commit's build replaced, published
+          # nothing: its own job already shows that, and the hourly catch-up run fills it in.
+          tag=shadow-$(git rev-parse HEAD:rust | cut -c1-16)
+          has_mac=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" -q '[.assets[].name] | index("shadow-aarch64-apple-darwin.gz") != null' 2>/dev/null) || has_mac=false
+          if [ "${{ runner.os }}" = macOS ] && [ "$has_mac" != true ]; then
+            echo "::warning::no Mac binary for this commit (its build was cancelled or replaced); skipping the macOS check"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           scripts/fetch-shadow.sh
           bin/shadow version
       - name: bin\shadow.cmd
@@ -316,7 +343,7 @@ jobs:
           call bin\shadow.cmd version
       # The install scripts the getting-started guide pipes from main (Windows PowerShell 5.1 here).
       - name: scripts/install.sh
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && steps.bin.outputs.skip != 'true'
         shell: bash
         env:
           SHADOW_REPO: ${{ github.repository }}
