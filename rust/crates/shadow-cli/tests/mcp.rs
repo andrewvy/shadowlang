@@ -315,6 +315,11 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
             // Docs came after it: the shadow_doc tool, its mention in the instructions, and the
             // S1001/S1002 errors and stale_docs/missing_docs lints in the explain index.
             let s = s.replace(" and docs with shadow_doc", "");
+            // So did names of std without `std.`.
+            let s = s.replace(
+                "List.take, Map.insert, Text.slug, Result.collect, Validate.email and the rest work with or without the std. prefix",
+                "use std.List.take, std.Map.insert, std.Text.slug, std.Result.collect, std.Validate.email and the rest by those full names",
+            );
             let s = doc_tool.replace_all(&s, r#"{"name":"shadow_query""#).to_string();
             let s = doc_explain.replace_all(&s, "").to_string();
             hashes

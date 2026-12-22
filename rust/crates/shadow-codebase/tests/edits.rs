@@ -378,6 +378,17 @@ fn pair_is_known(got: &Value) -> bool {
     !pair_was_unknown(got)
 }
 
+/// Names of std that the corpus wrote without `std.` and reported as unknown.
+const STD_NAMES: &[&str] = &["List.repeat", "List.take", "Text.isBlank", "Text.endsWith", "Result.withDefault", "Int.clamp", "Int.sign"];
+
+/// `List.take` is now `std.List.take` where nothing else has the name, which came after the
+/// corpus. Cases that reported such a name as unknown must no longer do so, and are not compared
+/// further.
+fn std_name_was_unknown(got: &Value, want: &Value) -> bool {
+    let unknown = |v: &Value| STD_NAMES.iter().any(|n| v.to_string().contains(&format!("unknown name `{n}`")));
+    unknown(want) && !unknown(got)
+}
+
 /// A handler may now wrap a granted effect that can be undone (`handle .. with Db { .. }`), which
 /// also came after the corpus. Cases where the corpus refused that must no longer refuse it.
 fn db_was_refused(want: &Value) -> bool {
@@ -625,6 +636,7 @@ fn edits_match_the_corpus() {
             || (db_was_refused(&want) && !db_was_refused(&got))
             || newer_help(&got, &want)
             || std_name_now_unknown(&got, &want, &source)
+            || std_name_was_unknown(&got, &want)
             || email_was_closest(&got, &want)
             || param_had_a_number(&got, &want)
         {
