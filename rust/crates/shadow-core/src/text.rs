@@ -97,15 +97,39 @@ fn on_boundary(b: &Option<Vec<usize>>, i: usize) -> bool {
 
 /// The first byte offset at or after `from` where `needle` occurs in `hay` starting and ending
 /// on character boundaries (`bounds` is `boundaries(hay)`). An empty needle is found at `from`.
+/// It takes time in proportion to the two texts, however often `needle` occurs inside characters.
 pub fn find_from(hay: &str, needle: &str, from: usize, bounds: &Option<Vec<usize>>) -> Option<usize> {
-    let mut at = from;
-    while at <= hay.len() {
-        let i = at + hay.get(at..)?.find(needle)?;
-        if on_boundary(bounds, i) && on_boundary(bounds, i + needle.len()) {
-            return Some(i);
+    let whole = |i: usize| on_boundary(bounds, i) && on_boundary(bounds, i + needle.len());
+    let i = from + hay.get(from..)?.find(needle)?;
+    if whole(i) || needle.is_empty() {
+        return Some(i);
+    }
+    // It is there, but splits a character. Look at every place it occurs after that, also those
+    // that overlap, in one pass (Knuth, Morris and Pratt): `next[k]` is how much of the needle
+    // still matches when its first `k` bytes did and the byte after them doesn't.
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    let mut next = vec![0u32; n.len() + 1];
+    let mut k = 0;
+    for q in 1..n.len() {
+        while k > 0 && n[k] != n[q] {
+            k = next[k] as usize;
         }
-        // Not on a boundary: look again one code point on, as a match may overlap this one.
-        at = i + hay[i..].chars().next().map_or(1, char::len_utf8);
+        if n[k] == n[q] {
+            k += 1;
+        }
+        next[q + 1] = k as u32;
+    }
+    let mut k = 0;
+    for (at, b) in h.iter().enumerate().skip(i + 1) {
+        while k > 0 && (k == n.len() || n[k] != *b) {
+            k = next[k] as usize;
+        }
+        if n[k] == *b {
+            k += 1;
+        }
+        if k == n.len() && whole(at + 1 - k) {
+            return Some(at + 1 - k);
+        }
     }
     None
 }
@@ -192,6 +216,35 @@ mod tests {
         assert_eq!(split("a👍🏽b👍c", "👍"), vec!["a👍🏽b", "c"]);
         assert_eq!(split("a\r\nb", "\n"), vec!["a\r", "b"]);
         assert_eq!(split("x,y,é", ","), vec!["x", "y", "é"]);
+    }
+
+    /// `find_from` as it reads: every place in turn.
+    fn find_slowly(hay: &str, needle: &str, from: usize) -> Option<usize> {
+        let b = boundaries(hay);
+        (from..=hay.len()).find(|&i| hay.as_bytes()[i..].starts_with(needle.as_bytes()) && on_boundary(&b, i) && on_boundary(&b, i + needle.len()))
+    }
+
+    #[test]
+    fn finds_whole_characters_among_many_that_are_not() {
+        // Every text of up to six of these pieces, looked for in a text made of them.
+        let pieces = ["a", "\u{301}", "🇳", "🇴", "👍", "\u{1F3FD}"];
+        let mut seed = 7u32;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        for _ in 0..3000 {
+            let hay: String = (0..pick(14)).map(|_| pieces[pick(pieces.len())]).collect();
+            let needle: String = (0..1 + pick(6)).map(|_| pieces[pick(pieces.len())]).collect();
+            for (from, _) in hay.char_indices() {
+                assert_eq!(find_from(&hay, &needle, from, &boundaries(&hay)), find_slowly(&hay, &needle, from), "{needle:?} in {hay:?} from {from}");
+            }
+        }
+        // Half a flag, half a million times: found nowhere, and not one place at a time.
+        let hay = "🇳🇴".repeat(100_000);
+        let needle = "🇴🇳".repeat(50_000);
+        assert!(!contains(&hay, &needle));
+        assert_eq!(split(&hay, &needle), vec![hay.as_str()]);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! `Layer.timeout(ms)`: a wall-clock deadline on what a route runs, checked with the fuel. A
+//! `Layer.timeout(ms)`, and the server's own limit on a request where no layer says otherwise: a
+//! wall-clock deadline on what a route runs, checked with the fuel and before each effect. A
 //! served request past it is answered `503 timeout`; effects it already performed stay done
 //! (no `retry-after` then). Tests and promote keep no time: there the layer only runs what it
 //! wraps, so they compute the same on any machine.
@@ -14,12 +15,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SLOW: &str = r#"
-// Busy for a while: a few thousand evaluation steps, each doing a lot of native work.
-fn slow.spin(n: Int): Int { if n == 0 { 0 } else { List.length(List.reverse(List.range(0, 40000))) + slow.spin(n - 1) } }
+// Slow because it waits: it reads far more often than any of the limits below allows for.
+fn slow.reads(n: Int, found: Int): Int / {Db} {
+  if n == 0 { found } else { slow.reads(n - 1, match Db.get("k") { Some(_) => found + 1, None => found }) }
+}
+fn slow.spin(n: Int): Int { if n == 0 { 0 } else { List.length(List.range(0, 1000)) + slow.spin(n - 1) } }
 
 fn slow.fast(req: Request): Text { "quick" }
-fn slow.read(req: Request): Text / {Db} { let seen = Db.get("k"); Int.toText(slow.spin(3000)) }
-fn slow.write(req: Request): Text / {Db} { Db.put("k", "v"); Int.toText(slow.spin(3000)) }
+fn slow.read(req: Request): Text / {Db} { Int.toText(slow.reads(100000, 0)) }
+fn slow.write(req: Request): Text / {Db} { Db.put("k", "v"); Int.toText(slow.reads(100000, 0)) }
+fn slow.some(req: Request): Text / {Db} { let n = slow.reads(25000, 0); "done" }
 fn slow.page(req: Request): Response { Response.text(200, Int.toText(slow.spin(300))) }
 
 fn slow.outer<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {e} {
@@ -31,6 +36,12 @@ fn slow.router(): Router {
   // Two timeouts: the sooner deadline answers, whichever layer set it.
   let nested = Router.layer(Router.layer(Router.routes([Route.get("/nested", slow.read)]), Layer.timeout(60000)), Layer.timeout(40));
   Router.layer(Router.routes([Router.nest("", quick), Router.nest("", nested)]), slow.outer)
+}
+
+// Routes without a limit of their own, and one that may take longer than the server's.
+fn slow.open(): Router {
+  let own = Router.layer(Router.routes([Route.get("/some", slow.some)]), Layer.timeout(60000));
+  Router.layer(Router.routes([Route.get("/read", slow.read), Route.post("/write", slow.write), Router.nest("", own)]), slow.outer)
 }
 
 // In a test the layer keeps no time: the slow handler finishes, however long it takes.
@@ -81,6 +92,36 @@ async fn a_route_past_its_timeout_answers_503_and_says_whether_it_had_changed_an
     // Nested timeouts: the sooner deadline (the outer 40 ms) answers.
     let (s, _, _, v, _) = call(&c, M::GET, format!("{base}/nested")).await;
     assert_eq!((s, v), (503, timeout("this request took longer than 40 ms and was stopped")));
+    srv.stop().await;
+}
+
+/// The server stops a request too, where no layer says how long it may take. That one is not a
+/// layer, so nothing in the app runs after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_has_the_servers_time_unless_a_layer_says_otherwise() {
+    const LIMIT: i64 = 20;
+    let opts = shadow_server::ServeOptions { request_ms: LIMIT, ..web::local() };
+    let (srv, _dir) = web::serve_app_granting(SLOW, &[("ROUTER", "slow.open"), ("GET /page", "slow.read")], &["Db"], opts).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    use reqwest::Method as M;
+
+    // A route of a router, and one of its own.
+    for path in ["read", "page"] {
+        let (s, retry, outer, v, took) = call(&c, M::GET, format!("{base}/{path}")).await;
+        assert_eq!((s, retry.as_deref(), outer), (503, Some("1"), None), "{v}");
+        assert_eq!(v, timeout("this request took longer than 20 ms and was stopped"));
+        assert!(took < Duration::from_secs(5), "stopped near its deadline, not at the end: {took:?}");
+    }
+    let (s, retry, _, v, _) = call(&c, M::POST, format!("{base}/write")).await;
+    assert_eq!((s, retry), (503, None), "{v}");
+    assert_eq!(v, timeout("this request took longer than 20 ms and was stopped after it had already changed something, which is not undone"));
+
+    // A layer's limit takes the server's place, so it can allow more. What is left of the
+    // server's time is there again for the layers around it.
+    let (s, retry, outer, v, took) = call(&c, M::GET, format!("{base}/some")).await;
+    assert_eq!((s, retry, outer.as_deref(), v), (200, None, Some("seen"), json!("done")));
+    assert!(took > Duration::from_millis(LIMIT as u64), "this must take longer than the server allows to show anything: {took:?}");
     srv.stop().await;
 }
 

@@ -9,7 +9,8 @@
 //! Branches share the run's definitions, handler, grants, fuel and effect log; what each has of
 //! its own (local handlers, deadline, call depth, stop flag, position) is swapped into the
 //! runtime while it runs (`Runtime::swap_own`). Everywhere else (tests, `shadow run`, promote)
-//! the branches run one after the other in list order, so those stay deterministic.
+//! the branches run one after the other in list order, so those stay deterministic. A branch takes
+//! the same steps to start either way.
 //!
 //! The first failure stops the rest. A branch is stopped between effects: one waiting on an
 //! effect that changes something finishes it first; one waiting on a read (or on nothing in
@@ -169,6 +170,7 @@ impl Runtime {
     /// stop the others: the call suspends once every branch has finished or suspended.
     fn group(&self, mode: Mode, works: Vec<Work>, limit: usize, timeout_ms: Option<i64>, durable: bool) -> R<Ended> {
         let call = self.next_call();
+        self.work(works.len().saturating_mul(crate::cost::BRANCH))?;
         if timeout_ms.is_some() {
             self.require_granted("Clock", "Task.timeout")?;
         }

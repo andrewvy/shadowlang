@@ -68,7 +68,7 @@
  "Layer.rateLimitBy": "Limit requests by a rule computed per request, answering with `refuse(retryAfterMs)` when over.",
  "Layer.requireHeader": "Refuse (403) a request without the header `name: value`.",
  "Layer.sameOrigin": "Refuse (403) a request other than GET, HEAD or OPTIONS whose `Origin` is not listed. Requests with no `Origin` pass.",
- "Layer.timeout": "Answer `503` when a handler runs longer than `ms` milliseconds (1 to 600000).",
+ "Layer.timeout": "Answer `503` when a handler runs longer than `ms` milliseconds (1 to 600000). Without it a request has 60 seconds.",
  "List.append": "The list with `x` added at the end.",
  "List.concat": "Two lists one after the other.",
  "List.contains": "Whether the list has an item equal to `x`.",

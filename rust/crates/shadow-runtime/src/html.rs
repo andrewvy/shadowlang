@@ -8,6 +8,7 @@ use crate::eval::{R, encodable, fail};
 use crate::value::*;
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 /// The live script: the only script a page runs (data/live.js).
@@ -237,19 +238,24 @@ pub fn element(tag: &str, attrs: &[Value], children: &[Value]) -> R<Value> {
     }
     let mut a: Vec<(Text, Text)> = Vec::with_capacity(attrs.len());
     let mut on: Vec<(Text, Value)> = Vec::new();
+    // The first of each name counts. A few names are compared one by one; many are looked up.
+    let many = attrs.len() > 16;
+    let mut names: HashSet<(bool, Text)> = HashSet::new();
     for x in attrs {
         let n = match x.field("n") {
             Some(Value::Text(t)) => t.clone(),
             _ => Text::default(),
         };
         if let Some(ev) = x.field("ev") {
-            if !on.iter().any(|(k, _)| *k == n) {
+            let new = if many { names.insert((true, n.clone())) } else { !on.iter().any(|(k, _)| *k == n) };
+            if new {
                 on.push((n, ev.clone()));
             }
-        } else if let Some(Value::Text(v)) = x.field("v")
-            && !a.iter().any(|(k, _)| *k == n)
-        {
-            a.push((n, v.clone()));
+        } else if let Some(Value::Text(v)) = x.field("v") {
+            let new = if many { names.insert((false, n.clone())) } else { !a.iter().any(|(k, _)| *k == n) };
+            if new {
+                a.push((n, v.clone()));
+            }
         }
     }
     let mut f = Fields::with_capacity(if on.is_empty() { 3 } else { 4 });

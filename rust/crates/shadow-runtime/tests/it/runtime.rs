@@ -17,6 +17,8 @@
 //! A third is counted too: std definitions with a jet (src/jets.rs) run natively and charge
 //! less fuel, so a call whose definition runs out of fuel may finish. Such a call must still
 //! match the corpus, fuel and all, when evaluated as written (`without_jets`).
+//!
+//! What a run that is out of fuel says has been reworded since (`OUT_OF_FUEL`).
 
 use serde_json::{Value as J, json};
 use shadow_codebase::Codebase;
@@ -24,6 +26,9 @@ use shadow_runtime::{CodebaseDefs, Defs, Runtime, RuntimeOptions, TestHandler, f
 use shadow_store::DirStore;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// The corpus's words, and today's.
+const OUT_OF_FUEL: (&str, &str) = ("ran out of fuel (possible infinite loop)", "ran out of fuel: an endless loop, or too much data for one run");
 
 fn corpus() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus")
@@ -73,7 +78,8 @@ fn json_errors(want: &J, got: &J) -> bool {
 
 #[test]
 fn runtime_matches_the_corpus() {
-    let data: J = serde_json::from_str(&std::fs::read_to_string(corpus().join("runtime.json")).unwrap()).unwrap();
+    let recorded = std::fs::read_to_string(corpus().join("runtime.json")).unwrap();
+    let data: J = serde_json::from_str(&recorded.replace(OUT_OF_FUEL.0, OUT_OF_FUEL.1)).unwrap();
     let ns_hash = data["ns"].as_str().unwrap().to_string();
     let fuel = data["fuel"].as_i64().unwrap();
 

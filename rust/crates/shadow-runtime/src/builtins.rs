@@ -2,49 +2,67 @@
 //! the program (higher-order and trait-bounded). HTTP, HTML and Bytes builtins
 //! live in their own modules.
 
+use crate::cost::{self, Cost};
 use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, sized};
 use crate::value::*;
 use std::cmp::Ordering;
 
+/// Where a builtin is answered, and what a call of it pays for the data it goes through.
+#[derive(Clone, Copy)]
+pub(crate) struct Answers {
+    group: u8,
+    cost: Cost,
+}
+
 // Which group answers a name is found once per thread, then asked first.
 thread_local! {
-    static GROUP: std::cell::RefCell<std::collections::HashMap<Box<str>, u8, Fnv>> = std::cell::RefCell::new(std::collections::HashMap::default());
+    static KNOWN: std::cell::RefCell<std::collections::HashMap<Box<str>, Answers, Fnv>> = std::cell::RefCell::new(std::collections::HashMap::default());
 }
 
 /// Run `name` if this thread has already seen which group answers it. Only names that reached
 /// `call` are remembered, so none of them is an effect operation or another name that
 /// `Runtime::builtin` answers before asking here: asking this first changes no answer.
 pub(crate) fn call_known(rt: &Runtime, name: &str, args: &[Value], dicts: &[Value]) -> Option<R<Value>> {
-    let g = GROUP.with(|g| g.borrow().get(name).copied())?;
-    group(rt, g, name, args, dicts).map(|r| r.and_then(sized))
+    let k = KNOWN.with(|g| g.borrow().get(name).copied())?;
+    answer(rt, k, name, args, dicts)
 }
 
-/// The group that answers `name`, once this thread has seen it reach `call`.
-pub(crate) fn group_of(name: &str) -> Option<u8> {
-    GROUP.with(|g| g.borrow().get(name).copied())
-}
-
-/// Run `name` in group `g` (from `group_of`, or PURE for an operator), as `call` would.
-pub(crate) fn run_group(rt: &Runtime, g: u8, name: &str, args: &[Value], dicts: &[Value]) -> Option<R<Value>> {
-    if g >= FAST {
-        return Some(sized(fast(g, args)));
+/// What answers `name`, once this thread has seen it reach `call`, or if it is an operator or
+/// one of the few with a fast way in.
+pub(crate) fn answers_of(name: &str) -> Option<Answers> {
+    let cost = cost::of(name);
+    match name {
+        "++" => return Some(Answers { group: FAST, cost }),
+        "Int.toText" => return Some(Answers { group: FAST + 1, cost }),
+        "Text.length" => return Some(Answers { group: FAST + 2, cost }),
+        // `==` counts as it goes, so it is asked by name.
+        "==" | "!=" => return None,
+        // Operators (two characters at most) are pure builtins.
+        _ if name.len() <= 2 => return Some(Answers { group: PURE, cost }),
+        _ => {}
     }
-    group(rt, g, name, args, dicts).map(|r| r.and_then(sized))
+    KNOWN.with(|g| g.borrow().get(name).copied())
+}
+
+/// Run `name` where `k` says (from `answers_of`), as `call` would.
+pub(crate) fn answer(rt: &Runtime, k: Answers, name: &str, args: &[Value], dicts: &[Value]) -> Option<R<Value>> {
+    if let Some(units) = k.cost.before
+        && let Err(e) = rt.work(units(args))
+    {
+        return Some(Err(e));
+    }
+    let r = if k.group >= FAST { Ok(fast(k.group, args)) } else { group(rt, k.group, name, args, dicts)? };
+    Some(r.and_then(|v| {
+        if let Some(units) = k.cost.after {
+            rt.work(units(&v))?;
+        }
+        sized(v)
+    }))
 }
 
 /// The first id of the builtins hot enough to skip the match on their name. They sit above
-/// every group in `Code::groups`, and each answers exactly as `pure` does.
-pub(crate) const FAST: u8 = 64;
-
-/// The fast id of a builtin, if it has one.
-pub(crate) fn fast_of(name: &str) -> Option<u8> {
-    match name {
-        "++" => Some(FAST),
-        "Int.toText" => Some(FAST + 1),
-        "Text.length" => Some(FAST + 2),
-        _ => None,
-    }
-}
+/// every group in `Code::known`, and each answers exactly as `pure` does.
+const FAST: u8 = 64;
 
 fn fast(g: u8, a: &[Value]) -> Value {
     let x = || a.first().unwrap_or(&Value::Unit);
@@ -56,22 +74,24 @@ fn fast(g: u8, a: &[Value]) -> Value {
 }
 
 /// The group of pure builtins, operators among them.
-pub(crate) const PURE: u8 = 1;
+const PURE: u8 = 1;
 
 pub(crate) fn call(rt: &Runtime, name: &str, args: Vec<Value>, dicts: &[Value]) -> R<Value> {
-    let known = GROUP.with(|g| g.borrow().get(name).copied());
-    if let Some(g) = known
-        && let Some(r) = group(rt, g, name, &args, dicts)
-    {
-        return sized(r?);
+    if let Some(r) = call_known(rt, name, &args, dicts) {
+        return r;
+    }
+    let cost = cost::of(name);
+    if let Some(units) = cost.before {
+        rt.work(units(&args))?;
     }
     for g in 0..GROUPS {
-        if Some(g) == known {
-            continue;
-        }
         if let Some(r) = group(rt, g, name, &args, dicts) {
-            GROUP.with(|m| m.borrow_mut().insert(name.into(), g));
-            return sized(r?);
+            KNOWN.with(|m| m.borrow_mut().insert(name.into(), Answers { group: g, cost }));
+            let v = r?;
+            if let Some(units) = cost.after {
+                rt.work(units(&v))?;
+            }
+            return sized(v);
         }
     }
     fail("runtime", format!("unknown builtin {name}"))
@@ -117,8 +137,14 @@ impl IntText {
 }
 
 /// An operator (`+`, `==`, `++`, ..), as `call` answers it, without finding its group.
-pub(crate) fn operator(name: &str, args: &[Value]) -> Option<R<Value>> {
-    pure(name, args).map(|r| r.and_then(sized))
+pub(crate) fn operator(rt: &Runtime, name: &str, args: &[Value]) -> Option<R<Value>> {
+    let arg = |i: usize| args.get(i).unwrap_or(&Value::Unit);
+    match name {
+        "==" => Some(rt.equal(arg(0), arg(1)).map(Value::Bool)),
+        "!=" => Some(rt.equal(arg(0), arg(1)).map(|same| Value::Bool(!same))),
+        "++" => answers_of(name).and_then(|k| answer(rt, k, name, args, &[])),
+        _ => pure(name, args),
+    }
 }
 
 /// Ask one group of builtins (in the order they were always asked) to run `name`.
@@ -220,8 +246,6 @@ fn pure(name: &str, a: &[Value]) -> Option<R<Value>> {
         "<=" => Value::Bool(compare(x(), y()) != Ordering::Greater),
         ">" => Value::Bool(compare(x(), y()) == Ordering::Greater),
         ">=" => Value::Bool(compare(x(), y()) != Ordering::Less),
-        "==" => Value::Bool(value_equals(x(), y())),
-        "!=" => Value::Bool(!value_equals(x(), y())),
         "++" => Value::Text(concat_text(&[txt(x()), txt(y())])),
         // && and || short-circuit in eval; these only run when passed as values
         "&&" => Value::Bool(x().truthy() && y().truthy()),
@@ -443,36 +467,14 @@ fn higher(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
 
 /// Builtins with trait bounds get one dictionary per bound.
 fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<Value>> {
-    if !matches!(
-        name,
-        "Html.onSubmit"
-            | "Html.of"
-            | "Html.attr"
-            | "Text.of"
-            | "List.sort"
-            | "List.contains"
-            | "List.dedup"
-            | "List.max"
-            | "List.min"
-            | "Request.decode"
-            | "Request.decodeQuery"
-            | "Response.decode"
-            | "Json.decode"
-    ) {
+    if name.starts_with("List.") {
+        return crate::ordered::call(rt, name, a, dicts);
+    }
+    if !matches!(name, "Html.onSubmit" | "Html.of" | "Html.attr" | "Text.of" | "Request.decode" | "Request.decodeQuery" | "Response.decode" | "Json.decode") {
         return None;
     }
     let d0 = dicts.first().cloned().unwrap_or_default();
     let x = a.first().cloned().unwrap_or_default();
-    let order = |p: &Value, q: &Value| -> R<i32> {
-        let c = rt.call_method(&d0, "compare", vec![p.clone(), q.clone()])?;
-        Ok(if c.is_ctor("Less") {
-            -1
-        } else if c.is_ctor("Greater") {
-            1
-        } else {
-            0
-        })
-    };
     Some((|| -> R<Value> {
         match name {
             // on:submit={f}: the form decoder (a Form dictionary) travels with the event.
@@ -499,24 +501,17 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
             "Request.decode" | "Json.decode" | "Request.decodeQuery" | "Response.decode" => {
                 let (j, method, prefix) = match name {
                     "Response.decode" => match crate::http::parse_json(x.field("body").and_then(|b| b.as_str()).unwrap_or_default()) {
-                        Some(j) => (j, "decode", ""),
+                        Some(j) => (Value::json(j), "decode", ""),
                         None => return Ok(Value::ctor("Err", vec![crate::http::http_error(502, "the answer is not JSON")])),
                     },
                     "Request.decode" => match crate::http::body_json(&x) {
-                        Ok(j) => (j, "decode", ""),
+                        Ok(j) => (Value::json(j), "decode", ""),
                         Err(e) => return Ok(Value::ctor("Err", vec![e])),
                     },
-                    "Request.decodeQuery" => (crate::http::query_json(&x), "fromForm", "query: "),
-                    _ => (
-                        match &x {
-                            Value::Json(j) => (**j).clone(),
-                            _ => serde_json::Value::Null,
-                        },
-                        "decode",
-                        "",
-                    ),
+                    "Request.decodeQuery" => (Value::json(crate::http::query_json(&x)), "fromForm", "query: "),
+                    _ => (x.clone(), "decode", ""),
                 };
-                let r = rt.call_method(&d0, method, vec![Value::json(j)])?;
+                let r = rt.call_method(&d0, method, vec![j])?;
                 Ok(match r {
                     Value::Ctor(ref c) if &*c.c == "Ok" => r,
                     Value::Ctor(c) => {
@@ -525,68 +520,6 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
                     }
                     other => other,
                 })
-            }
-            "List.sort" => {
-                // Merge sort: stable, and each comparison may call user code.
-                fn sort(v: &[Value], order: &dyn Fn(&Value, &Value) -> R<i32>) -> R<Vec<Value>> {
-                    if v.len() <= 1 {
-                        return Ok(v.to_vec());
-                    }
-                    let mid = v.len() >> 1;
-                    let l = sort(&v[..mid], order)?;
-                    let r = sort(&v[mid..], order)?;
-                    let mut out = Vec::with_capacity(v.len());
-                    let (mut i, mut j) = (0, 0);
-                    while i < l.len() && j < r.len() {
-                        if order(&r[j], &l[i])? < 0 {
-                            out.push(r[j].clone());
-                            j += 1;
-                        } else {
-                            out.push(l[i].clone());
-                            i += 1;
-                        }
-                    }
-                    out.extend_from_slice(&l[i..]);
-                    out.extend_from_slice(&r[j..]);
-                    Ok(out)
-                }
-                Ok(Value::list(sort(list(&x), &order)?))
-            }
-            "List.contains" => {
-                let y = a.get(1).cloned().unwrap_or_default();
-                for v in list(&x) {
-                    if rt.call_method(&d0, "eq", vec![v.clone(), y.clone()])?.truthy() {
-                        return Ok(Value::Bool(true));
-                    }
-                }
-                Ok(Value::Bool(false))
-            }
-            "List.dedup" => {
-                let mut out: Vec<Value> = Vec::new();
-                for y in list(&x) {
-                    let mut seen = false;
-                    for z in &out {
-                        if rt.call_method(&d0, "eq", vec![z.clone(), y.clone()])?.truthy() {
-                            seen = true;
-                        }
-                    }
-                    if !seen {
-                        out.push(y.clone());
-                    }
-                }
-                Ok(Value::list(out))
-            }
-            "List.max" | "List.min" => {
-                let v = list(&x);
-                let Some(first) = v.first() else { return Ok(Value::none()) };
-                let mut best = first.clone();
-                for y in &v[1..] {
-                    let c = order(y, &best)?;
-                    if (name == "List.max" && c > 0) || (name == "List.min" && c < 0) {
-                        best = y.clone();
-                    }
-                }
-                Ok(Value::some(best))
             }
             _ => fail("runtime", format!("unknown builtin {name}")),
         }
@@ -635,10 +568,11 @@ mod tests {
             vec![],
         ];
         for name in ["++", "Int.toText", "Text.length"] {
-            let g = fast_of(name).unwrap();
+            let k = answers_of(name).unwrap();
+            assert!(k.group >= FAST, "{name}");
             for a in &cases {
                 let Some(Ok(want)) = pure(name, a) else { panic!("{name} is pure") };
-                assert!(value_equals(&fast(g, a), &want), "{name} {a:?}");
+                assert!(value_equals(&fast(k.group, a), &want), "{name} {a:?}");
             }
         }
     }

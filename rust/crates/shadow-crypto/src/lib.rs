@@ -91,7 +91,8 @@ pub fn pbkdf2(alg: &str, password: &[u8], salt: &[u8], iterations: i64, length: 
 pub fn pbkdf2_cost(alg: &str, password_len: usize, salt_len: usize, iterations: i64, length: i64) -> i64 {
     let block = hash_len(alg).unwrap_or(32) as i64;
     let blocks = (length.max(1) + block - 1) / block;
-    hash_cost(password_len) + hash_cost(salt_len) + 2 * iterations.clamp(0, PBKDF2_MAX_ITERATIONS) * blocks
+    let round = 2 * 64 / block_size(alg);
+    hash_cost(alg, password_len) + hash_cost(alg, salt_len) + round * iterations.clamp(0, PBKDF2_MAX_ITERATIONS) * blocks
 }
 
 /// Are `a` and `b` the same bytes? Takes the same time wherever they differ, for equal lengths.
@@ -145,15 +146,16 @@ pub fn scheme_by_cose(n: i64) -> Option<&'static Scheme> {
     SCHEMES.iter().find(|s| s.cose == Some(n))
 }
 
-/// Fuel for verifying a signature over `message_len` bytes: the scheme's cost plus one step per
-/// 64 bytes hashed. RSA's cost grows with the key; see `rsa_cost`.
+/// Fuel for verifying a signature over `message_len` bytes: the scheme's cost plus hashing the
+/// message. RSA's cost grows with the key; see `rsa_cost`.
 pub fn verify_cost(scheme_name: &str, key_len: usize, message_len: usize) -> i64 {
     let base = match scheme(scheme_name) {
         Some(s) if s.name == RSA_PKCS1_SHA256 => rsa_cost(key_len),
         Some(s) => s.cost,
         None => 1,
     };
-    base + (message_len / 64) as i64
+    // ML-DSA hashes with SHAKE256, which takes as long as SHA-3.
+    base + hash_cost(if scheme(scheme_name).is_some_and(|s| s.post_quantum) { "sha3-256" } else { "sha256" }, message_len) - 1
 }
 
 fn rsa_cost(key_len: usize) -> i64 {
@@ -163,9 +165,15 @@ fn rsa_cost(key_len: usize) -> i64 {
     300 * k * k
 }
 
-/// Fuel for hashing `n` bytes: one step per 64-byte block, at least one.
-pub fn hash_cost(n: usize) -> i64 {
-    1 + (n / 64) as i64
+/// How many bytes a step hashes: SHA-3 takes about four times as long as SHA-2.
+fn block_size(alg: &str) -> i64 {
+    if alg.starts_with("sha3-") { 16 } else { 64 }
+}
+
+/// Fuel for hashing `n` bytes with `alg`: one step per 64 bytes of SHA-2 or 16 of SHA-3, at
+/// least one.
+pub fn hash_cost(alg: &str, n: usize) -> i64 {
+    1 + n as i64 / block_size(alg)
 }
 
 /// Largest RSA modulus accepted, in bits: bigger keys only cost time.

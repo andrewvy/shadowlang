@@ -127,8 +127,8 @@ fn costs_grow_with_the_work() {
     assert!(verify_cost(MLDSA87, 2592, 0) > verify_cost(MLDSA44, 1312, 0));
     assert!(verify_cost(ED25519, 32, 64_000) > verify_cost(ED25519, 32, 0));
     assert!(verify_cost(RSA_PKCS1_SHA256, 1024, 0) > verify_cost(RSA_PKCS1_SHA256, 256, 0));
-    assert_eq!(hash_cost(0), 1);
-    assert_eq!(hash_cost(640), 11);
+    assert_eq!(hash_cost("sha256", 0), 1);
+    assert_eq!((hash_cost("sha256", 640), hash_cost("sha3-256", 640)), (11, 41));
 }
 
 #[test]

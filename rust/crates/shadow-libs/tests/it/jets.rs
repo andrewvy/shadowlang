@@ -191,11 +191,11 @@ async fn jets_charge_fuel() {
     let (defs, ns) = codebase().await;
     let take = ns.get("std.List.take").unwrap().clone();
     let xs = Value::list((0..1000).map(Value::Int).collect());
-    let rt = Runtime::new(defs.clone() as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(500) });
+    let rt = Runtime::new(defs.clone() as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(100) });
     let e = rt.call(&take, vec![xs.clone(), Value::Int(1000)]).unwrap_err();
     assert_eq!(e.code, "fuel");
     let rt = Runtime::new(defs as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(5000) });
     let before = rt.fuel_left();
     rt.call(&take, vec![xs, Value::Int(1000)]).unwrap();
-    assert!(before - rt.fuel_left() >= 1000);
+    assert!(before - rt.fuel_left() >= 125);
 }
