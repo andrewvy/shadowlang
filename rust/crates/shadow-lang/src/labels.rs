@@ -1,65 +1,51 @@
-//! Sensitivity labels: which values carry personal or secret data, and where
-//! that data may go.
+//! Sensitivity labels: which values carry personal or secret data, and where that data may go.
 //!
-//! Data that reaches Log.info or Events.publish must be Public (S0340); a
-//! function's result may carry its parameters' labels, but anything more
-//! sensitive must be declared on the result (S0341); an argument may not be
-//! more sensitive than its parameter's label (S0342).
+//! Data that reaches `Log.info` or `Events.publish` must be Public (S0340). A function's result may
+//! carry its parameters' labels, but anything more sensitive must be declared on the result, so
+//! callers can see it (S0341). An argument may not be more sensitive than its parameter's label
+//! (S0342), nor may what a handler gives back be more than its operation's (S0343).
+//!
+//! The check follows the data of one definition through its code, and through the functions in it:
+//! one that is kept in a variable, passed on, or called by a built-in function such as `List.map`.
+//! What another definition does with its arguments is worked out from its code too (`Known`), and
+//! put in where it is called. Of any other function, such as a parameter or the field of a record,
+//! only the type is known. It may be given labelled data if that has a label which says so, or if
+//! it performs nothing, so that all it can do is give it back (S0345).
+//!
+//! A record has no label because of a field that has one: that counts where the field is read, and
+//! where all of the record is turned into text or JSON.
+//!
+//! Labels are in types. What is stored or sent keeps none but those of the fields it is read into.
 
-use crate::core::{builtin, builtin_typedef};
-use crate::typecheck::{TResult, TypeEnv};
-use serde_json::{Map, Value, json};
-use shadow_core::ast::{Expr, ExprKind, Label, Pat, TermDef, TermLabels, Type};
-use shadow_core::error::{DiagParts, Help, ShadowError};
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::core::{FieldTypes, builtin, builtin_typedef, effect_info, is_local_eff, parse_local_eff, subst_params, walk_expr, walk_term_types, walk_type};
+use crate::reach::{self, def_of, name_of};
+use crate::regions::too_large;
+use crate::typecheck::{TResult, TypeEnv, tick, unself};
+use serde_json::{Map, json};
+use shadow_core::ast::{Expr, ExprKind, HandleClause, Label, Param, Pat, TermDef, Type, TypeDef};
+use shadow_core::error::{DiagParts, Help, ShadowError, Span};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
+use std::rc::Rc;
 use std::sync::Arc;
-
-/// A value's label: a known level, joined with the labels of the caller's arguments for these parameters.
-#[derive(Clone, Debug)]
-struct L {
-    level: Label,
-    params: BTreeSet<usize>,
-}
-
-fn public() -> L {
-    L { level: Label::Public, params: BTreeSet::new() }
-}
-fn at(level: Label) -> L {
-    L { level, params: BTreeSet::new() }
-}
-fn join(ls: &[L]) -> L {
-    L { level: ls.iter().fold(Label::Public, |a, l| a.max(l.level)), params: ls.iter().flat_map(|l| l.params.iter().copied()).collect() }
-}
-fn tick(s: &str) -> String {
-    format!("`{s}`")
-}
-fn lower(l: Label) -> &'static str {
-    match l {
-        Label::Public => "public",
-        Label::Personal => "personal",
-        Label::Secret => "secret",
-    }
-}
-fn name(l: Label) -> &'static str {
-    match l {
-        Label::Public => "Public",
-        Label::Personal => "Personal",
-        Label::Secret => "Secret",
-    }
-}
 
 /// Builtins that turn a whole value into text or JSON: they carry the labels of every field inside.
 fn serialize_arg(name: &str) -> Option<usize> {
     match name {
         "Json.encode" | "Json.from" => Some(0),
-        "Response.json" => Some(1),
+        "Response.json" | "Request.withJson" => Some(1),
         _ => None,
     }
 }
 
+/// Whether a built-in function gives back a router or a part of one. What a route answers goes to
+/// whoever asked, so a router has no label because of it.
+fn makes_routes(ret: &Type) -> bool {
+    matches!(ret, Type::Named { h, .. } if h == "Route" || h == "Router")
+}
+
 /// Questions about data, not the data: their answers are Public.
-fn is_question(name: &str) -> bool {
+pub fn is_question(name: &str) -> bool {
     if name == "Text.length" || name == "List.length" {
         return true;
     }
@@ -69,8 +55,15 @@ fn is_question(name: &str) -> bool {
     }
 }
 
+/// More questions, and functions that only say that something was done.
+fn says_nothing(name: &str) -> bool {
+    is_question(name)
+        || matches!(name, "Response.status" | "Bytes.size" | "Field.path" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start")
+        || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
+}
+
 /// Builtins that take only Public data: what they get leaves the program's control.
-fn sinks_of(name: &str) -> Option<&'static [usize]> {
+pub fn sinks_of(name: &str) -> Option<&'static [usize]> {
     match name {
         "Log.info" => Some(&[0]),
         "Events.publish" => Some(&[0, 1]),
@@ -78,14 +71,424 @@ fn sinks_of(name: &str) -> Option<&'static [usize]> {
     }
 }
 
-fn sink_why(name: &str) -> &'static str {
-    match name {
-        "Log.info" => "logs are kept, copied and read by more people than the data's owner agreed to",
-        "Events.publish" => "every follower of a topic gets its events, and a topic's followers are whoever can open the page",
-        _ => SINK_WHY_ANY,
+/// Builtins that call their functions with what comes from a client or a topic. Others may call
+/// one with what they are given.
+fn calls_with_news(name: &str) -> bool {
+    matches!(name, "Html.onText" | "Html.onSubmit" | "Sub.topic" | "Router.layer" | "Layer.rateLimit" | "Layer.rateLimitBy")
+        || matches!(name, "Response.socket" | "Response.binarySocket" | "Response.socketWith" | "Response.binarySocketWith")
+}
+
+/// Traits whose methods turn all of a value into something else: that carries the labels of every
+/// field inside.
+fn takes_all(trait_: &str) -> bool {
+    matches!(trait_, "Encode" | "Hash" | "Respond")
+}
+
+/// Trait methods that compare: their answers are Public.
+fn compares(trait_: &str, m: &str) -> bool {
+    (trait_ == "Eq" && m == "eq") || (trait_ == "Order" && m == "compare")
+}
+
+fn lower(l: Label) -> &'static str {
+    match l {
+        Label::Public => "public",
+        Label::Personal => "personal",
+        Label::Secret => "secret",
     }
 }
-const SINK_WHY_ANY: &str = "what it gets is logged or published, where more people read it than the data's owner agreed to";
+
+fn written(l: Label) -> &'static str {
+    match l {
+        Label::Public => "`@Public`",
+        Label::Personal => "`@Personal`",
+        Label::Secret => "`@Secret`",
+    }
+}
+
+// ---- what a value carries ----
+
+/// Where data comes from whose label is not known where the code is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Sym {
+    /// Parameter `n` of the function number `of`: the definition itself is number 0, and each
+    /// function written in it has the next one. For a function: what it gives back.
+    Param { of: u32, n: u32 },
+    /// Something of a `handle` in the function number `of` that is only known once all its clauses
+    /// are: the state, or what `resume` gives back.
+    Open { of: u32, n: u32 },
+    /// All that is in some value of a type that is a type parameter of the definition: only a
+    /// caller sees the labels inside it. It counts where a value is turned into text or JSON.
+    Typed,
+}
+
+impl Sym {
+    /// The function that it is part of.
+    fn of(self) -> u32 {
+        match self {
+            Sym::Param { of, .. } | Sym::Open { of, .. } => of,
+            Sym::Typed => 0,
+        }
+    }
+}
+
+/// What a value carries: a label, joined with those of the data that it comes from. Data that is
+/// in a field with a label has that beside it, which speaks for it: only a higher one counts.
+#[derive(Clone, PartialEq, Debug)]
+struct Data {
+    level: Label,
+    from: BTreeMap<Sym, Label>,
+}
+
+impl Default for Data {
+    fn default() -> Data {
+        Data::at(Label::Public)
+    }
+}
+
+impl Data {
+    fn at(level: Label) -> Data {
+        Data { level, from: BTreeMap::new() }
+    }
+
+    fn of(s: Sym) -> Data {
+        Data { level: Label::Public, from: [(s, Label::Public)].into() }
+    }
+
+    /// Whether that is news.
+    fn join(&mut self, other: &Data) -> bool {
+        let mut news = other.level > self.level;
+        self.level = self.level.max(other.level);
+        for (s, cover) in &other.from {
+            if self.from.get(s).is_none_or(|had| cover < had) {
+                self.from.insert(*s, *cover);
+                news = true;
+            }
+        }
+        news
+    }
+
+    /// The same data in a field with the label `cover`.
+    fn covered(mut self, cover: Label) -> Data {
+        if self.level <= cover {
+            self.level = Label::Public;
+        }
+        self.from.retain(|_, c| {
+            *c = cover.max(*c);
+            *c < Label::Secret
+        });
+        self
+    }
+
+    /// The part that comes from somewhere.
+    fn only(&self, keep: impl Fn(Sym) -> bool) -> Data {
+        Data { level: Label::Public, from: self.from.iter().filter(|(s, _)| keep(**s)).map(|(s, c)| (*s, *c)).collect() }
+    }
+
+    /// The same with what is known by now of the data that it comes from put in.
+    fn put(&self, known: &dyn Fn(Sym) -> Option<Data>) -> Data {
+        let mut out = Data::at(self.level);
+        for (s, cover) in &self.from {
+            out.join(&known(*s).unwrap_or_else(|| Data::of(*s)).covered(*cover));
+        }
+        out
+    }
+}
+
+/// A value: what it carries, and the functions that it is or holds. What a function may give back
+/// when nobody gives it anything labelled is part of what it carries.
+#[derive(Clone, Default)]
+struct Value<'a> {
+    data: Data,
+    funs: Vec<Fun<'a>>,
+}
+
+#[derive(Clone)]
+enum Fun<'a> {
+    /// One that is written in the definition.
+    Written(Rc<Lambda<'a>>),
+    /// One by its name: a definition, a built-in function, an operation, a method, a constructor
+    /// or a field path.
+    Named(&'a Expr),
+    /// One that the built-in function of this name made, such as the layer of `Layer.timeout`.
+    Made(&'a Expr),
+    /// One that came in with a parameter.
+    Given(Sym),
+    /// One that is in this field of a record.
+    In(&'a str, Rc<Fun<'a>>),
+    /// One from elsewhere, such as the field of a record that came in, with what its type says
+    /// about labels.
+    Other(Option<Rc<Says>>),
+}
+
+impl PartialEq for Fun<'_> {
+    fn eq(&self, o: &Self) -> bool {
+        match (self, o) {
+            (Fun::Written(a), Fun::Written(b)) => Rc::ptr_eq(a, b),
+            (Fun::Named(a), Fun::Named(b)) | (Fun::Made(a), Fun::Made(b)) => std::ptr::eq(*a, *b),
+            (Fun::Given(a), Fun::Given(b)) => a == b,
+            (Fun::In(f, a), Fun::In(g, b)) => f == g && a == b,
+            (Fun::Other(a), Fun::Other(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl<'a> Value<'a> {
+    /// A value that may hold functions of which nothing is known.
+    fn other(data: Data) -> Value<'a> {
+        Value { data, funs: vec![Fun::Other(None)] }
+    }
+
+    /// One that may hold functions of which this is known.
+    fn said(data: Data, says: Vec<Rc<Says>>) -> Value<'a> {
+        if says.is_empty() { Value::other(data) } else { Value { data, funs: says.into_iter().map(|s| Fun::Other(Some(s))).collect() } }
+    }
+
+    /// Whether that is news. Past so many functions, they count as ones of which nothing is known.
+    fn join(&mut self, v: &Value<'a>) -> bool {
+        const MOST: usize = 16;
+        let mut news = self.data.join(&v.data);
+        for f in &v.funs {
+            let f = if self.funs.len() < MOST { f } else { &Fun::Other(None) };
+            if !self.funs.contains(f) {
+                self.funs.push(f.clone());
+                news = true;
+            }
+        }
+        news
+    }
+}
+
+// ---- what types say ----
+
+/// What a function type says about labels.
+#[derive(Debug, PartialEq)]
+struct Says {
+    /// The most sensitive data that each of its parameters takes, where it has a label.
+    takes: Vec<Option<Label>>,
+    gives: Option<Label>,
+    /// Whether it performs nothing.
+    quiet: bool,
+}
+
+/// What the function types in `t` say that have labels. `at` is where `t` is in the type that
+/// `labels` belongs to (see `TermLabels::inside`), and `all` a label on `t` as a whole.
+fn says_in(t: &Type, at: &str, labels: Option<&BTreeMap<String, Label>>, all: Option<Label>, out: &mut Vec<Rc<Says>>) {
+    match t {
+        t if t.as_effects().is_some() => {}
+        Type::Fn { params, eff, .. } => {
+            let within = |step: String| {
+                let inside = labels.into_iter().flat_map(|l| l.range(step.clone()..)).take_while(|(k, _)| k.starts_with(&step)).map(|(_, l)| *l);
+                inside.max().max(all)
+            };
+            let takes = (0..params.len()).map(|k| within(format!("{at}({k})"))).collect();
+            let says = Says { takes, gives: within(format!("{at}()")), quiet: eff.is_empty() };
+            if says.gives.is_some() || says.takes.iter().any(|l| l.is_some()) {
+                out.push(Rc::new(says));
+            }
+        }
+        Type::List { a } | Type::Option { a } => says_in(a, &format!("{at}<0>"), labels, all, out),
+        Type::Named { args: Some(args), .. } => {
+            for (i, a) in args.iter().enumerate() {
+                says_in(a, &format!("{at}<{i}>"), labels, all, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn gives(says: &[Rc<Says>]) -> Option<Label> {
+    says.iter().filter_map(|s| s.gives).max()
+}
+
+/// The label of a field or of a part of an operation, and what its type says about functions.
+fn part_says(t: Option<&Type>, at: &str, labels: Option<&BTreeMap<String, Label>>) -> (Label, Vec<Rc<Says>>) {
+    let label = labels.and_then(|l| l.get(at)).copied();
+    let mut says = Vec::new();
+    if let Some(t) = t {
+        says_in(t, at, labels, label, &mut says);
+    }
+    (label.max(gives(&says)).unwrap_or(Label::Public), says)
+}
+
+fn field_type<'t>(td: &'t TypeDef, field: &str) -> Option<&'t Type> {
+    td.record.iter().flatten().find(|(f, _)| f == field).map(|(_, t)| t)
+}
+
+fn field_says(td: &TypeDef, field: &str) -> (Label, Vec<Rc<Says>>) {
+    part_says(field_type(td, field), field, td.labels.as_ref())
+}
+
+/// Whether a type names a type parameter.
+fn is_open(t: &Type) -> bool {
+    let mut any = false;
+    walk_type(t, &mut |t| any |= matches!(t, Type::Param { .. } | Type::Gen { .. }) && !t.is_effects_mark());
+    any
+}
+
+/// Whether a value of type `t` only says that something was done, or how often.
+fn holds_nothing(t: &Type) -> bool {
+    match t {
+        Type::Unit | Type::Never => true,
+        Type::List { a } | Type::Option { a } => holds_nothing(a),
+        _ => false,
+    }
+}
+
+// ---- what is found out about functions ----
+
+/// A function that is written in the definition, with its own parameters still open.
+struct Lambda<'a> {
+    of: u32,
+    params: usize,
+    gives: Data,
+    /// Whether it may give back functions.
+    funs: bool,
+    /// How sensitive data from its parameters may be at most.
+    limits: Vec<(Sym, Label, Why<'a>)>,
+    calls: Vec<Called<'a>>,
+}
+
+/// What a function is called with that came in with a parameter.
+#[derive(Clone)]
+struct Called<'a> {
+    on: Sym,
+    args: Vec<Data>,
+    site: Site<'a>,
+}
+
+/// Where a function is called.
+#[derive(Clone, Copy)]
+struct Site<'a> {
+    /// The function, as written.
+    f: &'a Expr,
+    /// The arguments, or None where something else calls it that it was passed to.
+    args: Option<&'a [Expr]>,
+    /// Its type says that it performs nothing.
+    quiet: bool,
+    /// The arguments that are functions whose types say so, as bits.
+    quiet_args: u64,
+    /// The arguments that hold nothing of a type parameter, as bits. The check itself knows the
+    /// types instead.
+    closed_args: u64,
+}
+
+impl<'a> Site<'a> {
+    /// Where argument `i` of this call is called in turn.
+    fn arg(self, i: usize, quiet: bool) -> Site<'a> {
+        let known = i < 64 && self.quiet_args & (1 << i) != 0;
+        Site { quiet: quiet || known, ..Site::of(self.args.and_then(|a| a.get(i)).unwrap_or(self.f)) }
+    }
+
+    /// Where something else calls `f`, of which no more is known.
+    fn of(f: &'a Expr) -> Site<'a> {
+        Site { f, args: None, quiet: false, quiet_args: 0, closed_args: 0 }
+    }
+}
+
+/// Why data may only be so sensitive somewhere.
+#[derive(Clone, Copy)]
+struct Why<'a> {
+    what: What<'a>,
+    /// The argument that the data is in, or the function that is called with it by something else.
+    at: Option<Span>,
+    direct: bool,
+}
+
+#[derive(Clone, Copy)]
+enum What<'a> {
+    /// The built-in function shows it to others.
+    Shown(&'a str),
+    /// Parameter `n` of the definition has a label.
+    Labelled { f: &'a Expr, n: usize, allowed: Label },
+    /// The definition does something with what it is given.
+    Passed { f: &'a Expr, what: Sym, how: How, allowed: Label },
+    /// All that is known of the function is its type.
+    Untold { f: Untold<'a>, n: usize, allowed: Option<Label> },
+    /// It is what an operation gives back.
+    Resumed { allowed: Label },
+    /// It is what a function gives back, which a type says less of.
+    Gives { place: Place<'a>, allowed: Label },
+}
+
+#[derive(Clone, Copy)]
+enum Untold<'a> {
+    Param(Sym),
+    Op(&'a str, &'a str),
+    Method(&'a str, &'a str),
+    /// The handlers of the routes behind a guard.
+    Guarded,
+    Value(&'a Expr),
+}
+
+/// Where a function goes whose type says something about labels.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Param { f: &'a Expr, n: usize },
+    Field { type_: &'a str, name: &'a str },
+    Op { eff: &'a str, op: &'a str },
+    Result,
+}
+
+/// What a definition does with data that may only be so sensitive, for those that call it. The
+/// last one is what they are told if it does several.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum How {
+    Resumed,
+    Taken,
+    Untold,
+    Shown,
+}
+
+impl What<'_> {
+    fn how(&self) -> How {
+        match self {
+            What::Shown(_) => How::Shown,
+            What::Passed { how, .. } => *how,
+            What::Labelled { .. } | What::Gives { .. } => How::Taken,
+            What::Untold { .. } => How::Untold,
+            What::Resumed { .. } => How::Resumed,
+        }
+    }
+}
+
+/// What a definition does with its arguments, as far as its signature doesn't say it.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct Known {
+    /// What its result carries.
+    gives: Data,
+    /// How sensitive data may be at most, by where it comes from.
+    limits: BTreeMap<(Sym, Label), How>,
+    /// What it calls the functions with that it is given, by parameter and number of arguments,
+    /// and whether their types say that they perform nothing.
+    calls: BTreeMap<(Sym, usize), (Vec<Data>, bool)>,
+}
+
+impl Known {
+    /// Whether the labels inside values of its type parameters count anywhere.
+    fn typed(&self) -> bool {
+        let typed = |d: &Data| d.from.contains_key(&Sym::Typed);
+        typed(&self.gives) || self.limits.keys().any(|(s, _)| *s == Sym::Typed) || self.calls.values().any(|(args, _)| args.iter().any(typed))
+    }
+}
+
+/// How much is kept of stored definitions and types.
+const KEPT_MAX: usize = 100_000;
+
+thread_local! {
+    static KNOWN: RefCell<HashMap<String, Known>> = RefCell::new(HashMap::new());
+    /// Whether each stored type has a label, itself or in a type inside it, by hash.
+    static LABELLED: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+}
+
+/// What every definition does that `code` reaches.
+fn reached(code: &Expr, env: &dyn TypeEnv) -> HashMap<String, Known> {
+    reach::reached(code, env, &KNOWN, &|f, known| {
+        let mut w = Walk::new(env, known, f.cycle(), &f.def, None);
+        // Nothing is an error without types.
+        w.definition().map(|v| w.known(&v)).unwrap_or_default()
+    })
+}
 
 pub struct LabelContext<'a> {
     pub def_name: String,
@@ -96,125 +499,1466 @@ pub struct LabelContext<'a> {
     pub show: &'a dyn Fn(&Type) -> String,
 }
 
-/// Check a definition's labels, and give its label facts. None for a test, which has none.
-pub fn check_labels(d: &TermDef, is_test: bool, cx: &LabelContext) -> TResult<Option<TermLabels>> {
-    if is_test {
-        return Ok(None);
+/// Whether labels play a part in checking `d`: its signature has some, or a definition or a type
+/// that it uses. Nothing can carry a label otherwise. Where they do, the check goes through all the
+/// code that `d` reaches.
+pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
+    let signed = |d: &TermDef| d.labels.as_ref().is_some_and(|l| l.params.is_some() || l.ret.is_some() || l.inside.is_some());
+    let typed = |t: &Type| {
+        let mut any = false;
+        walk_type(t, &mut |t| any = any || labelled(t, env));
+        any
+    };
+    let (mut matter, mut serializes) = (signed(d), false);
+    walk_expr(&d.body, &mut |e| match &e.k {
+        ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some(),
+        ExprKind::Method { trait_, .. } => serializes |= takes_all(trait_),
+        ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } if !matter => match env.term_def(e) {
+            Some(def) => {
+                matter = signed(&def) || typed(&def.sig);
+                serializes |= def.tparams.iter().flatten().any(|p| !p.eff);
+            }
+            None => matter = env.term_sig(e).is_ok_and(|t| typed(&t)),
+        },
+        _ => {}
+    });
+    // Whoever calls the method of an impl doesn't see what it does with the types that it is for.
+    matter = matter || (serializes && d.impl_.is_some() && d.tparams.iter().flatten().any(|p| !p.eff));
+    if !matter {
+        walk_term_types(d, &mut |t| matter = matter || labelled(t, env));
     }
-    let declared = d.labels.clone().unwrap_or_default();
-    let ExprKind::Lam { params, body } = &d.body.k else { return Ok(None) };
-    let mut a = Analysis { sinks: BTreeSet::new(), cx, resumes: Vec::new(), group: None };
-    if d.impl_.is_some() {
-        // An impl's methods are called through the trait, whose signatures carry no labels.
-        if let ExprKind::Record { fields, .. } = &body.k {
-            for (m, x) in fields {
-                let ExprKind::Lam { params: ps, body: mb } = &x.k else { continue };
-                let r = a.of(mb, &ps.iter().map(|_| L { level: Label::Public, params: [0].into_iter().collect() }).collect::<Vec<_>>())?;
-                if r.level != Label::Public {
-                    return Err(a.fail(
-                        "S0341",
-                        mb,
-                        format!("the impl method {} returns {} data", tick(m), lower(r.level)),
-                        "trait methods return only what their arguments carry",
-                        vec![
-                            "a derived `Show` masks labelled fields; a written one must leave them out, or wrap them with `asPublic(value, \"reason\")`".into(),
-                        ],
-                        vec![],
-                    ));
+    matter
+}
+
+/// Whether the named type `t` has a label, or a type inside it. Its arguments are looked at on
+/// their own.
+fn labelled(t: &Type, env: &dyn TypeEnv) -> bool {
+    let Type::Named { h, .. } = t else { return false };
+    if builtin_typedef(h).is_some() {
+        return false;
+    }
+    LABELLED.with(|m| m.borrow().get(h).copied()).unwrap_or_else(|| {
+        let (mut any, mut seen, mut next, mut all_read) = (false, HashSet::from([h.clone()]), vec![h.clone()], true);
+        while let Some(h) = next.pop() {
+            let Some(td) = env.type_def(&h) else {
+                all_read = false;
+                continue;
+            };
+            any |= td.labels.is_some();
+            let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+            for t in parts {
+                walk_type(t, &mut |t| {
+                    if let Type::Named { h, .. } = t
+                        && builtin_typedef(h).is_none()
+                        && seen.insert(h.clone())
+                    {
+                        next.push(h.clone());
+                    }
+                });
+            }
+        }
+        if all_read {
+            LABELLED.with(|m| {
+                let mut m = m.borrow_mut();
+                if m.len() >= KEPT_MAX {
+                    m.clear();
+                }
+                m.insert(h.clone(), any);
+            });
+        }
+        any
+    })
+}
+
+/// Check where the labelled data of a definition goes.
+pub fn check_labels(d: &TermDef, cx: &LabelContext) -> TResult<()> {
+    if !matter(d, cx.env) {
+        return Ok(());
+    }
+    let known = reached(&d.body, cx.env);
+    let mut w = Walk::new(cx.env, &known, None, d, Some(cx));
+    if d.impl_.is_some() { w.methods() } else { w.check() }
+}
+
+// ---- going through the code ----
+
+/// A variable in scope, with its type if that is easy to tell.
+struct Local<'a> {
+    v: Value<'a>,
+    t: Option<Type>,
+}
+
+/// The handler whose clauses are being gone through.
+struct Handler {
+    /// The label of what the operation of this clause gives back, and what its type says.
+    gives: Label,
+    says: Vec<Rc<Says>>,
+    /// What the state is once a clause has resumed with a new one.
+    state: Data,
+    resumed: Sym,
+}
+
+/// What the code of one function does, as far as it has been gone through.
+struct Frame<'a> {
+    of: u32,
+    limits: BTreeMap<(Sym, Label), Why<'a>>,
+    calls: BTreeMap<(Sym, usize), Called<'a>>,
+    /// What a `?` returns early, and the first one that returns labelled data.
+    early: Data,
+    early_at: Option<Span>,
+}
+
+/// A walk through the code of one definition.
+struct Walk<'a> {
+    env: &'a dyn TypeEnv,
+    known: &'a HashMap<String, Known>,
+    cycle: Option<&'a str>,
+    d: &'a TermDef,
+    /// For the definition that is being checked. Without it nothing is an error, and types are only
+    /// known where they are easy to tell.
+    cx: Option<&'a LabelContext<'a>>,
+    /// It performs nothing, so nothing in it can show what it is given to anyone.
+    quiet: bool,
+    /// It has type parameters.
+    generic: bool,
+    /// What the types of its parameters say about labels.
+    says: Vec<Vec<Rc<Says>>>,
+    /// The function that the code is in, after those that this one is written in.
+    frames: Vec<Frame<'a>>,
+    /// The parameters of every function, by number.
+    params: Vec<&'a [Param]>,
+    handlers: Vec<Handler>,
+    /// How many `Open` ones there are.
+    opened: u32,
+    /// How far calls of known functions are inside each other, and how many there have been.
+    depth: usize,
+    steps: usize,
+}
+
+/// How far functions that are given to each other are followed, and how many calls of them. No
+/// code that anyone writes gets there. Past that, nothing is known of them.
+const DEEPEST: usize = 48;
+const MOST_STEPS: usize = 200_000;
+
+impl<'a> Walk<'a> {
+    fn new(env: &'a dyn TypeEnv, known: &'a HashMap<String, Known>, cycle: Option<&'a str>, d: &'a TermDef, cx: Option<&'a LabelContext<'a>>) -> Walk<'a> {
+        let (params, eff) = if let Type::Fn { params, eff, .. } = &d.sig { (&params[..], &eff[..]) } else { (&[][..], &[][..]) };
+        let mut handles = false;
+        walk_expr(&d.body, &mut |e| handles |= matches!(e.k, ExprKind::Handle { .. }));
+        Walk {
+            env,
+            known,
+            cycle,
+            d,
+            cx,
+            quiet: eff.is_empty() && !handles && d.impl_.is_none(),
+            generic: d.tparams.iter().flatten().any(|p| !p.eff),
+            says: (0..params.len()).map(|n| param_says(d, n).1).collect(),
+            frames: vec![],
+            params: vec![],
+            handlers: vec![],
+            opened: 0,
+            depth: 0,
+            steps: 0,
+        }
+    }
+
+    fn open(&mut self, params: &'a [Param]) -> u32 {
+        let of = self.params.len() as u32;
+        self.params.push(params);
+        self.frames.push(Frame { of, limits: BTreeMap::new(), calls: BTreeMap::new(), early: Data::default(), early_at: None });
+        of
+    }
+
+    fn frame(&mut self) -> &mut Frame<'a> {
+        self.frames.last_mut().expect("code is in a function")
+    }
+
+    /// What the result of the definition carries.
+    fn definition(&mut self) -> TResult<Value<'a>> {
+        let ExprKind::Lam { params, body } = &self.d.body.k else { return Ok(Value::default()) };
+        let of = self.open(params);
+        let mut locals = Vec::new();
+        for (n, p) in params.iter().enumerate() {
+            let s = Sym::Param { of, n: n as u32 };
+            let (label, says) = param_says(self.d, n);
+            // A label speaks for the data: callers need not know where that goes.
+            let mut data = Data::at(label.max(gives(&says)).unwrap_or(Label::Public));
+            if label.is_none() && (says.is_empty() || says.iter().any(|s| s.gives.is_none())) {
+                data.join(&Data::of(s));
+            }
+            locals.push(Local { v: Value { data, funs: vec![Fun::Given(s)] }, t: Some(p.t.clone()) });
+        }
+        let mut r = self.of(body, &mut locals)?;
+        let early = std::mem::take(&mut self.frame().early);
+        r.data.join(&early);
+        Ok(if matches!(&self.d.sig, Type::Fn { ret, .. } if holds_nothing(ret)) { Value::default() } else { r })
+    }
+
+    /// What those that call the definition need to know.
+    fn known(&mut self, r: &Value) -> Known {
+        let f = self.frames.pop().expect("the definition's");
+        Known {
+            gives: Data { level: Label::Public, ..r.data.clone() },
+            limits: f.limits.into_iter().map(|(at, why)| (at, why.what.how())).collect(),
+            calls: f.calls.into_iter().map(|(at, c)| (at, (c.args, c.site.quiet))).collect(),
+        }
+    }
+
+    /// Check a function against its signature.
+    fn check(&mut self) -> TResult<()> {
+        let r = self.definition()?;
+        let (Some(cx), ExprKind::Lam { body, .. }) = (self.cx, &self.d.body.k) else { return Ok(()) };
+        let (declared, says) = result_says(self.d);
+        let allowed = declared.max(gives(&says));
+        let early = self.frame().early_at.filter(|_| r.data.level > allowed.unwrap_or(Label::Public));
+        let at = result_of(body);
+        if r.data.level > allowed.unwrap_or(Label::Public) {
+            let shown = match &self.d.sig {
+                Type::Fn { ret, .. } => match &**ret {
+                    Type::Fn { params, ret, eff } if !eff.is_empty() => {
+                        format!(": fn({}) -> {} @{:?} / {{..}}", params.iter().map(cx.show).collect::<Vec<_>>().join(", "), (cx.show)(ret), r.data.level)
+                    }
+                    t => format!(": {} @{:?}", (cx.show)(t), r.data.level),
+                },
+                _ => String::new(),
+            };
+            let what = if early.is_some() { "`?` returns what this fails with, which is".to_string() } else { "this is".to_string() };
+            return Err(self.fail(
+                "S0341",
+                early.or_else(|| span_of(at)),
+                format!(
+                    "{} returns {} data, but its result is {}",
+                    tick(&cx.def_name),
+                    lower(r.data.level),
+                    allowed.map_or("unlabelled".into(), |l| format!("labelled {}", written(l)))
+                ),
+                format!("{what} {}", lower(r.data.level)),
+                vec!["an unlabelled result may carry only its parameters' labels, so callers can tell what they get from the signature".into()],
+                vec![Help::msg(format!("label the result, as in {}", tick(&shown)))],
+            ));
+        }
+        self.accepts(&r, &says, Place::Result, self.site_of(at, &[]))?;
+        Ok(())
+    }
+
+    /// Check the methods of an impl. They are called through the trait, whose signatures carry no
+    /// labels: whoever does that can't tell which impl it is. Only what `takes_all` counts as all
+    /// that is in the value, so its impls may show that.
+    fn methods(&mut self) -> TResult<()> {
+        let shows_all = self.d.impl_.as_ref().is_some_and(|i| takes_all(&i.trait_));
+        let ExprKind::Lam { params, body } = &self.d.body.k else { return Ok(()) };
+        self.open(params);
+        let ExprKind::Record { fields, .. } = &body.k else { return Ok(()) };
+        for (m, x) in fields {
+            let ExprKind::Lam { params, body } = &x.k else { continue };
+            let of = self.open(params);
+            let of = |n: usize| Sym::Param { of, n: n as u32 };
+            let mut locals: Vec<Local> = params
+                .iter()
+                .enumerate()
+                .map(|(n, p)| Local { v: Value { data: Data::of(of(n)), funs: vec![Fun::Given(of(n))] }, t: Some(p.t.clone()) })
+                .collect();
+            let r = self.of(body, &mut locals)?;
+            let f = self.frames.pop().expect("the method's");
+            let level = r.data.level.max(f.early.level);
+            let allowed = params.first().filter(|_| shows_all).map_or(Label::Public, |p| self.inside_type(&p.t, &mut HashSet::new()));
+            if level > allowed {
+                return Err(self.fail(
+                    "S0341",
+                    span_of(body),
+                    format!("the impl method {} returns {} data", tick(m), lower(level)),
+                    "trait methods return only what their arguments carry".into(),
+                    vec!["a derived `Show` masks labelled fields; a written one must leave them out, or wrap them with `asPublic(value, \"reason\")`".into()],
+                    vec![],
+                ));
+            }
+            // For every type that this impl is for, with the labels of its fields.
+            let typed = |d: &Data| d.from.contains_key(&Sym::Typed);
+            let returns = !shows_all && (typed(&r.data) || typed(&f.early));
+            let passes_on = f.limits.keys().any(|(s, _)| *s == Sym::Typed) || f.calls.values().any(|c| c.args.iter().any(typed));
+            if returns || passes_on {
+                let (id, does) = if returns { ("S0341", "returns") } else { ("S0340", "passes on") };
+                return Err(self.fail(
+                    id,
+                    span_of(body),
+                    format!("the impl method {} {does} all that is in a value of any type", tick(m)),
+                    "the type may have labelled fields".into(),
+                    vec!["trait methods return only what their arguments carry, and whoever calls one can't tell which impl it is".into()],
+                    vec![Help::msg("ask for a trait of the type parameter, such as `Show`, and use that for what is inside")],
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        Ok(match &e.k {
+            ExprKind::Local { i } => locals.len().checked_sub(1 + *i as usize).map(|at| locals[at].v.clone()).unwrap_or_default(),
+            ExprKind::Ref { .. }
+            | ExprKind::CRef { .. }
+            | ExprKind::BRef { .. }
+            | ExprKind::Builtin { .. }
+            | ExprKind::Method { .. }
+            | ExprKind::Op { .. }
+            | ExprKind::FieldPath { .. } => self.name(e)?,
+            ExprKind::Ctor { as_fn: true, .. } => Value { data: Data::default(), funs: vec![Fun::Named(e)] },
+            ExprKind::Lit { .. }
+            | ExprKind::Dict { .. }
+            | ExprKind::Derive { .. }
+            | ExprKind::Origin { .. }
+            | ExprKind::Asset { .. }
+            | ExprKind::Hole { .. } => Value::default(),
+            ExprKind::Lam { params, body } => self.lambda(params, body, locals)?,
+            ExprKind::Let { value, t, body, .. } => {
+                let v = self.of(value, locals)?;
+                let t = t.clone().or_else(|| self.easy_type(value, locals));
+                self.inside(body, locals, vec![Local { v, t }])?
+            }
+            ExprKind::If { c, t, e } => {
+                // Labels follow data, not decisions.
+                self.of(c, locals)?;
+                self.each([&**t, &**e], locals)?
+            }
+            ExprKind::Match { scrut, cases, .. } => {
+                // What a pattern binds carries the label of what it is matched with.
+                let s = self.of(scrut, locals)?;
+                let t = self.easy_type(scrut, locals);
+                let mut all = Value::default();
+                for c in cases {
+                    let mut bound = Vec::new();
+                    self.bound(&c.pat, &s, t.as_ref(), &mut bound);
+                    all.join(&self.inside(&c.body, locals, bound)?);
+                }
+                all
+            }
+            ExprKind::Record { type_, fields, .. } => {
+                let td = self.env.type_def(type_);
+                let mut all = Value::default();
+                for (f, x) in fields {
+                    let mut v = self.of(x, locals)?;
+                    let (label, says) = td.as_ref().map_or((Label::Public, vec![]), |td| field_says(td, f));
+                    self.accepts(&v, &says, Place::Field { type_, name: f }, self.site_of(x, locals))?;
+                    v.data = v.data.covered(label);
+                    v.funs = v.funs.into_iter().map(|g| Fun::In(f, Rc::new(g))).collect();
+                    all.join(&v);
+                }
+                all
+            }
+            ExprKind::Field { e: x, name } => {
+                let mut v = self.of(x, locals)?;
+                // Of a record that was made here, only the functions of this field.
+                let own = v.funs.into_iter().filter_map(|g| match g {
+                    Fun::In(f, g) => (f == name).then(|| (*g).clone()),
+                    g => Some(g),
+                });
+                v.funs = own.collect();
+                if let Some(Type::Named { h, .. }) = self.type_of(x, locals)
+                    && builtin_typedef(&h).is_none()
+                    && let Some(td) = self.env.type_def(&h)
+                {
+                    let (label, says) = field_says(&td, name);
+                    v.data.join(&Data::at(label));
+                    if !says.is_empty() {
+                        v.funs = says.into_iter().map(|s| Fun::Other(Some(s))).collect();
+                    }
+                }
+                v
+            }
+            ExprKind::Ctor { args, .. } => self.each(args, locals)?,
+            ExprKind::List { items } => self.each(items, locals)?,
+            ExprKind::Try { e: x } => {
+                let v = self.of(x, locals)?;
+                if self.fails_with_data(x, locals) {
+                    let f = self.frame();
+                    f.early.join(&v.data);
+                    if v.data.level > Label::Public {
+                        f.early_at = f.early_at.or_else(|| span_of(e));
+                    }
+                }
+                v
+            }
+            ExprKind::Resume { v, s } => self.resume(v, s.as_deref(), locals)?,
+            ExprKind::Handle { .. } => self.handle(e, locals)?,
+            ExprKind::Call { f, args: xs, .. } => {
+                let mut args = Vec::with_capacity(xs.len());
+                let (mut quiet_args, mut closed_args) = (0, 0);
+                for (n, x) in xs.iter().enumerate() {
+                    args.push(self.of(x, locals)?);
+                    if n < 64 && !args[n].funs.is_empty() && self.type_of(x, locals).is_some_and(|t| self.performs_nothing(t)) {
+                        quiet_args |= 1 << n;
+                    }
+                    if n < 64 && self.cx.is_none() && self.closed(x, locals) {
+                        closed_args |= 1 << n;
+                    }
+                }
+                let quiet = match self.type_of(f, locals) {
+                    Some(Type::Fn { eff, .. }) => eff.is_empty(),
+                    _ => self.quiet,
+                };
+                let site = Site { f, args: Some(xs), quiet, quiet_args, closed_args };
+                match &f.k {
+                    ExprKind::Ref { .. }
+                    | ExprKind::CRef { .. }
+                    | ExprKind::BRef { .. }
+                    | ExprKind::Builtin { .. }
+                    | ExprKind::Method { .. }
+                    | ExprKind::Op { .. } => self.named(f, &args, site)?,
+                    _ => {
+                        let f = self.of(f, locals)?;
+                        self.apply(&f, &args, site)?
+                    }
+                }
+            }
+        })
+    }
+
+    fn each(&mut self, parts: impl IntoIterator<Item = &'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let mut all = Value::default();
+        for x in parts {
+            all.join(&self.of(x, locals)?);
+        }
+        Ok(all)
+    }
+
+    /// The body of something that binds more variables.
+    fn inside(&mut self, body: &'a Expr, locals: &mut Vec<Local<'a>>, bound: Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let n = locals.len();
+        locals.extend(bound);
+        let r = self.of(body, locals);
+        locals.truncate(n);
+        r
+    }
+
+    /// A function that is written here. It is gone through once, with its parameters open. What
+    /// that says of them is put in wherever it is called, and the rest counts right away: anyone
+    /// may call it.
+    fn lambda(&mut self, params: &'a [Param], body: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let of = self.open(params);
+        let bound = params.iter().enumerate().map(|(n, p)| {
+            let s = Sym::Param { of, n: n as u32 };
+            Local { v: Value { data: Data::of(s), funs: vec![Fun::Given(s)] }, t: (!p.inferred).then(|| p.t.clone()) }
+        });
+        let mut r = self.inside(body, locals, bound.collect())?;
+        let f = self.frames.pop().expect("the lambda's");
+        r.data.join(&f.early);
+        let own = |s: Sym| matches!(s, Sym::Param { of: f, .. } if f == of);
+        let rest = |d: &Data| Data { level: d.level, ..d.only(|s| !own(s)) };
+        let mut l = Lambda { of, params: params.len(), gives: r.data.clone(), funs: !r.funs.is_empty(), limits: vec![], calls: vec![] };
+        for ((s, max), why) in f.limits {
+            if own(s) {
+                l.limits.push((s, max, why));
+            } else {
+                self.limit(s, max, why);
+            }
+        }
+        for c in f.calls.into_values() {
+            let mine = Called { args: c.args.iter().map(|d| d.only(own)).collect(), ..c.clone() };
+            if own(c.on) {
+                l.calls.push(mine);
+                continue;
+            }
+            self.call(Called { args: c.args.iter().map(rest).collect(), ..c });
+            if mine.args.iter().any(|d| !d.from.is_empty()) {
+                l.calls.push(mine);
+            }
+        }
+        Ok(Value { data: rest(&r.data), funs: vec![Fun::Written(Rc::new(l))] })
+    }
+
+    /// The name of a function, where it is not called.
+    fn name(&mut self, e: &'a Expr) -> TResult<Value<'a>> {
+        let data = match &e.k {
+            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |i| self.content(e, Some(i), 0)),
+            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Some(0), 0),
+            ExprKind::Method { .. } => Data::default(),
+            ExprKind::FieldPath { .. } => Data::at(self.path_says(e).0),
+            ExprKind::Op { eff, op } => self.op_result(eff, op).data,
+            _ => {
+                let Some(def) = self.def_of(e) else { return Ok(Value::other(Data::default())) };
+                // Nobody gives it anything here. But whoever does gives it something of its type.
+                let known = self.known_of(e);
+                let typed = if known.typed() { self.content(e, None, 0) } else { Data::default() };
+                let mut data = self.result(&def).data;
+                data.join(&known.gives.put(&|s| Some(if s == Sym::Typed { typed.clone() } else { Data::default() })));
+                for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| *s == Sym::Typed) {
+                    let why = Why { what: What::Passed { f: e, what, how, allowed }, at: span_of(e), direct: false };
+                    self.keep(&typed, allowed, why)?;
+                }
+                data
+            }
+        };
+        Ok(Value { data, funs: vec![Fun::Named(e)] })
+    }
+
+    /// The result of a definition as its signature says it.
+    fn result(&self, def: &TermDef) -> Value<'a> {
+        let (label, says) = result_says(def);
+        Value::said(Data::at(label.max(gives(&says)).unwrap_or(Label::Public)), says)
+    }
+
+    fn resume(&mut self, v: &'a Expr, s: Option<&'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let given = self.of(v, locals)?;
+        let Some(h) = self.handlers.last() else { return Ok(Value::default()) };
+        let (allowed, says, resumed) = (h.gives, h.says.clone(), h.resumed);
+        let why = Why { what: What::Resumed { allowed }, at: span_of(v), direct: true };
+        self.keep(&given.data, allowed, why)?;
+        self.accepts(&given, &says, Place::Result, self.site_of(v, locals))?;
+        if let Some(s) = s {
+            let s = self.of(s, locals)?;
+            if let Some(h) = self.handlers.last_mut() {
+                h.state.join(&s.data);
+            }
+        }
+        // What the rest of the handled code ended with.
+        Ok(Value::other(Data::of(resumed)))
+    }
+
+    fn handle(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let ExprKind::Handle { eff, state, body, ops, ret, .. } = &e.k else { return Ok(Value::default()) };
+        let of = self.frame().of;
+        let (kept, resumed) = (Sym::Open { of, n: self.opened }, Sym::Open { of, n: self.opened + 1 });
+        self.opened += 2;
+        let first = match state {
+            Some(s) => self.of(&s.init, locals)?.data,
+            None => Data::default(),
+        };
+        let bound = |v: Value<'a>| Local { v, t: None };
+        let before = || state.iter().map(|_| bound(Value::other(Data::of(kept)))).collect::<Vec<_>>();
+        let done = self.of(body, locals)?;
+        let mut all = match ret {
+            Some(r) => self.inside(&r.body, locals, before().into_iter().chain([bound(done)]).collect())?.data,
+            None => done.data,
+        };
+        self.handlers.push(Handler { gives: Label::Public, says: vec![], state: first, resumed });
+        for HandleClause { op, names, body } in ops {
+            let given = (0..names.len()).map(|n| bound(self.op_param(eff, op, n)));
+            let given: Vec<_> = before().into_iter().chain(given).collect();
+            let (gives, says) = self.op_part(eff, op, None);
+            if let Some(h) = self.handlers.last_mut() {
+                (h.gives, h.says) = (gives, says);
+            }
+            all.join(&self.inside(body, locals, given)?.data);
+        }
+        let state = self.handlers.pop().map(|h| h.state).unwrap_or_default();
+        self.close(kept, resumed, state, all)
+    }
+
+    /// The end of the `handle` that `kept` and `resumed` belong to: they are what its clauses make
+    /// of them.
+    fn close(&mut self, kept: Sym, resumed: Sym, state: Data, all: Data) -> TResult<Value<'a>> {
+        let (mut k, mut r) = (Data::default(), Data::default());
+        loop {
+            let now = |s: Sym| if s == kept { Some(k.clone()) } else { (s == resumed).then(|| r.clone()) };
+            let (k2, r2) = (state.put(&now), all.put(&now));
+            if !(k.join(&k2) | r.join(&r2)) {
+                break;
+            }
+        }
+        let at_end = |s: Sym| if s == kept { Some(k.clone()) } else { (s == resumed).then(|| r.clone()) };
+        let f = self.frame();
+        let (limits, calls) = (std::mem::take(&mut f.limits), std::mem::take(&mut f.calls));
+        f.early = f.early.put(&at_end);
+        for ((s, max), why) in limits {
+            self.keep(&Data::of(s).put(&at_end), max, why)?;
+        }
+        for c in calls.into_values() {
+            self.call(Called { args: c.args.iter().map(|d| d.put(&at_end)).collect(), ..c });
+        }
+        Ok(Value::other(r))
+    }
+
+    // ---- calls ----
+
+    /// What a function gives back that is called with `args`.
+    fn apply(&mut self, f: &Value<'a>, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        self.steps += 1;
+        if self.depth >= DEEPEST || self.steps > MOST_STEPS {
+            return self.other(None, &f.data, args, site);
+        }
+        self.depth += 1;
+        let mut all = Value::default();
+        for g in &f.funs {
+            all.join(&self.apply_one(g, &f.data, args, site)?);
+        }
+        self.depth -= 1;
+        Ok(all)
+    }
+
+    fn apply_one(&mut self, f: &Fun<'a>, carries: &Data, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        match f {
+            // Of a value that holds several functions, only one that takes this many can be meant.
+            Fun::Written(l) if l.params != args.len() => Ok(Value::default()),
+            Fun::Written(l) => self.enter(&l.clone(), args, site),
+            Fun::Named(e) => self.named(e, args, site),
+            Fun::Made(e) => match builtin_sig(e) {
+                Some((name, _, Type::Fn { params, ret, .. })) => self.through(e, name, params, ret, carries, args, site),
+                _ => Ok(Value::default()),
+            },
+            Fun::Given(s) => self.given(*s, args, site),
+            Fun::In(_, f) => self.apply_one(f, carries, args, site),
+            Fun::Other(says) => self.other(says.as_deref().filter(|s| s.takes.len() == args.len()), carries, args, site),
+        }
+    }
+
+    /// A call of a function that is written in the definition.
+    fn enter(&mut self, l: &Lambda<'a>, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        // For a function that it is given, what that gives back when it is called with these.
+        let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
+        let put = |given: &[Data], d: &Data| {
+            d.put(&|s| match s {
+                Sym::Param { of, n } if of == l.of => given.get(n as usize).cloned(),
+                _ => None,
+            })
+        };
+        loop {
+            let mut news = false;
+            for c in &l.calls {
+                let with: Vec<Value> = c.args.iter().map(|d| Value::other(put(&given, d))).collect();
+                match c.on {
+                    Sym::Param { of, n } if of == l.of => {
+                        let r = self.apply(&args[n as usize], &with, site.arg(n as usize, c.site.quiet))?;
+                        news |= given[n as usize].join(&r.data);
+                    }
+                    on => _ = self.given(on, &with, c.site)?,
+                }
+            }
+            if !news {
+                break;
+            }
+        }
+        for (s, max, why) in &l.limits {
+            self.keep(&put(&given, &Data::of(*s)), *max, *why)?;
+        }
+        Ok(Value { data: put(&given, &l.gives), funs: if l.funs { vec![Fun::Other(None)] } else { vec![] } })
+    }
+
+    /// A call of a function that came in with the parameter `on`, of the definition or of a
+    /// function written in it. What it is given that comes from that function's other parameters is
+    /// put in where it is called. The rest goes by its type.
+    fn given(&mut self, on: Sym, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        let says = match on {
+            Sym::Param { of: 0, n } => self.says.get(n as usize).and_then(|s| s.iter().find(|s| s.takes.len() == args.len())).cloned(),
+            _ => None,
+        };
+        let outside: BTreeSet<u32> = self.frames.iter().map(|f| f.of).take_while(|of| *of != on.of()).collect();
+        let is_outside = |s: Sym| outside.contains(&s.of());
+        let mut gives = says.as_ref().and_then(|s| s.gives).map_or_else(|| Data::of(on), Data::at);
+        let mut told = Vec::new();
+        for (n, a) in args.iter().enumerate() {
+            let allowed = says.as_ref().and_then(|s| s.takes[n]);
+            let f = if site.args.is_some() && matches!(site.f.k, ExprKind::Field { .. }) { Untold::Value(site.f) } else { Untold::Param(on) };
+            let why = self.why(What::Untold { f, n, allowed }, site, n);
+            if let Some(l) = allowed {
+                self.keep(&a.data, l, why)?;
+                told.push(Data::at(l));
+                continue;
+            }
+            let from_outside = Data { level: a.data.level, ..a.data.only(is_outside) };
+            if site.quiet {
+                gives.join(&from_outside);
+            } else {
+                self.keep(&from_outside, Label::Public, why)?;
+            }
+            told.push(a.data.only(|s| s == Sym::Typed || !is_outside(s)));
+        }
+        self.call(Called { on, args: told, site });
+        Ok(Value::other(gives))
+    }
+
+    /// A call of a function that is known by its type only.
+    fn other(&mut self, says: Option<&Says>, carries: &Data, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        let mut gives = says.and_then(|s| s.gives).map_or_else(|| carries.clone(), Data::at);
+        for (n, a) in args.iter().enumerate() {
+            let allowed = says.and_then(|s| s.takes[n]);
+            if allowed.is_some() || !site.quiet {
+                let why = self.why(What::Untold { f: Untold::Value(site.f), n, allowed }, site, n);
+                self.keep(&a.data, allowed.unwrap_or(Label::Public), why)?;
+            }
+            if says.is_none_or(|s| s.gives.is_none()) {
+                gives.join(&a.data);
+            }
+        }
+        Ok(Value::other(gives))
+    }
+
+    /// Where something else may call the functions in the value `x`.
+    fn site_of(&self, x: &'a Expr, locals: &[Local]) -> Site<'a> {
+        Site { quiet: self.type_of(x, locals).is_some_and(|t| self.performs_nothing(t)), ..Site::of(x) }
+    }
+
+    /// Whether a function may go where a type says what it is given and gives back: it is called
+    /// with the most sensitive data that it may get there.
+    fn accepts(&mut self, f: &Value<'a>, says: &[Rc<Says>], place: Place<'a>, site: Site<'a>) -> TResult<()> {
+        for s in says {
+            let args: Vec<Value> = s.takes.iter().map(|l| Value::other(Data::at(l.unwrap_or(Label::Public)))).collect();
+            let r = self.apply(f, &args, Site { quiet: site.quiet || s.quiet, ..site })?;
+            if let Some(allowed) = s.gives {
+                self.keep(&r.data, allowed, Why { what: What::Gives { place, allowed }, at: span_of(site.f), direct: false })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A call of a function by its name.
+    fn named(&mut self, e: &'a Expr, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        match &e.k {
+            ExprKind::Builtin { .. } => match builtin_sig(e) {
+                Some((name, params, ret)) => self.through(e, name, params, ret, &Data::default(), args, site),
+                None => self.other(None, &Data::default(), args, site),
+            },
+            ExprKind::Op { eff, op } => {
+                for (n, a) in args.iter().enumerate() {
+                    let (label, says) = self.op_part(eff, op, Some(n));
+                    let allowed = (label > Label::Public).then_some(label);
+                    self.keep(&a.data, label, self.why(What::Untold { f: Untold::Op(eff, op), n, allowed }, site, n))?;
+                    self.accepts(a, &says, Place::Op { eff, op }, site.arg(n, false))?;
+                }
+                Ok(self.op_result(eff, op))
+            }
+            ExprKind::Method { trait_, m, .. } => {
+                if compares(trait_, m) {
+                    return Ok(Value::default());
+                }
+                let sig = self.typedef(trait_).and_then(|td| field_type(&td, m).cloned());
+                let quiet = matches!(&sig, Some(Type::Fn { eff, .. }) if eff.is_empty());
+                let mut all = Data::default();
+                for (n, a) in args.iter().enumerate() {
+                    if !quiet {
+                        self.keep(&a.data, Label::Public, self.why(What::Untold { f: Untold::Method(trait_, m), n, allowed: None }, site, n))?;
+                    }
+                    all.join(&a.data);
+                }
+                if takes_all(trait_) {
+                    all.join(&self.content(e, Some(0), site.closed_args));
+                }
+                Ok(Value::other(all))
+            }
+            ExprKind::FieldPath { .. } => {
+                let (label, says) = self.path_says(e);
+                let mut all = Value::said(Data::at(label), says);
+                for a in args {
+                    all.data.join(&a.data);
+                }
+                Ok(all)
+            }
+            ExprKind::Ctor { .. } => {
+                let mut all = Value::default();
+                for a in args {
+                    all.join(a);
+                }
+                Ok(all)
+            }
+            _ => match self.def_of(e) {
+                Some(def) => self.call_definition(e, &def, args, site),
+                None => self.other(None, &Data::default(), args, site),
+            },
+        }
+    }
+
+    /// A call of a definition: what is known of it, with these arguments put in.
+    fn call_definition(&mut self, e: &'a Expr, def: &TermDef, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
+        let known = self.known_of(e);
+        if !matches!(&def.sig, Type::Fn { params, .. } if params.len() == args.len()) {
+            return Ok(Value::default());
+        }
+        for (n, a) in args.iter().enumerate() {
+            let (label, says) = param_says(def, n);
+            if let Some(allowed) = label {
+                self.keep(&a.data, allowed, self.why(What::Labelled { f: e, n, allowed }, site, n))?;
+            }
+            self.accepts(a, &says, Place::Param { f: e, n }, site.arg(n, false))?;
+        }
+        // For a function that it is given, what that gives back when it is called with what it gets.
+        let mut given: Vec<Data> = args.iter().map(|a| a.data.clone()).collect();
+        let typed = if known.typed() { self.content(e, None, site.closed_args) } else { Data::default() };
+        let put = |given: &[Data], d: &Data| {
+            d.put(&|s| match s {
+                Sym::Param { n, .. } => given.get(n as usize).cloned(),
+                _ => Some(typed.clone()),
+            })
+        };
+        loop {
+            let mut news = false;
+            for (&(on, _), (with, quiet)) in &known.calls {
+                let Sym::Param { n, .. } = on else { continue };
+                let n = n as usize;
+                let with: Vec<Value> = with.iter().map(|d| Value::other(put(&given, d))).collect();
+                let r = self.apply(&args[n], &with, site.arg(n, *quiet))?;
+                news |= given[n].join(&r.data);
+            }
+            if !news {
+                break;
+            }
+        }
+        for (&(what, allowed), &how) in &known.limits {
+            let n = if let Sym::Param { n, .. } = what { n as usize } else { usize::MAX };
+            self.keep(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
+        }
+        let mut r = self.result(def);
+        r.data.join(&put(&given, &known.gives));
+        Ok(r)
+    }
+
+    /// A call of a built-in function, or of one that it made, by its type. That says where the
+    /// data goes: a value of a type parameter only comes out where the type names that parameter,
+    /// and anything can come out as text or a number.
+    #[allow(clippy::too_many_arguments)]
+    fn through(
+        &mut self,
+        e: &'a Expr,
+        name: &'a str,
+        params: &'static [Type],
+        ret: &'static Type,
+        carries: &Data,
+        args: &[Value<'a>],
+        site: Site<'a>,
+    ) -> TResult<Value<'a>> {
+        if params.len() != args.len() {
+            return Ok(Value::default());
+        }
+        if let Some(sinks) = sinks_of(name) {
+            for &n in sinks {
+                self.keep(&args[n].data, Label::Public, self.why(What::Shown(name), site, n))?;
+            }
+        }
+        if name == "asPublic" {
+            return Ok(Value { data: Data::default(), funs: args[0].funs.clone() });
+        }
+        if name == "Route.with" {
+            // What a guard lets through goes to handlers, which are in the router by now.
+            self.keep(&args[0].data, Label::Public, self.why(What::Untold { f: Untold::Guarded, n: 0, allowed: None }, site, 0))?;
+        }
+        let routes = makes_routes(ret);
+        let mut shapes = Vec::new();
+        let mut flow = Flow::default();
+        flow.all.join(carries);
+        for (n, (t, a)) in params.iter().zip(args).enumerate() {
+            let before = shapes.len();
+            shapes_in(t, n, &mut shapes);
+            if shapes.len() > before {
+                if !routes {
+                    flow.all.join(&a.data);
+                }
+            } else if !(routes && matches!(t, Type::Gen { .. })) {
+                flow.put(t, a);
+                flow.given.join(&a.data);
+            }
+        }
+        for s in &shapes {
+            flow.put(s.ret, &Value::default());
+        }
+        if serialize_arg(name).is_some() {
+            flow.all.join(&self.content(e, serialize_arg(name), site.closed_args));
+        }
+        let news = if calls_with_news(name) { Some(Data::default()) } else { None };
+        loop {
+            let mut changed = false;
+            for s in &shapes {
+                let with: Vec<Value> = s
+                    .params
+                    .iter()
+                    .map(|t| match t {
+                        // What the routes behind a layer answer may be personal. No type says so.
+                        Type::Fn { .. } if routes => Value::other(Data::at(Label::Personal)),
+                        Type::Fn { .. } => Value::other(flow.all.clone()),
+                        t => Self::comes_out(&flow, t, news.as_ref().unwrap_or(&flow.given)),
+                    })
+                    .collect();
+                let r = self.apply(&args[s.arg], &with, site.arg(s.arg, s.quiet)).map_err(|mut e| {
+                    if routes {
+                        e.notes.push("what the routes behind a layer answer counts as personal data".into());
+                    }
+                    e
+                })?;
+                changed |= !routes && flow.put(s.ret, &r);
+            }
+            if !changed {
+                break;
+            }
+        }
+        if says_nothing(name) {
+            return Ok(Value::default());
+        }
+        if let Type::Fn { .. } = ret {
+            return Ok(Value { data: flow.all, funs: vec![Fun::Made(e)] });
+        }
+        let mut r = Self::comes_out(&flow, ret, &flow.all);
+        if name == "Field.set" || name == "Field.update" {
+            // What goes into a field with a label stays in it.
+            let label = site.args.and_then(|a| a.first()).map_or(Label::Public, |p| self.path_says(p).0);
+            if let Some(v) = flow.by.get("a") {
+                r.join(&Value { data: v.data.clone().covered(label), funs: v.funs.clone() });
+            }
+        }
+        Ok(r)
+    }
+
+    /// What a value of type `t` holds that a built-in function makes or passes on. Text and
+    /// numbers in it may be of `any`, and so may what is of a type parameter that nothing went in
+    /// as.
+    fn comes_out(flow: &Flow<'a>, t: &Type, any: &Data) -> Value<'a> {
+        let (params, data) = parts_of(t);
+        let mut v = Value::default();
+        if data {
+            v.data.join(any);
+        }
+        for p in &params {
+            match flow.by.get(p) {
+                Some(x) => _ = v.join(x),
+                None => _ = v.data.join(any),
+            }
+        }
+        v
+    }
+
+    // ---- what is recorded ----
+
+    fn why(&self, what: What<'a>, site: Site<'a>, n: usize) -> Why<'a> {
+        let arg = site.args.and_then(|a| a.get(n));
+        Why { what, at: span_of(arg.unwrap_or(site.f)), direct: arg.is_some() }
+    }
+
+    fn limit(&mut self, s: Sym, max: Label, why: Why<'a>) {
+        let had = self.frame().limits.entry((s, max)).or_insert(why);
+        if why.what.how() > had.what.how() {
+            *had = why;
+        }
+    }
+
+    fn call(&mut self, c: Called<'a>) {
+        match self.frame().calls.entry((c.on, c.args.len())) {
+            btree_map::Entry::Vacant(e) => _ = e.insert(c),
+            btree_map::Entry::Occupied(mut e) => {
+                let had = e.get_mut();
+                had.site.quiet &= c.site.quiet;
+                for (a, b) in had.args.iter_mut().zip(&c.args) {
+                    a.join(b);
                 }
             }
         }
-        return Ok(Some(strip(&declared)));
     }
-    let r = a.of(body, &param_labels(&declared, params.len()))?;
-    let allowed = declared.ret.unwrap_or(Label::Public);
-    if r.level > allowed {
-        let ret_t = match &d.sig {
-            Type::Fn { ret, .. } => (cx.show)(ret),
-            t => (cx.show)(t),
-        };
-        return Err(a.fail(
-            "S0341",
-            result_of(body),
-            format!(
-                "{} returns {} data, but its result is {}",
-                tick(&cx.def_name),
-                lower(r.level),
-                if declared.ret.is_some() { format!("labelled {}", tick(&format!("@{}", name(allowed)))) } else { "unlabelled".into() }
-            ),
-            &format!("this is {}", lower(r.level)),
-            vec!["an unlabelled result may carry only its parameters' labels, so callers can tell what they get from the signature".into()],
-            vec![Help::msg(format!("label the result, as in {}", tick(&format!(": {ret_t} @{}", name(r.level)))))],
-        ));
-    }
-    Ok(Some(a.facts(&declared, &r)))
-}
 
-/// Label facts as a definition stores them: none when there is nothing worth storing, so
-/// unlabelled code keeps its hash. What flows is only stored alongside other facts: when there are
-/// none, callers work it out from the code.
-pub fn worth_storing(l: TermLabels) -> Option<TermLabels> {
-    (l.params.is_some() || l.ret.is_some() || l.sinks.is_some() || l.later.is_some() || l.under.is_some()).then_some(l)
-}
-
-/// Functions whose label facts are worked out together, because they may call each other.
-struct Group<'a> {
-    defs: &'a [Arc<TermDef>],
-    /// Which of them an expression refers to.
-    member: &'a dyn Fn(&Expr) -> Option<usize>,
-    /// What is known about each so far.
-    facts: Vec<TermLabels>,
-    /// Whether any of them refers to one.
-    asked: Cell<bool>,
-}
-
-/// What each of these functions does with its parameters: the label facts that `check_labels`
-/// finds, always with what flows into the result. It needs no types, which only matter for errors.
-///
-/// The functions may call each other: `member` says which of them an expression refers to. Each
-/// starts out with what it declares, and gets more until there is nothing new, so the answer is
-/// the least that fits them all, in whatever order they come.
-pub fn facts_of(defs: &[Arc<TermDef>], member: &dyn Fn(&Expr) -> Option<usize>, env: &dyn TypeEnv) -> Vec<TermLabels> {
-    let cx = LabelContext { def_name: String::new(), env, type_of: &|_| None, show: &|_| String::new() };
-    let function = |d: &TermDef| match &d.body.k {
-        ExprKind::Lam { params, .. } if d.impl_.is_none() => Some(params.len()),
-        _ => None,
-    };
-    let start = |d: &Arc<TermDef>| TermLabels { flows: function(d).map(|_| vec![]), ..strip(&d.labels.clone().unwrap_or_default()) };
-    let mut group = Group { defs, member, facts: defs.iter().map(start).collect(), asked: Cell::new(false) };
-    loop {
-        let mut news = false;
-        for (i, d) in defs.iter().enumerate() {
-            let (Some(n), ExprKind::Lam { body, .. }) = (function(d), &d.body.k) else { continue };
-            let declared = strip(&group.facts[i]);
-            let mut a = Analysis { sinks: BTreeSet::new(), cx: &cx, resumes: Vec::new(), group: Some(&group) };
-            let now = match a.of(body, &param_labels(&declared, n)) {
-                Ok(r) => a.facts(&declared, &r),
-                // It fails its check too. Until then, everything flows.
-                Err(_) => TermLabels { flows: Some((0..n as u32).collect()), ..declared },
-            };
-            if now != group.facts[i] {
-                group.facts[i] = now;
-                news = true;
+    /// Data that may be as sensitive as `max` here, and no more.
+    fn keep(&mut self, d: &Data, max: Label, why: Why<'a>) -> TResult<()> {
+        if d.level > max && self.cx.is_some() {
+            return Err(self.refuse(d.level, &why));
+        }
+        for (s, cover) in &d.from {
+            let max = max.max(*cover);
+            if max < Label::Secret {
+                self.limit(*s, max, why);
             }
         }
-        if !news || !group.asked.get() {
-            return group.facts;
+        Ok(())
+    }
+
+    // ---- types ----
+
+    fn typedef(&self, h: &str) -> Option<TypeDef> {
+        builtin_typedef(h).cloned().or_else(|| self.env.type_def(h))
+    }
+
+    /// The label of parameter `n` of an operation, or of what it gives back, and what its type
+    /// says about functions.
+    fn op_part(&self, eff: &str, op: &str, n: Option<usize>) -> (Label, Vec<Rc<Says>>) {
+        let td = self.typedef(eff);
+        let t = td.as_ref().and_then(|td| match (field_type(td, op)?, n) {
+            (Type::Fn { params, .. }, Some(n)) => params.get(n),
+            (Type::Fn { ret, .. }, None) => Some(&**ret),
+            _ => None,
+        });
+        part_says(t, &n.map_or(format!("{op}()"), |n| format!("{op}({n})")), td.as_ref().and_then(|td| td.labels.as_ref()))
+    }
+
+    /// What a clause is given for parameter `n` of the operation. What an effect of the
+    /// environment is given to keep or to send has no label any more.
+    fn op_param(&self, eff: &str, op: &str, n: usize) -> Value<'a> {
+        if effect_info(eff).is_some() {
+            return Value::other(Data::default());
         }
+        let (label, says) = self.op_part(eff, op, Some(n));
+        Value::said(Data::at(label), says)
+    }
+
+    /// What an operation gives back.
+    fn op_result(&self, eff: &str, op: &str) -> Value<'a> {
+        let (label, says) = self.op_part(eff, op, None);
+        Value::said(Data::at(label), says)
+    }
+
+    fn def_of(&self, e: &Expr) -> Option<Arc<TermDef>> {
+        def_of(e, self.cycle, self.env)
+    }
+
+    /// What is known of the definition that `e` names.
+    fn known_of(&self, e: &Expr) -> Known {
+        name_of(e, self.cycle, self.env).and_then(|n| self.known.get(&n)).cloned().unwrap_or_default()
+    }
+
+    fn type_of(&self, e: &Expr, locals: &[Local]) -> Option<Type> {
+        match self.cx {
+            Some(cx) => (cx.type_of)(e),
+            None => self.easy_type(e, locals),
+        }
+    }
+
+    /// The type of an expression where the code says it. The check itself knows them all.
+    fn easy_type(&self, e: &Expr, locals: &[Local]) -> Option<Type> {
+        if self.cx.is_some() {
+            return None;
+        }
+        // The parameters in another signature are not those of this definition.
+        let closed = |t: &Type| (!is_open(t)).then(|| t.clone());
+        match &e.k {
+            ExprKind::Local { i } => locals.get(locals.len().checked_sub(1 + *i as usize)?)?.t.clone(),
+            ExprKind::Record { type_, .. } => Some(Type::Named { h: type_.clone(), args: None }),
+            ExprKind::Field { e, name } => {
+                let Type::Named { h, args } = self.easy_type(e, locals)? else { return None };
+                let t = unself(field_type(&self.typedef(&h)?, name)?, &h);
+                match args {
+                    Some(args) => Some(subst_params(&t, &args)),
+                    None => closed(&t),
+                }
+            }
+            ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => closed(&self.def_of(e)?.sig),
+            ExprKind::Call { f, .. } => {
+                let sig = match &f.k {
+                    ExprKind::Builtin { name, .. } => builtin(name)?.sig.clone(),
+                    _ => self.def_of(f)?.sig.clone(),
+                };
+                if let Type::Fn { ret, .. } = &sig { closed(ret) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the code shows that a value holds nothing of a type parameter.
+    fn closed(&self, e: &Expr, locals: &[Local]) -> bool {
+        match &e.k {
+            ExprKind::Lit { .. } => true,
+            ExprKind::List { items } | ExprKind::Ctor { args: items, as_fn: false, .. } => items.iter().all(|x| self.closed(x, locals)),
+            ExprKind::Record { fields, .. } => fields.iter().all(|(_, x)| self.closed(x, locals)),
+            _ => {
+                let mut closed = true;
+                let Some(t) = self.easy_type(e, locals) else { return false };
+                walk_type(&t, &mut |t| {
+                    closed &= match t {
+                        // Nothing says what a generic type is for here.
+                        Type::Named { h, args: None } => self.typedef(h).is_some_and(|td| td.params.is_none()),
+                        t => !is_open(t),
+                    }
+                });
+                closed
+            }
+        }
+    }
+
+    /// The variables that a pattern binds, each with all that the value `v` of type `t` carries.
+    fn bound(&self, p: &Pat, v: &Value<'a>, t: Option<&Type>, out: &mut Vec<Local<'a>>) {
+        match p {
+            Pat::Bind { .. } => out.push(Local { v: v.clone(), t: t.cloned() }),
+            Pat::Ctor { ctor, args, .. } => {
+                let parts = match t {
+                    Some(Type::Option { a }) => vec![(**a).clone()],
+                    Some(Type::Named { h, args: of }) => {
+                        let td = self.typedef(h);
+                        let parts = td.iter().flat_map(|td| td.variants.iter().flatten()).find(|(c, _)| c == ctor);
+                        let of = of.as_deref().unwrap_or_default();
+                        parts.map(|(_, ts)| ts.iter().map(|t| subst_params(&unself(t, h), of)).collect()).unwrap_or_default()
+                    }
+                    _ => vec![],
+                };
+                for (i, p) in args.iter().enumerate() {
+                    self.bound(p, v, parts.get(i), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether what has the type `t` performs nothing: it is a function, or holds some, and none
+    /// does.
+    fn performs_nothing(&self, t: Type) -> bool {
+        const MOST: usize = 100;
+        let (mut any, mut seen, mut next) = (false, Vec::new(), vec![t]);
+        while let Some(t) = next.pop() {
+            match &t {
+                Type::Fn { eff, .. } if eff.is_empty() => any = true,
+                Type::Fn { .. } => return false,
+                Type::List { a } | Type::Option { a } => next.push((**a).clone()),
+                Type::Named { h, .. } if h == "Field" => any = true,
+                Type::Named { h, args } if !seen.contains(&t) => {
+                    let Some(td) = self.typedef(h).filter(|_| seen.len() < MOST && !too_large(&t)) else { return false };
+                    next.extend(FieldTypes::of(&td, h, args.as_deref().unwrap_or_default()).all().cloned());
+                    seen.push(t);
+                }
+                _ => {}
+            }
+        }
+        any
+    }
+
+    /// Whether what `e?` returns early may hold data: not where `e` is an option, or its error is
+    /// Unit.
+    fn fails_with_data(&self, e: &Expr, locals: &[Local]) -> bool {
+        let t = self.type_of(e, locals).or_else(|| match &self.d.sig {
+            // A `?` in the definition's own code returns what the definition does.
+            Type::Fn { ret, .. } if self.frames.len() == 1 => Some((**ret).clone()),
+            _ => None,
+        });
+        match t {
+            Some(Type::Option { .. }) => false,
+            Some(Type::Named { h, args: Some(args) }) if h == "Result" => !matches!(args.get(1), Some(Type::Unit | Type::Never)),
+            _ => true,
+        }
+    }
+
+    /// What is inside a value that parameter `n` of `f` takes here, or that is of one of its type
+    /// parameters: the labels of all the fields. `closed` says which arguments hold nothing of a
+    /// type parameter, for where the types aren't known.
+    fn content(&self, f: &Expr, n: Option<usize>, closed: u64) -> Data {
+        let (mut level, mut open) = (Label::Public, false);
+        let (def, t) = (self.def_of(f), self.cx.and_then(|cx| (cx.type_of)(f)));
+        let mut seen = HashSet::new();
+        let mut look = |t: &Type| {
+            level = level.max(self.inside_type(t, &mut seen));
+            open |= is_open(t);
+        };
+        match (n, &t, &def) {
+            (Some(n), Some(Type::Fn { params, .. }), _) if n < params.len() => look(&params[n]),
+            (None, Some(t), Some(def)) => stands_for(&def.sig, t, &mut look),
+            (Some(n), None, _) => open = n >= 64 || closed & (1 << n) == 0,
+            (None, None, Some(def)) => {
+                // Those of its type parameters that such an argument is for stand for nothing open.
+                let mut settled = HashSet::new();
+                if let Type::Fn { params, .. } = &def.sig {
+                    for (_, t) in params.iter().enumerate().filter(|(n, _)| *n < 64 && closed & (1 << n) != 0) {
+                        walk_type(t, &mut |t| {
+                            if let Type::Param { i } = t {
+                                settled.insert(*i);
+                            }
+                        });
+                    }
+                }
+                open = def.tparams.iter().flatten().enumerate().any(|(i, p)| !p.eff && !settled.contains(&(i as u32)));
+            }
+            _ => open = true,
+        }
+        Data { level, from: if open && self.generic { Data::of(Sym::Typed).from } else { BTreeMap::new() } }
+    }
+
+    /// The highest label anywhere inside a value of type t: what serializing it would carry. For a
+    /// function, inside what it gives back.
+    fn inside_type(&self, t: &Type, seen: &mut HashSet<String>) -> Label {
+        match t {
+            Type::List { a } | Type::Option { a } => self.inside_type(a, seen),
+            Type::Fn { ret, .. } => self.inside_type(ret, seen),
+            Type::Named { h, args } => {
+                let mut out = args.iter().flatten().fold(Label::Public, |l, x| l.max(self.inside_type(x, seen)));
+                if builtin_typedef(h).is_some() || !seen.insert(h.clone()) {
+                    return out;
+                }
+                let Some(td) = self.env.type_def(h) else { return out };
+                for l in td.labels.iter().flat_map(|m| m.values()) {
+                    out = out.max(*l);
+                }
+                let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+                parts.fold(out, |out, t| out.max(self.inside_type(t, seen)))
+            }
+            _ => Label::Public,
+        }
+    }
+
+    /// The label of what a field path (`.by.email`) leads to, where it is written, and what its
+    /// type says about functions.
+    fn path_says(&self, e: &Expr) -> (Label, Vec<Rc<Says>>) {
+        let ExprKind::FieldPath { names } = &e.k else { return (Label::Public, vec![]) };
+        let mut t = match self.cx.and_then(|cx| (cx.type_of)(e)) {
+            Some(Type::Named { h, args: Some(args) }) if h == "Field" => args.into_iter().next(),
+            Some(Type::Fn { params, .. }) => params.into_iter().next(),
+            _ => None,
+        };
+        let mut all = (Label::Public, vec![]);
+        for name in names {
+            let Some(Type::Named { h, args }) = t else { break };
+            let Some(td) = self.typedef(&h) else { break };
+            let (label, says) = field_says(&td, name);
+            all = (label.max(all.0), says);
+            t = field_type(&td, name).map(|t| subst_params(&unself(t, &h), args.as_deref().unwrap_or(&[])));
+        }
+        all
+    }
+
+    // ---- errors ----
+
+    fn fail(&self, id: &str, at: Option<Span>, msg: String, label: String, notes: Vec<String>, help: Vec<Help>) -> Box<ShadowError> {
+        let mut detail = Map::new();
+        detail.insert("def".into(), json!(self.cx.map(|cx| cx.def_name.as_str()).unwrap_or_default()));
+        Box::new(ShadowError::new("type", msg, None, detail, DiagParts { span: at, ..Default::default() }.id(id).label(label).notes(notes).help(help)))
+    }
+
+    /// The error that data with the label `l` is somewhere it may not be.
+    fn refuse(&self, l: Label, why: &Why<'a>) -> Box<ShadowError> {
+        const SAY_WHY: &str = "say why it is fine with `asPublic(value, \"reason\")`";
+        let data = lower(l);
+        let this = if why.direct { format!("this is {data}") } else { format!("it is given {data} data") };
+        let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
+        match why.what {
+            What::Shown(_) | What::Passed { how: How::Shown, .. } => {
+                let (what, note) = match why.what {
+                    What::Shown("Events.publish") => {
+                        ("`Events.publish`".to_string(), "every follower of a topic gets its events, and a topic's followers are whoever can open the page")
+                    }
+                    What::Shown(name) => (tick(name), "logs are kept, copied and read by more people than the data's owner agreed to"),
+                    What::Passed { f, what, .. } => (
+                        format!("{}, which logs or publishes {}", name(f), self.given_text(f, what)),
+                        "what it gets is logged or published, where more people read it than the data's owner agreed to",
+                    ),
+                    _ => unreachable!(),
+                };
+                let notes = vec![format!("{what} takes only Public data: {note}")];
+                let help = format!("send something that is not the data (an id, a count), or {SAY_WHY}");
+                self.fail("S0340", why.at, format!("{data} data reaches {what}"), this, notes, vec![Help::msg(help)])
+            }
+            What::Labelled { f, n, allowed } => {
+                let msg = format!("{data} data passed to {}, whose parameter {} is labelled {}", name(f), n + 1, written(allowed));
+                self.fail("S0342", why.at, msg, this, vec![], vec![])
+            }
+            What::Passed { f, what, how: How::Resumed, .. } => {
+                let msg = format!("{data} data passed to {}, whose handler gives {} back to the code that asked", name(f), self.given_text(f, what));
+                self.fail("S0343", why.at, msg, this, vec![], vec![])
+            }
+            What::Passed { f, what, how, allowed } => {
+                let to = match how {
+                    How::Untold => "a function whose type doesn't say that it takes that".to_string(),
+                    _ => format!("one that takes {} data at most", lower(allowed)),
+                };
+                let msg = format!("{data} data passed to {}, which passes {} on to {to}", name(f), self.given_text(f, what));
+                let help = Help::msg(format!("label the parameter there, which shows where the data goes, or {SAY_WHY}"));
+                self.fail(if how == How::Untold { "S0345" } else { "S0342" }, why.at, msg, this, vec![], vec![help])
+            }
+            What::Untold { f, n, allowed } => self.untold(l, f, n, allowed, why, this, SAY_WHY),
+            What::Resumed { allowed } => {
+                let note = match allowed {
+                    Label::Public => {
+                        "an operation's result carries no label unless its effect declares one, so handlers may resume only with Public data".to_string()
+                    }
+                    l => format!("the effect says that this operation gives back {} data at most", lower(l)),
+                };
+                self.fail(
+                    "S0343",
+                    why.at,
+                    format!("a handler gives {data} data back to the code that asked"),
+                    "resumed with labelled data".into(),
+                    vec![note],
+                    vec![],
+                )
+            }
+            What::Gives { place, allowed } => {
+                let place = match place {
+                    Place::Param { f, n } => format!("parameter {} of {}", n + 1, name(f)),
+                    Place::Field { type_, name } => format!("the field {} of {}", tick(name), tick(&self.env.type_name(type_))),
+                    Place::Op { eff, op } => format!("the operation {}", tick(&format!("{}.{op}", self.type_name(eff)))),
+                    Place::Result => "the result".to_string(),
+                };
+                let msg = format!("this function gives back {data} data, but the type of {place} says {} at most", written(allowed));
+                self.fail("S0342", why.at, msg, format!("it gives back {data} data"), vec![], vec![])
+            }
+        }
+    }
+
+    /// How an error calls what a definition is given: for a function, it is what that gives back.
+    fn given_text(&self, f: &Expr, what: Sym) -> String {
+        let Sym::Param { n, .. } = what else { return "all of a value that it gets".into() };
+        let def = self.def_of(f);
+        let is_fn = def.is_some_and(|d| matches!(&d.sig, Type::Fn { params, .. } if matches!(params.get(n as usize), Some(Type::Fn { .. }))));
+        if is_fn { format!("what its parameter {} gives back", n + 1) } else { format!("its parameter {}", n + 1) }
+    }
+
+    fn type_name(&self, h: &str) -> String {
+        if builtin_typedef(h).is_some() { h.to_string() } else { self.env.type_name(h) }
+    }
+
+    /// The error that labelled data goes to something of which only the type is known.
+    #[allow(clippy::too_many_arguments)]
+    fn untold(&self, l: Label, f: Untold<'a>, n: usize, allowed: Option<Label>, why: &Why<'a>, this: String, say_why: &str) -> Box<ShadowError> {
+        let data = lower(l);
+        let (what, param) = match f {
+            Untold::Param(Sym::Param { of, n }) => {
+                let p = self.params.get(of as usize).and_then(|ps| ps.get(n as usize));
+                (p.map_or("this function".into(), |p| tick(&p.n)), p.filter(|_| of == 0).map(|p| (&p.n, &p.t)))
+            }
+            Untold::Op(eff, op) => (tick(&format!("{}.{op}", self.type_name(eff))), None),
+            Untold::Method(t, m) => (tick(&format!("{}.{m}", self.type_name(t))), None),
+            Untold::Value(Expr { k: ExprKind::Field { name, .. }, .. }) => (tick(name), None),
+            Untold::Guarded => ("the routes behind this guard".into(), None),
+            _ => ("a function".into(), None),
+        };
+        let op = matches!(f, Untold::Op(..));
+        let msg = match (allowed, f) {
+            (Some(l), _) => format!("{data} data is given to {what}, whose {} {} at most", if op { "declaration says" } else { "type says" }, written(l)),
+            (None, Untold::Op(..)) => format!("{data} data is given to {what}, whose parameter {} has no label", n + 1),
+            (None, Untold::Guarded) => format!("{data} data is given to {what}"),
+            _ => format!("{data} data is given to {what}, whose type has no label"),
+        };
+        let note = match f {
+            Untold::Op("Fail", _) => "whoever catches it may log it, so a failure carries only Public data",
+            Untold::Op(..) => "any handler may answer it, and may log what it is given, so its effect has to say what it takes",
+            Untold::Method(..) => "a trait's methods have no labels, and this one may log what it is given",
+            Untold::Guarded => "a router's type doesn't say what its handlers take, and they may log what the guard lets through",
+            _ => "only its type says what a function that comes as a value does, and this one may log what it is given",
+        };
+        let label = match (f, param) {
+            (Untold::Op("Fail", _) | Untold::Method(..), _) => None,
+            (Untold::Op(_, op), _) => Some(format!("label it where the effect is declared, as in `fn {op}(.. @{l:?} ..)`")),
+            (Untold::Guarded, _) => Some("let a record through that has a labelled field".into()),
+            (_, Some((name, t))) => Some(match self.labelled_type(t, n, l) {
+                Some(t) => format!("label what it takes in the signature, as in {}", tick(&format!("{name}: {t}"))),
+                None => "label what it takes in the signature".into(),
+            }),
+            (Untold::Value(Expr { k: ExprKind::Field { name, .. }, .. }), _) => Some(format!("label what {} takes in the type it is a field of", tick(name))),
+            _ => None,
+        };
+        let help = label.into_iter().chain([say_why.to_string()]).map(Help::msg).collect();
+        self.fail("S0345", why.at, msg, this, vec![note.into()], help)
+    }
+
+    /// How the function type `t` is written with the label `l` on parameter `n`.
+    fn labelled_type(&self, t: &Type, n: usize, l: Label) -> Option<String> {
+        let (show, Type::Fn { params, ret, .. }) = (self.cx?.show, t) else { return None };
+        if params.get(n).is_none_or(|p| matches!(p, Type::Fn { .. })) {
+            return None;
+        }
+        let ps: Vec<String> = params.iter().enumerate().map(|(i, p)| if i == n { format!("{} @{l:?}", show(p)) } else { show(p) }).collect();
+        // Its effects print after the result.
+        let whole = show(t);
+        let effects = whole.strip_prefix(&format!("fn({}) -> {}", params.iter().map(show).collect::<Vec<_>>().join(", "), show(ret))).unwrap_or_default();
+        Some(format!("fn({}) -> {}{effects}", ps.join(", "), show(ret)))
     }
 }
 
-/// What a function's parameters carry: the labels they declare, or their own where they don't.
-fn param_labels(declared: &TermLabels, n: usize) -> Vec<L> {
-    let label = |i: usize| match declared.params.as_ref().and_then(|p| p.get(i).copied().flatten()) {
-        Some(l) => at(l),
-        None => L { level: Label::Public, params: [i].into_iter().collect() },
-    };
-    (0..n).map(label).collect()
+/// The label of parameter `n` of a definition, and what its type says about functions.
+fn param_says(d: &TermDef, n: usize) -> (Option<Label>, Vec<Rc<Says>>) {
+    let (labels, mut says) = (d.labels.as_ref(), Vec::new());
+    let label = labels.and_then(|l| *l.params.as_ref()?.get(n)?);
+    if let Type::Fn { params, .. } = &d.sig
+        && let Some(t) = params.get(n)
+    {
+        says_in(t, &format!("({n})"), labels.and_then(|l| l.inside.as_ref()), label, &mut says);
+    }
+    (label, says)
 }
 
-fn strip(l: &TermLabels) -> TermLabels {
-    TermLabels { params: l.params.clone(), ret: l.ret, ..Default::default() }
+/// The label of a definition's result, and what its type says about functions.
+fn result_says(d: &TermDef) -> (Option<Label>, Vec<Rc<Says>>) {
+    let (labels, mut says) = (d.labels.as_ref(), Vec::new());
+    let label = labels.and_then(|l| l.ret);
+    if let Type::Fn { ret, .. } = &d.sig {
+        says_in(ret, "()", labels.and_then(|l| l.inside.as_ref()), label, &mut says);
+    }
+    (label, says)
+}
+
+/// The type that each type parameter in `sig` stands for in `t`, which is `sig` with those put in.
+fn stands_for(sig: &Type, t: &Type, f: &mut dyn FnMut(&Type)) {
+    match (sig, t) {
+        (Type::Param { .. }, t) => f(t),
+        (Type::List { a }, Type::List { a: b }) | (Type::Option { a }, Type::Option { a: b }) => stands_for(a, b, f),
+        (Type::Named { args: Some(a), .. }, Type::Named { args: Some(b), .. }) => a.iter().zip(b).for_each(|(a, b)| stands_for(a, b, f)),
+        (Type::Fn { params: a, ret: r, eff: e }, Type::Fn { params: b, ret: s, eff: g }) => {
+            a.iter().zip(b).for_each(|(a, b)| stands_for(a, b, f));
+            stands_for(r, s, f);
+            if e.iter().filter(|e| is_local_eff(e)).any(|e| parse_local_eff(e).1.iter().any(is_open)) {
+                g.iter().filter(|e| is_local_eff(e)).flat_map(|e| parse_local_eff(e).1).for_each(|t| f(&t));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name of a built-in function, and what its type takes and gives back.
+fn builtin_sig(e: &Expr) -> Option<(&str, &'static [Type], &'static Type)> {
+    let ExprKind::Builtin { name, .. } = &e.k else { return None };
+    match &builtin(name)?.sig {
+        Type::Fn { params, ret, .. } => Some((name, params, ret)),
+        _ => None,
+    }
+}
+
+/// A function that a built-in one is given: argument `arg`, or in it.
+struct Shape {
+    arg: usize,
+    params: Vec<&'static Type>,
+    ret: &'static Type,
+    quiet: bool,
+}
+
+fn shapes_in(t: &'static Type, arg: usize, out: &mut Vec<Shape>) {
+    match t {
+        Type::Fn { params, ret, eff } => out.push(Shape { arg, params: params.iter().collect(), ret, quiet: eff.is_empty() }),
+        // A field path gets a field of a record.
+        Type::Named { h, args: Some(args) } if h == "Field" && args.len() == 2 => out.push(Shape { arg, params: vec![&args[0]], ret: &args[1], quiet: true }),
+        Type::List { a } | Type::Option { a } => shapes_in(a, arg, out),
+        Type::Named { args, .. } => args.iter().flatten().for_each(|a| shapes_in(a, arg, out)),
+        _ => {}
+    }
+}
+
+/// What goes through a built-in function, by the type parameters of its type.
+#[derive(Default)]
+struct Flow<'a> {
+    by: BTreeMap<String, Value<'a>>,
+    /// All that goes in, and all that the functions among it give back.
+    all: Data,
+    /// What goes in other than functions.
+    given: Data,
+}
+
+impl<'a> Flow<'a> {
+    /// Whether that is news.
+    fn put(&mut self, t: &Type, v: &Value<'a>) -> bool {
+        let mut news = self.all.join(&v.data);
+        for p in parts_of(t).0 {
+            news |= self.by.entry(p).or_default().join(v);
+        }
+        news
+    }
+}
+
+/// The type parameters of a built-in function that values of type `t` hold something of, and
+/// whether they hold data of their own, such as text.
+fn parts_of(t: &Type) -> (BTreeSet<String>, bool) {
+    fn go(t: &Type, params: &mut BTreeSet<String>, data: &mut bool) {
+        match t {
+            Type::Gen { n } => {
+                params.insert(n.clone());
+            }
+            Type::List { a } | Type::Option { a } => go(a, params, data),
+            Type::Unit | Type::Never | Type::Fn { .. } => {}
+            Type::Named { h, args } => {
+                let args = args.as_deref().unwrap_or(&[]);
+                match builtin_typedef(h) {
+                    Some(td) if td.record.is_some() || td.variants.is_some() => {
+                        let parts = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
+                        parts.for_each(|t| go(&subst_params(t, args), params, data));
+                    }
+                    _ => {
+                        *data |= !matches!(h.as_str(), "Table" | "Field" | "Signal");
+                        args.iter().for_each(|a| go(a, params, data));
+                    }
+                }
+            }
+            _ => *data = true,
+        }
+    }
+    let (mut params, mut data) = (BTreeSet::new(), false);
+    go(t, &mut params, &mut data);
+    (params, data)
+}
+
+fn span_of(e: &Expr) -> Option<Span> {
+    e.span.as_ref().map(|s| s.span())
 }
 
 fn result_of(mut e: &Expr) -> &Expr {
@@ -223,405 +1967,3 @@ fn result_of(mut e: &Expr) -> &Expr {
     }
     e
 }
-
-struct Analysis<'a, 'b> {
-    sinks: BTreeSet<usize>,
-    cx: &'a LabelContext<'b>,
-    /// For each `handle` being analysed, the labels of what it ends with: what `resume` gives a clause back.
-    resumes: Vec<L>,
-    group: Option<&'a Group<'a>>,
-}
-
-impl Analysis<'_, '_> {
-    /// The label facts of a function whose signature declares `declared` and whose result carries `r`.
-    fn facts(&self, declared: &TermLabels, r: &L) -> TermLabels {
-        let sinks: Vec<u32> = self.sinks.iter().map(|&i| i as u32).collect();
-        TermLabels { flows: Some(r.params.iter().map(|&i| i as u32).collect()), sinks: (!sinks.is_empty()).then_some(sinks), ..strip(declared) }
-    }
-
-    /// The function `f` refers to, and its label facts.
-    fn callee(&self, f: &Expr) -> Option<(Arc<TermDef>, Option<TermLabels>)> {
-        if let Some(g) = self.group
-            && let Some(i) = (g.member)(f)
-        {
-            g.asked.set(true);
-            return Some((g.defs[i].clone(), Some(g.facts[i].clone())));
-        }
-        let def = self.cx.env.term_def(f)?;
-        let labels = def.labels.clone();
-        Some((def, labels))
-    }
-
-    fn fail(&self, id: &str, node: &Expr, msg: String, label: &str, notes: Vec<String>, help: Vec<Help>) -> Box<ShadowError> {
-        let mut detail = Map::new();
-        detail.insert("def".into(), json!(self.cx.def_name));
-        Box::new(ShadowError::new(
-            "type",
-            msg,
-            None,
-            detail,
-            DiagParts { span: node.span.as_ref().map(|s| s.span()), ..Default::default() }.id(id).label(label).notes(notes).help(help),
-        ))
-    }
-
-    /// The highest label anywhere inside a value of type t: what serializing it would carry.
-    fn content(&self, t: Option<&Type>, seen: &mut HashSet<String>) -> Label {
-        let Some(t) = t else { return Label::Public };
-        match t {
-            Type::List { a } | Type::Option { a } => self.content(Some(a), seen),
-            Type::Named { h, args } => {
-                if h == "Secret" {
-                    return Label::Secret;
-                }
-                let mut out = args.iter().flatten().fold(Label::Public, |l, x| l.max(self.content(Some(x), seen)));
-                if seen.contains(h) || builtin_typedef(h).is_some() {
-                    return out;
-                }
-                seen.insert(h.clone());
-                let Some(td) = self.cx.env.type_def(h) else { return out };
-                for l in td.labels.iter().flat_map(|m| m.values()) {
-                    out = out.max(*l);
-                }
-                for (_, ft) in td.record.iter().flatten() {
-                    out = out.max(self.content(Some(ft), seen));
-                }
-                for (_, ts) in td.variants.iter().flatten() {
-                    for ft in ts {
-                        out = out.max(self.content(Some(ft), seen));
-                    }
-                }
-                out
-            }
-            _ => Label::Public,
-        }
-    }
-
-    fn field_label(&self, t: Option<&Type>, field: &str) -> Label {
-        match t {
-            Some(Type::Named { h, .. }) if builtin_typedef(h).is_none() => {
-                self.cx.env.type_def(h).and_then(|td| td.labels.and_then(|l| l.get(field).copied())).unwrap_or(Label::Public)
-            }
-            _ => Label::Public,
-        }
-    }
-
-    /// Data that must be Public at this point: a sink. Parameters that reach it are recorded.
-    fn sink(&mut self, l: &L, node: &Expr, what: &str, why: &str) -> TResult<()> {
-        if l.level != Label::Public {
-            return Err(self.fail(
-                "S0340",
-                node,
-                format!("{} data reaches {what}", lower(l.level)),
-                &format!("this is {}", lower(l.level)),
-                vec![format!("{what} takes only Public data: {why}")],
-                vec![Help::msg("send something that is not the data (an id, a count), or say why it is fine with `asPublic(value, \"reason\")`")],
-            ));
-        }
-        self.sinks.extend(l.params.iter().copied());
-        Ok(())
-    }
-
-    fn of(&mut self, e: &Expr, locals: &[L]) -> TResult<L> {
-        let with = |extra: Vec<L>| {
-            let mut l = locals.to_vec();
-            l.extend(extra);
-            l
-        };
-        Ok(match &e.k {
-            ExprKind::Lit { .. }
-            | ExprKind::Ref { .. }
-            | ExprKind::CRef { .. }
-            | ExprKind::BRef { .. }
-            | ExprKind::Builtin { .. }
-            | ExprKind::Method { .. }
-            | ExprKind::Dict { .. }
-            | ExprKind::Derive { .. }
-            | ExprKind::Op { .. }
-            | ExprKind::Origin { .. }
-            | ExprKind::Asset { .. }
-            | ExprKind::Hole { .. }
-            | ExprKind::FieldPath { .. } => public(),
-            ExprKind::Local { i } => locals.len().checked_sub(1 + *i as usize).and_then(|j| locals.get(j)).cloned().unwrap_or_else(public),
-            // A closure carries what it may return, including what it captured.
-            ExprKind::Lam { params, body } => self.of(body, &with(params.iter().map(|_| public()).collect()))?,
-            ExprKind::Let { value, body, .. } => {
-                let v = self.of(value, locals)?;
-                self.of(body, &with(vec![v]))?
-            }
-            ExprKind::If { c, t, e: el } => {
-                // Labels follow data, not decisions.
-                self.of(c, locals)?;
-                let a = self.of(t, locals)?;
-                let b = self.of(el, locals)?;
-                join(&[a, b])
-            }
-            ExprKind::Match { scrut, cases, .. } => {
-                // What a pattern binds carries the scrutinee's label.
-                let s = self.of(scrut, locals)?;
-                let mut parts = Vec::new();
-                for c in cases {
-                    let n = bind_count(&c.pat);
-                    parts.push(self.of(&c.body, &with(vec![s.clone(); n]))?);
-                }
-                join(&parts)
-            }
-            ExprKind::Record { type_, fields, .. } => {
-                let mut parts = Vec::new();
-                for (f, x) in fields {
-                    let v = self.of(x, locals)?;
-                    let fl = self.field_label(Some(&Type::Named { h: type_.clone(), args: None }), f);
-                    // A field labelled at least as high keeps the value's label in the field, not on the record.
-                    parts.push(if fl >= v.level { L { level: Label::Public, params: v.params } } else { v });
-                }
-                join(&parts)
-            }
-            ExprKind::Field { e: x, name } => {
-                let r = self.of(x, locals)?;
-                let t = (self.cx.type_of)(x);
-                join(&[r, at(self.field_label(t.as_ref(), name))])
-            }
-            ExprKind::Ctor { args, .. } => {
-                let parts = args.iter().map(|x| self.of(x, locals)).collect::<TResult<Vec<_>>>()?;
-                join(&parts)
-            }
-            ExprKind::List { items } => {
-                let parts = items.iter().map(|x| self.of(x, locals)).collect::<TResult<Vec<_>>>()?;
-                join(&parts)
-            }
-            ExprKind::Try { e: x } => self.of(x, locals)?,
-            ExprKind::Resume { v, s } => {
-                let l = self.of(v, locals)?;
-                if l.level != Label::Public {
-                    return Err(self.fail(
-                        "S0343",
-                        v,
-                        format!("a handler gives {} data back to the code that asked", lower(l.level)),
-                        "resumed with labelled data",
-                        vec!["an operation's result carries no label, so handlers may resume only with Public data".into()],
-                        vec![],
-                    ));
-                }
-                self.sinks.extend(l.params.iter().copied());
-                if let Some(s) = s {
-                    self.of(s, locals)?;
-                }
-                // What the rest of the handled code ended with.
-                self.resumes.last().cloned().unwrap_or_else(public)
-            }
-            ExprKind::Handle { state, body, ops, ret, .. } => {
-                let st = match state {
-                    Some(s) => Some(self.of(&s.init, locals)?),
-                    None => None,
-                };
-                let pre: Vec<L> = st.iter().cloned().collect();
-                let b = self.of(body, locals)?;
-                let mut parts = vec![b.clone()];
-                if let Some(s) = &st {
-                    parts.push(s.clone());
-                }
-                // The return clause first: a clause that resumes gets back what it ends with.
-                let ended = match ret {
-                    Some(r) => {
-                        let mut l = pre.clone();
-                        l.push(b);
-                        self.of(&r.body, &with(l))?
-                    }
-                    None => b,
-                };
-                parts.push(ended.clone());
-                self.resumes.push(join(&[ended, st.clone().unwrap_or_else(public)]));
-                for c in ops {
-                    let mut l = pre.clone();
-                    l.extend(c.names.iter().map(|_| public()));
-                    let r = self.of(&c.body, &with(l));
-                    if r.is_err() {
-                        self.resumes.pop();
-                    }
-                    parts.push(r?);
-                }
-                self.resumes.pop();
-                join(&parts)
-            }
-            ExprKind::Call { f, args, .. } => self.call(f, args, locals)?,
-        })
-    }
-
-    fn call(&mut self, f: &Expr, args_e: &[Expr], locals: &[L]) -> TResult<L> {
-        let args = args_e.iter().map(|x| self.of(x, locals)).collect::<TResult<Vec<_>>>()?;
-        self.callbacks(args_e, &args, locals)?;
-        match &f.k {
-            ExprKind::Builtin { name, .. } => {
-                if name == "asPublic" || is_question(name) {
-                    return Ok(public());
-                }
-                if let Some(sink_args) = sinks_of(name) {
-                    for &i in sink_args {
-                        if let Some(a) = args.get(i) {
-                            self.sink(a, &args_e[i], &tick(name), sink_why(name))?;
-                        }
-                    }
-                    return Ok(public());
-                }
-                if let Some(ser) = serialize_arg(name)
-                    && let Some(x) = args_e.get(ser)
-                {
-                    let t = (self.cx.type_of)(x);
-                    let c = self.content(t.as_ref(), &mut HashSet::new());
-                    let mut parts = args.clone();
-                    parts.push(at(c));
-                    return Ok(join(&parts));
-                }
-                return Ok(join(&args));
-            }
-            ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } => {
-                if let Some((def, labels)) = self.callee(f) {
-                    return self.call_def(f, args_e, &def, labels.as_ref(), &args);
-                }
-            }
-            ExprKind::Method { trait_, m, .. } if (trait_ == "Eq" && m == "eq") || (trait_ == "Order" && m == "compare") => return Ok(public()),
-            _ => {}
-        }
-        // A local function value, an operation or a trait method.
-        let mut parts = vec![self.of(f, locals)?];
-        parts.extend(args);
-        Ok(join(&parts))
-    }
-
-    /// A function passed as an argument may be called with any of the other arguments' data.
-    fn callbacks(&mut self, args_e: &[Expr], args: &[L], locals: &[L]) -> TResult<()> {
-        let is_fn = |x: &Expr| matches!(x.k, ExprKind::Lam { .. } | ExprKind::Builtin { .. } | ExprKind::Ref { .. } | ExprKind::BRef { .. });
-        let data = join(&args.iter().enumerate().filter(|(i, _)| !is_fn(&args_e[*i])).map(|(_, l)| l.clone()).collect::<Vec<_>>());
-        if data.level == Label::Public && data.params.is_empty() {
-            return Ok(());
-        }
-        for x in args_e {
-            match &x.k {
-                ExprKind::Lam { params, body } => {
-                    let mut l = locals.to_vec();
-                    l.extend(params.iter().map(|_| data.clone()));
-                    self.of(body, &l)?;
-                }
-                ExprKind::Builtin { name, .. } if sinks_of(name).is_some() => self.sink(&data, x, &tick(name), sink_why(name))?,
-                ExprKind::Ref { .. } | ExprKind::BRef { .. } => {
-                    if let Some((_, Some(l))) = self.callee(x)
-                        && l.sinks.is_some_and(|s| !s.is_empty())
-                    {
-                        let n = self.cx.env.term_name(x).unwrap_or_else(|| "this function".into());
-                        self.sink(&data, x, &format!("{}, which logs or publishes its parameter", tick(&n)), SINK_WHY_ANY)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn call_def(&mut self, f: &Expr, args_e: &[Expr], def: &Arc<TermDef>, l: Option<&TermLabels>, args: &[L]) -> TResult<L> {
-        let fname = self.cx.env.term_name(f).unwrap_or_else(|| "this function".into());
-        for (i, a) in args.iter().enumerate() {
-            if let Some(allowed) = l.and_then(|l| l.params.as_ref()).and_then(|p| p.get(i).copied().flatten())
-                && a.level > allowed
-            {
-                return Err(self.fail(
-                    "S0342",
-                    &args_e[i],
-                    format!(
-                        "{} data passed to {}, whose parameter {} is labelled {}",
-                        lower(a.level),
-                        tick(&fname),
-                        i + 1,
-                        tick(&format!("@{}", name(allowed)))
-                    ),
-                    &format!("this is {}", lower(a.level)),
-                    vec![],
-                    vec![],
-                ));
-            }
-        }
-        for &i in l.and_then(|l| l.sinks.as_ref()).into_iter().flatten() {
-            let i = i as usize;
-            let Some(a) = args.get(i) else { continue };
-            // Through a type parameter the callee cannot see field labels, so the whole value counts.
-            let generic = match &def.sig {
-                Type::Fn { params, .. } => mentions_param(params.get(i)),
-                _ => false,
-            };
-            let full = if generic {
-                let t = (self.cx.type_of)(&args_e[i]);
-                join(&[a.clone(), at(self.content(t.as_ref(), &mut HashSet::new()))])
-            } else {
-                a.clone()
-            };
-            self.sink(&full, &args_e[i], &format!("{}, which logs or publishes its parameter {}", tick(&fname), i + 1), SINK_WHY_ANY)?;
-        }
-        let flows = match (l.and_then(|l| l.flows.clone()), self.cx.env.stored_hash(f)) {
-            (Some(fl), _) => Some(fl),
-            (None, Some(h)) => infer_flows(&h, def, self.cx.env),
-            (None, None) => self.cx.env.flows(f),
-        };
-        let mut parts = vec![at(l.and_then(|l| l.ret).unwrap_or(Label::Public))];
-        match flows {
-            Some(fl) => parts.extend(fl.iter().filter_map(|&i| args.get(i as usize).cloned())),
-            None => parts.extend(args.iter().cloned()),
-        }
-        Ok(join(&parts))
-    }
-}
-
-thread_local! {
-    /// Which parameters flow into the result of a stored function with no label facts, by hash.
-    static FLOWS: RefCell<HashMap<String, Option<Vec<u32>>>> = RefCell::new(HashMap::new());
-}
-
-/// Which parameters flow into the result of a stored function that has no label facts. A hash
-/// fixes the body, so the answer is worked out once and kept. None when it cannot be worked out:
-/// callers then assume every parameter flows.
-fn infer_flows(h: &str, def: &Arc<TermDef>, env: &dyn TypeEnv) -> Option<Vec<u32>> {
-    if let Some(v) = FLOWS.with(|f| f.borrow().get(h).cloned()) {
-        return v;
-    }
-    let (hashes, defs): (Vec<String>, Vec<Arc<TermDef>>) = match h.rsplit_once('.') {
-        // The definitions of its cycle, which refer to each other by their place in it.
-        Some((cycle, _)) => (0..)
-            .map_while(|i| {
-                let h = format!("{cycle}.{i}");
-                let def = env.term_def(&Expr::new(ExprKind::Ref { h: h.clone(), d: None }))?;
-                Some((h, def))
-            })
-            .unzip(),
-        None => (vec![h.to_string()], vec![def.clone()]),
-    };
-    let member = |e: &Expr| match &e.k {
-        ExprKind::CRef { i, .. } => usize::try_from(*i).ok().filter(|i| *i < defs.len()),
-        _ => None,
-    };
-    let facts = facts_of(&defs, &member, env);
-    let flows = |l: TermLabels| l.flows;
-    FLOWS.with(|f| {
-        let mut f = f.borrow_mut();
-        f.extend(hashes.into_iter().zip(facts.into_iter().map(flows)));
-        f.entry(h.to_string()).or_insert(None).clone()
-    })
-}
-
-fn mentions_param(t: Option<&Type>) -> bool {
-    match t {
-        None => false,
-        Some(Type::Param { .. } | Type::Gen { .. }) => true,
-        Some(Type::List { a } | Type::Option { a }) => mentions_param(Some(a)),
-        Some(Type::Named { args, .. }) => args.iter().flatten().any(|a| mentions_param(Some(a))),
-        Some(Type::Fn { params, ret, .. }) => params.iter().any(|p| mentions_param(Some(p))) || mentions_param(Some(ret)),
-        _ => false,
-    }
-}
-
-fn bind_count(p: &Pat) -> usize {
-    match p {
-        Pat::Bind { .. } => 1,
-        Pat::Ctor { args, .. } => args.iter().map(bind_count).sum(),
-        _ => 0,
-    }
-}
-
-#[allow(dead_code)]
-fn _unused(_: Value) {}

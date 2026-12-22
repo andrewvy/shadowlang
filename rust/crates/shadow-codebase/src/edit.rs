@@ -1235,6 +1235,7 @@ impl Codebase {
 
             // 5. Check. Edited definitions must check or the patch is rejected; a dependent that
             // doesn't stays on its old hash, which its name still holds.
+            self.load_reached_by(&ns, &batch.pending, &table_types, &env_base, &[]).await?;
             let around = Around { cb: self, ns: &ns, tables: &table_types, base: &env_base, edited: &edited, source: req.source.as_deref() };
             if !checked {
                 batch.check_edited(&around);
@@ -1537,6 +1538,7 @@ impl Codebase {
                 let Some(t) = d.as_term() else { continue };
                 let t = by_name(t, h, &mut |_, _| None);
                 self.load_callees(ns, [&t]).await?;
+                self.load_reached_by(ns, pending, tables, base, &[&t]).await?;
                 let Err(e) = check_term(f, &t, matches!(*d, Def::Test(_)), &Env::with_base(self, ns, pending, tables, base)) else { continue };
                 let ty = &now.name;
                 let how = if e.id.as_deref() == Some("S0326") { "still looks inside it" } else { "does not check without that" };
@@ -1669,7 +1671,9 @@ impl Codebase {
         }
         let to_check: Vec<Arc<TermDef>> = batch.pending.values().map(|p| p.d.clone()).collect();
         self.load_callees(ns, to_check.iter().map(|d| &**d)).await?;
-        let around = Around { cb: self, ns, tables: &PendingTables::new(), base: env_base, edited, source: req.source.as_deref() };
+        let tables = PendingTables::new();
+        self.load_reached_by(ns, &batch.pending, &tables, env_base, &[]).await?;
+        let around = Around { cb: self, ns, tables: &tables, base: env_base, edited, source: req.source.as_deref() };
         batch.check_edited(&around);
         if !batch.errors(&around).is_empty() {
             return Ok(None);

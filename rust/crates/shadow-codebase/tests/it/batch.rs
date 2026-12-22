@@ -7,14 +7,14 @@ use shadow_lang::typecheck::check_term;
 use shadow_store::MemoryStore;
 use std::sync::Arc;
 
-async fn codebase() -> Codebase {
+pub(crate) async fn codebase() -> Codebase {
     let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
     cb.init().await.unwrap();
     cb
 }
 
 /// Save `src`. The error of an edit that is refused comes as JSON (message, label, notes, help).
-async fn edit(cb: &mut Codebase, src: &str) -> Result<EditResult, String> {
+pub(crate) async fn edit(cb: &mut Codebase, src: &str) -> Result<EditResult, String> {
     let req = EditRequest { source: Some(src.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     cb.edit("main", &req).await.map_err(|e| e.to_json().to_string())
 }
@@ -27,7 +27,7 @@ async fn saved(cb: &mut Codebase, src: &str) -> EditResult {
 
 /// Check everything on the branch again, as it is stored: each definition has to fit the versions
 /// it calls, and to say the same about what it logs.
-async fn holds(cb: &mut Codebase, src: &str) {
+pub(crate) async fn holds(cb: &mut Codebase, src: &str) {
     let (b, _) = cb.get_branch("main").await.unwrap().unwrap();
     let ns = cb.get_ns(&b.ns).await.unwrap();
     cb.load_ns(&ns).await.unwrap();
@@ -65,7 +65,7 @@ fn todos<'a>(r: &'a EditResult, why: &str) -> Vec<(&'a str, bool)> {
 }
 
 /// The hash each of these names has now.
-async fn hashes(cb: &mut Codebase, names: &[&str]) -> Vec<String> {
+pub(crate) async fn hashes(cb: &mut Codebase, names: &[&str]) -> Vec<String> {
     let (b, _) = cb.get_branch("main").await.unwrap().unwrap();
     let ns = cb.get_ns(&b.ns).await.unwrap();
     names.iter().map(|n| ns[*n].clone()).collect()

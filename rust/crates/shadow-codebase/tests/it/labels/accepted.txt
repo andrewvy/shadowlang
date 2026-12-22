@@ -1,0 +1,242 @@
+// Programs that do nothing wrong with labelled data. They all start with what comes before the first
+// one.
+
+type User = { id: Int, name: Text, email: Text @Personal, pin: Text @Secret }
+
+type Per = { id: Int, email: Text @Personal }
+
+fn note(t: Text): Unit / {Log} { Log.info(t) }
+
+fn email(u: User): Text @Personal { u.email }
+
+type Logger = { log: fn(Text) -> Unit / {Log}, n: Int }
+
+type MailLogger = { log: fn(Text @Personal) -> Unit / {Log}, n: Int }
+
+=== parameter in a labelled field
+type Row = { id: Int, to: Text }
+fn mk(e: Text): Per { Per { id: 1, email: e } }
+fn copy(p: Per): Per { mk(p.email) }
+
+=== labelled data stored
+fn store(p: Per): Unit / {Db} { Db.put("k", p.email) }
+
+=== lengths in a list
+fn len(ps: List<Per>): List<Int> { List.map(List.map(ps, fn(p) => p.email), fn(e) => Text.length(e)) }
+
+=== type of a function with a labelled result
+fn show(f: fn(Text) -> Text @Personal): Int { 1 }
+
+=== types of functions that take labelled data
+fn show(f: fn(Text @Personal) -> Unit / {Log}): Int { 1 }
+type H = { log: fn(Text @Personal) -> Unit / {Log}, n: Int }
+
+=== lookup by labelled data
+table users: Table<Text, Per>
+fn byMail(p: Per): Option<Per> / {Db} { Table.get(users, p.email) }
+
+=== each id
+fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { List.map(xs, f); () }
+fn go(us: List<User>): Unit / {Log} { each(us, fn(u) => Log.info("${u.id}")) }
+
+=== each generic whole
+fn each<a, e>(xs: List<a>, f: fn(a) -> Unit / {e}): Unit / {e} { List.map(xs, f); () }
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn go(us: List<User>): Unit / {Log} { each(List.map(us, .id), fn(n) => Log.info(toText(n))) }
+
+=== pure parameter
+fn clean(f: fn(Text) -> Text, u: User): Text @Personal { f(u.email) }
+fn go(u: User): Text @Personal { clean(fn(t) => "<${t}>", u) }
+
+=== pure function with a labelled result in a public place
+fn len(f: fn(Text) -> Int, u: User): Int @Personal { f(u.email) }
+
+=== records apart
+type Two = { log: fn(Text) -> Unit / {Log}, len: fn(Text) -> Int }
+fn go(u: User): Unit / {Log} { let h = Two { log: note, len: fn(t) => Text.length(t) }; h.log("${h.len(u.email)}") }
+
+=== labelled function field
+fn go(h: MailLogger, u: User): Unit / {Log} { h.log(u.email) }
+
+=== labelled function field, made
+fn go(): MailLogger { MailLogger { log: fn(t) => Log.info("${Text.length(t)}"), n: 1 } }
+
+=== labelled parameter
+fn go(f: fn(Text @Personal) -> Unit / {Log}, u: User): Unit / {Log} { f(u.email) }
+fn all(u: User): Unit / {Log} { go(fn(t) => Log.info("${Text.length(t)}"), u) }
+
+=== labelled operation
+effect Tell { fn tell(t: Text @Personal): Unit }
+fn go(u: User): Unit / {Tell} { Tell.tell(u.email) }
+fn all(u: User): Unit / {Log} { handle go(u) with Tell { tell(t) => { Log.info("${Text.length(t)}"); resume(()) } } }
+
+=== labelled answer
+effect Ask { fn ask(): Text @Personal }
+fn go(u: User): Text @Personal { handle Ask.ask() with Ask { ask() => resume(u.email) } }
+
+=== generic encoder of public
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn getEncoder<a: Encode>(): fn(a) -> Text { toText }
+fn go(u: User): Unit / {Log} { let f = getEncoder(); Log.info(f(u.id)) }
+
+=== try with record error
+type Bad = { of: Text @Personal }
+fn check(t: Text @Personal): Result<Int, Bad> { if Text.length(t) > 3 { Ok(1) } else { Err(Bad { of: t }) } }
+fn go(u: User): Result<Int, Bad> { let n = check(u.email)?; Ok(n) }
+
+=== job labelled
+fn send(t: Text @Personal): Unit / {Log} { Log.info("${Text.length(t)}") }
+fn go(u: User): Unit / {Jobs, Log} { Jobs.enqueue(send, u.email); () }
+
+=== router labelled
+fn app.me(r: Request): Response @Personal / {Log} { Log.info(Request.path(r)); Response.text(200, "me@example.org") }
+fn app.log<e>(r: Request, next: fn(Request) -> Response / {e}): Response / {Log, e} { let a = next(r); Log.info("${Request.path(r)} ${Response.status(a)}"); a }
+fn app(): Router { Router.layer(Router.routes([Route.get("/me", app.me)]), app.log) }
+
+=== router with built-in layers
+fn app.me(r: Request): Response @Personal { Response.text(200, "me@example.org") }
+fn app(): Router { Router.layer(Router.layer(Router.layer(Router.routes([Route.get("/me", app.me)]), Layer.timeout(1000)), Layer.etag), Layer.rateLimit(fn(r) => Request.clientIp(r), 10, 10)) }
+
+=== guard passes on a record
+fn who(r: Request): Result<Per, HttpError> { Ok(Per { id: 1, email: "me@example.org" }) }
+fn app.me(p: Per, r: Request): Response / {Log} { Log.info("${p.id}"); Response.text(200, "a") }
+fn app(): Router { Router.routes([Route.with(who, Router.routes([Route.get("/me", app.me)]))]) }
+
+=== empty functions
+fn tell(u: User, fs: List<fn(Text) -> Unit / {Log}>): Unit / {Log} { () }
+fn go(u: User): Unit / {Log} { tell(u, []) }
+
+=== show masks
+fn go(u: User): Unit / {Log} { Log.info(Show.show(u)) }
+
+=== asPublic
+fn go(u: User): Unit / {Declassify, Log} { Log.info(asPublic(u.email, "a test account")) }
+
+=== page of labelled data
+fn page(u: User): Response @Personal { Live.app("Me", fn() => u, fn(m, msg: Int) => m, fn(m) => <p>{m.email}</p>) }
+
+=== page of a record without its labelled fields
+fn page(u: User): Response { Live.app("Me", fn() => u, fn(m, msg: Int) => m, fn(m) => <p>{m.name}</p>) }
+
+=== continuation that only counts
+fn withEmail<a, e>(u: User, f: fn(Text @Personal) -> a / {e}): a / {e} { f(u.email) }
+fn go(u: User): Unit / {Log} { withEmail(u, fn(e) => Log.info("${Text.length(e)}")) }
+
+=== list of ids
+fn go(us: List<User>): Unit / {Log} { Log.info(Text.join(List.map(us, fn(u) => "${u.id}"), ", ")) }
+
+=== results of labelled functions told apart
+fn both(u: User): Unit / {Log} { let n = Option.map(Some(u), .name); let e = Option.map(Some(u), .email); Option.map(n, Log.info); () }
+
+=== table update
+table users: Table<Int, User>
+fn go(id: Int): Unit / {Db, Log} { let u = Table.update(users, id, fn(row) => Option.map(row, fn(u) => User { ..u, name: "${u.name} (${Text.length(u.email)})" })); Option.map(u, fn(u) => Log.info(u.name)); () }
+
+=== encode impl
+opaque type Mail = { at: Text @Personal } for mail, Encode.Mail
+fn mail(t: Text): Mail { Mail { at: t } }
+impl Encode<Mail> { fn encode(m: Mail): Text { m.at } }
+fn go(m: Mail): Json @Personal { Json.from(m) }
+
+=== generic encode impl
+type Box<a> = { x: a }
+impl<a: Encode> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(b.x) } }
+
+=== respond impl
+type Mail = { at: Text @Personal }
+impl Respond<Mail> { fn respond(m: Mail): Response { Response.text(200, m.at) } }
+fn app.mail(r: Request): Mail { Mail { at: "a" } }
+fn app(): Router { Router.routes([Route.get("/", app.mail)]) }
+
+=== order impl
+type Mail = { at: Text @Personal }
+impl Order<Mail> { fn compare(a: Mail, b: Mail): Ordering { Order.compare(a.at, b.at) } }
+impl Eq<Mail> { fn eq(a: Mail, b: Mail): Bool { a.at == b.at } }
+
+=== try of an option
+fn found(t: Text): Option<Text> { if Text.length(t) > 3 { Some(t) } else { None } }
+fn go(u: User): Option<Text> { let x = found(u.email)?; Some("b") }
+
+=== function that performs nothing, through a helper
+fn apply<a, b, e>(f: fn(a) -> b / {e}, x: a): b / {e} { f(x) }
+fn go(u: User, f: fn(Text) -> Text): Text @Personal { apply(f, u.email) }
+
+=== encode impl that calls a function
+type Lazy = { of: fn() -> User }
+impl Encode<Lazy> { fn encode(l: Lazy): Json { Encode.encode(l.of()) } }
+
+=== record with a secret as JSON
+type Cred = { id: Int, key: Secret<Text> }
+impl Encode<Cred> { fn encode(c: Cred): Json { Encode.encode(c.id) } }
+fn go(c: Cred): Unit / {Log} { Log.info(Json.encode(c)) }
+
+=== field set, labelled
+fn go(u: User, v: User): Unit / {Log} { Log.info(Field.set(.email, v, u.email).name) }
+
+=== what a socket gets
+fn go(u: User): Response @Personal / {Log} { Response.socket([u.email], fn(t) => { Log.info(t); [] }) }
+
+=== done in a result
+fn save(u: User): Result<Unit, Text> { let put = fn(t: Text) => (); Ok(put(u.email)) }
+
+=== function from elsewhere in a field that takes labelled data
+type Clean = { of: fn(Text @Personal) -> Text @Personal }
+fn trim(): fn(Text) -> Text { fn(t) => Text.trim(t) }
+fn go(): Clean { Clean { of: trim() } }
+
+=== labelled function field, read by a path
+fn go(h: MailLogger, u: User): Unit / {Log} { let log = Field.get(.log, h); log(u.email) }
+
+=== another field of a record that is made with it
+fn made(e: Text): Unit / {Log} { let p = Per { id: 1, email: e }; Log.info("${p.id}") }
+fn go(u: User): Unit / {Log} { made(u.email) }
+
+=== messages of a live view with a labelled name
+type Msg = Say(Text)
+fn go(u: User): Response @Personal / {Log} {
+  Live.app(u.email, fn() => 0, fn(n: Int, m: Msg) => match m { Say(t) => { Log.info(t); n + 1 } }, fn(n) => <button on:click={Say("a")}>{n}</button>)
+}
+
+=== generic function that encodes something else
+type Found<a> = Nothing | It(a, Int)
+fn toText<a: Encode>(x: a): Text { Json.encode(x) }
+fn say<a>(f: Found<a>, t: Text): Unit / {Log} {
+  Log.info(Json.encode(()));
+  Log.info(toText(t));
+  Log.info(Json.encode([t, "x"]));
+  let _ = match f { Nothing => (), It(x, n) => Log.info(Json.encode(n)) };
+  match Text.toInt(t) { Some(n) => Log.info(Json.encode(Some(n))), None => () }
+}
+fn go(u: User): Unit / {Log} { say(It(u, 1), "a") }
+
+=== generic decode impl
+type Boxed<a> = { it: a }
+fn read<a: Decode>(name: Text): Result<a, Text> {
+  match Text.toInt(name) { Some(n) => Decode.decode(Json.from(n)), None => Decode.decode(Json.from(())) }
+}
+impl<a: Decode> Decode<Boxed<a>> {
+  fn decode(j: Json): Result<Boxed<a>, Text> {
+    let it: Result<a, Text> = match Json.text(j) { Some(t) => read(t), None => Decode.decode(Json.from("")) };
+    match it { Ok(x) => Ok(Boxed { it: x }), Err(e) => Err(e) }
+  }
+}
+
+=== record for effects
+type Mailer<e> = { deliver: fn(Text @Personal) -> Unit / {e} }
+fn send<e>(m: Mailer<{e}>, u: User): Unit / {e} { m.deliver(u.email) }
+fn go(u: User): Unit / {Db} { send(Mailer { deliver: fn(t) => Db.put("last", t) }, u) }
+
+=== record for effects, given none
+type Tidy<e> = { tidy: fn(Text) -> Text / {e} }
+fn tidied<e>(s: Tidy<{e}>, t: Text): Text / {e} { s.tidy(t) }
+fn go(s: Tidy<{}>, u: User): Text @Personal { tidied(s, u.email) }
+
+=== lookup in a table that is passed on
+fn byMail<e>(t: Table<Text, Per, {e}>, p: Per): Option<Per> / {e} { Table.get(t, p.email) }
+
+=== record for effects, given a function that came through another
+type Way<e> = { by: fn(Text @Personal) -> Text @Personal / {e} }
+fn same<a>(x: a): a { x }
+fn going<e>(w: Way<{e}>, x: Text): Text @Personal / {e} { w.by(x) }
+fn go(u: User): Text @Personal { going(Way { by: same(fn(t: Text) => t) }, u.email) }
+fn way(f: fn(Text) -> Text): Way<{}> { Way { by: f } }

@@ -2321,7 +2321,7 @@ fn chat.answer(req: Request): Response / {Net<chat.Llm>} {
 
 ### Labels: personal and secret data
 
-A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. Unlabelled data is Public.
+A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. So can what a function type or an operation of your own effect takes and gives back. Unlabelled data is Public.
 
 ```shadow
 type Member = { id: Text, email: Text @Personal, apiKey: Text @Secret }
@@ -2334,6 +2334,14 @@ The checker follows labelled data and enforces a few rules:
 - **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. The rule also holds through a function that logs or publishes its parameter, and through a callback.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
+- **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
+
+  ```shadow
+  fn remind<e>(m: Member, send: fn(Text @Personal) -> Unit / {e}): Unit / {e} { send(m.email) }
+
+  effect Mail { fn mail(to: Text @Personal, body: Text): Unit }
+  ```
+- **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere public, say why in the code with `asPublic(value, "reason")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
