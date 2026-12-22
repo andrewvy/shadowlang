@@ -18,11 +18,12 @@ use async_trait::async_trait;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_codebase::rehash::Rehash;
-use shadow_codebase::{Codebase, NsMap, TableNames};
+use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
 use shadow_lang::core::{eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin};
+use shadow_lang::typecheck::TResult;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
@@ -1004,7 +1005,7 @@ impl Environments {
         let fn_name = |h: &str| shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
         let show = |t: &Type| shadow_lang::print::print_type(t, &names, None, &[]);
         let extract_impls = self.trait_impls(ns, "Extract");
-        let decode_impls = self.trait_impls(ns, "Decode");
+        let base = EnvBase::new(&self.cb, ns);
         let mut routed = vec![];
         let mut built: Vec<(String, std::result::Result<String, Def>)> = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -1164,7 +1165,8 @@ impl Environments {
             if let Type::Fn { params, .. } = &t.sig
                 && !classic
             {
-                match self.extractors(&key, params, &ctx, &extract_impls, &decode_impls, &show) {
+                let decode = |t: &Type| self.cb.dictionary(ns, &base, "Decode", t, &format!("Body<{}>", show(t)));
+                match self.extractors(&key, params, &ctx, &extract_impls, &decode, &show) {
                     Ok((x, r)) => {
                         extract = x;
                         reads = r;
@@ -1233,7 +1235,7 @@ impl Environments {
         params: &[Type],
         ctx: &Option<Type>,
         extract: &HashMap<String, RespondImpl>,
-        decode: &HashMap<String, RespondImpl>,
+        decode: &dyn Fn(&Type) -> TResult<Expr>,
         show: &dyn Fn(&Type) -> String,
     ) -> std::result::Result<(Vec<Expr>, Vec<String>), String> {
         let mut out = vec![];
@@ -1260,20 +1262,7 @@ impl Environments {
                 }
                 (_, Some("Body")) => {
                     reads.push(format!("body {}", show(&inner)));
-                    out.push(match &inner {
-                        Type::Named { h, .. } if decode.contains_key(h) => {
-                            let i = &decode[h];
-                            if i.bounded {
-                                return Err(format!(
-                                    "reads {} through {}, which has trait bounds of its own; write an impl for the concrete type",
-                                    show(&inner),
-                                    i.name
-                                ));
-                            }
-                            ref_to(&i.h)
-                        }
-                        _ => Expr::new(ExprKind::Derive { trait_: "Decode".into(), ty: inner.clone(), d: vec![] }),
-                    });
+                    out.push(decode(&inner).map_err(|e| format!("reads {}: {}", show(p), e.message()))?);
                 }
                 (_, Some(w)) => {
                     if w == "Path" {

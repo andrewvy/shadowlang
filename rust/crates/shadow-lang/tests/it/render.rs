@@ -68,6 +68,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0323: a type that holds one with an impl needed its own then, and now uses that one.
+        if e[0] == "S0323" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0323: impl does not match its trait\n\n") || !got.contains("with the impls of the types inside") {
+                bad.push(format!("explain S0323: got {got:?}"));
+            }
+            continue;
+        }
         // S0330, S0402 and S0403 named `Email` and `Payments` as examples of granted effects;
         // they are libraries now (on `Http.send`), so the texts name `Net` or `Db` instead.
         if ["S0330", "S0402", "S0403"].iter().any(|c| e[0] == *c) {

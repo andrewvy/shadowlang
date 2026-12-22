@@ -7,24 +7,36 @@ use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::{Type, plain_name};
 use shadow_core::hash::utf16_cmp;
+use shadow_lang::core::{builtin_typedef, subst_params};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// What the walks of one call share: the work not yet charged, and the types met so far.
 pub(crate) struct Visits<'a> {
     rt: &'a Runtime,
     /// Units of work since the last whole step (less than [STEP]).
     units: Cell<usize>,
-    /// Shapes by the address of the type that names them. Every type a walk meets outlives it:
-    /// it is part of the dictionary walked by, or of a shape kept here.
-    shapes: RefCell<Vec<(usize, Rc<Shape>)>>,
+    /// How to go on at a named type, by its address and what the dictionary walked by has for the
+    /// types inside. Every type a walk meets outlives it: it is part of that dictionary, or of a
+    /// shape kept here.
+    ways: RefCell<Vec<(usize, usize, Way)>>,
+}
+
+/// How a walk goes on at a value of a named type.
+#[derive(Clone)]
+enum Way {
+    /// By the structure of the type.
+    Shape(Rc<Shape>),
+    /// Through the type's own impl: its dictionary.
+    Impl(Value),
 }
 
 impl<'a> Visits<'a> {
     pub(crate) fn new(rt: &'a Runtime) -> Visits<'a> {
-        Visits { rt, units: Cell::new(0), shapes: RefCell::new(Vec::new()) }
+        Visits { rt, units: Cell::new(0), ways: RefCell::new(Vec::new()) }
     }
 
     #[inline]
@@ -34,14 +46,22 @@ impl<'a> Visits<'a> {
         if n < STEP { Ok(()) } else { self.rt.charge_steps((n / STEP) as i64) }
     }
 
-    fn shape(&self, t: &Type, h: &str, args: &Option<Vec<Type>>) -> R<Rc<Shape>> {
+    /// The way on at the type `t`, found once for each place that names it.
+    fn way(&self, t: &Type, with: usize, find: impl FnOnce() -> R<Way>) -> R<Way> {
         let at = std::ptr::from_ref(t) as usize;
-        if let Some((_, s)) = self.shapes.borrow().iter().find(|(x, _)| *x == at) {
-            return Ok(s.clone());
+        if let Some((.., w)) = self.ways.borrow().iter().find(|(x, y, _)| (*x, *y) == (at, with)) {
+            return Ok(w.clone());
         }
-        let s = self.rt.shape_of(h, args.as_deref().unwrap_or(&[]))?;
-        self.shapes.borrow_mut().push((at, s.clone()));
-        Ok(s)
+        let w = find()?;
+        self.ways.borrow_mut().push((at, with, w.clone()));
+        Ok(w)
+    }
+
+    fn shape(&self, t: &Type, h: &str, args: &Option<Vec<Type>>) -> R<Rc<Shape>> {
+        match self.way(t, 0, || Ok(Way::Shape(self.rt.shape_of(h, args.as_deref().unwrap_or(&[]))?)))? {
+            Way::Shape(s) => Ok(s),
+            Way::Impl(_) => fail("runtime", "expected a shape"),
+        }
     }
 }
 
@@ -57,7 +77,7 @@ impl Visits<'_> {
         if given.is_ok() {
             return Ok(given);
         }
-        let made = S { seen: self, dicts: &[] }.decode(j, t, At::Top)?;
+        let made = S { seen: self, trait_: "Decode", with: &Arc::default() }.decode(j, t, At::Top)?;
         Ok(if made.is_err() && j.get("$").is_some() { given } else { made })
     }
 
@@ -143,20 +163,99 @@ fn level<T>(t: &Type, f: impl FnOnce() -> R<T>) -> R<T> {
 #[derive(Clone, Copy)]
 struct S<'a> {
     seen: &'a Visits<'a>,
-    dicts: &'a [Value],
+    trait_: &'a str,
+    with: &'a Arc<With>,
+}
+
+/// The dictionary of a builtin trait that comes from the structure of `ty`.
+pub(crate) fn structural_dict(trait_: &str, ty: &Type, with: &Arc<With>) -> R<Value> {
+    let Some(td) = builtin_typedef(trait_) else { return fail("runtime", format!("no builtin trait {trait_}")) };
+    let mut f = Fields::new();
+    for (m, _) in td.record.iter().flatten() {
+        let sd = Structural { trait_: trait_.to_string(), m: m.clone(), ty: ty.clone(), with: with.clone() };
+        f.insert(m.as_str().into(), Value::Sd(Arc::new(sd)));
+    }
+    Ok(Value::rec(f))
+}
+
+/// Fill `sub` with what the type parameters of an impl's `head` stand for, if it is for `t`.
+fn is_for(head: &Type, t: &Type, sub: &mut Vec<Type>) -> bool {
+    let all = |xs: &[Type], ys: &[Type], sub: &mut Vec<Type>| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| is_for(x, y, sub));
+    match (head, t) {
+        (Type::Param { i }, _) => {
+            let i = *i as usize;
+            if sub.len() <= i {
+                sub.resize(i + 1, Type::Never);
+            }
+            // Each time it is there it stands for the same type.
+            let first = sub[i] == Type::Never;
+            if first {
+                sub[i] = t.clone();
+            }
+            first || sub[i] == *t
+        }
+        (Type::List { a: x }, Type::List { a: y }) | (Type::Option { a: x }, Type::Option { a: y }) => is_for(x, y, sub),
+        (Type::Named { h: x, args: xs }, Type::Named { h: y, args: ys }) => {
+            x == y && all(xs.as_deref().unwrap_or_default(), ys.as_deref().unwrap_or_default(), sub)
+        }
+        _ => head == t,
+    }
 }
 
 impl<'a> S<'a> {
+    fn of(seen: &'a Visits<'a>, f: &'a Structural) -> S<'a> {
+        S { seen, trait_: &f.trait_, with: &f.with }
+    }
+
     fn slot(&self, i: u32, m: &str, xs: Vec<Value>) -> R<Value> {
-        let d = self.dicts.get(i as usize).cloned().unwrap_or_default();
+        let d = self.with.params.get(i as usize).cloned().unwrap_or_default();
         self.seen.rt.call_method(&d, m, xs)
     }
 
     /// Method `m` of slot `i`, when that one is structural too: walked from here, as part of this walk.
     fn inner(&self, i: u32, m: &str) -> Option<(S<'a>, &'a Type)> {
-        match self.dicts.get(i as usize)?.field(m)? {
-            Value::Sd(f) if f.m == m => Some((S { seen: self.seen, dicts: &f.dicts }, &f.ty)),
+        match self.with.params.get(i as usize)?.field(m)? {
+            Value::Sd(f) if f.m == m => Some((S::of(self.seen, f), &f.ty)),
             _ => None,
+        }
+    }
+
+    /// How this walk goes on at the named type `t`, `h<args>`.
+    fn way(&self, t: &Type, h: &str, args: &Option<Vec<Type>>) -> R<Way> {
+        if self.with.impls.is_empty() {
+            return Ok(Way::Shape(self.seen.shape(t, h, args)?));
+        }
+        self.seen.way(t, Arc::as_ptr(self.with) as usize, || match self.own(t)? {
+            Some(d) => Ok(Way::Impl(d)),
+            None => Ok(Way::Shape(self.seen.rt.shape_of(h, args.as_deref().unwrap_or(&[]))?)),
+        })
+    }
+
+    /// The dictionary of the type's own impl, if `t` is one of the types inside that have one.
+    fn own(&self, t: &Type) -> R<Option<Value>> {
+        let mut sub = Vec::new();
+        let Some(i) = self.with.impls.iter().find(|i| {
+            sub.clear();
+            is_for(&i.head, t, &mut sub)
+        }) else {
+            return Ok(None);
+        };
+        let needs = i.bounds.iter().map(|(p, tr)| self.dict(tr, &subst_params(&Type::Param { i: *p }, &sub))).collect::<R<_>>()?;
+        Ok(Some(self.seen.rt.impl_dict(&i.h, needs)?))
+    }
+
+    /// The dictionary of `trait_` for `t`, a type inside, that an impl needs.
+    fn dict(&self, trait_: &str, t: &Type) -> R<Value> {
+        if trait_ != self.trait_ {
+            let other = self.with.others.iter().find(|(tr, ty, _)| tr == trait_ && ty == t);
+            return other.map_or_else(|| fail("runtime", format!("no {trait_} for a type inside")), |(.., d)| Ok(d.clone()));
+        }
+        match t {
+            Type::Param { i } => Ok(self.with.params.get(*i as usize).cloned().unwrap_or_default()),
+            _ => match self.own(t)? {
+                Some(d) => Ok(d),
+                None => structural_dict(trait_, t, self.with),
+            },
         }
     }
 
@@ -212,7 +311,13 @@ impl<'a> S<'a> {
                 _ => out.push_str("None"),
             },
             Type::Named { h, args } => {
-                let sh = self.seen.shape(t, h, args)?;
+                let sh = match self.way(t, h, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => {
+                        out.push_str(self.seen.rt.call_method(&d, "show", vec![v.clone()])?.as_str().unwrap_or_default());
+                        return Ok(());
+                    }
+                };
                 if let Some(rec) = &sh.fields.record {
                     out.push_str(plain_name(&sh.td.name));
                     out.push_str(" { ");
@@ -300,7 +405,10 @@ impl<'a> S<'a> {
                 if &*x.c == "Some" { self.cmp(&x.a[0], &y.a[0], et)? } else { 0 }
             }
             Type::Named { h, args } => {
-                let sh = self.seen.shape(t, h, args)?;
+                let sh = match self.way(t, h, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => return Ok(order_of(&self.seen.rt.call_method(&d, "compare", vec![a.clone(), b.clone()])?)),
+                };
                 if let Some(rec) = &sh.fields.record {
                     for (n, x) in rec {
                         let c = self.cmp(a.field(n).unwrap_or(&Value::Unit), b.field(n).unwrap_or(&Value::Unit), x)?;
@@ -366,7 +474,10 @@ impl<'a> S<'a> {
                 _ => fnv("None"),
             },
             Type::Named { h: th, args } => {
-                let sh = self.seen.shape(t, th, args)?;
+                let sh = match self.way(t, th, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => return Ok(self.seen.rt.call_method(&d, "hash", vec![v.clone()])?.as_int().unwrap_or(0) as i32),
+                };
                 if let Some(rec) = &sh.fields.record {
                     let mut h = fnv(&sh.td.name);
                     for (n, x) in rec {
@@ -425,7 +536,7 @@ impl<'a> S<'a> {
                     b.hash(h);
                     return Ok(());
                 }
-                let sh = self.seen.shape(t, th, args)?;
+                let Way::Shape(sh) = self.way(t, th, args)? else { return Ok(()) };
                 if let Some(rec) = &sh.fields.record {
                     for (n, x) in rec {
                         self.key(v.field(n).unwrap_or(&Value::Unit), x, h)?;
@@ -495,7 +606,10 @@ impl<'a> S<'a> {
                     }
                     return self.same(x, y, args.as_ref().and_then(|a| a.first()).unwrap_or(&Type::Unit));
                 }
-                let sh = self.seen.shape(t, h, args)?;
+                let sh = match self.way(t, h, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => return Ok(self.seen.rt.call_method(&d, "eq", vec![a.clone(), b.clone()])?.truthy()),
+                };
                 if let Some(rec) = &sh.fields.record {
                     for (n, x) in rec {
                         if !self.same(a.field(n).unwrap_or(&Value::Unit), b.field(n).unwrap_or(&Value::Unit), x)? {
@@ -712,12 +826,7 @@ impl S<'_> {
                     // Its messages name the place from here, as a call of its own would have them.
                     return Ok(s.decode(j, t, At::Top)?.map_err(|m| at.says(&m)));
                 }
-                let r = self.slot(*i, "decode", vec![Value::json(j.clone())])?;
-                return Ok(match r {
-                    Value::Ctor(c) if &*c.c == "Ok" => Ok(c.a.first().cloned().unwrap_or_default()),
-                    Value::Ctor(c) => Err(at.says(c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid"))),
-                    _ => Err(at.says("not valid")),
-                });
+                return Ok(decoded(self.slot(*i, "decode", vec![Value::json(j.clone())])?, at));
             }
             Type::Int => match j {
                 J::Number(n) => match json_int(n) {
@@ -775,7 +884,10 @@ impl S<'_> {
                 }
             }
             Type::Named { h, args } => {
-                let sh = self.seen.shape(t, h, args)?;
+                let sh = match self.way(t, h, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => return Ok(decoded(self.seen.rt.call_method(&d, "decode", vec![Value::json(j.clone())])?, at)),
+                };
                 if let Some(rec) = &sh.fields.record {
                     let J::Object(o) = j else { return expected(&format!("an object ({})", plain_name(&sh.td.name))) };
                     let mut f = Fields::with_capacity(rec.len());
@@ -831,6 +943,15 @@ impl S<'_> {
     }
 }
 
+/// What a type's own `decode` answered, with its message saying where.
+fn decoded(r: Value, at: At) -> Result<Value, String> {
+    match r {
+        Value::Ctor(c) if &*c.c == "Ok" => Ok(c.a.first().cloned().unwrap_or_default()),
+        Value::Ctor(c) => Err(at.says(c.a.first().and_then(|m| m.as_str()).unwrap_or("not valid"))),
+        _ => Err(at.says("not valid")),
+    }
+}
+
 /// A type as a decoding message names it.
 fn type_word(t: &Type) -> String {
     match t {
@@ -856,9 +977,7 @@ impl<'a> Compare<'a> {
     /// By this method of a dictionary (`compare` of an Order, `eq` of an Eq), if it is a derived one.
     pub(crate) fn by(seen: &'a Visits<'a>, method: &'a Value) -> Option<Compare<'a>> {
         match method {
-            Value::Sd(f) if matches!((f.trait_.as_str(), f.m.as_str()), ("Order", "compare") | ("Eq", "eq")) => {
-                Some(Compare { s: S { seen, dicts: &f.dicts }, t: &f.ty })
-            }
+            Value::Sd(f) if matches!((f.trait_.as_str(), f.m.as_str()), ("Order", "compare") | ("Eq", "eq")) => Some(Compare { s: S::of(seen, f), t: &f.ty }),
             _ => None,
         }
     }
@@ -895,7 +1014,7 @@ pub(crate) fn order_of(v: &Value) -> i32 {
 
 pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
     let seen = Visits::new(rt);
-    let s = S { seen: &seen, dicts: &f.dicts };
+    let s = S::of(&seen, f);
     let t = &f.ty;
     let a0 = args.first().unwrap_or(&Value::Unit);
     let a1 = args.get(1).unwrap_or(&Value::Unit);

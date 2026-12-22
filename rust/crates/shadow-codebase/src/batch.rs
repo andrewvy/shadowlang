@@ -13,7 +13,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
-use shadow_lang::core::{children, walk_expr, walk_type};
+use shadow_lang::core::{DerivedDict, children, walk_expr};
 use shadow_lang::labels::{facts_of, worth_storing};
 use shadow_lang::lint::{Finding, LintEnv, lint_term};
 use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_term, tick};
@@ -44,7 +44,7 @@ pub(crate) struct Batch {
     /// The edited definitions that don't check.
     errors: HashMap<String, Box<ShadowError>>,
     /// Types whose own impl of a trait is for another version of them, as `trait|head`.
-    stranded: HashMap<String, Stranded>,
+    stranded: IndexMap<String, Stranded>,
 }
 
 /// A dependent that keeps its old version, because it does not check any more.
@@ -226,7 +226,7 @@ impl Batch {
         let p = &self.pending[n];
         let r = check_term(n, &p.d, p.test, &self.env(cx))?;
         let edited = cx.edited.contains(n);
-        match self.built_in(&r.def.body, None) {
+        match self.built_in(cx, &r.def.body, None) {
             Some((s, at)) if edited && s.behind => Err(self.stays_behind(n, vec![(&s.impl_, at)])),
             Some((s, _)) if edited || uses(&p.d, &s.impl_) => {
                 Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&s.impl_)))))
@@ -277,7 +277,7 @@ impl Batch {
         let old = cx.cb.term(&hash);
         if let Some(old) = &old {
             if let Some(key) = impl_key(old) {
-                self.stranded.remove(&key);
+                self.stranded.shift_remove(&key);
             }
             self.strand(cx, n, old);
         }
@@ -298,25 +298,19 @@ impl Batch {
     }
 
     /// Where the checker made a trait (`Show`, `Order`, `Decode` ...) from a type's structure,
-    /// though the type has an impl of its own, only for another version of it. The two can mean
-    /// different things, so one never quietly takes the other's place.
-    fn built_in(&self, e: &Expr, at: Option<Span>) -> Option<(&Stranded, Option<Span>)> {
+    /// though the type, or one inside it, has an impl of its own, only for another version of it.
+    /// The two can mean different things, so one never quietly takes the other's place.
+    fn built_in(&self, cx: &Around, e: &Expr, at: Option<Span>) -> Option<(&Stranded, Option<Span>)> {
         if self.stranded.is_empty() {
             return None;
         }
         let at = e.span.as_ref().map(|s| s.span()).or(at);
-        if let ExprKind::Derive { trait_, ty, .. } = &e.k {
-            let mut found = None;
-            walk_type(ty, &mut |t| {
-                if let Type::Named { h, .. } = t {
-                    found = found.or_else(|| self.stranded.get(&format!("{trait_}|{h}")));
-                }
-            });
-            if let Some(s) = found {
-                return Some((s, at));
-            }
-        }
-        children(e).into_iter().find_map(|c| self.built_in(c, at))
+        let ExprKind::Derive { trait_, ty, d } = &e.k else { return children(e).into_iter().find_map(|c| self.built_in(cx, c, at)) };
+        let parts = DerivedDict::of(d);
+        let written = |name: &String| self.pending.get(name).map(|p| p.d.clone()).or_else(|| cx.cb.term(cx.ns.get(name)?));
+        let inside: Vec<Arc<TermDef>> = parts.impls.iter().filter_map(|i| if let ExprKind::BRef { name, .. } = &i.k { written(name) } else { None }).collect();
+        let stranded = self.stranded.iter().find(|(key, _)| cx.cb.goes_by_structure(trait_, ty, &inside, std::iter::once(*key)));
+        stranded.map(|(_, s)| (s, at)).or_else(|| parts.dicts().find_map(|c| self.built_in(cx, c, at)))
     }
 
     /// The error of new code that fits the rest of the edit, but not the old version of something

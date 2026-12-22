@@ -98,6 +98,55 @@ async fn forms_paths_and_a_guards_value_fill_handlers_over_http_and_in_tests() {
     srv.stop().await;
 }
 
+/// Only `at.email` and `at.page` make an Email and a Page.
+const TYPES_INSIDE: &str = r#"
+opaque type Email = { raw: Text } for at.email, at.raw
+fn at.email(raw: Text): Result<Email, Text> { if Text.contains(raw, "@") { Ok(Email { raw: raw }) } else { Err("not an email") } }
+fn at.raw(e: Email): Text { e.raw }
+impl Decode<Email> { fn decode(j: Json): Result<Email, Text> { match Json.text(j) { Some(raw) => at.email(raw), None => Err("expected text") } } }
+
+opaque type Page<a> = { items: List<a> } for at.page, at.items
+fn at.page<a>(items: List<a>): Page<a> { Page { items: items } }
+fn at.items<a>(p: Page<a>): List<a> { p.items }
+impl<a: Decode> Decode<Page<a>> { fn decode(j: Json): Result<Page<a>, Text> { let items: List<a> = Decode.decode(j)?; Ok(at.page(items)) } }
+
+type Signup = { name: Text, email: Email, friends: Option<Page<Email>> }
+
+fn app.shown(es: List<Email>): Text { Text.join(List.map(es, at.raw), ",") }
+fn app.signup(b: Body<Signup>): Text {
+  let friends = match b.value.friends { Some(p) => app.shown(at.items(p)), None => "none" };
+  b.value.name ++ " " ++ at.raw(b.value.email) ++ " " ++ friends
+}
+fn app.friends(b: Body<Page<Email>>): Text { app.shown(at.items(b.value)) }
+fn app.list(b: Body<List<Email>>): Text { app.shown(b.value) }
+fn app.router(): Router {
+  Router.routes([Route.post("/signup", app.signup), Route.post("/friends", app.friends), Route.post("/list", app.list)])
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_typed_body_uses_the_impls_of_the_types_inside() {
+    let (srv, _dir) = web::serve_app_granting(TYPES_INSIDE, &[("ROUTER", "app.router")], &[], web::local()).await;
+    let c = reqwest::Client::new();
+    let base = format!("http://{}", srv.addr);
+    for (path, body, want) in [
+        ("signup", json!({ "name": "ann", "email": "a@b.c" }), Ok("ann a@b.c none")),
+        ("signup", json!({ "name": "ann", "email": "a@b.c", "friends": ["b@b", "c@c"] }), Ok("ann a@b.c b@b,c@c")),
+        ("signup", json!({ "name": "ann", "email": "nobody" }), Err("email: not an email")),
+        ("signup", json!({ "name": "ann", "email": { "raw": "nobody" } }), Err("email: expected text")),
+        ("signup", json!({ "name": "ann", "email": "a@b.c", "friends": ["x"] }), Err("friends: [0]: not an email")),
+        ("friends", json!(["b@b", "c@c"]), Ok("b@b,c@c")),
+        ("friends", json!({ "items": [] }), Err("expected a list, found an object")),
+        ("list", json!(["a@b.c", "b@b"]), Ok("a@b.c,b@b")),
+        ("list", json!(["a@b.c", { "raw": "x" }]), Err("[1]: expected text")),
+    ] {
+        let got = parts(c.post(format!("{base}/{path}")).body(body.to_string()).send().await.unwrap()).await;
+        let want = want.map_or_else(|m| (400, err("bad_request", m)), |t| (200, json!(t)));
+        assert_eq!(got, want, "{path} {body}");
+    }
+    srv.stop().await;
+}
+
 async fn promote(app: &str) -> Result<(), String> {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
