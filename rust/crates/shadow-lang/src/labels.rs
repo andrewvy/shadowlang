@@ -502,9 +502,12 @@ pub(crate) struct Accepted<'e> {
 }
 
 impl TypeEnv for Accepted<'_> {
-    fn type_def(&self, h: &str) -> Option<TypeDef> {
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
         let td = self.env.type_def(h)?;
-        Some(TypeDef { opaque: td.opaque.as_ref().map(|_| vec![self.name.to_string()]), ..td })
+        if td.opaque.is_none() {
+            return Some(td);
+        }
+        Some(Arc::new(TypeDef { opaque: Some(vec![self.name.to_string()]), ..TypeDef::clone(&td) }))
     }
     fn term_sig(&self, e: &Expr) -> TResult<Type> {
         self.env.term_sig(e)
@@ -1914,7 +1917,7 @@ impl<'a> Walk<'a> {
 
     // ---- types ----
 
-    fn typedef(&self, h: &str) -> Option<TypeDef> {
+    fn typedef(&self, h: &str) -> Option<Arc<TypeDef>> {
         builtin_typedef(h).cloned().or_else(|| self.env.type_def(h))
     }
 
@@ -1974,7 +1977,8 @@ impl<'a> Walk<'a> {
             ExprKind::Record { type_, .. } => Some(Type::Named { h: type_.clone(), args: None }),
             ExprKind::Field { e, name } => {
                 let Type::Named { h, args } = self.easy_type(e, locals)? else { return None };
-                let t = unself(field_type(&self.typedef(&h)?, name)?, &h);
+                let td = self.typedef(&h)?;
+                let t = unself(field_type(&td, name)?, &h);
                 match args {
                     Some(args) => Some(subst_params(&t, &args)),
                     None => closed(&t),

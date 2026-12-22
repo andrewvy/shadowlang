@@ -282,7 +282,7 @@ impl NameCtx for Ctx<'_> {
             _ => Some(0),
         }
     }
-    fn type_def(&self, h: &str) -> Option<TypeDef> {
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
         match self.cb.try_def(h).as_deref() {
             Some(Def::Type(t)) => Some(t.clone()),
             _ => None,
@@ -311,7 +311,7 @@ impl Ctx<'_> {
         // An effect may name a library's tables that code can't: its private ones, and all of them.
         let (alias, rest) = name.split_once('.')?;
         let Some(Def::Lib(lib)) = self.ns.get(alias).and_then(|h| self.cb.try_def(h)).as_deref().cloned() else { return None };
-        let (tables, made) = (lib.tables?, library_table(&lib.name, rest));
+        let (tables, made) = (lib.tables.as_ref()?, library_table(&lib.name, rest));
         (rest == "*" || tables.contains_key(&made)).then_some(made)
     }
     /// A definition by its full name: a reference stays the name it was written with until the
@@ -573,14 +573,15 @@ impl Codebase {
         let from = ExprKind::Builtin { name: "Json.from".into(), d: plain_encode(&d).is_none().then(|| vec![d]) };
         let call = ExprKind::Call { f: Box::new(Expr::new(from)), args: vec![Expr::new(ExprKind::Local { i: 0 })], using: None, pipe: false };
         let x = Param { n: "x".into(), t: t.clone(), inferred: false };
-        Ok(self.put_built(Def::Fn(TermDef {
+        let d = TermDef {
             sig: Type::Fn { params: vec![t.clone()], ret: Box::new(Type::Json), eff: vec![] },
             body: Expr::new(ExprKind::Lam { params: vec![x], body: Box::new(Expr::new(call)) }),
             tparams: None,
             impl_: None,
             labels: None,
             spans: None,
-        })))
+        };
+        Ok(self.put_built(Def::Fn(d.into())))
     }
 }
 
@@ -617,18 +618,16 @@ impl TypeEnv for Env<'_> {
     fn stored_hash(&self, e: &Expr) -> Option<String> {
         self.stored(e).map(str::to_string)
     }
-    fn type_def(&self, h: &str) -> Option<TypeDef> {
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
         let d = self.cb.try_def(h)?;
         let Def::Type(t) = &*d else { return None };
-        let mut t = t.clone();
-        if let Some(stored) = &t.opaque {
-            t.opaque = Some(match self.sealed.get(h) {
-                Some(owner) if stored.is_empty() => vec![format!("{owner}:")],
-                Some(owner) => stored.iter().map(|f| format!("{owner}:{f}")).collect(),
-                None => self.ns.friends_of(&t).to_vec(),
-            });
-        }
-        Some(t)
+        let Some(stored) = &t.opaque else { return Some(t.clone()) };
+        let friends = match self.sealed.get(h) {
+            Some(owner) if stored.is_empty() => vec![format!("{owner}:")],
+            Some(owner) => stored.iter().map(|f| format!("{owner}:{f}")).collect(),
+            None => self.ns.friends_of(t).to_vec(),
+        };
+        Some(Arc::new(TypeDef { opaque: Some(friends), ..TypeDef::clone(t) }))
     }
     fn type_name(&self, h: &str) -> String {
         self.names.type_(h).unwrap_or_else(|| short_hash(h))

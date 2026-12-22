@@ -401,8 +401,9 @@ pub enum ExprKind {
         eff: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         args: Option<Vec<Type>>,
+        /// Boxed: few handlers have one, and every node is as large as the largest kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        state: Option<HandleState>,
+        state: Option<Box<HandleState>>,
         body: Box<Expr>,
         ops: Vec<HandleClause>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,34 +589,39 @@ pub struct LibDef {
     pub source: Option<String>,
 }
 
+/// A definition. Its content never changes once it has a hash, so all who hold it share it: a
+/// large program is held once, and a clone costs nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum Def {
     #[serde(rename = "fn")]
-    Fn(TermDef),
+    Fn(Arc<TermDef>),
     #[serde(rename = "test")]
-    Test(TermDef),
+    Test(Arc<TermDef>),
     #[serde(rename = "type")]
-    Type(TypeDef),
+    Type(Arc<TypeDef>),
     #[serde(rename = "table")]
-    Table(TableDef),
+    Table(Arc<TableDef>),
     #[serde(rename = "lib")]
-    Lib(LibDef),
+    Lib(Arc<LibDef>),
 }
 
 impl Def {
-    pub fn as_term(&self) -> Option<&TermDef> {
+    pub fn as_term(&self) -> Option<&Arc<TermDef>> {
         match self {
             Def::Fn(t) | Def::Test(t) => Some(t),
             _ => None,
         }
+    }
+
+    pub fn as_type(&self) -> Option<&Arc<TypeDef>> {
+        if let Def::Type(t) = self { Some(t) } else { None }
     }
 }
 
 /// What `defs/<hash>` holds: one definition, or the members of a cycle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[expect(clippy::large_enum_variant, reason = "nearly every stored definition is One: boxing it would add an allocation to each")]
 pub enum StoredDef {
     Members { v: u32, members: Vec<Def> },
     One { v: u32, def: Def },

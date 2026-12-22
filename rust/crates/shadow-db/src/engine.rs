@@ -316,9 +316,12 @@ pub fn iso_now() -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Tables reachable from these entry points, by name, each with every definition found.
-pub fn tables_in<'a>(defs: &dyn Defs, entries: impl IntoIterator<Item = &'a String>) -> Result<BTreeMap<String, Vec<(String, TableDef)>>, Error> {
-    let mut out: BTreeMap<String, Vec<(String, TableDef)>> = BTreeMap::new();
+/// Tables by name, each with the definitions found of it, by hash.
+pub type FoundTables = BTreeMap<String, Vec<(String, Arc<TableDef>)>>;
+
+/// The tables reachable from these entry points.
+pub fn tables_in<'a>(defs: &dyn Defs, entries: impl IntoIterator<Item = &'a String>) -> Result<FoundTables, Error> {
+    let mut out = FoundTables::new();
     each_reached(defs, entries.into_iter().map(String::as_str), &mut |h, d| {
         if let Def::Table(t) = d {
             out.entry(t.name.clone()).or_default().push((h.to_string(), t.clone()));
@@ -1081,7 +1084,7 @@ impl SqlTables {
 
     /// Note the row shapes this version uses, and forget what tables keep for shapes that neither
     /// it nor a version in `window` uses: the environment can't come back to them.
-    fn forget_versions(&self, c: &mut Conn, found: &BTreeMap<String, Vec<(String, TableDef)>>, version: &str, window: &[String]) -> Result<(), Error> {
+    fn forget_versions(&self, c: &mut Conn, found: &FoundTables, version: &str, window: &[String]) -> Result<(), Error> {
         self.note_version(c, version, found.iter().map(|(name, l)| (name.clone(), json!(row_tag(&l[0].1.row)))).collect())?;
         let mut used: HashSet<(String, String)> = HashSet::new();
         for r in rows(c, select("_shadow_versions", strs(&["version", "shapes"]), Expr::True, vec![]))? {
@@ -1155,7 +1158,7 @@ impl SqlTables {
 
     // ---------- Table.* ----------
 
-    pub(crate) fn def(&self, t: &Value) -> Result<(TableDef, String, String), Error> {
+    pub(crate) fn def(&self, t: &Value) -> Result<(Arc<TableDef>, String, String), Error> {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };

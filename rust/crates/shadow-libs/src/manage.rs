@@ -742,7 +742,7 @@ pub struct UpgradeOptions<'a> {
     pub allow: Option<Vec<String>>,
 }
 
-async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -> Result<(NsMap, LibDef)> {
+async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -> Result<(NsMap, Arc<LibDef>)> {
     let ns = cb.get_ns(&cb.ns_hash_of(branch).await?).await?;
     cb.load_ns(&ns).await?;
     if let Some(h) = ns.get(alias)

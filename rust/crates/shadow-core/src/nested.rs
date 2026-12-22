@@ -134,7 +134,7 @@ mod tests {
         }
         let sig = Type::Fn { params: vec![], ret: Box::new(Type::Text), eff: vec![] };
         let body = Expr::new(ExprKind::Lam { params: vec![], body: Box::new(body) });
-        StoredDef::One { v: 1, def: Def::Fn(TermDef { sig, body, tparams: None, impl_: None, labels: None, spans: None }) }
+        StoredDef::One { v: 1, def: Def::Fn(TermDef { sig, body, tparams: None, impl_: None, labels: None, spans: None }.into()) }
     }
 
     #[test]

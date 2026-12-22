@@ -263,7 +263,7 @@ fn with_body(d: &TermDef, f: &mut dyn FnMut(Expr) -> Expr) -> TermDef {
 }
 
 fn term_def(d: TermDef, test: bool) -> Def {
-    if test { Def::Test(d) } else { Def::Fn(d) }
+    if test { Def::Test(d.into()) } else { Def::Fn(d.into()) }
 }
 
 fn comp_of(h: &str) -> Option<&str> {
@@ -576,11 +576,11 @@ impl Retype<'_, '_> {
         if m.is_empty() {
             return Ok(());
         }
-        let mut nd: TypeDef = td.clone();
+        let mut nd = TypeDef::clone(td);
         nd.record = td.record.as_ref().map(|r| r.iter().map(|(f, t)| (f.clone(), sub_type(t, &m))).collect());
         nd.variants = td.variants.as_ref().map(|v| v.iter().map(|(c, ts)| (c.clone(), ts.iter().map(|t| sub_type(t, &m)).collect())).collect());
         nd.signal = td.signal.as_ref().map(|t| sub_type(t, &m));
-        let def = Def::Type(nd);
+        let def = Def::Type(nd.into());
         let nh = def_hash(&def);
         cb.put_def(&nh, StoredDef::One { v: 1, def });
         self.moved.insert(n.to_string(), nh);
@@ -1031,7 +1031,7 @@ impl Codebase {
                     // One stored with a list of its own stays the type it is.
                     if let Some(Def::Type(old)) = ns.get(d.name()).and_then(|h| self.try_def(h)).as_deref()
                         && old.opaque.is_some()
-                        && *old == (TypeDef { opaque: old.opaque.clone(), ..td.clone() })
+                        && **old == (TypeDef { opaque: old.opaque.clone(), ..td.clone() })
                     {
                         td.opaque = old.opaque.clone();
                     }
@@ -1044,7 +1044,7 @@ impl Codebase {
                         findings.push((d.name().to_string(), f));
                     }
                 }
-                let mut def = Def::Type(td);
+                let mut def = Def::Type(td.into());
                 let mut h = def_hash(&def);
                 // A library's type of the same name and shape is the library's: this is another.
                 for i in 2u32.. {
@@ -1054,7 +1054,7 @@ impl Codebase {
                     }
                     let name = format!("{}~{i}", d.name());
                     if made_types.values().all(|m| *m != name) && !opaque_before.contains_key(&name) {
-                        td.name = name.clone();
+                        Arc::make_mut(td).name = name.clone();
                         made_types.insert(d.name().to_string(), name);
                         h = def_hash(&def);
                     }
@@ -1107,7 +1107,7 @@ impl Codebase {
                 if m.is_empty() {
                     continue;
                 }
-                let mut nt = t.clone();
+                let mut nt = TableDef::clone(t);
                 nt.key = sub_type(&t.key, &m);
                 nt.row = sub_type(&t.row, &m);
                 match self.unkept_row(&nt.row).await? {
@@ -1389,7 +1389,7 @@ impl Codebase {
                         self.table_from(rt, &lookup).await?
                     }
                 };
-                let def = Def::Table(td);
+                let def = Def::Table(td.into());
                 let h = hash_of(&serde_json::to_value(&def).unwrap());
                 self.put_def(&h, StoredDef::One { v: 1, def });
                 table_hashes.insert(n.clone(), h);
