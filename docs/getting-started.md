@@ -2816,7 +2816,7 @@ added ui: shadowlang/ui 0.1.0 (#2f126865ee), signed by SHA256:+1Lwvb30... (softw
 also pinned css: shadowlang/css 0.1.0 (#96ebfe2a76), because ui's API uses `css.Color`
 ```
 
-Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade or remove that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
+Libraries that share a type must agree on it. They're compared by type hash, not version number, so a newer css next to ui is fine as long as the types ui uses haven't changed, nor the `Eq`, `Order` and `Hash` it uses for them. If they have, the add, upgrade, remove or merge that would break it is refused with S0915. A dependency that never shows in a library's API stays private to it, and can be any version.
 
 Every library that another one brings along, shown or private, must be the release that its registry has under that name and version, signed by the name's owner. Otherwise the add or upgrade is refused with S0902, and a Hub doesn't take the release at all.
 

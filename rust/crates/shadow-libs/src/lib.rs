@@ -27,6 +27,7 @@ pub mod shared;
 pub use manage::*;
 pub use propose::*;
 pub use publishers::*;
+pub use shadow_codebase::release::{Release, api_types, lib_error, load_release};
 pub use shared::*;
 
 pub const NS_RELEASE: &str = "shadowlang-release";
@@ -36,18 +37,6 @@ pub const STD_ALIAS: &str = "std";
 
 pub type Error = Box<ShadowError>;
 pub type Result<T> = std::result::Result<T, Error>;
-
-pub fn lib_error(id: &str, message: impl Into<String>, help: &[&str], notes: &[&str]) -> Error {
-    let mut e = ShadowError::simple("lib", message);
-    e.id = Some(id.into());
-    for h in help {
-        e.help.push(shadow_core::error::Help::msg(*h));
-    }
-    for n in notes {
-        e.notes.push(n.to_string());
-    }
-    Box::new(e)
-}
 
 fn store_err(e: impl std::fmt::Display) -> Error {
     Box::new(ShadowError::simple("store", e.to_string()))
@@ -77,62 +66,6 @@ pub fn default_alias(name: &str) -> String {
 
 pub fn is_internal(name: &str) -> bool {
     name.split('.').any(|p| p == "internal")
-}
-
-/// A release record, kept as the JSON it was read as so its hash is exact.
-#[derive(Clone, Debug)]
-pub struct Release(pub Value);
-
-impl Release {
-    pub fn hash(&self) -> String {
-        hash_of(&self.0)
-    }
-    pub fn name(&self) -> &str {
-        self.0["name"].as_str().unwrap_or_default()
-    }
-    pub fn version(&self) -> &str {
-        self.0["version"].as_str().unwrap_or_default()
-    }
-    pub fn ns(&self) -> &str {
-        self.0["ns"].as_str().unwrap_or_default()
-    }
-    pub fn exports(&self) -> BTreeMap<String, String> {
-        self.0["exports"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default()
-    }
-    /// alias -> (name, version, release)
-    pub fn deps(&self) -> BTreeMap<String, (String, String, String)> {
-        self.0["deps"]
-            .as_object()
-            .map(|o| {
-                o.iter()
-                    .map(|(k, d)| {
-                        (
-                            k.clone(),
-                            (
-                                d["name"].as_str().unwrap_or_default().into(),
-                                d["version"].as_str().unwrap_or_default().into(),
-                                d["release"].as_str().unwrap_or_default().into(),
-                            ),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    pub fn is_toolchain(&self) -> bool {
-        self.0["publisher"].get("toolchain").is_some()
-    }
-    pub fn publisher(&self) -> String {
-        if self.is_toolchain() { "toolchain".into() } else { self.0["publisher"]["keyId"].as_str().unwrap_or_default().into() }
-    }
-    /// What the library is for, in a line: its README's first paragraph when it was published.
-    pub fn summary(&self) -> &str {
-        self.0["summary"].as_str().unwrap_or_default()
-    }
-    /// The release notes' doc hash, when the publisher wrote some.
-    pub fn notes(&self) -> Option<&str> {
-        self.0["notes"].as_str()
-    }
 }
 
 fn key_of(h: &str) -> &str {
@@ -167,23 +100,6 @@ pub async fn closure_of(cb: &mut Codebase, roots: &[String]) -> Result<BTreeSet<
         }
     }
     Ok(seen)
-}
-
-pub async fn load_release(store: &dyn ObjectStore, h: &str) -> Result<Value> {
-    let Some(o) = store.get(&format!("releases/{h}")).await.map_err(store_err)? else {
-        return Err(lib_error("S0906", format!("release {} is not in the store", short_hash(h)), &[], &[]));
-    };
-    let v: Value = serde_json::from_str(&o.body).map_err(|_| lib_error("S0902", format!("release {} is not a release record", short_hash(h)), &[], &[]))?;
-    if !shadow_core::hash::hashes_to(h, &v["release"]) {
-        return Err(lib_error(
-            "S0902",
-            format!("release {} does not hash to its key; refusing it", short_hash(h)),
-            &[],
-            &["someone changed the record after it was published"],
-        ));
-    }
-    ShadowError::check_form(&v["release"], 1, format!("release {}", short_hash(h)))?;
-    Ok(v)
 }
 
 /// A release and the ones before it that are in the store, newest first: (version, release
@@ -728,28 +644,6 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
 }
 
 /// The library's own types an export's type mentions that it does not export.
-/// The types an export shows its callers: a function's signature, a type's fields and
-/// constructor arguments (an opaque type shows none), what is sent with a signal, or a table's
-/// key and rows.
-pub fn api_types(d: &Def) -> Vec<shadow_core::ast::Type> {
-    let mut types = vec![];
-    match d {
-        Def::Fn(t) | Def::Test(t) => types.push(t.sig.clone()),
-        Def::Type(t) if t.opaque.is_none() => {
-            for (_, ft) in t.record.iter().flatten() {
-                types.push(ft.clone());
-            }
-            for (_, args) in t.variants.iter().flatten() {
-                types.extend(args.iter().cloned());
-            }
-            types.extend(t.signal.clone());
-        }
-        Def::Table(t) => types.extend([t.key.clone(), t.row.clone()]),
-        _ => {}
-    }
-    types
-}
-
 fn private_types(cb: &Codebase, ns: &NsMap, exports: &serde_json::Map<String, Value>, n: &str) -> Vec<String> {
     let pins = shadow_codebase::libs_of(ns, cb);
     let own: HashMap<&str, &str> =

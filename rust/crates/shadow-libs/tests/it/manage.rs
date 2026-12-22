@@ -721,7 +721,7 @@ async fn an_export_cannot_mention_a_private_type() {
 
 /// acme/color 1.0.0 and 1.1.0 (same `Color`), 2.0.0 (a different `Color`), and acme/paint 1.0.0,
 /// whose API takes and returns `color.Color`, built on color 1.0.0.
-async fn color_and_paint() -> Registry {
+pub async fn color_and_paint() -> Registry {
     let reg = registry();
     let signer = publisher("agent:acme").await;
     let mut color = fresh().await;
@@ -831,7 +831,7 @@ async fn a_library_may_give_its_own_trait_to_another_librarys_type() {
 }
 
 /// `acme/color` 1.0.0, and 1.1.0 with an `Order` of its own for the same `Color`.
-async fn color_with_order() -> (Registry, SoftwareSigner) {
+pub async fn color_with_order() -> (Registry, SoftwareSigner) {
     let reg = registry();
     let signer = publisher("agent:acme").await;
     let mut color = fresh().await;
