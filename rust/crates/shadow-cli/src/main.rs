@@ -464,8 +464,8 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("find", &["<query>"], 1),
     ("save", &["<file>"], 1),
     ("store", &["serve|token|verify|rehash|upgrade|repack|info"], 1),
-    ("hub", &["login|project|use|open|token|serve|help"], 0),
-    ("trust", &["init|show|pending|sign|add-key|revoke|env|algorithms"], 1),
+    ("hub", &["login|logout|me|sessions|project|use|open|token|org|registry|bucket|join|serve|check|operator|plan|invite|fly"], 0),
+    ("trust", &["init|show|pending|sign|add-key|revoke|env|branch|hub|algorithms"], 1),
     ("agent", &["enroll", "<principal>"], 2),
     ("key", &["use", "<human:you>", "<key handle>"], 3),
     ("approve", &["<request>"], 1),
@@ -473,8 +473,10 @@ const USAGE: &[(&str, &[&str], usize)] = &[
     ("reject", &["<request>", "[why]"], 1),
     ("reopen", &["<request>"], 1),
     ("fix", &["<file>"], 1),
-    ("lib", &["ls|add|show|diff|upgrade|remove|test|verify|publish|search"], 0),
+    ("lib", &["ls|add|show|diff|upgrade|remove|test|verify|name|publish|propose|proposed|handover|search"], 0),
+    ("lint", &["[file]|list|set|reset|allow"], 0),
 ];
+
 /// The files a source file's `asset name = "path"` declarations name, read relative to the
 /// source file (or the current folder, for stdin). A file that can't be read is left out, and
 /// the edit says which one is missing.
@@ -494,7 +496,7 @@ fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 const OTHER_COMMANDS: &[&str] =
-    &["init", "doc", "guide", "edit", "lint", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
+    &["init", "doc", "guide", "edit", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
 
 fn commands() -> Vec<String> {
     OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
@@ -710,7 +712,8 @@ async fn main_inner(argv: &[String]) -> R<u8> {
     // `shadow help hub`, `shadow hub help`, `shadow hub --help`: that command's lines alone.
     let asked = if cmd == "help" { a.pos.get(1).unwrap_or(&cmd) } else { &cmd };
     if cmd.is_empty() || cmd == "help" || a.has("help") || a.pos.get(1).is_some_and(|p| p == "help") {
-        println!("{}", help_for(asked).ok_or_else(|| unknown_command(asked))?);
+        let text = help_for(asked).ok_or_else(|| unknown_command(asked))?;
+        out(json, &text, flags::listing(asked));
         return Ok(0);
     }
     flags::check(&a)?;

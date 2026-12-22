@@ -3,6 +3,7 @@
 
 use crate::Args;
 use crate::workspace::{R, err_help};
+use serde_json::{Value, json};
 use shadow_lang::diagnostics::close_matches;
 
 /// What every command takes: the branch, who acts, how to answer, and how to wait for an approval.
@@ -99,10 +100,6 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "usage-webhook",
             "own-buckets-allow-http",
             "own-buckets-allow-private",
-            // Older names, refused with the new one.
-            "hub-store",
-            "hub-store-objects",
-            "hub-store-packs",
         ],
     ),
     ("gc", &["events", "files", "dry-run", "data", "db"]),
@@ -176,9 +173,6 @@ const COMMANDS: &[(&str, &[&str])] = &[
             "bucket",
             "env-bucket",
             "out",
-            // Not in the help: refused with where Shadow Hub's own files are, and accepted for nothing.
-            "shadowlang",
-            "rust",
             "dir",
             "port",
             "host",
@@ -206,6 +200,9 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("hash", &[]),
 ];
 
+/// Flags that are read only to say what took their place.
+const GONE: &[(&str, &[&str])] = &[("serve", &["hub-store", "hub-store-objects", "hub-store-packs"]), ("hub", &["shadowlang", "rust"])];
+
 /// What people call one of ours, from other tools or from another command.
 const OTHER_NAMES: &[(&str, &str)] = &[("branch", "on"), ("message", "intent"), ("m", "intent"), ("identity", "as"), ("output", "out"), ("allow", "grant")];
 
@@ -213,9 +210,29 @@ fn own(cmd: &str) -> Option<&'static [&'static str]> {
     COMMANDS.iter().find(|c| c.0 == cmd).map(|c| c.1)
 }
 
+fn gone(cmd: &str, flag: &str) -> bool {
+    GONE.iter().any(|(c, flags)| *c == cmd && flags.contains(&flag))
+}
+
+/// The subcommands of a command, `create` and `set` for `env`.
+fn subcommands(cmd: &str) -> Vec<&'static str> {
+    let first = crate::USAGE.iter().find(|u| u.0 == cmd).and_then(|u| u.1.first()).copied().unwrap_or_default();
+    first.split('|').filter(|w| !w.starts_with(['<', '[']) && !w.is_empty()).collect()
+}
+
+/// The commands, or the one that is asked for, each with its subcommands and flags: what
+/// `shadow help all --json` prints, and what 1.x keeps (docs/compatibility.md).
+pub fn listing(asked: &str) -> Value {
+    let mut commands = crate::commands();
+    commands.sort();
+    commands.retain(|c| own(c).is_some() && (asked == c || !crate::commands().iter().any(|x| x == asked)));
+    let commands: Vec<Value> = commands.iter().map(|c| json!({ "name": c, "subcommands": subcommands(c), "flags": own(c) })).collect();
+    json!({ "commands": commands, "flags": COMMON })
+}
+
 /// Whether a command takes a flag. `shadow store` is also the old name of `shadow hub`.
 pub fn takes(cmd: &str, flag: &str) -> bool {
-    COMMON.contains(&flag) || own(cmd).is_none_or(|f| f.contains(&flag)) || (cmd == "store" && takes("hub", flag))
+    COMMON.contains(&flag) || own(cmd).is_none_or(|f| f.contains(&flag)) || gone(cmd, flag) || (cmd == "store" && takes("hub", flag))
 }
 
 /// Refuse a flag the command doesn't take, and one that is there without its value.
@@ -296,7 +313,18 @@ mod tests {
         }
     }
 
-    /// Every command has its entry, and takes every flag that `shadow help` shows for it.
+    #[test]
+    fn the_listing_has_each_command_with_its_flags() {
+        let all = listing("all");
+        assert_eq!(all["commands"].as_array().unwrap().len(), commands().len() - 1, "all but `help`");
+        let one = listing("rename");
+        assert_eq!(one["commands"], json!([{ "name": "rename", "subcommands": [], "flags": ["intent"] }]));
+        assert_eq!(listing("jobs")["commands"][0]["subcommands"], json!(["retry", "drop"]));
+        // One that is refused with its new name is no longer one of its flags.
+        assert!(takes("serve", "hub-store") && !listing("serve").to_string().contains("hub-store"));
+    }
+
+    /// Every command has its entry, and takes every flag and subcommand that `shadow help` shows for it.
     #[test]
     fn each_command_takes_what_the_help_shows() {
         for c in commands().iter().filter(|c| *c != "help") {
@@ -304,8 +332,15 @@ mod tests {
         }
         let flag = regex::Regex::new(r"--([a-z][a-z-]*)").unwrap();
         let mut entry: Vec<&str> = vec![];
-        for l in HELP.lines() {
+        for l in HELP.lines().chain(crate::libcli::LIB_HELP.lines()) {
             if let Some(e) = l.strip_prefix("  shadow ") {
+                let word = |w: &str| w.split('|').all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase() || c == '-'));
+                let words: Vec<&str> = e.split(' ').take_while(|w| word(w)).collect();
+                if let [cmd, sub, ..] = words[..]
+                    && !subcommands(cmd).is_empty()
+                {
+                    assert!(sub.split('|').all(|s| subcommands(cmd).contains(&s)), "USAGE leaves out `shadow {cmd} {sub}`");
+                }
                 entry = e.split(" | ").filter_map(|c| c.split_whitespace().next()).collect();
             } else if !l.starts_with("   ") {
                 entry.clear();

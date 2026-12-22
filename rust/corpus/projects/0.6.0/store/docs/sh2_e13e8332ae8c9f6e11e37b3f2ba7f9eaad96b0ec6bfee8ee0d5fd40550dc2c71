@@ -1,0 +1,1 @@
+{"v":1,"md":"The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it\nfor tables they hold in a list, and every driver must answer the same."}

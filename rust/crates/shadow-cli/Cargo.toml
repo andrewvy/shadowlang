@@ -40,6 +40,7 @@ rpassword = "7.5"
 libc = "0.2"
 
 [dev-dependencies]
+shadow-docs.workspace = true
 tempfile = "3"
 sha2.workspace = true
 hmac.workspace = true
