@@ -36,7 +36,6 @@ use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, walk_expr};
-use shadow_lang::labels;
 use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
@@ -820,11 +819,12 @@ impl Codebase {
         let checked = pending.values().filter(|p| !p.test).map(|p| &*p.d).chain(also.iter().copied());
         let mut due: Vec<&TermDef> = checked.filter(|d| check_goes_on(d, &env)).collect();
         let (mut seen, mut want): (HashSet<&str>, IndexSet<String>) = Default::default();
-        // What a type's own impl gives out counts where a value is answered or written as JSON.
-        if due.iter().any(|d| labels::matter(d, &env)) {
-            due.extend(pending.values().map(|p| &*p.d).filter(|d| labels::shows_labelled(d, &env)));
-            let stored = base.impls().iter().filter(|(n, h)| !pending.contains_key(n) && self.term(h).is_some_and(|d| labels::shows_labelled(&d, &env)));
-            want.extend(stored.map(|(_, h)| h.clone()));
+        // The checker picks impls too, by type, which no name here says: the check goes on into
+        // those it picked for a definition that another one of `pending` calls, and what a type's
+        // own impl gives out counts where a value is answered or written as JSON.
+        if !due.is_empty() {
+            due.extend(pending.values().map(|p| &*p.d).filter(|d| d.impl_.is_some()));
+            want.extend(base.impls().iter().filter(|(n, _)| !pending.contains_key(n)).map(|(_, h)| h.clone()));
         }
         while let Some(d) = due.pop() {
             walk_expr(&d.body, &mut |e| match &e.k {
