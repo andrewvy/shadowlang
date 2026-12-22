@@ -61,6 +61,9 @@ pub struct NameChange {
     pub effects_removed: Vec<String>,
     /// The tests that reach it in the later version, by name (empty for tests, types and what is removed).
     pub tested_by: Vec<String>,
+    /// What someone who read this diff has seen (`Entry::seen`).
+    #[serde(skip)]
+    pub seen: String,
 }
 
 /// One change to a comparison: its id, and the names it wrote and renamed, in order.
@@ -148,6 +151,8 @@ pub struct Comparison {
     /// The name before, for a name that had another one.
     renamed: HashMap<String, String>,
     by: HashMap<String, Vec<String>>,
+    /// What this is the latest part of (`part_of`).
+    whole: Option<Box<Comparison>>,
 }
 
 impl Comparison {
@@ -195,7 +200,25 @@ impl Comparison {
             names.into_iter().filter(|n| !old_names.contains(n)).partition(|n| wrote.is_empty() || by.contains_key(*n) || !kept(n));
         written.sort_by_key(|n| order.get(*n).copied().unwrap_or(usize::MAX));
         let (written, follows) = (written.into_iter().cloned().collect(), follows.into_iter().cloned().collect());
-        Comparison { before, after, written, follows, renamed, by }
+        Comparison { before, after, written, follows, renamed, by, whole: None }
+    }
+
+    /// This is only the last part of `whole`: what changed since someone read it. Who reads the
+    /// part has then seen all of a definition, so its `seen` is what it is in the whole.
+    pub fn part_of(self, whole: Comparison) -> Comparison {
+        Comparison { whole: Some(Box::new(whole)), ..self }
+    }
+
+    /// Is this a name in either version?
+    pub fn knows(&self, name: &str) -> bool {
+        self.after.contains_key(name) || self.before.contains_key(name)
+    }
+
+    /// The digest of a definition's source on both sides, `new` being the later one.
+    async fn seen(&self, cb: &mut Codebase, name: &str, new: Option<&str>) -> String {
+        let old_name = self.renamed.get(name).map_or(name, String::as_str);
+        let old = if self.before.contains_key(old_name) { Some(source_of(cb, &self.before, old_name).await) } else { None };
+        seen_of(old.as_deref(), new)
     }
 
     /// Does this name differ between the two versions?
@@ -228,7 +251,12 @@ impl Comparison {
             let effs = |f: &Option<(String, Vec<String>)>| f.as_ref().map(|x| x.1.clone()).unwrap_or_default();
             let (ew, ei) = (effs(&was), effs(&is));
             let lines = line_diff(&old, &new);
-            let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && lines.iter().all(|l| l.op == " ");
+            let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && old == new;
+            let is_now = a.is_some().then_some(new.as_str());
+            let seen = match &self.whole {
+                Some(w) => w.seen(cb, &name, is_now).await,
+                None => seen_of(b.is_some().then_some(old.as_str()), is_now),
+            };
             let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
             let by = self.by.get(&name).cloned().unwrap_or_default();
             out.push(NameChange {
@@ -244,6 +272,7 @@ impl Comparison {
                 effects_added: ei.iter().filter(|e| !ew.contains(e)).cloned().collect(),
                 effects_removed: ew.iter().filter(|e| !ei.contains(e)).cloned().collect(),
                 tested_by,
+                seen,
                 name,
             });
         }
@@ -252,7 +281,8 @@ impl Comparison {
 
     /// Every name the changes wrote, in their order, with what to know about each. They carry
     /// their code as long as it fits in `room` rows; one too long for what is left goes without.
-    pub async fn outline(&self, cb: &mut Codebase, room: usize) -> Outline {
+    /// `width`: how many characters a row holds, when lines wrap where they are shown.
+    pub async fn outline(&self, cb: &mut Codebase, room: usize, width: Option<usize>) -> Outline {
         let some = &self.written[..self.written.len().min(MAX_OUTLINE)];
         let (same, changed): (Vec<NameChange>, Vec<NameChange>) = self.read(cb, some).await.into_iter().partition(|n| n.derived);
         let mut follows: Vec<String> = self.follows.iter().cloned().chain(same.into_iter().map(|n| n.name)).collect();
@@ -265,7 +295,7 @@ impl Comparison {
         let mut left = room;
         let mut names = vec![];
         for (n, e) in changed.iter().zip(&edits) {
-            let mut x = Entry::of(n);
+            let mut x = Entry::of(n, width);
             x.like = e.clone().filter(|e| count.get(e).is_some_and(|c| *c >= ALIKE));
             x.tested_by = vec![];
             if x.rows <= left {
@@ -281,7 +311,7 @@ impl Comparison {
     pub async fn entries(&self, cb: &mut Codebase, names: &[&str]) -> Vec<Entry> {
         let some: Vec<&str> = names.iter().copied().filter(|n| self.has(n)).collect();
         let read = self.read(cb, &some).await;
-        read.iter().map(|n| Entry { code: Some(self.code(n)), ..Entry::of(n) }).collect()
+        read.iter().map(|n| Entry { code: Some(self.code(n)), ..Entry::of(n, None) }).collect()
     }
 
     /// A name's lines as shown: numbered, marked, and folded where nothing changed.
@@ -319,8 +349,9 @@ pub struct Entry {
     pub kind: String,
     pub for_tests: bool,
     pub by: Vec<String>,
-    /// Lines added and removed, and how many rows its code takes: a line each, and one for each
-    /// stretch folded away. A page can leave room for code it doesn't have yet.
+    /// Lines added and removed, and how many rows its code takes: a line each (or as many as it
+    /// wraps to), and one for each stretch folded away. A page can leave room for code it doesn't
+    /// have yet.
     pub added: usize,
     pub removed: usize,
     pub rows: usize,
@@ -346,10 +377,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn of(n: &NameChange) -> Entry {
+    fn of(n: &NameChange, width: Option<usize>) -> Entry {
         let count = |op: &str| n.lines.iter().filter(|l| l.op == op).count();
-        let side = |op: &str| n.lines.iter().filter(|l| l.op == " " || l.op == op).map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        let seen = shadow_core::hash_of(&json!([n.before.as_ref().map(|_| side("-")), n.after.as_ref().map(|_| side("+"))]));
         let code_fn = n.kind == "fn" && !n.for_tests && n.after.is_some();
         Entry {
             name: n.name.clone(),
@@ -361,8 +390,8 @@ impl Entry {
             by: n.by.clone(),
             added: count("+"),
             removed: count("-"),
-            rows: rows(&n.lines),
-            seen: digest(&seen),
+            rows: rows(&n.lines, width),
+            seen: n.seen.clone(),
             like: None,
             new_type: !n.sig.is_empty(),
             effects_added: n.effects_added.clone(),
@@ -434,11 +463,12 @@ fn runs(lines: &[Line]) -> Vec<(bool, usize, usize)> {
 }
 
 /// Rows a definition's code takes: its shown lines, up to MAX_SHOWN, and one for each fold.
-fn rows(lines: &[Line]) -> usize {
+fn rows(lines: &[Line], width: Option<usize>) -> usize {
     let runs = runs(lines);
     let folds = runs.iter().filter(|r| r.0).count();
-    let shown: usize = runs.iter().filter(|r| !r.0).map(|r| r.2 - r.1).sum();
-    folds + if shown > MAX_SHOWN { MAX_SHOWN + 1 } else { shown }
+    let shown: Vec<&Line> = runs.iter().filter(|r| !r.0).flat_map(|r| &lines[r.1..r.2]).collect();
+    let high = |l: &&Line| width.map_or(1, |w| l.text.chars().count().div_ceil(w).max(1));
+    folds + shown.iter().take(MAX_SHOWN).map(high).sum::<usize>() + usize::from(shown.len() > MAX_SHOWN)
 }
 
 fn stretches(lines: &[Line], old: Vec<Vec<Piece>>, new: Vec<Vec<Piece>>) -> Vec<Stretch> {
@@ -496,6 +526,11 @@ fn bits(pieces: &[Piece], l: &Line) -> Vec<Bit> {
         at = end;
     }
     out
+}
+
+/// What someone has seen who read a definition's source before and after a change.
+fn seen_of(before: Option<&str>, after: Option<&str>) -> String {
+    digest(&shadow_core::hash_of(&json!([before, after])))
 }
 
 /// The first 16 characters of a hash's body: enough to tell two edits of one review apart.

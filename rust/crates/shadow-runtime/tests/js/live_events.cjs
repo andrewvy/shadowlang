@@ -36,7 +36,7 @@ const g = {
   clearTimeout: () => {},
   location: { href: "https://app.test/", origin: "https://app.test" },
   URL, JSON, String, Promise, Uint8Array,
-  window: {},
+  window: {}, addEventListener() {}, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
 const flush = async () => { while (timers.length) timers.shift()(); await new Promise(r => setImmediate(r)); };

@@ -622,7 +622,7 @@ fn spans(inl: &[Inline], st: &Style, r: Resolve, out: &mut Vec<Value>) {
                     spans(inl, &st, r, out);
                 }
             }
-            Inline::Break => out.push(span(" ", st)),
+            Inline::Break => out.push(span("\n", st)),
         }
     }
 }
@@ -702,11 +702,34 @@ fn flat_into(blocks: &[Block], depth: usize, quote: Option<&str>, r: Resolve, ou
 /// The doc as a flat list of blocks, each with flat spans of styled text, for a page that
 /// decodes JSON into plain records: `{k: "p"|"h"|"li"|"code"|"table"|"rule", spans,
 /// level, n, depth, quote, code, lang, result, head, rows}` and spans `{t, code, em,
-/// strong, strike, url, to, toKind}`. Nesting becomes `depth`; quotes become `quote`.
+/// strong, strike, url, to, toKind}`. Nesting becomes `depth`; quotes become `quote`; a line
+/// broken on purpose is a span of its own, `"\n"`.
 pub fn flat(blocks: &[Block], r: Resolve) -> Value {
     let mut out = vec![];
     flat_into(blocks, 0, None, r, &mut out);
     Value::Array(out)
+}
+
+/// What someone wrote about code (a merge request's description, a comment), as `flat` gives a
+/// doc: Markdown whose lines end where they were ended. A name in backticks or brackets links to
+/// what `kind_of` says it is ("def", "builtin"); one it doesn't know stays as written.
+pub fn message(md: &str, kind_of: &dyn Fn(&str) -> Option<&'static str>) -> Value {
+    let links: Vec<_> = crate::scan(md).into_iter().filter(|w| kind_of(&w.name).is_some()).collect();
+    let mut names: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
+    let mut blocks = crate::tree::parse_with(&crate::encode(md, &links), true);
+    crate::tree::each_inline(&mut blocks, &mut |i| {
+        if let Inline::Code { t } = i {
+            let name = t.strip_suffix("()").unwrap_or(t);
+            if kind_of(name).is_some() {
+                names.push(name.to_string());
+                *i = Inline::Ref { i: names.len() - 1, inl: vec![Inline::Code { t: t.clone() }] };
+            }
+        }
+    });
+    flat(&blocks, &|i| {
+        let name = names.get(i).cloned().unwrap_or_default();
+        Resolved { kind: kind_of(&name).unwrap_or("missing").into(), name, url: None }
+    })
 }
 
 #[cfg(test)]
@@ -739,6 +762,33 @@ mod tests {
         assert_eq!(f[1]["k"], "li");
         assert_eq!(f[1]["spans"][1], serde_json::json!({ "t": "the store", "to": "Db", "toKind": "def" }));
         assert_eq!(f[2]["code"], "List.take([1], 1) == [1]");
+    }
+
+    #[test]
+    fn a_message_keeps_its_lines_and_links_the_names_it_knows() {
+        let kind = |n: &str| match n {
+            "chat.join" => Some("def"),
+            "List.map" => Some("builtin"),
+            _ => None,
+        };
+        let m = message("Moves `chat.join()` and [List.map]\nout of `the way`, see [1].\n\n- one\n- `chat.gone`\n\n```\na\n  b\n```", &kind);
+        assert_eq!(
+            m[0]["spans"],
+            serde_json::json!([
+                { "t": "Moves " },
+                { "t": "chat.join()", "code": true, "to": "chat.join", "toKind": "def" },
+                { "t": " and " },
+                { "t": "List.map", "code": true, "to": "List.map", "toKind": "builtin" },
+                { "t": "\n" },
+                { "t": "out of " },
+                { "t": "the way", "code": true },
+                { "t": ", see [1]." },
+            ])
+        );
+        assert_eq!((&m[1]["k"], &m[2]["spans"][0]), (&serde_json::json!("li"), &serde_json::json!({ "t": "chat.gone", "code": true })));
+        assert_eq!(m[3]["code"], "a\n  b");
+        // A placeholder typed by hand names nothing.
+        assert_eq!(message("[x](shadow:7)", &kind)[0]["spans"][0]["toKind"], "missing");
     }
 
     #[test]

@@ -7,8 +7,8 @@
 //! | Endpoint | Answer |
 //! | --- | --- |
 //! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when none within reach did); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
-//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
-//! | `/v1/deploy/review?env=&id=` | `{request, open, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}` |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}`; `evidence` of an open one of any kind, `outcome` of a closed one, as in the list |
 //! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
 //!
 //! A token limited to some environments sees only theirs (the trust log is everyone's, as in
@@ -24,8 +24,9 @@ use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
 use shadow_deploy::Trust;
-use shadow_deploy::env::{Environments, PromoteOptions};
+use shadow_deploy::env::Environments;
 use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
+use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::util::iso;
 use shadow_runtime::schedule;
 use shadow_store::ObjectStore;
@@ -213,6 +214,42 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
         }));
     }
     Ok(json!({ "envs": out }))
+}
+
+/// How many versions of a branch are read back to find a merge.
+const MAX_SINCE: usize = 300;
+
+/// Where a merged request is served: each environment, what it serves, and whether that has the
+/// request (`has`). It does when it is what the merge made or something its branch became later,
+/// or, from another branch, when every name the merge wrote is as the merge left it.
+pub(crate) async fn served_in(cb: &mut Codebase, tok: &TokenRecord, r: &Request, m: &Merged) -> R<Vec<Value>> {
+    let mut later: HashSet<String> = HashSet::new();
+    let mut at = cb.get_branch(&r.target).await?.and_then(|(ptr, _)| ptr.head);
+    while let Some(h) = at.take_if(|_| later.len() < MAX_SINCE) {
+        let Ok(p) = cb.get_patch(&h).await else { break };
+        let reached = m.patch.as_deref() == Some(&h) || p.result == m.result;
+        later.insert(p.result);
+        at = p.parent.filter(|_| !reached);
+    }
+    later.insert(m.result.clone());
+    let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
+    let wrote: Vec<&String> = before.keys().chain(after.keys()).filter(|n| before.get(*n) != after.get(*n)).collect();
+    let mut out = vec![];
+    for k in cb.store.list("refs/env/").await.map_err(store_fail)?.into_iter().take(MAX_ENVS) {
+        let env = &k["refs/env/".len()..];
+        let Some(o) = cb.store.get(&k).await.map_err(store_fail)?.filter(|_| sees(tok, env)) else { continue };
+        let Ok(rec) = nested::from_str::<EnvRecord>(&o.body) else { continue };
+        let has = match &rec.ns {
+            None => false,
+            Some(ns) if later.contains(ns) => true,
+            Some(ns) => {
+                let ns = cb.get_ns(ns).await.unwrap_or_default();
+                !wrote.is_empty() && wrote.iter().all(|n| ns.get(*n) == after.get(*n))
+            }
+        };
+        out.push(json!({ "env": env, "ns": rec.ns, "has": has }));
+    }
+    Ok(out)
 }
 
 /// Every version a record names: what it serves, its rollback window and what rollbacks left.
@@ -448,6 +485,17 @@ fn summary(r: &PendingRequest) -> Map<String, Value> {
     m
 }
 
+/// How a closed request ended: "done" when its environment has had what it asked for since.
+fn outcome(cur: &EnvRecord, r: &PendingRequest) -> &'static str {
+    let served = |ns: &String| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns) || cur.rolled_back.contains(ns);
+    let done = match r.kind.as_str() {
+        // Its version was served already: only the configuration tells.
+        "configure" => serde_json::to_value(&cur.config).ok() == serde_json::to_value(&r.config).ok(),
+        _ => r.ns.as_ref().is_some_and(served),
+    };
+    if done { "done" } else { "closed" }
+}
+
 /// Pending objects read at most, when listing closed requests (they are never deleted).
 const MAX_CLOSED_SCAN: usize = 1000;
 
@@ -490,21 +538,21 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         let routes = route_changes(&cur.entries, &r.entries);
         let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
         let schedules = schedule_changes(&mut cb, &cur, &r).await;
-        let title = match (&r.kind[..], &r.ns) {
-            ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, 1).await.first().and_then(|i| i["intent"].as_str().map(str::to_string)),
-            _ => None,
+        let brings = match (&r.kind[..], &r.ns) {
+            ("promote", Some(ns)) => intents(&cb, r.from.as_deref(), ns, MAX_PATCHES).await,
+            _ => vec![],
         };
         let given = approvals(store, &r).await?;
         let mut m = summary(&r);
-        m.insert("title".into(), json!(title));
+        m.insert("title".into(), json!(brings.first().map(|i| &i["intent"])));
+        m.insert("changes".into(), json!(brings.len()));
         m.insert("defs".into(), defs);
         m.insert("routes".into(), routes);
         m.insert("schedules".into(), json!(schedules));
         m.insert("approvedBy".into(), json!(approved_by(&given)));
         m.insert("approvals".into(), json!(given));
         if closed {
-            let done = r.ns.as_ref().is_some_and(|ns| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns) || cur.rolled_back.contains(ns));
-            m.insert("outcome".into(), json!(if done { "done" } else { "closed" }));
+            m.insert("outcome".into(), json!(outcome(&cur, &r)));
         }
         out.push(Value::Object(m));
     }
@@ -537,17 +585,15 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     };
     // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
     // must not rerun every test. The approval page reruns them before anyone signs.
-    let (evidence, evidence_error) = match (&r.kind[..], &r.ns, open) {
-        ("promote", Some(ns), true) => {
-            let opts = PromoteOptions { fresh: false, one_way: true, responsible: None, drop_pending: vec!["*".into()] };
-            match envs.lock().await.evaluate(env, ns, &opts).await {
-                Ok((e, ..)) => (Some(e), None),
-                Err(e) => (None, Some(e.message())),
-            }
-        }
-        _ => (None, None),
+    let (evidence, evidence_error) = match cur.as_ref().filter(|_| open) {
+        Some(c) => match envs.lock().await.evidence_of(c, &r, false).await {
+            Ok(e) => (Some(e), None),
+            Err(e) => (None, Some(e.message())),
+        },
+        None => (None, None),
     };
     let matches = evidence.as_ref().map(|e| evidence_core_hash(e) == r.evidence);
+    let outcome = cur.as_ref().filter(|_| !open).map(|c| outcome(c, &r));
     let given = approvals(store, &r).await?;
     let mut req = serde_json::to_value(&r).map_err(|e| err("internal", e.to_string()))?;
     if let Value::Object(m) = &mut req {
@@ -556,6 +602,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     Ok(json!({
         "request": req,
         "open": open,
+        "outcome": outcome,
         "matches": matches,
         "evidence": evidence,
         "evidenceError": evidence_error,

@@ -11,6 +11,7 @@ shadow-core.workspace = true
 shadow-store.workspace = true
 shadow-lang.workspace = true
 shadow-codebase.workspace = true
+shadow-docs.workspace = true
 shadow-runtime.workspace = true
 shadow-webauthn.workspace = true
 async-trait.workspace = true

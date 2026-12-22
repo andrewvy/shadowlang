@@ -55,7 +55,7 @@ const g = {
   },
   setTimeout: f => { timers.push(f); return timers.length; }, clearTimeout() {},
   location: { href: "https://app.test/", origin: "https://app.test", hash: "", assign() {}, reload() { reloads++; } },
-  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {},
+  URL, URLSearchParams, JSON, String, Promise, Uint8Array, btoa, atob, window: {}, addEventListener() {}, requestAnimationFrame() {},
 };
 new Function(...Object.keys(g), src)(...Object.values(g));
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };

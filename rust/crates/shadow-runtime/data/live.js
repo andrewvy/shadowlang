@@ -1,7 +1,7 @@
 (()=>{"use strict";
 const streams=new Map();
 // Whether the server answered.
-async function refresh(el){if(!el.isConnected)return true;el.setAttribute("aria-busy","true");try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text();return true}catch(e){return false}finally{el.removeAttribute("aria-busy")}}
+async function refresh(el){if(!el.isConnected)return true;el.setAttribute("aria-busy","true");try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text();return true}catch(e){return false}finally{el.removeAttribute("aria-busy");spySoon()}}
 function follow(el){if(el.__live)return;el.__live=1;const url=el.getAttribute("live-events"),topics=(el.getAttribute("live-topic")||"message").split(/\s+/).filter(Boolean);
 let s=streams.get(url);if(!s){s={es:new EventSource(url),els:new Set(),topics:new Set(),t:0};streams.set(url,s);const go=()=>{clearTimeout(s.t);s.t=setTimeout(()=>s.els.forEach(refresh),100)};s.go=go;
 // Unnamed events (Response.events) arrive as "message", their topic in the id ("topic@seq").
@@ -10,7 +10,17 @@ s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t)
 // `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
 let eye;
 function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){const t=e.target;eye.unobserve(t);refresh(t).then(ok=>{if(!ok)setTimeout(()=>{if(t.isConnected)eye.observe(t)},3000)})}},{rootMargin:"1000px 0px"});eye.observe(el)}
-function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch)}
+// `live-spy`: a list of links to parts of this page. The one being read is marked aria-current, and stays in view where the list scrolls by itself.
+let spying=0;
+function spy(){spying=0;const list=document.querySelector("[live-spy]");if(!list)return;let on=null,last=null;
+for(const a of list.querySelectorAll('a[href^="#"]')){const t=document.getElementById(decodeURIComponent(a.hash.slice(1)));if(!t||t===last)continue;last=t;if(t.getBoundingClientRect().top<innerHeight/4)on=a}
+const was=list.querySelector("[aria-current]");if(was===on)return;was?.removeAttribute("aria-current");if(!on)return;on.setAttribute("aria-current","location");
+let box=on.parentElement;while(box&&box!==document.body&&!(box.scrollHeight>box.clientHeight&&/auto|scroll/.test(getComputedStyle(box).overflowY)))box=box.parentElement;
+if(!box||box===document.body)return;const a=on.getBoundingClientRect(),b=box.getBoundingClientRect();
+if(a.top<b.top+40)box.scrollTop-=b.top+40-a.top;else if(a.bottom>b.bottom-40)box.scrollTop+=a.bottom-b.bottom+40}
+function spySoon(){spying=spying||requestAnimationFrame(spy)}
+addEventListener("scroll",spySoon,{passive:true});
+function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch);spySoon()}
 function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.hidden=!msg;el.textContent=msg}
 const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));

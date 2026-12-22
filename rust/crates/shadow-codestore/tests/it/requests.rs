@@ -4,6 +4,8 @@
 use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
+use shadow_deploy::Keyring;
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::requests::Request;
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
@@ -146,6 +148,55 @@ async fn a_review_reads_an_outline_then_the_rest_a_few_names_at_a_time() {
         assert!((400..500).contains(&s) && e["error"]["message"].is_string(), "{p}: {s} {e}");
     }
     assert_eq!(call(&w, "no-such-token", "GET", "/v1/compare", None).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_request_links_the_names_people_write_and_says_where_it_is_served() {
+    let w = world().await;
+    let writer = w.writer.clone();
+    let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
+    let mut envs = Environments::new(Codebase::new(w.cb.store.clone()), Keyring::new(tmp(), w.cb.store.clone()).unwrap(), EnvOptions::default());
+    let main = async |w: &World| w.cb.ns_hash_of("main").await.unwrap();
+    for env in ["dev", "live"] {
+        envs.create(env, None, None, None, "agent:a").await.unwrap();
+        envs.promote(env, &main(&w).await, "agent:a", PromoteOptions::default()).await.unwrap();
+    }
+    let body = json!({ "source": "ten", "title": "Make f ten", "description": "`f` is what [c] adds to,\nnot `g`." });
+    call(&w, &writer, "POST", "/v1/requests", Some(body)).await;
+    call(&w, &writer, "POST", "/v1/requests/1/comment", Some(json!({ "text": "See `Int.toText`." }))).await;
+    let (_, v) = call(&w, &reader, "GET", "/v1/requests/1?outline=0", None).await;
+    let spans = v["about"][0]["spans"].as_array().unwrap_or_else(|| panic!("{v}"));
+    let to = |s: &Value| (s["t"].as_str().unwrap().to_string(), s["to"].as_str().unwrap_or_default().to_string());
+    assert_eq!(
+        spans.iter().map(to).collect::<Vec<_>>(),
+        [("f", "f"), (" is what ", ""), ("c", "c"), (" adds to,", ""), ("\n", ""), ("not ", ""), ("g", ""), (".", "")]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+    );
+    assert_eq!(v["comments"][0]["doc"][0]["spans"][1]["toKind"], "builtin", "{v}");
+    assert!(v.get("envs").is_none(), "nothing serves what isn't merged: {v}");
+
+    call(&w, &writer, "POST", "/v1/requests/1/merge", None).await;
+    let served = async || {
+        let (s, v) = call(&w, &reader, "GET", "/v1/requests/1?outline=0", None).await;
+        assert_eq!(s, 200, "{v}");
+        v["envs"].as_array().unwrap().iter().map(|e| (e["env"].as_str().unwrap().to_string(), e["has"] == true)).collect::<Vec<_>>()
+    };
+    let says = |dev, live| vec![("dev".to_string(), dev), ("live".to_string(), live)];
+    assert_eq!(served().await, says(false, false));
+    let merged = main(&w).await;
+    envs.promote("dev", &merged, "agent:a", PromoteOptions::default()).await.unwrap();
+    assert_eq!(served().await, says(true, false));
+    // Later code of its branch has it too; a rollback takes it away again.
+    let more = EditRequest { source: Some("fn f(): Int { 11 }".into()), author: "agent:a".into(), intent: "Eleven".into(), ..Default::default() };
+    envs.cb.edit("main", &more).await.unwrap();
+    envs.promote("live", &main(&w).await, "agent:a", PromoteOptions::default()).await.unwrap();
+    assert_eq!(served().await, says(true, true));
+    envs.rollback("dev", None, "agent:a", None).await.unwrap();
+    assert_eq!(served().await, says(false, true));
+    // A token for some environments hears of those only.
+    let dev_only = add_token(&w.dir, "agent:dev", &["read".into()], Some(vec!["dev".into()])).unwrap();
+    let (_, v) = call(&w, &dev_only, "GET", "/v1/requests/1?outline=0", None).await;
+    assert_eq!(v["envs"].as_array().unwrap().len(), 1, "{v}");
 }
 
 #[tokio::test]

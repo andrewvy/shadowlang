@@ -2171,6 +2171,36 @@ impl Environments {
         Ok(out)
     }
 
+    /// What carrying out `req` would do to its environment, worked out from the store alone.
+    /// `fresh` runs every test again, as someone who approves it needs; otherwise results kept
+    /// from earlier runs count.
+    pub async fn evidence_of(&mut self, cur: &EnvRecord, req: &PendingRequest, fresh: bool) -> Result<Evidence> {
+        Ok(match req.kind.as_str() {
+            "promote" => {
+                let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
+                if !same_json(&req.config, &cur.config) {
+                    return Err(err("auth", format!("request {} carries a different config than {} has", req.id, cur.env)));
+                }
+                self.evaluate(&cur.env, &ns, &PromoteOptions { fresh, one_way: true, responsible: None, drop_pending: vec!["*".into()] }).await?.0
+            }
+            "rollback" => self.rollback_evidence(cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,
+            "rehash" => {
+                // Re-derive the move from the content alone: same code, new hashes, or refuse.
+                let mut rh = Rehash::new(self.store(), shadow_core::hash::write_version(), true);
+                rh.use_stored_map = false;
+                let (ns, entries, _, _) = rehash_parts(&mut rh, cur).await?;
+                if req.ns.as_deref() != Some(ns.as_str()) || req.entries != entries {
+                    return Err(err(
+                        "auth",
+                        format!("request {} is not {}'s code under new hashes: re-deriving it gives {}; refusing to show it", req.id, cur.env, short_hash(&ns)),
+                    ));
+                }
+                rehash_evidence(cur, ns, entries)
+            }
+            _ => config_evidence(cur, &req.config),
+        })
+    }
+
     /// Rebuild a request's evidence on this machine, from the store, with fresh test runs,
     /// and check it matches what the request claims. This is what an approver is shown.
     pub async fn review(&mut self, env: &str, id: &str) -> Result<Review> {
@@ -2182,30 +2212,7 @@ impl Environments {
         if !record_hash_is(&req.prev, &cur) {
             return Err(err("stale", format!("{env} has changed since request {id} was made; ask for a new one")));
         }
-        let evidence = match req.kind.as_str() {
-            "promote" => {
-                let Some(ns) = req.ns.clone() else { return Err(err("usage", "a promote request names no namespace")) };
-                if !same_json(&req.config, &cur.config) {
-                    return Err(err("auth", format!("request {id} carries a different config than {env} has")));
-                }
-                self.evaluate(env, &ns, &PromoteOptions { fresh: true, one_way: true, responsible: None, drop_pending: vec!["*".into()] }).await?.0
-            }
-            "rollback" => self.rollback_evidence(&cur, req.ns.as_deref().unwrap_or_default(), &req.entries).await?,
-            "rehash" => {
-                // Re-derive the move from the content alone: same code, new hashes, or refuse.
-                let mut rh = Rehash::new(self.store(), shadow_core::hash::write_version(), true);
-                rh.use_stored_map = false;
-                let (ns, entries, _, _) = rehash_parts(&mut rh, &cur).await?;
-                if req.ns.as_deref() != Some(ns.as_str()) || req.entries != entries {
-                    return Err(err(
-                        "auth",
-                        format!("request {id} is not {env}'s code under new hashes: re-deriving it gives {}; refusing to show it", short_hash(&ns)),
-                    ));
-                }
-                rehash_evidence(&cur, ns, entries)
-            }
-            _ => config_evidence(&cur, &req.config),
-        };
+        let evidence = self.evidence_of(&cur, &req, true).await?;
         let core = evidence_core_hash(&evidence);
         let intents = match (&req.kind[..], &req.ns) {
             ("promote", Some(ns)) => self.intents_between(req.from.as_deref(), ns).await?,

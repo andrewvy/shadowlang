@@ -21,7 +21,7 @@ const g = {
   btoa: s => Buffer.from(s, "binary").toString("base64"),
   atob: s => Buffer.from(s, "base64").toString("binary"),
   URL, Uint8Array, JSON, String, Promise,
-  window: { PublicKeyCredential: function () {} },
+  window: { PublicKeyCredential: function () {} }, addEventListener() {}, requestAnimationFrame() {},
 };
 class HTMLFormElement {
   constructor(attrs, fields) { this.attrs = attrs; this.fields = fields; this.action = "https://hub.test" + attrs.action; }

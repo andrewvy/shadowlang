@@ -3,10 +3,12 @@
 //! on each side.
 //!
 //! Lines are matched by a longest common subsequence, after the lines both sides start and end
-//! with are set aside. In a run of changed lines the removed lines come first, then the added
-//! ones. Each removed line is paired with at most one added line of its run, in order, when the
-//! two are alike enough (`ALIKE`); a pair gets `parts` on both lines. Lines without a partner
-//! have none: the whole line is new or gone.
+//! with are set aside. A line that only moved in or out counts as kept, and shows as it is now:
+//! source is printed one way, so its indentation says how deep it is and nothing else. In a run
+//! of changed lines the removed lines come first, then the added ones. Each removed line is
+//! paired with at most one added line of its run, in order, when the two are alike enough
+//! (`ALIKE`); a pair gets `parts` on both lines. Lines without a partner have none: the whole
+//! line is new or gone.
 
 use serde::Serialize;
 
@@ -45,6 +47,13 @@ fn line(op: &str, text: &str) -> Line {
 /// Lines of two texts, marked kept, removed or added, with the words that changed on lines
 /// that rewrite one another.
 pub fn line_diff(a: &str, b: &str) -> Vec<Line> {
+    let d = compare(a, b, true);
+    // Texts that differ only in how far lines are set in: that is the change, so show it.
+    if a != b && d.iter().all(|l| l.op == " ") { compare(a, b, false) } else { d }
+}
+
+/// `moved`: a line at another depth is the same line.
+fn compare(a: &str, b: &str, moved: bool) -> Vec<Line> {
     let x: Vec<&str> = a.lines().collect();
     let y: Vec<&str> = b.lines().collect();
     let pre = x.iter().zip(&y).take_while(|(p, q)| p == q).count();
@@ -54,25 +63,47 @@ pub fn line_diff(a: &str, b: &str) -> Vec<Line> {
     let middle = if xm.len() > MAX_DIFF_LINES || ym.len() > MAX_DIFF_LINES {
         xm.iter().map(|l| line("-", l)).chain(ym.iter().map(|l| line("+", l))).collect()
     } else {
-        lcs_lines(xm, ym)
+        common_lines(xm, ym, moved)
     };
     out.extend(runs(middle));
     out.extend(x[x.len() - suf..].iter().map(|l| line(" ", l)));
     out
 }
 
-fn lcs_lines(x: &[&str], y: &[&str]) -> Vec<Line> {
+/// What keeping two lines as one is worth: the most when nothing changed, nearly that when the
+/// line only moved in or out, and little when such a line holds no word (`}` is alike everywhere).
+const SAME: u32 = 10;
+const MOVED: u32 = 9;
+const MOVED_BRACKET: u32 = 1;
+
+/// The lines both sides have in the same order, worth the most together, and the ones between.
+fn common_lines(x: &[&str], y: &[&str], moved: bool) -> Vec<Line> {
     let (n, m) = (x.len(), y.len());
+    let bare = |ls: &[&str]| ls.iter().map(|l| l.trim_start().to_string()).collect::<Vec<String>>();
+    let (xb, yb) = (bare(x), bare(y));
+    let word: Vec<bool> = xb.iter().map(|l| l.contains(|c: char| c.is_alphanumeric())).collect();
+    let worth = |i: usize, j: usize| {
+        if x[i] == y[j] {
+            SAME
+        } else if moved && xb[i] == yb[j] {
+            if word[i] { MOVED } else { MOVED_BRACKET }
+        } else {
+            0
+        }
+    };
     let mut t = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
         for j in (0..m).rev() {
-            t[i][j] = if x[i] == y[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) };
+            let w = worth(i, j);
+            let apart = t[i + 1][j].max(t[i][j + 1]);
+            t[i][j] = if w > 0 { apart.max(t[i + 1][j + 1] + w) } else { apart };
         }
     }
     let (mut i, mut j, mut out) = (0, 0, vec![]);
     while i < n && j < m {
-        if x[i] == y[j] {
-            out.push(line(" ", x[i]));
+        let w = worth(i, j);
+        if w > 0 && t[i][j] == t[i + 1][j + 1] + w {
+            out.push(line(" ", y[j]));
             i += 1;
             j += 1;
         } else if t[i + 1][j] >= t[i][j + 1] {
@@ -244,6 +275,10 @@ fn word_parts(a: &str, b: &str) -> (Vec<Part>, Vec<Part>) {
 /// count as changed, so a change reads as one stretch rather than a scatter.
 fn pieces(ws: &[&str], kept: &[bool]) -> Vec<Part> {
     let mut changed: Vec<bool> = kept.iter().map(|k| !k).collect();
+    // How far a line is set in isn't what changed about it.
+    if ws.first().is_some_and(|w| w.trim().is_empty()) {
+        changed[0] = false;
+    }
     let mut i = 0;
     while i < ws.len() {
         if changed[i] {
@@ -348,6 +383,23 @@ mod tests {
         assert_eq!(shown(&line_diff("", "fn f() {\n}")), ["+fn f() {", "+}"]);
         assert_eq!(shown(&line_diff("fn f() {\n}", "")), ["-fn f() {", "-}"]);
         assert!(line_diff("same\n", "same\n").iter().all(|l| l.op == " "));
+    }
+
+    #[test]
+    fn a_line_that_only_moved_in_or_out_is_kept() {
+        let before = "fn f(): Int {\n  let a = one();\n  g(a)\n}";
+        let after = "fn f(): Int {\n  if on() {\n    let a = one();\n    g(a)\n  } else {\n    0\n  }\n}";
+        let d = line_diff(before, after);
+        assert_eq!(shown(&d), [" fn f(): Int {", "+  if on() {", "     let a = one();", "     g(a)", "+  } else {", "+    0", "+  }", " }"]);
+        // And back: kept lines show as they are now.
+        let d = line_diff(after, before);
+        assert_eq!(shown(&d), [" fn f(): Int {", "-  if on() {", "   let a = one();", "   g(a)", "-  } else {", "-    0", "-  }", " }"]);
+        // A line rewritten at another depth: only its words are marked.
+        let d = line_diff("a {\n  let total = sum(prices);\n}", "a {\n  if b {\n      let total = sum(costs);\n  }\n}");
+        assert_eq!(shown(&d)[1..4], ["-  let total = sum([prices]);", "+  if b {", "+      let total = sum([costs]);"]);
+        // Nothing but depth changed: that shows.
+        let d = line_diff("a\n  b", "a\n    b");
+        assert_eq!(d.iter().map(|l| l.op.as_str()).collect::<String>(), " -+");
     }
 
     #[test]
