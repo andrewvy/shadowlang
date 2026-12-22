@@ -2270,7 +2270,7 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
         Ok(v) => v,
         // No definition (`Upload`, `FormBody`, `origin`), but the guide may say what it is.
         Err(e) => {
-            let Some((text, v)) = shadow_tools::guide::names(name).then(|| shadow_tools::guide::answer(name)).flatten() else { return Err(e) };
+            let Some((text, v)) = shadow_tools::guide::instead(name) else { return Err(e) };
             out(json, &format!("From the guide (shadow guide {name}):\n\n{text}"), json!({ "guide": v }));
             return Ok(0);
         }

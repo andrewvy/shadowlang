@@ -136,9 +136,10 @@ fn mentions(text: &str, name: &str) -> usize {
     text.match_indices(name).filter(|(i, _)| !inside(text[..*i].chars().next_back()) && !inside(text[i + name.len()..].chars().next())).count()
 }
 
-/// Does the guide say this very name (`Upload`, `Int.parse`)?
-pub fn names(name: &str) -> bool {
-    name.len() > 1 && mentions(GUIDE, name) > 0
+/// The guide's answer for a name that has no docs or definition: a word it says (`Upload`,
+/// `migrations`), or a question. None for a misspelt name.
+pub fn instead(name: &str) -> Option<(String, Value)> {
+    (name.trim().contains(' ') || mentions(GUIDE, name.trim()) > 0).then(|| answer(name)).flatten()
 }
 
 /// The guide's answer to `query` as Markdown, and as JSON; None when it says nothing about it.
@@ -209,8 +210,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_said_whole() {
-        assert!(names("Upload"));
-        assert!(!names("Uplo"));
+    fn a_name_without_docs_is_said_whole() {
+        assert!(instead("Upload").is_some());
+        assert!(instead("Uplo").is_none());
+        assert!(instead("Lisst.take").is_none());
+        assert!(instead("take an upload").is_some());
     }
 }
