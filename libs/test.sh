@@ -13,7 +13,7 @@ ROOT=$(mktemp -d)
 export SHADOW_REGISTRY=$ROOT/registry
 mkdir -p $SHADOW_REGISTRY
 # name deps... ; order matters
-LIBS=("css:" "ui:css" "highlight:css" "markdown:css" "assets:" "format:" "parts:" "tzdata:" "email:" "resend:email" "postmark:email")
+LIBS=("db:" "css:" "ui:css" "highlight:css" "markdown:css" "assets:" "passkeys:" "format:" "parts:" "tzdata:" "email:" "resend:email" "postmark:email")
 fail=0
 for entry in "${LIBS[@]}"; do
   name=${entry%%:*}; deps=${entry#*:}
@@ -37,6 +37,7 @@ if [ -d $HERE/example ]; then
   W=$ROOT/example; mkdir -p $W; cd $W; $S init >/dev/null 2>&1
   # css comes with ui: ui's API uses css types, so adding ui pins css too.
   for d in ui highlight markdown format parts; do [ -d $HERE/$d ] && $S lib add shadowlang/$d | grep "^also" | sed "s/^/  /"; done
+  $S lib add shadowlang/db --allow Db >/dev/null
   # email comes with resend, which may reach one host and no other.
   $S lib add shadowlang/resend --allow 'Net<https://api.resend.com>' | grep "^also" | sed "s/^/  /"
   files=($HERE/example/*.shd)

@@ -1,0 +1,28 @@
+// Queries over an app's own tables with shadowlang/db.
+
+type demo.Task = { title: Text, done: Bool, due: Option<Int> }
+
+table demo.tasks: Table<Text, demo.Task>
+
+fn demo.seed(): Unit / {Db} {
+  Table.put(demo.tasks, "a", demo.Task { title: "Milk", done: false, due: Some(3) });
+  Table.put(demo.tasks, "b", demo.Task { title: "bread", done: true, due: None });
+  Table.put(demo.tasks, "c", demo.Task { title: "Rent", done: false, due: Some(1) });
+  Table.put(demo.tasks, "d", demo.Task { title: "Post", done: false, due: None })
+}
+
+test demo.keepsSortsAndCuts {
+  demo.seed();
+  let titles = fn(q: db.Query<Text, demo.Task>) => List.map(db.all(q), fn(t) => t.title);
+  let open = db.from(demo.tasks) |> db.where(db.eq(.done, false));
+  titles(open |> db.orderBy(db.desc(.due))) == ["Milk", "Rent", "Post"] && titles(open |> db.orderBy(db.asc(.title)) |> db.limit(1)) == ["Milk"] && db.count(open) == 3
+    && titles(db.from(demo.tasks) |> db.where(db.or(db.contains(.title, "read"), db.gt(.due, Some(2))))) == ["Milk", "bread"]
+}
+
+test demo.pagesMeetAtTheirCursors {
+  demo.seed();
+  let q = db.from(demo.tasks) |> db.orderBy(db.asc(.due));
+  let one = db.page(q, 3, None);
+  let two = db.page(q, 3, Option.andThen(Option.map(one.next, fn(c) => db.cursorText(c)), fn(t) => db.cursorFrom(t)));
+  List.map(one.rows, fn(t) => t.title) == ["bread", "Post", "Rent"] && List.map(two.rows, fn(t) => t.title) == ["Milk"] && std.Option.isNone(two.next) && std.Option.isNone(db.cursorFrom("nonsense"))
+}

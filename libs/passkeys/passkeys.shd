@@ -12,10 +12,11 @@
 
 // ---------- policy ----------
 
-// Whether the authenticator must check a PIN or biometric (user verification, UV).
-// Required refuses an answer without it; Preferred and Discouraged accept one and report it.
+/// Whether the authenticator must check a PIN or biometric (user verification, UV).
+/// Required refuses an answer without it; Preferred and Discouraged accept one and report it.
 pub type Verification = Required | Preferred | Discouraged
 
+/// What a site asks of passkeys. Start from [passkeys.policy].
 pub type Policy = {
   rpId: Text,                   // the relying party: the site's host name
   rpName: Text,                 // shown by some authenticators when a passkey is made
@@ -25,19 +26,19 @@ pub type Policy = {
   attestation: Text,            // "none", "indirect" or "direct": passed to the browser, never judged here
 }
 
-// COSE algorithms for new passkeys, post-quantum first: ML-DSA-65, ML-DSA-44, then ES256 (every
-// authenticator), EdDSA and RS256. A browser takes the first its authenticator can make.
+/// COSE algorithms for new passkeys, post-quantum first: ML-DSA-65, ML-DSA-44, then ES256 (every
+/// authenticator), EdDSA and RS256. A browser takes the first its authenticator can make.
 pub fn defaultAlgorithms(): List<Int> { [0 - 49, 0 - 48, 0 - 7, 0 - 8, 0 - 257] }
 
-// A policy for a site: user verification preferred, no attestation, the default algorithms.
+/// A policy for a site: user verification preferred, no attestation, the default algorithms.
 pub fn policy(rpId: Text, origins: List<Text>): Policy {
   Policy { rpId: rpId, rpName: rpId, origins: origins, userVerification: Preferred, algorithms: defaultAlgorithms(), attestation: "none" }
 }
 
 // ---------- what is kept and answered ----------
 
-// What to keep about a passkey. The COSE key is kept exactly as the authenticator sent it, so a
-// new algorithm needs no new storage format.
+/// What to keep about a passkey. The COSE key is kept exactly as the authenticator sent it, so a
+/// new algorithm needs no new storage format.
 pub type Credential = {
   id: Text,                     // base64url
   alg: Int,                     // COSE
@@ -47,8 +48,8 @@ pub type Credential = {
   aaguid: Bytes,
 }
 
-// What a registration answers: the credential to keep, and what a caller needs to judge
-// attestation itself. This library never judges attestation.
+/// What a registration answers: the credential to keep, and what a caller needs to judge
+/// attestation itself. This library never judges attestation.
 pub type Registration = {
   credential: Credential,
   userVerified: Bool,
@@ -58,14 +59,19 @@ pub type Registration = {
   clientDataHash: Bytes,
 }
 
+/// Who a passkey is for. `id` is random bytes that say nothing about the person, kept for good; the
+/// names are what the browser shows.
 pub type User = { id: Bytes, name: Text, displayName: Text }
 
+/// What a sign-in answers. Keep `signCount` with the credential.
 pub type SignIn = { signCount: Int, userVerified: Bool, backedUp: Bool }
 
+/// Why an answer was refused. [passkeys.describe] puts it in words for a log.
 pub type Problem = WrongType(Text) | WrongChallenge | WrongOrigin(Text) | CrossOrigin
   | WrongRelyingParty | NoUserPresence | NoUserVerification | UnsupportedAlgorithm(Int)
   | WrongCredential | BadSignature | CountWentBack(Int, Int) | Malformed(Text)
 
+/// A refusal in words, for a log. Tell the person less: that signing in didn't work.
 pub fn describe(why: Problem): Text {
   match why {
     WrongType(t) => "the browser answered a " ++ t ++ " request, not this one",
@@ -105,8 +111,8 @@ fn internal.uv(v: Verification): Text {
   }
 }
 
-// The options a live-passkey form's /begin answers with to make a passkey. `exclude` are the
-// person's passkeys already, so the authenticator doesn't make a second one beside them.
+/// The options a live-passkey form's /begin answers with to make a passkey. `exclude` are the
+/// person's passkeys already, so the authenticator doesn't make a second one beside them.
 pub fn creationOptions(p: Policy, user: User, challenge: Bytes, exclude: List<Credential>): Json {
   Json.from(internal.Create { publicKey: internal.CreateKey {
     rp: internal.Rp { id: p.rpId, name: p.rpName },
@@ -120,7 +126,7 @@ pub fn creationOptions(p: Policy, user: User, challenge: Bytes, exclude: List<Cr
   } })
 }
 
-// The options to sign in. `allow` empty lets the person pick any passkey for this site.
+/// The options to sign in. `allow` empty lets the person pick any passkey for this site.
 pub fn requestOptions(p: Policy, challenge: Bytes, allow: List<Credential>): Json {
   Json.from(internal.Get { publicKey: internal.GetKey {
     rpId: p.rpId, challenge: std.Bytes.base64url(challenge), allowCredentials: List.map(allow, fn(c: Credential) => c.id),
@@ -130,8 +136,8 @@ pub fn requestOptions(p: Policy, challenge: Bytes, allow: List<Credential>): Jso
 
 // ---------- reading what the browser answered ----------
 
-// The challenge (base64url) that an answer's client data says it signed, to find the stored
-// challenge with before verifying. None for anything that isn't an answer.
+/// The challenge (base64url) that an answer's client data says it signed, to find the stored
+/// challenge with before verifying. None for anything that isn't an answer.
 pub fn clientChallenge(response: Json): Option<Text> {
   Option.andThen(internal.clientData(response), fn(cd: Json) => Option.andThen(Json.get(cd, "challenge"), Json.text))
 }
@@ -226,8 +232,8 @@ fn internal.key(coseKey: Bytes): Result<std.Crypto.PublicKey, Problem> {
 
 // ---------- registration (WebAuthn L3 7.1) ----------
 
-// Check what navigator.credentials.create() answered ({credentialId, attestationObject,
-// clientDataJSON}, each base64url) for this policy and challenge.
+/// Check what navigator.credentials.create() answered ({credentialId, attestationObject,
+/// clientDataJSON}, each base64url) for this policy and challenge.
 pub fn verifyRegistration(p: Policy, response: Json, challenge: Bytes): Result<Registration, Problem> {
   let id = Option.withDefault(Option.andThen(Json.get(response, "credentialId"), Json.text), "");
   let raw = internal.need(response, "clientDataJSON")?;
@@ -261,9 +267,9 @@ pub fn verifyRegistration(p: Policy, response: Json, challenge: Bytes): Result<R
 
 // ---------- sign-in (WebAuthn L3 7.2) ----------
 
-// Check what navigator.credentials.get() answered ({credentialId, authenticatorData,
-// clientDataJSON, signature}, each base64url) against a kept credential. Answers the new sign
-// count to keep.
+/// Check what navigator.credentials.get() answered ({credentialId, authenticatorData,
+/// clientDataJSON, signature}, each base64url) against a kept credential. Answers the new sign
+/// count to keep.
 pub fn verifyAssertion(p: Policy, response: Json, c: Credential, challenge: Bytes): Result<SignIn, Problem> {
   let id = Option.withDefault(Option.andThen(Json.get(response, "credentialId"), Json.text), "");
   let raw = internal.need(response, "clientDataJSON")?;

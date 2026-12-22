@@ -1,6 +1,6 @@
 //! Transactions that run at the same time: each goes in as if it had run alone, or runs again.
 
-use crate::sqlite::{Fx, databases, edit, ns, setup_on};
+use crate::sqlite::{Fx, databases, edit, ns, setup_with_db};
 use indexmap::IndexMap;
 use shadow_runtime::atomic::Transaction;
 use shadow_runtime::co;
@@ -79,11 +79,6 @@ fn parts(): List<Int> / {Db, Fail<Text>} {
 }
 "#;
 
-fn app() -> String {
-    let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../libs/db/db.shd")).unwrap();
-    format!("{lib}\n{APP}\n")
-}
-
 pub fn call(fx: &Fx, handler: Arc<dyn EffectHandler>, h: &str, args: Vec<Value>) -> Result<Value, Error> {
     Runtime::new(fx.defs.clone(), RuntimeOptions { handler, granted: None, fuel: None }).call(h, args)
 }
@@ -108,7 +103,7 @@ pub fn at_once<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
 #[test]
 fn a_seat_is_sold_once() {
     for (url, dir) in databases() {
-        let fx = setup_on(url, dir, &app(), false);
+        let fx = setup_with_db(url, dir, APP);
         let ns = ns(&fx.defs);
         for show in ["mon", "tue", "wed"] {
             let won = at_once(12, |i| show_value(&call(&fx, fx.tables.clone(), &ns["book"], vec![Value::text(show), Value::Int(i as i64)]).unwrap()));
@@ -121,7 +116,7 @@ fn a_seat_is_sold_once() {
 #[test]
 fn no_addition_is_lost() {
     for (url, dir) in databases() {
-        let fx = setup_on(url, dir, &app(), false);
+        let fx = setup_with_db(url, dir, APP);
         let ns = ns(&fx.defs);
         // Some add inside a transaction and some with one operation, all to the same row, while
         // others keep writing one of their own.
@@ -137,7 +132,7 @@ fn no_addition_is_lost() {
 #[test]
 fn a_part_that_fails_takes_back_only_its_own() {
     for (url, dir) in databases() {
-        let fx = setup_on(url, dir, &app(), false);
+        let fx = setup_with_db(url, dir, APP);
         let ns = ns(&fx.defs);
         let got = call(&fx, fx.tables.clone(), &ns["parts"], vec![]).unwrap();
         assert_eq!(show_value(&got), "[2, 1, 0, 0, 4, 2]", "{}", fx.engine());
@@ -149,7 +144,7 @@ fn a_part_that_fails_takes_back_only_its_own() {
 #[test]
 fn a_transaction_let_go_of_is_taken_back() {
     for (url, dir) in databases() {
-        let fx = setup_on(url, dir, &app(), false);
+        let fx = setup_with_db(url, dir, APP);
         let ns = ns(&fx.defs);
         // As a server runs it: a connection is closed right away only in a coroutine.
         let run = co::run(move || {
@@ -229,7 +224,7 @@ impl Sale {
 #[test]
 fn a_write_on_its_own_counts_too() {
     let Some((url, dir)) = databases().into_iter().find(|(url, _)| url.starts_with("postgres")) else { return };
-    let fx = Arc::new(setup_on(url, dir, &app(), false));
+    let fx = Arc::new(setup_with_db(url, dir, APP));
     let ns = ns(&fx.defs);
     fx.call(&ns["setPrice"], vec![Value::text("tea"), Value::Int(3)]);
     assert_eq!(Sale::start(&fx, &ns["sell"], "s0").end(), "3");
@@ -245,7 +240,7 @@ fn a_write_on_its_own_counts_too() {
 #[test]
 fn a_migration_and_a_transaction_take_turns() {
     for (url, dir) in databases() {
-        let fx = Arc::new(setup_on(url, dir, &app(), false));
+        let fx = Arc::new(setup_with_db(url, dir, APP));
         let old = ns(&fx.defs);
         fx.call(&old["setPrice"], vec![Value::text("tea"), Value::Int(3)]);
         fx.call(&old["saleCents"], vec![]);
