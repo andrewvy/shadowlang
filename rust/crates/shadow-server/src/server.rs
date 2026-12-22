@@ -59,7 +59,8 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 pub const REFRESH_PATH: &str = "/.well-known/shadow/refresh";
 /// GET: what this server serves, and whether it can reach the Hub.
 pub const HEALTH_PATH: &str = "/.well-known/shadow/health";
-const FUEL: i64 = 2_000_000;
+/// A job or a scheduled run has nobody waiting for its answer.
+const JOB_FUEL: i64 = 100_000_000;
 pub(crate) const RESTART: &str = "restart";
 
 pub struct ServeOptions {
@@ -95,7 +96,8 @@ pub struct ServeOptions {
     pub client_ip_header: Option<String>,
     /// Operator settings `Config.get` answers (`shadow serve --config name=value`, SHADOW_CONFIG_*).
     pub config: shadow_runtime::handlers::Config,
-    /// How often this server looks for schedule runs and jobs that are due (0: it runs none).
+    /// How often this server looks for schedule runs and jobs that other servers left it (0: it
+    /// runs none). Those it knows of itself it starts when they are due.
     pub background_ms: u64,
     /// Most schedule runs and jobs this server runs at once.
     pub background_concurrency: usize,
@@ -136,7 +138,7 @@ impl Default for ServeOptions {
             client_ip_header: None,
             config: Default::default(),
             background_ms: 1000,
-            background_concurrency: 4,
+            background_concurrency: 16,
             code_store: None,
             objects: None,
             master_key: None,
@@ -725,6 +727,9 @@ impl EffectHandler for Gated {
     fn jobs_with_tables(&self) -> bool {
         self.st.handler.jobs_with_tables()
     }
+    fn jobs_went_in(&self) {
+        self.st.handler.jobs_went_in();
+    }
     /// A transaction may write, so it waits for the check, and before it begins: once it has,
     /// moving to a new version waits for it.
     fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
@@ -792,14 +797,14 @@ fn grants(rec: &EnvRecord) -> HashSet<String> {
 pub(crate) fn runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
     let mut granted = grants(rec);
     granted.retain(|g| g != "Derive" && !g.starts_with("Derive<"));
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: Some(FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(granted), fuel: None })
         .keeping_time()
         .memory_limit(st.request_memory)
 }
 
 /// A runtime for a job or a scheduled run: the environment's grants as they are.
 pub(crate) fn background_runtime(st: &State, handler: Arc<dyn EffectHandler>, rec: &EnvRecord) -> Runtime {
-    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(FUEL) })
+    Runtime::new(Arc::new(st.defs.clone()) as Arc<dyn Defs>, RuntimeOptions { handler, granted: Some(grants(rec)), fuel: Some(JOB_FUEL) })
         .keeping_time()
         .memory_limit(st.request_memory)
 }

@@ -315,7 +315,7 @@ pub(crate) fn of(name: &str) -> Cost {
         "Request.bodyBytes" | "Response.bodyBytes" => before(|a| moved(body(a, 0))),
         "Request.json" | "Request.decode" | "Response.decode" => before(|a| body(a, 0).saturating_mul(8)),
         "Request.form" => before(|a| (entries(a, 0, "form").saturating_mul(64)).saturating_add(body(a, 0).saturating_mul(8))),
-        "Request.files" => before(|a| entries(a, 0, "files").saturating_mul(256)),
+        "Request.files" | "Request.file" | "Request.fileBytes" => before(|a| entries(a, 0, "files").saturating_mul(256)),
         "Request.param" | "Request.query" | "Request.header" | "Request.need" | "Request.withClientIp" | "Request.withBytes" => before(|a| copied(text(a, 1))),
         "Request.bearer" => after(inside),
         "Request.headerNames" => before(|a| entries(a, 0, "headers").saturating_mul(32)),

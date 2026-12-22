@@ -122,6 +122,9 @@ pub trait EffectHandler: Send + Sync {
     fn jobs_with_tables(&self) -> bool {
         false
     }
+    /// Jobs went into the tables' database with the writes of a transaction that is in now
+    /// (only where `jobs_with_tables`), so what runs jobs may look for them at once.
+    fn jobs_went_in(&self) {}
     /// Start a transaction on the tables, for `Table.atomic` or `Table.update` (atomic.rs).
     /// `tries` is how often it ran before and another transaction got in its way. `row` (table
     /// and key) says that all it does is read that row and then write it, so those that change
@@ -160,7 +163,7 @@ pub struct RuntimeOptions {
 }
 
 /// Default fuel for a run.
-pub const DEFAULT_FUEL: i64 = 5_000_000;
+pub const DEFAULT_FUEL: i64 = 20_000_000;
 /// The largest Text (in UTF-16 units) and List a program can build.
 pub const MAX_TEXT: usize = 16 * 1024 * 1024;
 pub const MAX_LIST: usize = 2_000_000;
@@ -1344,6 +1347,7 @@ impl Runtime {
                             let r = self.handler.perform(&jop, &jargs)?;
                             self.record(&jop, jargs, r);
                         } else {
+                            self.handler.jobs_went_in();
                             self.record(&jop, jargs, Value::Unit);
                         }
                     }

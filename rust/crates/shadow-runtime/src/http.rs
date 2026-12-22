@@ -243,6 +243,8 @@ const QUERY_ALL: &str = "queryAll";
 
 /// A request's or response's field holding a body that is bytes, not text.
 pub const BODY_BYTES: &str = "bytes";
+/// The contents of a file in a request's `files`. An `Upload` doesn't show them; `Request.fileBytes` does.
+pub const FILE_BYTES: &str = "contents";
 
 /// The JSON form of a value. Records become objects, lists arrays, Some(x) x,
 /// None and Unit null, a variant without arguments its name, any other variant
@@ -572,6 +574,12 @@ fn stream(kind: &str, rest: Vec<(&str, Value)>) -> Value {
     Value::obj(f)
 }
 
+/// The files uploaded with a request, each with its contents (`FILE_BYTES`).
+fn files_of(r: &Value) -> &crate::items::Items {
+    r.field("files").and_then(|f| f.as_list()).unwrap_or_default()
+}
+
+/// An uploaded file as the program sees it: an `Upload`, without its contents.
 fn upload_value(u: &Value) -> Value {
     let mut f = Fields::new();
     for k in ["field", "filename", "contentType", "size", "sha256"] {
@@ -869,7 +877,20 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Request.id" => Ok(Value::opt(r.field("id").filter(|v| v.as_str().is_some()).cloned())),
         "Request.clientIp" => Ok(r.field("clientIp").cloned().filter(|v| v.as_str().is_some()).unwrap_or_else(|| Value::text(""))),
         "Request.withClientIp" => Ok(with(&r, "clientIp", Value::text(txt(1)))),
-        "Request.files" => Ok(Value::list(r.field("files").and_then(|f| f.as_list()).unwrap_or_default().iter().map(upload_value).collect())),
+        "Request.files" => Ok(Value::list(files_of(&r).iter().map(upload_value).collect())),
+        "Request.file" => {
+            let n = txt(1);
+            Ok(Value::opt(files_of(&r).iter().find(|f| f.field("field").and_then(|v| v.as_str()) == Some(n.as_str())).map(upload_value)))
+        }
+        "Request.fileBytes" => {
+            let u = arg(1);
+            let sha = u.field("sha256").and_then(|v| v.as_str()).unwrap_or_default();
+            let file = files_of(&r).iter().find(|f| f.field("sha256").and_then(|v| v.as_str()) == Some(sha));
+            match file.and_then(|f| f.field(FILE_BYTES)) {
+                Some(b @ Value::Bytes(_)) => Ok(b.clone()),
+                _ => fail("runtime", "Request.fileBytes takes a file of the same request (from Request.file or Request.files)"),
+            }
+        }
         "Request.withCookie" => {
             let pair = format!("{}={}", txt(1), txt(2));
             let cookie = match lookup(&r, "headers", "cookie").and_then(|v| v.as_str().map(String::from)) {
@@ -886,7 +907,8 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             info.insert("contentType".into(), Value::text(txt(3)));
             info.insert("size".into(), Value::Int(bytes.len() as i64));
             info.insert("sha256".into(), Value::text(hex::encode(Sha256::digest(&bytes))));
-            let mut files: Vec<Value> = r.field("files").and_then(|f| f.as_list()).unwrap_or_default().to_vec();
+            info.insert(FILE_BYTES.into(), Value::Bytes(std::sync::Arc::new(bytes)));
+            let mut files: Vec<Value> = files_of(&r).to_vec();
             files.push(Value::obj(info));
             Ok(with(&r, "files", Value::list(files)))
         }
