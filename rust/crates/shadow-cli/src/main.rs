@@ -29,6 +29,7 @@ use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
+use shadow_deploy::renew;
 use shadow_deploy::trust::AlgPolicy;
 use shadow_deploy::{Sign, SshKeygenSigner};
 use shadow_lang::core::table_library;
@@ -1994,6 +1995,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             if name.is_empty() || id.is_empty() {
                 return Err(err("usage", "shadow env finish <env> <request>"));
             }
+            let id = requestcli::newest(ws, About::promotion(&name, &id)).await?.id();
             let r = ws.envs.finish(&name, &id, &who, None).await?;
             adopt_env_key(ws, &r);
             out(json, &format!("{name}: request {id} written (seq {})", r.seq), to_v(&r));
@@ -2264,22 +2266,11 @@ async fn approve_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             Ok(p) => human_signer(ws, &p, None).await.is_err(),
             Err(_) => true,
         };
-    match requestcli::named(ws, a, &id).await? {
+    let (env, id) = match requestcli::named(ws, a, &id).await? {
         about if by_page => return approve::on_the_page(ws, a, json, &about).await,
-        About::Promotion { .. } => {}
+        About::Promotion { env, id } => (env, id),
         About::Request(n) => return Err(err("usage", format!("a merge request is approved with: shadow request approve {n}"))),
         About::Trust(id) => return Err(err("usage", format!("a trust change is approved with: shadow trust sign {id}"))),
-    }
-    let env = match a.flag("env") {
-        Some(e) => e.to_string(),
-        None => ws
-            .envs
-            .pending_requests(None)
-            .await?
-            .into_iter()
-            .find(|r| r.id == id)
-            .map(|r| r.env)
-            .ok_or_else(|| err("missing", format!("no pending request {id} (it may be stale: the environment changed after it was made)")))?,
     };
     let review = ws.envs.review(&env, &id).await?;
     println!("{}", format_review(&review));
@@ -3034,6 +3025,31 @@ async fn set_env_rule(ws: &mut Workspace, env: &str, a: &Args, json: bool, later
     approve::trust_change(ws, a, json, r, later).await
 }
 
+/// `shadow trust branch <name> [--approvals N] [--always] [--not-initiator] | --off`: which changes get
+/// into a branch only through a merge request that people approved.
+async fn set_branch_rule(ws: &mut Workspace, branch: &str, a: &Args, json: bool) -> R<u8> {
+    if !shadow_deploy::trust::branch_name_ok(branch) {
+        return Err(err("usage", "shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] | --off"));
+    }
+    let min = a.flag("approvals").map(|v| v.parse::<i64>().map_err(|_| err("usage", "--approvals takes a number"))).transpose()?.unwrap_or(1);
+    let when = if a.on("always") { "always".into() } else { "agent".into() };
+    let rule = (!a.on("off")).then(|| shadow_deploy::BranchRule { when, min, not_initiator: a.on("not-initiator").then_some(true) });
+    let who = ws.identity.clone();
+    let trust = match approve::trust_log(ws, a, json, &who).await? {
+        Ok(t) => t,
+        Err(code) => return Ok(code),
+    };
+    let mut op = Map::new();
+    op.insert("op".into(), json!("branch"));
+    op.insert("branch".into(), json!(branch));
+    op.insert("rule".into(), json!(rule));
+    let entry = trust.next(op, &who);
+    let signers = approvers(ws, a, a.flag("key")).await?;
+    let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
+    let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
+    landed(ws, a, json, r).await
+}
+
 /// Say how a trust change went, after waiting for the people it needs when someone is here to.
 async fn landed(ws: &mut Workspace, a: &Args, json: bool, r: Landed) -> R<u8> {
     match approve::trust_change(ws, a, json, r, approve::ONCE).await? {
@@ -3111,6 +3127,18 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
         );
         return Ok(0);
     }
+    // These set up who can approve first, when nobody can yet.
+    match sub {
+        Some("env") => {
+            let env = p(2).to_string();
+            return match set_env_rule(ws, &env, a, json, approve::ONCE).await? {
+                Ok(r) => landed(ws, a, json, r).await,
+                Err(code) => Ok(code),
+            };
+        }
+        Some("branch") => return set_branch_rule(ws, p(2), a, json).await,
+        _ => {}
+    }
     let trust = ws.envs.trust().await?.ok_or_else(|| err("usage", "this store has no trust root yet: shadow trust init"))?;
     match sub {
         None | Some("show") => {
@@ -3122,9 +3150,9 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             let list = list_pending_trust(ws.store.as_ref(), &trust).await?;
             let mut lines = vec![];
             for x in &list {
-                let e = &x.se.entry;
-                let what = trust.describe_change(e).into_iter().next().unwrap_or_default();
-                lines.push(format!("{}  {what}  by {}{}", x.id, e["by"].as_str().unwrap_or(""), approve::so_far(&trust, &x.se)));
+                let e = renew::as_of_now(ws.store.as_ref(), &x.se.entry).await?;
+                let what = trust.describe_change(&e).into_iter().next().unwrap_or_default();
+                lines.push(format!("{}  {what}  by {}{}", x.id, e["by"].as_str().unwrap_or(""), approve::so_far(&trust, &e, &x.se)));
                 let said = comments::read(ws.store.as_ref(), &About::Trust(x.id.clone())).await?;
                 lines.extend(said.iter().map(|c| format!("    {}", requestcli::comment(c))));
             }
@@ -3132,8 +3160,9 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             Ok(0)
         }
         Some("sign") => {
-            let (se, _) = load_pending_trust(ws.store.as_ref(), p(2)).await?.ok_or_else(|| err("missing", format!("no pending trust change {}", p(2))))?;
-            println!("{}", serde_json::to_string_pretty(&se.entry).unwrap_or_default());
+            let id = requestcli::newest(ws, About::Trust(p(2).into())).await?.id();
+            let (se, _) = load_pending_trust(ws.store.as_ref(), &id).await?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
+            println!("{}", serde_json::to_string_pretty(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?).unwrap_or_default());
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
             let r = sign_and_land(ws.store.as_ref(), &trust, se.entry, &refs).await?;
@@ -3169,40 +3198,6 @@ async fn trust_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             op.insert("op".into(), json!("revoke"));
             op.insert("keyId".into(), json!(p(2)));
             op.insert("reason".into(), json!(a.flag("reason").unwrap_or("revoked")));
-            let entry = trust.next(op, &ws.identity);
-            let signers = approvers(ws, a, a.flag("key")).await?;
-            let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();
-            let r = sign_and_land(ws.store.as_ref(), &trust, entry, &refs).await?;
-            landed(ws, a, json, r).await
-        }
-        Some("env") => {
-            let env = p(2).to_string();
-            match set_env_rule(ws, &env, a, json, approve::ONCE).await? {
-                Ok(r) => landed(ws, a, json, r).await,
-                Err(code) => Ok(code),
-            }
-        }
-        Some("branch") => {
-            // shadow trust branch <name> [--approvals N] [--always] [--not-initiator] | --off
-            let branch = p(2).to_string();
-            if !shadow_deploy::trust::branch_name_ok(&branch) {
-                return Err(err("usage", "shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] | --off"));
-            }
-            let rule = if a.on("off") {
-                Value::Null
-            } else {
-                let min = a.flag("approvals").map(|v| v.parse::<i64>().map_err(|_| err("usage", "--approvals takes a number"))).transpose()?.unwrap_or(1);
-                let r = shadow_deploy::BranchRule {
-                    when: if a.on("always") { "always".into() } else { "agent".into() },
-                    min,
-                    not_initiator: a.on("not-initiator").then_some(true),
-                };
-                to_v(&r)
-            };
-            let mut op = Map::new();
-            op.insert("op".into(), json!("branch"));
-            op.insert("branch".into(), json!(branch));
-            op.insert("rule".into(), rule);
             let entry = trust.next(op, &ws.identity);
             let signers = approvers(ws, a, a.flag("key")).await?;
             let refs: Vec<&dyn Sign> = signers.iter().map(|s| s.as_ref()).collect();

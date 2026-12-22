@@ -15,7 +15,8 @@ use std::io::IsTerminal;
 /// A request whose diffs show more lines than this prints its outline.
 const WHOLE: usize = 400;
 
-/// What `id` names: a merge request's number, a promotion's `req_..` or a trust change's id.
+/// What `id` names: a merge request's number, a promotion's `req_..` or a trust change's id. One that
+/// something else came before is named by what it goes on as.
 pub(crate) async fn named(ws: &Workspace, a: &Args, id: &str) -> R<About> {
     let n = id.trim_start_matches('#');
     if n.len() < 16
@@ -24,14 +25,24 @@ pub(crate) async fn named(ws: &Workspace, a: &Args, id: &str) -> R<About> {
         return Ok(About::Request(n));
     }
     if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(About::Trust(id.into()));
+        return newest(ws, About::Trust(id.into())).await;
     }
-    if let Some(env) = a.flag("env") {
-        return Ok(About::promotion(env, id));
-    }
-    let keys = ws.store.list("pending/").await.map_err(|e| err("store", e.to_string()))?;
+    let keys = match a.flag("env") {
+        Some(env) => vec![format!("pending/{env}/{id}")],
+        None => ws.store.list("pending/").await.map_err(|e| err("store", e.to_string()))?,
+    };
     let env = keys.iter().find_map(|k| k.strip_prefix("pending/")?.strip_suffix(id)?.strip_suffix('/'));
-    env.map(|env| About::promotion(env, id)).ok_or_else(|| err("missing", format!("there is no request {id}")))
+    let env = env.ok_or_else(|| err("missing", format!("there is no request {id}")))?;
+    newest(ws, About::promotion(env, id)).await
+}
+
+/// What it goes on as, if something else came first. Says so.
+pub async fn newest(ws: &Workspace, about: About) -> R<About> {
+    let now = comments::newest(ws.store.as_ref(), &about).await?;
+    if now != about {
+        eprintln!("{}. It goes on as {}.", comments::after_what(ws.store.as_ref(), &about).await, now.id());
+    }
+    Ok(now)
 }
 
 /// Say something about it: `verb` is comment, ask, reject or reopen, `--about` the definition, or
@@ -113,6 +124,9 @@ pub(crate) fn comment(c: &Comment) -> String {
         Some(Verdict::Rejected) => " rejected it",
         Some(Verdict::Reopened) => " opened it again",
         Some(Verdict::Done) => " carried it out",
+        Some(Verdict::Renewed) => " changed something else first, and it goes on as",
+        Some(Verdict::Renews) => " changed something else first, and this goes on from",
+        Some(Verdict::Overtaken) => " changed something else first",
         None => "",
     };
     let line = c.line.map(|k| format!(":{k}")).unwrap_or_default();

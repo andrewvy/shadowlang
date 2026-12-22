@@ -2001,6 +2001,7 @@ Every command that needs an approval does so: merging a request, setting a secre
 What makes this hold:
 
 - **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
+- **What waits goes on waiting.** When something else changes `prod` first, the service asks for the rest again, from what `prod` is by then, with everything that was said about it. The link stays good, and approvals given before don't count any more. A request ends there only when nothing of it is left to do, when both changed the same thing, or when it would no longer go through, and it says which.
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.

@@ -8,7 +8,9 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
-use shadow_deploy::{EnvRule, Keyring, Sign};
+use shadow_deploy::records::adoption_of;
+use shadow_deploy::trust::{change_id, trust_seq_key};
+use shadow_deploy::{EnvRule, Keyring, Sign, Trust};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::path::PathBuf;
@@ -445,8 +447,8 @@ async fn a_request_to_change_the_configuration_shows_what_it_does() {
     let r = list("", &config).await;
     assert_eq!((&r["title"], &r["grants"]["added"], &r["configChange"]), (&Value::Null, &json!(["Clock"]), &Value::Null), "{r}");
 
-    // Once the environment moved past it, it is closed; it never got its grant, and still says
-    // which one it asked for.
+    // Once the environment moved past it, it goes on as another; it never got its grant, and still
+    // says which one it asked for.
     approve(&svc, &dir, &mut pk, &id).await;
     envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
     let v = review(&config).await;
@@ -548,5 +550,238 @@ async fn schedules_show_on_their_environment_and_in_a_request() {
     assert_eq!((&c[0]["name"], &c[0]["change"]), (&json!("sweep"), &json!("added")));
     assert_eq!((&c[0]["was"], &c[0]["when"]), (&Value::Null, &json!("every hour")));
     assert_eq!((&c[0]["handler"], &c[0]["effects"]), (&json!("api.sweep"), &json!(["Log"])));
+    svc.close().await;
+}
+
+/// A rule that waits is approved with what its environment serves by then, through the link that was
+/// there from the start. Nobody approves something else than their page showed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_is_approved_with_what_its_environment_serves_by_then() {
+    let (svc, dir, mut morgan, mut envs, ..) = project().await;
+    let token = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let agent = store(&svc, &add_token(&dir, "agent:asks", &["write".into()], None).unwrap());
+    let get = async |p: &str| api(&svc.url, &token, "GET", &format!("/v1/deploy/trust{p}"), None).await.1;
+    // From here on two people sign what goes into the trust log.
+    let mut ada = FakePasskey::new(&svc.url);
+    let enroll = json!({ "op": "enroll", "key": ada.trust_key("human:ada") });
+    for (op, two) in [(enroll, true), (json!({ "op": "policy", "policy": { "threshold": 2 } }), false)] {
+        let entry = next_entry(&agent, op).await;
+        let mut sigs = vec![morgan.sign_entry(&entry)];
+        if two {
+            sigs.push(ada.sign_entry(&entry));
+        }
+        assert!(agent.put_if_absent(&trust_seq_key(entry["seq"].as_i64().unwrap()), &json!({ "entry": entry, "sigs": sigs }).to_string()).await.unwrap());
+    }
+
+    let (rec, _) = envs.get("dev").await.unwrap().unwrap();
+    let rule = EnvRule { adopt: adoption_of(&rec), ..Default::default() };
+    let asked = next_entry(&agent, json!({ "op": "env", "env": "dev", "rule": rule })).await;
+    let id = change_id(&asked);
+    assert!(agent.put_if_absent(&format!("pendingtrust/{id}"), &json!({ "entry": asked, "sigs": [] }).to_string()).await.unwrap());
+    let (_, l) = api(&svc.url, &token, "POST", "/v1/link", Some(json!({ "kind": "trust", "id": id }))).await;
+    let k = l["url"].as_str().unwrap().split("#k=").nth(1).unwrap().to_string();
+    // Someone who opens that link and approves what it shows them, or what `signs` their page showed.
+    let approve = async |pk: &mut FakePasskey, signs: Option<&str>| {
+        let (st, shown) = api(&svc.url, &token, "POST", &format!("/ui/review-trust/{id}"), Some(json!({ "k": k, "signs": signs }))).await;
+        if st != 200 {
+            return Err(shown["error"].clone());
+        }
+        let (_, v) =
+            api(&svc.url, &token, "POST", &format!("/ui/approve-trust/{id}"), Some(json!({ "k": k, "assertion": pk.assert(&shown["request"]) }))).await;
+        Ok((shown, v))
+    };
+    let pending = async || get("").await["trust"]["pending"].as_array().unwrap().clone();
+    let covers = |v: &Value| v["lines"].as_array().unwrap().last().unwrap().as_str().unwrap().to_string();
+
+    assert_eq!(approve(&mut morgan, Some(&id)).await.unwrap().1["done"], json!(false));
+    let p = &pending().await[0];
+    assert_eq!((&p["id"], &p["signs"], &p["signedBy"], &p["renews"]), (&json!(id), &json!(id), &json!(["human:morgan"]), &Value::Null), "{p}");
+    assert_eq!(api(&svc.url, &token, "POST", &format!("/v1/deploy/trust/{id}/comment"), Some(json!({ "text": "At last" }))).await.0, 200);
+    let before = covers(p);
+
+    envs.cb
+        .edit("main", &EditRequest { source: Some(APP2.replace("Hi, ", "Hey, ")), author: "agent:claude".into(), intent: "Greet".into(), ..Default::default() })
+        .await
+        .unwrap();
+    let ns = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("dev", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
+
+    // It waits on, to be approved with what dev serves now, so morgan has to approve it again.
+    let all = pending().await;
+    let p = &all[0];
+    assert_eq!((all.len(), &p["id"], &p["signedBy"]), (1, &json!(id), &json!([])), "{p}");
+    assert_eq!(p["renews"], json!({ "id": id, "by": "agent:claude", "at": null, "env": "dev", "approvedBy": ["human:morgan"] }));
+    let now = covers(p);
+    assert!(now != before && now.contains(&shadow_core::short_hash(&ns)), "{now}");
+    let e = approve(&mut ada, Some(&id)).await.unwrap_err();
+    assert_eq!((&e["code"], &e["message"], &e["detail"]["env"]), (&json!("stale"), &json!("dev changed while the page was open; reload it"), &json!("dev")));
+    let both = json!({ "entry": asked, "sigs": [morgan.sign_entry(&asked), ada.sign_entry(&asked)] }).to_string();
+    let e = agent.put_if_absent(&trust_seq_key(asked["seq"].as_i64().unwrap()), &both).await.unwrap_err();
+    assert!(e.to_string().contains("dev serves something else now than what this rule approves"), "{e}");
+
+    // Signed as it is now it waits under another id, with what was said about it, and the first link
+    // leads there.
+    let signs = p["signs"].as_str().unwrap();
+    let (shown, v) = approve(&mut ada, Some(signs)).await.unwrap();
+    assert_eq!((covers(&shown), &v["done"]), (now, &json!(false)));
+    let all = pending().await;
+    let p = &all[0];
+    assert_eq!((all.len(), &p["id"], &p["signs"], &p["signedBy"]), (1, &json!(signs), &json!(signs), &json!(["human:ada"])), "{p}");
+    let r = &p["renews"];
+    assert_eq!((&r["id"], &r["by"], &r["env"], &r["approvedBy"]), (&json!(id), &json!("agent:claude"), &json!("dev"), &json!(["human:morgan"])), "{p}");
+    assert_eq!((&p["comments"][0]["text"], &get(&format!("/{id}")).await["renewed"]), (&json!("At last"), &json!(signs)), "{p}");
+    assert_eq!(approve(&mut morgan, None).await.unwrap().1["done"], json!(true));
+    assert_eq!(get("/closed").await["changes"].as_array().unwrap().iter().map(|c| &c["id"]).collect::<Vec<_>>(), [&json!(signs)]);
+    let (rec, _) = envs.get("dev").await.unwrap().expect("it can be served");
+    assert_eq!(rec.ns.as_deref(), Some(ns.as_str()));
+    svc.close().await;
+}
+
+/// The entry of the trust log that would do this next.
+async fn next_entry(store: &HttpStore, op: Value) -> Value {
+    Trust::load(store, None).await.unwrap().unwrap().next(op.as_object().unwrap().clone(), "agent:asks")
+}
+
+/// Something else that lands on an environment doesn't end what waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_goes_on_after_another_change_to_its_environment() {
+    let (svc, dir, mut pk, mut envs, ns2, promote) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let get = async |p: &str| api(&svc.url, &ada, "GET", &format!("/v1/deploy/{p}"), None).await.1;
+    let open = async || {
+        let v = get("requests").await;
+        v["requests"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let review = async |id: &str| get(&format!("review?env=prod&id={id}")).await;
+    let say = async |id: &str, op: &str, text: &str| {
+        api(&svc.url, &ada, "POST", &format!("/v1/deploy/requests/prod/{id}/{op}"), Some(json!({ "text": text }))).await.0
+    };
+    let asked = |e: Box<shadow_core::error::ShadowError>| {
+        assert_eq!(e.code, "pending", "{}", e.message());
+        e.detail["request"].as_str().unwrap().to_string()
+    };
+    let grants = |g: &[&str]| Some(g.iter().map(|g| g.to_string()).collect::<Vec<_>>());
+
+    // Beside the promotion two permissions wait. Somebody approved one and spoke of it, and
+    // somebody rejected the other.
+    let clock = asked(envs.configure("prod", None, grants(&["Log", "Clock"]), None, "agent:claude", None).await.unwrap_err());
+    let random = asked(envs.configure("prod", None, grants(&["Log", "Random"]), None, "agent:claude", None).await.unwrap_err());
+    approve(&svc, &dir, &mut pk, &clock).await;
+    assert_eq!((say(&clock, "comment", "For the `bye` page").await, say(&random, "reject", "What for?").await), (200, 200));
+    let was = review(&clock).await;
+
+    // The promotion lands. The permission goes on, for the same people, with what was said; its
+    // approval was for prod as it was, so it needs another one.
+    approve(&svc, &dir, &mut pk, &promote).await;
+    envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
+    let old = review(&clock).await;
+    let next = old["renewed"].as_str().expect("the request it goes on as").to_string();
+    assert_eq!((open().await, &old["open"], &old["outcome"]), (vec![next.clone()], &json!(false), &json!("closed")), "{old}");
+    let v = review(&next).await;
+    assert_eq!((&v["open"], &v["matches"], &v["approvedBy"], &v["request"]["from"]), (&json!(true), &json!(true), &json!([]), &json!(ns2)), "{v}");
+    for same in ["initiator", "initiatorKey", "responsible", "created"] {
+        assert_eq!(v["request"][same], was["request"][same], "{same}");
+    }
+    assert_eq!((&v["evidence"]["grants"]["added"], v["comments"].as_array().map(Vec::len)), (&json!(["Clock"]), Some(1)), "{v}");
+    let r = &v["renews"];
+    assert_eq!((&r["id"], &r["by"], &r["env"], &r["approvedBy"]), (&json!(clock), &json!("agent:claude"), &json!("prod"), &json!(["human:morgan"])), "{v}");
+    assert_eq!((&was["renews"], &was["renewed"]), (&Value::Null, &Value::Null), "{was}");
+    let v = get("requests?state=closed").await;
+    let closed: Vec<&str> = v["requests"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(!closed.contains(&clock.as_str()) && closed.contains(&random.as_str()) && closed.contains(&promote.as_str()), "{v}");
+    assert_eq!(review(&random).await["renewed"], Value::Null, "nobody goes on with what was rejected");
+
+    // Whoever still has the one before is sent to it, and nothing else is approved in its place.
+    let e = envs.finish("prod", &clock, "agent:claude", None).await.unwrap_err();
+    assert_eq!((e.code.as_str(), &e.detail["renewed"]), ("stale", &json!(next)), "{}", e.message());
+    assert!(e.message().ends_with(&format!("It goes on as {next}")), "{}", e.message());
+    let lk = store(&svc, &ada).approval_link("prod", &clock).await.unwrap().split("#k=").nth(1).unwrap().to_string();
+    let body = json!({ "k": lk }).to_string();
+    let r = reqwest::Client::new().post(format!("{}/ui/review/prod/{clock}", svc.url)).header("content-type", "application/json").body(body);
+    let r = r.send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains(&next));
+    assert_eq!((say(&clock, "reject", "No").await, say(&next, "comment", "Again").await), (400, 200));
+    // Only the store says what a request goes on as.
+    let claim = json!({ "author": "human:ada", "text": clock, "verdict": "renewed", "at": "2026-12-22T00:00:00.000Z" }).to_string();
+    let e = store(&svc, &ada).put_if_absent(&format!("comments/env/prod/{next}/000009"), &claim).await.unwrap_err();
+    assert!(e.to_string().contains("noted by the store"), "{e}");
+
+    // With it wait a promotion of a newer version and one of the version after that.
+    let version = async |envs: &mut Environments, text: &str| {
+        let source = Some(APP2.replace("Hi, ", text));
+        envs.cb.edit("main", &EditRequest { source, author: "agent:claude".into(), intent: "Greet".into(), ..Default::default() }).await.unwrap();
+        let ns = envs.cb.ns_hash_of("main").await.unwrap();
+        let id = asked(envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.err().expect("a pending request"));
+        (ns, id)
+    };
+    let (ns3, third) = version(&mut envs, "Hey, ").await;
+    let (ns4, fourth) = version(&mut envs, "Hiya, ").await;
+    let goes_on = async |id: &str| {
+        let v = review(id).await;
+        let next = v["renewed"].as_str().unwrap_or_else(|| panic!("{id} goes on: {v}")).to_string();
+        let v = review(&next).await;
+        assert_eq!((&v["open"], &v["matches"]), (&json!(true), &json!(true)), "{v}");
+        (next, v)
+    };
+    approve(&svc, &dir, &mut pk, &next).await;
+    let rec = envs.finish("prod", &next, "agent:claude", None).await.unwrap();
+    assert_eq!((rec.config.grants, rec.ns.as_deref()), (vec!["Log".to_string(), "Clock".to_string()], Some(ns2.as_str())));
+    assert_eq!(review(&next).await["outcome"], json!("done"));
+    let ((third, a), (fourth, b)) = (goes_on(&third).await, goes_on(&fourth).await);
+    assert_eq!(open().await, vec![fourth.clone(), third.clone()]);
+    assert_eq!((&a["request"]["config"]["grants"], &b["request"]["config"]["grants"]), (&json!(["Log", "Clock"]), &json!(["Log", "Clock"])));
+
+    // Once the first of them lands, the other goes on from there.
+    approve(&svc, &dir, &mut pk, &third).await;
+    let rec = envs.promote("prod", &ns3, "agent:claude", PromoteOptions::default()).await.unwrap().record;
+    let (fourth, v) = goes_on(&fourth).await;
+    assert_eq!((&v["request"]["from"], &v["request"]["ns"]), (&json!(ns3), &json!(ns4)), "{v}");
+
+    // Where going back needs an approval as well, that goes on after a permission. It is over once
+    // a newer version runs, and says why.
+    let rule = async |envs: &mut Environments, pk: &mut FakePasskey, seq: u8, rule: EnvRule| {
+        let op = json!({ "op": "env", "env": "prod", "rule": rule });
+        let entry = envs.trust().await.unwrap().unwrap().next(op.as_object().cloned().unwrap(), "human:morgan");
+        let signed = json!({ "entry": entry, "sigs": [pk.sign_entry(&entry)] }).to_string();
+        assert!(envs.cb.store.put_if_absent(&format!("trust/{seq:06}"), &signed).await.unwrap());
+    };
+    rule(&mut envs, &mut pk, 3, EnvRule { rollback: "human".into(), ..Default::default() }).await;
+    let back = asked(envs.rollback("prod", Some(&rec.history[0]), "agent:claude", None).await.unwrap_err());
+    let random = asked(envs.configure("prod", None, grants(&["Log", "Clock", "Random"]), None, "agent:claude", None).await.unwrap_err());
+    approve(&svc, &dir, &mut pk, &random).await;
+    envs.finish("prod", &random, "agent:claude", None).await.unwrap();
+    let ((fourth, _), (back, v)) = (goes_on(&fourth).await, goes_on(&back).await);
+    assert_eq!((&v["request"]["kind"], &v["request"]["ns"]), (&json!("rollback"), &json!(rec.history[0])), "{v}");
+    let (ns5, fifth) = version(&mut envs, "Good day, ").await;
+    approve(&svc, &dir, &mut pk, &fifth).await;
+    envs.promote("prod", &ns5, "agent:claude", PromoteOptions::default()).await.unwrap();
+    assert_eq!(open().await, Vec::<String>::new());
+    let closed = get("requests?state=closed").await;
+    for (id, why) in [(&back, "prod runs another version now."), (&fourth, "It would take back changes that prod runs now.")] {
+        let v = review(id).await;
+        assert_eq!((&v["renewed"], &v["outcome"], &v["overtaken"]["text"]), (&Value::Null, &json!("closed"), &json!(why)), "{v}");
+        assert_eq!((&v["overtaken"]["author"], v["comments"].as_array().unwrap().iter().all(|c| c["verdict"].is_null())), (&json!("agent:claude"), true));
+        let mine = closed["requests"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap_or_else(|| panic!("{id} in {closed}"));
+        assert_eq!((&mine["outcome"], &mine["overtaken"]["text"]), (&json!("closed"), &json!(why)), "{mine}");
+    }
+    assert_eq!(say(&fourth, "reject", "No").await, 400);
+
+    // What came first may have brought all that needed an approval. It still waits to be carried out.
+    rule(&mut envs, &mut pk, 4, EnvRule { approve: "widening".into(), ..Default::default() }).await;
+    let more = asked(envs.configure("prod", None, grants(&["Log", "Clock", "Random", "Db"]), None, "agent:claude", None).await.unwrap_err());
+    let swap = asked(envs.configure("prod", None, grants(&["Log", "Clock", "Db"]), None, "agent:claude", None).await.unwrap_err());
+    approve(&svc, &dir, &mut pk, &more).await;
+    envs.finish("prod", &more, "agent:claude", None).await.unwrap();
+    let (swap, v) = goes_on(&swap).await;
+    assert_eq!(
+        (&v["request"]["needs"], &v["evidence"]["grants"]["removed"]),
+        (&json!({ "min": 0, "notInitiator": false, "reasons": [] }), &json!(["Random"])),
+        "{v}"
+    );
+    let rec = envs.finish("prod", &swap, "agent:claude", None).await.unwrap();
+    assert_eq!(rec.config.grants, ["Log", "Clock", "Db"]);
+    let v = review(&swap).await;
+    assert_eq!((&v["outcome"], &v["done"]["author"]), (&json!("done"), &json!("agent:claude")), "{v}");
     svc.close().await;
 }

@@ -9,10 +9,12 @@
 //! | --- | --- |
 //! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, secrets: [{name, for, by, at}], secretsKey, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live; `secrets` says where each may go and who set it, never a value, and `secretsKey` is the fingerprint of the key they are sealed to |
 //! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
-//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done}]}`, open ones, `comments` being how many there are, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange` only for a change of configuration, as evidence has them; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else landed first |
-//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, of a closed one as it was when it was asked for (null for one from before requests kept that), `outcome` and `done` of a closed one, as in the list; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
-//! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText, comments, moreComments, rejected}]}}`, the rejected ones in `pending` too while they could still land |
-//! | `/v1/deploy/requests/<env>/<id>/comments`, `/v1/deploy/trust/<id>/comments` | `{comments, moreComments, rejected}` alone, without working out what the request does; with `?of=<id>,<id>`, `{comments}`: these whole |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, grants, configChange, comments, rejected, done, overtaken}]}`, open ones, `comments` being how many there are, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; `grants` and `configChange` only for a change of configuration, as evidence has them; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), `"done"` when it was carried out (`done` is `{author, at}`, null for one from before that was noted), else `"closed"`: something else changed its environment first and ended it (`overtaken` is `{author, at, text}`, the text saying why, null for one from before that was noted). One that goes on as another request since its environment changed is in neither list |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, done, overtaken, renewed, renews, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of an open one worked out anew, of a closed one as it was when it was asked for (null for one from before requests kept that), `outcome`, `done` and `overtaken` of a closed one, as in the list; `renewed` the id of the request it goes on as, since its environment changed, and `renews` on that one `{id, by, at, env, approvedBy}`: the one it was, who changed the environment and when, and who had approved it until then; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
+//! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending}}`; `pending` are the changes that wait, and the rejected ones that could still land, each as below |
+//! | `/v1/deploy/trust/<id>` | one trust change that waits, or did: `{id, signs, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText, outcome, done, overtaken, renewed, renews, comments, moreComments, rejected, reopens}`. `entry` is what people sign when they approve it now, and `signs` its id: a rule vouches for what its environment serves, so that moves on with the environment. Once it landed, `entry` is what landed. The rest is as a request has it: `renews.env` is the environment that changed first, null when another change landed first; `renews.at` is null when nobody signed it since, and `approvedBy` names those whose signatures don't count any more |
+//! | `/v1/deploy/trust/closed` | `{changes}`: the trust changes that landed or can't any more, the last one asked for first, without those that go on as another one |
+//! | `/v1/deploy/requests/<env>/<id>/comments`, `/v1/deploy/trust/<id>/comments` | `{comments, moreComments, rejected, done, renewed, renews, overtaken}` alone, without working out what the request does; with `?of=<id>,<id>`, `{comments}`: these whole |
 //! | `POST /v1/deploy/requests/<env>/<id>/<comment\|reject\|reopen>` | the comment that keeps it, from `{text}`, and for `comment` `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says) |
 //! | `POST /v1/deploy/trust/<id>/<comment\|reject\|reopen>` | the same for a trust change |
 //!
@@ -30,15 +32,17 @@ use shadow_codebase::{Codebase, NsMap, PatchObj};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
-use shadow_deploy::Trust;
 use shadow_deploy::comments::{self, About, Comment, Said, Verdict};
 use shadow_deploy::compare::History;
 use shadow_deploy::env::{Environments, config_evidence, routed_of};
 use shadow_deploy::lineage::{self, Line, Stand, Step};
 use shadow_deploy::records::{Approval, Entries, EnvRecord, Evidence, PendingRequest, evidence_core_hash, evidence_core_hash_is, record_hash, request_id_of};
+use shadow_deploy::renew::{as_of_now, same_change, waiting};
 use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::secrets;
+use shadow_deploy::trust::change_id;
 use shadow_deploy::util::iso;
+use shadow_deploy::{NS_TRUST, SignedEntry, Trust};
 use shadow_runtime::schedule;
 use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::cmp::Reverse;
@@ -52,6 +56,8 @@ type R<T> = std::result::Result<T, Fail>;
 const MAX_ENVS: usize = 50;
 const MAX_REQUESTS: usize = 100;
 const MAX_APPROVALS: usize = 50;
+/// How often one may have gone on as another, for those who approved it before to be named.
+const MAX_RENEWED: usize = 20;
 const MAX_ROUTES: usize = 500;
 const MAX_LOG: usize = 200;
 /// Planned runs shown for each schedule.
@@ -116,9 +122,11 @@ pub(crate) async fn handle(
                     lay_out(&mut all, &names);
                     json!({ "comments": all })
                 }
-                false => Value::Object(talk(all, &names)),
+                false => Value::Object(talk(store, &about, all, &names).await?),
             }
         }
+        "/v1/deploy/trust/closed" => closed_trust(store).await?,
+        _ if p.strip_prefix("/v1/deploy/trust/").is_some_and(id_ok) => one_trust_change(store, &p["/v1/deploy/trust/".len()..]).await?,
         _ => return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } }))),
     };
     Ok(json_res(200, &v))
@@ -168,19 +176,64 @@ pub(crate) async fn say(store: &Arc<GuardedStore>, tok: &TokenRecord, p: &str, b
     Ok(json_res(200, &json!(c)))
 }
 
-/// What people said about a promotion or a trust change, as its page shows it: `comments`,
-/// `moreComments` and `rejected`. `names`: the code they may name in it.
-fn talk(mut all: Vec<Comment>, names: &NsMap) -> Map<String, Value> {
-    let rejected = comments::last_word(&all).cloned();
-    // That it was carried out is said by its outcome.
-    all.retain(|c| c.verdict != Some(Verdict::Done));
-    lay_out(&mut all, names);
-    comments::shorten(&mut all);
+/// All that was said about a promotion or a trust change, as its page shows it: `comments`,
+/// `moreComments` and `rejected`; and what became of it: `done`, `renewed`, `renews` and
+/// `overtaken`. `names`: the code they may name in it.
+async fn talk(store: &GuardedStore, about: &About, mut all: Vec<Comment>, names: &NsMap) -> R<Map<String, Value>> {
     let mut m = Map::new();
     m.insert("moreComments".into(), json!(comments::before(&all)));
+    m.insert("rejected".into(), json!(comments::last_word(&all)));
+    m.insert("done".into(), json!(comments::done(&all)));
+    m.insert("renewed".into(), json!(comments::renewed(&all)));
+    m.insert("renews".into(), went_on_from(store, about, &all).await?);
+    m.insert("overtaken".into(), json!(comments::overtaken(&all)));
+    all.retain(|c| !c.verdict.is_some_and(Verdict::is_note));
+    lay_out(&mut all, names);
+    comments::shorten(&mut all);
     m.insert("comments".into(), json!(all));
-    m.insert("rejected".into(), json!(rejected));
-    m
+    Ok(m)
+}
+
+/// What it was before something else came first: who came first and when, with a change to which
+/// environment, or to the trust log (null), and who had approved it until then.
+async fn went_on_from(store: &GuardedStore, about: &About, said: &[Comment]) -> R<Value> {
+    let Some(note) = comments::renews(said) else { return Ok(Value::Null) };
+    let mut approved: Vec<String> = vec![];
+    let mut next = Some(note.text.clone());
+    for _ in 0..MAX_RENEWED {
+        let Some(id) = next else { break };
+        let was = about.another(&id);
+        approved.extend(who_approved(store, &was).await?);
+        next = comments::renews(&comments::read(store, &was).await?).map(|c| c.text.clone());
+    }
+    approved.sort();
+    approved.dedup();
+    let env = match about {
+        About::Promotion { env, .. } => Some(env.clone()),
+        // Both follow the same entry of the log, so it was the environment that changed.
+        About::Trust(id) => {
+            let entry = async |id: &str| R::Ok(get_json::<SignedEntry>(store, &format!("pendingtrust/{id}")).await?.map(|se| se.entry));
+            let (now, was) = (entry(id).await?, entry(&note.text).await?);
+            now.zip(was).filter(|(now, was)| now["prev"] == was["prev"]).and_then(|(now, _)| now["env"].as_str().map(str::to_string))
+        }
+        About::Request(_) => None,
+    };
+    Ok(json!({ "id": note.text, "by": note.author, "at": note.at, "env": env, "approvedBy": approved }))
+}
+
+/// Who approved a promotion or a trust change as it was then.
+async fn who_approved(store: &GuardedStore, about: &About) -> R<Vec<String>> {
+    Ok(match about {
+        About::Promotion { env, id } => match get_json::<PendingRequest>(store, &format!("pending/{env}/{id}")).await? {
+            Some(r) => approved_by(&approvals(store, &r).await?),
+            None => vec![],
+        },
+        About::Trust(id) => match (get_json::<SignedEntry>(store, &format!("pendingtrust/{id}")).await?, store.trust().await.map_err(store_fail)?) {
+            (Some(se), Some(t)) => t.humans_who_signed(&se.entry, NS_TRUST, &se.sigs, None).0,
+            _ => vec![],
+        },
+        About::Request(_) => vec![],
+    })
 }
 
 fn lay_out(all: &mut [Comment], names: &NsMap) {
@@ -652,22 +705,20 @@ fn before<'a>(cur: &'a EnvRecord, r: &'a PendingRequest) -> (Option<Entries>, &'
     if record_hash(cur) == r.prev { (Some(cur.entries.clone()), &cur.config.routes) } else { (r.entries_before(), &r.config.routes) }
 }
 
-/// How a closed request ended: "done" when its environment has had what it asked for since. One
-/// made before that was noted (`Verdict::Done`) counts as done while its environment shows it.
+/// How a closed request ended: "done" when it was carried out. One made before that was noted
+/// (`Verdict::Done`), and before requests kept their evidence, counts as done while its environment
+/// shows it.
 fn outcome(cur: &EnvRecord, r: &PendingRequest, rejected: bool, done: bool) -> &'static str {
     if rejected {
         return "rejected";
     }
-    if done {
-        return "done";
-    }
     let served = |ns: &String| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns) || cur.rolled_back.contains(ns);
-    let done = match r.kind.as_str() {
+    let shows = || match r.kind.as_str() {
         // Its version was served already: only the configuration tells.
         "configure" => serde_json::to_value(&cur.config).ok() == serde_json::to_value(&r.config).ok(),
         _ => r.ns.as_ref().is_some_and(served),
     };
-    if done { "done" } else { "closed" }
+    if done || (r.kept.is_none() && shows()) { "done" } else { "closed" }
 }
 
 /// Pending objects read at most, when listing closed requests (they are never deleted).
@@ -696,7 +747,9 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
             let Some(r) = r.filter(|r| r.env == env_of(k)) else { continue };
             // A request made for an older record can never be used: it is closed, as a rejected one is.
             let Some(cur) = current.get(&r.env) else { continue };
-            if (record_hash(cur) == r.prev && on(&r).rejected.is_none()) != closed {
+            let said = on(&r);
+            // One that goes on as another isn't in either list: that one is.
+            if said.renewed.is_none() && (record_hash(cur) == r.prev && said.rejected.is_none()) != closed {
                 found.push((r, cur));
             }
         }
@@ -746,13 +799,14 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
             m.insert("grants".into(), json!(e.grants));
             m.insert("configChange".into(), json!(e.config_change));
         }
-        let Said { comments, rejected, done } = on(&r);
+        let Said { comments, rejected, done, overtaken, .. } = on(&r);
         if closed {
             m.insert("outcome".into(), json!(outcome(cur, &r, rejected.is_some(), done.is_some())));
         }
         m.insert("comments".into(), json!(comments));
         m.insert("rejected".into(), json!(rejected.map(|c| Comment { text: comments::gist(&c.text), ..c })));
         m.insert("done".into(), json!(done));
+        m.insert("overtaken".into(), json!(overtaken));
         out.push(Value::Object(m));
     }
     Ok(json!({ "requests": out }))
@@ -800,12 +854,11 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         Some(ns) => cb.get_ns(ns).await.unwrap_or_default(),
         None => Default::default(),
     };
-    let said = comments::read(store.as_ref(), &About::promotion(env, id)).await?;
-    let done = comments::done(&said).cloned();
-    let talk = talk(said, &names);
-    let rejected = !talk["rejected"].is_null();
+    let about = About::promotion(env, id);
+    let talk = talk(store, &about, comments::read(store.as_ref(), &about).await?, &names).await?;
+    let (rejected, done) = (!talk["rejected"].is_null(), !talk["done"].is_null());
     let open = same && !rejected;
-    let outcome = cur.as_ref().filter(|_| !open).map(|c| outcome(c, &r, rejected, done.is_some()));
+    let outcome = cur.as_ref().filter(|_| !open).map(|c| outcome(c, &r, rejected, done));
     let given = approvals(store, &r).await?;
     let mut req = serde_json::to_value(&r).map_err(|e| err("internal", e.to_string()))?;
     if let Value::Object(m) = &mut req {
@@ -816,7 +869,6 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         "open": open,
         "reopens": same && rejected,
         "outcome": outcome,
-        "done": done,
         "matches": matches,
         "evidence": evidence,
         "evidenceError": evidence_error,
@@ -910,7 +962,12 @@ async fn trust_view(store: &Arc<GuardedStore>) -> R<Value> {
     let revoked: Vec<Value> = t.revoked.iter().map(|(id, (k, why))| json!({ "keyId": id, "principal": k.principal, "reason": why })).collect();
     let rules: Vec<Value> = t.envs.iter().map(|(e, r)| json!({ "env": e, "rule": r })).collect();
     let branches: Vec<Value> = t.branches.iter().map(|(b, r)| json!({ "branch": b, "rule": r })).collect();
-    let pending = pending_trust(store, &t).await?;
+    let mut pending = vec![];
+    if let Some(last) = t.log.last() {
+        for (id, se) in waiting(store.as_ref(), &last.entry).await?.iter().take(MAX_REQUESTS) {
+            pending.push(trust_change(store, &t, &t, id, se).await?);
+        }
+    }
     Ok(json!({
         "trust": {
             "root": t.root,
@@ -927,38 +984,103 @@ async fn trust_view(store: &Arc<GuardedStore>) -> R<Value> {
     }))
 }
 
-/// Trust changes waiting for people's signatures (`pendingtrust/<id>`) that would land next:
-/// what each changes, in words, who proposed it and who approved it so far. Older ones (made
-/// for an earlier head of the log) can never land, so they aren't shown.
-async fn pending_trust(store: &Arc<GuardedStore>, t: &Trust) -> R<Vec<Value>> {
-    let mut out = vec![];
-    let keys = store.list("pendingtrust/").await.map_err(store_fail)?;
-    for k in keys.iter().take(MAX_REQUESTS) {
-        let Some(se) = get_json::<shadow_deploy::SignedEntry>(store, k).await.ok().flatten() else { continue };
-        let e = &se.entry;
-        let prev = e.get("prev").and_then(Value::as_str).unwrap_or_default();
-        let follows = e.get("seq").and_then(Value::as_i64) == Some(t.seq + 1) && t.log.last().is_some_and(|l| shadow_core::hash::hashes_to(prev, &l.entry));
-        if !follows {
-            continue;
-        }
-        let lines = t.describe_change(e);
-        let (signed_by, _) = t.humans_who_signed(e, shadow_deploy::NS_TRUST, &se.sigs, None);
-        let id = &k["pendingtrust/".len()..];
-        let mut v = json!({
-            "id": id,
-            "seq": e.get("seq"),
-            "op": e.get("op"),
-            "by": e.get("by"),
-            "time": e.get("time"),
-            "summary": lines.first(),
-            "lines": lines.get(1..).unwrap_or_default(),
-            "signedBy": signed_by,
-            "needs": t.policy.threshold,
-            "entry": e,
-            "entryText": serde_json::to_string_pretty(e).unwrap_or_default(),
-        });
-        v.as_object_mut().expect("a change is an object").extend(talk(comments::read(store.as_ref(), &About::Trust(id.into())).await?, &Default::default()));
-        out.push(v);
+/// A trust change as its page shows it. `log` is the trust log as it was when it was asked for, and
+/// `t` as it is now: what it changes is said of the log before it.
+async fn trust_change(store: &Arc<GuardedStore>, t: &Trust, log: &Trust, id: &str, se: &SignedEntry) -> R<Value> {
+    let about = About::Trust(id.into());
+    let mut said = talk(store, &about, comments::read(store.as_ref(), &about).await?, &Default::default()).await?;
+    let asked = &se.entry;
+    let landed = t.log.get(log.log.len()).filter(|l| same_change(&l.entry, asked));
+    let prev = asked.get("prev").and_then(Value::as_str).unwrap_or_default();
+    let next = said["renewed"].is_null() && t.log.last().is_some_and(|l| shadow_core::hash::hashes_to(prev, &l.entry));
+    let entry = match landed {
+        Some(l) => l.entry.clone(),
+        None if next => as_of_now(store.as_ref(), asked).await?,
+        None => asked.clone(),
+    };
+    let (mut signed_by, _) = match landed {
+        Some(l) => log.humans_who_signed(&l.entry, NS_TRUST, &l.sigs, None),
+        None => log.humans_who_signed(asked, NS_TRUST, &se.sigs, None),
+    };
+    let same = entry == *asked;
+    if landed.is_none() && !same && !signed_by.is_empty() {
+        // They signed it with what its environment served then.
+        let env = asked.get("env").and_then(Value::as_str).unwrap_or_default();
+        let by = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?.map(|r| r.signer);
+        said.insert("renews".into(), json!({ "id": id, "by": by, "at": null, "env": env, "approvedBy": std::mem::take(&mut signed_by) }));
     }
-    Ok(out)
+    let rejected = !said["rejected"].is_null();
+    let outcome = match landed {
+        Some(_) => Some("done"),
+        None if rejected => Some("rejected"),
+        None => (!next).then_some("closed"),
+    };
+    let lines = log.describe_change(&entry);
+    let mut v = json!({
+        "id": id,
+        "signs": if same { id.to_string() } else { change_id(&entry) },
+        "seq": entry.get("seq"),
+        "op": entry.get("op"),
+        "by": entry.get("by"),
+        "time": entry.get("time"),
+        "summary": lines.first(),
+        "lines": lines.get(1..).unwrap_or_default(),
+        "signedBy": signed_by,
+        "needs": log.policy.threshold,
+        "entryText": serde_json::to_string_pretty(&entry).unwrap_or_default(),
+        "entry": entry,
+        "outcome": outcome,
+        "reopens": rejected && next,
+    });
+    v.as_object_mut().expect("a change is an object").extend(said);
+    Ok(v)
+}
+
+/// The trust log until this entry of it.
+fn log_before(t: &Trust, seq: usize) -> R<Trust> {
+    let mut log = Trust::from_root(t.log.first().cloned().ok_or_else(|| err("trust", "the trust log is empty"))?)?;
+    for se in t.log.iter().take(seq).skip(1) {
+        log.apply(se.clone())?;
+    }
+    Ok(log)
+}
+
+fn seq_of(se: &SignedEntry) -> usize {
+    se.entry.get("seq").and_then(Value::as_u64).unwrap_or_default() as usize
+}
+
+async fn one_trust_change(store: &Arc<GuardedStore>, id: &str) -> R<Value> {
+    let missing = || err("missing", format!("there is no trust change {id}"));
+    let se = get_json::<SignedEntry>(store, &format!("pendingtrust/{id}")).await?.ok_or_else(missing)?;
+    let t = store.trust().await.map_err(store_fail)?.ok_or_else(missing)?;
+    trust_change(store, &t, &log_before(&t, seq_of(&se))?, id, &se).await
+}
+
+/// The trust changes that landed or can't any more, the last one asked for first.
+async fn closed_trust(store: &Arc<GuardedStore>) -> R<Value> {
+    let Some(t) = store.trust().await.map_err(store_fail)? else { return Ok(json!({ "changes": [] })) };
+    let keys = store.list("pendingtrust/").await.map_err(store_fail)?;
+    let read = get_all::<SignedEntry>(store, &keys).await?;
+    let mut all: Vec<(&str, SignedEntry)> = keys.iter().zip(read).filter_map(|(k, se)| Some((&k["pendingtrust/".len()..], se?))).collect();
+    all.retain(|(_, se)| (1..t.log.len()).contains(&seq_of(se)));
+    let asked = |se: &SignedEntry| se.entry.get("time").and_then(Value::as_str).unwrap_or_default().to_string();
+    all.sort_by_cached_key(|(_, se)| Reverse(asked(se)));
+    all.truncate(MAX_REQUESTS);
+    // Each is described as of the log before it, so they are read in the order of the log.
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|i| seq_of(&all[*i].1));
+    let mut log = log_before(&t, 1)?;
+    let mut out: Vec<(usize, Value)> = vec![];
+    for i in order {
+        let (id, se) = &all[i];
+        for next in t.log.iter().take(seq_of(se)).skip(log.log.len()) {
+            log.apply(next.clone())?;
+        }
+        let v = trust_change(store, &t, &log, id, se).await?;
+        if v["renewed"].is_null() {
+            out.push((i, v));
+        }
+    }
+    out.sort_by_key(|(i, _)| *i);
+    Ok(json!({ "changes": out.into_iter().map(|(_, v)| v).collect::<Vec<_>>() }))
 }

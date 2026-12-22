@@ -26,7 +26,9 @@ use shadow_deploy::comments::{self, About, Verdict};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
 use shadow_deploy::records::{
     Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, check_vouched_for, entry_changes, record_hash, record_hash_is, request_id_matches,
+    request_id_of,
 };
+use shadow_deploy::renew::{renew_trust, signed_as_of_now};
 use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, change_ids, parse_trust_key};
 use shadow_deploy::util::{count, now_ms};
@@ -445,8 +447,14 @@ impl GuardedStore {
     }
 
     /// The first trust entry is the root this hub pins from now on. One that names the next key moves
-    /// this hub to it.
+    /// this hub to it. What waited to land beside it goes on after it.
     async fn after_trust_entry(&self, key: &str, body: &str) -> R<()> {
+        if let Some(id) = key.strip_prefix("pendingtrust/")
+            && let Ok(Some(trust)) = self.trust().await
+        {
+            // It waits, whether the one it was says so or not.
+            let _ = signed_as_of_now(self, &trust, id).await;
+        }
         let Some(seq) = parse_trust_key(key) else { return Ok(()) };
         if seq == 0
             && let Some(t) = serde_json::from_str::<SignedEntry>(body).ok().and_then(|se| Trust::from_root(se).ok())
@@ -455,6 +463,10 @@ impl GuardedStore {
             if let Some(f) = &self.opts.on_pin {
                 f(&t.root);
             }
+        }
+        // The entry is in, whether they go on or not.
+        if let Ok(Some(trust)) = self.trust().await {
+            let _ = renew_trust(self, &trust).await;
         }
         let Some(next) = self.next_hub() else { return Ok(()) };
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Ok(()) };
@@ -494,19 +506,22 @@ impl GuardedStore {
         Ok(t)
     }
 
-    /// The request whose approvals let a record in was carried out: that is noted beside it, since
-    /// nothing else tells once its environment moves on. The record is in, whether it can be or not.
+    /// The request that a record carries out is noted as done, since nothing else tells once its
+    /// environment moves on. The record is in, whether it can be or not.
     async fn after_env_record(&self, env: &str, old: &str, new: &str, r#as: Option<&str>) {
         let (Ok(old), Ok(new)) = (serde_json::from_str::<EnvRecord>(old), serde_json::from_str::<EnvRecord>(new)) else { return };
         // Approvals that a record only keeps are for an earlier one.
         let for_this = |a: &&Approval| a.field("prev").is_some_and(|p| record_hash_is(p, &old));
-        if let Some(id) = new.approvals.iter().flatten().find(for_this).and_then(|a| a.field("request")) {
+        let approved = new.approvals.iter().flatten().find(for_this).and_then(|a| a.field("request")).map(str::to_string);
+        // One that needed no approval any more is known by what it asks for.
+        let id = approved.unwrap_or_else(|| request_id_of(env, &record_hash(&old), new.ns.as_deref(), &new.entries, &new.config));
+        if matches!(self.inner.get(&format!("pending/{env}/{id}")).await, Ok(Some(_))) {
             let done = Comment { verdict: Some(Verdict::Done), ..Comment::by(&new.signer, r#as, "") };
-            let _ = comments::add(self, &About::promotion(env, id), done).await;
+            let _ = comments::add(self, &About::promotion(env, &id), done).await;
         }
     }
 
-    async fn trust(&self) -> R<Option<Arc<Trust>>> {
+    pub(crate) async fn trust(&self) -> R<Option<Arc<Trust>>> {
         let cached = self.trust_cache.lock().unwrap().clone();
         if let Some(t) = &cached
             && self.inner.get(&format!("trust/{:06}", t.seq + 1)).await?.is_none()
@@ -795,7 +810,7 @@ impl GuardedStore {
                 se.entry.get("key").and_then(Value::as_str).unwrap_or("no key")
             )));
         }
-        trust::refuse_rejected(self.inner.as_ref(), &se.entry).await.map_err(|e| guard(e.message()))?;
+        trust::refuse_over(self.inner.as_ref(), &se.entry).await.map_err(|e| guard(e.message()))?;
         let root = self.pinned_root();
         let mut copy = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?.ok_or_else(|| guard("no trust root yet"))?;
         copy.apply(se).map_err(|e| guard(e.message()))?;
@@ -878,7 +893,7 @@ impl GuardedStore {
                 continue;
             }
             // What someone rejected isn't carried out, whatever approvals it has.
-            comments::refuse_rejected(self.inner.as_ref(), &About::promotion(env, id)).await.map_err(|e| guard(e.message()))?;
+            comments::refuse_over(self.inner.as_ref(), &About::promotion(env, id)).await.map_err(|e| guard(e.message()))?;
             let req = match self.inner.get(&format!("pending/{env}/{id}")).await {
                 Ok(Some(o)) => serde_json::from_str::<PendingRequest>(&o.body).ok(),
                 _ => None,

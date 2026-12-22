@@ -15,14 +15,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use shadow_codebase::Codebase;
-use shadow_core::error::ShadowError;
+use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, Review};
 use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
+use shadow_deploy::renew::{as_of_now, same_change};
 use shadow_deploy::requests;
 use shadow_deploy::review::format_review;
+use shadow_deploy::trust::change_id;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
 use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
 use shadow_deploy::{
@@ -722,7 +724,14 @@ impl ProjectService {
                         (_, None) => return Ok(json_res(428, &json!({ "error": { "code": "usage", "message": "PUT needs If-None-Match: * or If-Match" } }))),
                         (_, Some(im)) => Some(im),
                     };
+                    let was = match key.strip_prefix("refs/env/") {
+                        Some(env) => self.envs.lock().await.get(env).await.ok().flatten(),
+                        None => None,
+                    };
                     let tag = store.put_if_match_as(&key, &body, etag.as_deref(), Some(tok.responsible())).await.map_err(store_fail)?;
+                    if let (Some((was, _)), Some(_)) = (was, &tag) {
+                        self.envs.lock().await.renew_waiting(&was).await;
+                    }
                     return Ok(match tag {
                         Some(t) => json_res(200, &json!({ "etag": t })),
                         None => empty(412),
@@ -959,7 +968,18 @@ impl ProjectService {
         r
     }
 
+    /// One of the operations on an environment. What else waited for it goes on from there.
     async fn env_op(&self, tok: &TokenRecord, env: &str, op: &str, body: &str) -> R<Response<Body>> {
+        let mut envs = self.envs.lock().await;
+        let was = envs.get(env).await.ok().flatten();
+        let r = self.change_env(&mut envs, tok, env, op, body).await;
+        if let (Some((was, _)), Ok(_)) = (was, &r) {
+            envs.renew_waiting(&was).await;
+        }
+        r
+    }
+
+    async fn change_env(&self, envs: &mut Environments, tok: &TokenRecord, env: &str, op: &str, body: &str) -> R<Response<Body>> {
         if let Some(es) = &tok.envs
             && !es.iter().any(|e| e == env)
         {
@@ -973,12 +993,11 @@ impl ProjectService {
         if op == "delete" && !tok.has("admin") {
             return Err(err("guard", format!("token {} may not delete environments: that needs an admin token", tok.principal)));
         }
-        let mut envs = self.envs.lock().await;
         // Upkeep jobs: they run here, next to the bucket, and are the only way anything is deleted.
         if op == "gc" {
             let num = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| *v >= 0.0);
             let r = collect_garbage(
-                &mut envs,
+                envs,
                 env,
                 &GcOptions {
                     events_older_than_ms: num("eventsOlderThanMs"),
@@ -1085,8 +1104,8 @@ impl ProjectService {
     async fn check_voice(&self, tok: &TokenRecord, key: &str, body: &str) -> R<()> {
         let on = comments::place(key);
         let verdict = on.as_ref().and_then(|_| serde_json::from_str::<Comment>(body).ok()?.verdict);
-        if verdict == Some(Verdict::Done) {
-            return Err(err("guard", "that something was carried out is noted by the store that does it"));
+        if verdict.is_some_and(Verdict::is_note) {
+            return Err(err("guard", "what became of a request is noted by the store that did it"));
         }
         if !machine_principal(tok) {
             return Ok(());
@@ -1402,29 +1421,39 @@ impl ProjectService {
             // when it needs a person's signature): review shows it plainly and issues a challenge over
             // exactly that entry; approve checks the passkey is an enrolled approver's, with user
             // verification, adds its signature and lands the entry once enough people signed. The trust
-            // log's own rules (Trust::apply) decide, as they do for `shadow trust sign`.
-            let id = p.rsplit('/').next().unwrap_or_default().to_string();
-            if !pending_trust_id_ok(&id) || !self.link_ok(&format!("trust/{id}"), k) {
+            // log's own rules (Trust::apply) decide, as they do for `shadow trust sign`. The link stays
+            // good while something else comes first: it leads to what the change goes on as, and a rule is
+            // signed with what its environment serves by now (`as_of_now`). `signs` in the body refuses
+            // that when it isn't what the caller's page showed.
+            let link = p.rsplit('/').next().unwrap_or_default().to_string();
+            if !pending_trust_id_ok(&link) || !self.link_ok(&format!("trust/{link}"), k) {
                 return Err(err("auth", "this link is not valid"));
             }
+            let linked = About::Trust(link);
+            let id = comments::newest(self.guarded.as_ref(), &linked).await?.id();
             let pending_key = format!("pendingtrust/{id}");
             let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
             let cur = self.fs_store.get(&pending_key).await.map_err(store_fail)?.ok_or_else(|| err("missing", format!("no pending trust change {id}")))?;
             let mut se: SignedEntry = serde_json::from_str(&cur.body).map_err(|e| err("trust", format!("{pending_key} is not readable: {e}")))?;
-            let e = se.entry.clone();
+            let e = as_of_now(self.guarded.as_ref(), &se.entry).await?;
+            let same = e == se.entry;
             let prev = e.get("prev").and_then(Value::as_str).unwrap_or_default();
             let follows =
                 e.get("seq").and_then(Value::as_i64) == Some(trust.seq + 1) && trust.log.last().is_some_and(|l| shadow_core::hash::hashes_to(prev, &l.entry));
             if !follows {
-                let landed = e.get("seq").and_then(Value::as_i64).is_some_and(|s| s <= trust.seq) && trust.log.iter().any(|l| l.entry == e);
-                return Err(if landed {
-                    err("exists", format!("trust change {id} is already in the trust log"))
-                } else {
-                    err("stale", format!("trust change {id} no longer follows the trust log: another entry landed first. Propose it again."))
+                let landed = trust.log.iter().any(|l| same_change(&l.entry, &e));
+                return Err(match landed {
+                    true => err("exists", format!("trust change {id} is already in the trust log")),
+                    false => comments::outdated(self.guarded.as_ref(), &About::Trust(id)).await,
                 });
             }
-            comments::refuse_rejected(self.guarded.as_ref(), &About::Trust(id.clone())).await?;
+            comments::refuse_over(self.guarded.as_ref(), &About::Trust(id.clone())).await?;
+            let signs = if same { id.clone() } else { change_id(&e) };
+            if b.get("signs").and_then(Value::as_str).is_some_and(|s| s != signs) {
+                return Err(if linked.id() == id { moved(&id, e["env"].as_str()) } else { comments::outdated(self.guarded.as_ref(), &linked).await });
+            }
             let lines = trust.describe_change(&e);
+            // Signatures that were for what its environment served before don't count.
             let (signed_by, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
             let needs = trust.policy.threshold;
             if p.starts_with("/ui/review-trust/") {
@@ -1439,6 +1468,7 @@ impl ProjectService {
                     200,
                     &json!({
                         "id": id,
+                        "signs": signs,
                         "seq": e.get("seq"),
                         "op": e.get("op"),
                         "by": e.get("by"),
@@ -1460,14 +1490,14 @@ impl ProjectService {
             let signed_entry = {
                 let m = self.issued.lock().unwrap();
                 match m.get(&ch) {
-                    Some(i) if i.ns == NS_TRUST && i.extra["pending"].as_str() == Some(id.as_str()) && i.expires >= now_ms() => i.payload.clone(),
+                    Some(i) if i.ns == NS_TRUST && i.extra["pending"].is_string() && i.expires >= now_ms() => i.payload.clone(),
                     _ => return Err(err("auth", "unknown or expired challenge; reload the page")),
                 }
             };
             self.issued.lock().unwrap().shift_remove(&ch);
             // The entry must still be the one the person saw.
             if signed_entry != e {
-                return Err(err("stale", "the trust change changed while the page was open; reload it"));
+                return Err(moved(&id, e["env"].as_str().filter(|_| signed_entry["prev"] == e["prev"])));
             }
             let key_id = format!("webauthn:{}", a.credential_id);
             let Some(key) = trust.keys.get(&key_id).filter(|x| x.kind == "human") else {
@@ -1485,11 +1515,15 @@ impl ProjectService {
             if !c.human {
                 return Err(err("auth", "the passkey's signature has no presence flag, so it doesn't count as a person's"));
             }
-            se.sigs.retain(|s| s.get("keyId").and_then(Value::as_str) != Some(key_id.as_str()));
-            se.sigs.push(sig);
-            let body = serde_json::to_string(&se).unwrap_or_default();
-            if self.fs_store.put_if_match(&pending_key, &body, Some(cur.etag.as_str())).await.map_err(store_fail)?.is_none() {
-                return Err(err("raced", "someone signed at the same time; reload the page and approve again"));
+            if same {
+                se.sigs.retain(|s| s.get("keyId").and_then(Value::as_str) != Some(key_id.as_str()));
+                se.sigs.push(sig);
+                let body = serde_json::to_string(&se).unwrap_or_default();
+                if self.fs_store.put_if_match(&pending_key, &body, Some(cur.etag.as_str())).await.map_err(store_fail)?.is_none() {
+                    return Err(err("raced", "someone signed at the same time; reload the page and approve again"));
+                }
+            } else {
+                se = SignedEntry { entry: e.clone(), sigs: vec![sig] };
             }
             let summary = lines.first().cloned().unwrap_or_default();
             let seq = trust.seq + 1;
@@ -1505,11 +1539,16 @@ impl ProjectService {
                     if !re(&NEEDS, r"needs \d+ human signature|must sign its own").is_match(&x.message()) {
                         return Err(x);
                     }
+                    if !same {
+                        // It waits for the others as this one.
+                        let body = serde_json::to_string(&se).unwrap_or_default();
+                        self.guarded.put_if_absent(&format!("pendingtrust/{signs}"), &body).await.map_err(store_fail)?;
+                    }
                     let (now_signed, _) = trust.humans_who_signed(&e, NS_TRUST, &se.sigs, None);
                     let more = (needs - now_signed.len() as i64).max(0);
                     let message = if more > 0 {
                         format!(
-                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow trust sign {id}",
+                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow trust sign {signs}",
                             if more == 1 { "" } else { "s" }
                         )
                     } else {
@@ -1678,6 +1717,18 @@ fn trust_screen(id: &str, e: &Value, lines: &[String], signed_by: &[String], nee
     out.push("The exact entry you sign:".into());
     out.push(serde_json::to_string_pretty(e).unwrap_or_default());
     out.join("\n")
+}
+
+/// What someone saw isn't what they would sign by now: its environment changed, or something else
+/// landed in the trust log.
+fn moved(id: &str, env: Option<&str>) -> Fail {
+    let mut detail = Map::new();
+    detail.insert("trust".into(), json!(id));
+    if let Some(env) = env {
+        detail.insert("env".into(), json!(env));
+    }
+    let what = env.map_or("something else landed".into(), |env| format!("{env} changed"));
+    Box::new(ShadowError::new("stale", format!("{what} while the page was open; reload it"), None, detail, DiagParts::default()))
 }
 
 fn trust_root(t: &shadow_deploy::Trust) -> Option<String> {
