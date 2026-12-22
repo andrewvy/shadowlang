@@ -5,9 +5,9 @@
 
 use async_trait::async_trait;
 use serde_json::Value;
-use shadow_codebase::{Codebase, EditRequest};
-use shadow_core::StoredObject;
+use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_core::ast::Def;
+use shadow_core::{StoredObject, hash_of};
 use shadow_store::cache::CachedStore;
 use shadow_store::{MemoryStore, ObjectStore, Result};
 use std::sync::{Arc, Mutex};
@@ -98,6 +98,35 @@ async fn cached_definitions_come_from_disk_and_a_tampered_copy_is_evicted() {
     let e = Codebase::new(Arc::new(CachedStore::new(evil, dir.join("other")))).get_def(&h).await.unwrap_err();
     assert_eq!(e.code, "integrity", "a bad copy in the store itself is refused after one fresh read");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The memory for namespaces has a limit. One that is not held any more, as one this long never
+/// is, comes from the store, and before it is written from what waits to be.
+#[tokio::test]
+async fn a_namespace_that_is_not_held_is_read_again() {
+    let counting = Arc::new(Counting { inner: Arc::new(MemoryStore::new()), gets: Mutex::new(vec![]) });
+    let mut cb = Codebase::new(counting.clone());
+    let hash = hash_of(&Value::Null);
+    let ns: NsMap = (0..10_000).map(|n| (format!("{n:01000}"), hash.clone())).collect();
+    let h = cb.put_ns(&ns);
+    assert_eq!(cb.get_ns(&h).await.unwrap(), ns);
+    assert_eq!(counting.reads(&format!("ns/{h}")), 0);
+    cb.flush().await.unwrap();
+    for n in 1..3 {
+        assert_eq!(cb.get_ns(&h).await.unwrap(), ns);
+        assert_eq!(counting.reads(&format!("ns/{h}")), n);
+    }
+}
+
+/// Codebases share that memory, not what is in it: each finds only what its own store has.
+#[tokio::test]
+async fn a_namespace_in_memory_is_not_there_for_another_store() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    let h = cb.put_ns(&[("f".to_string(), hash_of(&Value::Null))].into());
+    cb.flush().await.unwrap();
+    assert!(cb.get_ns(&h).await.unwrap().contains_key("f"));
+    let e = Codebase::new(Arc::new(MemoryStore::new())).get_ns(&h).await.unwrap_err();
+    assert_eq!(e.code, "missing");
 }
 
 /// What `preload` has loaded with everything it reaches is not walked again, and nothing is taken

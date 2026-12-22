@@ -32,6 +32,7 @@ use shadow_deploy::{
     webauthn_challenge,
 };
 use shadow_store::packhost::{Limits as PackLimits, PackHost, reserved};
+use shadow_store::recent::Share;
 use shadow_store::{DirStore, ObjectStore, StoreError};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -278,7 +279,7 @@ pub struct ProjectService {
     /// The reader for `GET /v1/code/*`, made on first use. Never `envs`: that one is held through whole promotions.
     pub(crate) code: tokio::sync::Mutex<Option<Environments>>,
     /// Answers of `GET /v1/code/*` at a library release, kept because a release never changes (codeview.rs).
-    pub(crate) code_answers: Mutex<crate::codeview::Answers>,
+    pub(crate) code_answers: Share<Arc<String>>,
     writes: tokio::sync::broadcast::Sender<String>,
     stop: tokio::sync::watch::Sender<bool>,
     issued: Mutex<IndexMap<String, Issued>>,
@@ -501,7 +502,7 @@ impl ProjectService {
             setup_guard,
             envs: tokio::sync::Mutex::new(envs),
             code: tokio::sync::Mutex::new(None),
-            code_answers: Mutex::new(Default::default()),
+            code_answers: Share::of(&crate::codeview::ANSWERS),
             writes,
             stop,
             issued: Mutex::new(IndexMap::new()),

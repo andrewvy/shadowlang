@@ -32,7 +32,6 @@
 use crate::service::{Body, ProjectService, TokenRecord, full, json_res};
 use hyper::Response;
 use hyper::header::HeaderValue;
-use indexmap::IndexMap;
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use shadow_codebase::docs::README;
@@ -45,10 +44,11 @@ use shadow_deploy::env_allows;
 use shadow_deploy::records::EnvRecord;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
+use shadow_store::recent::Shared;
 use shadow_tools::docview;
 use shadow_tools::nav::{Navigator, Query, RouteHit, parse_query};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 mod guide;
@@ -88,7 +88,7 @@ const MAX_PARAM: usize = 300;
 const MAX_VERSIONS: usize = 100;
 /// A request that takes longer is dropped.
 const DEADLINE: Duration = Duration::from_secs(30);
-/// Past this many cached definitions and namespaces the reader starts over.
+/// Past this many definitions in memory the reader starts over.
 const READER_CAP: usize = 200_000;
 
 /// Answer `GET /v1/code/<what>`. The caller has checked the token may read.
@@ -128,7 +128,7 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
     let keep = Keep::of(&what, query);
     let key = answer_key(&what, query);
     if keep == Keep::Always
-        && let Some(body) = answers(svc).get(&key)
+        && let Some(body) = svc.code_answers.get(&key)
     {
         return Ok(kept_res(body));
     }
@@ -144,13 +144,13 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
         // A definition's page and search also show environments' routes and test results,
         // which change: those answers are kept only for a store with no environments (a registry).
         let keep = keep == Keep::Always || (keep == Keep::WithoutEnvs && envs.list().await?.is_empty());
-        if keep && let Some(body) = answers(svc).get(&key) {
+        if keep && let Some(body) = svc.code_answers.get(&key) {
             return Ok((body, true));
         }
         let v = answer(envs, tok, &what, query).await?;
         let body: Arc<String> = Arc::new(v.to_string());
         if keep {
-            answers(svc).put(key.clone(), body.clone());
+            svc.code_answers.put(&key, body.clone(), key.len() + body.len());
         }
         Ok((body, keep))
     };
@@ -172,10 +172,10 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
 
 // ---------- answers kept for a release ----------
 
-/// Kept answers, at most this many bytes in all (the least recently used go first).
-const ANSWERS_BYTES: usize = 32 * 1024 * 1024;
-/// An answer bigger than this is not kept.
-const ANSWER_MAX: usize = 4 * 1024 * 1024;
+/// How much of the answers used last is held for all projects, in bytes.
+const ANSWERS_BYTES: usize = 32 << 20;
+
+pub(crate) static ANSWERS: LazyLock<Shared<Arc<String>>> = LazyLock::new(|| Shared::new(ANSWERS_BYTES));
 
 /// Whether an answer may be kept: everything read at `release:<hash>` is fixed by that hash
 /// (the release names its namespace, doc map and notes, and is checked against its key), so
@@ -206,40 +206,6 @@ fn answer_key(what: &str, query: &HashMap<String, String>) -> String {
     let mut q: Vec<(&String, &String)> = query.iter().collect();
     q.sort();
     json!([what, q]).to_string()
-}
-
-/// Answers kept by key, oldest use first.
-#[derive(Default)]
-pub(crate) struct Answers {
-    map: IndexMap<String, Arc<String>>,
-    bytes: usize,
-}
-
-impl Answers {
-    fn get(&mut self, key: &str) -> Option<Arc<String>> {
-        let i = self.map.get_index_of(key)?;
-        let last = self.map.len() - 1;
-        self.map.move_index(i, last);
-        self.map.get_index(last).map(|(_, v)| v.clone())
-    }
-
-    fn put(&mut self, key: String, body: Arc<String>) {
-        if body.len() > ANSWER_MAX {
-            return;
-        }
-        self.bytes += body.len() + key.len();
-        if let Some(old) = self.map.insert(key.clone(), body) {
-            self.bytes -= old.len() + key.len();
-        }
-        while self.bytes > ANSWERS_BYTES {
-            let Some((k, v)) = self.map.shift_remove_index(0) else { break };
-            self.bytes -= v.len() + k.len();
-        }
-    }
-}
-
-fn answers(svc: &ProjectService) -> std::sync::MutexGuard<'_, Answers> {
-    svc.code_answers.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn body_res(body: &str) -> Response<Body> {
@@ -1307,28 +1273,5 @@ mod tests {
         // A value holding what would separate two parameters is still one value.
         assert_ne!(answer_key("doc", &q(&[("a", "b\nc=")])), answer_key("doc", &q(&[("a", "b"), ("c", "")])));
         assert_ne!(answer_key("doc", &q(&[("a", "b&c=")])), answer_key("doc", &q(&[("a", "b"), ("c", "")])));
-    }
-
-    #[test]
-    fn kept_answers_drop_the_least_recently_used_past_the_limit() {
-        let mut a = Answers::default();
-        let big = Arc::new("x".repeat(ANSWER_MAX - 100));
-        let fit = ANSWERS_BYTES / ANSWER_MAX;
-        for i in 0..fit {
-            a.put(i.to_string(), big.clone());
-        }
-        assert!((0..fit).all(|i| a.get(&i.to_string()).is_some()), "all fit");
-        assert!(a.get("0").is_some(), "used last, so kept");
-        a.put("more".into(), big.clone());
-        assert!(a.get("1").is_none(), "the least recently used went");
-        assert!(a.get("0").is_some() && a.get("more").is_some());
-        assert!(a.bytes <= ANSWERS_BYTES);
-        // Putting a key again replaces it without counting it twice.
-        let before = a.bytes;
-        a.put("more".into(), big.clone());
-        assert_eq!(a.bytes, before);
-        // Too big to keep at all.
-        a.put("huge".into(), Arc::new("x".repeat(ANSWER_MAX + 1)));
-        assert!(a.get("huge").is_none());
     }
 }

@@ -45,6 +45,7 @@ use shadow_core::{hash_of, nested, short_hash};
 use shadow_lang::core::{direct_deps, is_builtin_typedef, unknown_builtin, walk_expr};
 use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
+use shadow_store::recent::{Share, Shared};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -54,7 +55,8 @@ use std::sync::{Arc, LazyLock};
 /// to where the names leave that open (see [`names`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NsMap {
-    names: IndexMap<String, String>,
+    /// Copies of a namespace share them until one of the copies changes.
+    names: Arc<IndexMap<String, String>>,
     friends: Friends,
     written: Written,
     /// Where a library's docs are read against its namespace ([`docs::docs_ns`]): the alias
@@ -105,13 +107,13 @@ impl std::ops::Deref for NsMap {
 
 impl std::ops::DerefMut for NsMap {
     fn deref_mut(&mut self) -> &mut IndexMap<String, String> {
-        &mut self.names
+        Arc::make_mut(&mut self.names)
     }
 }
 
 impl From<IndexMap<String, String>> for NsMap {
     fn from(names: IndexMap<String, String>) -> NsMap {
-        NsMap { names, ..NsMap::default() }
+        NsMap { names: names.into(), ..NsMap::default() }
     }
 }
 
@@ -131,7 +133,7 @@ impl IntoIterator for NsMap {
     type Item = (String, String);
     type IntoIter = indexmap::map::IntoIter<String, String>;
     fn into_iter(self) -> Self::IntoIter {
-        self.names.into_iter()
+        Arc::unwrap_or_clone(self.names).into_iter()
     }
 }
 
@@ -315,7 +317,7 @@ fn read_ns(h: &str, body: &str) -> CbResult<NsMap> {
     if let Some(part) = s.newer.keys().next() {
         return Err(newer(format!("namespace {} keeps `{part}`, which", short_hash(h))));
     }
-    Ok(NsMap { names: s.names, friends: s.friends, written: s.written, alias: None })
+    Ok(NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None })
 }
 
 /// Below this many definitions, checking on other threads costs more than it saves.
@@ -369,6 +371,13 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
 static BUILT_IN_TYPES: LazyLock<Vec<(String, Arc<Def>)>> =
     LazyLock::new(|| shadow_lang::core::tables().typedefs.iter().map(|(name, d)| (name.clone(), Arc::new(Def::Type(d.clone())))).collect());
 
+/// How much of the namespaces that codebases read or made last is held for all of them, in bytes.
+/// Parsed, one takes about twice as much as its text. Each version of a project has its own, with
+/// all of the project's names.
+const NAMESPACES_BYTES: usize = 32 << 20;
+
+static NAMESPACES: LazyLock<Shared<NsMap>> = LazyLock::new(|| Shared::new(NAMESPACES_BYTES));
+
 pub struct Codebase {
     pub store: Arc<dyn ObjectStore>,
     /// What the process holds for all codebases, to look for things before the store is asked.
@@ -376,7 +385,7 @@ pub struct Codebase {
     defs: HashMap<String, Arc<Def>>,
     /// Stored objects by key, as read or written, for bundles.
     stored: HashMap<String, Arc<StoredDef>>,
-    ns_cache: HashMap<String, NsMap>,
+    namespaces: Share<NsMap>,
     /// Content-addressed writes not sent yet.
     unsent: Vec<(String, String)>,
     /// The library that the branch being edited is (`shadow lib name`): its tables are made under
@@ -414,7 +423,7 @@ impl Codebase {
             shelves: Vec::new(),
             defs: HashMap::new(),
             stored: HashMap::new(),
-            ns_cache: HashMap::new(),
+            namespaces: Share::of(&NAMESPACES),
             unsent: Vec::new(),
             library: None,
             doc_cache: HashMap::new(),
@@ -472,9 +481,9 @@ impl Codebase {
         self.defs.clone()
     }
 
-    /// How many definitions and namespaces this reader holds in memory.
+    /// How many definitions this codebase holds in memory.
     pub fn cached(&self) -> usize {
-        self.defs.len() + self.ns_cache.len()
+        self.defs.len()
     }
 
     pub fn is_loaded(&self, h: &str) -> bool {
@@ -676,19 +685,24 @@ impl Codebase {
     }
 
     pub async fn get_ns(&mut self, h: &str) -> CbResult<NsMap> {
-        if let Some(c) = self.ns_cache.get(h).or_else(|| self.on_shelf(|s| s.namespaces.get(h))) {
-            return Ok(c.clone());
+        if let Some(ns) = self.namespaces.get(h).or_else(|| self.on_shelf(|s| s.namespaces.get(h)).cloned()) {
+            return Ok(ns);
         }
-        let o = self.store.get(&format!("ns/{h}")).await.map_err(store_err)?;
-        let Some(o) = o else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
-        let ns = read_ns(h, &o.body)?;
-        self.ns_cache.insert(h.to_string(), ns.clone());
+        let key = format!("ns/{h}");
+        let body = match self.unsent.iter().find(|(k, _)| *k == key) {
+            Some((_, body)) => Some(body.clone()),
+            None => self.store.get_body(&key).await.map_err(store_err)?,
+        };
+        let Some(body) = body else { return Err(err("missing", format!("namespace {} is not in the store", short_hash(h)))) };
+        let ns = read_ns(h, &body)?;
+        self.namespaces.put(h, ns.clone(), 2 * body.len());
         Ok(ns)
     }
 
     /// Store a namespace (sorted by name). Returns its hash.
     pub fn put_ns(&mut self, ns: &NsMap) -> String {
-        let NsMap { mut names, mut friends, mut written, .. } = ns.clone();
+        let NsMap { names, mut friends, mut written, .. } = ns.clone();
+        let mut names = Arc::unwrap_or_clone(names);
         names.sort_by(|a, _, b, _| utf16_cmp(a, b));
         friends.sort_by(|a, _, b, _| utf16_cmp(a, b));
         written.sort_by(|a, _, b, _| utf16_cmp(a, b));
@@ -696,8 +710,9 @@ impl Codebase {
         let v = shadow_core::hash::version_for(names.values().map(String::as_str));
         let s = StoredNs { v: 1, names, friends, written, newer: IndexMap::new() };
         let h = shadow_core::hash::try_hash_with(v, &s.hashed()).expect("names always hash");
-        self.put_object(format!("ns/{h}"), serde_json::to_string(&s).unwrap());
-        self.ns_cache.insert(h.clone(), NsMap { names: s.names, friends: s.friends, written: s.written, alias: None });
+        let body = serde_json::to_string(&s).unwrap();
+        self.namespaces.put(&h, NsMap { names: s.names.into(), friends: s.friends, written: s.written, alias: None }, 2 * body.len());
+        self.put_object(format!("ns/{h}"), body);
         h
     }
 
