@@ -417,6 +417,22 @@
    }
   ],
   [
+   "S0344",
+   {
+    "title": "a label where it does nothing",
+    "text": "A label is read in the signature of a function, on the fields of a record and on the operations of an effect. Everywhere else data keeps the label that it has: a variable has the label of its value, a lambda's parameter that of what the lambda is called with, and a trait's method returns what its arguments carry. A label written there would look as if it did something, so it is an error:\n\n    let to: Text @Personal = u.email;                    // S0344\n    let to = u.email;                                    // already personal\n\n    type Contact = Email(Text @Personal) | Nobody        // S0344\n    type Address = { email: Text @Personal }\n    type Contact = Email(Address) | Nobody",
+    "next": "leave the label out, or put it on the parameter, the result, the field or the operation that the data goes through"
+   }
+  ],
+  [
+   "S0345",
+   {
+    "title": "labelled data goes to a function whose type doesn't say so",
+    "text": "Of a function that is called by its name, the checker reads the code to see where its arguments go. Of one that comes as a value, such as a parameter or the field of a record, only the type is known, and the function may log what it is given. So it takes labelled data only if its type says that it does:\n\n    fn tell(u: User, send: fn(Text) -> Unit / {Net}): Unit / {Net} { send(u.email) }              // S0345\n    fn tell(u: User, send: fn(Text @Personal) -> Unit / {Net}): Unit / {Net} { send(u.email) }\n\nWhoever calls `tell` then has to give it a function that may have personal data: not one that logs it. A function whose type performs nothing, such as `fn(Text) -> Int`, needs no label. All it can do is give the data back, and its result has the label then.\n\nThe same goes for an effect of your own, since any handler may answer it, so its declaration says what it takes: `effect Mail { fn send(to: Text @Personal, body: Text): Unit }`.\n\nThree things have no place for a label, and take only Public data: `Fail.fail`, because whoever catches a failure may log it, a trait's method that performs something, and what a guard lets through to the routes behind it. A record that has a labelled field is fine in all of them.",
+    "next": "label what the function or the operation takes, as in `fn(Text @Personal) -> Unit`, or say why it is fine with `asPublic(value, \"reason\")`"
+   }
+  ],
+  [
    "S0401",
    {
     "title": "undeclared effect",

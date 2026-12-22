@@ -1,7 +1,8 @@
 //! Merge requests: open, comment, mark, revise, merge and close, against a store in memory.
 
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_deploy::requests::{self, Opening};
+use shadow_deploy::comments::{self, About, Comment};
+use shadow_deploy::requests::{self, Opening, Request};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
 
@@ -17,6 +18,10 @@ async fn edit(cb: &mut Codebase, branch: &str, src: &str, intent: &str, author: 
 }
 
 const BASE: &str = "fn f(): Int { 1 }\nfn g(): Int { 2 }\nfn c(): Int { f() + g() }\n";
+
+fn say(who: &str, text: &str) -> Comment {
+    Comment::by(who, None, text)
+}
 
 fn opening(source: &str, title: &str) -> Opening {
     Opening { source: source.into(), target: "main".into(), title: title.into(), description: "Why it helps".into() }
@@ -51,13 +56,19 @@ async fn a_request_shows_what_it_brings_and_merges_exactly_that() {
     assert_eq!(v.names[0].name, "f");
 
     // Comments, in order, and a mark.
-    requests::comment(cb.store.as_ref(), 1, "human:ada", None, "Why ten?", Some(("f", f.after.as_deref().unwrap()))).await.unwrap();
-    requests::comment(cb.store.as_ref(), 1, "agent:claude", None, "The tests want it", None).await.unwrap();
-    assert!(requests::comment(cb.store.as_ref(), 1, "human:ada", None, "  ", None).await.is_err());
+    let why = Comment { name: Some("f".into()), hash: f.after.clone(), line: Some(2), quote: Some("  10".into()), ..say("human:ada", "Why ten?") };
+    requests::comment(cb.store.as_ref(), 1, why).await.unwrap();
+    requests::comment(cb.store.as_ref(), 1, say("agent:claude", "The tests want it")).await.unwrap();
+    assert!(requests::comment(cb.store.as_ref(), 1, say("human:ada", "  ")).await.is_err());
+    // A line belongs to a definition, and counts from 1.
+    for (name, line) in [(None, Some(2)), (f.after.clone(), Some(0))] {
+        let c = Comment { name: name.clone(), hash: name, line, ..say("human:ada", "Where?") };
+        assert!(requests::comment(cb.store.as_ref(), 1, c).await.is_err());
+    }
     requests::looks_good(cb.store.as_ref(), 1, "human:ada").await.unwrap();
     let v = requests::view(&mut cb, None, 1).await.unwrap();
     assert_eq!(v.comments.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["Why ten?", "The tests want it"]);
-    assert_eq!(v.comments[0].name.as_deref(), Some("f"));
+    assert_eq!((v.comments[0].name.as_deref(), v.comments[0].line, v.comments[0].quote.as_deref()), (Some("f"), Some(2), Some("  10")));
     assert_eq!(v.request.looks_good, vec!["human:ada"]);
 
     // A later edit on the branch isn't offered until the request is revised.
@@ -246,9 +257,125 @@ async fn closing_and_reopening_and_what_a_request_refuses() {
     assert_eq!(r.state, "closed");
     assert!(requests::merge(&mut cb, None, 1, "human:ada").await.is_err());
     assert!(requests::looks_good(cb.store.as_ref(), 1, "human:ada").await.is_err());
-    let r = requests::reopen(cb.store.as_ref(), 1).await.unwrap();
+    let r = requests::reopen(cb.store.as_ref(), 1, say("agent:claude", "")).await.unwrap();
     assert_eq!((r.state.as_str(), r.closed.is_none()), ("open", true));
     assert!(requests::view(&mut cb, None, 9).await.is_err());
+}
+
+/// A request that an agent opened, for the agent's own change.
+async fn offered(cb: &mut Codebase) -> Request {
+    edit(cb, "main", BASE, "base", "human:ada").await;
+    cb.fork("main", "ten").await.unwrap();
+    edit(cb, "ten", "fn f(): Int { 10 }", "Ten instead of one", "agent:claude").await;
+    requests::open(cb, &opening("ten", "Make f ten"), "agent:claude", Some("human:ada")).await.unwrap()
+}
+
+#[tokio::test]
+async fn who_asks_for_changes_keeps_agents_from_merging_until_it_looks_good_to_them() {
+    let mut cb = fresh().await;
+    offered(&mut cb).await;
+    let store = cb.store.clone();
+    let store = store.as_ref();
+    requests::looks_good(store, 1, "human:ada").await.unwrap();
+    assert!(requests::ask_changes(store, 1, say("human:ada", " ")).await.is_err(), "it says what should change");
+    assert!(requests::ask_changes(store, 1, say("agent:claude", "Better")).await.is_err(), "its author changes it instead");
+    let r = requests::ask_changes(store, 1, say("human:ada", "Eleven, please")).await.unwrap();
+    assert_eq!((r.asks.len(), r.asks[0].by.as_str(), r.asks[0].rev, r.looks_good.len()), (1, "human:ada", 1, 0));
+    let said = &requests::view(&mut cb, None, 1).await.unwrap().comments[0];
+    assert_eq!((said.text.as_str(), said.verdict), ("Eleven, please", Some(requests::Verdict::Changes)));
+
+    let e = requests::merge(&mut cb, None, 1, "agent:claude").await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.text.contains("human:ada asked for changes")), ("pending", true), "{}", e.text);
+    // Revised, it is for whoever asked to say so; someone else's word doesn't count for theirs.
+    edit(&mut cb, "ten", "fn f(): Int { 11 }", "Eleven", "agent:claude").await;
+    let r = requests::revise(&mut cb, 1, "agent:claude").await.unwrap();
+    assert_eq!((r.asks.len(), r.asks[0].rev, r.revisions.len()), (1, 1, 2));
+    requests::looks_good(store, 1, "human:bo").await.unwrap();
+    let e = requests::merge(&mut cb, None, 1, "agent:claude").await.unwrap_err();
+    assert!(e.text.contains("human:ada looks again"), "{}", e.text);
+    // Asking again is about what is there now.
+    let r = requests::ask_changes(store, 1, say("human:ada", "And a test")).await.unwrap();
+    assert_eq!((r.asks.len(), r.asks[0].rev), (1, 2));
+    let r = requests::looks_good(store, 1, "human:ada").await.unwrap();
+    assert_eq!((r.asks.len(), r.looks_good.len()), (0, 2));
+    requests::merge(&mut cb, None, 1, "agent:claude").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_person_merges_past_an_ask() {
+    let mut cb = fresh().await;
+    offered(&mut cb).await;
+    requests::ask_changes(cb.store.as_ref(), 1, say("human:ada", "Eleven, please")).await.unwrap();
+    let (r, _) = requests::merge(&mut cb, None, 1, "human:bo").await.unwrap();
+    assert_eq!((r.state.as_str(), r.asks.len()), ("merged", 1), "it still says who asked");
+    assert!(requests::ask_changes(cb.store.as_ref(), 1, say("human:ada", "Too late")).await.is_err());
+}
+
+#[tokio::test]
+async fn a_person_reopens_what_a_person_rejected() {
+    let mut cb = fresh().await;
+    offered(&mut cb).await;
+    let store = cb.store.clone();
+    let store = store.as_ref();
+    let r = requests::reject(store, 1, say("human:ada", "We drop f instead")).await.unwrap();
+    assert_eq!((r.state.as_str(), r.closed.as_ref().map(|d| (d.by.as_str(), d.rejected))), ("closed", Some(("human:ada", true))));
+    // Whoever goes on with it reads who rejected it.
+    let e = requests::merge(&mut cb, None, 1, "human:ada").await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.text.as_str(), &e.detail["request"]), ("rejected", "human:ada rejected request #1", &serde_json::json!(1)));
+    assert!(requests::reject(store, 1, say("human:ada", "")).await.is_err(), "it is closed");
+    let e = requests::reopen(store, 1, say("agent:claude", "")).await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.text.contains("Only a person")), ("guard", true), "{}", e.text);
+    assert_eq!(requests::reopen(store, 1, say("human:bo", "We need it after all")).await.unwrap().state, "open");
+    // It needs no reason, and what an agent rejected or closed, an agent reopens.
+    requests::reject(store, 1, say("agent:reviewer", "")).await.unwrap();
+    requests::reopen(store, 1, say("agent:claude", "")).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    let (rejected, reopened) = (Some(requests::Verdict::Rejected), Some(requests::Verdict::Reopened));
+    assert_eq!(
+        v.comments.iter().map(|c| (c.author.as_str(), c.verdict, c.text.as_str())).collect::<Vec<_>>(),
+        [
+            ("human:ada", rejected, "We drop f instead"),
+            ("human:bo", reopened, "We need it after all"),
+            ("agent:reviewer", rejected, ""),
+            ("agent:claude", reopened, "")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_agent_that_writes_a_record_itself_cant_speak_for_a_person() {
+    let mut cb = fresh().await;
+    offered(&mut cb).await;
+    let store = cb.store.clone();
+    let store = store.as_ref();
+    let ask = |by: &str| requests::Ask { by: by.into(), at: "now".into(), rev: 1 };
+    let done = |by: &str, rejected| Some(requests::Done { by: by.into(), at: "now".into(), rejected });
+    let refused = |old: &Request, change: &dyn Fn(&mut Request)| {
+        let mut new = old.clone();
+        change(&mut new);
+        requests::speaks_for_people(Some(old), &new)
+    };
+    let r = requests::ask_changes(store, 1, say("human:ada", "Eleven, please")).await.unwrap();
+    // What an agent says itself is its own to say.
+    assert_eq!(refused(&r, &|r| r.looks_good.push("agent:claude".into())), None);
+    assert_eq!(refused(&r, &|r| r.asks.push(ask("agent:reviewer"))), None);
+    assert_eq!(refused(&r, &|r| (r.state, r.closed) = ("closed".into(), done("agent:claude", false))), None);
+    let bad: [&dyn Fn(&mut Request); 6] = [
+        &|r| r.asks.clear(),
+        &|r| r.asks[0].rev = 2,
+        &|r| r.asks.push(ask("human:bo")),
+        &|r| r.looks_good.push("human:bo".into()),
+        &|r| (r.state, r.closed) = ("closed".into(), done("human:bo", true)),
+        &|r| r.state = "merged".into(),
+    ];
+    for (i, change) in bad.iter().enumerate() {
+        assert!(refused(&r, change).is_some(), "{i}");
+    }
+    let r = requests::reject(store, 1, say("human:ada", "No")).await.unwrap();
+    assert!(refused(&r, &|r| (r.state, r.closed) = ("open".into(), None)).is_some());
+    assert!(refused(&r, &|r| r.closed = done("agent:claude", false)).is_some());
+    let new = Request { looks_good: vec!["human:ada".into()], ..r.clone() };
+    assert!(requests::speaks_for_people(None, &new).is_some(), "nor on a new one");
 }
 
 #[test]
@@ -257,9 +384,12 @@ fn keys_and_line_diffs() {
     assert_eq!(requests::number_of_key("requests/seq"), None);
     assert_eq!(requests::number_of_key("requests/012"), None);
     assert_eq!(requests::number_of_key("requests/12/x"), None);
-    assert_eq!(requests::comment_key("comments/12/0001-ab"), Some((12, "0001-ab")));
-    assert_eq!(requests::comment_key("comments/12/a/b"), None);
-    assert_eq!(requests::comment_key("comments/012/a"), None);
+    assert_eq!(comments::place("comments/12/0001-ab"), Some((About::Request(12), "0001-ab")));
+    assert_eq!(comments::place("comments/env/live/req_1a/000001"), Some((About::promotion("live", "req_1a"), "000001")));
+    assert_eq!(comments::place("comments/trust/0a1b/000001"), Some((About::Trust("0a1b".into()), "000001")));
+    for key in ["comments/12/a/b", "comments/012/a", "comments/12", "comments/env/live/000001", "comments/env/a b/req_1/1", "comments/x/1/1", "comments/12/"] {
+        assert_eq!(comments::place(key), None, "{key}");
+    }
     let d = requests::line_diff("a\nb\nc", "a\nx\nc");
     assert_eq!(d.iter().map(|l| format!("{}{}", l.op, l.text)).collect::<Vec<_>>(), vec![" a", "-b", "+x", " c"]);
 }
@@ -337,6 +467,16 @@ async fn main_takes_an_agents_changes_only_once_a_person_approves_what_was_offer
     let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
     assert_eq!(v.approval.as_ref().map(|a| (a.covered, a.approved_by.clone())), Some((true, vec!["human:ada".to_string()])));
     assert!(v.mergeable);
+
+    // It doesn't count while whoever gave it asks for changes.
+    let r = requests::ask_changes(cb.store.as_ref(), 1, say("human:ada", "Wait, eleven")).await.unwrap();
+    assert_eq!(r.asks.len(), 1);
+    let blocked = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+    assert_eq!(blocked.approval.map(|a| (a.covered, a.approved_by.len())), Some((false, 0)));
+    // Approving takes the ask back.
+    requests::submit_approval(cb.store.as_ref(), &trust, &approve(&ada, &v, NS_MERGE)).await.unwrap();
+    let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+    assert_eq!((v.request.asks.len(), v.mergeable), (0, true));
 
     // The approval carries over while only main moves...
     edit(&mut cb, "main", "fn g(): Int { 3 }", "Three", "human:bo").await;

@@ -1,30 +1,36 @@
-//! Read-only views of a project's environments, promotion requests and trust log, for the
-//! Hub's web pages (`GET /v1/deploy/*`). Everything here is built from objects the store
-//! already keeps (`refs/env/*`, `evidence/*`, `pending/*`, `approvals/*`, `trust/*`, patches);
+//! Views of a project's environments, promotion requests and trust log, for the Hub's web pages
+//! (`GET /v1/deploy/*`). Everything here is built from objects the store already keeps
+//! (`refs/env/*`, `evidence/*`, `pending/*`, `approvals/*`, `comments/*`, `trust/*`, patches);
 //! nothing is written, except that a review of an open promote request rebuilds its evidence
-//! with cached test results, as the store's approval page does with fresh ones.
+//! with cached test results, as the store's approval page does with fresh ones. What people say
+//! about a promotion or a trust change is the only thing a call here writes (`POST`).
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
 //! | `/v1/deploy/envs[?env=]` | `{envs: [{env, seq, ns, signer, hubSigned, strict, rule, grants, evidence, routes: [{route, handler, hash, effects}], schedules: [{name, when, handler, hash, effects, state, next}], history: [{ns, routes, approvedBy}], rolledBack: [ns], versions: [{ns, change: {author, intent, time}}]}]}`; `versions` is every one in `ns`, `history` and `rolledBack`, newest code first, so a rollback never moves one, each with the change that made it (null when no branch within reach has it); a schedule's `state` is `"live"`, `"starts"` or `"stops"` (staged: at the next promote), `next` its next planned runs while it is live |
 //! | `/v1/deploy/line[?branch=main][&room=][&before=<id>][&env=][&branches=1]` | `{branch, changes: [{id, base, ns, author, intent, time, skipped}], more, envs: [{env, ns, branch, at, behind, ahead, changes}], versions, branches}`: the branch's changes, newest first, and where each environment stands on them. `at` is the change up to which it has everything, `behind` how many it lacks, `ahead` how many it has that the branch doesn't (the newest few in `changes`), `branch` the branch it is on: this one when it is not ahead. All are null for a version too far back, or on no branch. A change an environment stands on is there though it comes after the first `room` ones; `skipped` says how many were left out before it. With `before`, the ones older than that change, and only the environments that run one of them. With `env`, every version that environment ran in the same way (`versions`, newest code first). With `branches=1`, the other branches too, each `{name, ns, change, branch, at, behind, ahead}`, newest first |
-//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals}]}`, open ones, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones (made for an older record, so never usable), newest first, each with `outcome`: `"done"` when the environment has run the version since, else `"closed"` |
-//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals}`; `evidence` of an open one of any kind, `outcome` of a closed one, as in the list |
-//! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText}]}}` |
+//! | `/v1/deploy/requests[?env=][&state=closed]` | `{requests: [{id, env, kind, from, ns, initiator, responsible, created, needs, title, changes, defs, routes, schedules, approvedBy, approvals, comments, rejected}]}`, open ones, `comments` being how many there are, `title` being what its newest change says and `changes` how many it brings (50 at most), `schedules` being `[{name, change, was, when, handler, hash, effects}]` with `change` `"added"`, `"changed"` (its time or its code) or `"removed"`; with `state=closed` the closed ones, newest first, each with `outcome`: `"rejected"` (`rejected` is the comment that says so), or for one made for an older record, so never usable, `"done"` when the environment has run the version since, else `"closed"` |
+//! | `/v1/deploy/review?env=&id=` | `{request, open, outcome, matches, evidence, evidenceError, intents, defs, routes, schedules, approvedBy, approvals, comments, moreComments, rejected, reopens}`; `evidence` of one whose environment is still as it was when it was asked for, `outcome` of a closed one, as in the list; `comments` as a merge request has them; `reopens`: it is rejected, and can be reopened |
+//! | `/v1/deploy/trust` | `{trust: null}` or `{trust: {root, seq, policy, hubKey, envs, keys, revoked, log, pending: [{id, seq, op, by, time, summary, lines, signedBy, needs, entry, entryText, comments, moreComments, rejected}]}}`, the rejected ones in `pending` too while they could still land |
+//! | `/v1/deploy/requests/<env>/<id>/comments`, `/v1/deploy/trust/<id>/comments` | `{comments, moreComments, rejected}` alone, without working out what the request does; with `?of=<id>,<id>`, `{comments}`: these whole |
+//! | `POST /v1/deploy/requests/<env>/<id>/<comment\|reject\|reopen>` | the comment that keeps it, from `{text}`, and for `comment` `{name, hash, line}` when it is about a definition or a line of it (the store adds what the line says) |
+//! | `POST /v1/deploy/trust/<id>/<comment\|reject\|reopen>` | the same for a trust change |
 //!
 //! A token limited to some environments sees only theirs (the trust log is everyone's, as in
 //! `/v1/list`). Lists are bounded.
 
 use crate::guard::GuardedStore;
+use crate::requestview::{may_write, names_of, read_json, said};
 use crate::service::{Body, TokenRecord, json_res};
 use hyper::Response;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
 use shadow_deploy::Trust;
+use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::compare::History;
 use shadow_deploy::env::Environments;
 use shadow_deploy::lineage::{self, Line, Stand, Step};
@@ -90,12 +96,29 @@ pub(crate) async fn handle(
         "/v1/deploy/review" => {
             let id = query.get("id").cloned().unwrap_or_default();
             let Some(env) = only else { return Err(err("usage", "review needs ?env=<environment>&id=<request>")) };
-            if id.is_empty() || id.len() > 128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c)) {
+            if !id_ok(&id) {
                 return Err(err("usage", "review needs ?env=<environment>&id=<request>"));
             }
             review(store, envs, tok, &env, &id).await?
         }
         "/v1/deploy/trust" => trust_view(store).await?,
+        _ if p.ends_with("/comments") => {
+            let (about, _) = spoken_of(tok, p)?;
+            let names = match &about {
+                About::Promotion { .. } => comments::versions(&mut codebase(store), &about).await?.1,
+                _ => Default::default(),
+            };
+            let mut all = comments::read(store.as_ref(), &about).await?;
+            match query.contains_key("of") {
+                true => {
+                    let of = names_of(query)?;
+                    all.retain(|c| of.contains(&c.id.as_str()));
+                    lay_out(&mut all, &names);
+                    json!({ "comments": all })
+                }
+                false => Value::Object(talk(all, &names)),
+            }
+        }
         _ => return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } }))),
     };
     Ok(json_res(200, &v))
@@ -103,6 +126,63 @@ pub(crate) async fn handle(
 
 fn env_ok(e: &str) -> bool {
     !e.is_empty() && e.len() <= 64 && e.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+fn id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+
+fn codebase(store: &Arc<GuardedStore>) -> Codebase {
+    let s: Arc<dyn ObjectStore> = store.clone();
+    Codebase::new(s)
+}
+
+/// The promotion or the trust change that `/v1/deploy/requests/<env>/<id>/<op>` or
+/// `/v1/deploy/trust/<id>/<op>` names, if this token may see it, and the op.
+fn spoken_of<'a>(tok: &TokenRecord, p: &'a str) -> R<(About, &'a str)> {
+    match p.split('/').skip(3).collect::<Vec<_>>()[..] {
+        ["requests", env, id, op] if env_ok(env) && id_ok(id) => match sees(tok, env) {
+            true => Ok((About::promotion(env, id), op)),
+            false => Err(err("guard", format!("token {} may not see {env}", tok.principal))),
+        },
+        ["trust", id, op] if id_ok(id) => Ok((About::Trust(id.into()), op)),
+        _ => Err(err("missing", format!("no such endpoint {p}"))),
+    }
+}
+
+/// `POST /v1/deploy/*`: someone comments on a promotion or a trust change, rejects it or reopens
+/// it. The rules are shadow_deploy::comments.
+pub(crate) async fn say(store: &Arc<GuardedStore>, tok: &TokenRecord, p: &str, body: &str) -> R<Response<Body>> {
+    let (about, op) = spoken_of(tok, p)?;
+    if !may_write(tok) {
+        return Err(err("guard", format!("token {} may not comment on this", tok.principal)));
+    }
+    let c = said(tok, &read_json(body)?)?;
+    let s = store.as_ref();
+    let c = match op {
+        "comment" => comments::comment(s, &about, comments::quoted(&mut codebase(store), &about, c).await?).await?,
+        "reject" => comments::reject(s, &about, c).await?,
+        "reopen" => comments::reopen(s, &about, c).await?,
+        _ => return Err(err("missing", format!("no such endpoint {p}"))),
+    };
+    Ok(json_res(200, &json!(c)))
+}
+
+/// What people said about a promotion or a trust change, as its page shows it: `comments`,
+/// `moreComments` and `rejected`. `names`: the code they may name in it.
+fn talk(mut all: Vec<Comment>, names: &NsMap) -> Map<String, Value> {
+    let rejected = comments::last_word(&all).cloned();
+    lay_out(&mut all, names);
+    comments::shorten(&mut all);
+    let mut m = Map::new();
+    m.insert("moreComments".into(), json!(comments::before(&all)));
+    m.insert("comments".into(), json!(all));
+    m.insert("rejected".into(), json!(rejected));
+    m
+}
+
+fn lay_out(all: &mut [Comment], names: &NsMap) {
+    comments::lay_out(all, &|n| if names.contains_key(n) { Some("def") } else { shadow_lang::mark::is_builtin(n).then_some("builtin") });
 }
 
 /// May this token see environment `env`?
@@ -175,8 +255,7 @@ async fn env_records(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<
 async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
     let recs = env_records(store, tok, only).await?;
     let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
-    let s: Arc<dyn ObjectStore> = store.clone();
-    let mut cb = Codebase::new(s);
+    let mut cb = codebase(store);
     let mut out = vec![];
     let made = made_by(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
     for (env, rec) in recs {
@@ -576,7 +655,10 @@ fn summary(r: &PendingRequest) -> Map<String, Value> {
 }
 
 /// How a closed request ended: "done" when its environment has had what it asked for since.
-fn outcome(cur: &EnvRecord, r: &PendingRequest) -> &'static str {
+fn outcome(cur: &EnvRecord, r: &PendingRequest, rejected: bool) -> &'static str {
+    if rejected {
+        return "rejected";
+    }
     let served = |ns: &String| cur.ns.as_ref() == Some(ns) || cur.history.contains(ns) || cur.rolled_back.contains(ns);
     let done = match r.kind.as_str() {
         // Its version was served already: only the configuration tells.
@@ -594,8 +676,9 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         Some(e) => format!("pending/{e}/"),
         None => "pending/".into(),
     };
-    let s: Arc<dyn ObjectStore> = store.clone();
-    let mut cb = Codebase::new(s);
+    let mut cb = codebase(store);
+    let said = comments::overview(store.as_ref(), true).await?;
+    let on = |r: &PendingRequest| said.get(&format!("{}/{}", r.env, r.id)).cloned().unwrap_or_default();
     let mut current: HashMap<String, Option<EnvRecord>> = HashMap::new();
     let mut out = vec![];
     let mut found: Vec<(PendingRequest, EnvRecord)> = vec![];
@@ -614,9 +697,9 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         if !current.contains_key(&env) {
             current.insert(env.clone(), get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?);
         }
-        // A request made for an older record can never be used: it is closed.
+        // A request made for an older record can never be used: it is closed, as a rejected one is.
         let Some(cur) = current.get(&env).and_then(|c| c.as_ref()) else { continue };
-        if (record_hash(cur) == r.prev) == closed {
+        if (record_hash(cur) == r.prev && on(&r).1.is_none()) == closed {
             continue;
         }
         found.push((r, cur.clone()));
@@ -642,9 +725,12 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         m.insert("schedules".into(), json!(schedules));
         m.insert("approvedBy".into(), json!(approved_by(&given)));
         m.insert("approvals".into(), json!(given));
+        let (comments, rejected) = on(&r);
         if closed {
-            m.insert("outcome".into(), json!(outcome(&cur, &r)));
+            m.insert("outcome".into(), json!(outcome(&cur, &r, rejected.is_some())));
         }
+        m.insert("comments".into(), json!(comments));
+        m.insert("rejected".into(), json!(rejected.map(|c| Comment { text: comments::gist(&c.text), ..c })));
         out.push(Value::Object(m));
     }
     Ok(json!({ "requests": out }))
@@ -661,9 +747,8 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         return Err(err("auth", format!("request {id} does not match its own contents; refusing to show it")));
     }
     let cur = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?;
-    let open = cur.as_ref().is_some_and(|c| record_hash(c) == r.prev);
-    let s: Arc<dyn ObjectStore> = store.clone();
-    let mut cb = Codebase::new(s);
+    let same = cur.as_ref().is_some_and(|c| record_hash(c) == r.prev);
+    let mut cb = codebase(store);
     let routes = cur.as_ref().map(|c| route_changes(&c.entries, &r.entries)).unwrap_or(Value::Null);
     let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
     let schedules = match &cur {
@@ -676,7 +761,7 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
     };
     // The evidence, rebuilt as an approver sees it, but with cached test results: a page view
     // must not rerun every test. The approval page reruns them before anyone signs.
-    let (evidence, evidence_error) = match cur.as_ref().filter(|_| open) {
+    let (evidence, evidence_error) = match cur.as_ref().filter(|_| same) {
         Some(c) => match envs.lock().await.evidence_of(c, &r, false).await {
             Ok(e) => (Some(e), None),
             Err(e) => (None, Some(e.message())),
@@ -684,15 +769,23 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         None => (None, None),
     };
     let matches = evidence.as_ref().map(|e| evidence_core_hash(e) == r.evidence);
-    let outcome = cur.as_ref().filter(|_| !open).map(|c| outcome(c, &r));
+    let names = match &r.ns {
+        Some(ns) => cb.get_ns(ns).await.unwrap_or_default(),
+        None => Default::default(),
+    };
+    let talk = talk(comments::read(store.as_ref(), &About::promotion(env, id)).await?, &names);
+    let rejected = !talk["rejected"].is_null();
+    let open = same && !rejected;
+    let outcome = cur.as_ref().filter(|_| !open).map(|c| outcome(c, &r, rejected));
     let given = approvals(store, &r).await?;
     let mut req = serde_json::to_value(&r).map_err(|e| err("internal", e.to_string()))?;
     if let Value::Object(m) = &mut req {
         m.remove("initiatorKey");
     }
-    Ok(json!({
+    let mut v = json!({
         "request": req,
         "open": open,
+        "reopens": same && rejected,
         "outcome": outcome,
         "matches": matches,
         "evidence": evidence,
@@ -703,7 +796,9 @@ async fn review(store: &Arc<GuardedStore>, envs: &tokio::sync::Mutex<Environment
         "schedules": schedules,
         "approvedBy": approved_by(&given),
         "approvals": given,
-    }))
+    });
+    v.as_object_mut().expect("an answer is an object").extend(talk);
+    Ok(v)
 }
 
 // ---------- the trust log ----------
@@ -818,8 +913,9 @@ async fn pending_trust(store: &Arc<GuardedStore>, t: &Trust) -> R<Vec<Value>> {
         }
         let lines = t.describe_change(e);
         let (signed_by, _) = t.humans_who_signed(e, shadow_deploy::NS_TRUST, &se.sigs, None);
-        out.push(json!({
-            "id": &k["pendingtrust/".len()..],
+        let id = &k["pendingtrust/".len()..];
+        let mut v = json!({
+            "id": id,
             "seq": e.get("seq"),
             "op": e.get("op"),
             "by": e.get("by"),
@@ -830,7 +926,9 @@ async fn pending_trust(store: &Arc<GuardedStore>, t: &Trust) -> R<Vec<Value>> {
             "needs": t.policy.threshold,
             "entry": e,
             "entryText": serde_json::to_string_pretty(e).unwrap_or_default(),
-        }));
+        });
+        v.as_object_mut().expect("a change is an object").extend(talk(comments::read(store.as_ref(), &About::Trust(id.into())).await?, &Default::default()));
+        out.push(v);
     }
     Ok(out)
 }

@@ -210,7 +210,7 @@ pub fn verify_hub(rec: &Value, public: &str) -> std::result::Result<(), String> 
     if ok { Ok(()) } else { Err("the hub signature does not match".into()) }
 }
 
-const ENV_PREFIXES: [&str; 5] = ["refs/env/", "data/", "outbox/", "pending/", "approvals/"];
+const ENV_PREFIXES: [&str; 6] = ["refs/env/", "data/", "outbox/", "pending/", "approvals/", "comments/env/"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyEnv {

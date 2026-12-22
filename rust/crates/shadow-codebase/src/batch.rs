@@ -7,16 +7,16 @@
 //! again. The order of a file, or how code is split into edits, makes no difference.
 
 use crate::edit::{Hole, tarjan};
-use crate::env::{Env, EnvBase, Pending, PendingTables, impl_key};
+use crate::env::{Env, EnvBase, Pend, Pending, PendingTables, impl_key};
 use crate::{Codebase, NsMap, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use shadow_core::ast::{Expr, ExprKind, TermDef, TermLabels, Type};
 use shadow_core::error::{DiagParts, Help, Label, ShadowError, Span};
 use shadow_lang::core::{DerivedDict, children, walk_expr};
-use shadow_lang::labels::{facts_of, worth_storing};
+use shadow_lang::flows::{facts_of, worth_storing};
 use shadow_lang::lint::{Finding, LintEnv, lint_recursion, lint_term};
-use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_term, tick};
+use shadow_lang::typecheck::{CheckResult, TResult, TypeEnv, check_goes_on, check_term, tick};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -292,7 +292,27 @@ impl Batch {
         (holes, found)
     }
 
-    /// `n` keeps its old version. Whatever uses it uses that now, and is checked again.
+    /// The definitions of the batch that use `n`, directly or through others of it.
+    fn reaching(&self, n: &str) -> IndexSet<&String> {
+        let mut users: HashMap<&String, Vec<&String>> = HashMap::new();
+        for (user, p) in &self.pending {
+            walk_expr(&p.d.body, &mut |e| {
+                if let ExprKind::BRef { name, .. } = &e.k {
+                    users.entry(name).or_default().push(user);
+                }
+            });
+        }
+        let mut out: IndexSet<&String> = users.get(&n.to_string()).into_iter().flatten().copied().collect();
+        let mut i = 0;
+        while let Some(u) = out.get_index(i).copied() {
+            out.extend(users.get(u).into_iter().flatten());
+            i += 1;
+        }
+        out
+    }
+
+    /// `n` keeps its old version. Whatever uses it uses that now, and is checked again, and so is
+    /// what gets to it through others, where the check goes on that far.
     fn revert(&mut self, cx: &Around, n: &str, e: &ShadowError, todo: &mut HashSet<String>) {
         let Some(p) = self.pending.shift_remove(n) else { return };
         todo.remove(n);
@@ -304,7 +324,9 @@ impl Batch {
             }
             self.strand(cx, n, old);
         }
-        todo.extend(self.pending.iter().filter(|(_, u)| uses(&u.d, n)).map(|(user, _)| user.clone()));
+        let env = self.env(cx);
+        let goes_on = |u: &Pend| !u.test && check_goes_on(&u.d, &env);
+        todo.extend(self.reaching(n).into_iter().filter(|u| uses(&self.pending[*u].d, n) || goes_on(&self.pending[*u])).cloned());
         let moved = old.is_none_or(|old| old.sig != p.d.sig);
         let why = e.label.iter().fold(e.text.clone(), |t, l| format!("{t}, {l}"));
         self.reverted.push(Reverted { name: n.to_string(), hash, error: e.message(), why, moved });
@@ -397,7 +419,7 @@ fn uses(d: &TermDef, n: &str) -> bool {
     hit
 }
 
-/// The errors that depend on what a callee does with its parameters (S0337, S0340 to S0343).
+/// The errors that depend on what a callee does with its parameters (S0337, S0340 to S0345).
 fn about_labels(e: &ShadowError) -> bool {
     e.id.as_ref().is_some_and(|id| id == "S0337" || id.starts_with("S034"))
 }

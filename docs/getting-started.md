@@ -1529,22 +1529,23 @@ A function that shows whatever has a look says so with a bound, as in `fn box<t:
 
 | Attribute | What it does |
 | --- | --- |
-| `<form live action="/issues" method="post">` | Sends the form with `fetch` as JSON (empty fields are `null`), then reloads the page. |
+| `<form live action="/issues" method="post">` | Sends the form with `fetch` as JSON (empty fields are `null`), then reloads the page. Ctrl+Enter or ⌘+Enter in a `textarea` of it sends it too. |
 | `live="text"` / `live="multipart"` | Sends the form's one text field as the plain body, or sends the form as multipart (for file inputs). |
 | `live-then="/issues/{id}"` | After a 2xx answer, goes here instead of reloading. `{id}` is filled from the JSON answer, escaped as one piece of the link. `live-then="{next}"` alone goes to the link the answer names in `next`, as it is, if it is on the same site (anything else reloads). |
-| `live-done="/welcome"` | After a 2xx answer, goes to this path on the same site (anything else reloads). On a submit button it applies to that button only, like `formaction`. |
+| `live-done="/welcome"` | After a 2xx answer, goes to this path on the same site (anything else reloads). A submit button can have its own `live-done`, `live-then` or `live-refresh`, which then stands in place of the form's, as `formaction` does. |
 | `<form live live-passkey="signup" action="/v1/signup/begin">` | Signs up or in with a passkey. The form goes to `action`, whose JSON answer holds the `publicKey` options (challenge and ids in base64url); the browser asks for a passkey (`signup`, `create` or `register` make one, anything else uses one); then the form's fields plus `registration` or `assertion` (each part base64url) go to the same URL with `/begin` changed to `/finish`, or to `live-finish`. Check them with the `passkeys` library (`shadow lib add shadowlang/passkeys`). The script adds no header of its own: every program on a site runs the same script, so nothing it sends can tell one program's pages from another's. |
 | `<p live-error>` | Where an error answer's text is shown. The script adds one at the top of the form if there is none. |
 | `<section live-src="/entries" live-events="/events" live-topic="guestbook">` | Reloads the section's content from `live-src` whenever the event stream at `live-events` sends an event on one of the topics (space separated). An element that is loading has `aria-busy`. |
 | `<div live-src="/entries/older" live-when="seen">` | Loads the section's content once, shortly before it scrolls into view: for the parts of a long page. What it holds until then (a link to the same content, say) is what a reader without the script keeps. |
 | `<div live-src="/steps" live-when="back">` | Loads the section's content again whenever the reader comes back to the window, unless they are typing in it: for what they changed elsewhere, such as in a terminal. |
 | `<nav live-spy>` | A list of links to parts of the page (`#intro`): the link of the part being read has `aria-current="location"`, for the stylesheet to mark, and a list with a scrollbar of its own keeps it in view. |
-| `live-refresh="entries count"` | On a form (or on one of its submit buttons): after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied. |
+| `live-refresh="entries count"` | On a form: after a 2xx answer, loads the elements with these ids again from their `live-src`, instead of the page. The form is emptied, and the `dialog` or `popover` it is in closes. |
 | `live-show="new-token"` | On a form: after a 2xx answer, shows the element with this id (give it `hidden`) instead of loading the page again. Each element in it with `live-value="token"` holds the answer's `token`, as text. For what is shown once and belongs in no address, such as a new key. Works together with `live-refresh`. |
 | `<form live live-auto action="/done">` | Sends the form whenever one of its fields changes, such as a checkbox. If the server refuses, the field goes back to what it was and the form says why. |
 | `<form live="parts" action="/todos" method="post">` | Sends the form as the browser would, plus the header `x-live: 1`, and changes the parts of the page that the answer names. See below. |
 | `<a live="parts" href="/todos?page=2">` | The same for a link, or for a form with `method="get"`. The address changes with it, so reload and Back work; `live-address="off"` leaves it. With `live-auto`, a `get` form asks while someone types. |
 | `<button type="button" live-copy="command">` | Copies the text of the element with this id, or, with `live-copy=""`, of the element before the button. For two seconds the button has `live-copied`, for the stylesheet to show it. |
+| `<button type="button" live-put="note" name="line" value="12">` | Puts the form with the id `note` right under the row the button is in (its parent), with `12` in the form's field `line` and the cursor in its first field. For a list where any row can be answered or edited: one form serves them all. Pressing the button again or Escape puts the form back where it was, and so does a reset button in it, or sending it with `live-refresh`. |
 | `<form action="/find" live-into="found">` | Asks for the form's `action` with its fields (`/find?q=ada`) while someone types in it, and shows the newest answer in the element with this id. The server sees the header `x-live: 1` and answers with that part alone. The arrow keys go from the field to the links in the answer, Escape leaves. Sent with Enter, or without the script, it opens `/find?q=ada` as a page. |
 | `<input type="search" live-key="/">` | Pressing that key goes to the field while nothing is being typed. On a link or a button, it presses it. |
 | `<nav live-prefetch>` | Links to paths on this site inside it (or a link with the attribute itself) are fetched while the pointer rests on one, so the next page is usually there by the click. Put it on a part whose links only show pages: a `GET` that changes something would run on hover. `live-prefetch="off"` opts a link or a part back out. Browsers without speculation rules (Firefox today) load the page on click as before. |
@@ -1931,6 +1932,7 @@ What makes this hold:
 - **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
 - **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
+- **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
 - **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.
 
 For real protection, run the service where the agent's files aren't: another machine, a container, or a separate user account. `shadow hub serve --dir <path>` serves a store anywhere, `--public-url` and `--tls-cert`/`--tls-key` put it behind HTTPS, and `shadow hub token <principal> --scopes runtime` makes a read-only token for a machine that only runs code.
@@ -2025,7 +2027,7 @@ Nobody's work is silently overwritten, and there are never text-merge conflicts 
 
 The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
 
-**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x --into main`; `shadow request show <n>` shows the changes and whether the result typechecks and passes its tests; you approve with `shadow request approve <n>` (your key) or on the request's page (your passkey); then `shadow request merge <n>`. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x --into main`; `shadow request show <n>` shows the changes and whether the result typechecks and passes its tests; you approve with `shadow request approve <n>` (your key) or on the request's page (your passkey); then `shadow request merge <n>`. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. `shadow request reject <n> "why"` closes it, and only a person reopens what a person rejected. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
 ---
 
@@ -2335,7 +2337,7 @@ fn chat.answer(req: Request): Response / {Net<chat.Llm>} {
 
 ### Labels: personal and secret data
 
-A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. Unlabelled data is Public.
+A record field, parameter or result can carry a label: `@Personal` for data about a person, `@Secret` for keys and passwords. So can what a function type or an operation of your own effect takes and gives back. Unlabelled data is Public.
 
 ```shadow
 type Member = { id: Text, email: Text @Personal, apiKey: Text @Secret }
@@ -2348,6 +2350,14 @@ The checker follows labelled data and enforces a few rules:
 - **Logs and event topics take only Public data** (`S0340`). `Log.info(m.email)` is an error, and so is publishing it with `Events.publish`, since every follower of a topic gets its events. So is `Log.info(Json.encode(m))`, because turning a whole value into text or JSON carries the labels of every field inside it. The rule also holds through a function that logs or publishes its parameter, and through a callback.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
+- **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
+
+  ```shadow
+  fn remind<e>(m: Member, send: fn(Text @Personal) -> Unit / {e}): Unit / {e} { send(m.email) }
+
+  effect Mail { fn mail(to: Text @Personal, body: Text): Unit }
+  ```
+- **A router has no label**, whatever its routes answer. A layer around them sees the answers, so what `next` gives back counts as personal data there: log its status, not its body. What a guard lets through must be Public, or a record with the label on its field.
 - **Questions about data are Public.** Lengths and yes/no tests such as `Text.contains(m.email, "@work.example")` or `a == b` don't carry the label, so you can count, compare and branch freely.
 
 Printing a value with a derived `Show` masks labelled fields: `Member { apiKey: <masked>, email: <masked>, id: "m1" }`. When labelled data really may go somewhere public, say why in the code with `asPublic(value, "reason")`. It performs the irreversible `Declassify` effect, so it appears in the effect delta, and in approvals on strict environments. The reason is recorded, never the value.
@@ -2719,7 +2729,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow request open/show/approve/merge`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Approvals | `shadow requests`, `shadow approve <request> --env env`, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |

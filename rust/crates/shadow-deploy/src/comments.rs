@@ -1,0 +1,392 @@
+//! What people say about something that waits for approval: a merge request (`requests/<n>`), a
+//! promotion (`pending/<env>/<id>`) or a trust change (`pendingtrust/<id>`). Each comment is an
+//! object of its own, written once and numbered in the order they came:
+//!
+//! - `comments/<n>/<nnnnnn>` on a merge request;
+//! - `comments/env/<env>/<id>/<nnnnnn>` on a promotion;
+//! - `comments/trust/<id>/<nnnnnn>` on a trust change.
+//!
+//! A promotion and a trust change are named by what they hold, so nothing in them can change.
+//! That one is rejected is said here instead: the last comment with a verdict decides, and while
+//! that is `rejected` nobody can approve it or carry it out. A merge request also says it itself.
+
+use crate::records::{EnvRecord, PendingRequest, record_hash_is};
+use crate::trust::{SignedEntry, trust_seq_key};
+use crate::{Result, err, store_err};
+use futures::future::join_all;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shadow_codebase::{Codebase, NsMap};
+use shadow_core::error::{DiagParts, ShadowError};
+use shadow_core::nested;
+use shadow_store::{ObjectStore, PARALLEL_READS};
+use std::collections::{BTreeMap, HashMap};
+
+/// Longest comment, and longest line of code it quotes.
+pub const MAX_TEXT: usize = 20_000;
+pub const MAX_QUOTE: usize = 500;
+/// Comments read of one thing, the newest ones.
+pub const MAX_COMMENTS: usize = 500;
+/// Characters a page reads at once of what people wrote, and how many a text keeps that is cut.
+pub(crate) const MAX_TALK: usize = 60_000;
+pub(crate) const MAX_CUT: usize = 200;
+
+/// What a comment decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Something has to change first.
+    Changes,
+    Rejected,
+    Reopened,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responsible: Option<String>,
+    /// Empty only beside a verdict that needs no reason.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    /// The definition it is about, by name and the hash it had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// The line of that definition it is about, counted from 1, and what the line said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    pub at: String,
+    /// The text as blocks a page can lay out, its names linked (`shadow_docs::render::message`):
+    /// only in what a page reads.
+    #[serde(skip_deserializing, skip_serializing_if = "Value::is_null")]
+    pub doc: Value,
+    /// Only how it begins, in plain text: the rest was left out.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+impl Comment {
+    pub fn by(author: &str, responsible: Option<&str>, text: &str) -> Comment {
+        Comment {
+            author: author.into(),
+            responsible: responsible.map(str::to_string),
+            text: text.trim().into(),
+            at: crate::util::iso_now(),
+            ..Default::default()
+        }
+    }
+
+    /// Why it can't be stored.
+    pub fn problem(&self) -> Option<String> {
+        if self.author.is_empty() {
+            return Some("a comment needs an author".into());
+        }
+        if self.text.trim().is_empty() && !matches!(self.verdict, Some(Verdict::Rejected | Verdict::Reopened)) {
+            return Some(if self.verdict.is_some() { "say what should change" } else { "a comment needs some text" }.into());
+        }
+        if self.text.chars().count() > MAX_TEXT {
+            return Some(format!("a comment is at most {MAX_TEXT} characters"));
+        }
+        if self.line == Some(0) || self.line.is_some() && (self.name.is_none() || self.hash.is_none()) {
+            return Some("a comment on a line names the definition, its hash and a line counted from 1".into());
+        }
+        if self.quote.as_ref().is_some_and(|q| self.line.is_none() || q.chars().count() > MAX_QUOTE) {
+            return Some(format!("a comment quotes the line it is on, at most {MAX_QUOTE} characters of it"));
+        }
+        None
+    }
+}
+
+/// A person, not an agent or a server.
+pub fn is_person(principal: &str) -> bool {
+    principal.starts_with("human:")
+}
+
+/// What a comment is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum About {
+    Request(u64),
+    Promotion { env: String, id: String },
+    Trust(String),
+}
+
+impl About {
+    pub fn promotion(env: &str, id: &str) -> About {
+        About::Promotion { env: env.into(), id: id.into() }
+    }
+
+    /// Where its comments are.
+    pub fn prefix(&self) -> String {
+        match self {
+            About::Request(n) => format!("comments/{n}/"),
+            About::Promotion { env, id } => format!("comments/env/{env}/{id}/"),
+            About::Trust(id) => format!("comments/trust/{id}/"),
+        }
+    }
+
+    /// In words, as a sentence begins or goes on.
+    pub fn said(&self) -> String {
+        match self {
+            About::Request(n) => format!("request #{n}"),
+            About::Promotion { env, id } => format!("request {id} for {env}"),
+            About::Trust(id) => format!("trust change {id}"),
+        }
+    }
+}
+
+/// What the comment under this key is about, and its number; None when it isn't one's key.
+pub fn place(key: &str) -> Option<(About, &str)> {
+    let rest = key.strip_prefix("comments/")?;
+    let (on, id) = rest.rsplit_once('/')?;
+    if id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let part = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    let about = match on.split('/').collect::<Vec<_>>()[..] {
+        [n] => About::Request(crate::requests::number_of_key(&format!("requests/{n}"))?),
+        ["env", env, id] if part(env) && part(id) => About::promotion(env, id),
+        ["trust", id] if part(id) => About::Trust(id.into()),
+        _ => return None,
+    };
+    Some((about, id))
+}
+
+/// Keep a comment under the next number.
+pub async fn add(store: &dyn ObjectStore, about: &About, mut c: Comment) -> Result<Comment> {
+    if let Some(why) = c.problem() {
+        return Err(err("usage", why));
+    }
+    let prefix = about.prefix();
+    for _ in 0..8 {
+        let have = store.list(&prefix).await.map_err(store_err)?.iter().filter(|k| place(k).is_some()).count();
+        c.id = format!("{:06}", have + 1);
+        let body = serde_json::to_string(&c).expect("comment json");
+        if store.put_if_absent(&format!("{prefix}{}", c.id), &body).await.map_err(store_err)? {
+            return Ok(c);
+        }
+    }
+    Err(err("contention", format!("too many comments on {} at once; try again", about.said())))
+}
+
+/// The comments on it, oldest first: the newest MAX_COMMENTS.
+pub async fn read(store: &dyn ObjectStore, about: &About) -> Result<Vec<Comment>> {
+    let mut keys: Vec<String> =
+        store.list(&about.prefix()).await.map_err(store_err)?.into_iter().filter(|k| place(k).is_some_and(|(a, _)| a == *about)).collect();
+    keys.sort();
+    keys.drain(..keys.len().saturating_sub(MAX_COMMENTS));
+    let mut out = vec![];
+    for some in keys.chunks(PARALLEL_READS) {
+        for c in join_all(some.iter().map(|k| one(store, k))).await {
+            out.extend(c?);
+        }
+    }
+    Ok(out)
+}
+
+async fn one(store: &dyn ObjectStore, key: &str) -> Result<Option<Comment>> {
+    let Some(o) = store.get(key).await.map_err(store_err)? else { return Ok(None) };
+    let Ok(mut c) = serde_json::from_str::<Comment>(&o.body) else { return Ok(None) };
+    c.id = place(key).map(|(_, id)| id.to_string()).unwrap_or_default();
+    Ok(Some(c))
+}
+
+/// How many comments came before the ones read: they are numbered from 1.
+pub fn before(read: &[Comment]) -> usize {
+    read.first().and_then(|c| c.id.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
+}
+
+/// Their texts as blocks, with the names that `kind` knows linked (`shadow_docs::render::message`).
+pub fn lay_out(comments: &mut [Comment], kind: &dyn Fn(&str) -> Option<&'static str>) {
+    for c in comments {
+        c.doc = shadow_docs::render::message(&c.text, kind);
+    }
+}
+
+/// Keeps only how older comments begin, when there is very much to read.
+pub fn shorten(comments: &mut [Comment]) {
+    let mut left = MAX_TALK;
+    for c in comments.iter_mut().rev() {
+        let n = c.text.chars().count();
+        if n <= left {
+            left -= n;
+        } else if n > MAX_CUT {
+            (c.text, c.doc, c.cut) = (gist(&c.text), Value::Null, true);
+        }
+    }
+}
+
+/// How a message in Markdown begins, as one line of plain text.
+pub fn gist(md: &str) -> String {
+    let text = shadow_docs::render::plain(&shadow_docs::tree::parse(md), &|_| Default::default());
+    begin(&text.split_whitespace().collect::<Vec<_>>().join(" "), MAX_CUT)
+}
+
+/// The first characters of a text that is longer.
+pub(crate) fn begin(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((at, _)) => text[..at].trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// The comment that rejects it, while that is the last word.
+pub fn last_word(comments: &[Comment]) -> Option<&Comment> {
+    comments.iter().rev().find(|c| c.verdict.is_some()).filter(|c| c.verdict == Some(Verdict::Rejected))
+}
+
+/// Who rejected a promotion or a trust change, and why, unless it was reopened since.
+pub async fn rejection(store: &dyn ObjectStore, about: &About) -> Result<Option<Comment>> {
+    Ok(last_word(&read(store, about).await?).cloned())
+}
+
+/// Err when it is rejected: nobody approves it or carries it out before someone reopens it.
+pub async fn refuse_rejected(store: &dyn ObjectStore, about: &About) -> Result<()> {
+    match rejection(store, about).await? {
+        Some(c) => Err(rejected(about, &c.author, &why(&c))),
+        None => Ok(()),
+    }
+}
+
+/// The error that says so, and in its detail what was rejected.
+pub(crate) fn rejected(about: &About, by: &str, why: &str) -> Box<ShadowError> {
+    let detail = match about {
+        About::Request(n) => json!({ "request": n }),
+        About::Promotion { env, id } => json!({ "env": env, "request": id }),
+        About::Trust(id) => json!({ "trust": id }),
+    };
+    let detail = detail.as_object().cloned().unwrap_or_default();
+    Box::new(ShadowError::new("rejected", format!("{by} rejected {}{why}", about.said()), None, detail, DiagParts::default()))
+}
+
+/// ": its reason", in one line.
+pub fn why(c: &Comment) -> String {
+    let text = gist(&c.text);
+    if text.is_empty() { String::new() } else { format!(": {text}") }
+}
+
+/// Err unless a promotion or a trust change still waits for people: its environment is as it was
+/// when it was asked for, or no other entry took its place in the trust log.
+async fn need_waiting(store: &dyn ObjectStore, about: &About) -> Result<()> {
+    let missing = || err("missing", format!("there is no {}", about.said()));
+    let waits = match about {
+        About::Request(_) => true,
+        About::Promotion { env, id } => {
+            let r: PendingRequest = json_at(store, &format!("pending/{env}/{id}")).await?.ok_or_else(missing)?;
+            json_at::<EnvRecord>(store, &format!("refs/env/{env}")).await?.is_some_and(|cur| record_hash_is(&r.prev, &cur))
+        }
+        About::Trust(id) => {
+            let se: SignedEntry = json_at(store, &format!("pendingtrust/{id}")).await?.ok_or_else(missing)?;
+            let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or_default();
+            store.get(&trust_seq_key(seq)).await.map_err(store_err)?.is_none()
+        }
+    };
+    if waits { Ok(()) } else { Err(err("stale", format!("{} is closed: something else landed since", about.said()))) }
+}
+
+async fn json_at<T: serde::de::DeserializeOwned>(store: &dyn ObjectStore, key: &str) -> Result<Option<T>> {
+    let Some(o) = store.get(key).await.map_err(store_err)? else { return Ok(None) };
+    nested::from_str(&o.body).map(Some).map_err(|e| err("integrity", format!("{key} is not readable: {e}")))
+}
+
+/// The code before and after what it would bring: what a comment on a definition is about.
+pub async fn versions(cb: &mut Codebase, about: &About) -> Result<(NsMap, NsMap)> {
+    let missing = || err("missing", format!("there is no {}", about.said()));
+    match about {
+        About::Request(n) => {
+            let (r, _) = crate::requests::get(cb.store.as_ref(), *n).await?.ok_or_else(missing)?;
+            let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
+            let p = cb.preview(&r.target, &heads).await?;
+            Ok((p.before, p.ns))
+        }
+        About::Promotion { env, id } => {
+            let r: PendingRequest = json_at(cb.store.as_ref(), &format!("pending/{env}/{id}")).await?.ok_or_else(missing)?;
+            let before = match &r.from {
+                Some(ns) => cb.get_ns(ns).await?,
+                None => NsMap::default(),
+            };
+            let after = match &r.ns {
+                Some(ns) => cb.get_ns(ns).await?,
+                None => before.clone(),
+            };
+            Ok((before, after))
+        }
+        About::Trust(_) => Err(err("usage", "a trust change has no definitions to comment on")),
+    }
+}
+
+/// What line `k` of a definition says, counted from 1.
+pub async fn line_of(cb: &mut Codebase, ns: &NsMap, name: &str, k: u32) -> Result<String> {
+    let source = cb.view(ns, name).await?;
+    let line = (k as usize).checked_sub(1).and_then(|i| source.lines().nth(i));
+    let line = line.ok_or_else(|| err("missing", format!("{name} has {} lines", source.lines().count())))?;
+    Ok(line.trim_end().chars().take(MAX_QUOTE).collect())
+}
+
+/// The comment with what its line says, when it names one without quoting it. A page that shows an
+/// earlier revision names a version that isn't here any more: that comment stays without.
+pub async fn quoted(cb: &mut Codebase, about: &About, c: Comment) -> Result<Comment> {
+    let (Some(k), Some(name), Some(hash), None) = (c.line, &c.name, &c.hash, &c.quote) else { return Ok(c) };
+    let (before, after) = versions(cb, about).await?;
+    let Some(ns) = [&after, &before].into_iter().find(|ns| ns.get(name) == Some(hash)) else { return Ok(c) };
+    let quote = line_of(cb, ns, name, k).await?;
+    Ok(Comment { quote: Some(quote), ..c })
+}
+
+/// How many comments each promotion (`env` true) or trust change has, and which are rejected:
+/// what a list of them needs, by key (`<env>/<id>` or `<id>`).
+pub async fn overview(store: &dyn ObjectStore, env: bool) -> Result<HashMap<String, (usize, Option<Comment>)>> {
+    let prefix = if env { "comments/env/" } else { "comments/trust/" };
+    let mut on: BTreeMap<String, About> = BTreeMap::new();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for k in store.list(prefix).await.map_err(store_err)? {
+        let Some((about, _)) = place(&k) else { continue };
+        let key = k[prefix.len()..].rsplit_once('/').map(|(a, _)| a.to_string()).unwrap_or_default();
+        *count.entry(key.clone()).or_default() += 1;
+        on.insert(key, about);
+    }
+    let mut out = HashMap::new();
+    for (key, about) in on {
+        let n = count.get(&key).copied().unwrap_or_default();
+        out.insert(key, (n, rejection(store, &about).await?));
+    }
+    Ok(out)
+}
+
+/// Say something about a promotion or a trust change, whether it still waits or not.
+pub async fn comment(store: &dyn ObjectStore, about: &About, c: Comment) -> Result<Comment> {
+    match need_waiting(store, about).await {
+        Err(e) if e.code != "stale" => Err(e),
+        _ => add(store, about, Comment { verdict: None, ..c }).await,
+    }
+}
+
+/// Reject a promotion or a trust change that waits.
+pub async fn reject(store: &dyn ObjectStore, about: &About, c: Comment) -> Result<Comment> {
+    need_waiting(store, about).await?;
+    refuse_rejected(store, about).await?;
+    add(store, about, Comment { verdict: Some(Verdict::Rejected), ..c }).await
+}
+
+/// Take a rejection back. Only a person can when a person rejected it.
+pub async fn reopen(store: &dyn ObjectStore, about: &About, c: Comment) -> Result<Comment> {
+    let Some(was) = rejection(store, about).await? else { return Err(err("usage", format!("{} isn't rejected", about.said()))) };
+    if let Some(why) = may_not_reopen(&was, &c.author) {
+        return Err(err("guard", why));
+    }
+    need_waiting(store, about).await?;
+    add(store, about, Comment { verdict: Some(Verdict::Reopened), ..c }).await
+}
+
+/// Why `who` can't take back this rejection.
+pub fn may_not_reopen(was: &Comment, who: &str) -> Option<String> {
+    (is_person(&was.author) && !is_person(who)).then(|| format!("{} rejected it{}. Only a person can reopen it", was.author, why(was)))
+}
