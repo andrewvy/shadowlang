@@ -492,8 +492,8 @@ impl Codebase {
             }
             let unsure = contested(set).filter(|n| touched.contains(*n)).collect();
             let mut way = Way::new(ns, &was.names, &is.names, &unsure)?;
-            let turned: Vec<&Change> = t.all().map(|i| s.order[i]).collect();
-            if let Err(e) = self.remount_step(ns, &mut way.names, &turned, &is.moved.held).await {
+            let moves: Vec<&Move> = t.all().flat_map(|i| &s.order[i].moves).chain(&way.moves).collect();
+            if let Err(e) = self.remount_step(ns, &mut way.names, &moves, &is.moved.held).await {
                 refused.get_or_insert(e);
             }
 

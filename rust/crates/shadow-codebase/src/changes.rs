@@ -1295,8 +1295,8 @@ impl Codebase {
             c.moves.iter().for_each(|m| step.apply(c, m, &contested.does(&c.id, m)));
             renames.add(c, &contested);
         }
-        let changes: Vec<&Change> = order.iter().map(|id| &g.nodes[id]).collect();
-        self.remount_step(&before, &mut step, &changes, &moved.held).await?;
+        let moves: Vec<&Move> = order.iter().flat_map(|id| &g.nodes[id].moves).collect();
+        self.remount_step(&before, &mut step, &moves, &moved.held).await?;
         let now = |c: &Change, n: &str| renames.now(n, &renames.known[c.id.as_str()], &step.ns).to_string();
         let came = self.came(&step.ns, &step.wrote, &now).await?;
         let gone = renames.all.iter().map(|l| l.name).filter(|n| before.contains_key(*n));
@@ -1304,9 +1304,9 @@ impl Codebase {
         self.follow(before, step, (renamed, came), g, moved).await
     }
 
-    /// Put the names of libraries in order that a step moved ([`Codebase::remount`]).
-    async fn remount_step(&mut self, before: &NsMap, step: &mut Step<'_>, changes: &[&Change], held: &[Held]) -> CbResult<()> {
-        step.remounted = self.remount(before, &mut step.ns, changes, held).await?;
+    /// Put the names of the libraries in order that a step moved ([`Codebase::remount`]).
+    async fn remount_step(&mut self, before: &NsMap, step: &mut Step<'_>, moves: &[&Move], held: &[Held]) -> CbResult<()> {
+        step.remounted = self.remount(before, &mut step.ns, moves, held).await?;
         step.wrote.retain(|n, _| step.ns.contains_key(n) && !self.is_pinned(&step.ns, n));
         Ok(())
     }

@@ -5,7 +5,7 @@
 //! Where changes that know nothing of each other each moved one, the alias is held as a conflict,
 //! and its names are those of the pin that it follows. They are no conflicts of their own.
 
-use crate::changes::{Change, Graph, Held, Move};
+use crate::changes::{Graph, Held, Move};
 use crate::edit::Stranded;
 use crate::{CbResult, Codebase, Kind, NsMap, err_with, obj};
 use indexmap::IndexMap;
@@ -98,12 +98,12 @@ impl Codebase {
         Ok(Some(format!("{}; {settle} settles it", said.join(" or "))))
     }
 
-    /// Put the names of the libraries that `changes` moved in order, now that `ns` has all their
-    /// moves: under each alias, what the pin there exports. False if they were.
-    pub(crate) async fn remount(&mut self, before: &NsMap, ns: &mut NsMap, changes: &[&Change], held: &[Held]) -> CbResult<bool> {
-        // What each alias was: here, and as each of the changes left it.
+    /// Put the names of the libraries that these `moves` are of in order, now that `ns` has them
+    /// all: under each alias, what the pin there exports. False if they were.
+    pub(crate) async fn remount(&mut self, before: &NsMap, ns: &mut NsMap, moves: &[&Move], held: &[Held]) -> CbResult<bool> {
+        // What each alias was: here, and as each of the moves left it.
         let mut was: IndexMap<&str, Vec<&String>> = IndexMap::new();
-        for m in changes.iter().flat_map(|c| &c.moves) {
+        for m in moves {
             for alias in m.names().into_iter().map(alias_of) {
                 was.entry(alias).or_insert_with(|| before.get(alias).into_iter().collect());
             }
