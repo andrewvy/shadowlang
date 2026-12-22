@@ -38,8 +38,8 @@ pub enum T {
 pub struct Tok {
     pub t: T,
     pub v: String,
-    /// The value of an Int token.
-    pub num: f64,
+    /// The value of an Int token, `u64::MAX` for a larger one.
+    pub num: u64,
     pub pos: Pos,
     pub end: Pos,
 }
@@ -253,14 +253,14 @@ impl Lexer {
     fn here(&self) -> Pos {
         Pos::new(self.line, self.col)
     }
-    fn emit(&mut self, t: T, v: String, num: f64, pos: Pos, n: usize) {
+    fn emit(&mut self, t: T, v: String, num: u64, pos: Pos, n: usize) {
         self.adv(n);
         let end = self.here();
         self.toks.push(Tok { t, v, num, pos, end });
     }
     fn push(&mut self, t: T, v: String, pos: Pos) {
         let end = self.here();
-        self.toks.push(Tok { t, v, num: 0.0, pos, end });
+        self.toks.push(Tok { t, v, num: 0, pos, end });
     }
 
     /// Scan a text literal's characters from j up to its closing `"` or an unescaped `${`.
@@ -370,7 +370,7 @@ impl Lexer {
         }
         let raw = self.slice(start, j).replace("\r\n", "\n");
         let text = shadow_core::text::normalize(&dedent(&raw)).into_owned();
-        self.emit(T::RawText, text, 0.0, pos, j + 3 - self.i);
+        self.emit(T::RawText, text, 0, pos, j + 3 - self.i);
         Ok(())
     }
 
@@ -407,10 +407,10 @@ impl Lexer {
             if j >= self.src.len() || ch(self.src[j], b'\n') {
                 return Err(self.unterminated_text(pos));
             }
-            self.emit(T::Text, v, 0.0, pos, j + 1 - self.i);
+            self.emit(T::Text, v, 0, pos, j + 1 - self.i);
             return Ok(());
         }
-        self.emit(T::TextStart, v, 0.0, pos, j + 2 - self.i);
+        self.emit(T::TextStart, v, 0, pos, j + 2 - self.i);
         loop {
             // The expression, up to the `}` that closes this `${`.
             let open = Pos::new(self.line, self.col.saturating_sub(2));
@@ -439,13 +439,13 @@ impl Lexer {
             let at = self.here();
             let (v, j, more) = self.text_chunk(self.i + 1)?;
             if more {
-                self.emit(T::TextMid, v, 0.0, at, j + 2 - self.i);
+                self.emit(T::TextMid, v, 0, at, j + 2 - self.i);
                 continue;
             }
             if j >= self.src.len() || ch(self.src[j], b'\n') {
                 return Err(self.unterminated_text(pos));
             }
-            self.emit(T::TextEnd, v, 0.0, at, j + 1 - self.i);
+            self.emit(T::TextEnd, v, 0, at, j + 1 - self.i);
             return Ok(());
         }
     }
@@ -493,8 +493,7 @@ impl Lexer {
                 j += 1;
             }
             let text = self.slice(self.i, j).replace('_', "");
-            let num: f64 = text.parse().unwrap_or(f64::NAN);
-            self.emit(T::Int, String::new(), num, pos, j - self.i);
+            self.emit(T::Int, String::new(), text.parse().unwrap_or(u64::MAX), pos, j - self.i);
             return Ok(());
         }
         // `_name` is an ordinary name (conventionally unused); a lone `_` is the wildcard.
@@ -504,7 +503,7 @@ impl Lexer {
                 j += 1;
             }
             let v = self.slice(self.i, j);
-            self.emit(T::Ident, v, 0.0, pos, j - self.i);
+            self.emit(T::Ident, v, 0, pos, j - self.i);
             return Ok(());
         }
         if ch(c, b'"') {
@@ -559,7 +558,7 @@ impl Lexer {
                 DiagParts::default().id("S0101").span(Span::new(pos, Pos::new(pos.line, pos.col + 1))).label("not part of the language"),
             ));
         };
-        self.emit(T::Sym, sym.to_string(), 0.0, pos, sym.len());
+        self.emit(T::Sym, sym.to_string(), 0, pos, sym.len());
         Ok(())
     }
 
@@ -678,7 +677,7 @@ impl Lexer {
         let v = markup_text(&String::from_utf16_lossy(text));
         if !v.is_empty() {
             let end = self.here();
-            self.toks.push(Tok { t: T::MText, v, num: 0.0, pos: tpos, end });
+            self.toks.push(Tok { t: T::MText, v, num: 0, pos: tpos, end });
         }
         text.clear();
     }
@@ -734,7 +733,7 @@ impl Lexer {
                     let v = decode_entities(&self.slice(self.i + 1, close));
                     self.adv(close + 1 - self.i);
                     let end = self.here();
-                    self.toks.push(Tok { t: T::Text, v, num: 0.0, pos: vp, end });
+                    self.toks.push(Tok { t: T::Text, v, num: 0, pos: vp, end });
                 } else if q == Some(b'{' as u16) {
                     self.hole()?;
                 } else {
@@ -784,7 +783,7 @@ pub fn lex_with_docs(src: &str) -> PResult<(Vec<Tok>, Vec<DocLine>)> {
         }
     }
     let here = l.here();
-    l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0.0, pos: here, end: here });
+    l.toks.push(Tok { t: T::Eof, v: String::new(), num: 0, pos: here, end: here });
     let docs = l.docs.into_iter().map(|(pos, text)| DocLine { pos, text }).collect();
     Ok((l.toks, docs))
 }

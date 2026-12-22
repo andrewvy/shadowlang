@@ -182,6 +182,10 @@ fn js_len(s: &str) -> usize {
 
 /// `JSON.stringify` of a literal: numbers as JavaScript writes them.
 fn lit_text(v: &Value) -> String {
+    if let Value::Number(n) = v {
+        // Builds before 1.0 stored a number above 2^53 as the nearest double. It runs as this Int.
+        return n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or_default() as i64).to_string();
+    }
     let t = shadow_core::canonical(v);
     // `${` inside text starts an interpolation, so text that holds those characters escapes them.
     if v.is_string() && t.contains("${") { t.replace("${", "\\${") } else { t }

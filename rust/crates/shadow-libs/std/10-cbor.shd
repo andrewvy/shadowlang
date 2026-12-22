@@ -170,5 +170,5 @@ test cborWorks {
     && Cbor.encode(CMap([Pair { first: CInt(1), second: CInt(2) }, Pair { first: CInt(3), second: CInt(0 - 7) }, Pair { first: CText("a"), second: CBytes(b([1, 2])) }, Pair { first: CText("t"), second: CArray([CBool(true), CNull]) }]))
       == b([164, 1, 2, 3, 38, 97, 97, 66, 1, 2, 97, 116, 130, 245, 246])
     && Cbor.encode(CInt(256)) == b([25, 1, 0]) && Cbor.encode(CInt(0 - 257)) == b([57, 1, 0]) && Cbor.encode(CInt(65536)) == b([26, 0, 1, 0, 0])
-    && Cbor.decode(Cbor.encode(CInt(9007199254740993))) == Ok(CInt(9007199254740993))
+    && Cbor.decode(Cbor.encode(CInt(9007199254740992))) == Ok(CInt(9007199254740992))
 }

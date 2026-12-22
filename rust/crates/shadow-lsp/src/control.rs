@@ -8,7 +8,7 @@ use crate::format::{format_edit, format_evidence};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{EditRequest, NsMap, PatchOp};
 use shadow_core::ast::{Def, Type};
-use shadow_core::error::{JsNum, ShadowError};
+use shadow_core::error::ShadowError;
 use shadow_core::{nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::records::{Entries, Evidence};
@@ -55,7 +55,7 @@ fn js_string(v: Option<&Value>) -> String {
         Some(Value::Null) => "null".into(),
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => n.as_f64().map(|f| JsNum(f).to_string()).unwrap_or_else(|| n.to_string()),
+        Some(v @ Value::Number(_)) => shadow_runtime::value::stringify(v),
         Some(Value::Array(a)) => a.iter().map(|x| if x.is_null() { String::new() } else { js_string(Some(x)) }).collect::<Vec<_>>().join(","),
         Some(Value::Object(_)) => "[object Object]".into(),
     }

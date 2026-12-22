@@ -271,6 +271,8 @@ The pieces:
 
 There are no loops and no variables that change. Where you'd write a loop, use `List.map`, `List.filter` or `List.fold` (a "reduce" that carries a running value, here the total), or recursion. Recursion works as you'd expect (`factorial` calls itself). Functions that call each other also work, and they get stored as a single unit with one hash.
 
+**An `Int` has 64 bits.** It runs from -9223372036854775808 to 9223372036854775807, and keeps every digit in a table and in JSON. Arithmetic that would leave that range stops with an error instead of wrapping around. A browser's JavaScript rounds the whole numbers above 2^53 in the JSON it reads, so send it longer ids as `Text`.
+
 **Text is Unicode.** A character is what a person sees as one character, so emoji, flags and accented letters are never cut in half: `Text.length("👍🏽") == 1`, `Text.length("🇳🇴🇸🇪") == 2`, and `Text.substring`, `Text.split` and `Text.contains` work in whole characters. Text is also kept in one canonical form (Unicode NFC), so "é" typed as one character or as "e" plus an accent is the same Text, compares equal and gives the same hash. When you need the lower levels, `Text.codePoints(t)` gives the Unicode code points as `Int`s and `std.Text.bytes(t)` the UTF-8 bytes. Escapes in text are `\n`, `\t`, `\r`, `\"`, `\\` and `\u{1F600}` for any code point.
 
 When you pass arguments to `shadow run`, Text parameters take your words as typed. Everything else is read as JSON, which is why the list is quoted: `"[1,2,3]"`.

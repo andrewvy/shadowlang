@@ -1104,17 +1104,19 @@ pub fn from_json(j: &serde_json::Value) -> Result<Value, String> {
     })
 }
 
-/// A JSON number as a whole number, if it is one a JavaScript number holds exactly.
-pub fn json_int(n: &serde_json::Number) -> Option<i64> {
-    const MAX_SAFE: i64 = (1 << 53) - 1;
-    if let Some(i) = n.as_i64() {
-        return Some(i);
-    }
-    let f = n.as_f64()?;
-    (f.fract() == 0.0 && f.abs() <= MAX_SAFE as f64).then_some(f as i64)
+/// The Int that `t` writes out in digits, with a `-` before them if it is negative.
+pub fn parse_int(t: &str) -> Option<i64> {
+    t.parse().ok().filter(|_| !t.starts_with('+'))
 }
 
-/// `JSON.stringify` of a JSON value: keys in their order, numbers and strings as JavaScript writes them.
+/// A JSON number as an Int, if it is whole and fits. One with a point or an exponent (`1e3`) is read
+/// as a double, which holds every whole number up to 2^53 and only some of those above.
+pub fn json_int(n: &serde_json::Number) -> Option<i64> {
+    n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < (1u64 << 53) as f64).map(|f| f as i64))
+}
+
+/// `JSON.stringify` of a JSON value: keys in their order, numbers and strings as JavaScript writes
+/// them, but with every digit of a whole number.
 pub fn stringify(j: &serde_json::Value) -> String {
     let mut out = String::new();
     write_json(j, &mut out);
