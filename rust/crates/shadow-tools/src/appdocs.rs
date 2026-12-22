@@ -423,6 +423,7 @@ fn schema(cb: &Codebase, written: &HashMap<String, Type>, t: &Type, depth: usize
         Type::Json => json!({}),
         Type::List { a } => json!({ "type": "array", "items": schema(cb, written, a, depth + 1) }),
         Type::Option { a } => json!({ "anyOf": [schema(cb, written, a, depth + 1), { "type": "null" }] }),
+        Type::Named { h, args: Some(args) } if h == "Patch" && args.len() == 1 => schema(cb, written, &args[0], depth + 1),
         Type::Named { h, args } => match cb.try_def(h).as_deref() {
             Some(Def::Type(td)) => {
                 let within = |t: &Type| schema(cb, written, &subst_params(t, args.as_deref().unwrap_or_default()), depth + 1);
@@ -435,7 +436,7 @@ fn schema(cb: &Codebase, written: &HashMap<String, Type>, t: &Type, depth: usize
                     for (f, ft) in rec {
                         props.insert(f.clone(), within(ft));
                     }
-                    let req: Vec<&String> = rec.iter().filter(|(_, ft)| !matches!(ft, Type::Option { .. })).map(|(f, _)| f).collect();
+                    let req: Vec<&String> = rec.iter().filter(|(_, ft)| !matches!(ft, Type::Option { .. }) && !is_named(ft, "Patch")).map(|(f, _)| f).collect();
                     json!({ "type": "object", "title": plain_name(&td.name), "properties": props, "required": req })
                 } else if let Some(cases) = td.variants.as_ref().filter(|_| td.opaque.is_none()) {
                     // `"Name"`, or its name and its values.
