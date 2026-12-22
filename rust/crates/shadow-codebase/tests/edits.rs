@@ -13,7 +13,7 @@
 use serde_json::{Map, Value, json};
 use shadow_codebase::fix::{FixOptions, line_diff};
 use shadow_codebase::{Codebase, EditRequest, NsMap};
-use shadow_core::ast::{Def, ExprKind};
+use shadow_core::ast::{Def, ExprKind, Type};
 use shadow_lang::core::{def_hash, map_expr};
 use shadow_lang::print::print_def;
 use shadow_store::DirStore;
@@ -481,6 +481,35 @@ fn email_was_closest(got: &Value, want: &Value) -> bool {
         && g.contains("define it in the same patch, or find it by type")
 }
 
+/// bench/bugboard.shd compares a password's hash with the one it keeps, which is `@Secret`. The
+/// answer is Public only if the code says so by now, so the file does, and here the corpus's
+/// sources do too. Results are compared without that.
+const SAYS_SO: &[(&str, &str)] = &[
+    (
+        "if auth.hashPassword(u.salt, password) == u.passwordHash {",
+        "if asPublic(auth.hashPassword(u.salt, password) == u.passwordHash, \"whoever signs in learns whether the password is right\") {",
+    ),
+    ("fn users.login(req: Request): Response / {Db, Log, Random} {", "fn users.login(req: Request): Response / {Db, Declassify, Log, Random} {"),
+    (
+        "fn t.login(email: Text, password: Text): Response / {Db, Log, Random} {",
+        "fn t.login(email: Text, password: Text): Response / {Db, Declassify, Log, Random} {",
+    ),
+    ("fn t.session(email: Text, name: Text): Text / {Db, Log, Random} {", "fn t.session(email: Text, name: Text): Text / {Db, Declassify, Log, Random} {"),
+];
+
+fn saying_so(source: &str) -> String {
+    SAYS_SO.iter().fold(source.to_string(), |s, (old, new)| s.replace(old, new))
+}
+
+fn without_saying_so(v: Value) -> Value {
+    let text = |s: &str| serde_json::to_string(s).unwrap().trim_matches('"').to_string();
+    let all = serde_json::to_string(&v).unwrap();
+    serde_json::from_str(&SAYS_SO.iter().fold(all, |s, (old, new)| s.replace(&text(new), &text(old)))).unwrap()
+}
+
+/// The names that say so, or call one that does.
+const LOGINS: &[&str] = &["users.login", "t.login", "t.session"];
+
 /// The namespace as the corpus has it. In bench/bugboard.shd, `t.login` and `t.session` come before
 /// `users.login`, which logs some of what it gets. Which of their parameters they pass on to it is
 /// known now wherever they are written, and part of what they hash to; the corpus missed it. Without
@@ -488,13 +517,11 @@ fn email_was_closest(got: &Value, want: &Value) -> bool {
 fn without_newer_facts(cb: &Codebase, ns: NsMap) -> NsMap {
     let late = ["t.login", "t.session"];
     let logs = |n: &str| ns.get(n).is_some_and(|h| cb.def(h).as_term().is_some_and(|t| t.labels.as_ref().is_some_and(|l| l.sinks.is_some())));
-    if !late.iter().all(|n| logs(n)) {
-        return ns;
-    }
+    let late: &[&str] = if late.iter().all(|n| logs(n)) { &late } else { &[] };
     let mut out = ns.clone();
     let mut moved: HashMap<&String, String> = HashMap::new();
-    for n in late.into_iter().chain(ns.keys().map(|n| n.as_str()).filter(|n| !late.contains(n))) {
-        let h = &ns[n];
+    for n in LOGINS.iter().copied().chain(ns.keys().map(|n| n.as_str()).filter(|n| !LOGINS.contains(n))) {
+        let Some(h) = ns.get(n) else { continue };
         let mut def = (*cb.def(h)).clone();
         let (Def::Fn(t) | Def::Test(t)) = &mut def else { continue };
         let t = Arc::make_mut(t);
@@ -502,7 +529,20 @@ fn without_newer_facts(cb: &Codebase, ns: NsMap) -> NsMap {
             t.labels = None;
         }
         let mut hit = late.contains(&n);
+        if LOGINS.contains(&n)
+            && let Type::Fn { eff, .. } = &mut t.sig
+            && eff.contains(&"Declassify".to_string())
+        {
+            eff.retain(|e| e != "Declassify");
+            hit = true;
+        }
         t.body = map_expr(t.body.clone(), &mut |mut e| {
+            if n == "users.login"
+                && let ExprKind::Call { f, args, .. } = &e.k
+                && matches!(&f.k, ExprKind::Builtin { name, .. } if name == "asPublic")
+            {
+                return args[0].clone();
+            }
             if let ExprKind::Ref { h, .. } = &mut e.k
                 && let Some(to) = moved.get(h)
             {
@@ -579,7 +619,7 @@ fn edits_match_the_corpus() {
             continue;
         }
         let base_h = c["base"].as_str().unwrap().to_string();
-        let source = c["source"].as_str().unwrap().to_string();
+        let source = saying_so(c["source"].as_str().unwrap());
         if is_removed(&source) {
             removed += 1;
             continue;
@@ -616,6 +656,7 @@ fn edits_match_the_corpus() {
                 json!({ "panic": msg })
             }
         };
+        let got = without_saying_so(got);
         let got = without_opaque(without_import_help(without_rust_builtins(without_rust_effects(got))));
         // The corpus predates the Jobs effect: leave it out of the effect lists in today's
         // messages.
@@ -687,10 +728,11 @@ fn edits_match_the_corpus() {
             continue;
         }
         let opts = FixOptions { maybe: f["maybe"].as_bool().unwrap(), ..Default::default() };
-        let got = rt.block_on(async {
+        let mut got = rt.block_on(async {
             let base = cb.get_ns(f["base"].as_str().unwrap()).await.unwrap();
-            cb.fix_source(&base, source, &opts).await.unwrap()
+            cb.fix_source(&base, &saying_so(source), &opts).await.unwrap()
         });
+        got.source = SAYS_SO.iter().fold(got.source, |s, (old, new)| s.replace(new, old));
         let mut got_json = serde_json::to_value(&got).unwrap();
         got_json["remaining"] = clean_spans(&got_json["remaining"], "");
         // `Text.of` (behind `${...}` in text) is a closer match for `text.n` than anything the

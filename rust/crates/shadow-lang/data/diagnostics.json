@@ -457,6 +457,14 @@
    }
   ],
   [
+   "S0348",
+   {
+    "title": "a secret decides what code does",
+    "text": "What code decides about `@Secret` data says something about it. Asked often enough, yes and no give a whole secret away. So an answer about a secret is secret too: `==`, `<`, `Text.length` and other questions, what an `if` or a `match` gives back, and what a function gives back after a `?` that may have stopped it.\n\nCode can also show the answer by what it does. So while a secret decides, code may compute, but not perform anything: no log, no table, no request, no `Fail.fail`, and no `resume` in a handler.\n\n    type Member = { id: Text, apiKey: Text @Secret }\n    fn enter(m: Member, given: Text): Unit / {Log} { if m.apiKey == given { Log.info(\"in\") } else { () } }     // S0348\n\nThe same goes for a function that decides by its parameter, for one that a secret chose, and for one that is called once for each part of a secret, as in `List.map(Text.chars(m.apiKey), ..)`.\n\nWhether a key is right is something that whoever gives it may know. Say so where that is decided, and the code after it is free:\n\n    fn enter(m: Member, given: Text): Unit / {Log, Declassify} {\n      if asPublic(m.apiKey == given, \"whoever signs in learns whether the key is right\") { Log.info(\"in\") } else { () }\n    }\n\n`Secrets.matches`, `Secret.equals` and `Table.swap` compare all of a value at once, so their answers are Public. Decisions about `@Personal` data are too.",
+    "next": "compute a value there and use it afterwards, or say that anyone may know what is decided with `asPublic(answer, \"reason\")`"
+   }
+  ],
+  [
    "S0401",
    {
     "title": "undeclared effect",

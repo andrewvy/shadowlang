@@ -14,6 +14,11 @@
 //! only the type is known. It may be given labelled data if that has a label which says so, or if
 //! it performs nothing, so that all it can do is give it back (S0345).
 //!
+//! A decision about secret data says something about it, so it is secret too: the answer of a
+//! question, what an `if` or a `match` gives back, and what comes after a `?`. While a secret
+//! decides, code may only compute: it performs nothing, as that would show what was decided
+//! (S0348). Decisions about personal data are Public.
+//!
 //! A record has no label because of a field that has one: that counts where the field is read, and
 //! where all of the record is turned into text or JSON.
 //!
@@ -28,8 +33,8 @@ use crate::reach::{self, def_of, name_of};
 use crate::regions::too_large;
 use crate::typecheck::{TResult, TypeEnv, check_term, impl_head, impl_key, tick, unself};
 use serde_json::{Map, json};
-use shadow_core::ast::{Expr, ExprKind, HandleClause, Label, Param, Pat, TParam, TermDef, Type, TypeDef};
-use shadow_core::error::{DiagParts, Help, ShadowError, Span};
+use shadow_core::ast::{Case, Expr, ExprKind, HandleClause, Label, Param, Pat, TParam, TermDef, Type, TypeDef};
+use shadow_core::error::{self as diag, DiagParts, Help, ShadowError, Span};
 use shadow_core::nested;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
@@ -55,7 +60,8 @@ fn makes_routes(ret: &Type) -> bool {
     matches!(ret, Type::Named { h, .. } if h == "Route" || h == "Router")
 }
 
-/// Questions about data, not the data: their answers are Public.
+/// Questions about data, not the data: their answers are Public, unless they are about a secret
+/// (`told`).
 pub fn is_question(name: &str) -> bool {
     if name == "Text.length" || name == "List.length" {
         return true;
@@ -66,16 +72,65 @@ pub fn is_question(name: &str) -> bool {
     }
 }
 
-/// More questions, functions that only say that something was done, and `Seal.seal`: only this
-/// server can tell what is in that text.
+/// Those questions and more, whose answers say something about a secret that they are asked about.
+fn asks_about(name: &str) -> bool {
+    is_question(name) || matches!(name, "Response.status" | "Bytes.size" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start")
+}
+
+/// Functions whose answers are Public whatever they are given: they name a field, only say that
+/// something was done, or give a text that only this server can read. Two compare all of a sealed
+/// secret with a text, and one all of a row with another. That takes knowing the whole of it, so
+/// nobody finds a secret out piece by piece with them.
 fn says_nothing(name: &str) -> bool {
-    is_question(name)
-        || matches!(
-            name,
-            "Response.status" | "Bytes.size" | "Field.path" | "Field.values" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start"
-        )
-        || name == "Seal.seal"
+    matches!(name, "Field.path" | "Field.values" | "Seal.seal" | "Secrets.matches" | "Secret.equals" | "Table.swap")
         || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
+}
+
+/// What a decision about `d` says. For personal data that is Public: how many members there are,
+/// or whether two names are the same, is not what the label is there for.
+fn told(d: &Data) -> Data {
+    d.clone().covered(Label::Personal)
+}
+
+/// The effects that a type says it performs, other than those of its effect parameters: whoever
+/// knows what these stand for counts them. Taking a label off is seen by nobody.
+fn does_more(eff: &[String]) -> bool {
+    eff.iter().any(|e| !is_open_eff(e) && e != "Declassify")
+}
+
+fn is_open_eff(e: &str) -> bool {
+    is_eff_param(e) || e.starts_with('?')
+}
+
+/// Whether what a function of type `t` performs depends on functions inside of what it is given,
+/// such as the field of a record.
+fn does_with_inner(t: &Type) -> bool {
+    let Type::Fn { params, .. } = t else { return false };
+    let names = |t: &Type| {
+        let mut any = false;
+        walk_type(t, &mut |t| any |= matches!(t, Type::Fn { eff, .. } if eff.iter().any(|e| is_open_eff(e))));
+        any
+    };
+    params.iter().any(|p| match p {
+        Type::Fn { params, ret, .. } => params.iter().any(names) || names(ret),
+        p => names(p),
+    })
+}
+
+/// The arguments of a built-in function whose values it compares, and by which trait. What it
+/// gives back depends on all that this trait looks at. One that performs something asks for `Eq`
+/// only so that no function gets in.
+fn compared_by(name: &str) -> impl Iterator<Item = (usize, &'static str)> + use<> {
+    let b = builtin(name);
+    let params = match b.map(|b| &b.sig) {
+        Some(Type::Fn { params, eff, .. }) if eff.is_empty() => &params[..],
+        _ => &[],
+    };
+    let bounds = b.and_then(|b| b.bounds.as_ref()).into_iter().flatten().filter(|(_, t)| is_comparing(t));
+    bounds.flat_map(move |(of, t)| {
+        let holds = move |p: &Type| parts_of(p).0.contains(of);
+        params.iter().enumerate().filter(move |(_, p)| holds(p)).map(move |(n, _)| (n, t.as_str()))
+    })
 }
 
 /// Builtins that take only Public data: what they get leaves the program's control.
@@ -160,9 +215,14 @@ fn takes_all(trait_: &str) -> bool {
     matches!(trait_, "Encode" | "Hash" | "Respond" | "Column")
 }
 
-/// Trait methods that compare: their answers are Public.
-fn compares(trait_: &str, m: &str) -> bool {
-    (trait_ == "Eq" && m == "eq") || (trait_ == "Order" && m == "compare")
+/// Traits whose methods compare values: their answers are questions about every field inside.
+fn is_comparing(trait_: &str) -> bool {
+    matches!(trait_, "Eq" | "Order")
+}
+
+/// Traits whose methods look at all of a value.
+fn sees_all(trait_: &str) -> bool {
+    takes_all(trait_) || is_comparing(trait_)
 }
 
 fn lower(l: Label) -> &'static str {
@@ -195,9 +255,30 @@ enum Sym {
     Open { of: u32, n: u32 },
     /// All that is in some value of a type that is a type parameter of the definition: only a
     /// caller sees the labels inside it. It counts where a value is turned into text or JSON.
-    /// `asked`: by something that the definition has to ask for, as in `<a: Encode>`. It can't do
-    /// that with a value of a type parameter that it asks nothing of.
-    Typed { asked: bool },
+    Typed { by: By },
+}
+
+/// How code gets at all that is in a value of a type parameter.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum By {
+    /// By something that takes a value of any type.
+    Any,
+    /// By a trait that turns it into something else, which the definition has to ask for, as in
+    /// `<a: Encode>`.
+    Asking,
+    /// By one that compares it, as in `<a: Eq>`.
+    Comparing,
+}
+
+impl By {
+    /// Whether it needs this trait.
+    fn asks(self, trait_: &str) -> bool {
+        match self {
+            By::Any => false,
+            By::Asking => takes_all(trait_) || trait_ == "Handler",
+            By::Comparing => is_comparing(trait_),
+        }
+    }
 }
 
 impl Sym {
@@ -343,6 +424,8 @@ enum Fun<'a> {
     Given(Sym),
     /// One that is in this field of a record.
     In(&'a str, Rc<Fun<'a>>),
+    /// One that a secret chose: calling it may show which one it is.
+    Chosen(Rc<Data>, Rc<Fun<'a>>),
     /// One from elsewhere, such as the field of a record that came in, with what its type says
     /// about labels.
     Other(Option<Rc<Says>>),
@@ -355,13 +438,40 @@ impl PartialEq for Fun<'_> {
             (Fun::Named(a), Fun::Named(b)) | (Fun::Made(a), Fun::Made(b)) => std::ptr::eq(*a, *b),
             (Fun::Given(a), Fun::Given(b)) => a == b,
             (Fun::In(f, a), Fun::In(g, b)) => f == g && a == b,
+            (Fun::Chosen(c, a), Fun::Chosen(d, b)) => c == d && a == b,
             (Fun::Other(a), Fun::Other(b)) => a == b,
             _ => false,
         }
     }
 }
 
+impl<'a> Fun<'a> {
+    /// What it is in the field `name` of the record that it is part of.
+    fn in_field(self, name: &str) -> Option<Fun<'a>> {
+        match self {
+            Fun::In(f, g) => (f == name).then(|| (*g).clone()),
+            Fun::Chosen(by, g) => Some(Fun::Chosen(by, Rc::new((*g).clone().in_field(name)?))),
+            g => Some(g),
+        }
+    }
+}
+
 impl<'a> Value<'a> {
+    /// The same after a decision that says `by`.
+    fn chosen(mut self, by: &Data) -> Value<'a> {
+        if *by != Data::default() {
+            self.data.join(by);
+            let by = Rc::new(by.clone());
+            for f in &mut self.funs {
+                // Of a function of which nothing is known, what the value carries counts.
+                if !matches!(f, Fun::Other(None)) {
+                    *f = Fun::Chosen(by.clone(), Rc::new(f.clone()));
+                }
+            }
+        }
+        self
+    }
+
     /// A value that may hold functions of which nothing is known.
     fn other(data: Data) -> Value<'a> {
         Value { data, funs: vec![Fun::Other(None)] }
@@ -538,7 +648,7 @@ impl<'e> Inside<'e> {
             }
             stands_for(head, t, &mut |i, t| {
                 let bounds = def.tparams.iter().flatten().nth(i as usize).and_then(|p| p.bounds.as_ref());
-                bounds.into_iter().flatten().filter(|b| takes_all(b)).for_each(|b| self.through(b, t));
+                bounds.into_iter().flatten().filter(|b| sees_all(b)).for_each(|b| self.through(b, t));
             });
             if for_every_use(head) {
                 return;
@@ -777,6 +887,8 @@ struct Lambda<'a> {
     /// How sensitive data from its parameters may be at most.
     limits: Vec<(Sym, Label, Why<'a>)>,
     calls: Vec<Called<'a>>,
+    /// Whether it performs something.
+    does: bool,
 }
 
 /// What a function is called with that came in with a parameter.
@@ -784,7 +896,20 @@ struct Lambda<'a> {
 struct Called<'a> {
     on: Sym,
     args: Vec<Data>,
+    /// What decided that it is called.
+    after: Data,
     site: Site<'a>,
+}
+
+impl<'a> Called<'a> {
+    /// The same with other data.
+    fn map(self, f: impl Fn(&Data) -> Data) -> Called<'a> {
+        Called { args: self.args.iter().map(&f).collect(), after: f(&self.after), ..self }
+    }
+
+    fn data(&self) -> impl Iterator<Item = &Data> {
+        self.args.iter().chain([&self.after])
+    }
 }
 
 /// Where a function is called.
@@ -824,7 +949,7 @@ enum Inner {
     /// What it takes as this argument.
     Arg(usize),
     /// Those of its type parameters, as `Sym::Typed` says.
-    Params { asked: bool },
+    Params { by: By },
 }
 
 /// Why data may only be so sensitive somewhere.
@@ -858,6 +983,9 @@ enum What<'a> {
     Resumed { allowed: Label },
     /// It is what a function gives back, which a type says less of.
     Gives { place: Place<'a>, allowed: Label },
+    /// It decides whether this is done, or whether a handler resumes. `by`: where, if the
+    /// definition's own code decides it.
+    Decides { does: Option<&'a Expr>, by: Option<Span> },
 }
 
 #[derive(Clone, Copy)]
@@ -885,6 +1013,7 @@ enum Place<'a> {
 /// last one is what they are told if it does several.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum How {
+    Decides,
     Resumed,
     Taken,
     Untold,
@@ -905,6 +1034,7 @@ impl What<'_> {
             What::Labelled { .. } | What::Gives { .. } => How::Taken,
             What::Untold { .. } => How::Untold,
             What::Resumed { .. } => How::Resumed,
+            What::Decides { .. } => How::Decides,
         }
     }
 }
@@ -916,16 +1046,25 @@ struct Known {
     gives: Data,
     /// How sensitive data may be at most, by where it comes from.
     limits: BTreeMap<(Sym, Label), How>,
-    /// What it calls the functions with that it is given, by parameter and number of arguments,
-    /// and whether their types say that they perform nothing.
-    calls: BTreeMap<(Sym, usize), (Vec<Data>, bool)>,
+    /// The functions that it is given and calls, by parameter and number of arguments.
+    calls: BTreeMap<(Sym, usize), Calls>,
+}
+
+/// How a definition calls a function that it is given.
+#[derive(Clone, PartialEq, Debug)]
+struct Calls {
+    args: Vec<Data>,
+    /// What decided that.
+    after: Data,
+    /// The function's type says that it performs nothing.
+    quiet: bool,
 }
 
 impl Known {
     /// Whether `s` counts anywhere: the labels inside values of its type parameters.
     fn has(&self, s: Sym) -> bool {
         let has = |d: &Data| d.from.contains_key(&s);
-        has(&self.gives) || self.limits.keys().any(|(of, _)| *of == s) || self.calls.values().any(|(args, _)| args.iter().any(has))
+        has(&self.gives) || self.limits.keys().any(|(of, _)| *of == s) || self.calls.values().any(|c| c.args.iter().chain([&c.after]).any(has))
     }
 }
 
@@ -969,8 +1108,8 @@ pub fn matter(d: &TermDef, env: &dyn TypeEnv) -> bool {
     let typed = |t: &Type| names_labels(t, env);
     let (mut matter, mut serializes) = (signed(d), false);
     walk_expr(&d.body, &mut |e| match &e.k {
-        ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some(),
-        ExprKind::Method { trait_, .. } => serializes |= takes_all(trait_),
+        ExprKind::Builtin { name, .. } => serializes |= serialize_arg(name).is_some() || compared_by(name).next().is_some(),
+        ExprKind::Method { trait_, .. } => serializes |= sees_all(trait_),
         // Its clause is given what may be a secret elsewhere.
         ExprKind::Handle { eff, ops, .. } => matter |= ops.iter().any(|c| may_be_secret(&format!("{eff}.{}", c.op)).is_some()),
         ExprKind::Ref { .. } | ExprKind::BRef { .. } | ExprKind::CRef { .. } if !matter => match env.term_def(e) {
@@ -1119,9 +1258,14 @@ struct Frame<'a> {
     of: u32,
     limits: BTreeMap<(Sym, Label), Why<'a>>,
     calls: BTreeMap<(Sym, usize), Called<'a>>,
-    /// What a `?` returns early, and the first one that returns labelled data.
+    /// What a `?` returns early, and the first one that returns labelled data, or says something
+    /// about a secret by returning.
     early: Data,
-    early_at: Option<Span>,
+    early_at: Option<(Span, &'static str)>,
+    /// What each `?` so far says by not having returned.
+    past: Data,
+    /// Whether it performs something.
+    does: bool,
 }
 
 /// A walk through the code of one definition.
@@ -1144,6 +1288,11 @@ struct Walk<'a> {
     /// The parameters of every function, by number.
     params: Vec<&'a [Param]>,
     handlers: Vec<Handler>,
+    /// What the decisions say that led to where the walk is, and where the last one is.
+    after: Data,
+    after_at: Option<Span>,
+    /// The first error that a secret decides what is done.
+    late: Option<Box<ShadowError>>,
     /// How many `Open` ones there are.
     opened: u32,
     /// How far calls of known functions are inside each other, and how many there have been.
@@ -1178,6 +1327,9 @@ impl<'a> Walk<'a> {
             frames: vec![],
             params: vec![],
             handlers: vec![],
+            after: Data::default(),
+            after_at: None,
+            late: None,
             opened: 0,
             depth: 0,
             steps: 0,
@@ -1198,7 +1350,15 @@ impl<'a> Walk<'a> {
     fn open(&mut self, params: &'a [Param]) -> u32 {
         let of = self.params.len() as u32;
         self.params.push(params);
-        self.frames.push(Frame { of, limits: BTreeMap::new(), calls: BTreeMap::new(), early: Data::default(), early_at: None });
+        self.frames.push(Frame {
+            of,
+            limits: BTreeMap::new(),
+            calls: BTreeMap::new(),
+            early: Data::default(),
+            early_at: None,
+            past: Data::default(),
+            does: false,
+        });
         of
     }
 
@@ -1225,7 +1385,12 @@ impl<'a> Walk<'a> {
         let mut r = self.of(body, &mut locals)?;
         let early = std::mem::take(&mut self.frame().early);
         r.data.join(&early);
-        Ok(if matches!(&self.d.sig, Type::Fn { ret, .. } if holds_nothing(ret)) { Value::default() } else { r })
+        Ok(match &self.d.sig {
+            Type::Fn { ret, .. } if matches!(**ret, Type::Unit | Type::Never) => Value::default(),
+            // How many there are, or whether there is one, still says something about a secret.
+            Type::Fn { ret, .. } if holds_nothing(ret) => Value { data: told(&r.data), funs: vec![] },
+            _ => r,
+        })
     }
 
     /// What those that call the definition need to know.
@@ -1234,7 +1399,7 @@ impl<'a> Walk<'a> {
         Known {
             gives: Data { level: Label::Public, ..r.data.clone() },
             limits: f.limits.into_iter().map(|(at, why)| (at, why.what.how())).collect(),
-            calls: f.calls.into_iter().map(|(at, c)| (at, (c.args, c.site.quiet))).collect(),
+            calls: f.calls.into_iter().map(|(at, c)| (at, Calls { args: c.args, after: c.after, quiet: c.site.quiet })).collect(),
         }
     }
 
@@ -1256,7 +1421,11 @@ impl<'a> Walk<'a> {
                 },
                 _ => String::new(),
             };
-            let what = if early.is_some() { "`?` returns what this fails with, which is".to_string() } else { "this is".to_string() };
+            let (early, what) = early.map_or((None, "this is"), |(at, what)| (Some(at), what));
+            let mut help = vec![Help::msg(format!("label the result, as in {}", tick(&shown)))];
+            if r.data.level == Label::Secret {
+                help.push(Help::msg("if it only says something about a secret that anyone may know, such as whether a key is right, say so where that is decided: `asPublic(Crypto.equal(given, key), \"reason\")`"));
+            }
             return Err(self.fail(
                 "S0341",
                 early.or_else(|| span_of(at)),
@@ -1268,19 +1437,19 @@ impl<'a> Walk<'a> {
                 ),
                 format!("{what} {}", lower(r.data.level)),
                 vec!["an unlabelled result may carry only its parameters' labels, so callers can tell what they get from the signature".into()],
-                vec![Help::msg(format!("label the result, as in {}", tick(&shown)))],
+                help,
             ));
         }
         self.accepts(&r, &says, Place::Result, self.site_of(at, &[]))?;
-        Ok(())
+        self.late.take().map_or(Ok(()), Err)
     }
 
     /// Check the methods of an impl. They are called through the trait, whose signatures carry no
-    /// labels: whoever does that can't tell which impl it is. Only what `takes_all` counts as all
+    /// labels: whoever does that can't tell which impl it is. Only what `sees_all` counts as all
     /// that is in the value, so its impls may show that. Gives the most that one does.
     fn methods(&mut self) -> TResult<Label> {
         let mut most = Label::Public;
-        let shows_all = self.d.impl_.as_ref().is_some_and(|i| takes_all(&i.trait_));
+        let shows_all = self.d.impl_.as_ref().is_some_and(|i| sees_all(&i.trait_));
         let ExprKind::Lam { params, body } = &self.d.body.k else { return Ok(most) };
         self.open(params);
         let ExprKind::Record { fields, .. } = &body.k else { return Ok(most) };
@@ -1310,22 +1479,37 @@ impl<'a> Walk<'a> {
                 ));
             }
             // For every type that this impl is for, with the labels of its fields.
-            let typed = |d: &Data| d.from.keys().any(|s| s.is_typed());
+            // A method that is given none of their values, and performs nothing, makes all of them
+            // out of its arguments, as `Decode.decode` does. Then whoever calls it is told where
+            // they came from, and comparing them says no more than that.
+            let given = params.iter().any(|p| is_open(&p.t)) || f.does;
+            let typed = |d: &Data| d.from.keys().any(|s| s.is_typed() && (given || *s != Sym::Typed { by: By::Comparing }));
             let returns = !shows_all && (typed(&r.data) || typed(&f.early));
-            let passes_on = f.limits.keys().any(|(s, _)| s.is_typed()) || f.calls.values().any(|c| c.args.iter().any(typed));
+            let passes_on = f.limits.keys().any(|(s, _)| typed(&Data::of(*s))) || f.calls.values().any(|c| c.data().any(typed));
             if returns || passes_on {
                 let (id, does) = if returns { ("S0341", "returns") } else { ("S0340", "passes on") };
+                let taken = |s: &Sym| s.is_typed() && *s != Sym::Typed { by: By::Comparing };
+                let all = [&r.data, &f.early].into_iter().chain(f.calls.values().flat_map(|c| c.data())).flat_map(|d| d.from.keys());
+                let compares = !all.chain(f.limits.keys().map(|(s, _)| s)).any(taken);
+                let (what, help) = if compares {
+                    (
+                        "something it finds out by comparing values",
+                        "compare them in a function, such as `fn same<a: Eq>(x: a, y: a): Bool`: whoever calls that by its name is told what the answer is about",
+                    )
+                } else {
+                    ("all that is in a value", "ask for a trait of the type parameter, such as `Show`, and use that for what is inside")
+                };
                 return Err(self.fail(
                     id,
                     span_of(body),
-                    format!("the impl method {} {does} all that is in a value of any type", tick(m)),
+                    format!("the impl method {} {does} {what} of any type", tick(m)),
                     "the type may have labelled fields".into(),
                     vec!["trait methods return only what their arguments carry, and whoever calls one can't tell which impl it is".into()],
-                    vec![Help::msg("ask for a trait of the type parameter, such as `Show`, and use that for what is inside")],
+                    vec![Help::msg(help)],
                 ));
             }
         }
-        Ok(most)
+        self.late.take().map_or(Ok(most), Err)
     }
 
     fn of(&mut self, e: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
@@ -1353,21 +1537,22 @@ impl<'a> Walk<'a> {
                 self.inside(body, locals, vec![Local { v, t }])?
             }
             ExprKind::If { c, t, e } => {
-                // Labels follow data, not decisions.
-                self.of(c, locals)?;
-                self.each([&**t, &**e], locals)?
+                let by = told(&self.of(c, locals)?.data);
+                self.decided(by, span_of(c), |w| [t, e].into_iter().map(|x| w.of(x, locals)).collect())?
             }
             ExprKind::Match { scrut, cases, .. } => {
                 // What a pattern binds carries the label of what it is matched with.
                 let s = self.of(scrut, locals)?;
                 let t = self.easy_type(scrut, locals);
-                let mut all = Value::default();
-                for c in cases {
-                    let mut bound = Vec::new();
-                    self.bound(&c.pat, &s, t.as_ref(), &mut bound);
-                    all.join(&self.inside(&c.body, locals, bound)?);
-                }
-                all
+                let by = if cases.len() > 1 { told(&s.data) } else { Data::default() };
+                self.decided(by, span_of(scrut), |w| {
+                    let case = |c: &'a Case| {
+                        let mut bound = Vec::new();
+                        w.bound(&c.pat, &s, t.as_ref(), &mut bound);
+                        w.inside(&c.body, locals, bound)
+                    };
+                    cases.iter().map(case).collect()
+                })?
             }
             ExprKind::Record { type_, fields, .. } => {
                 let td = self.env.type_def(type_);
@@ -1388,11 +1573,7 @@ impl<'a> Walk<'a> {
             ExprKind::Field { e: x, name } => {
                 let mut v = self.of(x, locals)?;
                 // Of a record that was made here, only the functions of this field.
-                let own = v.funs.into_iter().filter_map(|g| match g {
-                    Fun::In(f, g) => (f == name).then(|| (*g).clone()),
-                    g => Some(g),
-                });
-                v.funs = own.collect();
+                v.funs = v.funs.into_iter().filter_map(|g| g.in_field(name)).collect();
                 if let Some(Type::Named { h, .. }) = self.type_of(x, locals)
                     && builtin_typedef(&h).is_none()
                     && let Some(td) = self.env.type_def(&h)
@@ -1409,13 +1590,22 @@ impl<'a> Walk<'a> {
             ExprKind::List { items } => self.each(items, locals)?,
             ExprKind::Try { e: x } => {
                 let v = self.of(x, locals)?;
-                if self.fails_with_data(x, locals) {
-                    let f = self.frame();
-                    f.early.join(&v.data);
-                    if v.data.level > Label::Public {
-                        f.early_at = f.early_at.or_else(|| span_of(e));
-                    }
+                // Even if it returns nothing, that it does says something.
+                let by = told(&v.data);
+                let (returns, what) = match self.fails_with_data(x, locals) {
+                    true => (&v.data, "`?` returns what this fails with, which is"),
+                    false => (&by, "`?` returns early here, which says something that is"),
+                };
+                let f = self.frame();
+                f.early.join(returns);
+                if returns.level > Label::Public {
+                    f.early_at = f.early_at.or_else(|| Some((span_of(e)?, what)));
                 }
+                f.past.join(&by);
+                if by.level > Label::Public {
+                    self.after_at = span_of(e);
+                }
+                self.after.join(&by);
                 v
             }
             ExprKind::Resume { v, s } => self.resume(v, s.as_deref(), locals)?,
@@ -1453,6 +1643,59 @@ impl<'a> Walk<'a> {
         })
     }
 
+    /// The branches of a decision that says `by`: what they give back says that too, and so does
+    /// all that they do.
+    fn decided(&mut self, by: Data, at: Option<Span>, branches: impl FnOnce(&mut Self) -> TResult<Vec<Value<'a>>>) -> TResult<Value<'a>> {
+        let (before, before_at) = (self.after.clone(), self.after_at);
+        self.after.join(&by);
+        if by.level > Label::Public {
+            self.after_at = at;
+        }
+        let all = branches(self);
+        // A `?` in one of them counts for what comes next.
+        self.after = before;
+        self.after_at = before_at;
+        let past = self.frame().past.clone();
+        self.after.join(&past);
+        let all = all?;
+        // A handler of the environment's effect decides about the secret that it is given what the
+        // operation answers. That is Public, as it is where nobody handles it.
+        let by = match self.handlers.last() {
+            Some(h) if all.iter().all(|v| v.data.from.contains_key(&h.resumed)) => by.without(|s| s == h.secret),
+            _ => by,
+        };
+        let mut joined = Value::default();
+        for v in all {
+            joined.join(&v.chosen(&by));
+        }
+        Ok(joined)
+    }
+
+    /// Something is done here that others can see, or `resume` lets code go on that does. That may
+    /// not depend on a secret.
+    fn performs(&mut self, does: Option<&'a Expr>, by: &Data) {
+        self.frame().does = true;
+        let mut by = by.clone();
+        by.join(&self.after);
+        if does.is_none()
+            && let Some(h) = self.handlers.last()
+        {
+            let secret = h.secret;
+            by = by.without(|s| s == secret);
+        }
+        let at = does.and_then(span_of);
+        self.unseen(&by, Why { what: What::Decides { does, by: self.after_at }, at, arg: None });
+    }
+
+    /// Go on with what follows from a decision that says `by`.
+    fn under<T>(&mut self, by: &Data, go: impl FnOnce(&mut Self) -> TResult<T>) -> TResult<T> {
+        let before = self.after.clone();
+        self.after.join(by);
+        let r = go(self);
+        self.after = before;
+        r
+    }
+
     fn each(&mut self, parts: impl IntoIterator<Item = &'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
         let mut all = Value::default();
         for x in parts {
@@ -1474,6 +1717,7 @@ impl<'a> Walk<'a> {
     /// that says of them is put in wherever it is called, and the rest counts right away: anyone
     /// may call it.
     fn lambda(&mut self, params: &'a [Param], body: &'a Expr, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
+        let (before, before_at) = (self.after.clone(), self.after_at);
         let of = self.open(params);
         let bound = params.iter().enumerate().map(|(n, p)| {
             let s = Sym::Param { of, n: n as u32 };
@@ -1481,10 +1725,11 @@ impl<'a> Walk<'a> {
         });
         let mut r = self.inside(body, locals, bound.collect())?;
         let f = self.frames.pop().expect("the lambda's");
+        (self.after, self.after_at) = (before, before_at);
         r.data.join(&f.early);
         let own = |s: Sym| matches!(s, Sym::Param { of: f, .. } if f == of);
         let rest = |d: &Data| d.without(own);
-        let mut l = Lambda { of, params: params.len(), gives: r.data.clone(), funs: !r.funs.is_empty(), limits: vec![], calls: vec![] };
+        let mut l = Lambda { of, params: params.len(), gives: r.data.clone(), funs: !r.funs.is_empty(), limits: vec![], calls: vec![], does: f.does };
         for ((s, max), why) in f.limits {
             if own(s) {
                 l.limits.push((s, max, why));
@@ -1493,13 +1738,15 @@ impl<'a> Walk<'a> {
             }
         }
         for c in f.calls.into_values() {
-            let mine = Called { args: c.args.iter().map(|d| d.only(own)).collect(), ..c.clone() };
+            let mine = c.clone().map(|d| d.only(own));
             if own(c.on) {
                 l.calls.push(mine);
                 continue;
             }
-            self.call(Called { args: c.args.iter().map(rest).collect(), ..c });
-            if mine.args.iter().any(|d| !d.from.is_empty()) {
+            let quiet = c.site.quiet;
+            self.call(c.map(rest));
+            // What that function performs, this one does.
+            if !quiet || mine.data().any(|d| !d.from.is_empty()) {
                 l.calls.push(mine);
             }
         }
@@ -1509,9 +1756,14 @@ impl<'a> Walk<'a> {
     /// The name of a function, where it is not called.
     fn name(&mut self, e: &'a Expr) -> TResult<Value<'a>> {
         let data = match &e.k {
-            ExprKind::Builtin { name, .. } => serialize_arg(name).map_or_else(Data::default, |(i, _)| self.content(e, Inner::Arg(i), Site::of(e))),
-            ExprKind::Method { trait_, .. } if takes_all(trait_) => self.content(e, Inner::Arg(0), Site::of(e)),
-            ExprKind::Method { .. } => Data::default(),
+            ExprKind::Builtin { name, .. } => {
+                let mut data = self.compared(e, name, Site::of(e));
+                if let Some((i, _)) = serialize_arg(name) {
+                    data.join(&self.content(e, Inner::Arg(i), Site::of(e)));
+                }
+                data
+            }
+            ExprKind::Method { trait_, .. } => self.seen_by(trait_, e, Site::of(e)),
             ExprKind::FieldPath { .. } => self.path_data(e).0,
             ExprKind::Op { eff, op } => self.op_result(eff, op).data,
             _ => {
@@ -1523,7 +1775,7 @@ impl<'a> Walk<'a> {
                 data.join(&known.gives.put(&|s| Some(typed(s))));
                 for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| s.is_typed()) {
                     let why = Why { what: What::Passed { f: e, what, how, allowed }, at: span_of(e), arg: None };
-                    self.keep(&typed(what), allowed, why)?;
+                    self.hold(&typed(what), allowed, why)?;
                 }
                 data
             }
@@ -1537,7 +1789,7 @@ impl<'a> Walk<'a> {
         let (label, says) = result_says(def);
         let of = || Source::Of(name_of(e, self.cycle, self.env).unwrap_or_default().into());
         let mut r = Value::said(self.data(label.max(gives(&says)).unwrap_or(Label::Public), of), says);
-        if let Some(i) = def.impl_.as_ref().filter(|i| takes_all(&i.trait_))
+        if let Some(i) = def.impl_.as_ref().filter(|i| sees_all(&i.trait_))
             && let Some(Type::Named { h, .. }) = impl_head(def)
         {
             // Without types only what depends on the caller counts.
@@ -1545,9 +1797,29 @@ impl<'a> Walk<'a> {
                 let shows = gives_out(e, def, &i.trait_, h, self.env).unwrap_or(Label::Secret);
                 r.data.join(&self.data(shows, || Source::Impl(h.as_str().into())));
             }
-            r.data.join(&self.content(e, Inner::Params { asked: true }, site));
+            let by = if is_comparing(&i.trait_) { By::Comparing } else { By::Asking };
+            let inside = self.content(e, Inner::Params { by }, site);
+            r.data.join(&if by == By::Comparing { told(&inside) } else { inside });
         }
         r
+    }
+
+    /// What the method of a trait that sees all of a value gives of what is inside.
+    fn seen_by(&self, trait_: &str, e: &Expr, site: Site<'a>) -> Data {
+        if !sees_all(trait_) {
+            return Data::default();
+        }
+        let inside = self.content(e, Inner::Arg(0), site);
+        if is_comparing(trait_) { told(&inside) } else { inside }
+    }
+
+    /// What the built-in function `name` says of what is inside the values that it compares.
+    fn compared(&self, e: &Expr, name: &str, site: Site<'a>) -> Data {
+        let mut all = Data::default();
+        for (n, trait_) in compared_by(name) {
+            all.join(&told(&self.content_by(e, Inner::Arg(n), Some(trait_), site)));
+        }
+        all
     }
 
     fn resume(&mut self, v: &'a Expr, s: Option<&'a Expr>, locals: &mut Vec<Local<'a>>) -> TResult<Value<'a>> {
@@ -1556,6 +1828,7 @@ impl<'a> Walk<'a> {
         let (allowed, says, resumed, secret) = (h.gives, h.says.clone(), h.resumed, h.secret);
         let why = Why { what: What::Resumed { allowed }, at: span_of(v), arg: Some(v) };
         self.keep(&given.data.without(|s| s == secret), allowed, why)?;
+        self.performs(None, &Data::default());
         self.accepts(&given, &says, Place::Result, self.site_of(v, locals))?;
         if let Some(s) = s {
             let s = self.of(s, locals)?;
@@ -1615,10 +1888,10 @@ impl<'a> Walk<'a> {
         let (limits, calls) = (std::mem::take(&mut f.limits), std::mem::take(&mut f.calls));
         f.early = f.early.put(&at_end);
         for ((s, max), why) in limits {
-            self.keep(&Data::of(s).put(&at_end), max, why)?;
+            self.hold(&Data::of(s).put(&at_end), max, why)?;
         }
         for c in calls.into_values() {
-            self.call(Called { args: c.args.iter().map(|d| d.put(&at_end)).collect(), ..c });
+            self.call(c.map(|d| d.put(&at_end)));
         }
         let [_, (_, all), _] = now;
         Ok(Value::other(all))
@@ -1645,14 +1918,29 @@ impl<'a> Walk<'a> {
         match f {
             // Of a value that holds several functions, only one that takes this many can be meant.
             Fun::Written(l) if l.params != args.len() => Ok(Value::default()),
-            Fun::Written(l) => self.enter(&l.clone(), args, site),
+            Fun::Written(l) => {
+                if l.does {
+                    self.performs(Some(site.f), &Data::default());
+                }
+                self.enter(&l.clone(), args, site)
+            }
             Fun::Named(e) => self.named(e, args, site),
             Fun::Made(e) => match builtin_sig(e) {
-                Some((name, _, Type::Fn { params, ret, .. })) => self.through(e, name, params, ret, carries, args, site),
+                Some((name, _, Type::Fn { params, ret, eff })) => {
+                    if does_more(eff) {
+                        self.performs(Some(site.f), &Data::default());
+                    }
+                    self.through(e, name, params, ret, carries, args, site)
+                }
                 _ => Ok(Value::default()),
             },
             Fun::Given(s) => self.given(*s, args, site),
             Fun::In(_, f) => self.apply_one(f, carries, args, site),
+            Fun::Chosen(by, f) => {
+                let mut r = self.under(by, |w| w.apply_one(f, carries, args, site))?;
+                r.data.join(by);
+                Ok(r)
+            }
             Fun::Other(says) => self.other(says.as_deref().filter(|s| s.takes.len() == args.len()), carries, args, site),
         }
     }
@@ -1671,12 +1959,13 @@ impl<'a> Walk<'a> {
             let mut news = false;
             for c in &l.calls {
                 let with: Vec<Value> = c.args.iter().map(|d| Value::other(put(&given, d))).collect();
+                let after = put(&given, &c.after);
                 match c.on {
                     Sym::Param { of, n } if of == l.of => {
-                        let r = self.apply(&args[n as usize], &with, site.arg(n as usize, c.site.quiet))?;
+                        let r = self.under(&after, |w| w.apply(&args[n as usize], &with, site.arg(n as usize, c.site.quiet)))?;
                         news |= given[n as usize].join(&r.data);
                     }
-                    on => _ = self.given(on, &with, c.site)?,
+                    on => _ = self.under(&after, |w| w.given(on, &with, c.site))?,
                 }
             }
             if !news {
@@ -1684,7 +1973,7 @@ impl<'a> Walk<'a> {
             }
         }
         for (s, max, why) in &l.limits {
-            self.keep(&put(&given, &Data::of(*s)), *max, *why)?;
+            self.hold(&put(&given, &Data::of(*s)), *max, *why)?;
         }
         Ok(Value { data: put(&given, &l.gives), funs: if l.funs { vec![Fun::Other(None)] } else { vec![] } })
     }
@@ -1700,14 +1989,14 @@ impl<'a> Walk<'a> {
         let outside: BTreeSet<u32> = self.frames.iter().map(|f| f.of).take_while(|of| *of != on.of()).collect();
         let is_outside = |s: Sym| outside.contains(&s.of());
         let mut gives = says.as_ref().and_then(|s| s.gives).map_or_else(|| Data::of(on), Data::at);
-        let mut told = Vec::new();
+        let mut takes = Vec::new();
         for (n, a) in args.iter().enumerate() {
             let allowed = says.as_ref().and_then(|s| s.takes[n]);
             let f = if site.args.is_some() && matches!(site.f.k, ExprKind::Field { .. }) { Untold::Value(site.f) } else { Untold::Param(on) };
             let why = self.why(What::Untold { f, n, allowed }, site, n);
             if let Some(l) = allowed {
                 self.keep(&a.data, l, why)?;
-                told.push(Data::at(l));
+                takes.push(Data::at(l));
                 continue;
             }
             let from_outside = a.data.without(|s| !is_outside(s));
@@ -1716,15 +2005,31 @@ impl<'a> Walk<'a> {
             } else {
                 self.keep(&from_outside, Label::Public, why)?;
             }
-            told.push(a.data.only(|s| s.is_typed() || !is_outside(s)));
+            takes.push(a.data.only(|s| s.is_typed() || !is_outside(s)));
         }
-        self.call(Called { on, args: told, site });
+        if !site.quiet && !self.is_told(on) {
+            self.performs(Some(site.f), &Data::default());
+        }
+        self.call(Called { on, args: takes, after: self.after.clone(), site });
         Ok(Value::other(gives))
+    }
+
+    /// Whether what the function `on` performs is for the definition's callers to say: it is one
+    /// of its parameters, whose type has nothing but effect parameters.
+    fn is_told(&self, on: Sym) -> bool {
+        let Sym::Param { of: 0, n } = on else { return false };
+        self.d.impl_.is_none()
+            && matches!(self.params.first().and_then(|ps| ps.get(n as usize)).map(|p| &p.t), Some(Type::Fn { eff, .. }) if eff.iter().all(|e| is_eff_param(e)))
     }
 
     /// A call of a function that is known by its type only.
     fn other(&mut self, says: Option<&Says>, carries: &Data, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
         let mut gives = says.and_then(|s| s.gives).map_or_else(|| carries.clone(), Data::at);
+        if !site.quiet {
+            // What the value carries may be what chose this function.
+            let by = if says.is_some_and(|s| s.gives.is_some()) { Data::default() } else { told(carries) };
+            self.performs(Some(site.f), &by);
+        }
         for (n, a) in args.iter().enumerate() {
             let allowed = says.and_then(|s| s.takes[n]);
             if allowed.is_some() || !site.quiet {
@@ -1760,10 +2065,16 @@ impl<'a> Walk<'a> {
     fn named(&mut self, e: &'a Expr, args: &[Value<'a>], site: Site<'a>) -> TResult<Value<'a>> {
         match &e.k {
             ExprKind::Builtin { .. } => match builtin_sig(e) {
-                Some((name, params, ret)) => self.through(e, name, params, ret, &Data::default(), args, site),
+                Some((name, params, ret)) => {
+                    if matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { eff, .. }) if does_more(eff)) {
+                        self.performs(Some(site.f), &Data::default());
+                    }
+                    self.through(e, name, params, ret, &Data::default(), args, site)
+                }
                 None => self.other(None, &Data::default(), args, site),
             },
             ExprKind::Op { eff, op } => {
+                self.performs(Some(site.f), &Data::default());
                 for (n, a) in args.iter().enumerate() {
                     let (label, says) = self.op_part(eff, op, Some(n));
                     let allowed = (label > Label::Public).then_some(label);
@@ -1773,11 +2084,11 @@ impl<'a> Walk<'a> {
                 Ok(self.op_result(eff, op))
             }
             ExprKind::Method { trait_, m, .. } => {
-                if compares(trait_, m) {
-                    return Ok(Value::default());
-                }
                 let sig = self.typedef(trait_).and_then(|td| field_type(&td, m).cloned());
                 let quiet = matches!(&sig, Some(Type::Fn { eff, .. }) if eff.is_empty());
+                if !quiet {
+                    self.performs(Some(site.f), &Data::default());
+                }
                 let mut all = Data::default();
                 for (n, a) in args.iter().enumerate() {
                     if !quiet {
@@ -1785,9 +2096,10 @@ impl<'a> Walk<'a> {
                     }
                     all.join(&a.data);
                 }
-                if takes_all(trait_) {
-                    all.join(&self.content(e, Inner::Arg(0), site));
+                if is_comparing(trait_) {
+                    all = told(&all);
                 }
+                all.join(&self.seen_by(trait_, e, site));
                 Ok(Value::other(all))
             }
             ExprKind::FieldPath { .. } => {
@@ -1818,6 +2130,13 @@ impl<'a> Walk<'a> {
         if !matches!(&def.sig, Type::Fn { params, .. } if params.len() == args.len()) {
             return Ok(Value::default());
         }
+        let eff = match self.cx.and_then(|cx| (cx.type_of)(e)) {
+            Some(Type::Fn { eff, .. }) => eff,
+            _ => vec![],
+        };
+        if does_more(&eff) || matches!(&def.sig, Type::Fn { eff, .. } if does_more(eff)) || (self.cx.is_none() && does_with_inner(&def.sig)) {
+            self.performs(Some(site.f), &Data::default());
+        }
         for (n, a) in args.iter().enumerate() {
             let (label, says) = param_says(def, n);
             if let Some(allowed) = label {
@@ -1836,11 +2155,11 @@ impl<'a> Walk<'a> {
         };
         loop {
             let mut news = false;
-            for (&(on, _), (with, quiet)) in &known.calls {
+            for (&(on, _), Calls { args: with, after, quiet }) in &known.calls {
                 let Sym::Param { n, .. } = on else { continue };
                 let n = n as usize;
                 let with: Vec<Value> = with.iter().map(|d| Value::other(put(&given, d))).collect();
-                let r = self.apply(&args[n], &with, site.arg(n, *quiet))?;
+                let r = self.under(&put(&given, after), |w| w.apply(&args[n], &with, site.arg(n, *quiet)))?;
                 news |= given[n].join(&r.data);
             }
             if !news {
@@ -1849,7 +2168,7 @@ impl<'a> Walk<'a> {
         }
         for (&(what, allowed), &how) in &known.limits {
             let n = if let Sym::Param { n, .. } = what { n as usize } else { usize::MAX };
-            self.keep(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
+            self.hold(&put(&given, &Data::of(what)), allowed, self.why(What::Passed { f: e, what, how, allowed }, site, n))?;
         }
         let mut r = self.result(e, def, site);
         r.data.join(&put(&given, &known.gives));
@@ -1904,7 +2223,8 @@ impl<'a> Walk<'a> {
             self.note(&data, &[To::Anyone(why.map(String::from))]);
         }
         if name == "asPublic" {
-            return Ok(Value { data: Data::default(), funs: args[0].funs.clone() });
+            let public = |f: &Fun<'a>| if let Fun::Chosen(_, f) = f { (**f).clone() } else { f.clone() };
+            return Ok(Value { data: Data::default(), funs: args[0].funs.iter().map(public).collect() });
         }
         if name == "Route.with" {
             // What a guard lets through goes to handlers, which are in the router by now.
@@ -1914,6 +2234,11 @@ impl<'a> Walk<'a> {
         let mut shapes = Vec::new();
         let mut flow = Flow::default();
         flow.all.join(carries);
+        // What decides how often it calls the functions that it is given, such as how long a list
+        // is. It can't look at a value of a type parameter.
+        let mut decides = Data::default();
+        // What those functions answer that it can look at, such as whether an item stays in a list.
+        let mut answers = Data::default();
         for (n, (t, a)) in params.iter().zip(args).enumerate() {
             let before = shapes.len();
             shapes_in(t, n, &mut shapes);
@@ -1928,6 +2253,9 @@ impl<'a> Walk<'a> {
             } else if !(routes && matches!(t, Type::Gen { .. })) {
                 flow.put(t, a);
                 flow.given.join(&a.data);
+                if !routes && !matches!(t, Type::Gen { .. }) {
+                    decides.join(&told(&a.data));
+                }
             }
         }
         for s in &shapes {
@@ -1950,7 +2278,7 @@ impl<'a> Walk<'a> {
                         t => Self::comes_out(&flow, t, news.as_ref().unwrap_or(&flow.given)),
                     })
                     .collect();
-                let r = self.apply(&args[s.arg], &with, site.arg(s.arg, s.quiet)).map_err(|mut e| {
+                let r = self.under(&decides, |w| w.apply(&args[s.arg], &with, site.arg(s.arg, s.quiet))).map_err(|mut e| {
                     if routes {
                         e.notes.push("what the routes behind a layer answer counts as personal data".into());
                     }
@@ -1958,6 +2286,12 @@ impl<'a> Walk<'a> {
                 })?;
                 if name == "Table.update" {
                     self.stored(&r.data, Kept::Row, self.why(What::Kept(name, Kept::Row), site, s.arg))?;
+                }
+                if !matches!(s.ret, Type::Gen { .. }) {
+                    answers.join(&told(&r.data));
+                }
+                if matches!(s.ret, Type::Named { h, .. } if h == "Step") {
+                    changed |= decides.join(&answers);
                 }
                 changed |= !routes && flow.put(s.ret, &r);
             }
@@ -1968,10 +2302,19 @@ impl<'a> Walk<'a> {
         if says_nothing(name) {
             return Ok(Value::default());
         }
+        let compared = self.compared(e, name, site);
+        if asks_about(name) {
+            let mut answer = told(&flow.all);
+            answer.join(&compared);
+            return Ok(Value { data: answer, funs: vec![] });
+        }
         if let Type::Fn { .. } = ret {
             return Ok(Value { data: flow.all, funs: vec![Fun::Made(e)] });
         }
         let mut r = Self::comes_out(&flow, ret, &flow.all);
+        for d in [&compared, &decides, &answers].into_iter().take(if routes { 1 } else { 3 }) {
+            r.data.join(d);
+        }
         if name == "Field.set" || name == "Field.update" {
             // What goes into a field with a label stays in it.
             let label = site.args.and_then(|a| a.first()).map_or(Label::Public, |p| self.path_data(p).0.level);
@@ -2054,6 +2397,7 @@ impl<'a> Walk<'a> {
                 for (a, b) in had.args.iter_mut().zip(&c.args) {
                     a.join(b);
                 }
+                had.after.join(&c.after);
             }
         }
     }
@@ -2073,6 +2417,23 @@ impl<'a> Walk<'a> {
                 self.limit(*s, max, why);
             }
         }
+        Ok(())
+    }
+
+    /// Data that decides what is done here, so it may not be a secret. That is an error only if
+    /// there is no other: where the secret itself goes says more.
+    fn unseen(&mut self, d: &Data, why: Why<'a>) {
+        if let Err(e) = self.keep(d, Label::Personal, why) {
+            self.late.get_or_insert(e);
+        }
+    }
+
+    /// Data from one of these places, which may be as sensitive as `max` there.
+    fn hold(&mut self, d: &Data, max: Label, why: Why<'a>) -> TResult<()> {
+        if why.what.how() != How::Decides {
+            return self.keep(d, max, why);
+        }
+        self.unseen(d, why);
         Ok(())
     }
 
@@ -2270,11 +2631,10 @@ impl<'a> Walk<'a> {
 
     /// What stands for `Sym::Typed` of the definition that `e` names, where it is used.
     fn typed(&self, e: &Expr, known: &Known, site: Site<'a>) -> impl Fn(Sym) -> Data + use<'a> {
-        let [any, asked] =
-            [false, true].map(|asked| if known.has(Sym::Typed { asked }) { self.content(e, Inner::Params { asked }, site) } else { Data::default() });
+        let all = [By::Any, By::Asking, By::Comparing]
+            .map(|by| (by, if known.has(Sym::Typed { by }) { self.content(e, Inner::Params { by }, site) } else { Data::default() }));
         move |s| match s {
-            Sym::Typed { asked: true } => asked.clone(),
-            Sym::Typed { asked: false } => any.clone(),
+            Sym::Typed { by } => all.iter().find(|(of, _)| *of == by).map(|(_, d)| d.clone()).unwrap_or_default(),
             _ => Data::default(),
         }
     }
@@ -2283,6 +2643,16 @@ impl<'a> Walk<'a> {
     /// give out that `f` turns it into something else with. For where the types aren't known, the
     /// site says which arguments hold nothing of a type parameter.
     fn content(&self, f: &Expr, of: Inner, site: Site<'a>) -> Data {
+        let by = match (of, &f.k) {
+            (Inner::Arg(_), ExprKind::Builtin { name, .. }) => serialize_arg(name).and_then(|(_, by)| by),
+            (Inner::Arg(_), ExprKind::Method { trait_, .. }) => Some(&**trait_),
+            _ => None,
+        };
+        self.content_by(f, of, by, site)
+    }
+
+    /// The same, where `f` looks into its argument by the trait `through`.
+    fn content_by(&self, f: &Expr, of: Inner, through: Option<&str>, site: Site<'a>) -> Data {
         let (def, t) = (self.def_of(f), self.cx.and_then(|cx| (cx.type_of)(f)));
         let is_closed = |n: usize| n < 64 && site.closed_args & (1 << n) != 0;
         let (mut held, mut open) = (Labelled::new(), false);
@@ -2294,26 +2664,22 @@ impl<'a> Walk<'a> {
             }
             inside.found
         };
-        let asks = |p: &TParam| p.bounds.iter().flatten().any(|b| takes_all(b) || b == "Handler");
-        let asked = match (of, &f.k) {
-            (Inner::Params { asked }, _) => asked,
-            (_, ExprKind::Builtin { name, .. }) => !matches!(serialize_arg(name), Some((_, None))),
-            _ => true,
+        let by = match (of, through) {
+            (Inner::Params { by }, _) => by,
+            (_, Some(t)) if is_comparing(t) => By::Comparing,
+            _ if matches!(&f.k, ExprKind::Builtin { name, .. } if matches!(serialize_arg(name), Some((_, None)))) => By::Any,
+            _ => By::Asking,
         };
+        let asks = |p: &TParam| p.bounds.iter().flatten().any(|b| by.asks(b));
         match (of, &t, &def) {
             (Inner::Arg(n), Some(Type::Fn { params, .. }), _) if n < params.len() => {
-                let by = match &f.k {
-                    ExprKind::Builtin { name, .. } => serialize_arg(name).and_then(|(_, by)| by),
-                    ExprKind::Method { trait_, .. } => Some(&**trait_),
-                    _ => None,
-                };
-                (held, open) = (inside(&params[n], by), is_open(&params[n]));
+                (held, open) = (inside(&params[n], through), is_open(&params[n]));
             }
-            (Inner::Params { asked: false }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |_, t| {
+            (Inner::Params { by: By::Any }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |_, t| {
                 add_labelled(&mut held, inside(t, None));
                 open |= is_open(t);
             }),
-            (Inner::Params { asked: true }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
+            (Inner::Params { .. }, Some(t), Some(def)) => stands_for(&def.sig, t, &mut |i, t| {
                 let Some(p) = def.tparams.iter().flatten().nth(i as usize) else {
                     // It may be any of them.
                     add_labelled(&mut held, inside(t, None));
@@ -2323,14 +2689,14 @@ impl<'a> Walk<'a> {
                 if !asks(p) {
                     return;
                 }
-                for b in p.bounds.iter().flatten() {
+                for b in p.bounds.iter().flatten().filter(|b| by.asks(b)) {
                     match t {
                         Type::Fn { ret, .. } if b == "Handler" => {
                             if self.noted.is_none() {
                                 add_labelled(&mut held, answered(ret, false, self.env));
                             }
                         }
-                        t if takes_all(b) => _ = add_labelled(&mut held, inside(t, Some(b))),
+                        t if sees_all(b) => _ = add_labelled(&mut held, inside(t, Some(b))),
                         _ => {}
                     }
                 }
@@ -2349,7 +2715,7 @@ impl<'a> Walk<'a> {
                         });
                     }
                 }
-                let counts = |p: &TParam| !p.eff && (!asked || asks(p));
+                let counts = |p: &TParam| !p.eff && (by == By::Any || asks(p));
                 open = def.tparams.iter().flatten().enumerate().any(|(i, p)| counts(p) && !settled.contains(&(i as u32)));
             }
             _ => open = true,
@@ -2357,7 +2723,7 @@ impl<'a> Walk<'a> {
         Data {
             level: highest(&held),
             names: if self.noted.is_some() { held } else { Labelled::new() },
-            from: if open && self.generic { Data::of(Sym::Typed { asked }).from } else { BTreeMap::new() },
+            from: if open && self.generic { Data::of(Sym::Typed { by }).from } else { BTreeMap::new() },
         }
     }
 
@@ -2397,6 +2763,7 @@ impl<'a> Walk<'a> {
         let this = if why.arg.is_some() { format!("this is {data}") } else { format!("it is given {data} data") };
         let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
         match why.what {
+            What::Decides { .. } | What::Passed { how: How::Decides, .. } => self.decides(why),
             What::Shown(_) | What::Passed { how: How::Shown, .. } => {
                 let (what, note) = match why.what {
                     What::Shown("Events.publish") => {
@@ -2463,6 +2830,41 @@ impl<'a> Walk<'a> {
                 self.fail("S0342", why.at, msg, format!("it gives back {data} data"), vec![], vec![])
             }
         }
+    }
+
+    /// The error that a secret decides what code does.
+    fn decides(&self, why: &Why<'a>) -> Box<ShadowError> {
+        let name = |f: &Expr| match &f.k {
+            ExprKind::Builtin { name, .. } => tick(name),
+            ExprKind::Op { eff, op } => tick(&format!("{}.{op}", self.type_name(eff))),
+            ExprKind::Method { trait_, m, .. } => tick(&format!("{}.{m}", self.type_name(trait_))),
+            _ => self.env.term_name(f).map_or_else(|| "this function".into(), |n| tick(&n)),
+        };
+        let (msg, label, at) = match why.what {
+            What::Decides { does: Some(f), by } => (format!("a secret decides whether {} is called", name(f)), "this shows what was decided", by),
+            What::Decides { does: None, by } => ("a secret decides whether a handler resumes".to_string(), "the code that asked goes on from here", by),
+            What::Passed { f, what, .. } => {
+                let msg = format!("secret data passed to {}, which decides by {} what it does", name(f), self.given_text(f, what));
+                (msg, "this is secret", None)
+            }
+            _ => unreachable!("nothing else is decided"),
+        };
+        let help = [
+            "compute a value in there, and use it afterwards where secret data may go",
+            "if anyone may know what is decided here, say so: `if asPublic(Crypto.equal(given, key), \"reason\") { .. }`",
+        ];
+        let mut e = self.fail(
+            "S0348",
+            why.at.or(at),
+            msg,
+            label.into(),
+            vec!["what code does can be seen from outside, so it would show something about the secret".into()],
+            help.map(Help::msg).into(),
+        );
+        if let Some(span) = at.filter(|at| why.at.is_some_and(|w| w != *at)) {
+            e.labels.push(diag::Label { span, message: "this is secret, and decides it".into() });
+        }
+        e
     }
 
     /// The error that secret data goes to another server, or to whoever asks for a page.

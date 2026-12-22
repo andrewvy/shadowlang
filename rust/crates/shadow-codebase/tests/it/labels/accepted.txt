@@ -258,7 +258,8 @@ fn go(u: User): Unit / {Declassify, Net<crm>} { Http.send(crm, Request.post("/pi
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
 
 === answer about a secret
-fn show(r: Request): Text { let u = User { id: 1, name: "a", email: "b", pin: "c" }; "${Text.length(u.pin)} ${u.pin == "1234"}" }
+fn right(u: User, given: Text): Bool / {Declassify} { asPublic(u.pin == given, "whoever signs in may know that it is right") }
+fn show(r: Request): Text / {Declassify, Log} { let u = User { id: 1, name: "a", email: "b", pin: "c" }; if right(u, "1234") { Log.info("in"); "yes" } else { "no" } }
 fn app(): Router { Router.routes([Route.get("/me", show)]) }
 
 === own Encode without it
@@ -341,7 +342,7 @@ type By = { mail: Text @Personal }
 type Note = { by: By, pin: Text @Secret, n: Int }
 table notes: Table<Text, Note>
 fn keep(k: Text, n: Note): Unit / {Db<notes>} { Table.put(notes, k, n) }
-fn go(u: User): Option<Note> / {Db<notes>} { keep(u.email, Note { by: By { mail: u.email }, pin: u.pin, n: Text.length(u.pin) }); Table.update(notes, u.email, fn(o: Option<Note>) => Option.map(o, fn(n: Note) => Note { n: n.n + 1, ..n })) }
+fn go(u: User): Option<Note> / {Db<notes>} { keep(u.email, Note { by: By { mail: u.email }, pin: u.pin, n: Text.length(u.email) }); Table.update(notes, u.email, fn(o: Option<Note>) => Option.map(o, fn(n: Note) => Note { n: n.n + 1, ..n })) }
 fn again(k: Text): Unit / {Db<notes>} { match Table.get(notes, k) { Some(n) => Table.put(notes, "copy", n), None => () } }
 
 === personal data in a key, a text and an object
@@ -382,7 +383,7 @@ impl Column<Token> {}
 type Session = { by: Text, token: Token }
 table sessions: Table<Text, Session>
 fn cell(f: Field<Session, Token>, t: Token): Json @Secret { Field.cell(f, t) }
-fn go(f: Field<Session, Token>, t: Token): List<Text> / {Db<sessions>} {
+fn go(f: Field<Session, Token>, t: Token): List<Text> @Secret / {Db<sessions>} {
   List.map(Table.query(sessions, cell(f, t)), fn(r) => r.value.by)
 }
 
@@ -395,7 +396,7 @@ type Session = { by: Text, token: Text @Secret }
 type Query<k, r, e> = { table: Table<k, r, {e}>, plan: Json }
 table sessions: Table<Text, Session>
 fn all<k, r, e>(q: Query<k, r, {e}>): List<r> / {e} { List.map(Table.query(q.table, q.plan), fn(row) => row.value) }
-fn go(u: User): List<Text> / {Db<sessions>} { List.map(all(Query { table: sessions, plan: Json.from(u.pin) }), .by) }
+fn go(u: User): List<Text> / {Db<sessions>} { List.map(all(Query { table: sessions, plan: Json.from(u.email) }), .by) }
 
 === own Encode without it, called by its name
 impl Encode<User> { fn encode(u: User): Json { Json.from(u.name) } }
@@ -413,12 +414,12 @@ fn names(rows: List<TableRow<Text, User>>): List<Text> { List.map(page(rows, "")
 === secret that is compared, signed and opened
 fn same(u: User): Bool / {Secrets} { Secrets.matches(Secrets.get("pin"), u.pin) }
 fn signed(u: User): Text @Secret / {Secrets} { Secrets.hmacSha256(Secrets.get("pin"), u.pin) }
-fn opened(u: User): Bool / {Seal} { match Seal.open("pin", u.pin) { Ok(_) => true, Err(_) => false } }
+fn opened(u: User): Bool @Secret / {Seal} { match Seal.open("pin", u.pin) { Ok(_) => true, Err(_) => false } }
 fn counted(u: User): Int / {Secrets} { handle { same(u); 0 } with Secrets(n = 0) { matches(s, given) => resume(Secrets.matches(s, given), n + 1), return(_) => n } }
 
 === handlers that pass on what is compared, signed and opened
 fn signed(u: User): Text @Secret / {Secrets} { handle Secrets.hmacSha256(Secrets.get("pin"), u.pin) with Secrets { hmacSha256(key, text) => resume(Secrets.hmacSha256(key, text)) } }
-fn opened(u: User): Bool / {Seal} {
+fn opened(u: User): Bool @Secret / {Seal} {
   let r = handle Seal.open("pin", u.pin) with Seal { open(name, sealed) => { let o = Seal.open(name, sealed); resume(o) } };
   match r { Ok(_) => true, Err(_) => false }
 }
@@ -428,3 +429,56 @@ fn go(u: User): Option<Text> @Personal / {Db, RateLimit} { if RateLimit.take("ma
 
 === handler that logs what is looked up
 fn go(): Option<Text> / {Db, Log} { handle Db.get("a") with Db { get(k) => { Log.info("reads ${k}"); resume(Db.get(k)) } } }
+
+=== decide about personal data
+fn go(u: User): Text / {Log} { if u.email == "" { Log.info("no address") } else { () }; match Text.toInt(u.email) { Some(_) => "number", None => "text" } }
+
+=== decide what else is secret
+fn mask(u: User): Text @Secret { if Text.length(u.pin) > 4 { "long" } else { "short" } }
+fn go(u: User): Unit / {Log} { let m = mask(u); Log.info(u.name) }
+
+=== decide with a list next to a secret
+fn go(us: List<User>): Unit / {Log} { List.map(us, fn(u) => if u.name == "a" { Log.info(u.name) } else { () }); () }
+
+=== find a secret with a pure function
+fn find(us: List<User>, pin: Text @Secret): Option<Text> @Secret { List.fold(us, None, fn(had, u) => if u.pin == pin { Some(u.name) } else { had }) }
+fn first<a, e>(xs: List<a>, n: Int, is: fn(a) -> Bool / {e}): Option<a> / {e} { match List.get(xs, n) { None => None, Some(x) => if is(x) { Some(x) } else { first(xs, n + 1, is) } } }
+fn go(us: List<User>, pin: Text @Secret): Option<User> @Secret { first(us, 0, fn(u) => u.pin == pin) }
+
+=== first of what is not secret, with a log
+fn first<a, e>(xs: List<a>, n: Int, is: fn(a) -> Bool / {e}): Option<a> / {e} { match List.get(xs, n) { None => None, Some(x) => if is(x) { Some(x) } else { first(xs, n + 1, is) } } }
+fn go(us: List<User>): Option<User> / {Log} { first(us, 0, fn(u) => { Log.info(u.name); u.email == "a" }) }
+
+=== compare records without a secret
+type Pub = { id: Int, email: Text @Personal }
+fn go(a: Pub, b: Pub): Unit / {Log} { if a == b { Log.info("same") } else { () } }
+
+=== a handler answers about a secret
+fn same(u: User): Bool / {Secrets} { Secrets.matches(Secrets.get("pin"), u.pin) }
+fn go(u: User): Text / {Secrets} { if handle same(u) with Secrets { matches(s, given) => if given == "1234" { resume(true) } else { resume(false) } } { "yes" } else { "no" } }
+
+=== early return about personal data
+fn go(u: User): Option<Int> / {Log} { let n = Text.toInt(u.email)?; Log.info("a number"); Some(1) }
+
+=== take a label off while a secret decides
+fn go(u: User): Text @Secret / {Declassify} { if u.pin == "1" { asPublic(u.pin, "a test") } else { "" } }
+
+=== swap a row with a secret
+type Row = { n: Int, pin: Text @Secret }
+table rows: Table<Text, Row>
+fn go(r: Row): Bool / {Db<rows>} { Table.swap(rows, "a", Some(r), Some(Row { n: r.n + 1, ..r })) }
+
+=== a sign-in that looks for a secret
+type Session = { by: Text, token: Text @Secret }
+table sessions: Table<Text, Session>
+fn by(t: Text @Secret): Option<Text> / {Db<sessions>, Declassify} {
+  let at: Field<Session, Text> = .token;
+  let found = asPublic(Table.query(sessions, Field.cell(at, t)), "whoever has the token is signed in");
+  Option.map(List.get(found, 0), fn(r) => r.value.by)
+}
+
+=== a trait method that compares what it reads from its argument
+type Bag<a> = { items: List<a> }
+impl<a: Decode + Order> Decode<Bag<a>> {
+  fn decode(j: Json): Result<Bag<a>, Text> { let r: Result<List<a>, Text> = Decode.decode(j); Ok(Bag { items: List.sort(r?) }) }
+}

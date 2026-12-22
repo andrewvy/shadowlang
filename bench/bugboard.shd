@@ -802,7 +802,7 @@ fn t.json(res: Response): Json {
   Option.withDefault(Json.parse(Response.body(res)), Json.from(0))
 }
 
-fn t.login(email: Text, password: Text): Response / {Db, Log, Random} {
+fn t.login(email: Text, password: Text): Response / {Db, Declassify, Log, Random} {
   users.login(t.post("/login", "{\"email\":\"" ++ email ++ "\",\"password\":\"" ++ password ++ "\"}"))
 }
 
@@ -822,7 +822,7 @@ fn t.post(path: Text, body: Text): Request {
   Request.withHeader(Request.new("POST", path, body), "content-type", "application/json")
 }
 
-fn t.session(email: Text, name: Text): Text / {Db, Log, Random} {
+fn t.session(email: Text, name: Text): Text / {Db, Declassify, Log, Random} {
   t.signup(email, name, "password123");
   t.sid(t.login(email, "password123"))
 }
@@ -863,7 +863,7 @@ test unknownFileIs404 {
 
 table userRows: Table<Int, User>
 
-fn users.login(req: Request): Response / {Db, Log, Random} {
+fn users.login(req: Request): Response / {Db, Declassify, Log, Random} {
   let body = Request.json(req);
   let email = Option.withDefault(Option.andThen(body, fn(j: Json) => json.field(j, "email")), "");
   let password = Option.withDefault(Option.andThen(body, fn(j: Json) => json.field(j, "password")), "");
@@ -872,7 +872,7 @@ fn users.login(req: Request): Response / {Db, Log, Random} {
     Some(id) => Table.get(userRows, id),
   };
   match found {
-    Some(u) => if auth.hashPassword(u.salt, password) == u.passwordHash {
+    Some(u) => if asPublic(auth.hashPassword(u.salt, password) == u.passwordHash, "whoever signs in learns whether the password is right") {
       let sid = auth.token();
       Table.put(sessions, sid, Session { user: u.id });
       Log.info("login: user " ++ Int.toText(u.id) ++ " signed in");

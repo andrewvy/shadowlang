@@ -2,7 +2,8 @@
 //! and libraries' helpers, in ever other orders, and log it, send it or give it back at the end. None
 //! that is accepted gets a labelled text there, and the same programs are fine with a public one.
 //! Others answer requests with values that hold secrets, in types that say themselves what they give
-//! out. None that is accepted answers with one.
+//! out. None that is accepted answers with one. And programs that decide about a secret run twice,
+//! each time with another one. What an accepted one logs, answers and fails with is the same.
 //!
 //! `LABELS_SEED` and `LABELS_COUNT` run others and more of them.
 
@@ -408,7 +409,7 @@ async fn no_accepted_program_lets_labelled_data_out() {
                         wrong.push(format!("LEAK {src}\n    {out}"));
                     }
                 }
-                (Err(e), Of::Labelled) if ["S0340", "S0341", "S0342", "S0343", "S0345", "S0346"].iter().any(|c| e.contains(c)) => refused += 1,
+                (Err(e), Of::Labelled) if ["S0340", "S0341", "S0342", "S0343", "S0345", "S0346", "S0348"].iter().any(|c| e.contains(c)) => refused += 1,
                 (Err(e), _) => wrong.push(format!("REFUSED {src}\n    {e}")),
             }
         }
@@ -512,4 +513,197 @@ async fn no_accepted_route_answers_with_a_secret() {
     wrong.sort_by_key(|w| w.len());
     assert!(wrong.is_empty(), "{}", wrong[..wrong.len().min(4)].join("\n\n"));
     assert!(refused > count / 5 && own > count / 5 && stopped < count / 5, "it tries too little");
+}
+
+const DECIDES: &str = r#"
+type User = { id: Int, name: Text, pin: Text @Secret }
+fn one(): User { User { id: 7, name: "Ann", pin: "4711" } }
+fn two(): User { User { id: 7, name: "Ann", pin: "none of it" } }
+type Kit<e> = { run: fn() -> Unit / {e}, n: Int }
+effect Ask { fn ask(): Int }
+effect Tell { fn tell(t: Text): Unit }
+fn is<a: Eq>(x: a, y: a): Bool { x == y }
+fn when<e>(b: Bool, f: fn() -> Unit / {e}): Unit / {e} { if b { f() } else { () } }
+fn say(b: Bool): Unit / {Log} { if b { Log.info("said") } else { () } }
+fn pick<a>(b: Bool, x: a, y: a): a { if b { x } else { y } }
+fn first<a, e>(xs: List<a>, n: Int, f: fn(a) -> Bool / {e}): Option<a> / {e} { match List.get(xs, n) { None => None, Some(x) => if f(x) { Some(x) } else { first(xs, n + 1, f) } } }
+fn start<e>(k: Kit<{e}>): Unit / {e} { k.run() }
+fn call<a, e>(f: fn() -> a / {e}): a / {e} { f() }
+fn need(b: Bool): Result<Int, Text> { if b { Ok(1) } else { Err("no") } }
+"#;
+
+/// Programs that decide something, now about a secret and now about what everyone may know.
+struct Decider(Gen);
+
+impl Decider {
+    /// A decision.
+    fn asks(&mut self, d: usize) -> String {
+        let g = &mut self.0;
+        if g.n(8) > 1 {
+            return ["u.name == \"Ann\"", "u.id > 9", "Text.length(u.name) == 3", "Option.isSome(Text.toInt(u.name))", "is(u.id, 7)"][g.n(5)].into();
+        }
+        if d > 0 && g.n(3) == 0 {
+            let (a, b) = (self.asks(d - 1), self.asks(d - 1));
+            return match self.0.n(6) {
+                0 => format!("({a} && {b})"),
+                1 => format!("!({a})"),
+                2 => format!("(if {a} {{ {b} }} else {{ false }})"),
+                3 => format!("pick({a}, true, {b})"),
+                4 => format!("Option.isSome(first([1, 2], 0, fn(n) => {a}))"),
+                _ => format!("(match need({a}) {{ Ok(_) => true, Err(_) => {b} }})"),
+            };
+        }
+        [
+            "u.pin == \"4711\"",
+            "Text.length(u.pin) > 4",
+            "Text.contains(u.pin, \"none\")",
+            "u.pin < \"5\"",
+            "Option.isSome(Text.toInt(u.pin))",
+            "is(u.pin, \"4711\")",
+            "is(u, one())",
+            "u == User { pin: \"4711\", ..u }",
+            "List.contains([one()], u)",
+            "Crypto.equal(Bytes.fromText(u.pin), Bytes.fromText(\"4711\"))",
+            "(match u.pin { \"4711\" => true, _ => false })",
+            "List.isEmpty(List.filter([u], fn(u) => u.pin == \"4711\"))",
+            "(List.fold(Text.chars(u.pin), 0, fn(n, c) => n + 1) == 4)",
+            "Option.isSome(List.get([1, 2, 3, 4, 5], Text.length(u.pin)))",
+        ][g.n(14)]
+        .into()
+    }
+
+    /// Something there may be more or less of.
+    fn some(&mut self, d: usize) -> String {
+        match self.0.n(6) {
+            0 if self.0.n(2) == 0 => "Text.toInt(u.pin)".into(),
+            1 | 2 => "Some(1)".into(),
+            3 => "List.get([1], u.id)".into(),
+            _ => format!("(if {} {{ Some(1) }} else {{ None }})", self.asks(d)),
+        }
+    }
+
+    fn many(&mut self) -> &'static str {
+        ["[1, 2]", "[]", "[u.id]", "List.range(0, 3)", "Text.codePoints(u.name)", "Text.codePoints(u.pin)", "List.map(Text.chars(u.pin), fn(c) => 1)"]
+            [self.0.n(7)]
+    }
+
+    /// What is logged.
+    fn text(&mut self, d: usize) -> String {
+        match self.0.n(8) {
+            0 => format!("(if {} {{ \"a\" }} else {{ \"b\" }})", self.asks(d)),
+            1 => format!("Json.encode({})", self.asks(d)),
+            2 => "Json.encode(Text.length(u.name))".into(),
+            _ => format!("\"{}\"", self.0.name()),
+        }
+    }
+
+    /// Something that is done.
+    fn step(&mut self, d: usize) -> String {
+        if d == 0 {
+            return if self.0.n(5) == 0 { "()".into() } else { format!("Log.info({})", self.text(0)) };
+        }
+        let d = d - 1;
+        let (x, f) = (self.0.name(), self.0.name());
+        match self.0.n(26) {
+            0 | 1 => format!("(if {} {{ {} }} else {{ {} }})", self.asks(d), self.step(d), self.step(d)),
+            2 => format!("(match {} {{ Some({x}) => {}, None => {} }})", self.some(d), self.step(d), self.step(d)),
+            3 => format!("when({}, fn() => {})", self.asks(d), self.step(d)),
+            4 => format!("say({})", self.asks(d)),
+            5 => format!("{{ List.map({}, fn({x}: Int) => {}); () }}", self.many(), self.step(d)),
+            6 => format!("{{ Option.map({}, fn({x}) => {}); () }}", self.some(d), self.step(d)),
+            7 => format!("{{ let {f} = if {} {{ fn() => {{ {}; Log.info(\"\") }} }} else {{ fn() => {} }}; {f}() }}", self.asks(d), self.step(d), self.step(d)),
+            8 => format!("{{ let {f} = pick({}, fn() => {{ {}; Log.info(\"\") }}, fn() => {}); {f}() }}", self.asks(d), self.step(d), self.step(d)),
+            9 => format!("{{ let {f} = fn() => {}; if {} {{ {f}() }} else {{ () }} }}", self.step(d), self.asks(d)),
+            10 => format!("{{ first({}, 0, fn({x}: Int) => {{ {}; {} }}); () }}", self.many(), self.step(d), self.asks(d)),
+            11 => format!("{{ let {f} = fn() => {{ let {x} = {}?; {}; Some({x}) }}; {f}(); () }}", self.some(d), self.step(d)),
+            12 => format!("{{ let {f} = fn() => {{ let {x} = need({})?; {}; Ok({x}) }}; {f}(); () }}", self.asks(d), self.step(d)),
+            13 => format!("start(Kit {{ run: fn() => {}, n: 1 }})", self.step(d)),
+            14 => format!("(if {} {{ start(Kit {{ run: fn() => {}, n: 1 }}) }} else {{ () }})", self.asks(d), self.step(d)),
+            15 => format!(
+                "(if {} {{ Kit {{ run: fn() => {{ {}; Log.info(\"\") }}, n: 1 }} }} else {{ Kit {{ run: fn() => (), n: 2 }} }}).run()",
+                self.asks(d),
+                self.step(d)
+            ),
+            16 => format!(
+                "(handle {{ let {x} = Ask.ask(); {}; if {x} > 1 {{ {} }} else {{ () }} }} with Ask {{ ask() => {{ {}; resume(if {} {{ 1 }} else {{ 2 }}) }} }})",
+                self.step(d),
+                self.step(d),
+                self.step(d),
+                self.asks(d)
+            ),
+            17 => format!("(handle {{ Tell.tell(\"\"); {} }} with Tell {{ tell({x}) => if {} {{ resume(()) }} else {{ () }} }})", self.step(d), self.asks(d)),
+            18 => format!(
+                "(handle {{ if {} {{ Tell.tell(\"\") }} else {{ () }}; {} }} with Tell {{ tell({x}) => {{ {}; resume(()) }} }})",
+                self.asks(d),
+                self.step(d),
+                self.step(d)
+            ),
+            19 => format!(
+                "(handle {{ Tell.tell(\"\"); Tell.tell(\"\") }} with Tell({f} = 0) {{ tell({x}) => {{ if {f} > 0 {{ {} }} else {{ () }}; resume((), if {} {{ 1 }} else {{ 0 }}) }} }})",
+                self.step(d),
+                self.asks(d)
+            ),
+            20 => format!(
+                "(match catch(fn() => {{ if {} {{ Fail.fail(\"\") }} else {{ () }}; {} }}) {{ Ok({x}) => {}, Err({f}) => {} }})",
+                self.asks(d),
+                self.step(d),
+                self.step(d),
+                self.step(d)
+            ),
+            21 => format!("{{ let {f} = call(fn() => if {} {{ Log.info }} else {{ fn(t: Text) => () }}); {f}({}) }}", self.asks(d), self.text(d)),
+            22 => format!("{{ let {x} = if {} {{ \"a\" }} else {{ \"b\" }}; {} }}", self.asks(d), self.step(d)),
+            _ => format!("{{ {}; {} }}", self.step(d), self.step(d)),
+        }
+    }
+
+    fn program(&mut self) -> String {
+        let d = 1 + self.0.n(3);
+        let (step, asks) = (self.step(d), self.asks(2));
+        match self.0.n(6) {
+            0 => format!("fn go(u: User): Bool / {{Log}} {{ {step}; {asks} }}"),
+            // What it gives back may be secret, but not what it logs.
+            2 | 3 => format!("fn go(u: User): Bool @Secret / {{Log}} {{ {step}; u.pin == \"4711\" || {asks} }}"),
+            1 => {
+                let some = self.some(1);
+                format!("fn go(u: User): Option<Int> / {{Log}} {{ let n = {some}?; {step}; Some(n) }}")
+            }
+            _ => format!("fn go(u: User): Unit / {{Log}} {{ {step} }}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_accepted_program_shows_what_a_secret_is() {
+    let (seed, count) = (of("LABELS_SEED", 1), of("LABELS_COUNT", 300));
+    let (mut wrong, mut refused, mut asked) = (vec![], 0, 0);
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    edit(&mut cb, DECIDES).await.unwrap();
+    for i in 0..count {
+        let src = Decider(Gen { seed: seeded(seed + i), names: 0, of: Of::Labelled }).program();
+        let about = src.contains("pin") || src.contains("one()");
+        match edit(&mut cb, &src).await {
+            Ok(()) => {
+                let (mut a, mut b) = (run(&mut cb, &["one", "go"]).await, run(&mut cb, &["two", "go"]).await);
+                if src.contains("): Bool @Secret") {
+                    // What comes last is what it gives back.
+                    for out in [&mut a, &mut b].into_iter().flatten() {
+                        out.truncate(out.rfind(' ').unwrap());
+                    }
+                }
+                asked += u64::from(about);
+                if a != b {
+                    wrong.push(format!("SHOWN {src}\n    {a:?}\n    {b:?}"));
+                }
+            }
+            Err(e) if about && ["S0340", "S0341", "S0343", "S0345", "S0348"].iter().any(|c| e.contains(c)) => refused += 1,
+            // `a && a`, which a lint is against.
+            Err(e) if e.contains("eq_op") => {}
+            Err(e) => wrong.push(format!("REFUSED {src}\n    {e}")),
+        }
+    }
+    println!("{refused} of {count} refused, {asked} accepted that ask about a secret, {} wrong", wrong.len());
+    wrong.sort_by_key(|w| w.len());
+    assert!(wrong.is_empty(), "{}", wrong[..wrong.len().min(8)].join("\n\n"));
+    assert!(refused > count / 5 && asked > count / 20, "it tries too little");
 }
