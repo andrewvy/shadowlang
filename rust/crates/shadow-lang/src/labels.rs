@@ -1,10 +1,11 @@
 //! Sensitivity labels: which values carry personal or secret data, and where that data may go.
 //!
 //! Data that reaches `Log.info` or `Events.publish` must be Public (S0340). What a route answers,
-//! and what goes to another server, may be Personal but not Secret (S0346). A function's result may
-//! carry its parameters' labels, but anything more sensitive must be declared on the result, so
-//! callers can see it (S0341). An argument may not be more sensitive than its parameter's label
-//! (S0342), nor may what a handler gives back be more than its operation's (S0343).
+//! and what goes to another server, may be Personal but not Secret (S0346). A row of a table holds
+//! labelled data only in fields with that label (S0347). A function's result may carry its
+//! parameters' labels, but anything more sensitive must be declared on the result, so callers can
+//! see it (S0341). An argument may not be more sensitive than its parameter's label (S0342), nor
+//! may what a handler gives back be more than its operation's (S0343).
 //!
 //! The check follows the data of one definition through its code, and through the functions in it:
 //! one that is kept in a variable, passed on, or called by a built-in function such as `List.map`.
@@ -16,7 +17,8 @@
 //! A record has no label because of a field that has one: that counts where the field is read, and
 //! where all of the record is turned into text or JSON.
 //!
-//! Labels are in types. What is stored or sent keeps none but those of the fields it is read into.
+//! Labels are in types: what is read back from a table has those of the fields of its row, and no
+//! others.
 
 use crate::core::{
     FieldTypes, PUBLIC, PUBLIC_EFFECTS, builtin, builtin_typedef, by_hash, eff_base, eff_index, effect_info, is_local_eff, parse_local_eff, subst_params,
@@ -60,13 +62,15 @@ pub fn is_question(name: &str) -> bool {
     }
 }
 
-/// More questions, and functions that only say that something was done.
+/// More questions, functions that only say that something was done, and `Seal.seal`: only this
+/// server can tell what is in that text.
 fn says_nothing(name: &str) -> bool {
     is_question(name)
         || matches!(
             name,
             "Response.status" | "Bytes.size" | "Field.path" | "Field.values" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start"
         )
+        || name == "Seal.seal"
         || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
 }
 
@@ -88,6 +92,38 @@ fn leaves_by(name: &str) -> (How, &'static [usize]) {
         "Stream.write" | "Stream.writeBytes" => (How::Answered, &[0]),
         "Stream.event" => (How::Answered, &[0, 1]),
         _ => (How::Sent, &[]),
+    }
+}
+
+/// Builtins that keep these arguments.
+fn kept_by(name: &str) -> &'static [(usize, Kept)] {
+    use Kept::{Bare, Row, Signal};
+    match name {
+        "Table.put" | "Table.insert" => &[(2, Row), (1, Bare)],
+        "Table.swap" => &[(3, Row), (1, Bare)],
+        "Table.update" => &[(1, Bare)],
+        "Workflows.signal" => &[(2, Signal)],
+        "Db.put" | "Objects.putIfAbsent" | "Objects.putIfMatch" => &[(0, Bare), (1, Bare)],
+        "Db.write" | "Files.save" => &[(0, Bare)],
+        _ => &[],
+    }
+}
+
+/// How data is kept.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Kept {
+    /// A table's row: whoever reads it back sees the labels of its fields.
+    Row,
+    /// What a signal carries: whoever waits for it sees those of its fields.
+    Signal,
+    /// A key, a text or a file, which has no place for a label. It may be Personal, but not Secret.
+    Bare,
+}
+
+impl Kept {
+    /// How sensitive data without a label of its own may be there.
+    fn allows(self) -> Label {
+        if self == Kept::Bare { Label::Personal } else { Label::Public }
     }
 }
 
@@ -696,9 +732,10 @@ impl<'a> Site<'a> {
 #[derive(Clone, Copy)]
 struct Why<'a> {
     what: What<'a>,
-    /// The argument that the data is in, or the function that is called with it by something else.
+    /// Where: the argument that the data is in, or the function that something else calls with it.
     at: Option<Span>,
-    direct: bool,
+    /// That argument.
+    arg: Option<&'a Expr>,
 }
 
 #[derive(Clone, Copy)]
@@ -710,6 +747,8 @@ enum What<'a> {
     Leaves { name: &'a str, how: How, to: Option<&'a str> },
     /// It is what a route's handler, guard or layer gives back: this one.
     Answered(&'a Expr),
+    /// The built-in function keeps it.
+    Kept(&'a str, Kept),
     /// Parameter `n` of the definition has a label.
     Labelled { f: &'a Expr, n: usize, allowed: Label },
     /// The definition does something with what it is given.
@@ -748,6 +787,7 @@ enum How {
     Resumed,
     Taken,
     Untold,
+    Kept(Kept),
     Answered,
     Sent,
     Shown,
@@ -759,6 +799,7 @@ impl What<'_> {
             What::Shown(_) => How::Shown,
             What::Leaves { how, .. } => *how,
             What::Answered(_) => How::Answered,
+            What::Kept(_, kept) => How::Kept(*kept),
             What::Passed { how, .. } => *how,
             What::Labelled { .. } | What::Gives { .. } => How::Taken,
             What::Untold { .. } => How::Untold,
@@ -1002,6 +1043,9 @@ struct Walk<'a> {
     steps: usize,
     /// Where labelled data leaves the server, for `leaving`: that is noted and nothing is refused.
     noted: Option<BTreeSet<Leaves>>,
+    /// The records in the code with labelled data in a field without that label: the first such
+    /// field, and what is in it.
+    bare: HashMap<*const Expr, (&'a str, &'a Expr)>,
 }
 
 /// How far functions that are given to each other are followed, and how many calls of them. No
@@ -1030,6 +1074,7 @@ impl<'a> Walk<'a> {
             depth: 0,
             steps: 0,
             noted: None,
+            bare: HashMap::new(),
         }
     }
 
@@ -1224,6 +1269,9 @@ impl<'a> Walk<'a> {
                     let (label, says) = td.as_ref().map_or((Label::Public, vec![]), |td| field_says(td, f));
                     self.accepts(&v, &says, Place::Field { type_, name: f }, self.site_of(x, locals))?;
                     v.data = v.data.covered(label);
+                    if v.data.level > Label::Public {
+                        self.bare.entry(e).or_insert((f, x));
+                    }
                     v.funs = v.funs.into_iter().map(|g| Fun::In(f, Rc::new(g))).collect();
                     all.join(&v);
                 }
@@ -1366,7 +1414,7 @@ impl<'a> Walk<'a> {
                 let mut data = self.result(e, &def).data;
                 data.join(&known.gives.put(&|s| Some(if s == Sym::Typed { typed.clone() } else { Data::default() })));
                 for (&(what, allowed), &how) in known.limits.iter().filter(|((s, _), _)| *s == Sym::Typed) {
-                    let why = Why { what: What::Passed { f: e, what, how, allowed }, at: span_of(e), direct: false };
+                    let why = Why { what: What::Passed { f: e, what, how, allowed }, at: span_of(e), arg: None };
                     self.keep(&typed, allowed, why)?;
                 }
                 data
@@ -1386,7 +1434,7 @@ impl<'a> Walk<'a> {
         let given = self.of(v, locals)?;
         let Some(h) = self.handlers.last() else { return Ok(Value::default()) };
         let (allowed, says, resumed) = (h.gives, h.says.clone(), h.resumed);
-        let why = Why { what: What::Resumed { allowed }, at: span_of(v), direct: true };
+        let why = Why { what: What::Resumed { allowed }, at: span_of(v), arg: Some(v) };
         self.keep(&given.data, allowed, why)?;
         self.accepts(&given, &says, Place::Result, self.site_of(v, locals))?;
         if let Some(s) = s {
@@ -1579,7 +1627,7 @@ impl<'a> Walk<'a> {
             let args: Vec<Value> = s.takes.iter().map(|l| Value::other(Data::at(l.unwrap_or(Label::Public)))).collect();
             let r = self.apply(f, &args, Site { quiet: site.quiet || s.quiet, ..site })?;
             if let Some(allowed) = s.gives {
-                self.keep(&r.data, allowed, Why { what: What::Gives { place, allowed }, at: span_of(site.f), direct: false })?;
+                self.keep(&r.data, allowed, Why { what: What::Gives { place, allowed }, at: span_of(site.f), arg: None })?;
             }
         }
         Ok(())
@@ -1715,6 +1763,9 @@ impl<'a> Walk<'a> {
         for &n in leave {
             self.keep(&args[n].data, Label::Personal, self.why(What::Leaves { name, how, to }, site, n))?;
         }
+        for &(n, kept) in kept_by(name) {
+            self.stored(&args[n].data, kept, self.why(What::Kept(name, kept), site, n))?;
+        }
         if let Some(n) = answers_by(name)
             && self.noted.is_none()
         {
@@ -1774,6 +1825,9 @@ impl<'a> Walk<'a> {
                     }
                     e
                 })?;
+                if name == "Table.update" {
+                    self.stored(&r.data, Kept::Row, self.why(What::Kept(name, Kept::Row), site, s.arg))?;
+                }
                 changed |= !routes && flow.put(s.ret, &r);
             }
             if !changed {
@@ -1839,11 +1893,18 @@ impl<'a> Walk<'a> {
         self.keep(&open, Label::Personal, why)
     }
 
+    /// Data that is kept. In what a generic function keeps of a value of any type, personal data
+    /// is fine: the type that this is read back into has the labels.
+    fn stored(&mut self, d: &Data, kept: Kept, why: Why<'a>) -> TResult<()> {
+        self.keep(&d.without(|s| s == Sym::Typed), kept.allows(), why)?;
+        self.keep(&d.only(|s| s == Sym::Typed), Label::Personal, why)
+    }
+
     // ---- what is recorded ----
 
     fn why(&self, what: What<'a>, site: Site<'a>, n: usize) -> Why<'a> {
         let arg = site.args.and_then(|a| a.get(n));
-        Why { what, at: span_of(arg.unwrap_or(site.f)), direct: arg.is_some() }
+        Why { what, at: span_of(arg.unwrap_or(site.f)), arg }
     }
 
     fn limit(&mut self, s: Sym, max: Label, why: Why<'a>) {
@@ -2167,7 +2228,7 @@ impl<'a> Walk<'a> {
     fn refuse(&self, l: Label, why: &Why<'a>) -> Box<ShadowError> {
         const SAY_WHY: &str = "say why it is fine with `asPublic(value, \"reason\")`";
         let data = lower(l);
-        let this = if why.direct { format!("this is {data}") } else { format!("it is given {data} data") };
+        let this = if why.arg.is_some() { format!("this is {data}") } else { format!("it is given {data} data") };
         let name = |f: &Expr| tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
         match why.what {
             What::Shown(_) | What::Passed { how: How::Shown, .. } => {
@@ -2188,8 +2249,9 @@ impl<'a> Walk<'a> {
             }
             What::Leaves { .. } | What::Passed { how: How::Sent, .. } => self.leaves(why, this),
             What::Answered(_) | What::Passed { how: How::Answered, .. } => {
-                self.leaves(why, if why.direct && matches!(why.what, What::Answered(_)) { format!("what it answers is {data}") } else { this })
+                self.leaves(why, if why.arg.is_some() && matches!(why.what, What::Answered(_)) { format!("what it answers is {data}") } else { this })
             }
+            What::Kept(_, kept) | What::Passed { how: How::Kept(kept), .. } => self.unlabelled(l, kept, why, this, SAY_WHY),
             What::Labelled { f, n, allowed } => {
                 let msg = format!("{data} data passed to {}, whose parameter {} is labelled {}", name(f), n + 1, written(allowed));
                 self.fail("S0342", why.at, msg, this, vec![], vec![])
@@ -2264,6 +2326,83 @@ impl<'a> Walk<'a> {
             )
         };
         self.fail("S0346", why.at, msg, label, vec![note.into()], help.into_iter().map(Help::msg).collect())
+    }
+
+    /// The error that data would be kept without its label.
+    fn unlabelled(&self, l: Label, kept: Kept, why: &Why<'a>, this: String, say_why: &str) -> Box<ShadowError> {
+        let data = lower(l);
+        let msg = match why.what {
+            What::Passed { f, what, .. } => {
+                let name = tick(&self.env.term_name(f).unwrap_or_else(|| "this function".into()));
+                let place = match kept {
+                    Kept::Row => "in a table without its label",
+                    Kept::Signal => "in a signal without its label",
+                    Kept::Bare => "where nothing has a label",
+                };
+                format!("{data} data passed to {name}, which keeps {} {place}", self.given_text(f, what))
+            }
+            What::Kept(name, _) => format!("{} would keep {data} data without its label", tick(name)),
+            _ => unreachable!("nothing else is kept"),
+        };
+        let note = match kept {
+            Kept::Row => "what is read back from a table has the labels of its row's fields, and no others",
+            Kept::Signal => "whoever waits for a signal sees the labels of the type that it carries, and no others",
+            Kept::Bare => "a key, a text or a file has no place for a label, so nothing would say any more that this is secret",
+        };
+        let Some((type_, field, x)) = why.arg.filter(|_| kept != Kept::Bare).and_then(|e| self.bare_field(e)) else {
+            let help = match kept {
+                Kept::Bare => "keep it in a table, in a field labelled `@Secret`, or seal it with `Seal.seal`".to_string(),
+                _ => format!("put it in a field labelled {}, or label the field that it is in", written(l)),
+            };
+            return self.fail("S0347", why.at, msg, this, vec![note.into()], vec![Help::msg(help), Help::msg(say_why)]);
+        };
+        let of = self.env.type_name(type_);
+        let shown = self.env.type_def(type_).and_then(|td| Some((self.cx?.show)(field_type(&td, field)?))).unwrap_or_default();
+        let label = format!("this is {data}, and {} has no label that says so", tick(&format!("{of}.{field}")));
+        let moves = if kept == Kept::Row { "; rows need no migration for that" } else { "" };
+        let help = format!("label the field in {}, as in {}{moves}", tick(&of), tick(&format!("{field}: {shown} @{l:?}")));
+        self.fail("S0347", span_of(x).or(why.at), msg, label, vec![note.into()], vec![Help::msg(help), Help::msg(say_why)])
+    }
+
+    /// The first record that is written in `e` with labelled data in a field without that label:
+    /// its type, the field, and what is in it.
+    fn bare_field(&self, e: &'a Expr) -> Option<(&'a str, &'a str, &'a Expr)> {
+        let (t, mut found) = ((self.cx?.type_of)(e)?, None);
+        walk_expr(e, &mut |x| {
+            if found.is_none()
+                && let ExprKind::Record { type_, .. } = &x.k
+                && let Some((field, v)) = self.bare.get(&std::ptr::from_ref(x))
+                && self.may_hold(&t, type_)
+            {
+                found = Some((type_.as_str(), *field, *v));
+            }
+        });
+        found
+    }
+
+    /// Whether a value of type `t`, or for a function what it gives back, may hold one of the
+    /// named type `h`.
+    fn may_hold(&self, t: &Type, h: &str) -> bool {
+        const MOST: usize = 100;
+        let (mut seen, mut next) = (HashSet::new(), vec![t.clone()]);
+        while let Some(t) = next.pop() {
+            match &t {
+                Type::List { a } | Type::Option { a } | Type::Fn { ret: a, .. } => next.push((**a).clone()),
+                Type::Named { h: of, .. } if of == h => return true,
+                Type::Named { h: of, args } => {
+                    let args = args.as_deref().unwrap_or_default();
+                    next.extend(args.iter().cloned());
+                    if seen.len() < MOST
+                        && seen.insert(of.clone())
+                        && let Some(td) = self.typedef(of)
+                    {
+                        next.extend(FieldTypes::of(&td, of, args).all().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// How an error calls what a definition is given: for a function, it is what that gives back.

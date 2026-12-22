@@ -586,7 +586,8 @@ impl SqlTables {
         self.record(c, &d.name, &def_edges(d))
     }
 
-    /// The edges to `row` from the shapes a table has or had that lack only optional fields of it.
+    /// The edges to `row` from the shapes a table has or had that lack only optional fields of it,
+    /// or have other labels.
     fn grown(&self, held: &Held, row: &Type) -> Vec<Edge> {
         let find = |h: &str| self.defs.get(h).ok();
         let shapes = held.left.iter().map(|l| &l.row_type).chain([&held.row_type]);
@@ -913,17 +914,15 @@ impl SqlTables {
         Ok((out, any))
     }
 
-    /// Bring a table one step on, or give it other columns for the shape it has: every row goes
-    /// into a fresh table beside it, which takes its place. What the new shape can't give back of a
-    /// row is kept. `newer` says which of the two shapes came first, if the table never had this one.
-    fn rewrite(&self, c: &mut Conn, at: &Held, to: Step, newer: bool) -> Result<(Held, PrepareStep), Error> {
+    /// Every row of a table goes into a fresh one beside it, which takes its place. What the new
+    /// shape can't give back of a row is kept. Gives how many rows there are, how many of them had
+    /// something kept, and how many got something back.
+    fn copy(&self, c: &mut Conn, at: &Held, to: &Step) -> Result<(usize, usize, usize), Error> {
         let name = &at.name;
         // Postgres cuts names after 63 bytes, and this one must not come out as the table's own.
         let tmp = if name.len() > 50 { "_shadow_new".to_string() } else { format!("{name}__shadow_new") };
         run(c, Stmt::Drop { table: tmp.clone(), if_exists: true })?;
         run(c, Self::create_stmt(&tmp, &to.layout))?;
-        // Nothing is kept for the shape it leaves, unless a build that didn't know of this left some.
-        self.forget_kept(c, name, &at.shape)?;
         let cols = to.layout.specs();
         let kept_cols = ["name", "key", "shape", "fields"].map(|n| spec(n, Kind::Text, false));
         let kq = at.layout.key.name.clone();
@@ -945,7 +944,7 @@ impl SqlTables {
             for (row, key) in page.iter().zip(&keys) {
                 let k = decode_key(&at.layout, key);
                 let moved = decode_row(&self.types, &at.layout, row).and_then(|v| {
-                    let (next, given) = self.over(&at.layout, &to, had.get(&text(Some(key))), v.clone())?;
+                    let (next, given) = self.over(&at.layout, to, had.get(&text(Some(key))), v.clone())?;
                     // A `down` that fails on a row keeps nothing of it: the table can't come back that way.
                     let back = to.back.as_ref().and_then(|b| self.along(b, next.clone()).ok());
                     let fields = back.map(|b| lost(&self.types, &at.layout, &v, &b)).transpose()?.flatten();
@@ -976,6 +975,23 @@ impl SqlTables {
         }
         run(c, Stmt::Drop { table: name.clone(), if_exists: false })?;
         run(c, Stmt::Rename { from: tmp, to: name.clone() })?;
+        Ok((done, kept, restored))
+    }
+
+    /// Bring a table one step on, or give it other columns for the shape it has. `newer` says which
+    /// of the two shapes came first, if the table never had this one.
+    fn rewrite(&self, c: &mut Conn, at: &Held, to: Step, newer: bool) -> Result<(Held, PrepareStep), Error> {
+        let name = &at.name;
+        // Nothing is kept for the shape it leaves, unless a build that didn't know of this left some.
+        self.forget_kept(c, name, &at.shape)?;
+        let same = |fns: &[String]| fns.iter().all(|f| grown::changes_nothing(f));
+        // The types differ in their tag or in labels only, and nothing waits to be given back, so
+        // the rows can stay where they are.
+        let stay = same(&to.there)
+            && to.back.as_deref().is_some_and(same)
+            && at.layout.writes_as(&to.layout)
+            && (to.left.is_none() || self.count(c, "_shadow_kept", Self::kept_for(name, &to.shape))? == 0);
+        let (done, kept, restored) = if stay { (self.count(c, name, Expr::True)? as usize, 0, 0) } else { self.copy(c, at, &to)? };
         self.forget_kept(c, name, &to.shape)?;
         let action = if to.shape == at.shape { "rewritten" } else { "migrated" };
         let step = PrepareStep { table: name.clone(), action, from: Some(at.shape.clone()), to: to.shape.clone(), rows: Some(done), kept, restored };
@@ -1047,9 +1063,13 @@ impl SqlTables {
     }
 
     fn forget_kept(&self, c: &mut Conn, table: &str, shape: &str) -> Result<(), Error> {
-        let cond = Expr::And(vec![eq("name", Kind::Text, txt(table)), eq("shape", Kind::Text, txt(shape))]);
-        run(c, Stmt::Delete { table: "_shadow_kept".into(), cond })?;
+        run(c, Stmt::Delete { table: "_shadow_kept".into(), cond: Self::kept_for(table, shape) })?;
         Ok(())
+    }
+
+    /// Which rows of `_shadow_kept` are for this shape of a table.
+    fn kept_for(table: &str, shape: &str) -> Expr {
+        Expr::And(vec![eq("name", Kind::Text, txt(table)), eq("shape", Kind::Text, txt(shape))])
     }
 
     fn note_version(&self, c: &mut Conn, version: &str, shapes: Map<String, Json>) -> Result<(), Error> {
