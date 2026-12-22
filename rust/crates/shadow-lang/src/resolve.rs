@@ -748,7 +748,15 @@ pub fn resolve_type_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TypeDef> {
                 ..blank(name)
             })
         }
-        Decl::Type { name, params, variants, opaque, .. } => {
+        Decl::Type { name, params, variants, opaque, pos, .. } => {
+            let mut seen = HashSet::new();
+            if let Some((c, _)) = variants.iter().flatten().find(|(c, _)| !seen.insert(c)) {
+                return Err(rerr(
+                    format!("constructor `{c}` is declared twice in `{name}`"),
+                    *pos,
+                    DiagParts::default().id("S0205").label("in this type").help(vec![Help::msg("rename or remove one of the two")]),
+                ));
+            }
             let ps = params.clone().unwrap_or_default();
             let self_ty = Some((name.as_str(), ps.len()));
             let variants = variants

@@ -181,6 +181,20 @@ fn neither(): Int { let f = fn(n: Int) => never(); f(1) + 1 }
 }
 
 #[tokio::test]
+async fn a_name_is_declared_and_given_once() {
+    let mut cb = codebase().await;
+    assert_eq!(edit(&mut cb, "type P = { x: Int, y: Int }\nfn at(p: P): P { P { x: 1, ..p } }").await, Ok(false));
+    for (src, want) in [
+        ("fn go(): P { P { x: 1, x: 2, y: 3 } }", "field `x` is given twice in `P` literal"),
+        ("fn go(p: P): P { P { x: 1, x: 2, ..p } }", "field `x` is given twice in `P` literal"),
+        ("type Q = A(Int) | B | A(Text)", "constructor `A` is declared twice in `Q`"),
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(e.contains(want) && e.contains("S0205"), "{e}");
+    }
+}
+
+#[tokio::test]
 async fn http_error_is_a_record_and_question_mark_says_how_to_reach_it() {
     let mut cb = codebase().await;
     // Built and read like any record; Result handlers use it with `?`.
