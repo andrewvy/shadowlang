@@ -1329,7 +1329,7 @@ CREATE TABLE "todos" (
 
 `Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. A type whose constructors take no arguments, such as `type Priority = Low | High`, is kept as their names (`High`). Lists, records, other variants and `Json` are plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
 
-A query (the library `shadowlang/db`) compares and sorts by every field that isn't kept as JSON. Code that asks it for one of the others is refused when you save it (`S0321`).
+A query (the library `shadowlang/db`) compares and sorts by every field that isn't kept as JSON, and by those inside a record, such as `.address.city`. Code that asks it for one of the others is refused when you save it (`S0321`).
 
 **Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. `promote` shows both names (`table tasks (kept as todos)`).
 

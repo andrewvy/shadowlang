@@ -907,7 +907,7 @@ impl SqlTables {
             // A page at a time, by key, so a big table is never held at once.
             let cond = match &last {
                 None => Expr::True,
-                Some(k) => Expr::Cmp { col: kq.clone(), kind: kk, op: CmpOp::Gt, value: k.clone() },
+                Some(k) => Expr::Cmp { col: kq.as_str().into(), kind: kk, op: CmpOp::Gt, value: k.clone() },
             };
             let page =
                 rows(c, Stmt::Select { table: name.clone(), columns: at.layout.names(), cond, order: by(&kq, kk), limit: Some(PAGE as i64), offset: 0 })?;
@@ -1232,7 +1232,7 @@ impl SqlTables {
         let mut ask = vec![];
         for chunk in keys.chunks(GET_MANY_CHUNK) {
             let values = chunk.iter().filter(|k| !has_nul(k)).map(|k| encode_key(l, k)).collect::<Result<Vec<_>, _>>()?;
-            let cond = Expr::In { col: l.key.name.clone(), kind: l.key.kind, values: values.clone() };
+            let cond = Expr::In { col: l.key.name.as_str().into(), kind: l.key.kind, values: values.clone() };
             ask.extend(Self::ask_rows(found, cond, vec![], Some(&values)));
         }
         let names: Vec<String> = keys.iter().map(name).collect();
@@ -1252,8 +1252,7 @@ impl SqlTables {
     /// on a table that an earlier build made, until a server has prepared it.
     fn query<'a>(&'a self, found: &'a Found, d: &TableDef, plan: &Json, count: bool) -> Result<Read<'a>, Error> {
         use shadow_runtime::plan;
-        let fields = plan::row_fields(&*self.defs, &d.row)?;
-        let plan = plan::check(plan, &|f| fields.get(f).cloned(), plan::key_kind(&d.key))?;
+        let plan = plan::check(plan, &*self.defs, d)?;
         let (held, steps) = found;
         let l = &held.layout;
         if !steps.is_empty() || !crate::query::can_run(l, &plan) {

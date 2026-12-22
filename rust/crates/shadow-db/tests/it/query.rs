@@ -7,10 +7,14 @@ use crate::common;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 
 use common::DRIVERS;
+use shadow_core::ast::Def;
 use shadow_db::SqlTables;
+use shadow_db::columns::{TypeEnv, layout_of};
 use shadow_db::driver::open_database;
-use shadow_runtime::eval::{EffectHandler, Runtime, RuntimeOptions};
+use shadow_db::query::{can_run, select};
+use shadow_runtime::eval::{Defs, EffectHandler, Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{CodebaseDefs, TestHandler};
+use shadow_runtime::plan;
 use shadow_runtime::tables::block_on;
 use shadow_runtime::value::{Value, to_json};
 use shadow_store::MemoryStore;
@@ -21,7 +25,10 @@ const APP: &str = r#"
 type Size = Small | Medium | Large
 type State = Open | Waiting | Done | Dropped
 
-type Todo = { title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text, size: Size, state: Option<State>, raw: Bytes }
+type Geo = { lat: Int, lng: Option<Int> }
+type Spot<a> = { city: Text, open: Bool, kind: a, was: Option<a>, seal: Bytes, geo: Geo }
+
+type Todo = { title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text, size: Size, state: Option<State>, raw: Bytes, at: Spot<Size> }
 table todos: Table<Text, Todo>
 
 // An order of its own: who waits comes first, and what is over is all the same.
@@ -29,8 +36,12 @@ fn place(s: State): Int { match s { Waiting => 0, Open => 1, Done => 2, Dropped 
 impl Eq<State> { fn eq(a: State, b: State): Bool { place(a) == place(b) } }
 impl Order<State> { fn compare(a: State, b: State): Ordering { Order.compare(place(a), place(b)) } }
 
+// A record in the row has the row's other values once more, one of them two levels down.
 fn todo(title: Text, done: Bool, due: Option<Int>, prio: Int, tag: Text, size: Size, state: Option<State>, raw: List<Int>): Todo {
-  Todo { title, done, due, prio, tag, size, state, raw: Option.withDefault(Bytes.fromList(raw), Bytes.fromText("")) }
+  let raw = Option.withDefault(Bytes.fromList(raw), Bytes.fromText(""));
+  let was = if done { Some(size) } else { None };
+  let at = Spot { city: title, open: done, kind: size, was, seal: raw, geo: Geo { lat: prio, lng: due } };
+  Todo { title, done, due, prio, tag, size, state, raw, at }
 }
 
 // Awkward values: empty text, accents, a character above U+FFFF and one just below it
@@ -124,6 +135,26 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.where(db.eq(.raw, Bytes.fromText(\"\")))",
     "db.from(todos) |> db.where(db.gt(.raw, Bytes.fromText(\"\\u{7f}\")))",
     "db.from(todos) |> db.orderBy(db.desc(.raw))",
+    // A field inside another.
+    "db.from(todos) |> db.where(db.eq(.at.city, \"éclair\"))",
+    "db.from(todos) |> db.where(db.gt(.at.city, \"abc\")) |> db.orderBy(db.desc(.at.city))",
+    "db.from(todos) |> db.where(db.isIn(.at.city, [\"\", \"x%_y\", \"Ab\\u{0}\"]))",
+    "db.from(todos) |> db.where(db.not(db.contains(.at.city, \"b\")))",
+    "db.from(todos) |> db.where(db.startsWith(.at.city, \"😀 \"))",
+    "db.from(todos) |> db.where(db.eq(.at.open, true))",
+    "db.from(todos) |> db.orderBy(db.desc(.at.open))",
+    "db.from(todos) |> db.where(db.ge(.at.geo.lat, 9223372036854775807))",
+    "db.from(todos) |> db.where(db.lt(.at.geo.lat, 2)) |> db.orderBy(db.asc(.at.geo.lat))",
+    "db.from(todos) |> db.where(db.isIn(.at.geo.lat, [2, 0]))",
+    "db.from(todos) |> db.where(db.eq(.at.geo.lng, None))",
+    "db.from(todos) |> db.where(db.ne(.at.geo.lng, Some(5)))",
+    "db.from(todos) |> db.where(db.not(db.gt(.at.geo.lng, Some(3)))) |> db.orderBy(db.desc(.at.geo.lng))",
+    "db.from(todos) |> db.where(db.isIn(.at.geo.lng, [None, Some(9)]))",
+    "db.from(todos) |> db.where(db.lt(.at.kind, Large)) |> db.orderBy(db.desc(.at.kind))",
+    "db.from(todos) |> db.where(db.ne(.at.was, Some(Small)))",
+    "db.from(todos) |> db.orderBy(db.asc(.at.was)) |> db.orderBy(db.desc(.at.geo.lat)) |> db.limit(5)",
+    "db.from(todos) |> db.where(db.eq(.at.seal, Bytes.fromText(\"\")))",
+    "db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.desc(.at.seal))",
 ];
 
 fn source() -> String {
@@ -155,6 +186,8 @@ fn paged2(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.asc(.stat
 fn whole2(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.desc(.size))) }
 fn paged3(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.asc(.raw)), None, 20) }
 fn whole3(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.desc(.state)) |> db.orderBy(db.asc(.raw))) }
+fn paged4(): List<Todo> / {Db} { pages(db.from(todos) |> db.orderBy(db.desc(.at.geo.lng)) |> db.orderBy(db.asc(.at.city)), None, 20) }
+fn whole4(): List<Todo> / {Db} { db.all(db.from(todos) |> db.orderBy(db.desc(.at.geo.lng)) |> db.orderBy(db.asc(.at.city))) }
 fn firstOpen(): Option<Todo> / {Db} { db.first(db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.asc(.title))) }
 "#,
     );
@@ -215,12 +248,15 @@ fn conformance(defs: &Arc<CodebaseDefs>, handler: Arc<dyn EffectHandler>, ns: &N
         ("db.from(todos) |> db.where(db.lt(.state, Some(Open)))", "[c, d, f, h]"),
         ("db.from(todos) |> db.orderBy(db.asc(.state)) |> db.orderBy(db.asc(.title))", "[c, h, f, d, a, g, b, e]"),
         ("db.from(todos) |> db.orderBy(db.desc(.raw))", "[b, g, e, d, f, a, h, c]"),
+        ("db.from(todos) |> db.where(db.gt(.at.city, \"abc\")) |> db.orderBy(db.desc(.at.city))", "[d, e, f, h]"),
+        ("db.from(todos) |> db.where(db.lt(.at.geo.lat, 2)) |> db.orderBy(db.asc(.at.geo.lat))", "[c, g, a, b, h]"),
+        ("db.from(todos) |> db.where(db.lt(.at.kind, Large)) |> db.orderBy(db.desc(.at.kind))", "[c, f, h, b, e]"),
     ] {
         let i = QUERIES.iter().position(|x| *x == q).unwrap();
         let got = keys(&call(defs, handler.clone(), ns, &format!("run{i}")));
         assert_eq!(got, want, "{what}: {q}");
     }
-    for p in ["0", "1", "2", "3"] {
+    for p in ["0", "1", "2", "3", "4"] {
         let paged = call(defs, handler.clone(), ns, &format!("paged{p}"));
         let whole = call(defs, handler.clone(), ns, &format!("whole{p}"));
         if paged != whole {
@@ -264,6 +300,25 @@ fn queries_on_store_tables_match_the_reference() {
     conformance(&defs, handler, &ns, "store tables");
 }
 
+/// The database compares a field inside another itself, except for bytes: in JSON those are base64.
+#[test]
+fn a_database_reads_a_field_inside_another() {
+    let (defs, ns) = codebase();
+    let def = defs.get(&ns["todos"]).unwrap();
+    let Def::Table(todos) = &*def else { panic!("todos is a table") };
+    let types = TypeEnv::new(defs.clone());
+    types.load(&todos.row).unwrap();
+    let layout = layout_of(&types, &todos.key, &todos.row).unwrap();
+    let by = |path: &[&str]| plan::check(&serde_json::json!({ "order": [{ "path": path }] }), &*defs, todos).unwrap();
+    let lat = by(&["at", "geo", "lat"]);
+    assert!(can_run(&layout, &lat) && !can_run(&layout, &by(&["at", "seal"])));
+    let read = select(&layout, "todos", layout.names(), &lat, false).unwrap();
+    let sqlite = shadow_db::sql::render(&shadow_db_sqlite::DIALECT, &read).remove(0).0;
+    assert!(sqlite.contains(r#"ORDER BY ("at" ->> '$."geo"."lat"') ASC"#), "{sqlite}");
+    let postgres = shadow_db_postgres::render(&read).unwrap().remove(0).0;
+    assert!(postgres.contains(r#"ORDER BY ("at" #>> '{"geo", "lat"}')::bigint ASC"#), "{postgres}");
+}
+
 #[test]
 fn a_plan_that_does_not_fit_the_table_is_refused() {
     let (defs, ns) = codebase();
@@ -292,6 +347,11 @@ fn a_plan_that_does_not_fit_the_table_is_refused() {
             ]}]}),
             "None comes before every other value",
         ),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["at", "nope"], "value": 1}}), "no field `at.nope`"),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["title", "city"], "value": 1}}), "no field `title.city`"),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["at"], "value": 1}}), "`.at` can't be compared"),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["at", "geo"], "value": 1}}), "`.at.geo` can't be compared"),
+        (serde_json::json!({"cond": {"op": "eq", "path": ["at", "geo", "lat"], "value": "x"}}), "not a value of the field `at.geo.lat`"),
         (serde_json::json!({"limit": 10001}), "at most 10000"),
         (serde_json::json!({"sql": "DROP TABLE todos"}), "unknown part `sql`"),
     ] {

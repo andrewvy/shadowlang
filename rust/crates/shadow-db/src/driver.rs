@@ -24,7 +24,8 @@ use shadow_core::error::ShadowError;
 /// says whether another transaction got in the way ([`Failed`]).
 /// 5: several statements at once ([`SqlDriver::run_all`]), [`Stmt::Expect`], [`Why`] a statement
 /// failed, and connections that only read ([`Database::reader`]).
-/// 6: [`Order`] may say where each value of the column goes.
+/// 6: [`Order`] may say where each value of the column goes, and a condition or a sort may read a
+/// value inside a column that holds JSON ([`Place`]).
 pub const DRIVER_API: u32 = 6;
 
 /// How a Shadowlang value is kept in one column.
@@ -60,6 +61,20 @@ pub struct ColumnSpec {
     pub nullable: bool,
 }
 
+/// What a condition or a sort reads of a row: a column, or a value inside one that holds JSON.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub col: String,
+    /// The names of the objects' members to follow from there, each a record's field. None: the column.
+    pub path: Vec<String>,
+}
+
+impl From<&str> for Place {
+    fn from(col: &str) -> Place {
+        Place { col: col.into(), path: vec![] }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmp {
     Eq,
@@ -78,27 +93,28 @@ pub enum Expr {
     False,
     /// `column op value`. The value is never Null. Text compares by code point.
     Cmp {
-        col: String,
+        col: Place,
         kind: Kind,
         op: Cmp,
         value: SqlValue,
     },
-    IsNull(String),
-    NotNull(String),
+    /// The column is NULL, or the value inside it is JSON's null.
+    IsNull(Place),
+    NotNull(Place),
     /// The column holds one of these values (at least one, none Null).
     In {
-        col: String,
+        col: Place,
         kind: Kind,
         values: Vec<SqlValue>,
     },
     /// The text column contains this text anywhere (case-sensitive).
     Contains {
-        col: String,
+        col: Place,
         text: String,
     },
     /// The text column starts with this text (case-sensitive).
     StartsWith {
-        col: String,
+        col: Place,
         text: String,
     },
     And(Vec<Expr>),
@@ -110,7 +126,7 @@ pub enum Expr {
 /// before every value). Text orders by code point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Order {
-    pub col: String,
+    pub col: Place,
     pub kind: Kind,
     pub desc: bool,
     /// Whether the column can be NULL. Where it can't, a driver need not say where NULLs go, so

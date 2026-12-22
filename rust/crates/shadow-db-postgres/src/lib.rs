@@ -17,7 +17,9 @@
 //! the server's certificate is always checked, whatever the mode says. `pool` is how many
 //! connections a server keeps at most (10 unless it says).
 
-use shadow_db::driver::{Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, SqlDriver, SqlRow, SqlValue, Stmt, Why};
+use shadow_db::driver::{
+    Answer, Cmp, ColumnSpec, Conflict, Database, DriverModule, Expr, Failed, Kind, Lock, Order, Place, SqlDriver, SqlRow, SqlValue, Stmt, Why,
+};
 use shadow_runtime::net::NetSockets;
 use shadow_runtime::resources::{Driver, Lease, Pool, PoolSpec};
 use shadow_runtime::value::{Fields, OriginVal};
@@ -247,6 +249,10 @@ fn kind(k: Kind) -> Value {
     )
 }
 
+fn place(p: &Place) -> Value {
+    rec(vec![("col", Value::text(&p.col)), ("path", texts(&p.path))])
+}
+
 fn expr(e: &Expr) -> Value {
     let list = |xs: &[Expr]| Value::list(xs.iter().map(expr).collect());
     match e {
@@ -261,13 +267,13 @@ fn expr(e: &Expr) -> Value {
                 Cmp::Gt => "OpGt",
                 Cmp::Ge => "OpGe",
             };
-            Value::ctor("ECmp", vec![Value::text(col), kind(*k), Value::ctor(op, vec![]), val(value)])
+            Value::ctor("ECmp", vec![place(col), kind(*k), Value::ctor(op, vec![]), val(value)])
         }
-        Expr::IsNull(c) => Value::ctor("EIsNull", vec![Value::text(c)]),
-        Expr::NotNull(c) => Value::ctor("ENotNull", vec![Value::text(c)]),
-        Expr::In { col, values, .. } => Value::ctor("EIn", vec![Value::text(col), Value::list(values.iter().map(val).collect())]),
-        Expr::Contains { col, text } => Value::ctor("EContains", vec![Value::text(col), Value::text(text)]),
-        Expr::StartsWith { col, text } => Value::ctor("EStartsWith", vec![Value::text(col), Value::text(text)]),
+        Expr::IsNull(c) => Value::ctor("EIsNull", vec![place(c)]),
+        Expr::NotNull(c) => Value::ctor("ENotNull", vec![place(c)]),
+        Expr::In { col, kind: k, values } => Value::ctor("EIn", vec![place(col), kind(*k), Value::list(values.iter().map(val).collect())]),
+        Expr::Contains { col, text } => Value::ctor("EContains", vec![place(col), Value::text(text)]),
+        Expr::StartsWith { col, text } => Value::ctor("EStartsWith", vec![place(col), Value::text(text)]),
         Expr::And(xs) => Value::ctor("EAnd", vec![list(xs)]),
         Expr::Or(xs) => Value::ctor("EOr", vec![list(xs)]),
         Expr::Not(x) => Value::ctor("ENot", vec![list(std::slice::from_ref(x))]),
@@ -281,7 +287,7 @@ fn column(c: &ColumnSpec) -> Value {
 fn order(o: &Order) -> Value {
     let ranks = o.ranks.iter().map(|(v, rank)| rec(vec![("rank", Value::Int(*rank)), ("value", val(v))])).collect();
     rec(vec![
-        ("col", Value::text(&o.col)),
+        ("col", place(&o.col)),
         ("desc", Value::Bool(o.desc)),
         ("kind", kind(o.kind)),
         ("nullable", Value::Bool(o.nullable)),

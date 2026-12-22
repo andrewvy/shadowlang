@@ -10,12 +10,13 @@
 //!   "order":  [{ "path": ["due"], "desc": true }],   the key is always added last, ascending
 //!   "after":  { "values": [..], "key": k },    keyset paging: rows after this position in the order
 //!   "limit":  50, "offset": 0 }                optional
-//! Cond = { "op": "eq" | "ne" | "lt" | "le" | "gt" | "ge", "path": [f], "value": v }
-//!      | { "op": "in", "path": [f], "values": [v, ..] }
-//!      | { "op": "contains" | "startsWith", "path": [f], "value": "text" }
+//! Cond = { "op": "eq" | "ne" | "lt" | "le" | "gt" | "ge", "path": [f, ..], "value": v }
+//!      | { "op": "in", "path": [f, ..], "values": [v, ..] }
+//!      | { "op": "contains" | "startsWith", "path": [f, ..], "value": "text" }
 //!      | { "op": "and" | "or", "args": [Cond, ..] } | { "op": "not", "args": [Cond] } | { "op": "all" }
 //! ```
 //!
+//! A path of several names is of a field inside another: `["address", "city"]` for `.address.city`.
 //! A condition may carry other members (`value`, `values`, `args`) that its op doesn't read:
 //! the library writes every condition as one record type.
 //!
@@ -34,9 +35,9 @@
 use crate::eval::{Defs, Error, rt_error};
 use crate::value::{Record, Value};
 use serde_json::Value as J;
-use shadow_core::ast::{Def, Type, TypeDef};
+use shadow_core::ast::{Def, TableDef, Type, TypeDef};
+use shadow_lang::core::FieldTypes;
 use std::cmp::Ordering;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// At most this many values in one plan, `isIn` lists included.
@@ -82,10 +83,11 @@ pub enum TextOp {
     StartsWith,
 }
 
-/// Which column a condition reads: a record field, or the table key.
+/// What a condition reads of a row: a field, which may be inside another (`.address.city`), or
+/// the table key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Col {
-    Field { name: String, nullable: bool },
+    Field { path: Vec<String>, is: FieldKind },
     Key,
 }
 
@@ -134,7 +136,8 @@ fn bad(msg: impl Into<String>) -> Error {
 }
 
 struct Checker<'a> {
-    field: &'a dyn Fn(&str) -> Option<FieldKind>,
+    defs: &'a dyn Defs,
+    row: &'a Type,
     key: Kind,
     params: usize,
 }
@@ -155,17 +158,26 @@ impl Checker<'_> {
         if names == ["$key"] {
             return Ok((Col::Key, FieldKind { kind: self.key.clone(), nullable: false }));
         }
-        if names.len() > 1 {
-            return Err(bad(format!("`.{}` reaches inside a field; queries read top-level fields only for now", names.join("."))));
-        }
-        match (self.field)(names[0]) {
-            Some(fk) if fk.kind != Kind::Other => Ok((Col::Field { name: names[0].to_string(), nullable: fk.nullable }, fk)),
+        match self.field(&names)? {
+            Some(is) if is.kind != Kind::Other => Ok((Col::Field { path: names.into_iter().map(str::to_string).collect(), is: is.clone() }, is)),
             Some(_) => Err(bad(format!(
-                "`.{}` has no column of its own to compare: it is not an Int, a Text, a Bool, Bytes or a constructor without arguments (or an Option of one)",
-                names[0]
+                "`.{}` can't be compared: it is not an Int, a Text, a Bool, Bytes or a constructor without arguments (or an Option of one)",
+                names.join(".")
             ))),
-            None => Err(bad(format!("the table's rows have no field `{}`", names[0]))),
+            None => Err(bad(format!("the table's rows have no field `{}`", names.join(".")))),
         }
+    }
+
+    /// The field at the end of a path, where each name before the last is a record's.
+    fn field(&self, path: &[&str]) -> Result<Option<FieldKind>, Error> {
+        let mut t = self.row.clone();
+        for name in path {
+            let Type::Named { h, args } = &t else { return Ok(None) };
+            let fields = of_type(self.defs, h, |td| FieldTypes::of(td, h, args.as_deref().unwrap_or_default()).record)?.flatten();
+            let Some((_, of)) = fields.into_iter().flatten().find(|(n, _)| n == name) else { return Ok(None) };
+            t = of;
+        }
+        field_kind(self.defs, &t).map(Some)
     }
 
     fn count(&mut self) -> Result<(), Error> {
@@ -276,17 +288,17 @@ impl Checker<'_> {
     }
 }
 
-/// Check a plan against a table's fields (`field` answers each field's kind, or None when the
-/// row has no such field) and key kind. The answer is safe to run: every name exists, every
-/// value fits its field, and the limits hold.
-pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> Result<Plan, Error> {
+/// Check a plan against a table's rows and key. The answer is safe to run: every name exists,
+/// every value fits its field, and the limits hold.
+pub fn check(plan: &J, defs: &dyn Defs, table: &TableDef) -> Result<Plan, Error> {
     let Some(o) = plan.as_object() else { return Err(bad("a plan is an object")) };
     for k in o.keys() {
         if !matches!(k.as_str(), "cond" | "order" | "after" | "limit" | "offset") {
             return Err(bad(format!("unknown part `{k}`")));
         }
     }
-    let mut c = Checker { field, key: key.clone(), params: 0 };
+    let key = if matches!(table.key, Type::Int) { Kind::Int } else { Kind::Text };
+    let mut c = Checker { defs, row: &table.row, key: key.clone(), params: 0 };
     let mut cond = match o.get("cond") {
         None | Some(J::Null) => Cond::All,
         Some(w) => c.cond(w, 0)?,
@@ -447,8 +459,8 @@ fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> Cell) -> bool {
 pub fn cell(key: &Value, row: &Value, col: &Col) -> Cell {
     let (v, nullable) = match col {
         Col::Key => (key, false),
-        Col::Field { name, nullable } => match row.field(name) {
-            Some(v) => (v, *nullable),
+        Col::Field { path, is } => match path.iter().try_fold(row, |v, name| v.field(name)) {
+            Some(v) => (v, is.nullable),
             None => return Cell::None,
         },
     };
@@ -475,32 +487,21 @@ pub fn table_row(key: Value, value: Value) -> Value {
     Value::Rec(Arc::new(Record::new(SHAPE.with(|s| s.clone()), vec![key, value])))
 }
 
-/// The queryable kind of each field of a table's row type (none when the row is not a record).
-pub fn row_fields(defs: &dyn Defs, row: &Type) -> Result<HashMap<String, FieldKind>, Error> {
-    let mut out = HashMap::new();
-    let Type::Named { h, args } = row else { return Ok(out) };
-    let record = |td: &TypeDef| if td.opaque.is_none() { td.record.clone().unwrap_or_default() } else { vec![] };
-    let args = args.as_deref().unwrap_or_default();
-    let known = |t: Type| if let Type::Param { i } = t { args.get(i as usize).cloned().unwrap_or(Type::Json) } else { t };
-    for (n, t) in of_type(defs, h, record)?.unwrap_or_default() {
-        let (t, nullable) = match known(t) {
-            Type::Option { a } => (known(*a), true),
-            t => (t, false),
-        };
-        let kind = match &t {
-            Type::Int => Kind::Int,
-            Type::Text => Kind::Text,
-            Type::Bool => Kind::Bool,
-            Type::Named { h, .. } if h == "Bytes" => Kind::Bytes,
-            Type::Named { h, .. } => {
-                let names = of_type(defs, h, |td| Some(td.names()?.into_iter().map(str::to_string).collect()))?;
-                names.flatten().map_or(Kind::Other, Kind::Names)
-            }
-            _ => Kind::Other,
-        };
-        out.insert(n, FieldKind { kind, nullable });
-    }
-    Ok(out)
+/// How the values of a field with this type are compared.
+fn field_kind(defs: &dyn Defs, t: &Type) -> Result<FieldKind, Error> {
+    let (t, nullable) = if let Type::Option { a } = t { (&**a, true) } else { (t, false) };
+    let kind = match t {
+        Type::Int => Kind::Int,
+        Type::Text => Kind::Text,
+        Type::Bool => Kind::Bool,
+        Type::Named { h, .. } if h == "Bytes" => Kind::Bytes,
+        Type::Named { h, .. } => {
+            let names = of_type(defs, h, |td| Some(td.names()?.into_iter().map(str::to_string).collect()))?;
+            names.flatten().map_or(Kind::Other, Kind::Names)
+        }
+        _ => Kind::Other,
+    };
+    Ok(FieldKind { kind, nullable })
 }
 
 /// What `f` makes of the type `h`, if that is one.
@@ -509,9 +510,4 @@ fn of_type<T>(defs: &dyn Defs, h: &str, f: impl FnOnce(&TypeDef) -> T) -> Result
         return Ok(Some(f(td)));
     }
     Ok(if let Def::Type(td) = &*defs.get(h)? { Some(f(td)) } else { None })
-}
-
-/// The kind of a table key type.
-pub fn key_kind(t: &Type) -> Kind {
-    if matches!(t, Type::Int) { Kind::Int } else { Kind::Text }
 }
