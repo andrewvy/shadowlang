@@ -464,6 +464,13 @@ fn bounded(rt: &Runtime, name: &str, a: &[Value], dicts: &[Value]) -> Option<R<V
     if name.starts_with("List.") {
         return crate::ordered::call(rt, name, a, dicts);
     }
+    if crate::http::JSON_WRITERS.contains(&name) {
+        // Without a dictionary the value is plain data: each type in it is written by its structure.
+        return Some(crate::http::write_json_by(name, a, |v| match dicts.first() {
+            Some(d) => rt.call_method(d, "encode", vec![v.clone()]),
+            None => crate::http::to_wire_json(v, 0).map(Value::json),
+        }));
+    }
     if !matches!(name, "Html.onSubmit" | "Html.of" | "Html.attr" | "Text.of" | "Request.decode" | "Request.decodeQuery" | "Response.decode" | "Json.decode") {
         return None;
     }

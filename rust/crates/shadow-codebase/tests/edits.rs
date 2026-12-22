@@ -194,6 +194,7 @@ fn without_rust_builtins(v: Value) -> Value {
         "Signing.verify",
         "Signing.sshsig",
         "Sshsig.verify",
+        "Json.object",
         "Json.canonical",
         "Json.without",
         "Hash.of",
@@ -277,7 +278,8 @@ fn without_rust_builtins(v: Value) -> Value {
             ),
             Value::Array(a) => Value::Array(a.into_iter().map(walk).collect()),
             Value::String(s) => Value::String(
-                s.replace("`Form`, `Decode`, `Handler`, `Respond`, `Extract`", "`Form`").replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, "),
+                s.replace("`Form`, `Decode`, `Encode`, `Handler`, `Respond`, `Extract`", "`Form`")
+                    .replace("`AttributeValue`, `ToText`, ", "`AttributeValue`, "),
             ),
             x => x,
         }

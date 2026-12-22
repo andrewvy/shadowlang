@@ -302,14 +302,17 @@ fn Date.internal.yearText(y: Int): Text {
 /// "2026-12-20".
 pub fn Date.iso(d: Date): Text { Date.internal.yearText(Date.year(d)) ++ "-" ++ Time.internal.two(Date.month(d)) ++ "-" ++ Time.internal.two(Date.day(d)) }
 
-/// "2026-12-20" back into a date; None if it is not one.
+/// "2026-12-20" back into a date; None if it is not one. A year of more than four digits or
+/// before 0 has a sign and at least six digits, as [Date.iso] writes it: "+012026-12-20".
 pub fn Date.parse(t: Text): Option<Date> {
-  let parts = Text.split(t, "-");
+  let signed = Text.startsWith(t, "+") || Text.startsWith(t, "-");
+  let parts = Text.split(if signed { Text.substring(t, 1, Text.length(t)) } else { t }, "-");
   if List.length(parts) != 3 { None } else {
-    let y = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 0), ""), 4)?;
+    let year = Option.withDefault(List.get(parts, 0), "");
+    let y = Time.internal.fixedDigits(year, if signed { Int.max(Text.length(year), 6) } else { 4 })?;
     let m = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 1), ""), 2)?;
     let d = Time.internal.fixedDigits(Option.withDefault(List.get(parts, 2), ""), 2)?;
-    Date.of(y, m, d)
+    Date.of(if Text.startsWith(t, "-") { 0 - y } else { y }, m, d)
   }
 }
 
@@ -658,10 +661,23 @@ pub fn Time.fromLocal(t: DateTime, z: Zone): Instant {
   Time.fromMs(if aOk && bOk { Int.min(a, b) } else { if bOk { b } else { a } })
 }
 
-// ---------- reading from JSON and tables ----------
-// Json.from writes these as their fields ({"ms": ...}); they also read from
-// the forms APIs send: an instant from ISO text or milliseconds, a date from
-// "2026-12-20", a duration from milliseconds, a Dec from a number or text.
+// ---------- JSON and tables ----------
+// An instant is written as ISO text, a date as "2026-12-20", a duration as its
+// milliseconds and a Dec as text ("9.99"), which keeps every digit. They also read from
+// milliseconds since 1970 and from a number, and from their fields ({"ms": ...}), as
+// they were written before std 0.4.
+
+/// ISO 8601 text in UTC: `"2026-12-19T14:19:49.000Z"`.
+impl Encode<Instant> { fn encode(i: Instant): Text { Time.iso(i) } }
+
+/// A whole number of milliseconds.
+impl Encode<Duration> { fn encode(d: Duration): Int { Duration.toMs(d) } }
+
+/// `"2026-12-20"`.
+impl Encode<Date> { fn encode(d: Date): Text { Date.iso(d) } }
+
+/// `"9.99"`: text, because many readers of JSON numbers lose digits.
+impl Encode<Dec> { fn encode(d: Dec): Text { Dec.toText(d) } }
 
 fn Time.internal.jsonMs(j: Json): Option<Int> {
   match Json.int(j) {
@@ -753,6 +769,9 @@ test datesWork {
     Option.map(Date.parse("2024-02-29"), fn(d: Date) => Date.iso(Date.addYears(d, 1))) == Some("2025-02-28"),
     Option.map(Date.parse("2026-03-01"), fn(d: Date) => Date.iso(Date.addDays(d, 0 - 1))) == Some("2026-02-28"),
     Option.map(Date.parse("0001-01-01"), Date.toDays) == Some(0 - 719162) && Date.iso(Date.fromDays(0 - 719162)) == "0001-01-01",
+    // Every date reads back from its text, far ones too.
+    List.all([0 - 800000, 0 - 719528, 2932896, 2932897, 400000000000], fn(n: Int) => Date.parse(Date.iso(Date.fromDays(n))) == Some(Date.fromDays(n))),
+    Date.iso(Date.fromDays(2932897)) == "+010000-01-01" && Date.parse("+2026-12-20") == None && Date.parse("-0001-01-01") == None && Date.parse("--1-01-01") == None,
     Date.iso(Time.date(Time.fromMs(0 - 1))) == "1969-12-31" && Date.parse("2026-13-01") == None,
     Duration.toText(Duration.add(Duration.days(1), Duration.minutes(125))) == "1d 2h 5m" && Duration.toText(Duration.ms(1500)) == "1.5s",
     Duration.toText(Duration.ms(250)) == "250ms" && Duration.toText(Duration.zero()) == "0s" && Duration.toText(Duration.minutes(0 - 3)) == "-3m",
@@ -806,14 +825,18 @@ test zonesFromHistory {
     == Some([2580, 3600, 7200]) && bad == None
 }
 
-test timesDecode {
+test timesAreJson {
   let day: Result<Date, HttpError> = Json.decode(Json.from("2026-12-20"));
   let roundTrip: Result<Date, HttpError> = Json.decode(Json.from(Option.withDefault(Date.of(2026, 1, 2), Date.fromDays(0))));
   let badDay: Result<Date, HttpError> = Json.decode(Json.from("2026-02-30"));
   let instants: List<Result<Instant, HttpError>> = [Json.decode(Json.from("2026-12-19T14:19:49Z")), Json.decode(Json.from(Time.fromMs(5))), Json.decode(Json.from(5))];
   let durations: List<Result<Duration, HttpError>> = [Json.decode(Json.from(1500)), Json.decode(Json.from(Duration.ms(1500)))];
   let decs: List<Result<Dec, HttpError>> = [Json.decode(Json.from(Dec.of(999, 2))), Json.decode(Json.from("9.99")), Json.decode(Json.parse("9.99") |> Option.withDefault(Json.from(0)))];
+  let written = [Json.encode(Time.fromMs(5)), Json.encode(Date.of(2026, 1, 2)), Json.encode(Duration.seconds(2)), Json.encode([Dec.of(999, 2), Dec.of(0 - 5, 1)])];
+  let far: List<Result<Instant, HttpError>> = List.map([0 - 1, 253402300800000, 0 - 62167219200001], fn(ms: Int) => Json.decode(Json.from(Time.fromMs(ms))));
   List.all([
+    written == ["\"1970-01-01T00:00:00.005Z\"", "\"2026-01-02\"", "2000", "[\"9.99\",\"-0.5\"]"],
+    List.map(far, Result.toOption) == [Some(Time.fromMs(0 - 1)), Some(Time.fromMs(253402300800000)), Some(Time.fromMs(0 - 62167219200001))],
     List.map(instants, Result.toOption) == [Some(Time.fromMs(1797689989000)), Some(Time.fromMs(5)), Some(Time.fromMs(5))],
     List.map(durations, Result.toOption) == [Some(Duration.ms(1500)), Some(Duration.ms(1500))],
     Result.toOption(day) == Date.parse("2026-12-20") && Result.toOption(roundTrip) == Date.of(2026, 1, 2) && !Result.isOk(badDay),

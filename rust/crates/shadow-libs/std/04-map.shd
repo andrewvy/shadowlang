@@ -209,6 +209,72 @@ test mapsKeepOrder {
   ], fn(ok: Bool) => ok)
 }
 
+// The name a map's key gives its field in a JSON object: a text as it is, a whole number as its digits.
+fn Map.internal.fieldName(key: Json): Option<Text> { Option.orElse(Json.text(key), Option.map(Json.int(key), Int.toText)) }
+
+/// A JSON object when the keys are written as text, or all as whole numbers: `{"a": 1}`.
+/// With any other keys, the list of the entries: `[{"first": key, "second": value}]`.
+impl<k: Encode, v: Encode> Encode<Map<k, v>> {
+  fn encode(m: Map<k, v>): Json {
+    let keys = List.map(Map.keys(m), fn(key: k) => Json.from(key));
+    let named = List.all(keys, fn(key: Json) => Option.isSome(Json.text(key))) || List.all(keys, fn(key: Json) => Option.isSome(Json.int(key)));
+    if named { Json.object(List.filterMap(keys, Map.internal.fieldName), List.map(Map.values(m), fn(x: v) => Json.from(x))) } else { Json.from(Map.toList(m)) }
+  }
+}
+
+// A key from its field's name: read as text, or else as the whole number it says.
+fn Map.internal.readKey<k: Decode>(name: Text): Result<k, Text> {
+  let read: Result<k, Text> = Decode.decode(Json.from(name));
+  match read {
+    Ok(key) => Ok(key),
+    Err(why) => match Text.toInt(name) {
+      Some(n) => Decode.decode(Json.from(n)),
+      None => Err(why),
+    },
+  }
+}
+
+fn Map.internal.readField<k: Decode, v: Decode>(j: Json, name: Text): Result<Pair<k, v>, Text> {
+  let key: Result<k, Text> = Map.internal.readKey(name);
+  let value: Result<v, Text> = Decode.decode(Option.withDefault(Json.get(j, name), Json.from(())));
+  Result.mapErr(Result.andThen(key, fn(first: k) => Result.map(value, fn(second: v) => Pair { first: first, second: second })), fn(why: Text) => name ++ ": " ++ why)
+}
+
+/// Reads both forms that a map is written in.
+impl<k: Decode + Order, v: Decode> Decode<Map<k, v>> {
+  fn decode(j: Json): Result<Map<k, v>, Text> {
+    let entries: Result<List<Pair<k, v>>, Text> = match Json.list(j) {
+      Some(_) => Decode.decode(j),
+      None => {
+        let names = Json.keys(j);
+        if List.isEmpty(names) && Json.canonical(j) != "{}" { Err("expected an object, or a list of entries") } else {
+          Result.collect(List.map(names, fn(name: Text) => Map.internal.readField(j, name)))
+        }
+      },
+    };
+    Result.map(entries, fn(es: List<Pair<k, v>>) => Map.fromList(es))
+  }
+}
+
+test mapsAreJson {
+  let byName = Map.fromList([Pair.of("b", [2]), Pair.of("a", [1, 3])]);
+  let byNumber = Map.fromList([Pair.of(10, "x"), Pair.of(0 - 2, "y")]);
+  let byBool = Map.fromList([Pair.of(true, 1)]);
+  let none: Map<Bool, Int> = Map.empty();
+  let read: Result<Map<Text, List<Int>>, HttpError> = Json.decode(Json.from(byName));
+  let readNumbers: Result<Map<Int, Text>, HttpError> = Json.decode(Json.from(byNumber));
+  let readBools: Result<Map<Bool, Int>, HttpError> = Json.decode(Json.from(byBool));
+  let readNone: Result<Map<Bool, Int>, HttpError> = Json.decode(Json.from(none));
+  let bad: List<Result<Map<Int, Int>, HttpError>> = List.map(["{\"x\": 1}", "{\"1\": \"x\"}", "7", "\"\"", "[1]"], fn(t: Text) => Json.decode(Option.withDefault(Json.parse(t), Json.from(()))));
+  List.all([
+    Json.encode(byName) == "{\"a\":[1,3],\"b\":[2]}" && Json.encode(byNumber) == "{\"10\":\"x\",\"-2\":\"y\"}",
+    Json.encode(byBool) == "[{\"first\":true,\"second\":1}]" && Json.encode(none) == "{}",
+    Result.toOption(read) == Some(byName) && Result.toOption(readNumbers) == Some(byNumber),
+    Result.toOption(readBools) == Some(byBool) && Result.toOption(readNone) == Some(none),
+    List.all(bad, fn(r: Result<Map<Int, Int>, HttpError>) => !Result.isOk(r)),
+  ], fn(ok: Bool) => ok)
+}
+
 // ---------- Set ----------
 /// A sorted set of items that have an Order, on the same pattern as Map.
 doc Set
@@ -305,4 +371,20 @@ test setsWork {
     Set.toList(Set.intersect(s, Set.fromList([2, 3, 4]))) == [2, 3] && Set.toList(Set.difference(s, Set.fromList([2]))) == [1, 3],
     Set.fromList(["b", "a"]) == Set.insert(Set.insert(Set.empty(), "a"), "b"),
   ], fn(ok: Bool) => ok)
+}
+
+/// The items, smallest first.
+impl<a: Encode> Encode<Set<a>> { fn encode(s: Set<a>): Json { Json.from(Set.toList(s)) } }
+
+impl<a: Decode + Order> Decode<Set<a>> {
+  fn decode(j: Json): Result<Set<a>, Text> {
+    let items: Result<List<a>, Text> = Decode.decode(j);
+    Result.map(items, fn(xs: List<a>) => Set.fromList(xs))
+  }
+}
+
+test setsAreJson {
+  let read: Result<Set<Int>, HttpError> = Json.decode(Json.from([3, 1, 3]));
+  let bad: Result<Set<Int>, HttpError> = Json.decode(Json.from(["x"]));
+  Json.encode(Set.fromList(["b", "a"])) == "[\"a\",\"b\"]" && Result.toOption(read) == Some(Set.fromList([1, 3])) && !Result.isOk(bad)
 }

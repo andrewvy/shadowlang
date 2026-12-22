@@ -268,7 +268,7 @@
    "S0321",
    {
     "title": "no impl of a trait for a type",
-    "text": "A method call or a bound needs an impl of a trait for a type, and there is none. Types made only of data have `Eq`, `Order`, `Show` and `Hash` from their structure; functions, requests and responses do not, and user traits never do. Write an impl:\n\n    impl Show<User> {\n      fn show(u: User): Text { u.name }\n    }\n\nInside a generic function, add a bound to the type parameter instead: `fn label<a: Show>(x: a): Text`.",
+    "text": "A method call or a bound needs an impl of a trait for a type, and there is none. Types made only of data have `Eq`, `Order`, `Show`, `Hash`, `Encode` and `Decode` (how they are written and read as JSON) from their structure; functions, requests and responses do not, and user traits never do. An opaque type has only what its own module says, since its structure is for the functions its `for` list names. Write an impl:\n\n    impl Show<User> {\n      fn show(u: User): Text { u.name }\n    }\n\n    impl Encode<Token> {\n      fn encode(t: Token): Text { t.raw }\n    }\n\nInside a generic function, add a bound to the type parameter instead: `fn label<a: Show>(x: a): Text`.",
     "next": "write `impl Trait<Type> { ... }`, or add a bound `<a: Trait>`"
    }
   ],

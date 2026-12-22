@@ -8,7 +8,7 @@
 
 use crate::core::{
     builtin, builtin_ctor, builtin_typedef, eff_param, eff_param_index, effect_info, is_builtin_type, is_eff_param, local_eff, normalize_origin, tables,
-    wrappable_ops,
+    wrappable_ops, written_as_json,
 };
 use crate::parser::parse_type;
 use crate::surface::{Decl, LitV, SExpr, SExprKind, SPat, SStmt, STParam, SType, TraitMethodDecl};
@@ -867,6 +867,11 @@ fn is_builtin_head(t: &Type) -> bool {
     }
 }
 
+/// The types a type's own `encode` may return in place of `Json`.
+fn is_scalar(t: &Type) -> bool {
+    matches!(t, Type::Text | Type::Int | Type::Bool)
+}
+
 /// An impl becomes a term that takes no parameters and returns the trait's dictionary.
 fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
     let Decl::Impl { name, named, trait_, head: shead, tparams: stps, methods: smethods, pos } = d else { unreachable!() };
@@ -954,6 +959,15 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
         let scope: Vec<String> = m.params.iter().map(|p| p.name.clone()).collect();
         let body = r.expr(m.body.as_ref().expect("impl methods have bodies"), &scope)?;
         let ret = resolve_type(&m.ret, ctx, None, &tnames)?;
+        if tk == "Encode" && !matches!(ret, Type::Json) && !is_scalar(&ret) {
+            return Err(fail(
+                "`encode` returns what the value is written as: `Text`, `Int`, `Bool` or `Json`".into(),
+                m.ret.pos(),
+                "none of these",
+                vec!["return `Json` for anything else, as in `fn encode(p: Point): Json { Json.from([p.x, p.y]) }`".into()],
+            ));
+        }
+        let scalar = tk == "Encode" && is_scalar(&ret);
         let inner = Expr::new(ExprKind::Let {
             n: "result".into(),
             t: Some(ret),
@@ -961,6 +975,7 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
             body: Box::new(Expr::new(ExprKind::Local { i: 0 })),
             fields: 0,
         });
+        let inner = if scalar { written_as_json(inner) } else { inner };
         let lam = with_span(Expr::new(ExprKind::Lam { params: ps, body: Box::new(inner) }), node(m.pos, None));
         fields.push((m.name.clone(), lam));
     }

@@ -348,6 +348,72 @@ fn email.signup(req: Request): Result<Signup, HttpError> { Request.decode(req) }
 }
 
 #[tokio::test]
+async fn an_encode_returns_what_its_type_is_written_as() {
+    let mut cb = codebase().await;
+    let src = r#"
+opaque type Token = { raw: Text } for token.of, Encode.Token
+fn token.of(raw: Text): Token { Token { raw: raw } }
+impl Encode<Token> { fn encode(t: Token): Text { t.raw } }
+
+opaque type Day = { n: Int } for Encode.Day
+impl Encode<Day> { fn encode(d: Day): Int { let n = d.n + 1; n } }
+
+opaque type Flag = { on: Bool } for Encode.Flag
+impl Encode<Flag> { fn encode(f: Flag): Bool { f.on } }
+
+opaque type Point = { x: Int, y: Int } for Encode.Point
+impl Encode<Point> { fn encode(p: Point): Json { Json.from([p.x, p.y]) } }
+
+opaque type Box<a> = { of: a } for Encode.Box
+impl<a: Encode> Encode<Box<a>> { fn encode(b: Box<a>): Json { Json.from(b.of) } }
+
+type Card = { token: Token, box: Box<Day>, flags: List<Flag> }
+fn written(c: Card): Text { Json.encode(c) }
+fn any<a: Encode>(x: a): Response { Response.json(200, [x]) }
+fn method(t: Token): Json { Encode.encode(t) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    for (name, ret) in [("Token", "Text"), ("Day", "Int"), ("Flag", "Bool"), ("Point", "Json")] {
+        let shown = view(&mut cb, &format!("Encode.{name}")).await;
+        assert!(shown.contains(&format!("): {ret} {{")) && !shown.contains(&format!("Json.from({name}")), "{shown}");
+    }
+    round_trips(&mut cb, &["Encode.Token", "Encode.Day", "Encode.Flag", "Encode.Point", "Encode.Box", "written", "any", "method"]).await;
+    // Only the three kinds of value that JSON has besides `Json` itself.
+    let e = edit_err(&mut cb, "type P = { x: Int }\nimpl Encode<P> { fn encode(p: P): List<Int> { [p.x] } }").await;
+    assert!(e.contains("S0323") && e.contains("`encode` returns what the value is written as: `Text`, `Int`, `Bool` or `Json`"), "{e}");
+    let e = edit_err(&mut cb, "type P = { x: Int }\nimpl Encode<P> { fn encode(p: P): Text { p.x } }").await;
+    assert!(e.contains("expected `Text`, found `Int`"), "{e}");
+}
+
+#[tokio::test]
+async fn what_has_no_json_is_refused_and_says_what_to_write() {
+    let mut cb = codebase().await;
+    let types = "opaque type Token = { raw: Text } for tok\nfn tok(): Token { Token { raw: \"\" } }\ntype Holder = { token: Token, n: Int }\ntype Hook = { run: fn(Int) -> Int }";
+    assert_eq!(edit(&mut cb, types).await, Ok(false));
+    let own = "write `impl Encode<Token> { fn encode(x: Token): Text { ... } }`, and name it in the type's `for` list if it needs to see inside";
+    for write in ["Json.from(x)", "Json.encode(x)", "Response.json(200, x)", "Request.withJson(Request.get(\"/\"), x)", "Encode.encode(x)"] {
+        for ty in ["Token", "List<Token>", "Holder", "Option<Holder>", "Result<Int, Token>"] {
+            let e = edit_err(&mut cb, &format!("fn f(x: {ty}): Unit {{ {write}; () }}")).await;
+            assert!(e.contains("S0321") && e.contains("`Token` is opaque, so it has no structural `Encode`") && e.contains(own), "{write} of {ty}\n{e}");
+        }
+    }
+    for (ty, why) in [
+        ("Hook", "`Hook` has no `Encode`: it contains a function"),
+        ("Secret<Text>", "a secret cannot be written as JSON; read it with `declassify(s, \\\"reason\\\")` first"),
+        ("Response", "has no `Encode`"),
+        ("Asset<Image>", "`Asset` is not data: write what you need of it, such as its name or its URL"),
+    ] {
+        let e = edit_err(&mut cb, &format!("fn f(x: {ty}): Json @Secret {{ Json.from(x) }}")).await;
+        assert!(e.contains("S0321") && e.contains(why), "{ty}\n{e}");
+    }
+    // Code for any type has to ask for it.
+    let e = edit_err(&mut cb, "fn f<a>(x: a): Json { Json.from([x]) }").await;
+    assert!(e.contains("S0321") && e.contains("type parameter `a` has no `Encode` bound") && e.contains("`<a: Encode>`"), "{e}");
+    // Nothing is written of the elements of an empty list.
+    assert_eq!(edit(&mut cb, "fn f(): Json { Json.from([]) }").await, Ok(false));
+}
+
+#[tokio::test]
 async fn a_type_whose_parts_need_each_other_without_end_needs_an_impl_of_its_own() {
     let mut cb = codebase().await;
     let src = r#"

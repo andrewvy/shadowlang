@@ -216,6 +216,126 @@ fn both(): Text { Show.show(Both { x: Two { a: "n", b: 1 }, y: Two { a: 2, b: 3 
     );
 }
 
+/// Types with JSON of their own: text, a whole number, a boolean, or anything.
+const WRITTEN: &str = r#"
+opaque type Price = { units: Int, places: Int } for price.of, price.text
+fn price.of(units: Int, places: Int): Price { Price { units: units, places: places } }
+fn price.text(p: Price): Text { Int.toText(p.units) ++ "e-" ++ Int.toText(p.places) }
+impl Encode<Price> { fn encode(p: Price): Text { price.text(p) } }
+impl Decode<Price> {
+  fn decode(j: Json): Result<Price, Text> {
+    let parts = Text.split(Option.withDefault(Json.text(j), ""), "e-");
+    match [Option.andThen(List.get(parts, 0), Text.toInt), Option.andThen(List.get(parts, 1), Text.toInt)] {
+      ns => match List.get(ns, 0) { Some(Some(u)) => match List.get(ns, 1) { Some(Some(p)) => Ok(price.of(u, p)), _ => Err("expected a price") }, _ => Err("expected a price") }
+    }
+  }
+}
+opaque type Day = { n: Int } for day.of, Encode.Day, Decode.Day
+fn day.of(n: Int): Day { Day { n: n } }
+impl Encode<Day> { fn encode(d: Day): Int { d.n } }
+impl Decode<Day> { fn decode(j: Json): Result<Day, Text> { match Json.int(j) { Some(n) => Ok(Day { n: n }), None => Err("expected a day") } } }
+opaque type Flag = { on: Bool } for flag.of, Encode.Flag
+fn flag.of(on: Bool): Flag { Flag { on: on } }
+impl Encode<Flag> { fn encode(f: Flag): Bool { f.on } }
+// The same items in any order are the same bag, so it is written in one order.
+opaque type Bag<a> = { items: List<a> } for bag.of, bag.items
+fn bag.of<a>(items: List<a>): Bag<a> { Bag { items: items } }
+fn bag.items<a>(b: Bag<a>): List<a> { b.items }
+impl<a: Encode + Order> Encode<Bag<a>> { fn encode(b: Bag<a>): Json { Json.from(List.sort(bag.items(b))) } }
+"#;
+
+#[test]
+fn a_type_is_written_as_its_own_module_says() {
+    check(
+        &format!(
+            "{WRITTEN}{}",
+            r#"
+type Kind = Free | Paid(Price, Int)
+type Line = { item: Text, price: Price, was: Option<Price>, days: List<Day>, kind: Kind, flag: Flag }
+type Tree = { on: Day, kids: List<Tree> }
+type Row<a> = { row: a, more: List<a>, note: Option<Text> }
+fn line(): Line { Line { item: "cup", price: price.of(350, 2), was: None, days: [day.of(1), day.of(2)], kind: Paid(price.of(1, 0), 3), flag: flag.of(true) } }
+fn tree(): Tree { Tree { on: day.of(1), kids: [Tree { on: day.of(2), kids: [] }] } }
+fn row<a>(x: a): Row<a> { Row { row: x, more: [x], note: None } }
+
+fn one(): List<Text> { [Json.encode(price.of(350, 2)), Json.encode(day.of(3)), Json.encode(flag.of(false)), Json.encode(bag.of([3, 1, 2]))] }
+fn within(): Text { Json.encode(line()) }
+fn recursive(): Text { Json.encode(tree()) }
+fn generic(): Text { Json.encode([row(day.of(1)), row(day.of(2))]) }
+// Code for any type is given how it is written.
+fn out<a: Encode>(x: a): Text { Json.encode(Some(x)) }
+fn outRow<a: Encode>(x: a): Json { Json.from(row(x)) }
+fn through(): List<Text> { [out(price.of(1, 0)), out(5), out(bag.of(["b", "a"])), Json.encode(outRow(price.of(2, 1))), Json.encode(outRow("t"))] }
+fn passed(): List<Json> { List.map([day.of(1), day.of(2)], Json.from) }
+fn direct(): Json { Encode.encode(line().price) }
+// The four functions that write JSON.
+fn answered(): Text { Response.body(Response.json(200, line().days)) }
+fn sent(): Text { Request.body(Request.withJson(Request.post("/"), price.of(7, 0))) }
+
+// What is written is read back.
+fn back(t: Text): Text {
+  let r: Result<Row<Price>, HttpError> = Json.decode(Option.withDefault(Json.parse(t), Json.from(0)));
+  match r { Ok(x) => Json.encode(x), Err(e) => e.message }
+}
+fn again(): Bool { let t = Json.encode(row(price.of(350, 2))); back(t) == t }
+fn refused(): Text { back("{\"row\":\"1e-0\",\"more\":[\"1e-0\",\"free\"]}") }
+"#
+        ),
+        &[
+            ("one", r#"["\"350e-2\"", "3", "false", "[1,2,3]"]"#),
+            (
+                "within",
+                r#""{\"days\":[1,2],\"flag\":true,\"item\":\"cup\",\"kind\":{\"tag\":\"Paid\",\"values\":[\"1e-0\",3]},\"price\":\"350e-2\",\"was\":null}""#,
+            ),
+            ("recursive", r#""{\"kids\":[{\"kids\":[],\"on\":2}],\"on\":1}""#),
+            ("generic", r#""[{\"more\":[1],\"note\":null,\"row\":1},{\"more\":[2],\"note\":null,\"row\":2}]""#),
+            (
+                "through",
+                r#"["\"1e-0\"", "5", "[\"a\",\"b\"]", "{\"more\":[\"2e-1\"],\"note\":null,\"row\":\"2e-1\"}", "{\"more\":[\"t\"],\"note\":null,\"row\":\"t\"}"]"#,
+            ),
+            ("passed", "[Json(1), Json(2)]"),
+            ("direct", r#"Json("350e-2")"#),
+            ("answered", r#""[1,2]""#),
+            ("sent", r#""\"7e-0\"""#),
+            ("again", "true"),
+            ("refused", r#""more[1]: expected a price""#),
+        ],
+    );
+}
+
+#[test]
+fn json_made_by_a_types_own_encode_is_held_to_the_limits_of_any_json() {
+    check_stops(
+        r#"
+opaque type Big = { text: Text } for big.of, Encode.Big
+fn big.of(n: Int, text: Text): Big { if n == 0 { Big { text: text } } else { big.of(n - 1, text ++ text) } }
+impl Encode<Big> { fn encode(b: Big): Text { b.text } }
+opaque type Deep = { n: Int } for deep.of, Encode.Deep
+fn deep.of(n: Int): Deep { Deep { n: n } }
+fn deep.json(n: Int, j: Json): Json { if n == 0 { j } else { deep.json(n - 1, Json.from([j])) } }
+impl Encode<Deep> { fn encode(d: Deep): Json { deep.json(d.n, Json.from(1)) } }
+
+// Each part is within them, but not all of it together.
+fn many(): Json { let b = big.of(18, "0123456789abcdef"); Json.from(List.map(List.range(0, 17), fn(_i) => b)) }
+fn nested(): Json { Json.from([deep.of(256)]) }
+"#,
+        &[("many", "a value's JSON grew past 64 MiB"), ("nested", "value is nested too deeply to encode as JSON")],
+    );
+}
+
+#[test]
+fn an_object_is_made_of_names_and_values() {
+    check(
+        r#"
+fn made(): Text { Json.encode(Json.object(["b", "a", "b"], [Json.from(1), Json.from([2]), Json.from("last")])) }
+fn uneven(): List<Text> { [Json.encode(Json.object(["a", "b"], [Json.from(1)])), Json.encode(Json.object([], [Json.from(1)]))] }
+// In the order that reading its text gives, so it is the same value.
+fn same(): Bool { Json.parse("{\"10\":1,\"9\":2,\"a\":3}") == Some(Json.object(["a", "10", "9"], [Json.from(3), Json.from(1), Json.from(2)])) }
+"#,
+        &[("made", r#""{\"b\":\"last\",\"a\":[2]}""#), ("uneven", r#"["{\"a\":1}", "{}"]"#), ("same", "true")],
+    );
+}
+
 #[test]
 fn a_record_literal_runs_its_fields_as_they_are_written() {
     check(

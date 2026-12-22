@@ -1,8 +1,8 @@
-//! Structural (derived) Show, Eq, Order, Hash, Render, AttributeValue and Form
+//! Structural (derived) Show, Eq, Order, Hash, Encode, Decode, Render, AttributeValue and Form
 //! dictionaries: they walk a value by its type, and take steps for what they visit (cost.rs).
 
 use crate::cost::{STEP, written};
-use crate::eval::{MAX_TEXT, R, Runtime, Shape, deeper, fail, sized, text_too_long, type_tag};
+use crate::eval::{MAX_ENCODED, MAX_TEXT, R, Runtime, Shape, deeper, encodable, fail, sized, text_too_long, type_tag};
 use crate::html::html;
 use crate::value::*;
 use shadow_core::ast::{Type, plain_name};
@@ -19,6 +19,8 @@ pub(crate) struct Visits<'a> {
     rt: &'a Runtime,
     /// Units of work since the last whole step (less than [STEP]).
     units: Cell<usize>,
+    /// The size of the JSON that impls gave for the parts of a value that is written.
+    given: Cell<usize>,
     /// How to go on at a named type, by its address and what the dictionary walked by has for the
     /// types inside. Every type a walk meets outlives it: it is part of that dictionary, or of a
     /// shape kept here.
@@ -36,7 +38,17 @@ enum Way {
 
 impl<'a> Visits<'a> {
     pub(crate) fn new(rt: &'a Runtime) -> Visits<'a> {
-        Visits { rt, units: Cell::new(0), ways: RefCell::new(Vec::new()) }
+        Visits { rt, units: Cell::new(0), given: Cell::new(0), ways: RefCell::new(Vec::new()) }
+    }
+
+    /// Take the JSON that an impl gave for a part of a value: together these may not be larger
+    /// than one value's JSON may be.
+    fn take(&self, j: &Value) -> R<()> {
+        encodable(j, WHOLE)?;
+        let size = written(j);
+        self.pay(size)?;
+        self.given.set(self.given.get().saturating_add(size));
+        if self.given.get() > MAX_ENCODED { fail("limit", format!("{WHOLE} grew past {} MiB", MAX_ENCODED >> 20)) } else { Ok(()) }
     }
 
     #[inline]
@@ -134,6 +146,9 @@ impl Visits<'_> {
         })
     }
 }
+
+/// What `Encode` makes, as a message about its size names it.
+const WHOLE: &str = "a value's JSON";
 
 /// What a value is, for a message about one that has the wrong type.
 fn kind(v: &Value) -> String {
@@ -723,6 +738,54 @@ impl<'a> S<'a> {
         })
     }
 
+    /// Encode from a type's structure: the JSON that `http::wire` writes for `v`, but with each
+    /// value inside whose type has an impl of its own written through that.
+    fn encode(&self, v: &Value, t: &Type, depth: usize) -> R<serde_json::Value> {
+        level(t, || self.encode_at(v, t, depth))
+    }
+
+    fn encode_at(&self, v: &Value, t: &Type, depth: usize) -> R<serde_json::Value> {
+        use serde_json::Value as J;
+        self.pay(PAIR)?;
+        crate::http::wire_depth(depth)?;
+        // What an impl gave, as part of this.
+        let given = |j: Value| {
+            self.seen.take(&j)?;
+            crate::http::wire(&j, depth)
+        };
+        Ok(match (t, v) {
+            (Type::Param { i }, _) => match self.inner(*i, "encode") {
+                Some((s, t)) => s.encode(v, t, depth)?,
+                None => given(self.slot(*i, "encode", vec![v.clone()])?)?,
+            },
+            (Type::List { a }, Value::List(xs)) => J::Array(xs.iter().map(|x| self.encode(x, a, depth + 1)).collect::<R<_>>()?),
+            (Type::Option { a }, Value::Ctor(c)) if &*c.c == "Some" => self.encode(&c.a[0], a, depth + 1)?,
+            // Markup and bytes are written as they are, and so is anything without parts.
+            (Type::Named { h, args }, _) if h != "Html" && h != "Bytes" => {
+                let sh = match self.way(t, h, args)? {
+                    Way::Shape(sh) => sh,
+                    Way::Impl(d) => return given(self.seen.rt.call_method(&d, "encode", vec![v.clone()])?),
+                };
+                match (v, &sh.fields.record) {
+                    (Value::Rec(f), Some(rec)) => {
+                        let mut m = serde_json::Map::new();
+                        for (n, x) in f.iter() {
+                            let Some((_, t)) = rec.iter().find(|(r, _)| r == n) else { return fail("runtime", format!("no field {n}")) };
+                            m.insert(n.clone(), self.encode(x, t, depth + 1)?);
+                        }
+                        J::Object(m)
+                    }
+                    (Value::Ctor(c), _) => {
+                        let ts = sh.variant(&c.c)?;
+                        crate::http::variant_json(&c.c, c.a.iter().zip(ts).map(|(x, t)| self.encode(x, t, depth + 1)).collect::<R<_>>()?)
+                    }
+                    _ => crate::http::wire(v, depth)?,
+                }
+            }
+            _ => crate::http::wire(v, depth)?,
+        })
+    }
+
     /// A submitted form (field name to text) read into a record of type t; see typecheck formDict.
     fn read_form(&self, fields: &serde_json::Value, t: &Type) -> R<Value> {
         let err = |m: String| Value::ctor("Err", vec![Value::text(m)]);
@@ -1023,6 +1086,10 @@ pub(crate) fn run(rt: &Runtime, f: &Structural, args: &[Value]) -> R<Value> {
         _ => &serde_json::Value::Null,
     };
     match (f.trait_.as_str(), f.m.as_str()) {
+        ("Encode", "encode") => {
+            encodable(a0, WHOLE)?;
+            Ok(Value::json(s.encode(a0, t, 0)?))
+        }
         ("Decode", "decode") => Ok(match s.decode(json(), t, At::Top)? {
             Ok(v) => Value::ctor("Ok", vec![v]),
             Err(m) => Value::ctor("Err", vec![Value::text(m)]),

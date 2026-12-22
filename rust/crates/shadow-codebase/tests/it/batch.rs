@@ -189,6 +189,34 @@ fn desk(d: Desk): Text { Show.show(d) }",
     assert_eq!(todos(&r, why), []);
 }
 
+/// Code that writes a value as JSON doesn't fall back to the structure of its type either, though
+/// such code says nothing of the types it writes.
+#[tokio::test]
+async fn a_types_own_json_never_gives_way_to_its_structure() {
+    let mut cb = codebase().await;
+    saved(
+        &mut cb,
+        "type User = { name: Text, key: Text }
+impl Encode<User> { fn encode(u: User): Text { u.name } }
+type Team = { users: List<User>, name: Text }
+fn one(u: User): Text { Json.encode(u) }
+fn team(t: Team): Response { Response.json(200, t) }
+fn names(t: Team): Json { Json.from(t.name) }",
+    )
+    .await;
+    // The impl can't move to the new type: what writes a user stays with it, and shows no key.
+    let ty = "type User = { nick: Text, key: Text }";
+    let r = saved(&mut cb, ty).await;
+    assert_eq!(todos(&r, "it uses `Encode.User`, which is for another version of its type"), [("Encode.User", false), ("one", true), ("team", true)], "{r:?}");
+    for src in ["fn go(u: User): Text { Json.encode(u) }", "fn go(t: Team): Response { Response.json(200, [t]) }"] {
+        let e = refused(&mut cb, src).await;
+        assert!(e.contains("\"S0507\"") && e.contains("`go` uses `Encode.User`, which stays on its old version"), "{src}\n{e}");
+    }
+    saved(&mut cb, "fn go(t: Team): Json { Json.from([t.name]) }").await;
+    let r = saved(&mut cb, "impl Encode<User> { fn encode(u: User): Text { u.nick } }\nfn one(u: User): Text { Json.encode(u) }\nfn team(t: Team): Response { Response.json(200, t) }").await;
+    assert_eq!(todos(&r, ""), [], "{r:?}");
+}
+
 #[tokio::test]
 async fn a_table_follows_its_row_type_only_to_rows_it_can_hold() {
     let mut cb = codebase().await;

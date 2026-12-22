@@ -160,6 +160,68 @@ async fn code_that_meets_no_impl_any_more_goes_back_to_the_built_in_one() {
     }
 }
 
+/// Code that writes plain data as JSON says nothing of the types it writes. It is found by the types
+/// that it, and what it calls, are about.
+#[tokio::test]
+async fn code_that_writes_json_follows_the_types_own_encode() {
+    let types = "type Point = { x: Int, y: Int }\ntype Path = { at: Point, more: List<Point> }";
+    let own = "impl Encode<Point> { fn encode(p: Point): Text { Int.toText(p.x) ++ \",\" ++ Int.toText(p.y) } }";
+    let code = "fn written(p: Point): Text { Json.encode(p) }
+fn inPath(p: Path): Response { Response.json(200, [Some(p)]) }
+fn start(): Path { Path { at: Point { x: 1, y: 2 }, more: [] } }
+fn unnamed(): Json { Json.from(start()) }
+fn passed(ps: List<Point>): List<Json> { List.map(ps, Json.from) }
+fn generic<a: Encode>(x: a): Json { Json.from(x) }
+fn throughGeneric(p: Point): Json { generic(p) }
+fn caller(p: Point): Int { Text.length(written(p)) }
+fn numbers(p: Point): Json { Json.from([p.x, p.y]) }
+fn listed(xs: List<Int>): Text { Json.encode(xs) }
+fn handler(_req: Request): Option<Path> { Some(start()) }
+fn routes(): Router { Router.routes([Route.get(\"/\", handler)]) }";
+    let moved = ["written", "inPath", "unnamed", "passed", "throughGeneric", "caller", "routes"];
+    let stays = ["start", "generic", "numbers", "listed", "handler"];
+
+    let mut plain = codebase(&[types, code]).await;
+    let plain = ns(&mut plain, "main").await;
+    let mut want = codebase(&[types, own, code]).await;
+    let want = ns(&mut want, "main").await;
+    for n in moved {
+        assert_ne!(plain[n], want[n], "{n}");
+    }
+    for n in stays {
+        assert_eq!(plain[n], want[n], "{n}");
+    }
+
+    // It arrives after the code, and goes again.
+    let mut cb = codebase(&[types, code]).await;
+    let r = saved(&mut cb, "main", own).await;
+    assert!(r.todos.is_empty());
+    assert_eq!(ns(&mut cb, "main").await, want);
+    let r = saved(&mut cb, "main", "fn written(p: Point): Text { Json.encode(p) }").await;
+    assert!(r.noop, "checked again, the code comes to the same");
+    replays(&mut cb, "main").await;
+
+    // One branch brings the impl, the other the code.
+    for (here, there) in [(code, own), (own, code)] {
+        let mut cb = codebase(&[types]).await;
+        cb.fork("main", "x").await.unwrap();
+        saved(&mut cb, "main", here).await;
+        saved(&mut cb, "x", there).await;
+        let r = cb.merge("x", "main", "agent:a").await.unwrap();
+        assert!(r.todos.is_empty());
+        assert_eq!(ns(&mut cb, "main").await, want);
+        replays(&mut cb, "main").await;
+    }
+    // One deletes the impl where nothing used it, the other writes the code.
+    let mut cb = codebase(&[types, own]).await;
+    cb.fork("main", "x").await.unwrap();
+    delete(&mut cb, "main", "Encode.Point").await;
+    saved(&mut cb, "x", code).await;
+    cb.merge("x", "main", "agent:a").await.unwrap();
+    assert_eq!(ns(&mut cb, "main").await, plain);
+    replays(&mut cb, "main").await;
+}
+
 #[tokio::test]
 async fn an_impl_for_some_uses_of_a_type_is_not_for_code_about_all_of_them() {
     let two = "type Two<a, b> = { l: a, r: b }

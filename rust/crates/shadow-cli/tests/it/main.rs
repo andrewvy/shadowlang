@@ -10,6 +10,7 @@ mod effects;
 mod env_rm;
 mod libs_assets;
 mod rehash;
+mod saved;
 mod secrets;
 mod serve;
 mod sql;

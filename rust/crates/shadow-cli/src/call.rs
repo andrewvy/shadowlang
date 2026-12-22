@@ -46,6 +46,8 @@ async fn release(lease: Lease) {
 pub struct Served {
     pub hash: String,
     pub params: Vec<Type>,
+    ret: Type,
+    ns: shadow_codebase::NsMap,
 }
 
 /// The function `name` as the environment `env` serves it.
@@ -57,11 +59,11 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
         ws.envs.cb.lookup(&ns, name).await.map_err(|_| err("missing", format!("{env} does not serve {name}: promote the version that has it first")))?;
     let def = ws.envs.cb.get_def(&h).await?;
     let Def::Fn(td) = &*def else { return Err(err("usage", format!("{name} is not a function"))) };
-    let params = match &td.sig {
-        Type::Fn { params, .. } => params.clone(),
-        _ => vec![],
+    let (params, ret) = match &td.sig {
+        Type::Fn { params, ret, .. } => (params.clone(), (**ret).clone()),
+        t => (vec![], t.clone()),
     };
-    Ok(Served { hash: h, params })
+    Ok(Served { hash: h, params, ret, ns })
 }
 
 /// Call `name` as the environment `env` serves it, with its tables where `shadow serve` keeps them
@@ -69,13 +71,14 @@ async fn served(ws: &mut Workspace, env: &str, name: &str) -> R<Served> {
 pub async fn call_in_env(a: &Args, env: &str, name: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
     let (mut ws, lease) = data_workspace(a).await?;
     let f = served(&mut ws, env, name).await?;
-    let v = run(a, &mut ws, env, &f.hash, args, grants).await;
+    let v = run(a, &mut ws, env, &f.hash, None, args, grants).await;
     release(lease).await;
-    v
+    Ok(v?.0)
 }
 
-async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, grants: &[&str]) -> R<V> {
-    ws.envs.cb.storage_closure([h]).await?;
+/// Calls `h`, and `write` with what it answers (with what is in it, for an `Ok`).
+async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, write: Option<String>, args: Vec<V>, grants: &[&str]) -> R<(V, Option<V>)> {
+    ws.envs.cb.storage_closure(std::iter::once(h).chain(write.as_deref())).await?;
     let defs: Arc<dyn shadow_runtime::Defs> = shadow_runtime::handlers::FrozenDefs::of(&ws.envs.cb);
     let config = shadow_runtime::handlers::config_from(std::env::vars(), a.all("config")).map_err(|e| err("usage", e))?;
     let store = ws.store.clone();
@@ -95,7 +98,14 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, gra
     let h = h.to_string();
     let res = tokio::task::spawn_blocking(move || {
         let rt = shadow_runtime::Runtime::new(defs, shadow_runtime::RuntimeOptions { handler, granted: Some(granted), fuel: Some(4_000_000_000) });
-        rt.call(&h, args).map_err(|e| e.message())
+        let v = rt.call(&h, args).map_err(|e| e.message())?;
+        let written = match (&write, &v) {
+            (None, _) => None,
+            (_, V::Ctor(c)) if &*c.c == "Err" => None,
+            (Some(w), V::Ctor(c)) if &*c.c == "Ok" => Some(rt.call(w, c.a.to_vec())),
+            (Some(w), v) => Some(rt.call(w, vec![v.clone()])),
+        };
+        Ok::<_, String>((v, written.transpose().map_err(|e| e.message())?))
     })
     .await
     .map_err(|e| err("runtime", e.to_string()))?;
@@ -104,7 +114,8 @@ async fn run(a: &Args, ws: &mut Workspace, env: &str, h: &str, args: Vec<V>, gra
 
 /// `shadow call <env> <fn> [args..] --grant A,B [--data ..] [--db ..] [--config k=v ..]`.
 /// A Text argument is taken as written, a Request as `shadow run` takes one, anything else as JSON.
-/// Prints a Text answer as is and any other as JSON; a Result's Ok is printed, its Err fails the command.
+/// Prints a Text answer as is and any other as the JSON an API answers it with (or as `shadow run`
+/// shows it, if it has none); a Result's Ok is printed, its Err fails the command.
 pub async fn call_command(a: &Args) -> R<u8> {
     let usage = "shadow call <env> <function> [args..] --grant Db,Random [--data <bucket or folder>] [--db ..] [--config name=value ..]";
     let (Some(env), Some(name)) = (a.pos.get(1), a.pos.get(2)) else { return Err(err("usage", usage)) };
@@ -127,9 +138,15 @@ pub async fn call_command(a: &Args) -> R<u8> {
     let raw = &a.pos[3..];
     let args = crate::args_of(name, &f.params, raw)?;
     let g: Vec<&str> = grants.iter().map(String::as_str).collect();
-    let v = run(a, &mut ws, env, &f.hash, args, &g).await;
+    let ret = match &f.ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => &a[0],
+        t => t,
+    };
+    ws.envs.cb.load_ns(&f.ns).await?;
+    let write = ws.envs.cb.json_writer(&f.ns, ret, name).ok();
+    let v = run(a, &mut ws, env, &f.hash, write, args, &g).await;
     release(lease).await;
-    let v = v?;
+    let (v, written) = v?;
     let v = match &v {
         V::Ctor(c) if &*c.c == "Ok" => c.a.first().cloned().unwrap_or(V::Unit),
         V::Ctor(c) if &*c.c == "Err" => {
@@ -138,13 +155,15 @@ pub async fn call_command(a: &Args) -> R<u8> {
         }
         _ => v,
     };
-    let wire = shadow_runtime::http::to_wire_json(&v, 0).unwrap_or(serde_json::Value::Null);
+    // What has no JSON is shown as `shadow run` shows it.
+    let (wire, shown) = match &written {
+        Some(V::Json(j)) => ((**j).clone(), serde_json::to_string_pretty(&**j).unwrap_or_default()),
+        _ => (shadow_runtime::show_value(&v).into(), shadow_runtime::show_value(&v)),
+    };
     if a.on("json") {
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "value": wire })).unwrap_or_default());
-    } else if let Some(s) = v.as_str() {
-        println!("{s}");
     } else if !matches!(v, V::Unit) {
-        println!("{}", serde_json::to_string_pretty(&wire).unwrap_or_default());
+        println!("{}", v.as_str().unwrap_or(&shown));
     }
     Ok(0)
 }

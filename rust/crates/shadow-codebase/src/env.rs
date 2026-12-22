@@ -3,10 +3,10 @@
 use crate::{Codebase, NsMap, TableNames, err, err_with, obj};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::json;
-use shadow_core::ast::{Def, Expr, ExprKind, TermDef, Type, TypeDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
-use shadow_lang::core::{is_builtin_typedef, map_expr};
+use shadow_lang::core::{is_builtin_typedef, map_expr, plain_encode};
 use shadow_lang::print::Names;
 use shadow_lang::resolve::NameCtx;
 use shadow_lang::typecheck::{TResult, TypeEnv, dictionary, head_key};
@@ -496,6 +496,23 @@ impl Codebase {
             (_, k) => Expr { k, span: e.span },
         }))
     }
+
+    /// A function made to write a `t` as JSON the way code in `ns` does: `fn(x: t): Json { Json.from(x) }`.
+    /// Fails where a `t` has no JSON.
+    pub fn json_writer(&mut self, ns: &NsMap, t: &Type, via: &str) -> TResult<String> {
+        let d = self.dictionary(ns, &EnvBase::new(self, ns), "Encode", t, via)?;
+        let from = ExprKind::Builtin { name: "Json.from".into(), d: plain_encode(&d).is_none().then(|| vec![d]) };
+        let call = ExprKind::Call { f: Box::new(Expr::new(from)), args: vec![Expr::new(ExprKind::Local { i: 0 })], using: None, pipe: false };
+        let x = Param { n: "x".into(), t: t.clone(), inferred: false };
+        Ok(self.put_built(Def::Fn(TermDef {
+            sig: Type::Fn { params: vec![t.clone()], ret: Box::new(Type::Json), eff: vec![] },
+            body: Expr::new(ExprKind::Lam { params: vec![x], body: Box::new(Expr::new(call)) }),
+            tparams: None,
+            impl_: None,
+            labels: None,
+            spans: None,
+        })))
+    }
 }
 
 impl TypeEnv for Env<'_> {
@@ -549,6 +566,13 @@ impl TypeEnv for Env<'_> {
     }
     fn in_library(&self, h: &str) -> bool {
         self.sealed.contains_key(h) || self.ns.iter().any(|(n, x)| x == h && self.cb.is_pinned(self.ns, n))
+    }
+    fn outdated(&self, h: &str) -> Option<String> {
+        let name = self.names.type_(h)?;
+        let alias = name.split('.').next()?;
+        let d = self.cb.try_def(self.ns.get(alias)?)?;
+        // std comes with the toolchain and has its version.
+        matches!(&*d, Def::Lib(l) if l.name == "shadowlang/std" && l.version != env!("CARGO_PKG_VERSION")).then(|| alias.to_string())
     }
     fn term_name(&self, e: &Expr) -> Option<String> {
         match &e.k {

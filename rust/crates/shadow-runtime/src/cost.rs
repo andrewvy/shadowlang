@@ -281,6 +281,7 @@ pub(crate) fn of(name: &str) -> Cost {
         "Hash.of" => before(|a| digested(arg(a, 0))),
         "Hash.matches" | "Derived.of" => before(|a| digested(arg(a, 1))),
         "Json.without" | "Json.list" => before(|a| cloned(arg(a, 0))),
+        "Json.object" => before(|a| cloned(arg(a, 0)).saturating_add(cloned(arg(a, 1)))),
         // They copy the part they answer with.
         "Json.get" | "Json.at" => after(taken),
         "Json.keys" => after(|v| v.as_list().map_or(0, |l| l.len().saturating_mul(32))),

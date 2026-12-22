@@ -1,6 +1,7 @@
 //! One `Order` per type. Where code needs a type's `Eq`, `Order` or `Hash`, the checker takes the
 //! type's own impl if it has one, and makes one from the type's structure if not. All code has
-//! to come to the same one: a `std.Map` that is filled in one order can't be read in another. So
+//! to come to the same one: a `std.Map` that is filled in one order can't be read in another. The
+//! same goes for `Encode` and `Decode`, as one function reads the JSON that another wrote. So
 //! once a type gets an impl of its own (or loses it), the code that used the other one is checked
 //! again and follows, as the callers of anything that moves do. It makes no difference whether an
 //! edit, another branch or a library brings the impl, or the code.
@@ -12,8 +13,8 @@ use crate::names::Came;
 use crate::{CbResult, Codebase, NsMap};
 use indexmap::IndexSet;
 use shadow_core::ast::{ExprKind, TermDef, Type};
-use shadow_lang::core::{is_builtin_typedef, walk_derived, walk_expr, walk_type};
-use shadow_lang::typecheck::has_to_agree;
+use shadow_lang::core::{is_builtin_typedef, walk_derived, walk_expr, walk_type, writes_json, written_type};
+use shadow_lang::typecheck::{has_to_agree, values_depend_on};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -46,6 +47,18 @@ impl Holders<'_> {
         self.known.insert(h.to_string(), inside);
         inside
     }
+
+    /// May the code of `h` have a value of one of the heads, or of a type that holds one? It can be
+    /// of a type the code names, or that the signature of something it uses names.
+    fn met_by(&mut self, h: &str) -> bool {
+        let named = |cb: &Codebase, h: &str| cb.info(h).map(|i| i.deps.clone()).unwrap_or_default();
+        let mut used = named(self.cb, h);
+        if let Some((cycle, _)) = h.rsplit_once('.') {
+            // Those that refer to each other have each other's types too.
+            used.extend((0..).map(|i| format!("{cycle}.{i}")).take_while(|x| self.cb.info(x).is_some()));
+        }
+        used.iter().any(|x| if self.cb.is_type_hash(x) { self.has(x) } else { named(self.cb, x).iter().any(|y| self.cb.is_type_hash(y) && self.has(y)) })
+    }
 }
 
 impl Codebase {
@@ -58,6 +71,13 @@ impl Codebase {
     /// The impls all code has to agree on among the definitions of `ns` that are loaded.
     pub(crate) fn own_impls(&self, ns: &NsMap) -> OwnImpls {
         ns.values().filter(|h| self.kind_of(h) == Some(Kind::Impl)).filter_map(|h| Some((self.agreed(h)?, h.clone()))).collect()
+    }
+
+    /// The types with an `Encode` of their own in `ns`, which is loaded, and what each is written as:
+    /// `Text`, `Int`, `Bool` or some `Json`.
+    pub fn written_types(&self, ns: &NsMap) -> HashMap<String, Type> {
+        let own = self.own_impls(ns).into_iter();
+        own.filter_map(|(k, h)| Some((k.strip_prefix("Encode|")?.to_string(), written_type(&*self.term(&h)?)))).collect()
     }
 
     fn holders<'a>(&'a self, keys: impl Iterator<Item = &'a String>) -> Holders<'a> {
@@ -76,9 +96,14 @@ impl Codebase {
         hit
     }
 
-    /// Does this code use the built-in impl of one of `keys`, for the type or inside one that holds it?
-    fn on_built_in(&self, d: &TermDef, keys: &HashSet<&String>) -> bool {
-        let mut hit = false;
+    /// Does this code use the built-in impl of one of `keys`, for the type or inside one that
+    /// holds it? Code that writes JSON may only seem to: it doesn't say what types it writes by
+    /// their structure, and another check of it does.
+    fn on_built_in(&self, h: &str, d: &TermDef, keys: &HashSet<&String>) -> bool {
+        let mut hit = writes_plainly(d) && {
+            let mut holders = self.holders(keys.iter().copied().filter(|k| k.starts_with("Encode|")));
+            !holders.heads.is_empty() && holders.met_by(h)
+        };
         walk_derived(&d.body, &mut |trait_, ty, parts| {
             if !hit {
                 let inside = parts.impls.iter().filter_map(|i| if let ExprKind::Ref { h, .. } = &i.k { self.term(h) } else { None });
@@ -90,15 +115,16 @@ impl Codebase {
 
     /// A definition of `ns` that uses the `Eq`, `Order` or `Hash` of one of `types`, and not the one
     /// that `exports` (a library's definitions) would give it: its name, the trait and the type. What
-    /// `ns` pins is left out, and all of `ns` has to be loaded.
+    /// `ns` pins is left out, and all of `ns` has to be loaded. How each writes a type as JSON is
+    /// between it and who reads that.
     pub fn on_other_impl<'a>(&self, ns: &NsMap, types: &HashSet<&str>, exports: impl Iterator<Item = &'a String>) -> Option<(String, String, String)> {
-        let of_types = |k: &str| k.split_once('|').is_some_and(|(_, h)| types.contains(h));
+        let of_types = |k: &str| k.split_once('|').is_some_and(|(t, h)| values_depend_on(t) && types.contains(h));
         let theirs: OwnImpls = exports.filter_map(|h| Some((self.agreed(h)?, h.clone()))).filter(|(k, _)| of_types(k)).collect();
         ns.iter().filter(|(n, _)| !self.is_pinned(ns, n)).find_map(|(n, h)| {
             let d = self.term(h)?;
             let written = self.info(h).into_iter().flat_map(|i| i.deps.clone()).filter_map(|x| Some((self.agreed(&x)?, x)));
             let stray = written.filter(|(k, x)| of_types(k) && theirs.get(k) != Some(x)).map(|(k, _)| k).next();
-            let key = stray.or_else(|| theirs.keys().find(|k| self.on_built_in(&d, &HashSet::from([*k]))).cloned())?;
+            let key = stray.or_else(|| theirs.keys().find(|k| self.on_built_in(h, &d, &HashSet::from([*k]))).cloned())?;
             let (trait_, ty) = key.split_once('|')?;
             Some((n.clone(), trait_.to_string(), ty.to_string()))
         })
@@ -124,18 +150,20 @@ impl Codebase {
         self.load_shallow(unread).await?;
         let near: Vec<(&String, &String)> = {
             let (mut of_new, mut of_all) = (self.holders(new.iter().copied()), self.holders(all.iter().copied()));
+            let encodes = |keys: &HashSet<&String>| keys.iter().any(|k| k.starts_with("Encode|"));
+            let (new_encode, any_encode) = (encodes(&new), encodes(&all));
             let mut near = |n: &str, h: &str| {
-                let holders = if came(n) { &mut of_all } else { &mut of_new };
+                let (holders, written) = if came(n) { (&mut of_all, any_encode) } else { (&mut of_new, new_encode) };
                 self.info(h).is_some_and(|i| {
                     i.deps.iter().any(|x| old.contains(x) || self.is_type_hash(x) && holders.has(x) || came(n) && self.kind_of(x) == Some(Kind::Impl))
-                })
+                }) || written && holders.met_by(h)
             };
             terms.into_iter().filter(|(n, h)| near(n, h)).collect()
         };
         self.load_shallow(near.iter().map(|(_, h)| h)).await?;
         let apart = |n: &str, h: &str| {
             let stray = |x: &String| old.contains(x) || came(n) && self.agreed(x).is_some_and(|k| now.get(&k) != Some(x));
-            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.term(h).is_some_and(|d| self.on_built_in(&d, if came(n) { &all } else { &new }))
+            self.info(h).is_some_and(|i| i.deps.iter().any(stray)) || self.term(h).is_some_and(|d| self.on_built_in(h, &d, if came(n) { &all } else { &new }))
         };
         Ok(near.into_iter().filter(|(n, h)| apart(n, h)).map(|(n, _)| n.clone()).collect())
     }
@@ -154,8 +182,8 @@ impl Codebase {
         if impls.iter().any(|h| self.agreed(h).is_some()) {
             return Ok(true);
         }
-        let code: Vec<Arc<TermDef>> = came.defs.iter().filter_map(|n| self.term(ns.get(n)?)).collect();
-        if !code.iter().any(|d| needs_built_in(d)) {
+        let code: Vec<(&String, Arc<TermDef>)> = came.defs.iter().filter_map(|n| ns.get(n)).filter_map(|h| Some((h, self.term(h)?))).collect();
+        if !code.iter().any(|(_, d)| needs_built_in(d) || writes_plainly(d)) {
             return Ok(false);
         }
         if !self.load_partial(ns, &[]).await? {
@@ -163,7 +191,7 @@ impl Codebase {
         }
         let own = self.own_impls(ns);
         let keys: HashSet<&String> = own.keys().collect();
-        Ok(code.iter().any(|d| self.on_built_in(d, &keys)))
+        Ok(code.iter().any(|(h, d)| self.on_built_in(h, d, &keys)))
     }
 }
 
@@ -174,6 +202,15 @@ fn for_every_use(d: &TermDef) -> Option<String> {
     let Some(Type::Named { h, args }) = of.first() else { return None };
     let mut seen = HashSet::new();
     args.iter().flatten().all(|a| matches!(a, Type::Param { i } if seen.insert(*i))).then(|| h.clone())
+}
+
+/// Does this code write a value as JSON by the structure of its type? Naming a handler for a route
+/// may, as what the handler returns may be answered so.
+fn writes_plainly(d: &TermDef) -> bool {
+    let mut hit = false;
+    walk_expr(&d.body, &mut |e| hit |= matches!(&e.k, ExprKind::Builtin { name, d: None } if writes_json(name)));
+    walk_derived(&d.body, &mut |trait_, _, _| hit |= trait_ == "Handler");
+    hit
 }
 
 /// Does this code use the built-in impl of a type that could have its own?

@@ -526,6 +526,68 @@ pub fn walk_derived<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a str, &'a Type, &Deriv
     parts.dicts().for_each(|x| walk_derived(x, f));
 }
 
+/// The body of an `encode` that returns a `Text`, an `Int` or a `Bool` (`value`): every `encode`
+/// gives a `Json`, and `written_scalar` finds in it what it was made of.
+pub fn written_as_json(value: Expr) -> Expr {
+    let from = Expr::new(ExprKind::Builtin { name: "Json.from".into(), d: None });
+    Expr::new(ExprKind::Call { f: Box::new(from), args: vec![value], using: None, pipe: false })
+}
+
+/// The result of the `encode` with this body and its type, if that was written as another than
+/// `Json`.
+pub fn written_scalar(body: &Expr) -> Option<(&Type, &Expr)> {
+    let ExprKind::Call { f, args, using: None, pipe: false } = &body.k else { return None };
+    let (ExprKind::Builtin { name, .. }, [result]) = (&f.k, &args[..]) else { return None };
+    let ExprKind::Let { t: Some(t), value, body, .. } = &result.k else { return None };
+    (name == "Json.from" && matches!(body.k, ExprKind::Local { i: 0 })).then_some((t, value))
+}
+
+/// The type that values of a type with this impl of `Encode` are written as.
+pub fn written_type(d: &TermDef) -> Type {
+    let encode = match &d.body.k {
+        ExprKind::Lam { body, .. } => match &body.k {
+            ExprKind::Record { fields, .. } => fields.first().map(|(_, e)| &e.k),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(ExprKind::Lam { body, .. }) = encode else { return Type::Json };
+    written_scalar(body).map_or(Type::Json, |(t, _)| t.clone())
+}
+
+/// Whether the built-in function `name` writes a value as JSON, through its type's `Encode`. The
+/// dictionary is left out where that is plain (`plain_encode`).
+pub fn writes_json(name: &str) -> bool {
+    builtin(name).and_then(|b| b.bounds.as_ref()).is_some_and(|bs| bs.iter().any(|(_, t)| t == "Encode"))
+}
+
+/// The type of plain data that `d` writes: a type with `Encode` from its structure, as all types
+/// inside it have. A value of one is written the same without a dictionary.
+pub fn plain_encode(d: &Expr) -> Option<&Type> {
+    match &d.k {
+        ExprKind::Derive { trait_, ty, d } if trait_ == "Encode" && d.is_empty() => Some(ty),
+        _ => None,
+    }
+}
+
+/// What a handler that returns `ret` answers as JSON, where there is no `Respond` for it: which part
+/// of its value (`value`, all of it, or `ok`, a `Result`'s `Ok`), and the type of that, or of what an
+/// `Option` holds. None for text, a page, a `Response` and the like, which are answered as they are.
+pub fn answers_json(ret: &Type) -> Option<(&'static str, &Type)> {
+    let (role, mut t) = match ret {
+        Type::Named { h, args: Some(a) } if h == "Result" && a.len() == 2 => ("ok", &a[0]),
+        t => ("value", t),
+    };
+    while let Type::Option { a } = t {
+        t = a;
+    }
+    match t {
+        Type::Text | Type::Unit | Type::Response => None,
+        Type::Named { h, .. } if h == "Html" || h == "HttpError" => None,
+        t => Some((role, t)),
+    }
+}
+
 /// Rebuild `e` with `m` applied to each direct sub-expression (including dictionaries and `using`).
 pub fn map_children(e: Expr, m: &mut dyn FnMut(Expr) -> Expr) -> Expr {
     let span = e.span;

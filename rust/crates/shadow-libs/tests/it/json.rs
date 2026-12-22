@@ -1,4 +1,5 @@
-//! Dates, times and prices in JSON: each is read the way its library says, also inside a record.
+//! Dates, times, prices, maps and sets in JSON: each is written and read the way its library says,
+//! also inside a record.
 
 use crate::common::load;
 use shadow_runtime::value::Value;
@@ -27,4 +28,49 @@ async fn a_record_reads_dates_and_prices_as_they_are_written() {
     assert_eq!(read(&booking("\"2026-11-30\"", "\"3.25\"")), "2026-11-30 2026-11-30T09:30:00.000Z - 1,3.25");
     assert_eq!(read(&booking("\"2026-11-31\"", "\"3.25\"")), "day: expected a date such as 2026-12-20");
     assert_eq!(read(&booking("\"2026-11-30\"", "\"a lot\"")), "lines[1].price: expected a decimal number such as 9.99");
+}
+
+const SHOP: &str = r#"
+type Rates = { byCity: std.Map<Text, std.Dec>, byYear: std.Map<Int, Int>, byPair: std.Map<std.Pair<Int, Text>, Bool> }
+type Shop = {
+  opened: std.Date, seen: std.Instant, lasts: std.Duration, price: std.Dec, tags: std.Set<Text>,
+  rates: Rates, sum: std.Crypto.Digest, weekday: std.Weekday, closed: Option<std.Date>
+}
+fn day(t: Text): std.Date { Option.withDefault(std.Date.parse(t), std.Date.fromDays(0)) }
+fn dec(t: Text): std.Dec { Option.withDefault(std.Dec.parse(t), std.Dec.zero()) }
+fn shop(): Shop {
+  Shop {
+    opened: day("2026-11-30"), seen: std.Time.fromMs(1797689989007), lasts: std.Duration.minutes(5), price: dec("-0.075"),
+    tags: std.Set.fromList(["b", "a"]),
+    rates: Rates {
+      byCity: std.Map.fromList([std.Pair.of("oslo", dec("9.99")), std.Pair.of("bergen", dec("10"))]),
+      byYear: std.Map.fromList([std.Pair.of(2026, 1), std.Pair.of(0 - 5, 2)]),
+      byPair: std.Map.fromList([std.Pair.of(std.Pair.of(1, "x"), true)]),
+    },
+    sum: std.Crypto.sha256(Bytes.fromText("abc")), weekday: std.Date.weekday(day("2026-11-30")), closed: None
+  }
+}
+fn shop.json(): Text { Json.encode(shop()) }
+fn shop.again(): Bool {
+  let r: Result<Shop, HttpError> = Json.decode(Json.from(shop()));
+  match r { Ok(s) => Json.encode(s) == shop.json(), Err(_) => false }
+}
+"#;
+
+#[tokio::test]
+async fn a_record_writes_dates_prices_and_maps_as_their_library_says() {
+    let l = load(&[SHOP]).await;
+    let written = l.call("shop.json", vec![]).unwrap();
+    let written: serde_json::Value = serde_json::from_str(written.as_str().unwrap()).unwrap();
+    let want = serde_json::json!({
+        "opened": "2026-11-30", "seen": "2026-12-19T14:19:49.007Z", "lasts": 300000, "price": "-0.075", "tags": ["a", "b"],
+        "sum": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "weekday": "Monday", "closed": null,
+        "rates": {
+            "byCity": { "bergen": "10", "oslo": "9.99" }, "byYear": { "-5": 2, "2026": 1 },
+            "byPair": [{ "first": { "first": 1, "second": "x" }, "second": true }]
+        }
+    });
+    assert_eq!(written, want);
+    assert!(matches!(l.call("shop.again", vec![]).unwrap(), Value::Bool(true)));
 }
