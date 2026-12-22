@@ -136,7 +136,8 @@ async fn names_and_definitions() {
         m["code"].as_array().unwrap().iter().flat_map(|l| l.as_array().unwrap()).filter_map(|p| Some((p["t"].as_str()?, p["c"].as_str()?))).collect();
     assert_eq!(marks, vec![("fn", "k"), ("hello", "n"), ("Text", "b"), ("greeting", "n")]);
     // And what each of them is, but for its own name.
-    assert_eq!(m["about"], serde_json::json!([{ "name": "greeting", "says": "fn greeting(): Text" }]));
+    let text = "Unicode text. A character is what a person sees as one (Text.chars).";
+    assert_eq!(m["about"], serde_json::json!([{ "name": "Text", "says": text }, { "name": "greeting", "says": "fn greeting(): Text" }]));
 
     // greeting is reached through hello's route; ping has an effect and no route.
     let g = ok(&w, &t, "/v1/code/def?name=greeting").await;
