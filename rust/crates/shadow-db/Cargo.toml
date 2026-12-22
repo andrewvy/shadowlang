@@ -21,6 +21,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 shadow-codebase.workspace = true
+shadow-libs.workspace = true
 indexmap.workspace = true
 shadow-store.workspace = true
 shadow-db-sqlite.workspace = true

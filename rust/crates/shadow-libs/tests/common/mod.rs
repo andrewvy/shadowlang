@@ -99,8 +99,8 @@ pub async fn std_tests() -> usize {
 
 pub mod fake;
 
-/// The passkeys library's source, as the toolchain ships it.
-pub const PASSKEYS: &str = include_str!("../../libs/passkeys/passkeys.shd");
+/// The passkeys library's source (libs/passkeys).
+pub const PASSKEYS: &str = include_str!("../../../../../libs/passkeys/passkeys.shd");
 
 /// A codebase with std and shadowlang/passkeys pinned (published from source to a fresh folder
 /// registry with a software key), then each source edited in.
@@ -116,6 +116,13 @@ pub async fn load_with_passkeys(sources: &[&str]) -> Loaded {
     let mut lib = Codebase::new(Arc::new(MemoryStore::new()) as Arc<dyn ObjectStore>);
     lib.init().await.unwrap();
     shadow_libs::add_std(&mut lib, "main", "human:local").await.unwrap();
+    lib.update_docs("main", &mut |_, base| {
+        let mut m = base.clone();
+        m.lib = Some("shadowlang/passkeys".into());
+        Ok(m)
+    })
+    .await
+    .unwrap();
     if let Err(e) = lib
         .edit("main", &EditRequest { source: Some(PASSKEYS.into()), author: "human:publisher".into(), intent: "passkeys".into(), ..Default::default() })
         .await

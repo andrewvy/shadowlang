@@ -42,6 +42,7 @@ tokio-rustls.workspace = true
 
 [dev-dependencies]
 shadow-codebase.workspace = true
+shadow-libs.workspace = true
 indexmap.workspace = true
 tokio = { workspace = true, features = ["net", "signal"] }
 tempfile = "3"
