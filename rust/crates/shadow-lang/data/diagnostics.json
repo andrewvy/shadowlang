@@ -612,7 +612,7 @@
    "S0606",
    {
     "title": "waiting for a human",
-    "text": "The change is valid but the environment is strict, so it waits until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <request>         # a person reviews the change and approves it\n\nThe command says where a person approves it. For a person at a terminal, or with `--wait`, it waits and carries on once they did. Otherwise its last line says what to run then.",
+    "text": "The change is valid but the environment is strict, so it waits until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <id>              # a person reviews the change and approves it\n\nThe command says where a person approves it. For a person at a terminal, or with `--wait`, it waits and carries on once they did. Otherwise its last line says what to run then.",
     "next": "pass the request on to a person, and finish it once they approved"
    }
   ],
@@ -621,7 +621,7 @@
    {
     "title": "trust log refused",
     "text": "The trust log lists who may approve and which environments are strict. Every entry needs the signatures its policy asks for, a new key must sign its own enrollment, and the root is pinned by hash, so an entry signed by too few people, by unknown keys or for a different root is refused.",
-    "next": "`shadow trust show` lists the keys and the threshold; collect the missing signatures with `shadow trust sign`"
+    "next": "`shadow trust show` lists the keys and the threshold; collect the missing signatures with `shadow approve <id>`"
    }
   ],
   [

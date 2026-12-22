@@ -14,16 +14,19 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use shadow_codebase::{EditRequest, NsMap};
 use shadow_core::ast::{Def, Type};
-use shadow_core::error::ShadowError;
+use shadow_core::error::{Help, ShadowError};
 use shadow_core::short_hash;
 use shadow_deploy::Keyring;
-use shadow_deploy::comments::{self, About};
+use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
+use shadow_deploy::requests;
 use shadow_deploy::review::format_evidence;
+use shadow_deploy::waiting::Waiting;
 use shadow_lang::diagnostics::{RenderOpts, diagnostic_json, explain, explain_index, render_all, render_warnings};
 use shadow_lang::lint::LintConfig;
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
+use shadow_tools::requestview::{self, Reader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -229,13 +232,34 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_requests",
-            description: "List changes waiting for human approval on strict environments, with who has approved so far.",
-            input_schema: json!({ "type": "object", "properties": { "env": str_("environment (optional)") } }),
+            description: "What waits for someone: branches offered for merging, changes to strict environments and changes to who approves what, with who approved so far and who asked for changes. With `request`, one of them: what it changes, what people said about it (comments name the definition and line they are on), its checks and how to go on.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "env": str_("only what waits for this environment (optional)"),
+                    "request": str_("the id of one of them, to read it"),
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "with the number of a merge request: the diffs of these definitions alone" },
+                },
+            }),
         },
         Tool {
             name: "shadow_explain",
             description: "The long form of an error code (such as S0302) or a lint (such as unused_variable): what it means, a failing example, and the fix. Without a code, lists every code and lint.",
             input_schema: json!({ "type": "object", "properties": { "code": str_("error code, such as S0302, or a lint name") } }),
+        },
+        Tool {
+            name: "shadow_request_merge",
+            description: "Offer the changes of a branch for merging into another. A branch such as main can take what an agent wrote only this way: shadow_fork a branch of your own, shadow_edit there, then call this with it. You get a request to pass on, with its checks. Call this again with the branch after more edits, which offers those too: do that when a person asked for changes. Once it can merge, call this with its number to merge it.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "branch": str_("the branch whose changes to offer"),
+                    "into": str_("the branch they go into, default main"),
+                    "title": str_("what they do, in a line; one change alone has its own message as the title"),
+                    "description": str_("what a reviewer should know, such as why, and what to look at; for a request that is open already, what is different now"),
+                    "request": str_("the number of a request to merge, and nothing else"),
+                },
+            }),
         },
         Tool {
             name: "shadow_request_promotion",
@@ -448,6 +472,7 @@ pub async fn call_tool(ws: &mut Workspace, name: &str, a: &Map<String, Value>) -
         "shadow_check" => shadow_check(ws, a).await,
         "shadow_requests" => shadow_requests(ws, a).await,
         "shadow_explain" => Ok(shadow_explain(a)),
+        "shadow_request_merge" => shadow_request_merge(ws, a).await,
         "shadow_request_promotion" => shadow_request_promotion(ws, a).await,
         _ => return None,
     };
@@ -583,6 +608,12 @@ async fn shadow_edit(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let branch = opt(a, "branch").unwrap_or_else(|| "main".into());
     let r = match ws.envs.cb.edit(&branch, &req).await {
         Ok(r) => r,
+        Err(mut e) if e.code == "guard" && ws.envs.trust().await?.is_some_and(|t| t.branch_rule(&branch).is_some()) => {
+            e.help.push(Help::msg(format!(
+                "work on a branch of your own: shadow_fork from {branch}, shadow_edit with that branch, then shadow_request_merge with it"
+            )));
+            return Err(e.into());
+        }
         // Keep the source so the error can quote the lines it points at.
         Err(e) => {
             return Err(match &source {
@@ -739,22 +770,74 @@ async fn shadow_check(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> 
 }
 
 async fn shadow_requests(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
-    let mut rows = vec![];
-    for r in ws.envs.pending_requests(opt(a, "env").as_deref()).await? {
-        let by: indexmap::IndexSet<String> = ws.envs.approvals_for(&r.env, &r.id).await?.into_iter().map(|x| x.principal).collect();
-        let by: Vec<String> = by.into_iter().collect();
-        rows.push(format!(
-            "{} {} {} by {}: needs {} ({}){}",
-            r.id,
-            r.kind,
-            r.env,
-            r.initiator,
-            r.needs.min,
-            r.needs.reasons.join("; "),
-            if by.is_empty() { String::new() } else { format!("; approved by {}", by.join(", ")) }
-        ));
+    let env = opt(a, "env").filter(|e| !e.is_empty());
+    let Some(id) = opt(a, "request").filter(|id| !id.is_empty()) else {
+        let all = ws.envs.waiting(env.as_deref()).await?;
+        return Ok(if all.is_empty() { "(no open requests)".into() } else { all.iter().map(Waiting::text).collect::<Vec<_>>().join("\n\n") });
+    };
+    let store = ws.envs.cb.store.clone();
+    let about = comments::newest(store.as_ref(), &comments::named(store.as_ref(), &id, env.as_deref()).await?).await?;
+    let names = strings(a.get("names"));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Ok(requestview::show(&mut ws.envs, &about, &names, false, Reader::Agent).await?)
+}
+
+async fn shadow_request_merge(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
+    let who = agent(ws);
+    let store = ws.envs.cb.store.clone();
+    if let Some(id) = opt(a, "request") {
+        let About::Request(n) = comments::named(store.as_ref(), &id, None).await? else {
+            return Err(ToolError::Other(format!("{id} is not a merge request: shadow_request_promotion finishes a change to an environment")));
+        };
+        return match requests::land(&mut ws.envs, n, &who).await {
+            Ok((r, _)) => Ok(format!("merged #{n} into {}", r.target)),
+            Err(e) if e.code == "pending" && e.detail.contains_key("needs") => Ok(format!("Waiting for a human. {}\n{}", e.message(), pass_on(ws, n).await)),
+            Err(e) => Err(e.into()),
+        };
     }
-    Ok(if rows.is_empty() { "(nothing is waiting for approval)".into() } else { rows.join("\n") })
+    let Some(source) = opt(a, "branch").filter(|b| !b.is_empty()) else {
+        return Err(err("usage", "shadow_request_merge takes the branch whose changes to offer, or the number of a request to merge").into());
+    };
+    let target = opt(a, "into").unwrap_or_else(|| "main".into());
+    let description = opt(a, "description").unwrap_or_default();
+    let open = requests::list(store.as_ref(), Some("open")).await?.into_iter().find(|r| r.source == source && r.target == target);
+    let (did, n) = match open {
+        None => {
+            let o = requests::Opening { source, target, title: opt(a, "title").unwrap_or_default(), description };
+            ("opened", requests::open(&mut ws.envs.cb, &o, &who, None).await?.n)
+        }
+        Some(r) => {
+            let did = if requests::offers_all(&mut ws.envs.cb, &r).await? { "already offered as" } else { "revised" };
+            if did == "revised" {
+                requests::revise(&mut ws.envs.cb, r.n, &who).await?;
+            }
+            if !description.trim().is_empty() {
+                requests::comment(store.as_ref(), r.n, Comment::by(&who, None, &description)).await?;
+            }
+            (did, r.n)
+        }
+    };
+    let trust = ws.envs.trust().await?;
+    let mut v = requests::view(&mut ws.envs.cb, trust.as_deref(), n).await?;
+    v.checks = requests::checks(&mut ws.envs, &v).await?;
+    let mut t = vec![format!("{did} #{n}  {}", v.request.title)];
+    t.extend(requestview::standing(&v, Reader::Agent).iter().map(|l| l.trim_start_matches('\n').to_string()));
+    if v.approval.as_ref().is_some_and(|a| !a.covered) {
+        t.push(pass_on(ws, n).await);
+    }
+    Ok(t.join("\n"))
+}
+
+/// What an agent tells the person who has to approve merge request `n`. Never a command that approves.
+async fn pass_on(ws: &Workspace, n: u64) -> String {
+    let link = match &ws.hub {
+        Some(h) => h.merge_approval_link(n).await.ok(),
+        None => None,
+    };
+    let at = link.map(|l| format!(" at {l}")).unwrap_or_default();
+    format!(
+        "Tell the person: request #{n} needs their approval{at}. They approve it with their own security key or passkey; you cannot. Once they have, call shadow_request_merge with request {n} to merge it."
+    )
 }
 
 fn shadow_explain(a: &Map<String, Value>) -> String {
@@ -820,7 +903,7 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
 
 fn instructions(ws: &Workspace) -> String {
     format!(
-        "Shadowlang stores code as hash-linked definitions. Find code with shadow_find, read with shadow_ls/shadow_view/shadow_query and docs with shadow_doc, change code only with shadow_edit (pass the namespace hash you read as base), verify with shadow_test and shadow_check. You act as {}, an agent: strict environments need a human's approval, made on their own device. Errors come back with a code (such as S0302), the lines they point at, `help:` fixes and a `next:` step; structuredContent.error.help[].edits holds exact edits, and ones marked applicability \"machine\" are safe to apply as is. shadow_explain gives the long form of a code. The standard library is usually pinned as std: List.take, Map.insert, Text.slug, Result.collect, Validate.email and the rest work with or without the std. prefix (shadow_lib show std lists them); other libraries come in with shadow_lib add. Successful edits can come back with lint warnings (code that checks but is probably not what you meant), in the same shape; shadow_fix applies the safe fixes to a source and shadow_lint checks a source or the whole branch. HTTP handlers take one Text per route :param (plus the body for POST/PUT/PATCH) or a single Request, and return Text (200), a Response for other statuses and headers (Response.created, Response.notFound, Response.redirect, Response.json, Response.withHeader), an Option (None is a 404), or any other value, sent as JSON.",
+        "Shadowlang stores code as hash-linked definitions. Find code with shadow_find, read with shadow_ls/shadow_view/shadow_query and docs with shadow_doc, change code only with shadow_edit (pass the namespace hash you read as base), verify with shadow_test and shadow_check. You act as {}, an agent: strict environments need a human's approval, made on their own device, and so may main: then shadow_fork a branch, shadow_edit there and offer it with shadow_request_merge. shadow_requests lists what waits and what people said about it. Errors come back with a code (such as S0302), the lines they point at, `help:` fixes and a `next:` step; structuredContent.error.help[].edits holds exact edits, and ones marked applicability \"machine\" are safe to apply as is. shadow_explain gives the long form of a code. The standard library is usually pinned as std: List.take, Map.insert, Text.slug, Result.collect, Validate.email and the rest work with or without the std. prefix (shadow_lib show std lists them); other libraries come in with shadow_lib add. Successful edits can come back with lint warnings (code that checks but is probably not what you meant), in the same shape; shadow_fix applies the safe fixes to a source and shadow_lint checks a source or the whole branch. HTTP handlers take one Text per route :param (plus the body for POST/PUT/PATCH) or a single Request, and return Text (200), a Response for other statuses and headers (Response.created, Response.notFound, Response.redirect, Response.json, Response.withHeader), an Option (None is a 404), or any other value, sent as JSON.",
         agent(ws)
     )
 }

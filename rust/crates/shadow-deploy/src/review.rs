@@ -256,10 +256,8 @@ pub fn format_review(r: &Review) -> String {
         out.push(format!("Approved so far by: {}", uniq(r.approvals.iter().map(|a| a.principal.clone())).join(", ")));
     }
     out.push(String::new());
-    out.push(format!("Asked for by {} (key {}). Their own words follow; Shadowlang did not check them:", q.initiator, q.initiator_key));
-    if r.intents.is_empty() {
-        out.push("  (no patch notes)".into());
-    }
+    let words = if r.intents.is_empty() { "" } else { ". Their own words follow; Shadowlang did not check them:" };
+    out.push(format!("Asked for by {} (key {}){words}", q.initiator, q.initiator_key));
     static WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
     for i in r.intents.iter().take(12) {
         let text = WS.replace_all(i.get("intent").and_then(Value::as_str).unwrap_or(""), " ");
@@ -391,7 +389,7 @@ fn unblock_steps(e: &Evidence) -> Vec<Unblock> {
                 };
             }
             if NEEDS_HUMAN.is_match(b) {
-                return u("human", vec![format!("promote to open a request, then a person approves it with their own key: `shadow requests {env}`, then `shadow approve <request> --env {env}`")]);
+                return u("human", vec![format!("promote to open a request, then a person approves it with their passkey or security key: `shadow requests {env}` lists it, and `shadow approve <id>` approves it")]);
             }
             if NO_MIGRATION.is_match(b) {
                 return u("anyone", vec!["follow the steps in the message: name the old row type, write the up and down functions, and list them in the table".into(), format!("then `shadow check {env}`")]);

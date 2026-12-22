@@ -192,6 +192,37 @@ impl About {
     }
 }
 
+/// Whether `id` looks like the id of something that people decide about: a merge request's number,
+/// `req_..` or a trust change's.
+pub fn is_id(id: &str) -> bool {
+    number(id).is_some() || id.starts_with("req_") || is_trust_id(id)
+}
+
+fn number(id: &str) -> Option<u64> {
+    let n = id.strip_prefix('#').unwrap_or(id);
+    if n.len() <= 12 { n.parse().ok() } else { None }
+}
+
+fn is_trust_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What `id` names. `env`: the environment that a `req_..` is for, when it is known.
+pub async fn named(store: &dyn ObjectStore, id: &str, env: Option<&str>) -> Result<About> {
+    if let Some(n) = number(id) {
+        return Ok(About::Request(n));
+    }
+    if is_trust_id(id) {
+        return Ok(About::Trust(id.into()));
+    }
+    let keys = match env {
+        Some(env) => vec![format!("pending/{env}/{id}")],
+        None => store.list("pending/").await.map_err(store_err)?,
+    };
+    let env = keys.iter().find_map(|k| k.strip_prefix("pending/")?.strip_suffix(id)?.strip_suffix('/')).filter(|_| !id.is_empty());
+    env.map(|env| About::promotion(env, id)).ok_or_else(|| err("missing", format!("there is no request {id}")))
+}
+
 /// What the comment under this key is about, and its number; None when it isn't one's key.
 pub fn place(key: &str) -> Option<(About, &str)> {
     let rest = key.strip_prefix("comments/")?;
@@ -290,6 +321,11 @@ pub(crate) fn begin(text: &str, most: usize) -> String {
 /// The comment that rejects it, while that is the last word.
 pub fn last_word(comments: &[Comment]) -> Option<&Comment> {
     comments.iter().rev().find(|c| c.verdict.is_some()).filter(|c| c.verdict == Some(Verdict::Rejected))
+}
+
+/// How many of these people wrote: the rest are the store's notes.
+pub fn by_people(comments: &[Comment]) -> usize {
+    comments.iter().filter(|c| !c.verdict.is_some_and(Verdict::is_note)).count()
 }
 
 /// What says that it was carried out.

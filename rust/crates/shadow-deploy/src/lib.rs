@@ -22,6 +22,7 @@ pub mod sshsig;
 pub mod timing;
 pub mod trust;
 pub mod util;
+pub mod waiting;
 pub mod webauthn;
 
 use shadow_core::error::ShadowError;

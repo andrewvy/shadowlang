@@ -56,7 +56,7 @@ pub async fn rehash_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 let request = e.detail.get("request").cloned().unwrap_or(Value::Null);
                 lines.push(format!("  env {env}: waiting for approval: {}", e.text));
                 if let Some(id) = request.as_str() {
-                    lines.push(format!("    a human approves the move once: shadow approve {id} --env {env}; then run `shadow store rehash` again"));
+                    lines.push(format!("    a human approves the move once: shadow approve {id}; then run `shadow store rehash` again"));
                 }
                 waiting.push(json!({ "env": env, "request": request }));
             }
