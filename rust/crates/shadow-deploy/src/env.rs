@@ -393,8 +393,10 @@ fn respond_def(handler: &str, t: &TermDef, resp: &[Answer]) -> Option<Def> {
 pub struct Behind<'a> {
     /// The handler it calls.
     pub handler: &'a str,
-    /// Guards or layers are in front of it, which can answer in its place.
-    pub guarded: bool,
+    /// The guards in front of it, outermost first. Each can answer in its place.
+    pub guards: Vec<&'a str>,
+    /// Layers are in front of it, which can answer in its place too.
+    pub layered: bool,
     /// The parts of its value (`value`, `ok`, `err`) that the program's `impl Respond` answers.
     pub responds: Vec<&'a str>,
 }
@@ -404,20 +406,28 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
     let ExprKind::Lam { body, .. } = &d.as_term()?.body.k else { return None };
     let ExprKind::Call { f, args, .. } = &body.k else { return None };
     let ExprKind::Builtin { name, d } = &f.k else { return None };
-    let (handler, guarded, roles) = match (name.as_str(), args.first().map(|a| &a.k)) {
-        (shadow_runtime::router::SERVE, Some(ExprKind::List { items })) => (args.get(1)?, !items.is_empty(), args.get(3)),
-        (shadow_runtime::router::RESPOND, Some(ExprKind::Call { f, .. })) => (&**f, false, args.get(1)),
+    let (handler, steps, roles) = match (name.as_str(), args.first().map(|a| &a.k)) {
+        (shadow_runtime::router::SERVE, Some(ExprKind::List { items })) => (args.get(1)?, items.as_slice(), args.get(3)),
+        (shadow_runtime::router::RESPOND, Some(ExprKind::Call { f, .. })) => (&**f, &[][..], args.get(1)),
         _ => return None,
     };
     let ExprKind::Ref { h: handler, .. } = &handler.k else { return None };
+    let text = |e: &'a Expr| if let ExprKind::Lit { v, .. } = &e.k { v.as_str() } else { None };
+    // Each step is `["guard", f]` or `["layer", f]`.
+    let guard = |step: &'a Expr| match &step.k {
+        ExprKind::List { items } if items.first().and_then(text) == Some("guard") => {
+            items.get(1).and_then(|f| if let ExprKind::Ref { h, .. } = &f.k { Some(h.as_str()) } else { None })
+        }
+        _ => None,
+    };
+    let guards: Vec<&str> = steps.iter().filter_map(guard).collect();
     let roles = match roles.map(|r| &r.k) {
         Some(ExprKind::List { items }) => items.as_slice(),
         _ => &[],
     };
     let own = |d: &Expr| matches!(&d.k, ExprKind::Ref { h, .. } if cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")));
-    let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d));
-    let responds = responds.filter_map(|(r, _)| if let ExprKind::Lit { v, .. } = &r.k { v.as_str() } else { None }).collect();
-    Some(Behind { handler, guarded, responds })
+    let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d)).filter_map(|(r, _)| text(r)).collect();
+    Some(Behind { handler, layered: guards.len() < steps.len(), guards, responds })
 }
 
 /// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the

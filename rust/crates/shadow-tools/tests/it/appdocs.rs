@@ -72,13 +72,96 @@ async fn a_route_is_documented_from_its_handler() {
             format!("{} {}: {} {}", r.path, r.handler, r.request, answers.join(", "))
         })
         .collect();
-    assert_eq!(r, ["/mine api.mine: true 200 List<Note>, 0 any", "/notes/:id api.note: true 200 Note, 404 text", "/tea api.tea: true 0 any"]);
+    assert_eq!(r, ["/mine api.mine: true 200 List<Note>, 0 error", "/notes/:id api.note: true 200 Note, 404 text", "/tea api.tea: true 0 any"]);
+    assert_eq!(app.routes[0].guards, ["api.signedIn"]);
     assert_eq!((app.routes[1].summary.as_str(), app.routes[1].sig.as_str()), ("Reads one note.", "fn(Request) -> Option<Note>"));
 
     // A type is written as its own `Encode` says.
     let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Notes").await.unwrap();
     let note = &oa["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
     assert_eq!((note["by"]["type"].as_str(), note["by"]["title"].as_str(), note["id"]["type"].as_str()), (Some("string"), Some("Token"), Some("integer")));
+}
+
+/// What a caller sends is in the types of a handler's parameters, so the docs say it: the fields of
+/// the path and the query, the body, and what stands in front of the handler.
+#[tokio::test]
+async fn a_typed_route_says_what_it_takes() {
+    const APP: &str = r#"
+        type Size = Small | Large | Other(Text)
+        type Book = { id: Int, title: Text, size: Size }
+        type NewBook = { title: Text, size: Size }
+        type Page<a> = { items: List<a>, next: Option<Int> }
+        type BookAt = { id: Int }
+        type Find = { q: Text, page: Option<Int>, per: Int }
+        type Rating = { stars: Int, note: Option<Text> }
+        type Agent = { name: Text }
+        impl Extract<Agent> { fn extract(req: Request): Result<Agent, HttpError> { Ok(Agent { name: "curl" }) } }
+        type Staff = { name: Text }
+        fn shop.clerk(req: Request): Result<Staff, HttpError> { Ok(Staff { name: "ada" }) }
+        fn shop.owner(who: Staff, req: Request): Result<Staff, Response> { Ok(who) }
+
+        fn shop.book(at: Path<BookAt>): Option<Book> { None }
+        fn shop.find(q: Query<Find>): Page<Book> { Page { items: [], next: None } }
+        fn shop.home(req: Request): Text { "hi" }
+        fn shop.browser(a: Agent): Text { a.name }
+        fn shop.add(who: Staff, b: Body<NewBook>): Book { Book { id: 1, title: b.value.title, size: b.value.size } }
+        fn shop.rate(who: Staff, at: Path<BookAt>, f: FormBody<Rating>): Unit { () }
+        fn shop.router(): Router { Router.routes([
+          Route.get("/", shop.home), Route.get("/agent", shop.browser), Route.get("/books", shop.find), Route.get("/books/:id", shop.book),
+          Route.with(shop.clerk, Router.routes([Route.post("/books", shop.add), Route.with(shop.owner, Router.routes([Route.post("/books/:id/:how", shop.rate)]))]))
+        ]) }
+    "#;
+    let (mut envs, _dir) = promoted(APP, &[("ROUTER", "shop.router")], &[]).await;
+    let map = envs.cb.doc_map("main").await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    let r: Vec<String> = app
+        .routes
+        .iter()
+        .map(|r| {
+            let answers: Vec<String> = r.answers.iter().map(|a| if a.status == 0 { a.kind.clone() } else { a.status.to_string() }).collect();
+            format!("{} {} [{}] {}", r.method, r.path, answers.join(" "), r.takes().unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        r,
+        [
+            "GET / [200] ",
+            "GET /agent [200 error] Agent",
+            "GET /books [200 400] query page: Option<Int>, per: Int, q: Text",
+            "POST /books [200 400 error] body NewBook; guard shop.clerk",
+            "GET /books/:id [200 400 404] path id: Int",
+            "POST /books/:id/:how [204 400 error any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
+        ]
+    );
+    assert_eq!((app.routes[0].request, app.routes[3].request), (true, false));
+    let types: Vec<String> = app.types.iter().map(|t| format!("{} {}", t.name, t.shape)).collect();
+    assert_eq!(
+        types,
+        [
+            "Agent { name: Text }",
+            "Book { id: Int, size: Size, title: Text }",
+            "Page { items: List<a>, next: Option<Int> }",
+            "NewBook { size: Size, title: Text }"
+        ]
+    );
+
+    let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Shop").await.unwrap();
+    let find = &oa["paths"]["/books"]["get"]["parameters"];
+    let find: Vec<String> = find.as_array().unwrap().iter().map(|p| format!("{} {} {} {}", p["in"], p["name"], p["required"], p["schema"]["type"])).collect();
+    assert_eq!(find, [r#""query" "page" false "integer""#, r#""query" "per" true "integer""#, r#""query" "q" false "string""#]);
+    let found = &oa["paths"]["/books"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!(found["items"]["items"]["title"], "Book");
+    let add = &oa["paths"]["/books"]["post"];
+    let body = &add["requestBody"]["content"]["application/json"]["schema"];
+    assert_eq!((body["title"].as_str(), body["required"].to_string()), (Some("NewBook"), r#"["size","title"]"#.to_string()));
+    assert_eq!(body["properties"]["size"]["anyOf"][0]["enum"].to_string(), r#"["Small","Large"]"#);
+    assert_eq!(body["properties"]["size"]["anyOf"][1]["properties"]["tag"]["const"], "Other");
+    assert!(add["responses"]["400"].is_object() && add["responses"]["4XX"].is_object() && !add["responses"]["default"].is_object());
+    let rate = &oa["paths"]["/books/{id}/{how}"]["post"];
+    let at: Vec<String> = rate["parameters"].as_array().unwrap().iter().map(|p| format!("{} {}", p["name"], p["schema"]["type"])).collect();
+    assert_eq!(at, [r#""id" "integer""#, r#""how" "string""#]);
+    let form = &rate["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
+    assert_eq!((form["properties"]["note"]["type"].as_str(), form["required"].to_string()), (Some("string"), r#"["stars"]"#.to_string()));
 }
 
 #[tokio::test]

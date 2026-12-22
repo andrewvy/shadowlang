@@ -2174,6 +2174,7 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
                 if !r.summary.is_empty() {
                     lines.push(format!("    {}", r.summary));
                 }
+                lines.extend(r.takes().map(|t| format!("    {t}")));
             }
         }
         if !app.schedules.is_empty() {
