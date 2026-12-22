@@ -18,6 +18,7 @@ LIBS=(
   "css:"
   "ui:css"
   "form:ui"
+  "access:"
   "highlight:css"
   "markdown:css"
   "assets:"
@@ -78,6 +79,6 @@ app() {
   return 0
 }
 app example $HERE/example ui highlight markdown format parts db resend anthropic stripe accounts
-app booking $HERE/../examples/booking ui form format parts db tzdata resend stripe accounts
+app booking $HERE/../examples/booking ui form access format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail
