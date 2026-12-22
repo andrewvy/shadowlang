@@ -81,7 +81,7 @@
   },
   {
     "code": 0,
-    "stdout": "created prod: grants {Db, Log}, 4 routes\nnote: prod is not strict, so any principal can promote to it. For human approval, use --strict (needs a trust root and a hub).\n",
+    "stdout": "created prod: grants {Db, Log}, 4 routes\nnote: anyone who works on this project can change prod, agents too. To require a person's approval: shadow trust env prod --strict (needs a Hub)\n",
     "stderr": ""
   },
   {
@@ -91,17 +91,17 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\npromoted: prod now serves #7390cde14a (pointer swap in 49 ms incl. evidence)\n",
+    "stdout": "promote prod: (empty) -> #7390cde14a\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}  (+Db +Log)\n  effects GET /users/:id: {Db}  (+Db)\n  effects GET /users: {Db}  (+Db)\n  routes: +GET /hello/:name, +POST /users/:id, +GET /users/:id, +GET /users\npromoted: prod now serves #7390cde14a\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  seq 1  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stdout": "prod  seq 1  ns #7390cde14a  signed by human:local (key not enrolled)\n  main, up to date: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "dev\nprod\n",
+    "stdout": "dev   #e2b336b7aa  main, 1 behind    Add shadowlang/std 0.1.0\nprod  #7390cde14a  main, up to date  users API\n",
     "stderr": ""
   },
   {
@@ -131,7 +131,7 @@
   },
   {
     "code": 0,
-    "stdout": "feature                  #41b2491f89\nmain                     #3f05be3ebf\n",
+    "stdout": "main     #3f05be3ebf           Rename greet to text.greet\nfeature  #41b2491f89  1 ahead  warmer hello\n",
     "stderr": ""
   },
   {
@@ -141,22 +141,22 @@
   },
   {
     "code": 0,
-    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\npromoted: prod now serves #41b2491f89 (pointer swap in 54 ms incl. evidence)\n",
+    "stdout": "promote prod: #7390cde14a -> #41b2491f89\n  tests: 2/2 pass (0 run, 2 cached by hash)\n  effects GET /hello/:name: {}\n  effects POST /users/:id: {Db, Log}\n  effects GET /users/:id: {Db}\n  effects GET /users: {Db}\npromoted: prod now serves #41b2491f89\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  seq 2  ns #41b2491f89  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #bcbc4be065\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: #7390cde14a\n",
+    "stdout": "prod  seq 2  ns #41b2491f89  signed by human:local (key not enrolled)\n  main, up to date: Merge feature: warmer hello\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #bcbc4be065\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: #7390cde14a\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "rolled back prod to #7390cde14a in 51.7 ms\n",
+    "stdout": "rolled back prod to #7390cde14a\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "prod  seq 3  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
+    "stdout": "prod  seq 3  ns #7390cde14a  signed by human:local (key not enrolled)\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  rollback window: (none)\n",
     "stderr": ""
   },
   {
@@ -171,7 +171,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  seq 5  ns #7390cde14a  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stdout": "prod  seq 5  ns #7390cde14a  signed by human:local (key not enrolled)\n  main, 2 behind: users API\n  relaxed: no human approval needed\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
     "stderr": ""
   },
   {
@@ -306,12 +306,12 @@
   },
   {
     "code": 0,
-    "stdout": "promote dev: #e2b336b7aa -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\npromoted: dev now serves #955442a1fd (pointer swap in 59 ms incl. evidence)\n",
+    "stdout": "promote dev: #e2b336b7aa -> #955442a1fd\n  tests: 2/2 pass (0 run, 2 cached by hash)\npromoted: dev now serves #955442a1fd\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "dev  seq 2  ns #955442a1fd  signed by human:local (key not enrolled)\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events}\n  rollback window: #e2b336b7aa\n",
+    "stdout": "dev  seq 2  ns #955442a1fd  signed by human:local (key not enrolled)\n  main, up to date: welcome email\n  relaxed: no human approval needed\n  grants {Db, Http, Clock, Random, Log, Events}\n  rollback window: #e2b336b7aa\n",
     "stderr": ""
   },
   {
@@ -341,7 +341,7 @@
   },
   {
     "code": 0,
-    "stdout": "trust entry 1 (env) is in the log\n",
+    "stdout": "Require approvals for prod: trust entry 1 is in the log\n",
     "stderr": "prod already serves #7390cde14a. Signing this also approves that version as it is; every change after it needs approval.\n"
   },
   {
@@ -351,7 +351,7 @@
   },
   {
     "code": 0,
-    "stdout": "prod  seq 5  ns #7390cde14a  signed by SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk (not enrolled)\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
+    "stdout": "prod  seq 5  ns #7390cde14a  signed by SHA256:XMlZTeLgblcO0UOZmaaqYXKnZNxXp2P37NW2JXpV4Rk (not enrolled)\n  main, 3 behind: users API\n  strict: approve always, 1 person, rollback by anyone\n  grants {Db, Log, Clock}\n  GET /hello/:name -> api.hello  #ec9a14b5c6\n  POST /users/:id -> api.createUser  #6518abd86c\n  GET /users/:id -> api.getUser  #fd1e596daf\n  GET /users -> api.countUsers  #a96753ff99\n  GET /bye/:name -> api.hello  (staged: live at the next promote)\n  rollback window: (none)\n",
     "stderr": ""
   },
   {

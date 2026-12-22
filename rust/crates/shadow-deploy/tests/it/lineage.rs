@@ -1,9 +1,11 @@
 //! Where versions stand on a branch's line of changes: on which branch, how far behind, and with
 //! what of their own.
 
+use crate::live::Live;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_deploy::compare::{History, between};
-use shadow_deploy::lineage::{Line, Stand, branches, branches_stand, stands};
+use shadow_deploy::env::PromoteOptions;
+use shadow_deploy::lineage::{Line, Place, Stand, branches, branches_stand, stands};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
 use std::sync::Arc;
@@ -120,4 +122,47 @@ async fn versions_are_known_by_the_change_that_made_them() {
     assert_eq!(brought(&one, &two).await, Some(vec!["Two".to_string()]));
     assert_eq!(brought(&start, &two).await, Some(vec!["One".to_string(), "Two".to_string()]));
     assert_eq!(brought(&two, &three).await, None);
+}
+
+/// As `shadow env ls` and `shadow branches` print them: "<name>: <branch>, <how far>: <its newest change>".
+fn listed(all: Vec<(String, Place)>) -> Vec<String> {
+    let words = |x: &Place| Some(format!("{}, {}: {}", x.branch.as_ref()?, x.stands()?, x.change.as_ref()?));
+    all.iter().map(|(name, x)| format!("{name}: {}", words(x).unwrap_or(if x.ns.is_some() { "nowhere" } else { "nothing yet" }.into()))).collect()
+}
+
+#[tokio::test]
+async fn environments_and_branches_are_listed_with_their_place() {
+    let mut live = Live::new(&[]).await;
+    live.create("later", &[]).await;
+    let promote = async |live: &mut Live, env: &str, from: &str| {
+        let ns = live.envs.cb.ns_hash_of(from).await.unwrap();
+        live.envs.promote(env, &ns, "human:ada", PromoteOptions::default()).await.unwrap();
+    };
+    assert_eq!(listed(live.envs.places("main").await.unwrap()), ["later: nothing yet", "live: nothing yet"]);
+    edit(&mut live.envs.cb, "main", "fn count(): Int { 1 }", "Count\n\nWith words on why.").await;
+    promote(&mut live, "live", "main").await;
+    assert_eq!(listed(live.envs.places("main").await.unwrap()), ["later: nothing yet", "live: main, up to date: Count"]);
+
+    // A branch is tried out in one environment, while main moves on.
+    live.envs.cb.fork("main", "agent/next").await.unwrap();
+    edit(&mut live.envs.cb, "agent/next", "fn price(): Int { 5 }", "Price").await;
+    promote(&mut live, "later", "agent/next").await;
+    edit(&mut live.envs.cb, "main", "fn count(): Int { 2 }", "Count to two").await;
+    assert_eq!(listed(live.envs.places("main").await.unwrap()), ["later: agent/next, 1 ahead, 1 behind: Price", "live: main, 1 behind: Count"]);
+    assert_eq!(
+        listed(live.envs.branch_places("main").await.unwrap()),
+        ["main: main, up to date: Count to two", "agent/next: agent/next, 1 ahead, 1 behind: Price"]
+    );
+    // Beside the branch, it is the other way around.
+    assert_eq!(listed(live.envs.places("agent/next").await.unwrap()), ["later: agent/next, up to date: Price", "live: agent/next, 1 behind: Count"]);
+    assert_eq!(listed(live.envs.branch_places("agent/next").await.unwrap())[1], "main: main, 1 ahead, 1 behind: Count to two");
+
+    // What merged its request has the request's title.
+    let o = Opening { source: "agent/next".into(), target: "main".into(), title: "Set a price".into(), description: String::new() };
+    requests::open(&mut live.envs.cb, &o, "human:ada", None).await.unwrap();
+    requests::merge(&mut live.envs.cb, None, 1, "human:ada").await.unwrap();
+    promote(&mut live, "live", "main").await;
+    let first = |all: Vec<(String, Place)>, i: usize| listed(all)[i].clone();
+    assert_eq!(first(live.envs.places("main").await.unwrap(), 1), "live: main, up to date: Set a price");
+    assert_eq!(first(live.envs.branch_places("main").await.unwrap(), 0), "main: main, up to date: Set a price");
 }

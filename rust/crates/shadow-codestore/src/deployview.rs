@@ -470,26 +470,12 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
 
 /// The branches besides the one shown, the one that changed last first, with where each stands.
 async fn other_branches(cb: &Codebase, past: &mut History, line: &mut Line) -> R<Value> {
-    let mut others = past.branches(cb).await?.to_vec();
-    others.retain(|(b, _)| *b != line.branch);
-    past.read(cb, &others.iter().filter_map(|(_, ptr)| ptr.head.clone()).collect::<Vec<_>>()).await;
-    let mut heads = vec![];
-    for b in others {
-        let made = match &b.1.head {
-            Some(h) => past.patch(cb, h).await,
-            None => None,
-        };
-        heads.push((made, b));
-    }
-    heads.sort_by(|a, b| b.0.as_ref().map(|p| &p.time).cmp(&a.0.as_ref().map(|p| &p.time)));
-    heads.truncate(MAX_BRANCHES);
-    let some: Vec<lineage::Branch> = heads.iter().map(|(_, b)| b.clone()).collect();
-    let stands = lineage::branches_stand(cb, past, line, &some).await;
-    let rows = heads.iter().zip(&stands).map(|((made, (b, ptr)), s)| {
-        let mut v = stand_view(line, s);
-        v.insert("name".into(), json!(b));
-        v.insert("ns".into(), json!(ptr.ns));
-        v.insert("change".into(), json!(made.as_deref().map(said_by)));
+    let others = lineage::beside(cb, past, line, MAX_BRANCHES).await?;
+    let rows = others.iter().map(|b| {
+        let mut v = stand_view(line, &b.stand);
+        v.insert("name".into(), json!(b.name));
+        v.insert("ns".into(), json!(b.ns));
+        v.insert("change".into(), json!(b.newest.as_deref().map(said_by)));
         Value::Object(v)
     });
     Ok(rows.collect())

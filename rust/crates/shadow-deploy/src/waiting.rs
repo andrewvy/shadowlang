@@ -138,10 +138,8 @@ pub fn title(r: &PendingRequest, cur: &EnvRecord, brings: &[String]) -> String {
         ("rehash", _) => format!("Hash the code of {env} again"),
         (_, None) => format!("Promote {version} to {env}"),
         (_, Some((first, rest))) => {
-            // A change that merged a request has its title.
-            let first = first.strip_prefix("merge request #").and_then(|t| t.split_once(": ")).map_or(first.as_str(), |(_, title)| title);
             let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
-            format!("Promote {env}: {first}{more}")
+            format!("Promote {env}: {}{more}", requests::title_of(first))
         }
     }
 }

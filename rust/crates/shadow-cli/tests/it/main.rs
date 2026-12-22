@@ -28,6 +28,7 @@ mod secrets;
 mod serve;
 mod short_lists;
 mod sql;
+mod standing;
 mod std_upgrade;
 mod story;
 mod surface;

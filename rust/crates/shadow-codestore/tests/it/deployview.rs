@@ -7,14 +7,28 @@ use common::{FakePasskey, api, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
-use shadow_deploy::env::{Environments, PromoteOptions};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
 use shadow_deploy::records::{PendingRequest, adoption_of, request_id_of};
 use shadow_deploy::trust::{change_id, trust_seq_key};
 use shadow_deploy::{EnvRule, Keyring, Sign, Trust};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// A store that notes what it is asked.
+struct Asks(Arc<HttpStore>, Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl RemoteEnvs for Asks {
+    async fn env_call(&self, env: &str, op: &str, body: Value) -> shadow_deploy::Result<Value> {
+        RemoteEnvs::env_call(self.0.as_ref(), env, op, body).await
+    }
+    async fn ask(&self, path: &str) -> shadow_deploy::Result<Value> {
+        self.1.lock().unwrap().push(path.into());
+        RemoteEnvs::ask(self.0.as_ref(), path).await
+    }
+}
 
 const APP: &str = r#"fn api.hello(name: Text): Text { "Hello, " ++ name ++ "!" }
 test helloGreets { api.hello("Ada") == "Hello, Ada!" }"#;
@@ -231,6 +245,14 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!((&prod["branch"], &prod["at"], &prod["behind"]), (&json!("main"), &first["id"], &json!(4)));
     let b = &v["branches"][0];
     assert_eq!((&b["name"], &b["change"]["intent"], &b["ahead"], &b["behind"]), (&json!("agent/ciao"), &json!("Say ciao"), &json!(1), &json!(3)), "{v}");
+    // The terminal has the Hub say so in one call, and works out the same without one.
+    let asks = Arc::new(Asks(store(&svc, &reader), Mutex::new(vec![])));
+    let s: Arc<dyn ObjectStore> = asks.0.clone();
+    let opts = EnvOptions { remote: Some(asks.clone()), ..Default::default() };
+    let mut told = Environments::new(Codebase::new(s.clone()), Keyring::new(tmp(), s).unwrap(), opts);
+    assert_eq!(told.places("main").await.unwrap(), envs_.places("main").await.unwrap());
+    assert_eq!(told.branch_places("main").await.unwrap(), envs_.branch_places("main").await.unwrap());
+    assert_eq!(*asks.1.lock().unwrap(), ["/v1/deploy/line?branch=main&room=1", "/v1/deploy/line?branch=main&room=1&branches=1"]);
     // One environment's versions, those of the branch and those main had, in the order `envs` gives them.
     assert!(v.get("versions").is_none());
     let v = line("?room=1&env=dev").await;
@@ -243,6 +265,11 @@ async fn pages_read_environments_requests_reviews_and_the_trust_log() {
     assert_eq!(said(&line("?branch=agent/ciao").await), ["0 Say ciao", "0 Say goodbye too", "0 Say hello"]);
     assert_eq!(line("?branch=nobody").await["changes"], json!([]));
     assert_eq!(api(&svc.url, &reader, "GET", "/v1/deploy/line?before=main", None).await.0, 400);
+
+    // What prod serves already needs no approval, since there is nothing to promote.
+    let served = envs_.get("prod").await.unwrap().unwrap().0;
+    let same = envs_.promote("prod", served.ns.as_deref().unwrap(), "agent:claude", PromoteOptions::default()).await.unwrap();
+    assert_eq!((same.changed(), same.record.seq), (false, served.seq));
 
     // Unknown views are 404s; nothing here writes.
     let (st, _) = api(&svc.url, &reader, "GET", "/v1/deploy/nope", None).await;

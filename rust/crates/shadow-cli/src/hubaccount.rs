@@ -396,9 +396,9 @@ pub async fn hub_login(url_arg: Option<&str>, no_browser: bool, force: bool) -> 
     eprintln!("\nYour one-time code: {}\n", bold(&user_code));
     let opened = !no_browser && open_browser(&page);
     if opened {
-        eprintln!("Opened {page} in your browser.\nType the code there, then confirm with your passkey.");
+        eprintln!("Opened {page} in your browser. Type the code there.");
     } else {
-        eprintln!("Open {} in a browser,\ntype the code there, then confirm with your passkey.", bold(&page));
+        eprintln!("Open {} in a browser and type the code there.", bold(&page));
     }
     eprintln!();
     let left = || mmss(deadline.saturating_duration_since(Instant::now()).as_millis() as i64);

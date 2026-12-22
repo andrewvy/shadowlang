@@ -64,6 +64,12 @@ fn timeless(entry: &Value) -> Value {
     e
 }
 
+/// What to say once an entry is in the log: what it does, and which entry it is. `log`: from before.
+pub fn landed(log: &Trust, entry: &Value) -> String {
+    let what = log.describe_change(entry).into_iter().next().unwrap_or_default();
+    format!("{what}: trust entry {} is in the log", entry.get("seq").and_then(Value::as_i64).unwrap_or(0))
+}
+
 /// Add signatures to an entry and land it once enough humans signed; otherwise keep it in
 /// pendingtrust/<id> for the others.
 pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, signers: &[&dyn Sign]) -> Result<Landed> {
@@ -102,10 +108,9 @@ pub async fn sign_and_land(store: &dyn ObjectStore, log: &Trust, entry: Value, s
             link: None,
         });
     }
-    let seq = entry.get("seq").and_then(Value::as_i64).unwrap_or(0);
-    let op = entry.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+    let message = landed(log, &entry);
     append_trust(store, &mut copy, se).await?;
-    Ok(Landed { landed: true, id, message: format!("trust entry {seq} ({op}) is in the log"), link: None })
+    Ok(Landed { landed: true, id, message, link: None })
 }
 
 /// Ask for another rule for an environment or a branch: `{"env": "prod", "rule": {"min": 2}}` or
