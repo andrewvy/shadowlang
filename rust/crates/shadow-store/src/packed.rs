@@ -746,21 +746,22 @@ impl ObjectStore for PackedStore {
         self.get_object(key).await
     }
 
-    /// Definitions not in a pack are read from the store below in one batch (a folder spreads
-    /// them over threads); anything else, or a definition it lacks, as `get_body` finds it.
+    /// Objects not in a pack are read from the store below in one batch (a folder spreads them
+    /// over threads, a bucket overlaps them). A loose namespace or patch, and a definition the
+    /// store below lacks (packed since), as `get_body` finds it.
     async fn get_bodies(&self, keys: &[String]) -> Vec<Result<Option<String>>> {
         let packed: HashSet<String> = match self.state().await {
             Ok(st) => keys.iter().filter(|k| st.by_key.contains_key(*k)).cloned().collect(),
-            Err(_) => keys.iter().cloned().collect(),
+            Err(_) => keys.iter().filter(|k| is_packed_key(k)).cloned().collect(),
         };
-        let loose: Vec<String> = keys.iter().filter(|k| k.starts_with("defs/") && !packed.contains(*k)).cloned().collect();
+        let loose: Vec<String> = keys.iter().filter(|k| (k.starts_with("defs/") || !is_packed_key(k)) && !packed.contains(*k)).cloned().collect();
         let mut read: HashMap<String, Result<Option<String>>> = loose.iter().cloned().zip(self.inner.get_bodies(&loose).await).collect();
         let mut out = Vec::with_capacity(keys.len());
         for k in keys {
             match read.remove(k) {
-                Some(Ok(Some(b))) => out.push(Ok(Some(b))),
-                Some(Err(e)) => out.push(Err(e)),
-                _ => out.push(self.get_body(k).await),
+                Some(Ok(None)) if is_packed_key(k) => out.push(self.get_body(k).await),
+                Some(r) => out.push(r),
+                None => out.push(self.get_body(k).await),
             }
         }
         out

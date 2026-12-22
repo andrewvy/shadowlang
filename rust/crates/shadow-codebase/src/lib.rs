@@ -520,6 +520,13 @@ impl Codebase {
         self.defs.get(h).cloned().ok_or_else(|| err("missing", format!("definition {} is not in the store", short_hash(h))))
     }
 
+    /// Read these definitions together, without the ones they use ([`Codebase::preload`] reads
+    /// those too).
+    pub async fn load_defs(&mut self, hashes: Vec<String>) -> CbResult<()> {
+        let missing: IndexSet<String> = hashes.iter().filter(|h| !self.defs.contains_key(*h)).map(|h| key_of(h).to_string()).collect();
+        self.fetch(missing.into_iter().collect()).await
+    }
+
     /// Whether two functions take arguments of the same types.
     pub async fn takes_the_same(&mut self, a: &str, b: &str) -> CbResult<bool> {
         let (a, b) = (self.get_def(a).await?, self.get_def(b).await?);

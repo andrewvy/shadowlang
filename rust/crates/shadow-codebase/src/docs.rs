@@ -185,6 +185,16 @@ pub struct DocCtx {
 }
 
 impl DocMap {
+    /// Every doc object the map names: definitions', pages, guides and the README.
+    pub fn docs(&self) -> impl Iterator<Item = &String> {
+        self.names.values().map(|e| &e.doc).chain(self.pages.values()).chain(self.front())
+    }
+
+    /// The docs of a front page: the guides and the README.
+    pub fn front(&self) -> impl Iterator<Item = &String> {
+        self.guides.values().chain(&self.readme)
+    }
+
     /// Whether a guide link's target is here: a guide, or `README` when there is one.
     pub fn has_guide(&self, name: &str) -> bool {
         if name == README { self.readme.is_some() } else { self.guides.contains_key(name) }
@@ -312,6 +322,15 @@ fn pos_in(doc: &SourceDoc, at: usize) -> Pos {
     Pos::new(doc.pos.line + line, doc.pos.col + skip + col)
 }
 
+/// A content-addressed object's JSON, if it hashes to its key.
+fn checked(body: &str, h: &str, what: &str) -> CbResult<Value> {
+    let v: Value = serde_json::from_str(body).map_err(|_| err("integrity", format!("{what} {} is not JSON", short_hash(h))))?;
+    if !shadow_core::hash::hashes_to(h, &v) {
+        return Err(err("integrity", format!("{what} {} in the store does not hash to its key; refusing to load it", short_hash(h))));
+    }
+    Ok(v)
+}
+
 impl Codebase {
     // ---------- storage ----------
 
@@ -344,16 +363,39 @@ impl Codebase {
         serde_json::from_value(body).map_err(|e| err("integrity", format!("doc {} is unreadable: {e}", short_hash(h))))
     }
 
+    /// Read these docs together, so that [`Codebase::get_doc`] finds them in memory: a page of a
+    /// library shows one for each name. One that can't be read is left for `get_doc` to report.
+    pub async fn preload_docs(&mut self, hashes: Vec<String>) {
+        let missing: BTreeSet<String> = hashes.into_iter().map(|h| format!("docs/{h}")).filter(|k| !self.doc_cache.contains_key(k)).collect();
+        let keys: Vec<String> = missing.into_iter().collect();
+        for (key, body) in keys.iter().zip(self.store.get_bodies(&keys).await) {
+            if let Ok(Some(body)) = body
+                && let Ok(v) = checked(&body, &key["docs/".len()..], "doc")
+            {
+                self.doc_cache.insert(key.clone(), v);
+            }
+        }
+    }
+
+    /// The docs of these names of a branch (a pinned library's included), for
+    /// [`Codebase::preload_docs`]; names without one are left out.
+    pub async fn docs_of(&mut self, ns: &NsMap, map: &DocMap, names: Vec<String>) -> Vec<String> {
+        let mut out = vec![];
+        for n in names {
+            if let Ok(Some(e)) = self.doc_entry(ns, map, &n).await {
+                out.push(e.doc);
+            }
+        }
+        out
+    }
+
     async fn get_content(&mut self, key: &str, h: &str, what: &str) -> CbResult<Value> {
         if let Some(v) = self.doc_cache.get(key) {
             return Ok(v.clone());
         }
         let o = self.store.get(key).await.map_err(store_err)?;
         let Some(o) = o else { return Err(err("missing", format!("{what} {} is not in the store", short_hash(h)))) };
-        let v: Value = serde_json::from_str(&o.body).map_err(|_| err("integrity", format!("{what} {} is not JSON", short_hash(h))))?;
-        if !shadow_core::hash::hashes_to(h, &v) {
-            return Err(err("integrity", format!("{what} {} in the store does not hash to its key; refusing to load it", short_hash(h))));
-        }
+        let v = checked(&o.body, h, what)?;
         self.doc_cache.insert(key.to_string(), v.clone());
         Ok(v)
     }
@@ -379,13 +421,7 @@ impl Codebase {
     /// The doc for a name on a branch, if it has one. A pinned library's names
     /// (`std.List.take`) find their docs in the library release's doc map.
     pub async fn find_doc(&mut self, ns: &NsMap, map: &DocMap, name: &str) -> CbResult<Option<FoundDoc>> {
-        let e = match map.names.get(name).cloned() {
-            Some(e) => e,
-            None => match self.lib_entry(ns, name).await? {
-                Some(e) => e,
-                None => return Ok(None),
-            },
-        };
+        let Some(e) = self.doc_entry(ns, map, name).await? else { return Ok(None) };
         let obj = self.get_doc(&e.doc).await?;
         let stale = matches!((&e.for_, ns.get(name)), (Some(f), Some(h)) if f != h);
         Ok(Some(FoundDoc { name: name.into(), hash: e.doc, obj, stale }))
@@ -429,7 +465,11 @@ impl Codebase {
         self.lib_doc_map(&release).await
     }
 
-    async fn lib_entry(&mut self, ns: &NsMap, name: &str) -> CbResult<Option<DocEntry>> {
+    /// A name's entry in the branch's doc map, or in the pinned library's it comes from.
+    async fn doc_entry(&mut self, ns: &NsMap, map: &DocMap, name: &str) -> CbResult<Option<DocEntry>> {
+        if let Some(e) = map.names.get(name) {
+            return Ok(Some(e.clone()));
+        }
         let Some((alias, rest)) = name.split_once('.') else { return Ok(None) };
         let Some(h) = ns.get(alias) else { return Ok(None) };
         let h = h.clone();
@@ -437,14 +477,20 @@ impl Codebase {
             Def::Lib(l) => l.release.clone(),
             _ => return Ok(None),
         };
-        Ok(self.lib_doc_map(&release).await?.and_then(|m| m.names.get(rest).cloned()))
+        self.load_lib_docs(&release).await?;
+        Ok(self.lib_docs.get(&release).and_then(|m| m.as_ref()?.names.get(rest).cloned()))
     }
 
     /// A library release's doc map: the one it was given in this process (the toolchain's
     /// std), else the one its release record names.
     pub async fn lib_doc_map(&mut self, release: &str) -> CbResult<Option<DocMap>> {
-        if let Some(m) = self.lib_docs.get(release) {
-            return Ok(m.clone());
+        self.load_lib_docs(release).await?;
+        Ok(self.lib_docs.get(release).cloned().flatten())
+    }
+
+    async fn load_lib_docs(&mut self, release: &str) -> CbResult<()> {
+        if self.lib_docs.contains_key(release) {
+            return Ok(());
         }
         let m = match self.store.get(&format!("releases/{release}")).await.map_err(store_err)? {
             Some(o) => {
@@ -456,8 +502,8 @@ impl Codebase {
             }
             None => None,
         };
-        self.lib_docs.insert(release.to_string(), m.clone());
-        Ok(m)
+        self.lib_docs.insert(release.to_string(), m);
+        Ok(())
     }
 
     /// Are this release's docs known? One the store has no docs of can still be given them.
@@ -491,14 +537,8 @@ impl Codebase {
         let m = self.get_doc_map(map).await?;
         let mut out = vec![(format!("docmaps/{map}"), serde_json::to_value(&m).expect("doc map json"))];
         let mut defs = vec![];
-        let hashes: std::collections::BTreeSet<String> = m
-            .names
-            .values()
-            .map(|e| e.doc.clone())
-            .chain(m.pages.values().cloned())
-            .chain(m.guides.values().cloned())
-            .chain(m.readme.iter().cloned())
-            .collect();
+        let hashes: BTreeSet<String> = m.docs().cloned().collect();
+        self.preload_docs(hashes.iter().cloned().collect()).await;
         for h in hashes {
             let o = self.get_doc(&h).await?;
             for p in std::iter::once(&o.part).chain(o.members.values()) {

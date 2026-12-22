@@ -166,6 +166,13 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     let mut schedules = vec![];
     let called = TableNames::new(&envs.cb, &ns);
     let effects_as_called = |effects: &[String]| effects.iter().map(|e| called.effect(e)).collect::<Vec<_>>();
+    let table_names: Vec<(String, String)> =
+        ns.iter().filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Table(_)))).map(|(n, h)| (n.clone(), h.clone())).collect();
+    // The docs of what is listed below, read together.
+    let mut listed: Vec<String> = table_names.iter().map(|(n, _)| n.clone()).collect();
+    listed.extend(rec.entries.iter().map(|(route, h)| served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(h), h)));
+    let docs = envs.cb.docs_of(&ns, map, listed).await;
+    envs.cb.preload_docs(docs).await;
     for (route, hash) in &rec.entries {
         if route == router::ROUTER {
             continue;
@@ -224,8 +231,6 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
     }
     routes.sort_by(|a, b| (&a.path, &a.method).cmp(&(&b.path, &b.method)));
     let mut tables = vec![];
-    let table_names: Vec<(String, String)> =
-        ns.iter().filter(|(_, h)| envs.cb.try_def(h).is_some_and(|d| matches!(*d, Def::Table(_)))).map(|(n, h)| (n.clone(), h.clone())).collect();
     for (name, hash) in table_names {
         let d = envs.cb.get_def(&hash).await?;
         let Def::Table(t) = &*d else { continue };
