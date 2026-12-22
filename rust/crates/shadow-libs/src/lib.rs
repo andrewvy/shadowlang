@@ -20,8 +20,12 @@ use std::sync::{Arc, OnceLock};
 
 pub mod blessed;
 pub mod manage;
+pub mod propose;
+pub mod publishers;
 pub mod shared;
 pub use manage::*;
+pub use propose::*;
+pub use publishers::*;
 pub use shared::*;
 
 pub const NS_RELEASE: &str = "shadowlang-release";
@@ -130,45 +134,6 @@ impl Release {
     }
 }
 
-/// Is the release signed by the key it names (or built by the toolchain, unsigned)? Ok(human) if so.
-pub fn check_release_signature(signed: &Value) -> std::result::Result<bool, String> {
-    let r = &signed["release"];
-    if r["v"] != json!(1) || !r["name"].is_string() || !r["version"].is_string() {
-        return Err("not a release record".into());
-    }
-    let sig = signed.get("sig").filter(|s| !s.is_null());
-    if r["publisher"].get("toolchain").is_some() {
-        return if sig.is_some() { Err("a toolchain release carries no signature".into()) } else { Ok(false) };
-    }
-    let Some(sig) = sig else { return Err("the release is not signed".into()) };
-    let sig = parse_signature(sig).map_err(|e| format!("the release signature does not parse: {e}"))?;
-    if matches!(sig, Signature::Webauthn { .. }) {
-        return Err("a release is signed by a publisher's key, not a passkey".into());
-    }
-    let pubk = parse_public(r["publisher"]["publicKey"].as_str().unwrap_or_default()).map_err(|e| format!("the publisher key does not parse: {e}"))?;
-    let key_id = r["publisher"]["keyId"].as_str().unwrap_or_default();
-    if pubk.key_id != key_id || sig.key_id() != pubk.key_id {
-        return Err("the release names a different key than the one that signed it".into());
-    }
-    let c = sigs::verify(&pubk, &sig, &signed_bytes(r), NS_RELEASE).map_err(|e| format!("the signature does not verify: {e}"))?;
-    if let Some(h) = r.get("handoff") {
-        check_handoff(r["name"].as_str().unwrap_or_default(), key_id, h)?;
-    }
-    Ok(pubk.hardware && c.present)
-}
-
-pub fn check_handoff(name: &str, to: &str, handoff: &Value) -> std::result::Result<(), String> {
-    let from = &handoff["from"];
-    let pubk = parse_public(from["publicKey"].as_str().unwrap_or_default()).map_err(|e| format!("the handoff key does not parse: {e}"))?;
-    let sig = parse_signature(&handoff["sig"]).map_err(|e| format!("the handoff signature does not parse: {e}"))?;
-    if from["keyId"].as_str() != Some(pubk.key_id.as_str()) || sig.key_id() != pubk.key_id || matches!(sig, Signature::Webauthn { .. }) {
-        return Err("the handoff names a different key than the one that signed it".into());
-    }
-    sigs::verify(&pubk, &sig, &signed_bytes(&json!({ "name": name, "to": to })), NS_HANDOFF)
-        .map(|_| ())
-        .map_err(|e| format!("the handoff signature does not verify: {e}"))
-}
-
 fn key_of(h: &str) -> &str {
     match h.rfind('.') {
         Some(i) => &h[..i],
@@ -268,13 +233,19 @@ impl Chain {
 /// The store keys a release needs: its record, namespace, definitions, and the same for its
 /// dependencies. `cb` reads the store the release is in; it is shared down the dependencies, so a
 /// definition that a library and its dependency both reach is read and checked once.
-fn release_objects<'a>(cb: &'a mut Codebase, h: String, out: &'a mut BTreeSet<String>) -> futures_lite::BoxFut<'a, Result<()>> {
+pub(crate) fn release_objects<'a>(cb: &'a mut Codebase, h: String, out: &'a mut BTreeSet<String>) -> futures_lite::BoxFut<'a, Result<()>> {
     Box::pin(async move {
         if !out.insert(format!("releases/{h}")) {
             return Ok(());
         }
         let signed = load_release(cb.store.as_ref(), &h).await?;
-        let r = Release(signed["release"].clone());
+        record_objects(cb, Release(signed["release"].clone()), out).await
+    })
+}
+
+/// What a release needs beside its own record (see release_objects).
+pub(crate) fn record_objects<'a>(cb: &'a mut Codebase, r: Release, out: &'a mut BTreeSet<String>) -> futures_lite::BoxFut<'a, Result<()>> {
+    Box::pin(async move {
         out.insert(format!("ns/{}", r.ns()));
         let ns = cb.get_ns(r.ns()).await?;
         let roots: Vec<String> = ns.values().cloned().collect();
@@ -305,7 +276,6 @@ fn release_objects<'a>(cb: &'a mut Codebase, h: String, out: &'a mut BTreeSet<St
 
 mod futures_lite {
     pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
-    pub type LocalFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
 }
 
 /// Bring a release (and everything it needs) from a registry into a codebase's store.
@@ -324,7 +294,10 @@ pub async fn fetch_release_with(cb: &mut Codebase, into: &dyn ObjectStore, h: &s
 async fn objects_of_release(cb: &mut Codebase, h: &str) -> Result<Vec<(String, String)>> {
     let mut keys = BTreeSet::new();
     release_objects(cb, h.to_string(), &mut keys).await?;
-    let from = cb.store.clone();
+    bodies_of(cb.store.clone(), keys).await
+}
+
+pub(crate) async fn bodies_of(from: Arc<dyn ObjectStore>, keys: BTreeSet<String>) -> Result<Vec<(String, String)>> {
     let mut items = Vec::new();
     for k in keys {
         let Some(o) = from.get(&k).await.map_err(store_err)? else {
@@ -335,7 +308,7 @@ async fn objects_of_release(cb: &mut Codebase, h: &str) -> Result<Vec<(String, S
     Ok(items)
 }
 
-async fn put_objects(into: &dyn ObjectStore, items: &[(String, String)]) -> Result<()> {
+pub(crate) async fn put_objects(into: &dyn ObjectStore, items: &[(String, String)]) -> Result<()> {
     // A store across a network takes create-only writes in batches.
     if !items.is_empty() {
         into.put_many(items).await.map_err(store_err)?;
@@ -874,16 +847,36 @@ pub async fn verified_before(cb: &mut Codebase, h: &str) -> Result<Verified> {
     read_release(cb, h, &mut HashMap::new(), false).await
 }
 
-fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>, recheck: bool) -> futures_lite::LocalFut<'a, Result<Verified>> {
+fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>, recheck: bool) -> futures_lite::BoxFut<'a, Result<Verified>> {
     Box::pin(async move {
         if let Some(v) = memo.get(h) {
             return Ok(v.clone());
         }
         let signed = load_release(cb.store.as_ref(), h).await?;
         let r = Release(signed["release"].clone());
+        let human = check_release_signature(&signed).map_err(|e| {
+            lib_error("S0902", format!("{} {}: {e}", r.name(), r.version()), &["do not install it; ask the publisher where it came from"], &[])
+        })?;
+        read_record(cb, h, r, human, memo, recheck).await
+    })
+}
+
+/// Verify a release that nobody has signed yet, as verify_release would once someone has.
+pub async fn verify_unsigned(cb: &mut Codebase, release: &Value) -> Result<Verified> {
+    let r = Release(release.clone());
+    read_record(cb, &r.hash(), r, false, &mut HashMap::new(), true).await
+}
+
+fn read_record<'a>(
+    cb: &'a mut Codebase,
+    h: &'a str,
+    r: Release,
+    human: bool,
+    memo: &'a mut HashMap<String, Verified>,
+    recheck: bool,
+) -> futures_lite::BoxFut<'a, Result<Verified>> {
+    Box::pin(async move {
         let who = format!("{} {}", r.name(), r.version());
-        let human = check_release_signature(&signed)
-            .map_err(|e| lib_error("S0902", format!("{who}: {e}"), &["do not install it; ask the publisher where it came from"], &[]))?;
         if r.is_toolchain() && !is_toolchain_std(h).await? {
             let std = std_release().await?;
             return Err(lib_error(

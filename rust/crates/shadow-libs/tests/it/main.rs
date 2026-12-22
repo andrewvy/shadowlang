@@ -19,6 +19,7 @@ mod limits;
 mod manage;
 mod passkeys;
 mod passkeys_differential;
+mod publishers;
 mod std_cache;
 mod std_crypto;
 mod unicode_text;

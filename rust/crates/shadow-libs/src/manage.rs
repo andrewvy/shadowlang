@@ -57,7 +57,7 @@ pub struct Registry {
     pub r#where: String,
 }
 
-async fn get_json(store: &dyn ObjectStore, key: &str) -> Result<Option<Value>> {
+pub(crate) async fn get_json(store: &dyn ObjectStore, key: &str) -> Result<Option<Value>> {
     Ok(store.get(key).await.map_err(store_err)?.and_then(|o| serde_json::from_str(&o.body).ok()))
 }
 
@@ -352,18 +352,17 @@ pub struct PublishOptions<'a> {
 /// sign the record, verify it as an installer would, then copy everything into the registry.
 /// The version record is written last and create-only, so a version can never be replaced.
 pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result<PublishResult> {
-    check_lib_name(o.name)?;
-    check_version(o.version)?;
     let reg = o.registry;
-    if reg.store.get(&format!("pkgs/{}/versions/{}", o.name, o.version)).await.map_err(store_err)?.is_some() {
+    check_free(reg, o.name, o.version).await?;
+    let owner = reg.owner(o.name).await?;
+    if let Some(now @ PublisherNow::Passkeys(..)) = reg.publisher_now(o.name).await? {
         return Err(lib_error(
-            "S0905",
-            format!("{} {} is already published, and versions never change", o.name, o.version),
-            &["publish a higher version number"],
+            "S0902",
+            format!("{} is published with passkeys ({}), not with a key on a computer", o.name, now.key_id()),
+            &[&format!("propose the release, and a person approves it with their passkey: `shadow lib propose {} {}`", o.name, o.version)],
             &[],
         ));
     }
-    let owner = reg.owner(o.name).await?;
     if let Some(ow) = &owner
         && ow != o.signer.key_id()
         && o.handoff.map(|h| h.key_id()) != Some(ow.as_str())
@@ -375,6 +374,70 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
             &[],
         ));
     }
+    let d = draft_release(cb, &DraftOptions { branch: o.branch, name: o.name, version: o.version, registry: reg, time: o.time.clone(), notes: o.notes.clone() }).await?;
+    let mut release = d.release;
+    release["publisher"] = json!({ "keyId": o.signer.key_id(), "publicKey": o.signer.public_key() });
+    if let Some(h) = o.handoff
+        && h.key_id() != o.signer.key_id()
+    {
+        release["handoff"] = make_handoff(o.name, o.signer.key_id(), h)?;
+    }
+    let sig = o.signer.sign(&signed_bytes(&release), NS_RELEASE).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
+    let hash = hash_of(&release);
+    cb.store.put_if_absent(&format!("releases/{hash}"), &json!({ "release": release, "sig": sig.to_value() }).to_string()).await.map_err(store_err)?;
+    let verified = verify_release(cb, &hash, &mut HashMap::new()).await.map_err(|e| explain_own_code(e, o.name, o.version))?;
+    let diff = check_step(cb, d.before.as_ref(), &verified).await?;
+    fetch_release_with(cb, reg.store.as_ref(), &hash).await?;
+    // A handoff moves the name: the registry's owner record stays as the first key, and the chain of handoffs says who publishes now.
+    reg.store.put_if_absent(&format!("pkgs/{}/owner", o.name), &json!(o.signer.key_id()).to_string()).await.map_err(store_err)?;
+    if !reg.store.put_if_absent(&format!("pkgs/{}/versions/{}", o.name, o.version), &json!(hash).to_string()).await.map_err(store_err)? {
+        return Err(lib_error("S0905", format!("{} {} was published by someone else at the same moment", o.name, o.version), &[], &[]));
+    }
+    if !d.named {
+        name_docs(cb, o.branch, o.name).await?;
+    }
+    Ok(PublishResult { hash, release: Release(release), verified, diff, previous: d.previous, undocumented: d.undocumented, readme: d.readme })
+}
+
+/// Refuse a name or version that can't be published, before anything is made.
+pub(crate) async fn check_free(reg: &Registry, name: &str, version: &str) -> Result<()> {
+    check_lib_name(name)?;
+    check_version(version)?;
+    if reg.store.get(&format!("pkgs/{}/versions/{}", name, version)).await.map_err(store_err)?.is_some() {
+        return Err(lib_error(
+            "S0905",
+            format!("{} {} is already published, and versions never change", name, version),
+            &["publish a higher version number"],
+            &[],
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct DraftOptions<'a> {
+    pub branch: &'a str,
+    pub name: &'a str,
+    pub version: &'a str,
+    pub registry: &'a Registry,
+    pub time: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// A release of a branch as its publisher will sign it, without the publisher.
+pub(crate) struct Draft {
+    pub release: Value,
+    /// (version, release hash) of the release it follows.
+    pub previous: Option<(String, String)>,
+    pub before: Option<Verified>,
+    pub undocumented: Vec<String>,
+    pub readme: bool,
+    /// Whether the branch's docs say which library this is.
+    pub named: bool,
+}
+
+/// Make the record of a release, with everything it points at in the codebase's own store.
+pub(crate) async fn draft_release(cb: &mut Codebase, o: &DraftOptions<'_>) -> Result<Draft> {
+    let reg = o.registry;
     let ns = cb.get_ns(&cb.ns_hash_of(o.branch).await?).await?;
     let ns_hash = cb.put_ns(&ns.for_release());
     cb.flush().await?;
@@ -438,7 +501,6 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
     let prev_versions = reg.versions(o.name).await?;
     let mut previous = None;
     let mut before = None;
-    let mut memo = HashMap::new();
     if let Some(latest) = prev_versions.last() {
         if compare_versions(o.version, latest)? != std::cmp::Ordering::Greater {
             return Err(lib_error(
@@ -516,7 +578,6 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
         "exports": Value::Object(exports),
         "deps": Value::Object(deps),
         "previous": previous.as_ref().map(|p| p.1.clone()),
-        "publisher": { "keyId": o.signer.key_id(), "publicKey": o.signer.public_key() },
         "time": o.time.clone().unwrap_or_else(shadow_deploy::util::iso_now),
     });
     if let Some(d) = &docs {
@@ -528,58 +589,49 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
     if let Some(n) = &notes {
         release["notes"] = json!(n);
     }
-    if let Some(h) = o.handoff
-        && h.key_id() != o.signer.key_id()
-    {
-        let sig =
-            h.sign(&signed_bytes(&json!({ "name": o.name, "to": o.signer.key_id() })), NS_HANDOFF).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
-        release["handoff"] = json!({ "from": { "keyId": h.key_id(), "publicKey": h.public_key() }, "sig": sig.to_value() });
+    Ok(Draft { release, previous, before, undocumented, readme: map.readme.is_some(), named: map.lib.is_some() })
+}
+
+/// What to do about code of the library's own that a release can't hold.
+pub(crate) fn explain_own_code(mut e: Error, name: &str, version: &str) -> Error {
+    // Its own code, which is in the branch as an earlier Shadowlang saved it.
+    if e.detail.contains_key("definition") && e.message().starts_with(&format!("{name} {version}: ")) {
+        let (note, help) = match e.detail.get("how").and_then(Value::as_str) {
+            Some("left") => {
+                ("it was left as it was when something that it uses changed", "change it with `shadow edit` to fit what it uses now, then publish")
+            }
+            Some("moved") => (
+                "its text means something else than when it was saved, as when an `impl` was written since for a type that it uses",
+                "save it again as it is with `shadow edit`, then publish",
+            ),
+            _ => ("an earlier version of Shadowlang saved this, and allowed it", "change it with `shadow edit` to what this version accepts, then publish"),
+        };
+        e.notes = vec![note.into()];
+        e.help = vec![shadow_core::error::Help::msg(help)];
     }
-    let sig = o.signer.sign(&signed_bytes(&release), NS_RELEASE).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
-    let hash = hash_of(&release);
-    cb.store.put_if_absent(&format!("releases/{hash}"), &json!({ "release": release, "sig": sig.to_value() }).to_string()).await.map_err(store_err)?;
-    let verified = verify_release(cb, &hash, &mut memo).await.map_err(|mut e| {
-        // Its own code, which is in the branch as an earlier Shadowlang saved it.
-        if e.detail.contains_key("definition") && e.message().starts_with(&format!("{} {}: ", o.name, o.version)) {
-            let (note, help) = match e.detail.get("how").and_then(Value::as_str) {
-                Some("left") => {
-                    ("it was left as it was when something that it uses changed", "change it with `shadow edit` to fit what it uses now, then publish")
-                }
-                Some("moved") => (
-                    "its text means something else than when it was saved, as when an `impl` was written since for a type that it uses",
-                    "save it again as it is with `shadow edit`, then publish",
-                ),
-                _ => ("an earlier version of Shadowlang saved this, and allowed it", "change it with `shadow edit` to what this version accepts, then publish"),
-            };
-            e.notes = vec![note.into()];
-            e.help = vec![shadow_core::error::Help::msg(help)];
-        }
-        e
-    })?;
-    let diff = diff_api(cb, before.as_ref(), &verified).await?;
-    if let Some(b) = &before {
-        check_rows_move(cb, b, &verified)?;
+    e
+}
+
+/// Refuse a release whose version number or tables don't fit the one it follows, and say what changed.
+pub(crate) async fn check_step(cb: &mut Codebase, before: Option<&Verified>, after: &Verified) -> Result<ApiDiff> {
+    let diff = diff_api(cb, before, after).await?;
+    if let Some(b) = before {
+        check_rows_move(cb, b, after)?;
+        check_bump(b.release.version(), after.release.version(), &diff, after.release.name())?;
     }
-    if let Some((pv, _)) = &previous {
-        check_bump(pv, o.version, &diff, o.name)?;
-    }
-    fetch_release_with(cb, reg.store.as_ref(), &hash).await?;
-    // A handoff moves the name: the registry's owner record stays as the first key, and the chain of handoffs says who publishes now.
-    reg.store.put_if_absent(&format!("pkgs/{}/owner", o.name), &json!(o.signer.key_id()).to_string()).await.map_err(store_err)?;
-    if !reg.store.put_if_absent(&format!("pkgs/{}/versions/{}", o.name, o.version), &json!(hash).to_string()).await.map_err(store_err)? {
-        return Err(lib_error("S0905", format!("{} {} was published by someone else at the same moment", o.name, o.version), &[], &[]));
-    }
-    // From now on its docs may write its names as its users do (`ui.page`).
-    if map.lib.is_none() {
-        let name = o.name.to_string();
-        cb.update_docs(o.branch, &mut |_, base| {
-            let mut m = base.clone();
-            m.lib = Some(name.clone());
-            Ok(m)
-        })
-        .await?;
-    }
-    Ok(PublishResult { hash, release: Release(release), verified, diff, previous, undocumented, readme: map.readme.is_some() })
+    Ok(diff)
+}
+
+/// From now on the docs of a branch that was published may write its names as its users do (`ui.page`).
+pub(crate) async fn name_docs(cb: &mut Codebase, branch: &str, name: &str) -> Result<()> {
+    let name = name.to_string();
+    cb.update_docs(branch, &mut |_, base| {
+        let mut m = base.clone();
+        m.lib = Some(name.clone());
+        Ok(m)
+    })
+    .await?;
+    Ok(())
 }
 
 // ---------- adding, upgrading, removing ----------
@@ -625,7 +677,7 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
         let publisher = r.publisher();
         if let Some(ow) = owner
             && ow != publisher
-            && !handed_over(Some(reg.store.as_ref()), &r, &ow).await
+            && !handed_over(reg.store.as_ref(), &signed, &ow).await
         {
             return Err(lib_error(
                 "S0902",
@@ -670,38 +722,6 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
     );
     let edit = cb.edit(o.branch, &EditRequest { libs, author: o.author.into(), intent, ..Default::default() }).await?;
     Ok(AddResult { alias, verified: v, edit, also })
-}
-
-/// Does this release's key descend from `owner`? Each step back must be a
-/// release by the same key, or a handoff signed by the key before it, so a
-/// release cannot borrow the owner's history by naming one of its releases as `previous`.
-pub async fn handed_over(store: Option<&dyn ObjectStore>, r: &Release, owner: &str) -> bool {
-    let mut key = r.publisher();
-    let mut cur = r.clone();
-    for _ in 0..10000 {
-        if key == owner {
-            return true;
-        }
-        if cur.publisher() != key {
-            return false;
-        }
-        if let Some(h) = cur.0.get("handoff").filter(|h| !h.is_null()) {
-            if check_handoff(cur.name(), &key, h).is_err() {
-                return false;
-            }
-            key = h["from"]["keyId"].as_str().unwrap_or_default().to_string();
-            if key == owner {
-                return true;
-            }
-        }
-        let (Some(prev), Some(store)) = (cur.0["previous"].as_str(), store) else { return false };
-        let Ok(p) = load_release(store, prev).await else { return false };
-        if check_release_signature(&p).is_err() || p["release"]["name"].as_str() != Some(r.name()) {
-            return false;
-        }
-        cur = Release(p["release"].clone());
-    }
-    false
 }
 
 pub struct UpgradePlan {
@@ -761,9 +781,10 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
     if hash != pin.release && pin.name != STD_NAME {
         // The new release must descend from the pinned one, and every step must be signed by the
         // publisher before it or carry that publisher's handoff.
-        let mut cur = to.release.clone();
+        let mut cur_signed = load_release(cb.store.as_ref(), &hash).await?;
         let mut steps = 0;
         loop {
+            let cur = Release(cur_signed["release"].clone());
             let Some(prev_h) = cur.0["previous"].as_str().map(str::to_string) else {
                 return Err(lib_error(
                     "S0907",
@@ -789,8 +810,8 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
             if let Err(e) = check_release_signature(&prev) {
                 return Err(lib_error("S0902", format!("{} {}, on the way back to your pin, is refused: {e}", pr.name(), pr.version()), &[], &[]));
             }
-            let pp = pr.publisher();
-            if cur.publisher() != pp && cur.0["handoff"]["from"]["keyId"].as_str() != Some(pp.as_str()) {
+            if !follows(&cur_signed, &prev) {
+                let pp = pr.publisher();
                 return Err(lib_error(
                     "S0902",
                     format!(
@@ -807,7 +828,7 @@ pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<U
             if prev_h == pin.release {
                 break;
             }
-            cur = pr;
+            cur_signed = prev;
             steps += 1;
             if steps > 1000 {
                 return Err(lib_error("S0907", format!("{}: the release chain is too long", pin.name), &[], &[]));
