@@ -1,7 +1,7 @@
 //! Edits: hash, check and store a patch's definitions, propagate them to
 //! dependents, and move a branch with compare-and-swap.
 
-use crate::batch::{Around, Batch};
+use crate::batch::{Around, Batch, Reverted};
 use crate::env::{Ctx, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_type};
 use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in};
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Written, err, err_with, lib_alias_of, obj, store_err};
@@ -13,7 +13,7 @@ use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::core::{def_hash, direct_deps, map_expr, map_term_types, map_type, walk_expr, walk_term_types, walk_type};
-use shadow_lang::kept::{Kept, unkept};
+use shadow_lang::kept::{Kept, SECRET, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, impl_for, resolve_table_decl, resolve_term_decl, resolve_type_decl};
@@ -954,6 +954,8 @@ impl Codebase {
 
             // 2b. Tables: declared in this patch, or stored tables whose key or row type moved.
             let mut batch_tables: IndexMap<String, Option<TableDef>> = IndexMap::new();
+            // Tables that stay on their old type: rows of the new one could not be stored.
+            let mut stuck_tables: Vec<Reverted> = vec![];
             for d in &table_decls {
                 batch_tables.insert(d.name().to_string(), None);
             }
@@ -973,7 +975,10 @@ impl Codebase {
                 let mut nt = t.clone();
                 nt.key = sub_type(&t.key, &m);
                 nt.row = sub_type(&t.row, &m);
-                batch_tables.insert(n.clone(), Some(nt));
+                match self.unkept_row(&nt.row).await? {
+                    Some(why) => stuck_tables.push(Reverted::table(n, h, why)),
+                    None => _ = batch_tables.insert(n.clone(), Some(nt)),
+                }
             }
 
             // 3. Dependents: unedited terms written with a name that moves, or that holds another
@@ -1001,7 +1006,8 @@ impl Codebase {
             // Early cutoff: in a plain edit of terms, the edited terms are checked and hashed
             // first, and only those whose hash moved send their callers through again.
             let mut early: Option<Early> = None;
-            let quiet = !types_moved && batch_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
+            let quiet =
+                !types_moved && batch_tables.is_empty() && stuck_tables.is_empty() && other_impls.is_empty() && edited.iter().any(|n| ns.contains_key(n));
             if quiet && dependents(&ns, &refs, &candidates, std::iter::empty(), &other_impls).is_empty() {
                 early = self.early_cutoff(&term_decls, &edited, &ns, &batch_types, &imports, &lookups, &env_base, req).await?;
             }
@@ -1039,6 +1045,7 @@ impl Codebase {
                 batch = e.batch;
                 written.extend(e.types);
             }
+            batch.reverted.extend(stuck_tables);
             let pending = &mut batch.pending;
             let mut resolved_tables: IndexMap<String, ResolvedTable> = IndexMap::new();
             {
@@ -1185,7 +1192,8 @@ impl Codebase {
                 ));
             }
             let Batch { pending, reverted, .. } = batch;
-            for r in s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n)) {
+            let tables = reverted.iter().filter(|r| !s.contains(&r.name));
+            for r in tables.chain(s.iter().filter_map(|n| reverted.iter().find(|r| r.name == *n))) {
                 todos.push(Todo { name: r.name.clone(), hash: r.hash.clone(), error: r.error.clone() });
             }
 
@@ -1601,26 +1609,30 @@ impl Codebase {
         Ok(result)
     }
 
-    /// A table definition from a resolved declaration. Each migration must be a pure, non-generic
-    /// function of one argument, and every old shape must lead to the row type.
-    async fn table_from(&mut self, t: &ResolvedTable, hash_of_name: &(dyn Fn(&str) -> CbResult<Option<String>> + Send + Sync)) -> CbResult<TableDef> {
-        // Rows are data: nothing that a table can't hold may hide anywhere inside the row type.
-        let mut named: Vec<String> = vec![];
-        walk_type(&t.row, &mut |x| {
-            if let Type::Named { h, .. } = x {
-                named.push(h.clone());
-            }
-        });
+    /// Why no table can have rows of type `row`, if that is so. Rows are data: nothing that a
+    /// table can't hold may hide anywhere inside them.
+    async fn unkept_row(&mut self, row: &Type) -> CbResult<Option<String>> {
+        let mut named = IndexSet::new();
+        named_in(row, &mut named);
         self.preload(named).await?;
-        let empty = NsMap::new();
-        let show = |cb: &Codebase, x: &Type| print_type(x, &NsNames::new(cb, &empty, &[]), None, &[]);
         let type_def = |h: &str| match &*self.def(h) {
             Def::Type(td) => Some(td.clone()),
             _ => None,
         };
-        if let Some(bad) = unkept(&t.row, Kept::Row, &type_def) {
-            return Err(check_err(&t.name, format!("rows are data, and {} holds {bad}, which cannot be stored", show(self, &t.row)), None));
+        let Some(bad) = unkept(row, Kept::Row, &type_def) else { return Ok(None) };
+        let instead = if bad == SECRET { ": keep the text that `Seal.seal` gives, and open it with `Seal.open` where it is used" } else { "" };
+        let row = print_type(row, &NsNames::new(self, &NsMap::new(), &[]), None, &[]);
+        Ok(Some(format!("rows are data, and {row} holds {bad}, which cannot be stored{instead}")))
+    }
+
+    /// A table definition from a resolved declaration. Each migration must be a pure, non-generic
+    /// function of one argument, and every old shape must lead to the row type.
+    async fn table_from(&mut self, t: &ResolvedTable, hash_of_name: &(dyn Fn(&str) -> CbResult<Option<String>> + Send + Sync)) -> CbResult<TableDef> {
+        if let Some(why) = self.unkept_row(&t.row).await? {
+            return Err(check_err(&t.name, why, None));
         }
+        let empty = NsMap::new();
+        let show = |cb: &Codebase, x: &Type| print_type(x, &NsNames::new(cb, &empty, &[]), None, &[]);
         let fn_hash = |e: &Expr, pos| -> CbResult<String> {
             match &e.k {
                 ExprKind::Ref { h, .. } => return Ok(h.clone()),

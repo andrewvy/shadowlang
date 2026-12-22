@@ -58,6 +58,13 @@ pub(crate) struct Reverted {
     moved: bool,
 }
 
+impl Reverted {
+    /// A table that keeps the rows it had: `why` it can't have those of the type's new version.
+    pub fn table(name: &str, hash: &str, why: String) -> Reverted {
+        Reverted { name: name.into(), hash: hash.into(), error: why.clone(), why, moved: true }
+    }
+}
+
 struct Stranded {
     /// The impl, by name.
     impl_: String,

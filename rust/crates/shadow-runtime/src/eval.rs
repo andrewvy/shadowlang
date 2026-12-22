@@ -1370,6 +1370,9 @@ impl Runtime {
                 }
             }
             _ => {
+                if let (Some(what), Some(x)) = (carried(op), args.last()) {
+                    check_kept(x, what)?;
+                }
                 let result = match key {
                     _ if op.starts_with("Table.") => self.tables(op, &args)?,
                     Some(k) => self.handler.perform_keyed(op, &args, k)?,
@@ -2537,6 +2540,27 @@ pub fn check_data(v: &Value, what: &str) -> Result<(), Error> {
     size_error(excess(v, MAX_ENCODED, MAX_NESTING), what)
 }
 
+/// [check_data] for what a server keeps until it is picked up: no secret may be in it, since it is
+/// written down as it is. The checker sees to that, but for code that is generic in the value.
+pub fn check_kept(v: &Value, what: &str) -> Result<(), Error> {
+    check_data(v, what)?;
+    if !v.holds_secret() {
+        return Ok(());
+    }
+    let instead = "keep what the secret is found by, such as its name for Secrets.get, or the text that Seal.seal gives";
+    Err(rt_error("runtime", format!("{what} holds a secret, and is written down as it is: {instead}")))
+}
+
+/// What the last argument of `op` is, if a job, a workflow or a signal carries it.
+fn carried(op: &str) -> Option<&'static str> {
+    match op {
+        "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" => Some("a job's argument"),
+        "Workflows.start" => Some("a workflow's argument"),
+        "Workflows.signal" => Some("a signal's value"),
+        _ => None,
+    }
+}
+
 fn size_error(found: Option<Excess>, what: &str) -> Result<(), Error> {
     match found {
         None => Ok(()),
@@ -2605,7 +2629,7 @@ pub(crate) fn job_entry(op: &str, args: &[Value]) -> R<(String, String)> {
         Some(Value::Fn(f)) if f.dicts.is_none() => f.h.clone(),
         _ => return fail("runtime", "a job must be a named function (S0406)"),
     };
-    x.map_or(Ok(()), |x| writable(x, "a job's argument"))?;
+    x.zip(carried(op)).map_or(Ok(()), |(x, what)| check_kept(x, what))?;
     let arg = x.map(to_json).unwrap_or(serde_json::Value::Null);
     let max = crate::background::MAX_JOB_ARG;
     if arg.to_string().len() > max {

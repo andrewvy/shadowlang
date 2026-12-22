@@ -74,6 +74,15 @@ async fn rows_hold_only_what_a_table_can() {
         ("table t: Table<Int, List<Field<One, Int>>>", &["holds a field path"]),
         ("table t: Table<Int, Option<Derived<Text>>>", &["holds a recipe"]),
         ("type Seen = { req: Request }\ntable t: Table<Int, Seen>", &["holds a request"]),
+        (
+            "table t: Table<Int, Secret<Text>>",
+            &["rows are data, and Secret<Text> holds a secret, which cannot be stored: keep the text that `Seal.seal` gives"],
+        ),
+        ("type Login = { name: Text, keys: List<Option<Secret<Text>>> }\ntable t: Table<Int, Login>", &["Login holds a secret"]),
+        (
+            "opaque type Key = { key: Secret<Text> } for keyOf\nfn keyOf(key: Secret<Text>): Key { Key { key: key } }\ntable t: Table<Int, Key>",
+            &["Key holds a secret"],
+        ),
     ])
     .await;
     all_fine(&["type Kept = { a: Bytes, b: Json, c: Option<List<One>>, d: Result<Int, Text>, e: Both<Unit, Bool> }\ntable t: Table<Text, Kept>"]).await;
@@ -114,11 +123,26 @@ async fn jobs_and_workflows_are_named_and_carry_only_data() {
         ("fn f(go: fn(fn(Int) -> Unit, Int) -> Text / {Workflows}): Text / {Workflows} { go(fn(n) => (), 1) }\nfn g(): Text / {Workflows} { f(Workflows.start) }", &["S0406", "`Workflows.start` can only be called"]),
         ("fn work(h: Html<Int>): Unit { () }\nfn f(h: Html<Int>): Unit / {Jobs} { Jobs.enqueueAt(5, work, h) }", &["S0406", "a job's argument must be plain data", "holds markup"]),
         ("fn f(s: Signal<Html<Int>>, h: Html<Int>): Bool / {Workflows} { Workflows.signal(\"wf\", s, h) }", &["S0406", "a signal's value must be plain data"]),
+        // Secrets would be written down as they are.
+        (
+            "type Login = { key: Secret<Text> }\nfn work(l: Login): Unit { () }\nfn f(l: Login): Unit / {Jobs} { Jobs.enqueue(work, l) }",
+            &["S0406", "a job's argument must be plain data", "this holds a secret", "the text that `Seal.seal` gives"],
+        ),
+        (
+            "fn work<a>(x: a): Unit / {Durable} { Durable.sleep(1) }\nfn f(k: Secret<Text>): Text / {Workflows} { Workflows.start(work, Some(k)) }",
+            &["S0406", "a workflow's argument must be plain data", "this holds a secret"],
+        ),
+        (
+            "fn work(n: Int): Secret<Text> / {Durable, Random} { Durable.sleep(n); Signing.newKey() }\nfn f(): Text / {Random, Workflows} { Workflows.start(work, 1) }",
+            &["S0406", "a workflow's result must be plain data", "what this gives holds a secret"],
+        ),
+        ("fn f(s: Signal<Secret<Text>>, k: Secret<Text>): Bool / {Workflows} { Workflows.signal(\"wf\", s, k) }", &["S0406", "a signal's value must be plain data", "this holds a secret"]),
     ])
     .await;
     all_fine(&[
         "fn work<a>(x: a): Unit { () }\nfn f(): Unit / {Jobs} { Jobs.enqueue(work, 1); Jobs.enqueue(work, ones) }",
         "fn send(n: Int): Unit { () }\nfn f(ns: List<Int>): List<Unit> / {Jobs} { List.map(ns, fn(n) => Jobs.enqueue(send, n)) }",
+        "fn poll(n: Int): Never / {Durable} { Durable.sleep(n); poll(n) }\nfn f(): Text / {Workflows} { Workflows.start(poll, 1) }",
     ])
     .await;
 }

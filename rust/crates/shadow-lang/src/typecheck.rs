@@ -12,7 +12,7 @@ use crate::core::{
     builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children,
     parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
 };
-use crate::kept::{Kept, unkept};
+use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels};
 use crate::regions;
 use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
@@ -1144,7 +1144,6 @@ impl<'e> Checker<'e> {
                     }
                 }
                 "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" | "Workflows.start" | "Workflows.signal" => {
-                    let Some(bad) = params.last().and_then(|t| kept(t, Kept::Message)) else { continue };
                     let whose = if r.name.starts_with("Jobs.") {
                         "a job's argument"
                     } else if r.name == "Workflows.start" {
@@ -1152,15 +1151,31 @@ impl<'e> Checker<'e> {
                     } else {
                         "a signal's value"
                     };
-                    return Err(self.fail(
-                        "S0406",
-                        format!("{whose} must be plain data"),
-                        DiagParts { span: at(params.len() - 1).as_deref().map(span_of_node), ..Default::default() }
-                            .label(format!("this holds {bad}"))
-                            .note("it is written down and read back later, maybe by another server, and what an event in markup sends may be a function")
-                            .help(vec![Help::msg("pass the data the markup is made from, and make the markup from it there")]),
-                        &[],
-                    ));
+                    // What a workflow gives is kept with its run.
+                    let gives = if let Some(Type::Fn { ret, .. }) = params.first().filter(|_| r.name == "Workflows.start") { Some(&**ret) } else { None };
+                    for (whose, t, i) in [(whose, params.last(), params.len() - 1), ("a workflow's result", gives, 0)] {
+                        let Some(bad) = t.and_then(|t| kept(t, Kept::Message)) else { continue };
+                        let (note, help) = match &bad[..] {
+                            SECRET => (
+                                "it is written down as it is, so whoever can read the data could read the secret",
+                                "keep what the secret is found by, such as its name for `Secrets.get`, or the text that `Seal.seal` gives",
+                            ),
+                            "markup" => (
+                                "it is written down and read back later, maybe by another server, and what an event in markup sends may be a function",
+                                "keep the data the markup is made from, and make the markup from it there",
+                            ),
+                            _ => ("it is written down and read back later, maybe by another server", "keep the data it is made from"),
+                        };
+                        return Err(self.fail(
+                            "S0406",
+                            format!("{whose} must be plain data"),
+                            DiagParts { span: at(i).as_deref().map(span_of_node), ..Default::default() }
+                                .label(format!("{} holds {bad}", if i == 0 { "what this gives" } else { "this" }))
+                                .note(note)
+                                .help(vec![Help::msg(help)]),
+                            &[],
+                        ));
+                    }
                 }
                 "Task.race" | "Task.timeout" if workflow => {
                     return Err(self.fail(

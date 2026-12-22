@@ -179,6 +179,35 @@ fn all(us: List<User>): Text { Show.show(us) }",
     assert_eq!(todos(&r, why), []);
 }
 
+#[tokio::test]
+async fn a_table_follows_its_row_type_only_to_rows_it_can_hold() {
+    let mut cb = codebase().await;
+    let login = "type Login = { name: Text, key: Text }";
+    saved(&mut cb, &format!("{login}\ntable logins: Table<Text, Login>\nfn known(name: Text): Bool / {{Db}} {{ Option.isSome(Table.get(logins, name)) }}"))
+        .await;
+    let before = hashes(&mut cb, &["Login", "logins", "known"]).await;
+    let add = "fn add(l: Login): Unit / {Db} { Table.put(logins, l.name, l) }";
+    for (ty, why) in [
+        (
+            "type Login = { name: Text, key: Secret<Text> }",
+            "rows are data, and Login holds a secret, which cannot be stored: keep the text that `Seal.seal` gives",
+        ),
+        ("type Login = { name: Text, key: fn() -> Text }", "rows are data, and Login holds a function, which cannot be stored"),
+    ] {
+        // New code can't take its rows for the new ones, and is told why.
+        let e = refused(&mut cb, &format!("{ty}\n{add}")).await;
+        assert!(e.contains("\"S0507\"") && e.contains("`add` uses `logins`, which stays on its old version") && e.contains(why), "{ty}\n{e}");
+        let r = saved(&mut cb, ty).await;
+        assert_eq!(todos(&r, why), [("logins", true)], "{r:?}");
+        assert_eq!(hashes(&mut cb, &["logins", "known"]).await, before[1..]);
+        saved(&mut cb, login).await;
+        assert_eq!(hashes(&mut cb, &["Login", "logins", "known"]).await, before);
+    }
+    let r = saved(&mut cb, &format!("type Login = {{ name: Text, key: Text, at: Int }}\n{add}")).await;
+    assert_eq!(todos(&r, ""), []);
+    assert_ne!(hashes(&mut cb, &["logins"]).await, before[1..2]);
+}
+
 /// Numbers below a bound, the same ones in every run.
 fn random(mut seed: u64) -> impl FnMut(usize) -> usize {
     move |n| {
