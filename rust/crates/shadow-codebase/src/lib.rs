@@ -8,6 +8,7 @@
 
 mod batch;
 pub mod changes;
+mod checked;
 pub mod docs;
 mod edit;
 mod env;
@@ -31,6 +32,7 @@ pub use names::{Called, Naming, TableNames, Written, WrittenNames};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
 pub use reread::{Mismatch, Misread};
 
+use checked::{CHECKED, read_from};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -43,7 +45,7 @@ use shadow_lang::typecheck::check_goes_on;
 use shadow_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// A namespace: names to hashes, in insertion order (stored namespaces are sorted), who may
 /// look inside its opaque types (see [`friends`]), and what its code calls the hashes it refers
@@ -235,13 +237,14 @@ enum Checked {
 
 fn check_one(key: &str, body: Option<String>) -> Checked {
     let Some(body) = body else { return Checked::Missing };
-    if let Some(o) = checked_before(key, &body) {
+    let from = read_from(&body);
+    if let Some(o) = CHECKED.lock().unwrap().get(key, from) {
         return Checked::Ok(o);
     }
     match read_def(key, &body) {
         Some(o) => {
             let o = Arc::new(o);
-            remember_checked(key, body, &o);
+            CHECKED.lock().unwrap().put(key, from, &o);
             Checked::Ok(o)
         }
         None => nested::too_deep(&body).map_or(Checked::Bad, Checked::Deep),
@@ -251,44 +254,6 @@ fn check_one(key: &str, body: Option<String>) -> Checked {
 /// The definition that `body` holds, if it is the one `key` names.
 fn read_def(key: &str, body: &str) -> Option<StoredDef> {
     nested::read(body, |o: StoredDef| hashes_to_key(key, &o).then_some(o)).ok().flatten()
-}
-
-/// Definitions this process has already parsed and checked against their keys, with the
-/// exact text they were read from. One command often reads the same definitions through
-/// several codebases (a release copied from a registry, then verified, then pinned); the same
-/// key with the same text needs no second check.
-#[derive(Default)]
-struct CheckedCache {
-    defs: HashMap<String, (String, Arc<StoredDef>)>,
-    /// Text kept, in bytes.
-    size: usize,
-}
-
-static CHECKED: std::sync::OnceLock<std::sync::Mutex<CheckedCache>> = std::sync::OnceLock::new();
-
-/// Past this much definition text the cache starts again, so a long-lived server that reads
-/// many definitions keeps a bounded amount (the parsed copies are about as large again).
-const CHECKED_MAX_BYTES: usize = 32 << 20;
-
-fn checked_before(key: &str, body: &str) -> Option<Arc<StoredDef>> {
-    let m = CHECKED.get()?.lock().ok()?;
-    match m.defs.get(key) {
-        Some((b, o)) if b == body => Some(o.clone()),
-        _ => None,
-    }
-}
-
-fn remember_checked(key: &str, body: String, o: &Arc<StoredDef>) {
-    let m = CHECKED.get_or_init(Default::default);
-    if let Ok(mut m) = m.lock() {
-        if m.size + body.len() > CHECKED_MAX_BYTES {
-            *m = CheckedCache::default();
-        }
-        m.size += body.len();
-        if let Some((old, _)) = m.defs.insert(key.to_string(), (body, o.clone())) {
-            m.size -= old.len();
-        }
-    }
 }
 
 /// Below this many definitions, checking on other threads costs more than it saves.
@@ -338,11 +303,13 @@ fn check_all(bodies: Vec<(String, Option<String>)>) -> Vec<(String, Checked)> {
     })
 }
 
+/// The built-in types as definitions: every codebase has them from the start.
+static BUILT_IN_TYPES: LazyLock<Vec<(String, Arc<Def>)>> =
+    LazyLock::new(|| shadow_lang::core::tables().typedefs.iter().map(|(name, d)| (name.clone(), Arc::new(Def::Type(d.clone())))).collect());
+
 pub struct Codebase {
     pub store: Arc<dyn ObjectStore>,
     defs: HashMap<String, Arc<Def>>,
-    /// Term definitions again, shared, for the checker's view of callees.
-    terms: HashMap<String, Arc<TermDef>>,
     /// Stored objects by key, as read or written, for bundles.
     stored: HashMap<String, Arc<StoredDef>>,
     ns_cache: HashMap<String, NsMap>,
@@ -381,7 +348,6 @@ impl Codebase {
         let mut cb = Codebase {
             store,
             defs: HashMap::new(),
-            terms: HashMap::new(),
             stored: HashMap::new(),
             ns_cache: HashMap::new(),
             unsent: Vec::new(),
@@ -396,9 +362,7 @@ impl Codebase {
             had: Vec::new(),
             clock: edit::iso_now,
         };
-        for (name, td) in &shadow_lang::core::tables().typedefs {
-            cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));
-        }
+        cb.defs.extend(BUILT_IN_TYPES.iter().cloned());
         cb
     }
 
@@ -425,7 +389,7 @@ impl Codebase {
     }
 
     pub(crate) fn term(&self, h: &str) -> Option<Arc<TermDef>> {
-        self.terms.get(h).cloned()
+        self.defs.get(h)?.as_term().cloned()
     }
 
     /// The stored object behind a storage key, as read or written here.
@@ -452,13 +416,6 @@ impl Codebase {
         self.defs.contains_key(h)
     }
 
-    fn insert_def(&mut self, h: String, d: Def) {
-        if let Some(t) = d.as_term() {
-            self.terms.insert(h.clone(), Arc::new(t.clone()));
-        }
-        self.defs.insert(h, Arc::new(d));
-    }
-
     /// Keep a stored definition if it hashes to `key`. Returns false (and keeps nothing) if not.
     fn accept(&mut self, key: &str, o: StoredDef) -> bool {
         if !hashes_to_key(key, &o) {
@@ -473,10 +430,10 @@ impl Codebase {
         match &*o {
             StoredDef::Members { members, .. } => {
                 for (i, m) in members.iter().enumerate() {
-                    self.insert_def(format!("{key}.{i}"), m.clone());
+                    self.defs.insert(format!("{key}.{i}"), Arc::new(m.clone()));
                 }
             }
-            StoredDef::One { def, .. } => self.insert_def(key.to_string(), def.clone()),
+            StoredDef::One { def, .. } => _ = self.defs.insert(key.to_string(), Arc::new(def.clone())),
         }
         self.stored.insert(key.to_string(), o);
     }
@@ -547,7 +504,7 @@ impl Codebase {
     pub async fn takes_the_same(&mut self, a: &str, b: &str) -> CbResult<bool> {
         let (a, b) = (self.get_def(a).await?, self.get_def(b).await?);
         Ok(match (&*a, &*b) {
-            (Def::Fn(TermDef { sig: Type::Fn { params: a, .. }, .. }), Def::Fn(TermDef { sig: Type::Fn { params: b, .. }, .. })) => a == b,
+            (Def::Fn(a), Def::Fn(b)) => matches!((&a.sig, &b.sig), (Type::Fn { params: a, .. }, Type::Fn { params: b, .. }) if a == b),
             _ => false,
         })
     }
@@ -623,12 +580,12 @@ impl Codebase {
         match &obj {
             StoredDef::Members { members, .. } => {
                 for (i, m) in members.iter().enumerate() {
-                    self.insert_def(format!("{key}.{i}"), m.clone());
+                    self.defs.insert(format!("{key}.{i}"), Arc::new(m.clone()));
                 }
             }
             StoredDef::One { def, .. } => {
                 if !self.defs.contains_key(key) {
-                    self.insert_def(key.to_string(), def.clone());
+                    self.defs.insert(key.to_string(), Arc::new(def.clone()));
                 }
             }
         }
@@ -664,7 +621,7 @@ impl Codebase {
 
     /// Store a library pin. Returns its hash.
     pub fn put_lib(&mut self, d: LibDef) -> String {
-        let def = Def::Lib(d);
+        let def = Def::Lib(d.into());
         let h = hash_of(&serde_json::to_value(&def).unwrap());
         self.put_def(&h, StoredDef::One { v: 1, def });
         h
@@ -923,7 +880,7 @@ pub fn lib_alias_of(ns: &NsMap, name: &str, cb: &Codebase) -> Option<String> {
 }
 
 /// The libraries a namespace pins: alias -> its lib definition. Definitions must be loaded.
-pub fn libs_of(ns: &NsMap, cb: &Codebase) -> IndexMap<String, LibDef> {
+pub fn libs_of(ns: &NsMap, cb: &Codebase) -> IndexMap<String, Arc<LibDef>> {
     let mut out = IndexMap::new();
     for (n, h) in ns {
         if n.contains('.') || !cb.is_lib_hash(h) {

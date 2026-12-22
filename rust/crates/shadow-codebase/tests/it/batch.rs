@@ -1,7 +1,7 @@
 //! What an edit writes is checked against what the definitions it calls have become, in any order.
 
 use shadow_codebase::{Codebase, EditRequest, EditResult, Env};
-use shadow_core::ast::{Def, ExprKind};
+use shadow_core::ast::{Def, ExprKind, TermDef};
 use shadow_lang::core::map_expr;
 use shadow_lang::lint::{Level, LintConfig};
 use shadow_lang::typecheck::check_term;
@@ -39,7 +39,7 @@ pub(crate) async fn holds(cb: &mut Codebase, src: &str) {
     for (n, h) in &ns {
         let def = cb.def(h);
         let Some(t) = def.as_term() else { continue };
-        let mut d = t.clone();
+        let mut d = TermDef::clone(t);
         if let Some((cycle, _)) = h.split_once('.') {
             d.body = map_expr(d.body, &mut |mut e| {
                 if let ExprKind::CRef { i, d } = &e.k {

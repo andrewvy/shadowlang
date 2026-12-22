@@ -5,10 +5,10 @@ use crate::resolve::sort_effects;
 use crate::typecheck::each_set;
 use indexmap::IndexSet;
 use serde::Deserialize;
-use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TParam, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, HandleState, Pat, TParam, TermDef, Type, TypeDef};
 use shadow_core::hash::{canonical, try_hash_with, version};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use shadow_core::ast::Label;
 
@@ -45,7 +45,7 @@ fn yes() -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Tables {
-    typedefs: Vec<(String, TypeDef)>,
+    typedefs: Vec<(String, Arc<TypeDef>)>,
     builtins: Vec<(String, Builtin)>,
     effects: Vec<(String, EffectInfo)>,
     opaque_traits: Vec<(String, Vec<String>)>,
@@ -56,7 +56,7 @@ struct Tables {
 
 /// The builtin tables, in declaration order, with indexes by name.
 pub struct Builtins {
-    pub typedefs: Vec<(String, TypeDef)>,
+    pub typedefs: Vec<(String, Arc<TypeDef>)>,
     pub builtins: Vec<(String, Builtin)>,
     pub effects: Vec<(String, EffectInfo)>,
     pub opaque_traits: HashMap<String, Vec<String>>,
@@ -89,7 +89,7 @@ pub fn tables() -> &'static Builtins {
 }
 
 /// A builtin type or trait by name (Result, Eq, Html, ...).
-pub fn builtin_typedef(name: &str) -> Option<&'static TypeDef> {
+pub fn builtin_typedef(name: &str) -> Option<&'static Arc<TypeDef>> {
     let t = tables();
     t.typedef_ix.get(name).map(|&i| &t.typedefs[i].1)
 }
@@ -779,7 +779,7 @@ pub fn map_children(e: Expr, m: &mut dyn FnMut(Expr) -> Expr) -> Expr {
         ExprKind::List { items } => ExprKind::List { items: all(items, m) },
         ExprKind::Try { e } => ExprKind::Try { e: Box::new(m(*e)) },
         ExprKind::Handle { eff, args, state, body, ops, ret } => {
-            let state = state.map(|s| shadow_core::ast::HandleState { n: s.n, init: Box::new(m(*s.init)), t: s.t });
+            let state = state.map(|s| Box::new(HandleState { n: s.n, init: Box::new(m(*s.init)), t: s.t }));
             let body = Box::new(m(*body));
             let ops = ops.into_iter().map(|c| HandleClause { op: c.op, names: c.names, body: m(c.body) }).collect();
             let ret = ret.map(|c| Box::new(HandleClause { op: c.op, names: c.names, body: m(c.body) }));
@@ -904,7 +904,7 @@ pub fn map_term_types(d: &TermDef, f: &mut dyn FnMut(Type) -> Type) -> TermDef {
             ExprKind::Handle { eff, args, state, body, ops, ret } => ExprKind::Handle {
                 eff: tk(eff, f),
                 args: args.map(|a| a.into_iter().map(|t| map_type(t, f)).collect()),
-                state: state.map(|s| shadow_core::ast::HandleState { t: s.t.map(|t| map_type(t, f)), ..s }),
+                state: state.map(|s| Box::new(HandleState { t: s.t.map(|t| map_type(t, f)), ..*s })),
                 body,
                 ops,
                 ret,

@@ -10,7 +10,8 @@ license = "MIT"
 rust-version = "1.97"
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
+# rc: definitions are shared (shadow-core's ast.rs, `Def`), and written and read as what they hold.
+serde = { version = "1", features = ["derive", "rc"] }
 # float_roundtrip: parse decimals with correct rounding, as JavaScript does.
 # Without it some floats read back one ulp off and hash differently.
 # unbounded_depth: stored code nests past serde_json's own limit (shadow-core's nested.rs).

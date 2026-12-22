@@ -37,7 +37,7 @@ use crate::cells::Cell;
 use crate::eval::{Defs, Error, rt_error};
 use crate::value::{Record, Value};
 use serde_json::Value as J;
-use shadow_core::ast::{Def, TableDef, Type, TypeDef};
+use shadow_core::ast::{TableDef, Type, TypeDef};
 use shadow_lang::column::{ColumnType, StandIn, stand_in};
 use shadow_lang::core::{FieldTypes, builtin_typedef};
 use std::cmp::Ordering;
@@ -464,7 +464,7 @@ pub fn table_row(key: Value, value: Value) -> Value {
 /// The definition of the type `h`, if that is one.
 fn type_def(defs: &dyn Defs, h: &str) -> Result<Option<Arc<TypeDef>>, Error> {
     if let Some(td) = builtin_typedef(h) {
-        return Ok(Some(Arc::new(td.clone())));
+        return Ok(Some(td.clone()));
     }
-    Ok(if let Def::Type(td) = &*defs.get(h)? { Some(Arc::new(td.clone())) } else { None })
+    Ok(defs.get(h)?.as_type().cloned())
 }

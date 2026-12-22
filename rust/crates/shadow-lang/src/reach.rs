@@ -212,7 +212,7 @@ mod tests {
         fn term_sig(&self, _: &Expr) -> TResult<Type> {
             Ok(Type::Unit)
         }
-        fn type_def(&self, _: &str) -> Option<TypeDef> {
+        fn type_def(&self, _: &str) -> Option<Arc<TypeDef>> {
             None
         }
         fn type_name(&self, h: &str) -> String {

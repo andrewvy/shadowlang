@@ -302,7 +302,7 @@ impl MemTables {
         Box::new(MemTransaction { tables: self, before })
     }
 
-    fn def(&self, t: &Value) -> Result<TableDef, Error> {
+    fn def(&self, t: &Value) -> Result<Arc<TableDef>, Error> {
         let Value::Fn(f) = t else { return Err(rt_error("runtime", "expected a table")) };
         let d = self.defs.get(&f.h)?;
         let Def::Table(td) = &*d else { return Err(rt_error("runtime", format!("{} is not a table", short_hash(&f.h)))) };

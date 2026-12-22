@@ -481,6 +481,7 @@ fn without_newer_facts(cb: &Codebase, ns: NsMap) -> NsMap {
         let h = &ns[n];
         let mut def = (*cb.def(h)).clone();
         let (Def::Fn(t) | Def::Test(t)) = &mut def else { continue };
+        let t = Arc::make_mut(t);
         if late.contains(&n) {
             t.labels = None;
         }

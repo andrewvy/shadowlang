@@ -943,7 +943,7 @@ impl Runtime {
     }
 
     fn column_type(&self, t: &Type) -> R<ColumnType> {
-        let def = &mut |h: &str| Ok::<_, Ctl>(Some(Arc::new(self.shape_of(h, &[])?.td.clone())));
+        let def = &mut |h: &str| Ok::<_, Ctl>(Some(self.shape_of(h, &[])?.td.clone()));
         ColumnType::of(t, def)?.map_or_else(|| fail("runtime", "not the type of a column"), Ok)
     }
 
@@ -969,7 +969,7 @@ impl Runtime {
             _ => return fail("runtime", "not an impl"),
         };
         let d = self.defs.get(&h)?;
-        let Some(TermDef { sig: Type::Fn { ret, .. }, tparams, .. }) = d.as_term() else {
+        let Some(TermDef { sig: Type::Fn { ret, .. }, tparams, .. }) = d.as_term().map(|t| &**t) else {
             return fail("runtime", format!("{} is not an impl", short_hash(&h)));
         };
         let Type::Named { args: Some(head), .. } = &**ret else { return fail("runtime", format!("{} is not an impl", short_hash(&h))) };
@@ -2446,22 +2446,25 @@ impl Runtime {
             ExprKind::Op { eff, op } => Ok(Value::Op(Arc::new(OpVal { eff: eff.clone(), op: op.clone() }))),
             ExprKind::Origin { h } => {
                 let d = self.defs.get(h)?;
-                match &*d {
-                    Def::Type(TypeDef { origin: Some(url), .. }) => Ok(Value::Origin(Arc::new(OriginVal { h: h.clone(), url: url.clone() }))),
-                    _ => fail("runtime", format!("{} is not an origin", short_hash(h))),
+                match d.as_type().and_then(|t| t.origin.clone()) {
+                    Some(url) => Ok(Value::Origin(Arc::new(OriginVal { h: h.clone(), url }))),
+                    None => fail("runtime", format!("{} is not an origin", short_hash(h))),
                 }
             }
             ExprKind::Asset { h } => {
                 let d = self.defs.get(h)?;
-                match &*d {
-                    Def::Type(TypeDef { asset: Some(meta), .. }) => Ok(Value::Asset(Arc::new(AssetVal { h: h.clone(), meta: meta.clone() }))),
-                    _ => fail("runtime", format!("{} is not an asset", short_hash(h))),
+                match d.as_type().and_then(|t| t.asset.clone()) {
+                    Some(meta) => Ok(Value::Asset(Arc::new(AssetVal { h: h.clone(), meta }))),
+                    None => fail("runtime", format!("{} is not an asset", short_hash(h))),
                 }
             }
-            ExprKind::Signal { h } => match &*self.defs.get(h)? {
-                Def::Type(TypeDef { name, signal: Some(_), .. }) => Ok(crate::durable::signal_value(name, h)),
-                _ => fail("runtime", format!("{} is not a signal", short_hash(h))),
-            },
+            ExprKind::Signal { h } => {
+                let d = self.defs.get(h)?;
+                match d.as_type().filter(|t| t.signal.is_some()) {
+                    Some(t) => Ok(crate::durable::signal_value(&t.name, h)),
+                    None => fail("runtime", format!("{} is not a signal", short_hash(h))),
+                }
+            }
             ExprKind::Resume { v, s } => {
                 let v = self.eval(v, env, fr)?;
                 let s = match s {
@@ -2580,7 +2583,7 @@ fn match_pat(p: &Pat, v: &Value, binds: &mut Vec<Value>) -> bool {
 
 /// A named type with its arguments, as the structural walks use it.
 pub(crate) struct Shape {
-    pub td: TypeDef,
+    pub td: Arc<TypeDef>,
     args: Vec<Type>,
     pub fields: FieldTypes,
 }

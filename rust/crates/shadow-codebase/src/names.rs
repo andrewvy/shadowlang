@@ -21,7 +21,7 @@ use crate::env::{Ctx, Lookups};
 use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
-use shadow_core::ast::{Def, Expr, ExprKind, LibDef, TermDef, TypeDef, plain_name};
+use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::short_hash;
 use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
@@ -94,9 +94,10 @@ impl TableNames {
         }
         // A library's private tables have no name here, but effects and grants name them.
         for (alias, h) in ns.iter().filter(|(n, h)| !n.contains('.') && cb.is_lib_hash(h)) {
-            let Some(Def::Lib(LibDef { name, tables: Some(tables), .. })) = cb.try_def(h).as_deref().cloned() else { continue };
-            for made in tables.into_keys().chain([library_table(&name, "*")]) {
-                if let Some(rest) = made.strip_prefix(&name) {
+            let Some(Def::Lib(lib)) = cb.try_def(h).as_deref().cloned() else { continue };
+            let Some(tables) = &lib.tables else { continue };
+            for made in tables.keys().chain([&library_table(&lib.name, "*")]) {
+                if let Some(rest) = made.strip_prefix(&lib.name) {
                     out.called.entry(made.clone()).or_insert_with(|| vec![format!("{alias}{rest}")]);
                 }
             }
@@ -550,11 +551,11 @@ impl Codebase {
             Some(n.map_or_else(|| short_hash(h), str::to_string))
         };
         let d = match &*d {
-            Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named)),
-            Def::Test(t) => Def::Test(by_name(t, hash, &mut named)),
+            Def::Fn(t) => Def::Fn(by_name(t, hash, &mut named).into()),
+            Def::Test(t) => Def::Test(by_name(t, hash, &mut named).into()),
             // Who may look inside is up to the namespace; for a library's type, to the library.
             Def::Type(t) if t.opaque.is_some() && !self.sealed_types(naming.ns).contains_key(hash) => {
-                Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..t.clone() })
+                Def::Type(TypeDef { opaque: Some(naming.ns.friends_of(t).to_vec()), ..TypeDef::clone(t) }.into())
             }
             other => other.clone(),
         };

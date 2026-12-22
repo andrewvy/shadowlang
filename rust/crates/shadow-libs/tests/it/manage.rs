@@ -1231,7 +1231,7 @@ pub fn invite(email: Text): Unit / {Db<invites>} { Table.put(invites, email, "")
     let (_, r) = upgrade_library(&mut app, &up("accounts", &reg)).await.unwrap();
     assert!(r.unwrap().todos.is_empty());
     let pin = shadow_codebase::libs_of(&ns(&mut app).await, &app)["accounts"].clone();
-    let tables = pin.tables.unwrap();
+    let tables = pin.tables.as_ref().unwrap();
     assert_eq!(tables.keys().collect::<Vec<_>>(), ["acme/accounts.invites", "acme/accounts.sessions", "acme/accounts.users"]);
     app.preload(tables.values()).await.unwrap();
     let Def::Table(t) = &*app.def(&tables["acme/accounts.sessions"]) else { panic!() };

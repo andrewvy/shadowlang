@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_core::StoredObject;
+use shadow_core::ast::Def;
 use shadow_store::cache::CachedStore;
 use shadow_store::{MemoryStore, ObjectStore, Result};
 use std::sync::{Arc, Mutex};
@@ -144,4 +145,28 @@ async fn a_closure_is_loaded_whole_and_only_once() {
     part.put_if_absent(&key(&low), &store.get(&key(&low)).await.unwrap().unwrap().body).await.unwrap();
     cb.preload([&top]).await.unwrap();
     assert!(cb.is_loaded(&low));
+}
+
+/// A server has a codebase for each of the programs it serves, and more than one for some.
+#[tokio::test]
+async fn codebases_share_the_definitions_that_they_read() {
+    let store = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let app = "fn half(n: Int): Int { n / 2 }\ntype Pair = { a: Int, b: Int }\ntable pairs: Table<Text, Pair>\n";
+    cb.edit("main", &EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "app".into(), ..Default::default() }).await.unwrap();
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let (mut a, mut b) = (Codebase::new(store.clone()), Codebase::new(store));
+    a.preload(ns.values()).await.unwrap();
+    b.preload(ns.values()).await.unwrap();
+    for (name, h) in &ns {
+        let same = match (&*a.def(h), &*b.def(h)) {
+            (Def::Fn(a), Def::Fn(b)) => Arc::ptr_eq(a, b),
+            (Def::Type(a), Def::Type(b)) => Arc::ptr_eq(a, b),
+            (Def::Table(a), Def::Table(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        assert!(same, "{name} is in memory twice");
+    }
+    assert_eq!(ns.len(), 3);
 }

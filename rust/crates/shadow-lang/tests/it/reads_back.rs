@@ -10,6 +10,7 @@ use shadow_lang::parse_program;
 use shadow_lang::print::{Names, print_def};
 use shadow_lang::resolve::{NameCtx, resolve_term_decl, resolve_type_decl, type_named};
 use shadow_lang::surface::Decl;
+use std::sync::Arc;
 
 /// The program that the code under test belongs to. Some of its names are the language's too.
 const PROGRAM: &str = r#"
@@ -69,8 +70,8 @@ impl Program {
     fn read(&self, code: &str) -> Result<(String, Def), String> {
         let decls = parse_program(code).map_err(|e| e.text.clone())?;
         let def = match &decls[0] {
-            d @ (Decl::Type { .. } | Decl::Trait { .. }) => resolve_type_decl(d, self).map(Def::Type),
-            d => resolve_term_decl(d, self).map(|(t, test)| if test { Def::Test(t) } else { Def::Fn(t) }),
+            d @ (Decl::Type { .. } | Decl::Trait { .. }) => resolve_type_decl(d, self).map(|t| Def::Type(t.into())),
+            d => resolve_term_decl(d, self).map(|(t, test)| if test { Def::Test(t.into()) } else { Def::Fn(t.into()) }),
         };
         def.map(|def| (decls[0].name().to_string(), def)).map_err(|e| e.text.clone())
     }
@@ -98,10 +99,10 @@ impl NameCtx for Program {
         self.terms.keys().chain(self.types.keys()).cloned().collect()
     }
     fn type_arity(&self, h: &str) -> Option<usize> {
-        self.type_def(h).map(|t| t.params.map_or(0, |p| p.len()))
+        self.type_def(h).map(|t| t.params.as_ref().map_or(0, Vec::len))
     }
-    fn type_def(&self, h: &str) -> Option<TypeDef> {
-        self.types.values().find(|(k, _)| k == h).map(|(_, t)| t.clone())
+    fn type_def(&self, h: &str) -> Option<Arc<TypeDef>> {
+        self.types.values().find(|(k, _)| k == h).map(|(_, t)| Arc::new(t.clone()))
     }
     fn table(&self, name: &str) -> Option<String> {
         (name == "orders").then(|| name.to_string())

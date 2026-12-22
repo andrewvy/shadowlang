@@ -45,7 +45,7 @@ pub async fn public_deps(cb: &mut Codebase, release: &str) -> Result<Vec<SharedT
     cb.load_ns(&lns).await?;
     let pins = shadow_codebase::libs_of(&lns, cb);
     // Each dependency type by hash: (alias, pin, export name).
-    let mut by_hash: HashMap<String, (String, LibDef, String)> = HashMap::new();
+    let mut by_hash: HashMap<String, (String, Arc<LibDef>, String)> = HashMap::new();
     for (alias, pin) in &pins {
         for (n, h) in &pin.exports {
             if matches!(cb.try_def(h).as_deref(), Some(Def::Type(_))) {
@@ -56,7 +56,7 @@ pub async fn public_deps(cb: &mut Codebase, release: &str) -> Result<Vec<SharedT
     let mut out: Vec<SharedType> = vec![];
     // The tables its code uses that a dependency keeps: there is one of each in an app, whoever
     // uses it.
-    let kept: Vec<(&String, &LibDef)> = pins.iter().filter(|(_, p)| p.tables.is_some()).collect();
+    let kept: Vec<(&String, &Arc<LibDef>)> = pins.iter().filter(|(_, p)| p.tables.is_some()).collect();
     if !kept.is_empty() {
         let exports: Vec<String> = r.exports().into_values().collect();
         let reach = closure_of(cb, &exports).await?;
@@ -106,7 +106,7 @@ const SAME_TYPES: &str =
 /// S0915: every library pinned here must agree with the others on the types they share. For
 /// each pin, each dependency type its API mentions must be pinned here too, under any alias,
 /// with the same hash.
-pub async fn check_shared(cb: &mut Codebase, pins: &IndexMap<String, LibDef>) -> Result<()> {
+pub async fn check_shared(cb: &mut Codebase, pins: &IndexMap<String, Arc<LibDef>>) -> Result<()> {
     for (alias, pin) in pins {
         check_pin_shared(cb, alias, pin, pins).await?;
     }
@@ -130,7 +130,7 @@ pub async fn check_shared(cb: &mut Codebase, pins: &IndexMap<String, LibDef>) ->
 
 /// S0915 for one pin: the dependency types its API mentions are pinned in `pins` with the same
 /// hash, and with the `Eq`, `Order` and `Hash` its code uses for them.
-pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins: &IndexMap<String, LibDef>) -> Result<()> {
+pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins: &IndexMap<String, Arc<LibDef>>) -> Result<()> {
     {
         let shared = public_deps(cb, &pin.release).await?;
         for st in &shared {
@@ -183,7 +183,7 @@ pub async fn check_pin_shared(cb: &mut Codebase, alias: &str, pin: &LibDef, pins
             let Some((user, trait_, ty)) = cb.on_other_impl(&lns, &types, p2.exports.values()) else { continue };
             let st = shared.iter().find(|st| st.hash == ty).expect("one of the types");
             // A library's own trait goes by its name here.
-            let named = |(a, p): (&String, &LibDef)| p.exports.iter().find(|(_, h)| **h == trait_).map(|(n, _)| format!("{a}.{n}"));
+            let named = |(a, p): (&String, &Arc<LibDef>)| p.exports.iter().find(|(_, h)| **h == trait_).map(|(n, _)| format!("{a}.{n}"));
             let trait_ = pins.iter().find_map(named).unwrap_or(trait_);
             return Err(shared_error(
                 format!(
@@ -259,7 +259,7 @@ impl std::fmt::Display for AlsoPinned {
 pub async fn pin_public_deps(
     cb: &mut Codebase,
     ns: &NsMap,
-    pins: &mut IndexMap<String, LibDef>,
+    pins: &mut IndexMap<String, Arc<LibDef>>,
     new: &str,
     allow: &[String],
     require_human: bool,
