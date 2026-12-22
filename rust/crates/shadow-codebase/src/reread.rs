@@ -94,10 +94,11 @@ impl Codebase {
         };
 
         // Each text has to be read as the definition it is for, and none as a part of another's.
-        let read = match parse_program_imports(&text) {
+        let mut read = match parse_program_imports(&text) {
             Ok((decls, _)) => decls,
             Err(e) => return refused(self, e),
         };
+        self.name_impls(ns, &mut read, &[]);
         if let Some(i) = (0..own.len().max(read.len())).find(|i| own.get(*i).map(|(n, _)| *n) != read.get(*i).map(|d| d.name())) {
             return found(own.get(i).or(own.last()).map_or("", |(n, _)| n), Mismatch::Moved);
         }

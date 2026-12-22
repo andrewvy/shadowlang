@@ -52,11 +52,20 @@ test evens { both(4) && also.odd(3) }";
     let more = "type Thing = { name: Text, price: Int }\nfn up(t: ThingV1): Thing { Thing { name: t.name, price: 0 } }\nfn back(t: Thing): ThingV1 { ThingV1 { name: t.name } }
 table goods: Table<Text, Thing> { from ThingV1 up up down back }";
     let opaque = "opaque type Email = { raw: Text } for Email.of, readsEmail\nfn Email.of(t: Text): Email { Email { raw: t } }\ntest readsEmail { Email.of(\"a\").raw == \"a\" }";
+    let shapes = "type shapes.Size = { n: Int }\ntrait Big<a> { fn big(x: a): Int }\nfn most<a: Big>(x: a): Int { Big.big(x) }";
     let cases = [
         vec![source(cycles)],
         vec![source(&(three("x") + &three("y") + &three("z")))],
         vec![source(shop), rename("items", "goods"), rename("Item", "Thing"), source("type Other = { name: Text, price: Int }")],
         vec![source(opaque), rename("Email", "Mail"), rename("Email.of", "Mail.of")],
+        // Impls that go by other names than their texts give: of an imported type, and of renamed ones.
+        vec![source(shapes), source("use shapes.{Size}\nimpl Big<Size> { fn big(s: Size): Int { s.n } }"), rename("shapes.Size", "shapes.Length")],
+        vec![
+            source(shapes),
+            source("impl Big<shapes.Size> { fn big(s: shapes.Size): Int { s.n } }"),
+            rename("Big.shapes.Size", "sizes"),
+            rename("Big", "Large"),
+        ],
         // A lint is about how code is written, not about what it is.
         vec![EditRequest {
             lints: Some(LintConfig { levels: None, allow: Some(vec![AllowEntry { lint: "eq_op".into(), def: "same".into(), reason: None }]) }),
