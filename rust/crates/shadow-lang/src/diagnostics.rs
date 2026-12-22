@@ -122,6 +122,7 @@ pub fn classify(d: &Value) -> String {
         "trust" => "S0607",
         "guard" => "S0608",
         "integrity" => "S0609",
+        "newer" => "S0612",
         "store" => "S0610",
         "config" => "S0402",
         "hole" => "S0701",

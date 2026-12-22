@@ -13,10 +13,10 @@
 use crate::Result;
 use crate::comments::{self, About, Verdict};
 use crate::compare::History;
-use crate::env::{Environments, NextView, PromoteOptions, approval_needed_for, config_evidence};
+use crate::env::{Environments, NextView, PromoteOptions, approval_needed_for, config_evidence, known_record, known_request};
 use crate::records::*;
 use crate::store_err;
-use crate::trust::{BranchRule, EnvRule, SignedEntry, Trust, change_id};
+use crate::trust::{BranchRule, EnvRule, SignedEntry, Trust, change_id, known_entry};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use shadow_core::nested;
@@ -114,7 +114,7 @@ impl Environments {
         };
         let store = self.cb.store.clone();
         let keys = store.list(&format!("pending/{}/", now.env)).await.unwrap_or_default();
-        let read = store.get_bodies(&keys).await.into_iter().filter_map(|b| nested::from_str::<PendingRequest>(&b.ok()??).ok());
+        let read = store.get_bodies(&keys).await.into_iter().filter_map(|b| known_request(nested::from_str(&b.ok()??).ok()?).ok());
         for req in read.filter(|r| record_hash_is(&r.prev, was)).collect::<Vec<_>>() {
             // One that can't be kept is closed all the same: its environment isn't what it was for.
             let _ = self.renew(was, &now, req).await;
@@ -251,7 +251,8 @@ pub async fn waiting(store: &dyn ObjectStore, last: &Value) -> Result<Vec<(Strin
 pub async fn as_of_now(store: &dyn ObjectStore, entry: &Value) -> Result<Value> {
     let (Some("env"), Some(env)) = (entry.get("op").and_then(Value::as_str), entry.get("env").and_then(Value::as_str)) else { return Ok(entry.clone()) };
     let Some(rule) = entry.get("rule").and_then(|r| serde_json::from_value::<EnvRule>(r.clone()).ok()) else { return Ok(entry.clone()) };
-    let rec = store.get(&format!("refs/env/{env}")).await.map_err(store_err)?.and_then(|o| serde_json::from_str::<EnvRecord>(&o.body).ok());
+    let rec = store.get(&format!("refs/env/{env}")).await.map_err(store_err)?;
+    let rec = rec.map(|o| known_record(env, serde_json::from_str(&o.body).unwrap_or_default())).transpose()?;
     let serves = rec.as_ref().and_then(adoption_of);
     let same = match &rec {
         Some(r) if serves.is_some() => adopted(&rule, r.ns.as_deref(), &r.entries, &r.config),
@@ -297,6 +298,7 @@ pub async fn signed_as_of_now(store: &dyn ObjectStore, trust: &Trust, id: &str) 
 /// `entry`, asked for when `landed` had yet to land, as it is asked for after that. Err: why it is
 /// over.
 fn after(trust: &Trust, landed: &Value, entry: &Value) -> std::result::Result<Value, String> {
+    known_entry(entry).map_err(|e| e.message())?;
     let text = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or_default();
     let value = |k: &str| entry.get(k).cloned().unwrap_or(Value::Null);
     // What it changes, by which field another entry changes the same, and whether it is so by now.

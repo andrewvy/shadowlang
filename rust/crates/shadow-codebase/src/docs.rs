@@ -20,7 +20,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_core::ast::Def;
-use shadow_core::error::{DiagParts, Help, Pos, Span};
+use shadow_core::error::{DiagParts, Help, Pos, ShadowError, Span};
 use shadow_core::{hash_of, short_hash};
 use shadow_lang::surface::{DocTarget, SourceDoc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -329,6 +329,7 @@ fn checked(body: &str, h: &str, what: &str) -> CbResult<Value> {
     if !shadow_core::hash::hashes_to(h, &v) {
         return Err(err("integrity", format!("{what} {} in the store does not hash to its key; refusing to load it", short_hash(h))));
     }
+    ShadowError::check_form(&v, 1, format!("{what} {}", short_hash(h)))?;
     Ok(v)
 }
 
@@ -340,8 +341,10 @@ impl Codebase {
         match o {
             None => Ok(None),
             Some(o) => {
-                let p: DocsPtr = serde_json::from_str(&o.body).map_err(|e| err("integrity", format!("docs for '{branch}' are unreadable: {e}")))?;
-                Ok(Some((p, o.etag)))
+                let unreadable = |e: serde_json::Error| err("integrity", format!("docs for '{branch}' are unreadable: {e}"));
+                let v: Value = serde_json::from_str(&o.body).map_err(unreadable)?;
+                ShadowError::check_form(&v, 1, format!("the list of docs for '{branch}'"))?;
+                Ok(Some((serde_json::from_value(v).map_err(unreadable)?, o.etag)))
             }
         }
     }

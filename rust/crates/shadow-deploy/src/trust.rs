@@ -12,12 +12,13 @@
 
 use crate::comments::{self, About};
 use crate::sshsig::parse_public_key;
-use crate::util::{iso_now, now_ms, parse_iso, sha256};
+use crate::util::{iso_now, now_ms, parse_iso, sha256, unknown_field};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use shadow_core::error::ShadowError;
 use shadow_core::hash::{Status, VERSIONS, try_hash_with};
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_store::ObjectStore;
@@ -130,7 +131,7 @@ fn parse_signature_at(v: &Value, depth: usize) -> std::result::Result<Signature,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrustKey {
     pub key_id: String,
     pub principal: String,
@@ -196,6 +197,7 @@ impl TrustKey {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Adopt {
     pub ns: String,
     pub entries: String,
@@ -216,7 +218,7 @@ fn d_anyone() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvRule {
     /// "always": every change to what is served needs approval. "widening": only what lets it do
     /// more, such as new effects, routes and grants, and what `writes` asks for.
@@ -265,7 +267,7 @@ fn d_agent() -> String {
 /// What a branch needs before a merge request lands on it. Set by a signed trust-log entry
 /// (op "branch"); a trust root made today carries `main`'s rule (`BranchRule::default`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchRule {
     /// "agent": approval is needed when a change an agent wrote would land (its author is
     /// `agent:*`, whoever answers for it). "always": every change needs an approved request.
@@ -316,7 +318,7 @@ pub fn branch_name_ok(b: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrustPolicy {
     /// Distinct humans that must sign a trust-log entry.
     pub threshold: i64,
@@ -345,7 +347,7 @@ fn is_false(b: &bool) -> bool {
 /// Which signature algorithms a project's trust log accepts. Changing it is a signed
 /// trust-log entry (op "policy"), so moving to new algorithms needs no new release.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AlgPolicy {
     /// Algorithms people's keys and passkeys may use. None: any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -627,6 +629,55 @@ fn parse_key(v: &Value) -> Result<TrustKey> {
     serde_json::from_value(v.clone()).map_err(|e| err("trust", format!("bad trust key: {e}")))
 }
 
+/// Refuse an entry of the log that says more than this version reads (S0612). The people who
+/// signed it agreed to all of it, and a rule that loses a part asks for less than they did.
+pub fn known_entry(e: &Value) -> Result<()> {
+    let op = e.get("op").and_then(Value::as_str).unwrap_or("undefined");
+    let at = format!("trust entry {} ({op})", e.get("seq").unwrap_or(&Value::Null));
+    let newer = |what: String| Err(Box::new(ShadowError::newer(what)));
+    ShadowError::check_form(e, 1, &at)?;
+    let parts: &[&str] = match op {
+        "root" => &["keys", "policy", "dev", "branches"],
+        "enroll" | "hub" => &["key"],
+        "revoke" => &["keyId", "reason"],
+        "env" => &["env", "rule"],
+        "branch" => &["branch", "rule"],
+        "policy" => &["policy"],
+        _ => return newer(format!("{at} makes a kind of change that")),
+    };
+    let of_every_entry = ["v", "seq", "prev", "time", "by", "op"];
+    let all = |k: &str| e.get(k).and_then(Value::as_object).into_iter().flat_map(Map::values);
+    let unknown = match op {
+        "root" => {
+            let mut keys = e.get("keys").and_then(Value::as_array).into_iter().flatten();
+            let key = keys.find_map(unknown_part::<TrustKey>);
+            key.or_else(|| all("branches").find_map(unknown_part::<BranchRule>)).or_else(|| e.get("policy").and_then(unknown_part::<TrustPolicy>))
+        }
+        "enroll" => e.get("key").and_then(unknown_part::<TrustKey>),
+        "env" => e.get("rule").and_then(unknown_part::<EnvRule>),
+        "branch" => e.get("rule").and_then(unknown_part::<BranchRule>),
+        "policy" => e.get("policy").and_then(unknown_part::<TrustPolicy>),
+        _ => None,
+    };
+    let beside = e.as_object().into_iter().flat_map(Map::keys).find(|k| !of_every_entry.contains(&k.as_str()) && !parts.contains(&k.as_str()));
+    if let Some(k) = unknown.or(beside.cloned()) {
+        return newer(format!("{at} says `{k}`, which"));
+    }
+    // One of these words that isn't known would count as the one that asks for less.
+    let words = [("approve", ["always", "widening"]), ("rollback", ["anyone", "human"])];
+    for (part, known) in words.iter().filter(|_| op == "env") {
+        if let Some(w) = e.pointer(&format!("/rule/{part}")).and_then(Value::as_str).filter(|w| !known.contains(w)) {
+            return newer(format!("{at} says `{part}: {w}`, which"));
+        }
+    }
+    Ok(())
+}
+
+/// A part of a rule or a key that this version doesn't know.
+fn unknown_part<T: serde::de::DeserializeOwned>(v: &Value) -> Option<String> {
+    unknown_field(&serde_json::from_value::<T>(v.clone()).err()?)
+}
+
 fn time_of(entry: &Value) -> Option<i64> {
     entry.get("time").and_then(Value::as_str).and_then(parse_iso)
 }
@@ -654,6 +705,7 @@ impl Trust {
         if e.get("op").and_then(Value::as_str) != Some("root") {
             return Err(err("trust", "the first trust entry must be a root"));
         }
+        known_entry(e)?;
         let Some(keys) = e.get("keys").and_then(Value::as_array) else { return Err(err("trust", "a trust root needs keys and signatures")) };
         let dev = e.get("dev").and_then(Value::as_bool).unwrap_or(false);
         let policy = TrustPolicy::default().merged(e.get("policy").unwrap_or(&Value::Null))?;
@@ -829,6 +881,7 @@ impl Trust {
         if op == "root" {
             return Err(err("trust", "only the first entry can be a root"));
         }
+        known_entry(e)?;
         let at = time_of(e);
         let (humans, problems) = self.humans_who_signed(e, NS_TRUST, &se.sigs, at);
         if (humans.len() as i64) < self.policy.threshold {
@@ -1023,6 +1076,9 @@ impl Trust {
     /// (the passkey approval page, `shadow trust pending`). The first line is a one-line summary.
     /// It describes the entry only; `apply` still decides whether it can land.
     pub fn describe_change(&self, e: &Value) -> Vec<String> {
+        if let Err(e) = known_entry(e) {
+            return vec!["A change that can't be shown here".into(), format!("The {}.", e.text)];
+        }
         let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let op = text("op");
         let approvals = |n: i64| if n == 1 { "an approval".to_string() } else { format!("{n} approvals from different people") };

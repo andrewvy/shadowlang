@@ -460,7 +460,7 @@ use shadow_deploy::records::Approval;
 use shadow_deploy::sigs::parse_public;
 use shadow_deploy::{NS_APPROVE, NS_MERGE, NS_TRUST, Sign, SignedEntry, SoftwareSigner, Trust, TrustKey, sign_payload};
 
-fn person(name: &str, n: u8) -> SoftwareSigner {
+pub fn person(name: &str, n: u8) -> SoftwareSigner {
     SoftwareSigner::new(name, SigningKey::from_bytes(&[n; 32]))
 }
 
@@ -481,7 +481,7 @@ fn key_of(s: &SoftwareSigner, kind: &str) -> TrustKey {
 }
 
 /// A development root held by `humans`, with these branch rules.
-fn root(humans: &[&SoftwareSigner], branches: Value) -> Trust {
+pub fn root(humans: &[&SoftwareSigner], branches: Value) -> Trust {
     let keys: Vec<TrustKey> = humans.iter().map(|h| key_of(h, "human")).collect();
     let entry = json!({ "v": 1, "seq": 0, "prev": null, "time": "2026-12-20T00:00:00Z", "by": humans[0].principal(), "op": "root", "keys": keys,
         "policy": { "threshold": 1, "requireUV": false, "unenrolled": "relaxed", "approvalTtlMinutes": 60 }, "dev": true, "branches": branches });

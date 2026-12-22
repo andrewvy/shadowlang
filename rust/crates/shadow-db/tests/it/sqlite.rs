@@ -522,6 +522,29 @@ async fn a_database_belongs_to_one_environment() {
     }
 }
 
+/// A newer version may keep a database in a way that this one would misread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_in_a_newer_form_is_left_alone() {
+    for (url, dir) in databases() {
+        let fx = setup_on(url, dir, V1, false);
+        let open = || SqlTables::open(open_database(&fx.url, &DRIVERS, None, None).unwrap(), fx.defs.clone(), "prod", None);
+        let form = || rows(&mut fx.peek(), "SELECT v FROM _shadow_meta WHERE k = 'format'");
+        assert_eq!(form(), vec![vec![txt("1")]]);
+        fx.tables.close().unwrap();
+        // One that says nothing is from before they said it.
+        fx.peek().inspect("DELETE FROM _shadow_meta WHERE k = 'format'").unwrap();
+        open().unwrap().close().unwrap();
+        assert_eq!(form(), vec![vec![txt("1")]]);
+
+        fx.peek().inspect("UPDATE _shadow_meta SET v = '2' WHERE k = 'format'").unwrap();
+        fx.peek().inspect("DROP TABLE _shadow_kept").unwrap();
+        let e = open().err().expect("a newer form is refused");
+        assert_eq!(e.code, "newer");
+        assert!(e.text.contains("is in a form that this version of Shadowlang ("), "{}", e.text);
+        assert!(fx.peek().inspect("SELECT * FROM _shadow_kept").is_err(), "nothing was made in it");
+    }
+}
+
 /// What a transaction did after a statement of it failed isn't kept, and its commit says so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_postgres_transaction_that_failed_does_not_commit() {

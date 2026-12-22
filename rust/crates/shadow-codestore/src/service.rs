@@ -1445,6 +1445,7 @@ impl ProjectService {
                 });
             }
             comments::refuse_over(self.guarded.as_ref(), &About::Trust(id.clone())).await?;
+            shadow_deploy::trust::known_entry(&e)?;
             let signs = if same { id.clone() } else { change_id(&e) };
             if b.get("signs").and_then(Value::as_str).is_some_and(|s| s != signs) {
                 return Err(if linked.id() == id { moved(&id, e["env"].as_str()) } else { comments::outdated(self.guarded.as_ref(), &linked).await });

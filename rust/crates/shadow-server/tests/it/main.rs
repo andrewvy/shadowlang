@@ -14,6 +14,7 @@ mod serve;
 mod socket_open;
 mod sql;
 mod tls;
+mod too_old;
 #[path = "../web/mod.rs"]
 mod web;
 mod web_assets;

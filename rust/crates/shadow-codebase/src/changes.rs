@@ -58,13 +58,13 @@
 use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
 use crate::friends::{Lists, is_pair, pair};
 use crate::names::Came;
-use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Naming, NsMap, Written, err, err_with, key_of, obj, store_err};
+use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Naming, NsMap, Written, err, err_with, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_core::ast::plain_name;
-use shadow_core::error::DiagParts;
+use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{hash_of, short_hash};
 use shadow_lang::core::direct_deps;
@@ -171,6 +171,7 @@ impl Move {
 
 /// A change as stored at `patches/<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeRecord {
     pub v: u32,
     /// Always "change": what tells a change from a patch under `patches/`.
@@ -859,6 +860,7 @@ impl Codebase {
         if !shadow_core::hash::hashes_to(id, &v) {
             return Err(err("integrity", format!("change {} in the store does not hash to its key; refusing to read it", short_hash(id))));
         }
+        ShadowError::check_form(&v, 1, format!("change {}", short_hash(id)))?;
         Ok(v)
     }
 
@@ -877,7 +879,13 @@ impl Codebase {
     /// A change from its stored body; a patch from before change sets needs its parent's too.
     fn change_from_raw(id: &str, v: &Value, raws: &HashMap<String, Value>) -> CbResult<Change> {
         if is_record(v) {
-            let r: ChangeRecord = serde_json::from_value(v.clone()).map_err(|e| err("integrity", format!("change {} is unreadable: {e}", short_hash(id))))?;
+            // It is as it was written: `raw_patch` compared it with its hash. Leaving a part out
+            // could merge something else than its author wrote.
+            let r: ChangeRecord = serde_json::from_value(v.clone()).map_err(|e| {
+                let mut e2 = newer(format!("change {} has a part that", short_hash(id)));
+                e2.notes.push(e.to_string());
+                e2
+            })?;
             return Ok(Change::from_record(id.to_string(), r));
         }
         let p = patch_of(id, v)?;
