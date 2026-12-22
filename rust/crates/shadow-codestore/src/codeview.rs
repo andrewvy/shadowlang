@@ -232,7 +232,9 @@ async fn answer(envs: &mut Environments, tok: &TokenRecord, what: &str, q: &Hash
         return refs(envs, tok).await;
     }
     if what == "builtins" {
-        return Ok(builtins());
+        // The same for as long as this binary runs.
+        static ALL: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        return Ok(ALL.get_or_init(|| builtins(&envs.cb)).clone());
     }
     if what == "builtin" {
         let mut v = builtin(q.get("name").map(String::as_str).filter(|s| !s.is_empty()).ok_or_else(|| err("usage", "builtin needs ?name="))?)?;
@@ -829,14 +831,22 @@ fn is_operator(n: &str) -> bool {
     !n.starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
-/// Everything the runtime provides: its effects, its functions and its types.
-fn builtins() -> Value {
+/// Everything the runtime provides: its effects, its functions (each with how its doc starts) and
+/// its types.
+fn builtins(cb: &shadow_codebase::Codebase) -> Value {
     let t = shadow_lang::core::tables();
+    let summary = |n: &str| docview::builtin_doc(n).map(|md| docview::show_text(cb, &NsMap::new(), n, md).summary()).filter(|s| !s.is_empty());
     let effects: Vec<Value> = t.effects.iter().map(|(n, e)| json!({ "name": n, "doc": e.doc, "reversible": e.reversible })).collect();
     let functions: Vec<Value> = t
         .builtins
         .iter()
-        .map(|(n, b)| json!({ "name": n, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig), "operator": is_operator(n) }))
+        .map(|(n, b)| {
+            let mut f = json!({ "name": n, "sig": builtin_sig(&b.sig), "effects": builtin_effects(&b.sig), "operator": is_operator(n) });
+            if let Some(s) = summary(n) {
+                f["summary"] = json!(s);
+            }
+            f
+        })
         .collect();
     let mut types: Vec<String> = t.builtin_types.clone();
     for (n, d) in &t.typedefs {

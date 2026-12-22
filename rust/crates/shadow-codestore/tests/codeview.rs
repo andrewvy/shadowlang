@@ -388,7 +388,8 @@ async fn effects_link_to_their_pages_and_builtins_have_pages() {
     // Every built-in, then one of each kind.
     let all = ok(&w, &t, "/v1/code/builtins").await;
     assert!(names_of(&all["effects"]).contains(&"Db"));
-    assert!(names_of(&all["functions"]).contains(&"List.map"));
+    let map = all["functions"].as_array().unwrap().iter().find(|f| f["name"] == "List.map").unwrap();
+    assert!(map["summary"].as_str().unwrap().starts_with("Each item changed by f"), "{map}");
     assert!(all["types"].as_array().unwrap().iter().any(|x| x == "Result"));
     let db = ok(&w, &t, "/v1/code/builtin?name=Db").await;
     assert_eq!(db["kind"], "effect");
