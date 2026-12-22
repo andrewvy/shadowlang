@@ -9,6 +9,7 @@ use shadow_core::short_hash;
 use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::compare::{Entry, Outline};
 use shadow_deploy::requests::{self, Request, View};
+use shadow_deploy::review::{data_lines, data_news};
 use std::io::IsTerminal;
 
 /// A request whose diffs show more lines than this prints its outline.
@@ -162,6 +163,10 @@ fn names(o: &Outline, n: u64) -> Vec<String> {
     let whole = o.names.iter().all(|e| e.code.is_some());
     let width = o.names.iter().map(|e| e.name.chars().count()).max().unwrap_or(0).min(60);
     let mut t = vec![];
+    if !o.data.is_empty() {
+        t.push("\nNew uses of data".into());
+        t.extend(data_lines(&o.data).iter().map(|l| format!("  {l}")));
+    }
     for (title, tests) in [("Code", false), ("Tests", true)] {
         let some: Vec<&Entry> = o.names.iter().filter(|e| e.for_tests == tests).collect();
         if some.is_empty() {
@@ -203,6 +208,9 @@ fn said(e: &Entry) -> String {
     }
     if !e.effects_removed.is_empty() {
         s.push_str(&format!(", no longer uses {}", e.effects_removed.join(", ")));
+    }
+    if let Some(does) = e.data.as_ref().and_then(|d| data_news(d, e.data_was.as_ref())) {
+        s.push_str(&format!(", {does}"));
     }
     if e.tests == Some(0) {
         s.push_str(", no test reaches it");

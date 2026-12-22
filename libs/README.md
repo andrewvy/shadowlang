@@ -4,7 +4,7 @@ Libraries written in Shadowlang that most apps want and std shouldn't carry, pub
 `shadowlang/*` from the Hub as public projects. Each folder is one
 library's source. All are pure except assets (`Derive`), the providers of mail
 and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
-`Clock`), and accounts, the one with tables of its own.
+`Clock`), accounts and token, the ones with tables of their own.
 
 | Library | Pins | What it gives |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 | [`shadowlang/anthropic`](anthropic/anthropic.shd) | ai | `anthropic.with(key, f)` has Claude answer what `f` asks. It may reach its own host and no other: `shadow lib add shadowlang/anthropic --allow 'Net<https://api.anthropic.com>'` |
 | [`shadowlang/stripe`](stripe/stripe.shd) | | Payments and subscriptions through Stripe: `stripe.checkout`, `stripe.billing`, `stripe.refund`, `stripe.event` for what Stripe reports, checked by its signature, and `stripe.scripted` for tests. It may reach its own host and no other: `shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'` |
 | [`shadowlang/accounts`](accounts/accounts.shd) | email, passkeys, ui | People who sign in, with a code by email or a passkey: `accounts.routes()` brings the pages, `Route.with(accounts.signedIn, ..)` gives your handlers the person, and the library keeps its own tables. Also sign-up by invitation, and ending sessions: `shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'` |
+| [`shadowlang/token`](token/token.shd) | db | What you hand out that works once or for a while: invitations, links, API keys. `token.give`, `token.look`, `token.take` (one of two at the same time gets it), `token.bearer` as a guard, and a list to end them from. Keeps their hashes in its own table: `shadow lib add shadowlang/token --allow 'Clock,Random'` |
 
 Two more are about databases:
 
@@ -38,7 +39,8 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 [`example/queries.shd`](example/queries.shd) queries its own tables,
 [`example/assistant.shd`](example/assistant.shd) asks a model,
 [`example/shop.shd`](example/shop.shd) takes a payment,
-[`example/members.shd`](example/members.shd) has people sign in, and
+[`example/members.shd`](example/members.shd) has people sign in,
+[`example/invites.shd`](example/invites.shd) hands out invitations and API keys, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them

@@ -9,6 +9,7 @@
 //! enrolled humans over a payload that binds the exact change.
 
 use crate::comments::{self, About};
+use crate::data;
 use crate::hub::verify_hub;
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
@@ -28,7 +29,7 @@ use shadow_lang::core::{
     normalize_origin, plain_encode, subst_params,
 };
 use shadow_lang::labels;
-use shadow_lang::typecheck::TResult;
+use shadow_lang::typecheck::{TResult, TypeEnv};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
@@ -407,6 +408,8 @@ pub struct Behind<'a> {
     pub guards: Vec<&'a str>,
     /// Layers are in front of it, which can answer in its place too.
     pub layered: bool,
+    /// Those of them that are definitions.
+    pub layers: Vec<&'a str>,
     /// The parts of its value (`value`, `ok`, `err`) that the program's `impl Respond` answers.
     pub responds: Vec<&'a str>,
 }
@@ -424,20 +427,23 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
     let ExprKind::Ref { h: handler, .. } = &handler.k else { return None };
     let text = |e: &'a Expr| if let ExprKind::Lit { v, .. } = &e.k { v.as_str() } else { None };
     // Each step is `["guard", f]` or `["layer", f]`.
-    let guard = |step: &'a Expr| match &step.k {
-        ExprKind::List { items } if items.first().and_then(text) == Some("guard") => {
-            items.get(1).and_then(|f| if let ExprKind::Ref { h, .. } = &f.k { Some(h.as_str()) } else { None })
-        }
-        _ => None,
+    let named = |kind: &str| -> Vec<&'a str> {
+        let step = |step: &'a Expr| match &step.k {
+            ExprKind::List { items } if items.first().and_then(text) == Some(kind) => {
+                items.get(1).and_then(|f| if let ExprKind::Ref { h, .. } = &f.k { Some(h.as_str()) } else { None })
+            }
+            _ => None,
+        };
+        steps.iter().filter_map(step).collect()
     };
-    let guards: Vec<&str> = steps.iter().filter_map(guard).collect();
+    let guards = named("guard");
     let roles = match roles.map(|r| &r.k) {
         Some(ExprKind::List { items }) => items.as_slice(),
         _ => &[],
     };
     let own = |d: &Expr| matches!(&d.k, ExprKind::Ref { h, .. } if cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")));
     let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d)).filter_map(|(r, _)| text(r)).collect();
-    Some(Behind { handler, layered: guards.len() < steps.len(), guards, responds })
+    Some(Behind { handler, layered: guards.len() < steps.len(), guards, layers: named("layer"), responds })
 }
 
 /// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the
@@ -1416,8 +1422,9 @@ impl Environments {
         let why = if t.labels.as_ref().and_then(|l| l.ret).is_some_and(|l| l > Label::Personal) {
             "its result is labelled @Secret".to_string()
         } else {
-            let (what, held) = labels::answered(ret, kind == "guard", env).into_iter().find(|(_, held)| held.label > Label::Personal)?;
-            if held.own { format!("the impl for {what} gives it out") } else { format!("it holds {what}") }
+            let (what, _) = labels::answered(ret, kind == "guard", env).into_iter().find(|(_, l)| *l > Label::Personal)?;
+            let name = what.show(&|h| Some(env.type_name(h))).unwrap_or_default();
+            if matches!(what, labels::Source::Impl(_)) { format!("the impl for {name} gives it out") } else { format!("it holds {name}") }
         };
         let name = shadow_lang::print::Names::term(env, h).unwrap_or_else(|| short_hash(h));
         Some(format!(
@@ -1988,8 +1995,15 @@ impl Environments {
         ph.done("routes and libraries");
         let inside = self.let_inside(cur.ns.as_deref(), &ns, &roots).await?;
         ph.done("opaque types");
+        let now = match &cur.ns {
+            Some(h) => self.cb.get_ns(h).await?,
+            None => NsMap::new(),
+        };
+        let uses = data::changes(&mut self.cb, (&now, &old_entries), (&ns, &entries)).await?;
+        ph.done("data");
 
         let mut evidence = Evidence::new(env, cur.ns.clone(), ns_hash.to_string(), "promote", Some(entries.clone()));
+        evidence.data = data::told(&self.cb, &now, &ns, &uses);
         evidence.tests = tests;
         evidence.effect_delta = effect_delta;
         evidence.irreversible = irreversible;

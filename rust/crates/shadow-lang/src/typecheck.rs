@@ -541,6 +541,8 @@ pub struct Checker<'e> {
     plain: Vec<Plain>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
+    /// The variables for the effect parameters of the definition that a name stands for.
+    eff_vars: HashMap<usize, HashMap<String, String>>,
 }
 
 /// `.a.b` of type `Field<r, t>`: `r` must be a record with a field `a` whose type has a field `b` of type `t`.
@@ -554,6 +556,12 @@ struct PathC {
 
 /// Check a definition against its signature. `is_test` for tests, which may use any granted effect.
 pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> TResult<CheckResult> {
+    check_and_look(name, d, is_test, env, &mut |_| ())
+}
+
+/// `check_term`, which gives `look` the types of the code as soon as they are known. The definition
+/// may be refused after that.
+pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv, look: &mut dyn FnMut(&LabelContext)) -> TResult<CheckResult> {
     let mut c = Checker::new(name, env, d.tparams.iter().flatten().map(|p| p.n.clone()).collect());
     c.bounds = flat_bounds(d.tparams.as_deref());
     let ds = d.spans.clone();
@@ -608,6 +616,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     c.check_paths(true).map_err(diag)?;
     c.check_html_holes().map_err(diag)?;
     c.solve_effects().map_err(diag)?;
+    c.with_types(look);
     c.name_each_once().map_err(diag)?;
     c.reach_handlers().map_err(diag)?;
     c.check_ruled(sig_eff.iter().any(|e| e == "Durable")).map_err(diag)?;
@@ -683,15 +692,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     let labels = if is_test {
         None
     } else {
-        let types = &c.types;
-        let subst_view = &c;
-        let cx = LabelContext {
-            def_name: name.to_string(),
-            env,
-            type_of: &|e: &Expr| types.get(&key(e)).map(|t| subst_view.zonk_ro(t)),
-            show: &|t: &Type| subst_view.show_ro(t),
-        };
-        gives = check_labels(d, &cx)?;
+        gives = c.with_types(|cx| check_labels(d, cx))?;
         let (later, under) = ((!later.is_empty()).then(|| later.into_iter().collect()), (!under.is_empty()).then_some(under));
         worth_storing(TermLabels { later, under, ..facts_in(d, env) })
     };
@@ -719,6 +720,20 @@ fn obj(pairs: &[(&str, Value)]) -> Map<String, Value> {
 }
 
 impl<'e> Checker<'e> {
+    /// What `f` says of the code, given the types that were found for it.
+    fn with_types<T>(&self, f: impl FnOnce(&LabelContext) -> T) -> T {
+        f(&LabelContext {
+            def_name: self.def_name.clone(),
+            env: self.env,
+            type_of: &|e| self.types.get(&key(e)).map(|t| self.zonk_ro(t)),
+            show: &|t| self.show_ro(t),
+            stands_for: &|e| {
+                let vars = self.eff_vars.get(&key(e)).into_iter().flatten();
+                vars.map(|(param, v)| (param.clone(), self.expand_effects(std::slice::from_ref(v)))).collect()
+            },
+        })
+    }
+
     fn new(def_name: &str, env: &'e dyn TypeEnv, tnames: Vec<String>) -> Checker<'e> {
         Checker {
             next_var: 0,
@@ -756,6 +771,7 @@ impl<'e> Checker<'e> {
             looked_inside: 0,
             plain: vec![],
             field_effs: HashMap::new(),
+            eff_vars: HashMap::new(),
         }
     }
 
@@ -2194,6 +2210,9 @@ impl<'e> Checker<'e> {
                     self.later.push(Later { name: self.callee_name(e), kept, at: self.at.clone() });
                 }
                 self.note_sets(&t, Some(e));
+                if !em.is_empty() {
+                    self.eff_vars.insert(key(e), em);
+                }
                 Ok(t)
             }
             ExprKind::Builtin { name, .. } => {

@@ -492,6 +492,30 @@ async fn main_takes_an_agents_changes_only_once_a_person_approves_what_was_offer
 }
 
 #[tokio::test]
+async fn a_list_says_where_each_open_request_stands() {
+    let ada = person("human:ada", 1);
+    let trust = root(&[&ada], shadow_deploy::default_branch_rules());
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base", "human:ada").await;
+    for (branch, author) in [("approved", "agent:claude"), ("waiting", "agent:claude"), ("own", "human:ada"), ("closed", "agent:claude")] {
+        cb.fork("main", branch).await.unwrap();
+        edit(&mut cb, branch, &format!("fn {branch}(): Int {{ 10 }}"), branch, author).await;
+        requests::open(&mut cb, &opening(branch, branch), author, None).await.unwrap();
+    }
+    let v = requests::view(&mut cb, Some(&trust), 1).await.unwrap();
+    requests::submit_approval(cb.store.as_ref(), &trust, &approve(&ada, &v, NS_MERGE)).await.unwrap();
+    requests::close(cb.store.as_ref(), 4, "agent:claude").await.unwrap();
+
+    let list = requests::list(cb.store.as_ref(), None).await.unwrap();
+    let states = requests::approval_states(&mut cb, Some(&trust), &list).await.unwrap();
+    let covered: Vec<(u64, Option<bool>)> = list.iter().zip(&states).map(|(r, a)| (r.n, a.as_ref().map(|a| a.covered))).collect();
+    assert_eq!(covered, [(4, None), (3, None), (2, Some(false)), (1, Some(true))]);
+    for (r, state) in list.iter().zip(states) {
+        assert_eq!(state, requests::view(&mut cb, Some(&trust), r.n).await.unwrap().approval, "as the page of #{} says", r.n);
+    }
+}
+
+#[tokio::test]
 async fn a_persons_own_changes_need_no_approval_unless_the_rule_says_always() {
     let ada = person("human:ada", 1);
     let mut cb = fresh().await;

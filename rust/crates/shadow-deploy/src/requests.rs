@@ -29,6 +29,7 @@
 use crate::comments::{self, About, MAX_CUT, MAX_TALK, begin, is_person};
 use crate::compare::{Comparison, Outline, Wrote, is_zero};
 use crate::records::{Approval, TestResult, safe_key_id};
+use crate::review::data_news;
 use crate::trust::{BranchRule, NS_MERGE, Trust};
 use crate::util::{iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
@@ -402,6 +403,29 @@ pub fn approval_state(trust: Option<&Trust>, r: &Request, incoming: &[Change], g
     let enough = approved_by.len() as i64 >= rule.min;
     let covered = enough && (!not_initiator || approved_by.iter().any(|p| p != initiator));
     Some(ApprovalState { needed: rule.min, when: rule.when.clone(), not_initiator, approved_by, covered, approvers: trust.human_principals() })
+}
+
+/// [`approval_state`] of each of these requests: None for those that aren't open. The branches
+/// may be large and the requests many, so no merge is tried, and approvals are read only where
+/// a rule asks for them.
+pub async fn approval_states(cb: &mut Codebase, trust: Option<&Trust>, requests: &[Request]) -> Result<Vec<Option<ApprovalState>>> {
+    let mut asked: Vec<(usize, Vec<Change>)> = vec![];
+    for (i, r) in requests.iter().enumerate().filter(|(_, r)| r.state == "open") {
+        let Some(rule) = trust.and_then(|t| t.branch_rule(&r.target)) else { continue };
+        let heads = r.revisions.last().map(|l| l.heads.as_slice()).unwrap_or_default();
+        let Ok(incoming) = cb.incoming(&r.target, heads).await else { continue };
+        if rule.applies(incoming.iter().map(|c| c.author.as_str())) {
+            asked.push((i, incoming));
+        }
+    }
+    let mut out = vec![None; requests.len()];
+    for some in asked.chunks(PARALLEL_READS) {
+        let given = join_all(some.iter().map(|(i, _)| approvals(cb.store.as_ref(), requests[*i].n))).await;
+        for ((i, incoming), given) in some.iter().zip(given) {
+            out[*i] = approval_state(trust, &requests[*i], incoming, &given?, now_ms());
+        }
+    }
+    Ok(out)
 }
 
 fn key(n: u64) -> String {
@@ -802,6 +826,7 @@ pub fn names_text(v: &View, indent: &str) -> Vec<String> {
             if !n.effects_removed.is_empty() {
                 t.push(format!("{more}no longer uses: {}", n.effects_removed.join(", ")));
             }
+            t.extend(n.data.as_ref().and_then(|d| data_news(d, n.data_was.as_ref())).map(|does| format!("{more}{does}")));
             if !n.derived && !n.for_tests && n.kind == "fn" && n.after.is_some() {
                 t.push(match n.tested_by.len() {
                     0 => format!("{more}no test reaches it"),

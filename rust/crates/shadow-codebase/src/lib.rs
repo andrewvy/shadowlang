@@ -365,6 +365,8 @@ pub struct Codebase {
     whole: HashSet<String>,
     /// The last merges previewed, newest last: what was asked, and the answer.
     previews: Vec<(PreviewOf, Preview)>,
+    /// The changes that a branch has at a head patch, for the last few asked about, newest last.
+    had: Vec<(String, Arc<HashSet<String>>)>,
     /// The time that changes are made at. Clocks differ, and one can give two changes the same
     /// time, so nothing but the order of independent changes goes by it.
     pub clock: fn() -> String,
@@ -390,6 +392,7 @@ impl Codebase {
             typed: HashSet::new(),
             whole: HashSet::new(),
             previews: Vec::new(),
+            had: Vec::new(),
             clock: edit::iso_now,
         };
         for (name, td) in &shadow_lang::core::tables().typedefs {
@@ -754,6 +757,14 @@ impl Codebase {
     pub async fn load_ns(&mut self, names: &NsMap) -> CbResult<()> {
         let hs: Vec<String> = names.values().cloned().collect();
         self.preload(hs).await
+    }
+
+    /// Load what an [`Env`] of `ns` looks at, other than the code that is checked.
+    pub async fn load_for_checks(&mut self, ns: &NsMap) -> CbResult<()> {
+        if !self.load_partial(ns, &[]).await? {
+            self.load_ns(ns).await?;
+        }
+        Ok(())
     }
 
     /// Load what an edit of `ns` needs when the index describes the namespace: every type,

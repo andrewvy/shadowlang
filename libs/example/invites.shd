@@ -1,0 +1,62 @@
+// Joining a team with a link that works once, and an API that is asked with a key. The token
+// library keeps both, hashed.
+
+type invites.Invite = { team: Text }
+type invites.Key = { team: Text }
+type invites.Member = { team: Text }
+table invites.members: Table<Text, invites.Member>
+
+fn invites.invitation(): token.Kind<invites.Invite> { token.once("invite", std.Duration.days(7)) }
+fn invites.key(): token.Kind<invites.Key> { token.untilEnded("key") }
+
+type invites.JoinPath = { token: Text }
+
+/// An invitation's link, to call from the command line: `shadow call dev invites.new red`.
+fn invites.new(team: Text): Text / {Db<token.kept>, Clock, Random} { "/join/" ++ token.give(invites.invitation(), team, "", invites.Invite { team: team }) }
+
+/// Opening the link only asks. Programs that check mail open it too.
+fn invites.ask(path: Path<invites.JoinPath>): Response / {Db<token.kept>, Clock} {
+  match token.look(invites.invitation(), path.value.token) {
+    Some(i) => Response.html(200, ui.page("Join", ui.topBar(ui.bar("Acme")), ui.noHead(), <form method="post">{ui.button(Primary, "Join ${i.team}")}</form>)),
+    None => Response.html(404, ui.page("Join", ui.topBar(ui.bar("Acme")), ui.noHead(), ui.empty("This invitation doesn't work any more", "Ask for a new one.", ""))),
+  }
+}
+
+/// The invitation is used only if the member goes in, and the other way round.
+fn invites.join(path: Path<invites.JoinPath>): Result<Response, HttpError> / {Db, Clock, Random} {
+  let joined = Table.atomic(fn() => Option.map(token.take(invites.invitation(), path.value.token), fn(i) => {
+    let id = Bytes.hex(Random.bytes(8));
+    Table.put(invites.members, id, invites.Member { team: i.team });
+    id
+  }));
+  match Option.andThen(joined, fn(x) => x) {
+    Some(id) => Ok(Response.created("/members/${id}")),
+    None => Err(HttpError.notFound("This invitation doesn't work any more")),
+  }
+}
+
+fn invites.keyed(req: Request): Result<invites.Key, HttpError> / {Db<token.kept>, Clock} { token.bearer(invites.key(), req) }
+
+fn invites.count(k: invites.Key, _req: Request): Response / {Db<invites.members>} {
+  Response.json(200, std.List.count(Table.rows(invites.members), fn(m) => m.team == k.team))
+}
+
+fn invites.router(): Router {
+  Router.routes([
+    Route.get("/join/:token", invites.ask),
+    Route.post("/join/:token", invites.join),
+    Route.with(invites.keyed, Router.routes([Route.get("/api/members", invites.count)])),
+  ])
+}
+
+test invites.oneLinkOneMember {
+  let link = invites.new("red");
+  let ask = fn(method: Text) => Router.handle(invites.router(), Request.new(method, link, ""));
+  Text.contains(Response.body(ask("GET")), "Join red") && Response.status(ask("POST")) == 201 && Response.status(ask("POST")) == 404 && Response.status(ask("GET")) == 404 && Table.count(invites.members) == 1
+}
+
+test invites.theApiWantsAKey {
+  let key = token.give(invites.key(), "red", "laptop", invites.Key { team: "red" });
+  let ask = fn(k: Text) => Router.handle(invites.router(), Request.new("GET", "/api/members", "") |> Request.withHeader("authorization", "Bearer ${k}"));
+  Response.body(ask(key)) == "0" && Response.status(ask("key_nope")) == 401
+}

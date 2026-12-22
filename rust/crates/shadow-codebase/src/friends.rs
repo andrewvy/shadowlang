@@ -197,9 +197,7 @@ impl Codebase {
 
     /// [`Codebase::opaque_types`] of a version whose types may not be loaded yet.
     pub async fn load_opaque_types(&mut self, ns: &NsMap) -> CbResult<IndexMap<String, Opaque>> {
-        if !self.load_partial(ns, &[]).await? {
-            self.load_ns(ns).await?;
-        }
+        self.load_for_checks(ns).await?;
         Ok(self.opaque_types(ns))
     }
 
