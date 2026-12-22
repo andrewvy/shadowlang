@@ -3,7 +3,7 @@
 
 use email.{Email}
 
-fn demo.sendInvite(address: Text, seats: Int): Result<Text, email.Problem> / {Email} {
+fn demo.sendInvite(address: Text, seats: Int): Result<Text, email.Problem> @Personal / {Email} {
   let left = format.count(seats, "seat", "seats");
   Email.send(email.message(address, "You're invited", "Come and see: ${left} left.") |> email.once("invite-" ++ address))
 }

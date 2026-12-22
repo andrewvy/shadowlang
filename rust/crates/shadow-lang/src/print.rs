@@ -345,6 +345,9 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
             format!("  fn {m}({}): {rt} {{\n{}\n  }}", ps.join(", "), p.block_body(inner, &scope, 2))
         })
         .collect();
+    if ms.is_empty() {
+        return format!("{intro} {{}}");
+    }
     format!("{intro} {{\n{}\n}}", ms.join("\n"))
 }
 

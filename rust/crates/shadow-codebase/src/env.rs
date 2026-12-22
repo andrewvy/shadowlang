@@ -410,14 +410,17 @@ fn impl_index_of<'n>(
         let Some(key) = impl_key(&d) else { return Ok(()) };
         if strict && let Some(prev) = index.get(&key) {
             let short = name.split('.').next().unwrap_or(name).to_lowercase();
+            // A `Column` can't have a name.
+            let help = if key.starts_with("Column|") {
+                "delete one".to_string()
+            } else {
+                format!("delete one, or name one and pass it with `using`: `impl {short}Alt: ...`")
+            };
             return Err(err_with(
                 "check",
                 format!("two impls of the same trait for one type: `{}` and `{name}`", prev.2),
                 obj(&[("def", json!(name))]),
-                DiagParts::default()
-                    .id("S0322")
-                    .label("a second canonical impl")
-                    .help(vec![Help::msg(format!("delete one, or name one and pass it with `using`: `impl {short}Alt: ...`"))]),
+                DiagParts::default().id("S0322").label("a second canonical impl").help(vec![Help::msg(help)]),
             ));
         }
         index.insert(key, (Expr::new(ExprKind::BRef { name: name.to_string(), d: None }), d, name.to_string()));

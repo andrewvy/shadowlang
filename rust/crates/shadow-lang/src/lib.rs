@@ -3,6 +3,7 @@
 //! The surface syntax tree serializes to stable JSON, and errors carry stable codes, text and
 //! spans, which the frozen corpus checks input by input (`tests/it/parse.rs`).
 
+pub mod column;
 pub mod core;
 pub mod diagnostics;
 pub mod flows;

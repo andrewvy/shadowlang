@@ -352,7 +352,12 @@ impl Runtime {
         }
         let v = ended?;
         for l in a.later.take() {
-            let r = if l.done { Value::Unit } else { self.handler().perform(&l.op, &l.args)? };
+            let r = if l.done {
+                self.handler().jobs_went_in();
+                Value::Unit
+            } else {
+                self.handler().perform(&l.op, &l.args)?
+            };
             self.record(&l.op, l.args, r);
         }
         Ok(v)

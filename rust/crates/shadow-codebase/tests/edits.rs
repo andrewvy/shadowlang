@@ -163,6 +163,8 @@ fn without_rust_builtins(v: Value) -> Value {
         "Request.bodyBytes",
         "Request.headerNames",
         "Request.queryAll",
+        "Request.file",
+        "Request.fileBytes",
         "Response.bodyBytes",
         "Response.headerNames",
         "Response.headerValues",

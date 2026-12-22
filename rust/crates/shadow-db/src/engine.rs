@@ -567,6 +567,7 @@ impl SqlTables {
         let row_type: Type = serde_json::from_str(&text(r.get("row_type"))).map_err(|e| bad("row type", e))?;
         let StoredLayout { layout, left, nth } = serde_json::from_str(&stored).map_err(|e| bad("layout", e))?;
         self.types.load(&row_type)?;
+        let layout = layout.known(&self.types).map_err(|e| db_err(format!("{}: table {name}: {}", self.where_, e.message())))?;
         let cond = Expr::And(vec![eq("name", Kind::Text, txt(name)), eq("shape", Kind::Text, txt(&shape)), eq("layout", Kind::Text, txt(&stored))]);
         let same = Stmt::Expect { table: "_shadow_tables".into(), cond };
         let held = Arc::new(Held { name: name.into(), shape, def, row_type, layout, left, nth });

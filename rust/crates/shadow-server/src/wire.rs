@@ -3,9 +3,9 @@
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use shadow_runtime::eval::{Ctl, Error, rt_error};
-use shadow_runtime::http::{Answers, render_value, render_value_as};
+use shadow_runtime::http::{Answers, FILE_BYTES, render_value, render_value_as};
 use shadow_runtime::value::{Fields, Value, utf16_slice};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const TEXT: &str = "text/plain; charset=utf-8";
 /// Request bodies larger than this are refused with 413 before any code runs.
@@ -137,11 +137,11 @@ pub struct Upload {
     pub content_type: String,
     pub size: usize,
     pub sha256: String,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 impl Upload {
-    /// What a handler sees of it (no bytes).
+    /// The file in the request a handler gets, with its contents for `Request.fileBytes`.
     pub fn info(&self) -> Value {
         let mut f = Fields::new();
         f.insert("field".into(), Value::text(&self.field));
@@ -149,6 +149,7 @@ impl Upload {
         f.insert("contentType".into(), Value::text(&self.content_type));
         f.insert("size".into(), Value::Int(self.size as i64));
         f.insert("sha256".into(), Value::text(&self.sha256));
+        f.insert(FILE_BYTES.into(), Value::Bytes(self.bytes.clone()));
         Value::obj(f)
     }
 }
@@ -227,7 +228,7 @@ pub fn parse_multipart(body: &[u8], content_type: &str) -> Option<Multipart> {
                     content_type: if ctype.contains(['\r', '\n']) { "application/octet-stream".into() } else { ctype },
                     size: data.len(),
                     sha256: hex::encode(Sha256::digest(data)),
-                    bytes: data.to_vec(),
+                    bytes: Arc::new(data.to_vec()),
                 });
             } else if !out.fields.iter().any(|(k, _)| *k == name) && data.len() <= 64 * 1024 {
                 out.fields.push((name, String::from_utf8_lossy(data).to_string()));
@@ -250,7 +251,7 @@ mod tests {
         assert_eq!(m.files.len(), 1);
         assert_eq!(m.files[0].field, "doc");
         assert_eq!(m.files[0].filename, "a_b.txt");
-        assert_eq!(m.files[0].bytes, b"abc");
+        assert_eq!(m.files[0].bytes.as_slice(), b"abc");
         assert_eq!(m.files[0].sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert!(parse_multipart(b"junk", "multipart/form-data; boundary=XyZ").is_none());
         let long = |n: usize| {

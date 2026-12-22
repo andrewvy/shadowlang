@@ -99,6 +99,13 @@ pub fn setup_with_db(url: String, dir: Option<tempfile::TempDir>, src: &str) -> 
     setup_in(url, dir, src, false, common::pin_db)
 }
 
+/// The same for an app that pins std.
+pub fn setup_with_std(url: String, dir: Option<tempfile::TempDir>, src: &str) -> Fx {
+    setup_in(url, dir, src, false, |cb| {
+        block_on(shadow_libs::add_std(cb, "main", "human:a")).unwrap();
+    })
+}
+
 fn setup_in(url: String, dir: Option<tempfile::TempDir>, src: &str, with_store: bool, pins: impl FnOnce(&mut Codebase)) -> Fx {
     let store = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
@@ -119,8 +126,16 @@ impl Fx {
     pub fn call(&self, h: &str, args: Vec<Value>) -> Value {
         self.rt().call(h, args).unwrap_or_else(|e| panic!("{}", e.message()))
     }
+    /// The message of the error that a call ends in.
+    pub fn fails(&self, h: &str) -> String {
+        self.rt().call(h, vec![]).unwrap_err().message().to_string()
+    }
     pub fn engine(&self) -> &'static str {
         self.tables.engine()
+    }
+    /// As if the server was started again.
+    pub fn restart(&mut self) {
+        self.tables = Arc::new(SqlTables::open(self.open(), self.defs.clone(), "prod", None).unwrap());
     }
     /// The same database, as another server opens it.
     pub fn open(&self) -> Box<dyn Database> {
@@ -136,7 +151,7 @@ pub fn t(s: &str) -> Value {
     Value::text(s)
 }
 
-fn columns(db: &mut Box<dyn SqlDriver>, engine: &str, table: &str) -> Vec<String> {
+pub fn columns(db: &mut Box<dyn SqlDriver>, engine: &str, table: &str) -> Vec<String> {
     let sql = if engine == "postgres" {
         format!(
             "SELECT column_name AS name, upper(data_type) AS type, CASE WHEN is_nullable = 'NO' THEN 1 ELSE 0 END AS nn FROM information_schema.columns WHERE table_name = '{table}' ORDER BY ordinal_position"
