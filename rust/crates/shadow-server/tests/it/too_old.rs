@@ -40,7 +40,8 @@ async fn a_server_too_old_for_a_version_stays_on_the_one_it_serves() {
     write(&fx, |r| r.entries["GET /count"] = h.clone()).await;
     let r = refresh().await;
     assert_eq!((&r["serverTooOld"], &r["seq"]), (&json!(true), &json!(first.seq)), "{r}");
-    assert_eq!(health().await["status"], json!(format!("{serving}, needs an update to serve the newest version")));
+    let h = health().await;
+    assert_eq!((&h["status"], &h["stays"]), (&json!(format!("{serving}, needs an update to serve the newest version")), &json!("update")));
     // It serves the version it has as before, writes too, and says why once.
     assert_eq!(text(&c, c.post(format!("{base}/links/b")).body("https://b")).await, "true");
     assert_eq!(text(&c, c.get(format!("{base}/count"))).await, "2");
@@ -69,6 +70,7 @@ async fn a_server_too_old_for_a_version_stays_on_the_one_it_serves() {
     write(&fx, |r| r.config.extra.clear()).await;
     let r = refresh().await;
     assert_eq!((r.get("serverTooOld"), &r["seq"]), (None, &json!(first.seq + 3)), "{r}");
-    assert_eq!(health().await["status"], json!(serving));
+    let h = health().await;
+    assert_eq!((&h["status"], &h["stays"]), (&json!(serving), &json!(null)));
     srv.stop().await;
 }
