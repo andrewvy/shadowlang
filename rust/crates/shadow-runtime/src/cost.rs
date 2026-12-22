@@ -17,6 +17,7 @@
 //! `shadow-libs/tests/it/costs.rs` prints what a step of each built-in takes on your machine.
 
 use crate::eval::{MAX_ENCODED, MAX_LIST};
+use crate::items::BLOCK;
 use crate::value::{Value, written_size};
 use shadow_core::text::joins_cleanly;
 
@@ -99,6 +100,18 @@ pub(crate) fn copied(s: &str) -> usize {
 /// Values of a list copied or read.
 pub(crate) const fn items(n: usize) -> usize {
     n.saturating_mul(8)
+}
+
+/// Cutting a list of `n` values off another, joining it to one, or changing one of its values: a
+/// block of them is copied, and the nodes above it are made anew (items.rs).
+pub(crate) const fn cut(n: usize) -> usize {
+    let blocks = n / BLOCK;
+    if blocks == 0 { items(n) } else { items(BLOCK) + 128 * blocks.ilog2() as usize }
+}
+
+/// Finding a place in a sorted list of `n` values by halves, beside comparing them.
+pub(crate) const fn halved(n: usize) -> usize {
+    32 * (usize::BITS - n.leading_zeros()) as usize
 }
 
 /// Writing a value out as JSON, or reading it back from the value it was parsed to: a value that
@@ -230,8 +243,14 @@ pub(crate) fn of(name: &str) -> Cost {
         "Text.fromCodePoints" => both(|a| items(len(a, 0)) / 2, inside),
 
         // ---------- lists ----------
-        "List.append" | "List.reverse" => before(|a| items(len(a, 0))),
-        "List.concat" | "Field.then" => before(|a| items(len(a, 0) + len(a, 1))),
+        // The block at the end is copied: half a full one, taking one call with another.
+        "List.append" => before(|a| items(len(a, 0).min(BLOCK / 2))),
+        "List.concat" => before(|a| match (len(a, 0), len(a, 1)) {
+            (0, _) | (_, 0) => 0,
+            (n, m) => cut(n) + cut(m),
+        }),
+        "List.reverse" => before(|a| items(len(a, 0))),
+        "Field.then" => before(|a| items(len(a, 0) + len(a, 1))),
         "List.sum" => before(|a| len(a, 0)),
         "List.range" => before(|a| (int(a, 1).saturating_sub(int(a, 0))).clamp(0, MAX_LIST as i64) as usize * 4),
         // A step for each call of the function, whose own steps come on top.

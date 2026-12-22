@@ -5,6 +5,7 @@
 //! `{page, body}`, or `{map, c}`. Nothing in it is ever raw HTML.
 
 use crate::eval::{R, encodable, fail};
+use crate::items::Items;
 use crate::value::*;
 use base64::Engine;
 use sha2::{Digest, Sha256};
@@ -222,7 +223,7 @@ fn any_flat(ns: &[Value], f: &mut impl FnMut(&Value) -> bool) -> bool {
     false
 }
 
-pub fn element(tag: &str, attrs: &[Value], children: &[Value]) -> R<Value> {
+pub fn element(tag: &str, attrs: &Items, children: &Items) -> R<Value> {
     if !is_tag(tag) {
         return fail("runtime", format!("{} is not an element name (lower case letters, digits and dashes)", utf16_slice(&quote(tag), 0, 80)));
     }

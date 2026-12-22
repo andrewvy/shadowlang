@@ -564,7 +564,7 @@ struct Responders {
 }
 
 impl Responders {
-    fn of(roles: &Value, dicts: &[Value]) -> Responders {
+    fn of<'a>(roles: &Value, dicts: impl IntoIterator<Item = &'a Value>) -> Responders {
         let mut rs = Responders::default();
         for (role, d) in roles.as_list().unwrap_or_default().iter().zip(dicts) {
             match role.as_str() {

@@ -1,8 +1,9 @@
 // ---------- Map ----------
 /// A sorted map from keys that have an Order. It is opaque: only these
 /// functions see the entries, so the order is always kept. The entries are a
-/// sorted list, found by halving: a lookup takes about log n comparisons, and
-/// an insert or remove copies the list once.
+/// sorted list, found by halving: a lookup, an insert and a remove each take
+/// about log n comparisons, and the new map shares the entries it has in
+/// common with the old one.
 doc Map
 
 /// A map from keys to values, sorted by key. Keys need an `Order`.

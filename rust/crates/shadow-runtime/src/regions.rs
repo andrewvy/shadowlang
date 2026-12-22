@@ -244,11 +244,14 @@ impl Runtime {
     /// `v` on the other side of the region's edge: the functions in it wrapped.
     fn cross(&self, v: &Value, c: &Cross, region: &Arc<Region>, inward: bool) -> R<Value> {
         self.charge_steps(1)?;
-        let all = |vs: &[Value], c: &Cross| vs.iter().map(|v| self.cross(v, c, region, inward)).collect::<R<Vec<Value>>>();
+        let one = |v: &Value, c: &Cross| self.cross(v, c, region, inward);
         Ok(match (c, v) {
             (Cross::Fn(ty), _) => Scoped::wrap(v.clone(), ty, region, inward),
-            (Cross::List(c), Value::List(xs)) => Value::list(all(xs, c)?),
-            (Cross::Option(c), Value::Ctor(o)) => Value::Ctor(Arc::new(CtorVal { c: o.c.clone(), a: all(&o.a, c)? })),
+            (Cross::List(c), Value::List(xs)) => Value::list(xs.iter().map(|x| one(x, c)).collect::<R<_>>()?),
+            (Cross::Option(c), Value::Ctor(o)) => {
+                let a = o.a.iter().map(|x| one(x, c)).collect::<R<_>>()?;
+                Value::Ctor(Arc::new(CtorVal { c: o.c.clone(), a }))
+            }
             (Cross::Named(t), _) => deeper(|| self.each_part(v, t, &mut |v, c| self.cross(v, c, region, inward).map(Some)))?,
             _ => v.clone(),
         })

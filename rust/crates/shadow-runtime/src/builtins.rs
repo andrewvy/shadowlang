@@ -4,6 +4,7 @@
 
 use crate::cost::{self, Cost};
 use crate::eval::{MAX_LIST, R, Runtime, fail, joined_size, sized};
+use crate::items::Items;
 use crate::value::*;
 use std::cmp::Ordering;
 
@@ -177,7 +178,7 @@ fn txt(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
-fn list(v: &Value) -> &[Value] {
+fn list(v: &Value) -> &Items {
     v.as_list().unwrap_or_default()
 }
 
@@ -298,20 +299,13 @@ fn pure(name: &str, a: &[Value]) -> Option<R<Value>> {
         }
         "List.length" => Value::Int(list(x()).len() as i64),
         "List.isEmpty" => Value::Bool(list(x()).is_empty()),
-        "List.append" => {
-            let mut v = list(x()).to_vec();
-            v.push(y().clone());
-            Value::list(v)
-        }
-        "List.concat" => {
-            let mut v = list(x()).to_vec();
-            v.extend_from_slice(list(y()));
-            Value::list(v)
-        }
-        "List.get" => {
-            let (xs, i) = (list(x()), int(y()));
-            Value::opt((i >= 0 && (i as usize) < xs.len()).then(|| xs[i as usize].clone()))
-        }
+        "List.append" => Value::items(list(x()).append(y().clone())),
+        "List.concat" => match (list(x()), list(y())) {
+            (_, ys) if ys.is_empty() => x().clone(),
+            (xs, _) if xs.is_empty() => y().clone(),
+            (xs, ys) => Value::items(xs.concat(ys)),
+        },
+        "List.get" => Value::opt(usize::try_from(int(y())).ok().and_then(|i| list(x()).get(i)).cloned()),
         "List.range" => {
             let (lo, hi) = (int(x()), int(y()));
             let n = hi.saturating_sub(lo);
@@ -320,7 +314,11 @@ fn pure(name: &str, a: &[Value]) -> Option<R<Value>> {
             }
             Value::list((0..n.max(0)).map(|i| Value::Int(lo + i)).collect())
         }
-        "List.reverse" => Value::list(list(x()).iter().rev().cloned().collect()),
+        "List.reverse" => {
+            let mut v = list(x()).to_vec();
+            v.reverse();
+            Value::list(v)
+        }
         "List.sum" => {
             let mut s: i64 = 0;
             for v in list(x()) {
