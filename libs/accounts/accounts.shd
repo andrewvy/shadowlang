@@ -1,0 +1,783 @@
+// shadowlang/accounts: people who sign in to an app, with a code sent by email or a passkey.
+//
+// The library keeps its own tables and brings its own pages under /account. An app mounts the
+// routes, says who may sign up and how mail goes out, and guards its own routes with `signedIn`.
+// Nothing that could sign someone in is kept as it is: session tokens and codes are hashed.
+
+// ---------- people ----------
+
+/// Someone with an account. `id` never changes and says nothing about them; the address is kept
+/// in small letters.
+pub type User = { id: Text, email: Text @Personal, name: Text, created: std.Instant }
+
+/// Everyone with an account, by id.
+pub table users: Table<Text, User>
+
+// The id of the person with an address.
+table addresses: Table<Text, Text>
+
+// What a person has, so theirs are found without reading everyone's.
+type Held = { sessions: List<Text>, passkeys: List<Text> }
+table held: Table<Text, Held>
+
+// A browser that is signed in, by the hash of its token.
+type Session = { user: Text, client: Text, created: Int, seen: Int }
+table sessions: Table<Text, Session>
+
+// A sign-in under way, by the hash of its browser's token. The code is hashed with that token,
+// so the rows alone say neither.
+type Attempt = { email: Text, code: Text, tries: Int, next: Text, expires: Int }
+table attempts: Table<Text, Attempt>
+
+// How much mail an address was sent since a moment.
+type Mailed = { count: Int, since: Int }
+table mailed: Table<Text, Mailed>
+
+type Key = { user: Text, name: Text, credential: passkeys.Credential, created: Int, used: Int }
+table keys: Table<Text, Key>
+
+// A challenge a passkey must sign, once. `user` is who is adding a passkey, None to sign in.
+type Challenge = { user: Option<Text>, expires: Int }
+table challenges: Table<Text, Challenge>
+
+// Addresses that may sign up when not everyone may.
+type Invite = { at: Int }
+table invites: Table<Text, Invite>
+
+fn internal.minute(): Int { 60000 }
+fn internal.day(): Int { 86400000 }
+
+/// The person with an address, if anyone has it.
+pub fn find(address: Text): Option<User> / {Db<addresses>, Db<users>} {
+  Option.andThen(Table.get(addresses, internal.tidyAddress(address)), fn(id: Text) => Table.get(users, id))
+}
+
+/// Gives a person another name.
+pub fn rename(id: Text, name: Text): Option<User> / {Db<users>} {
+  let short = std.Text.truncate(Text.trim(name), 80);
+  Table.update(users, id, fn(u: Option<User>) => Option.map(u, fn(x: User) => User { name: short, ..x }))
+}
+
+/// Deletes a person's account: their row, their passkeys, and every browser they are signed in
+/// on. What the app keeps about them is the app's to delete.
+pub fn remove(id: Text): Bool / {Db<users>, Db<addresses>, Db<held>, Db<sessions>, Db<keys>, Db<invites>} {
+  internal.together(fn() => match Table.get(users, id) {
+    None => false,
+    Some(u) => {
+      let h = internal.heldBy(id);
+      let _ = List.map(h.sessions, fn(s) => Table.delete(sessions, s));
+      let _ = List.map(h.passkeys, fn(k) => Table.delete(keys, k));
+      let _ = Table.delete(held, id);
+      let _ = Table.delete(addresses, u.email);
+      let _ = Table.delete(invites, u.email);
+      let _ = Table.delete(users, id);
+      true
+    }
+  })
+}
+
+fn internal.heldBy(id: Text): Held / {Db<held>} {
+  Option.withDefault(Table.get(held, id), Held { sessions: [], passkeys: [] })
+}
+
+// A transaction. When others keep getting in its way it tries on, until the request runs out.
+fn internal.together<a, e>(f: fn() -> a / {e}): a / {e} {
+  match Table.atomic(f) { Some(x) => x, None => internal.together(f) }
+}
+
+fn internal.tidyAddress(t: Text): Text { Text.lower(Text.trim(t)) }
+
+// One plain address that mail can go to, or None.
+fn internal.address(t: Text): Option<Text> {
+  let a = internal.tidyAddress(t);
+  let bad = List.length(std.Validate.email("email", a)) > 0 || Text.length(a) > 254 || Text.contains(a, " ") || Text.contains(a, "<") || Option.isSome(email.wrongWith(email.message(a, "", "")));
+  if bad { None } else { Some(a) }
+}
+
+fn internal.hash(t: Text): Text { std.Crypto.Digest.hex(std.Crypto.sha256(Bytes.fromText(t))) }
+fn internal.token(): Text / {Random} { std.Bytes.base64url(Random.bytes(32)) }
+
+// ---------- setting it up ----------
+
+/// Who may sign up. With `Invited`, only the addresses it names and those let in by
+/// [accounts.allow] or [accounts.invite]. People who have an account can always sign in.
+pub type Who = Anyone | Invited(List<Text>)
+
+/// How accounts work in an app. Start from [accounts.setup].
+pub type Setup<e> = {
+  site: Text,
+  origin: Text,
+  who: Who,
+  home: Text,
+  page: fn(Text, Html @Personal) -> Html,
+  deliver: fn(email.Message @Personal) -> Result<Text, email.Problem> @Personal / {e},
+}
+
+/// A setup where anyone may sign up, with this library's own pages.
+pub fn setup<e>(
+  /// The app's name, for pages, mail and the browser's passkey prompt.
+  site: Text,
+  /// The address people open it at, such as `https://app.example`. Passkeys work there only.
+  origin: Text,
+  /// Sends one message: a function of yours that calls a provider's library.
+  deliver: fn(email.Message @Personal) -> Result<Text, email.Problem> @Personal / {e},
+): Setup<{e}> {
+  Setup { site, origin, who: Anyone, home: "/", page: fn(title: Text, body: Html) => ui.page("${title} · ${site}", ui.topBar(ui.bar(site)), ui.noHead(), body), deliver }
+}
+
+// Passkeys belong to the host's name, without the scheme and port.
+fn internal.policy<e>(s: Setup<{e}>): passkeys.Policy {
+  let host = match std.Url.parse(s.origin) { Some(u) => u.host, None => s.origin };
+  passkeys.policy(host, [s.origin])
+}
+
+/// Lets an address sign up when only the invited may. False if it isn't an address.
+pub fn allow(address: Text): Bool / {Db<invites>, Clock} {
+  match internal.address(address) {
+    Some(a) => { Table.put(invites, a, Invite { at: Clock.now() }); true },
+    None => false,
+  }
+}
+
+/// Lets an address sign up and tells it so by mail. `by` is who invites, as the mail names them.
+pub fn invite<e>(s: Setup<{e}>, address: Text, by: Text): Result<Unit, Text> / {Db<invites>, Db<mailed>, Clock, Log, e} {
+  match internal.address(address) {
+    None => Err("that isn't an email address"),
+    Some(a) => {
+      let _ = allow(a);
+      let inviter = std.Text.truncate(std.Text.replace(std.Text.replace(by, "\r\n", " "), "\n", " "), 80);
+      internal.send(s, email.message(a, "${inviter} invited you to ${s.site}", "${inviter} invited you to ${s.site}. Sign in with this address:\n\n${s.origin}/account/signin\n"), a)
+    }
+  }
+}
+
+// ---------- mail ----------
+
+// At most five an hour to one address, whoever asks: that keeps an inbox from being flooded,
+// and leaves nobody enough codes to guess at.
+fn internal.mayMail(a: Text): Bool / {Db<mailed>, Clock} {
+  let now = Clock.now();
+  let hour = 60 * internal.minute();
+  internal.together(fn() => {
+    let past = Option.withDefault(Table.get(mailed, internal.hash(a)), Mailed { count: 0, since: now });
+    let m = if now - past.since < hour { past } else { Mailed { count: 0, since: now } };
+    if m.count >= 5 { false } else { Table.put(mailed, internal.hash(a), Mailed { count: m.count + 1, ..m }); true }
+  })
+}
+
+fn internal.send<e>(s: Setup<{e}>, m: email.Message, to: Text): Result<Unit, Text> / {Db<mailed>, Clock, Log, e} {
+  if internal.mayMail(to) { internal.sendNow(s, m) } else { Err("That address was sent a lot of mail in the last hour. Try again later.") }
+}
+
+fn internal.sendNow<e>(s: Setup<{e}>, m: email.Message): Result<Unit, Text> / {Log, e} {
+  match s.deliver(m) {
+    Ok(_) => Ok(()),
+    Err(why) => { Log.info(if email.canRetry(why) { "accounts: a mail wasn't taken; trying again may help" } else { "accounts: a mail was refused by its provider" }); Err("The mail could not be sent. Try again in a minute.") },
+  }
+}
+
+// ---------- signing in with a code ----------
+
+fn internal.digits(t: Text): Text { Text.join(List.filter(Text.chars(t), fn(c) => Option.isSome(Text.toInt(c))), "") }
+fn internal.spaced(code: Text): Text { Text.substring(code, 0, 4) ++ " " ++ Text.substring(code, 4, 8) }
+
+type Begun = { token: Text, code: Text }
+
+fn internal.begin(a: Text, next: Text): Begun / {Db<attempts>, Random, Clock} {
+  let token = internal.token();
+  let code = std.Text.padStart(Int.toText(Random.int(100000000)), 8, "0");
+  Table.put(attempts, internal.hash(token), Attempt { email: a, code: internal.hash(token ++ ":" ++ code), tries: 0, next, expires: Clock.now() + 10 * internal.minute() });
+  Begun { token, code }
+}
+
+fn internal.mayJoin(who: Who, a: Text): Bool / {Db<addresses>, Db<invites>} {
+  let named = match who { Anyone => true, Invited(them) => List.contains(List.map(them, internal.tidyAddress), a) };
+  named || Option.isSome(Table.get(addresses, a)) || Option.isSome(Table.get(invites, a))
+}
+
+// Every address is answered alike and gets a mail, so the page tells nobody who has an account.
+fn internal.ask<e>(s: Setup<{e}>, a: Text, next: Text): Result<Text, Text> / {Db<attempts>, Db<addresses>, Db<invites>, Db<mailed>, Random, Clock, Log, e} {
+  let b = internal.begin(a, next);
+  let m = if internal.mayJoin(s.who, a) {
+    email.message(a, "${internal.spaced(b.code)} is your ${s.site} code", "${internal.spaced(b.code)}\n\nEnter this code to sign in to ${s.site}. It works for 10 minutes, in the browser you asked from.\n\nIf you didn't ask for it, you can ignore this mail. Don't give the code to anyone.\n")
+  } else {
+    email.message(a, "Signing in to ${s.site}", "Someone, probably you, tried to sign in to ${s.site} with this address. It has no account there yet, and new people need an invitation. Ask someone who uses ${s.site} to invite you.\n")
+  };
+  std.Result.map(internal.send(s, m, a), fn(_sent) => b.token)
+}
+
+type Tried = Right(Attempt) | Wrong(Attempt) | Over
+
+fn internal.attempt(token: Text): Option<Attempt> / {Db<attempts>, Clock} {
+  let now = Clock.now();
+  Option.andThen(Table.get(attempts, internal.hash(token)), fn(t: Attempt) => if t.expires > now && t.tries < 5 { Some(t) } else { None })
+}
+
+// A code works once. Five wrong ones end the attempt.
+fn internal.tryCode(token: Text, code: Text): Tried / {Db<attempts>, Clock} {
+  let id = internal.hash(token);
+  internal.together(fn() => match internal.attempt(token) {
+    None => { let _ = Table.delete(attempts, id); Over },
+    Some(t) => if t.code == internal.hash(token ++ ":" ++ internal.digits(code)) {
+      let _ = Table.delete(attempts, id);
+      Right(t)
+    } else {
+      Table.put(attempts, id, Attempt { tries: t.tries + 1, ..t });
+      if t.tries + 1 >= 5 { Over } else { Wrong(t) }
+    }
+  })
+}
+
+// The person with an address that was just proven theirs, made now if there is none.
+fn internal.join(a: Text): User / {Db<addresses>, Db<users>, Random, Clock} {
+  let fresh = User { id: Bytes.hex(Random.bytes(16)), email: a, name: Option.withDefault(List.get(Text.split(a, "@"), 0), a), created: std.Time.fromMs(Clock.now()) };
+  internal.together(fn() => match find(a) {
+    Some(u) => u,
+    None => { Table.put(users, fresh.id, fresh); Table.put(addresses, a, fresh.id); fresh }
+  })
+}
+
+// ---------- sessions ----------
+
+/// A browser someone is signed in on. `id` names it to [accounts.endSession] and signs nobody in.
+pub type Device = { id: Text, client: Text, since: std.Instant, seen: std.Instant, here: Bool }
+
+// On the site's own address the name starts with __Host-, which no other host can set, not even
+// one next to it. Browsers want such a cookie Secure, which it can't be on http://localhost.
+fn internal.cookie(req: Request, name: Text): Text {
+  let host = Option.withDefault(Request.header(req, "host"), "");
+  if List.contains(["localhost", "127.0.0.1", "[::1]"], host) || Text.startsWith(host, "localhost:") || Text.startsWith(host, "127.0.0.1:") || Text.startsWith(host, "[::1]:") { name } else { "__Host-" ++ name }
+}
+
+fn internal.live(s: Session, now: Int): Bool { now - s.seen < 30 * internal.day() && now - s.created < 365 * internal.day() }
+
+// Signs a browser in and gives its token. Someone's oldest sessions end when they have over 50.
+fn internal.open(user: Text, client: Text): Text / {Db<sessions>, Db<held>, Random, Clock} {
+  let token = internal.token();
+  let now = Clock.now();
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    let all = List.append(h.sessions, internal.hash(token));
+    let over = List.length(all) - 50;
+    let _ = List.map(std.List.take(all, over), fn(id) => Table.delete(sessions, id));
+    Table.put(held, user, Held { sessions: std.List.drop(all, over), ..h });
+    Table.put(sessions, internal.hash(token), Session { user, client, created: now, seen: now })
+  });
+  token
+}
+
+type Here = { session: Text, user: User }
+
+fn internal.here(req: Request): Option<Here> / {Db<sessions>, Db<users>, Clock} {
+  let now = Clock.now();
+  let token = Request.cookie(req, internal.cookie(req, "session"))?;
+  let id = internal.hash(token);
+  let s = Table.get(sessions, id)?;
+  if !internal.live(s, now) { None } else {
+    let user = Table.get(users, s.user)?;
+    let _ = if now - s.seen > 60 * internal.minute() { Table.update(sessions, id, fn(x: Option<Session>) => Option.map(x, fn(y: Session) => Session { seen: now, ..y })) } else { None };
+    Some(Here { session: id, user })
+  }
+}
+
+/// Who is signed in, for a page that anyone may see.
+pub fn who(req: Request): Option<User> / {Db<sessions>, Db<users>, Clock} {
+  Option.map(internal.here(req), fn(h: Here) => h.user)
+}
+
+/// The guard for routes that need someone signed in: `Route.with(accounts.signedIn, routes)`,
+/// whose handlers take the [accounts.User] first. A page sends anyone else to sign in and brings
+/// them back; any other request is answered 401.
+pub fn signedIn(req: Request): Result<User, Response> / {Db<sessions>, Db<users>, Clock} {
+  match who(req) {
+    Some(u) => Ok(u),
+    None => if Request.method(req) == "GET" && Text.contains(Option.withDefault(Request.header(req, "accept"), ""), "text/html") {
+      Err(Response.redirect("/account/signin?next=" ++ std.Url.encodeQueryValue(Request.path(req))))
+    } else {
+      Err(Response.error(401, "sign in first"))
+    },
+  }
+}
+
+/// The browsers someone is signed in on, the last one used first. `here` marks the one that asks.
+pub fn devices(req: Request, user: Text): List<Device> / {Db<held>, Db<sessions>, Clock} {
+  let now = Clock.now();
+  let ids = internal.heldBy(user).sessions;
+  let mine = Option.withDefault(Option.map(Request.cookie(req, internal.cookie(req, "session")), internal.hash), "");
+  let rows = std.List.zip(ids, Table.getMany(sessions, ids));
+  let live = std.List.filterMap(rows, fn(p) => Option.andThen(p.second, fn(s: Session) => if internal.live(s, now) {
+    Some(Device { id: p.first, client: s.client, since: std.Time.fromMs(s.created), seen: std.Time.fromMs(s.seen), here: p.first == mine })
+  } else { None }));
+  List.reverse(std.List.sortBy(live, fn(d: Device) => std.Time.toMs(d.seen)))
+}
+
+/// Signs one of someone's browsers out. False if it isn't theirs.
+pub fn endSession(user: Text, id: Text): Bool / {Db<held>, Db<sessions>} {
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    if !List.contains(h.sessions, id) { false } else {
+      Table.put(held, user, Held { sessions: List.filter(h.sessions, fn(x) => x != id), ..h });
+      Table.delete(sessions, id);
+      true
+    }
+  })
+}
+
+/// Signs someone out everywhere, or everywhere but on the browser `except` names.
+pub fn endSessions(user: Text, except: Option<Text>): Unit / {Db<held>, Db<sessions>} {
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    let _ = List.map(h.sessions, fn(id) => if Some(id) == except { () } else { Table.delete(sessions, id) });
+    Table.put(held, user, Held { sessions: List.filter(h.sessions, fn(id) => Some(id) == except), ..h })
+  })
+}
+
+// The rows of a table that have run out, with their keys.
+fn internal.past<r, e>(t: Table<Text, r, {e}>, over: fn(r) -> Bool): List<std.Pair<Text, r>> / {e} {
+  let ks = Table.keys(t);
+  std.List.filterMap(std.List.zip(ks, Table.getMany(t, ks)), fn(p) => Option.andThen(p.second, fn(x: r) => if over(x) { Some(std.Pair { first: p.first, second: x }) } else { None }))
+}
+
+/// Clears away what has run out: old sessions, codes and challenges. Run it on a schedule.
+pub fn tidy(): Unit / {Db<sessions>, Db<held>, Db<attempts>, Db<challenges>, Db<mailed>, Clock} {
+  let now = Clock.now();
+  let _ = List.map(internal.past(attempts, fn(a) => a.expires < now), fn(p) => Table.delete(attempts, p.first));
+  let _ = List.map(internal.past(challenges, fn(c) => c.expires < now), fn(p) => Table.delete(challenges, p.first));
+  let _ = List.map(internal.past(mailed, fn(m) => now - m.since > internal.day()), fn(p) => Table.delete(mailed, p.first));
+  let _ = List.map(internal.past(sessions, fn(x) => !internal.live(x, now)), fn(p) => endSession(p.second.user, p.first));
+  ()
+}
+
+// "Firefox on Windows", from what the browser says about itself.
+fn internal.client(req: Request): Text {
+  let ua = Option.withDefault(Request.header(req, "user-agent"), "");
+  let pick = fn(known: List<std.Pair<Text, Text>>, other: Text) => match std.List.find(known, fn(p) => Text.contains(ua, p.first)) { Some(p) => p.second, None => other };
+  let browser = pick([std.Pair { first: "Edg/", second: "Edge" }, std.Pair { first: "OPR/", second: "Opera" }, std.Pair { first: "Firefox/", second: "Firefox" }, std.Pair { first: "FxiOS/", second: "Firefox" }, std.Pair { first: "Chrome/", second: "Chrome" }, std.Pair { first: "CriOS/", second: "Chrome" }, std.Pair { first: "Safari/", second: "Safari" }], "A browser");
+  let system = pick([std.Pair { first: "iPhone", second: "iPhone" }, std.Pair { first: "iPad", second: "iPad" }, std.Pair { first: "Android", second: "Android" }, std.Pair { first: "Mac OS X", second: "Mac" }, std.Pair { first: "Windows", second: "Windows" }, std.Pair { first: "CrOS", second: "ChromeOS" }, std.Pair { first: "Linux", second: "Linux" }], "");
+  if system == "" { browser } else { "${browser} on ${system}" }
+}
+
+// ---------- passkeys ----------
+
+/// A passkey someone added. `id` names it to [accounts.removePasskey].
+pub type Passkey = { id: Text, name: Text, created: std.Instant, used: std.Instant }
+
+/// Someone's passkeys, the oldest first.
+pub fn passkeysOf(user: Text): List<Passkey> / {Db<held>, Db<keys>} {
+  let ids = internal.heldBy(user).passkeys;
+  std.List.filterMap(std.List.zip(ids, Table.getMany(keys, ids)), fn(p) => Option.map(p.second, fn(k: Key) => Passkey { id: p.first, name: k.name, created: std.Time.fromMs(k.created), used: std.Time.fromMs(k.used) }))
+}
+
+/// Takes a passkey away. False if it isn't theirs.
+pub fn removePasskey(user: Text, id: Text): Bool / {Db<held>, Db<keys>} {
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    if !List.contains(h.passkeys, id) { false } else {
+      Table.put(held, user, Held { passkeys: List.filter(h.passkeys, fn(x) => x != id), ..h });
+      Table.delete(keys, id);
+      true
+    }
+  })
+}
+
+fn internal.challenge(user: Option<Text>): Bytes / {Db<challenges>, Random, Clock} {
+  let c = Random.bytes(32);
+  Table.put(challenges, std.Bytes.base64url(c), Challenge { user, expires: Clock.now() + 5 * internal.minute() });
+  c
+}
+
+// The challenge an answer signed, used up whatever comes of it.
+fn internal.spend(answer: Json, user: Option<Text>): Option<Bytes> / {Db<challenges>, Clock} {
+  let now = Clock.now();
+  let id = passkeys.clientChallenge(answer)?;
+  let c = internal.together(fn() => { let c = Table.get(challenges, id); let _ = Table.delete(challenges, id); c })?;
+  if c.user == user && c.expires > now { std.Bytes.fromBase64url(id) } else { None }
+}
+
+fn internal.addPasskey<e>(s: Setup<{e}>, user: Text, name: Text, answer: Json): Result<Unit, Text> / {Db<challenges>, Db<keys>, Db<held>, Clock} {
+  let now = Clock.now();
+  let c = match internal.spend(answer, Some(user)) { Some(b) => Ok(b), None => Err("the challenge was not ours, or too old") }?;
+  let r = std.Result.mapErr(passkeys.verifyRegistration(internal.policy(s), answer, c), passkeys.describe)?;
+  internal.together(fn() => {
+    let h = internal.heldBy(user);
+    if List.length(h.passkeys) >= 20 { Err("this account has 20 passkeys already") }
+    else if !Table.insert(keys, r.credential.id, Key { user, name, credential: r.credential, created: now, used: now }) { Err("that passkey is already on an account") }
+    else { Table.put(held, user, Held { passkeys: List.append(h.passkeys, r.credential.id), ..h }); Ok(()) }
+  })
+}
+
+fn internal.checkPasskey<e>(s: Setup<{e}>, answer: Json): Result<Text, Text> / {Db<challenges>, Db<keys>, Clock} {
+  let now = Clock.now();
+  let id = Option.withDefault(Option.andThen(Json.get(answer, "credentialId"), Json.text), "");
+  let c = match internal.spend(answer, None) { Some(b) => Ok(b), None => Err("the challenge was not ours, or too old") }?;
+  internal.together(fn() => match Table.get(keys, id) {
+    None => Err("no account has that passkey"),
+    Some(k) => match passkeys.verifyAssertion(internal.policy(s), answer, k.credential, c) {
+      Err(why) => Err(passkeys.describe(why)),
+      Ok(ok) => { Table.put(keys, id, Key { credential: passkeys.Credential { signCount: ok.signCount, ..k.credential }, used: now, ..k }); Ok(k.user) }
+    }
+  })
+}
+
+// ---------- the pages ----------
+
+/// The library's routes, all under /account. Mount them behind a guard that gives your
+/// [accounts.Setup]: `Route.with(app.accounts, accounts.routes())`.
+///
+/// They are GET /account/signin and /account (someone's name, passkeys and browsers), and what
+/// their forms send to. Forms from another site are refused.
+pub fn routes<e>(): Router<Setup<{e}>> {
+  Router.routes([Route.with(internal.sameSite, Router.routes([
+    Route.get("/account/signin", internal.signinPage),
+    Route.post("/account/signin", internal.signinSent),
+    Route.get("/account/code", internal.codePage),
+    Route.post("/account/code", internal.codeSent),
+    Route.post("/account/passkey/signin/begin", internal.passkeyBegin),
+    Route.post("/account/passkey/signin/finish", internal.passkeyFinish),
+    Route.get("/account", internal.accountPage),
+    Route.post("/account/name", internal.nameSent),
+    Route.post("/account/signout", internal.signout),
+    Route.post("/account/sessions/end", internal.endSent),
+    Route.post("/account/passkeys/begin", internal.addBegin),
+    Route.post("/account/passkeys/finish", internal.addFinish),
+    Route.post("/account/passkeys/remove", internal.removeSent),
+  ]))])
+}
+
+// A form on another site can't sign anyone in or out: what changes something must come from
+// the setup's own address. Browsers always say where a form was.
+fn internal.sameSite<e>(s: Setup<{e}>, req: Request): Result<Setup<{e}>, HttpError> {
+  let ok = Request.method(req) == "GET" || Request.method(req) == "HEAD" || Option.withDefault(Request.header(req, "origin"), s.origin) == s.origin;
+  if ok { Ok(s) } else { Err(HttpError.forbidden("this form was not on ${s.origin}")) }
+}
+
+// Where to go after signing in: a path of this site, or the setup's home.
+fn internal.next<e>(s: Setup<{e}>, t: Option<Text>): Text {
+  match t { Some(p) => if std.Url.isLocalPath(p) && Text.length(p) <= 500 { p } else { s.home }, None => s.home }
+}
+
+fn internal.html(status: Int, page: Html): Response { Response.withHeader(Response.html(status, page), "cache-control", "no-store") }
+
+// So many a minute from one network address, which a whole office may share.
+fn internal.slowed<e>(req: Request, what: Text, perMinute: Int, f: fn() -> Response / {RateLimit, e}): Response / {RateLimit, e} {
+  let wait = RateLimit.take("accounts:${what}:${Request.clientIp(req)}", perMinute, 2 * perMinute);
+  if wait > 0 { Response.withHeader(Response.error(429, "too many tries; wait a moment"), "retry-after", Int.toText(wait)) } else { f() }
+}
+
+// Signs the browser in, on an answer that says where it goes next.
+fn internal.enter(req: Request, user: Text, res: Response): Response / {Db<sessions>, Db<held>, Random, Clock} {
+  let token = internal.open(user, internal.client(req));
+  Response.withCookieFor(res, internal.cookie(req, "session"), token, 365 * 86400)
+}
+
+fn internal.wide(kind: ui.ButtonKind): css.Style { css.all([ui.buttonStyle(kind), ui.styles.big(), ui.styles.wide()]) }
+
+fn internal.wrong(text: Text): Html { if text == "" { ui.none() } else { ui.notice(ui.Danger, text, "") } }
+
+fn internal.signinHtml<e>(s: Setup<{e}>, next: Text, address: Text, problem: Text): Html {
+  s.page("Sign in", ui.narrow(<>
+    <h1>Sign in to {s.site}</h1>
+    {internal.wrong(problem)}
+    <form class={ui.styles.form()} method="post" action="/account/signin">
+      <input type="hidden" name="next" value={next} />
+      {ui.field("Email", <input type="email" name="email" value={address} autocomplete="email" required autofocus />, if s.who == Anyone { "We send you a code. If you are new, that makes your account." } else { "We send you a code." })}
+      <button class={internal.wide(ui.Primary)}>Send me a code</button>
+    </form>
+    <form live live-passkey="signin" live-done={next} action="/account/passkey/signin/begin" method="post">
+      <button class={internal.wide(ui.Secondary)}>Use a passkey</button>
+    </form>
+  </>))
+}
+
+fn internal.signinPage<e>(s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Clock} {
+  let next = internal.next(s, Request.query(req, "next"));
+  if Option.isSome(who(req)) { Response.redirect(next) } else { internal.html(200, internal.signinHtml(s, next, "", "")) }
+}
+
+fn internal.signinSent<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, Db<addresses>, Db<invites>, Db<mailed>, Random, Clock, Log, RateLimit, e} {
+  let next = internal.next(s, Request.form(req, "next"));
+  let typed = Option.withDefault(Request.form(req, "email"), "");
+  internal.slowed(req, "mail", 10, fn() => match internal.address(typed) {
+    None => internal.html(422, internal.signinHtml(s, next, typed, "That isn't an email address.")),
+    Some(a) => match internal.ask(s, a, next) {
+      Err(why) => internal.html(503, internal.signinHtml(s, next, typed, why)),
+      Ok(token) => Response.withCookieFor(Response.redirect("/account/code"), internal.cookie(req, "signin"), token, 600),
+    },
+  })
+}
+
+fn internal.codeHtml<e>(s: Setup<{e}>, t: Attempt, problem: Text): Html {
+  s.page("Enter the code", ui.narrow(<>
+    <div class={ui.styles.intro()}><h1>Check your mail</h1><p>We sent a code to <strong>{t.email}</strong>. It works for 10 minutes.</p></div>
+    {internal.wrong(problem)}
+    <form class={ui.styles.form()} method="post" action="/account/code">
+      {ui.field("Code", <input class={ui.styles.codeInput()} name="code" inputmode="numeric" autocomplete="one-time-code" required autofocus />, "Eight digits.")}
+      <button class={internal.wide(ui.Primary)}>Sign in</button>
+    </form>
+    <p><a href={"/account/signin?next=" ++ std.Url.encodeQueryValue(t.next)}>Use another address, or get a new code</a></p>
+  </>))
+}
+
+fn internal.codePage<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, Clock} {
+  match Option.andThen(Request.cookie(req, internal.cookie(req, "signin")), internal.attempt) {
+    Some(t) => internal.html(200, internal.codeHtml(s, t, "")),
+    None => Response.redirect("/account/signin"),
+  }
+}
+
+fn internal.codeSent<e>(s: Setup<{e}>, req: Request): Response / {Db<attempts>, Db<addresses>, Db<users>, Db<invites>, Db<sessions>, Db<held>, Random, Clock, RateLimit} {
+  let token = Option.withDefault(Request.cookie(req, internal.cookie(req, "signin")), "");
+  let over = fn() => internal.html(422, internal.signinHtml(s, s.home, "", "That code has run out. Ask for a new one."));
+  internal.slowed(req, "try", 60, fn() => match internal.tryCode(token, Option.withDefault(Request.form(req, "code"), "")) {
+    Over => over(),
+    Wrong(t) => internal.html(422, internal.codeHtml(s, t, "That isn't the code.")),
+    Right(t) => if !internal.mayJoin(s.who, t.email) { over() } else {
+      Response.expireCookie(internal.enter(req, internal.join(t.email).id, Response.redirect(t.next)), internal.cookie(req, "signin"))
+    },
+  })
+}
+
+fn internal.passkeyBegin<e>(s: Setup<{e}>, req: Request): Response / {Db<challenges>, Random, Clock, RateLimit} {
+  internal.slowed(req, "try", 60, fn() => Response.json(200, passkeys.requestOptions(internal.policy(s), internal.challenge(None), [])))
+}
+
+fn internal.passkeyFinish<e>(s: Setup<{e}>, req: Request): Response / {Db<challenges>, Db<keys>, Db<sessions>, Db<held>, Random, Clock, Log, RateLimit} {
+  internal.slowed(req, "try", 60, fn() => match internal.checkPasskey(s, internal.part(req, "assertion")) {
+    Ok(user) => internal.enter(req, user, Response.json(200, Json.object([], []))),
+    Err(why) => { Log.info("accounts: a passkey was refused: " ++ why); Response.error(401, "That passkey didn't work here. Sign in with a code instead.") },
+  })
+}
+
+fn internal.part(req: Request, name: Text): Json {
+  Option.withDefault(Option.andThen(Json.parse(Request.body(req)), fn(j: Json) => Json.get(j, name)), Json.from(()))
+}
+
+// ---------- someone's own page ----------
+
+fn internal.mine<e>(req: Request, f: fn(Here) -> Response / {e}): Response / {Db<sessions>, Db<users>, Clock, e} {
+  match internal.here(req) {
+    Some(h) => f(h),
+    None => match signedIn(req) { Err(r) => r, Ok(_) => Response.error(401, "sign in first") },
+  }
+}
+
+fn internal.accountHtml<e>(s: Setup<{e}>, me: User, keyring: List<Passkey>, on: List<Device>): Html @Personal {
+  let day = fn(t: std.Instant) => Text.substring(std.Time.iso(t), 0, 10);
+  let small = fn(label: Text, about: Text) => <button class={ui.buttonStyle(ui.Secondary)} aria-label={about}>{label}</button>;
+  s.page("Your account", <div class={css.all([ui.styles.stack(), ui.styles.form()])}>
+    <h1>Your account</h1>
+    <form class={ui.styles.form()} method="post" action="/account/name">
+      {ui.field("Name", <input name="name" value={me.name} maxlength="80" autocomplete="name" required />, "You sign in as ${me.email}.")}
+      <div>{ui.button(ui.Secondary, "Save")}</div>
+    </form>
+    <section class={ui.styles.section()}>
+      <h2>Passkeys</h2>
+      <p>Sign in with your fingerprint, face or a security key, without waiting for mail.</p>
+      {if List.isEmpty(keyring) { ui.none() } else { ui.table(["Passkey", "Added", "Last used", ""], <>{List.map(keyring, fn(k) => <tr><td>{k.name}</td><td>{day(k.created)}</td><td>{day(k.used)}</td><td>
+        <form method="post" action="/account/passkeys/remove"><input type="hidden" name="id" value={k.id} />{small("Remove", "Remove " ++ k.name)}</form></td></tr>)}</>) }}
+      <form live live-passkey="create" action="/account/passkeys/begin" method="post">{ui.button(ui.Secondary, "Add a passkey")}</form>
+    </section>
+    <section class={ui.styles.section()}>
+      <h2>Where you are signed in</h2>
+      {ui.table(["Browser", "Since", "Last seen", ""], <>{List.map(on, fn(d) => <tr><td>{d.client}</td><td>{day(d.since)}</td><td>{day(d.seen)}</td><td>
+        {if d.here { <>This browser</> } else { <form method="post" action="/account/sessions/end"><input type="hidden" name="id" value={d.id} />{small("Sign out", "Sign out " ++ d.client)}</form> }}</td></tr>)}</>)}
+      <div class={ui.styles.row()}>
+        <form method="post" action="/account/signout">{ui.button(ui.Destructive, "Sign out")}</form>
+        {if List.length(on) > 1 { <form method="post" action="/account/sessions/end">{ui.button(ui.Secondary, "Sign out everywhere else")}</form> } else { ui.none() }}
+      </div>
+    </section>
+  </div>)
+}
+
+fn internal.accountPage<e>(s: Setup<{e}>, req: Request): Response @Personal / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Clock} {
+  internal.mine(req, fn(h) => internal.html(200, internal.accountHtml(s, h.user, passkeysOf(h.user.id), devices(req, h.user.id))))
+}
+
+fn internal.nameSent<e>(_s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Clock} {
+  internal.mine(req, fn(h) => {
+    let name = Option.withDefault(Request.form(req, "name"), "");
+    let _ = if std.Text.isBlank(name) { None } else { rename(h.user.id, name) };
+    Response.redirect("/account")
+  })
+}
+
+fn internal.signout<e>(s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Db<held>, Clock} {
+  let _ = match internal.here(req) { Some(h) => endSession(h.user.id, h.session), None => false };
+  Response.expireCookie(Response.redirect(s.home), internal.cookie(req, "session"))
+}
+
+// One browser, or without an id every other one.
+fn internal.endSent<e>(_s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Db<held>, Clock} {
+  internal.mine(req, fn(h) => {
+    match Request.form(req, "id") {
+      Some(id) => { let _ = endSession(h.user.id, id); () },
+      None => endSessions(h.user.id, Some(h.session)),
+    };
+    Response.redirect("/account")
+  })
+}
+
+fn internal.addBegin<e>(s: Setup<{e}>, req: Request): Response @Personal / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Db<challenges>, Random, Clock} {
+  internal.mine(req, fn(h) => {
+    let has = std.List.filterMap(Table.getMany(keys, internal.heldBy(h.user.id).passkeys), fn(k) => Option.map(k, fn(x: Key) => x.credential));
+    let person = passkeys.User { id: Bytes.fromText(h.user.id), name: h.user.email, displayName: h.user.name };
+    Response.json(200, passkeys.creationOptions(internal.policy(s), person, internal.challenge(Some(h.user.id)), has))
+  })
+}
+
+// Whoever adds a passkey can sign in from then on, so the person is told by mail, whatever else
+// their address was sent.
+fn internal.addFinish<e>(s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Db<challenges>, Clock, Log, e} {
+  internal.mine(req, fn(h) => match internal.addPasskey(s, h.user.id, internal.client(req), internal.part(req, "registration")) {
+    Err(why) => { Log.info("accounts: a new passkey was refused: " ++ why); Response.error(422, "That passkey could not be added.") },
+    Ok(_) => {
+      let _ = internal.sendNow(s, email.message(h.user.email, "A passkey was added to your ${s.site} account", "A passkey was added to your account from ${internal.client(req)}.\n\nIf that wasn't you, remove it and sign out everywhere else:\n\n${s.origin}/account\n"));
+      Response.json(201, Json.object([], []))
+    },
+  })
+}
+
+fn internal.removeSent<e>(_s: Setup<{e}>, req: Request): Response / {Db<sessions>, Db<users>, Db<held>, Db<keys>, Clock} {
+  internal.mine(req, fn(h) => {
+    let _ = removePasskey(h.user.id, Option.withDefault(Request.form(req, "id"), ""));
+    Response.redirect("/account")
+  })
+}
+
+// ---------- in tests ----------
+
+/// A request from a browser where this address is signed in, to test an app's own routes with.
+/// Only tests can call it: no environment grants `Test`.
+pub fn asUser(req: Request, address: Text): Request / {Db<addresses>, Db<users>, Db<sessions>, Db<held>, Random, Clock, Test} {
+  let _ = Router.handle(Router.routes([]), req);
+  Request.withCookie(req, internal.cookie(req, "session"), internal.open(internal.join(internal.tidyAddress(address)).id, "A test"))
+}
+
+// Mail in these tests goes to the plain store: the subjects, one a line.
+fn internal.testMail(m: email.Message @Personal): Result<Text, email.Problem> / {Db} {
+  Db.put("mail", internal.testSent() ++ m.subject ++ "\n");
+  Ok("test")
+}
+fn internal.testSent(): Text / {Db} { Option.withDefault(Db.get("mail"), "") }
+fn internal.testOpen(_req: Request): Result<Setup<{Db}>, HttpError> { Ok(setup("Acme", "https://acme.example", internal.testMail)) }
+fn internal.testClosed(_req: Request): Result<Setup<{Db}>, HttpError> { Ok(Setup { who: Invited(["Ada@example.com"]), ..setup("Acme", "https://acme.example", internal.testMail) }) }
+
+// The cookie an answer sets, as the browser would send it back.
+fn internal.carry(req: Request, name: Text, res: Response): Request {
+  let c = Option.withDefault(Response.header(res, "set-cookie"), "");
+  let value = Option.withDefault(List.get(Text.split(Option.withDefault(List.get(Text.split(c, ";"), 0), ""), "="), 1), "");
+  Request.withCookie(req, "__Host-" ++ name, value)
+}
+
+fn internal.testAsk(address: Text): Request { Request.new("POST", "/account/signin", "next=%2Fnotes&email=" ++ std.Url.encodeForm(address)) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") }
+fn internal.testCode(code: Text): Request { Request.new("POST", "/account/code", "code=" ++ std.Url.encodeForm(code)) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") }
+
+fn internal.testApp(): Router { Router.routes([Route.with(internal.testOpen, routes())]) }
+
+test aCodeSignsInOnce {
+  let app = internal.testApp();
+  let asked = Router.handle(app, internal.testAsk(" Ada@Example.com "));
+  let send = internal.carry(internal.testCode(Text.substring(internal.testSent(), 0, 9)), "signin", asked);
+  let first = Router.handle(app, send);
+  let second = Router.handle(app, send);
+  let me = who(internal.carry(Request.new("GET", "/", ""), "session", first));
+  Response.header(first, "location") == Some("/notes") && Option.map(me, fn(u) => u.email == "ada@example.com" && u.name == "ada") == Some(true) && Response.status(second) == 422
+}
+
+test aCodeNeedsItsBrowser {
+  let app = internal.testApp();
+  let _ada = Router.handle(app, internal.testAsk("ada@example.com"));
+  let code = Text.substring(internal.testSent(), 0, 9);
+  let eve = Router.handle(app, internal.testAsk("eve@example.com"));
+  Response.status(Router.handle(app, internal.carry(internal.testCode(code), "signin", eve))) == 422 && Table.count(sessions) == 0
+}
+
+test fiveWrongCodesEndIt {
+  let b = internal.begin("ada@example.com", "/");
+  let wrong = if b.code == "00000000" { "11111111" } else { "00000000" };
+  let tried = List.map(List.range(0, 5), fn(_n) => match internal.tryCode(b.token, wrong) { Wrong(_) => "wrong", Over => "over", Right(_) => "right" });
+  tried == ["wrong", "wrong", "wrong", "wrong", "over"] && match internal.tryCode(b.token, b.code) { Over => true, _ => false }
+}
+
+test onlyTheInvitedGetACode {
+  let app = Router.routes([Route.with(internal.testClosed, routes())]);
+  let before = Router.handle(app, internal.testAsk("bo@example.com"));
+  let none = internal.testSent();
+  let _ = allow("Bo@example.com");
+  let after = Router.handle(app, internal.testAsk("bo@example.com"));
+  internal.mayJoin(Invited(["Ada@example.com"]), "ada@example.com") && none == "Signing in to Acme\n" && Text.contains(internal.testSent(), " is your Acme code") && Response.header(before, "location") == Response.header(after, "location")
+}
+
+test anAddressGetsFiveMailsAnHour {
+  List.map(List.range(0, 7), fn(_n) => internal.mayMail("ada@example.com")) == [true, true, true, true, true, false, false] && internal.mayMail("bo@example.com")
+}
+
+test onlyOneAddressIsAnAddress {
+  List.map(["ada@example.com", " ADA@example.com", "ada", "ada@example.com, eve@example.com", "Ada <ada@example.com>", "ada@example.com\nBcc: eve@example.com", ""], fn(a) => Option.isSome(internal.address(a))) == [true, true, false, false, false, false, false]
+}
+
+test signingInStaysOnThisSite {
+  let s = setup("Acme", "https://acme.example", fn(_m) => Ok(""));
+  List.map(["/notes?x=1", "//evil.example", "https://evil.example", "/\\evil.example"], fn(p) => internal.next(s, Some(p))) == ["/notes?x=1", "/", "/", "/"]
+}
+
+test guardsSendPagesToSignIn {
+  let page = Request.new("GET", "/notes", "") |> Request.withHeader("accept", "text/html,*/*");
+  let to = match signedIn(page) { Err(r) => Response.header(r, "location"), Ok(_) => None };
+  let api = match signedIn(Request.new("POST", "/notes", "")) { Err(r) => Response.status(r), Ok(_) => 200 };
+  Text.startsWith(Option.withDefault(to, ""), "/account/signin?next=") && api == 401 && std.Result.isOk(signedIn(asUser(page, "ada@example.com")))
+}
+
+test sessionsEnd {
+  let one = asUser(Request.new("GET", "/", ""), "ada@example.com");
+  let two = asUser(Request.new("GET", "/", ""), "ada@example.com");
+  let id = Option.withDefault(Option.map(who(one), fn(u) => u.id), "");
+  let bo = Option.withDefault(Option.map(who(asUser(Request.new("GET", "/", ""), "bo@example.com")), fn(u) => u.id), "");
+  let other = Option.withDefault(Option.map(std.List.find(devices(one, id), fn(d) => !d.here), fn(d) => d.id), "");
+  let notHis = endSession(bo, other);
+  let hers = endSession(id, other);
+  let left = Option.isSome(who(one)) && std.Option.isNone(who(two));
+  endSessions(id, None);
+  !notHis && hers && left && std.Option.isNone(who(one)) && Table.count(sessions) == 1
+}
+
+test removingLeavesNothing {
+  let req = asUser(Request.new("GET", "/", ""), "ada@example.com");
+  let id = Option.withDefault(Option.map(who(req), fn(u) => u.id), "");
+  let gone = remove(id);
+  gone && !remove(id) && std.Option.isNone(who(req)) && std.Option.isNone(find("ada@example.com")) && Table.count(sessions) + Table.count(held) + Table.count(addresses) == 0
+}
+
+test formsFromOtherSitesAreRefused {
+  let req = internal.testAsk("ada@example.com") |> Request.withHeader("host", "acme.example") |> Request.withHeader("origin", "https://evil.example");
+  Response.status(Router.handle(internal.testApp(), req)) == 403
+}
+
+fn internal.testAnswer(c: Bytes): Json {
+  Json.object(["clientDataJSON"], [Json.from(std.Bytes.base64url(Bytes.fromText("{\"challenge\":\"${std.Bytes.base64url(c)}\"}")))])
+}
+
+test aChallengeIsSpentOnce {
+  let c = internal.challenge(Some("u1"));
+  let said = internal.testAnswer(c);
+  let toSignIn = internal.spend(said, None);
+  let again = internal.spend(said, Some("u1"));
+  let d = internal.challenge(None);
+  let next = internal.testAnswer(d);
+  std.Option.isNone(toSignIn) && std.Option.isNone(again) && Option.isSome(internal.spend(next, None)) && std.Option.isNone(internal.spend(next, None))
+}
+
+test tidyKeepsWhatIsGood {
+  let req = asUser(Request.new("GET", "/", ""), "ada@example.com");
+  let b = internal.begin("ada@example.com", "/");
+  Table.put(attempts, "old", Attempt { email: "x@example.com", code: "", tries: 0, next: "/", expires: Clock.now() - 1 });
+  Table.put(sessions, "old", Session { user: "nobody", client: "", created: 0, seen: 0 });
+  tidy();
+  Option.isSome(who(req)) && Option.isSome(internal.attempt(b.token)) && Table.count(attempts) == 1
+}
+
+test namesBrowsers {
+  let on = fn(ua: Text) => internal.client(Request.new("GET", "/", "") |> Request.withHeader("user-agent", ua));
+  on("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36") == "Chrome on Mac"
+    && on("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1") == "Safari on iPhone" && on("curl/8") == "A browser"
+}

@@ -40,8 +40,10 @@ A message is plain data, so a job can carry it and the person doesn't wait for t
 `send` gives the provider's id for the message, or a [email.Problem]. `Refused` won't get better by trying again; `TryLater` might, and [email.canRetry] tells them apart. An address that isn't exactly one is refused before it leaves, so what a stranger typed can't add recipients:
 
 ```shadow
-email.wrongWith(email.message("ada@example.com, bo@example.com", "Hi", "")) == Some("not one address: ada@example.com, bo@example.com")
+email.wrongWith(email.message("ada@example.com, bo@example.com", "Hi", "")) == Some("something that isn't exactly one address")
 ```
+
+Mail is personal data, and so is what a provider says of it, which may repeat an address. So neither can be logged by accident, and a function that gives back what `send` answered says so in its type: `Result<Text, email.Problem> @Personal`. Log [email.canRetry] instead.
 
 ## Testing
 
