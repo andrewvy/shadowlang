@@ -16,7 +16,9 @@ use futures::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp};
+use shadow_core::ast::{Def, LibDef};
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
+use shadow_lang::print::print_pin;
 use shadow_store::PARALLEL_READS;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -409,7 +411,16 @@ impl Comparison {
             };
             let effs = |f: Option<(String, Vec<String>)>| f.map(|x| x.1).unwrap_or_default();
             let (ew, ei) = (effs(facts.0), effs(facts.1));
-            let lines = line_diff(&old, &new);
+            // A library brings names by the hundred, so it shows which version it is, and what came
+            // and went with it.
+            let lib = |h: &Option<String>| h.as_deref().and_then(|h| cb.try_def(h)).and_then(|d| if let Def::Lib(l) = &*d { Some(l.clone()) } else { None });
+            let lines = match (lib(&b), lib(&a)) {
+                (None, None) => line_diff(&old, &new),
+                (x, y) => {
+                    let shown = |name: &str, one: Option<&LibDef>, other: Option<&LibDef>, text: &str| one.map_or(text.into(), |l| print_pin(name, l, other));
+                    line_diff(&shown(old_name, x.as_deref(), y.as_deref(), &old), &shown(&name, y.as_deref(), x.as_deref(), &new))
+                }
+            };
             let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && old == new;
             let is_now = a.is_some().then_some(new.as_str());
             let seen = match &whole {

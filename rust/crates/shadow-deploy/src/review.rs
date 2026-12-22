@@ -11,11 +11,27 @@ use serde_json::Value;
 use shadow_core::ast::Label;
 use shadow_core::short_hash;
 use shadow_lang::core::{sql_name, table_eff, table_library};
+use shadow_runtime::router::ROUTER;
+use shadow_runtime::schedule;
 use std::sync::LazyLock;
 
 fn uniq(xs: impl IntoIterator<Item = String>) -> Vec<String> {
     let set: indexmap::IndexSet<String> = xs.into_iter().collect();
     set.into_iter().collect()
+}
+
+/// What an environment serves under a key: `GET /`, `schedule sweep (every hour)`. None for the
+/// function that a router's routes come from: they are there themselves.
+pub(crate) fn served(key: &str) -> Option<String> {
+    match schedule::split_key(key) {
+        Some((name, when)) => Some(format!("schedule {name} ({when})")),
+        None => (key != ROUTER).then(|| key.into()),
+    }
+}
+
+/// The same where one entry is spoken of.
+pub(crate) fn called(key: &str) -> String {
+    served(key).unwrap_or_else(|| "the router".into())
 }
 
 /// One line about a library change, for evidence and the approval screen.
@@ -100,7 +116,7 @@ pub fn data_news(now: &DataUse, was: Option<&DataUse>) -> Option<String> {
 pub fn data_lines(news: &News) -> Vec<String> {
     let line = |what: String, by: &By| {
         let more = if by.more > 0 { format!(" and {} more", by.more) } else { String::new() };
-        format!("{what}: {}{more}", by.by.join(", "))
+        format!("{what}: {}{more}", by.by.iter().map(|x| called(x)).collect::<Vec<_>>().join(", "))
     };
     let tables = |does: &str, of: &[TableNews]| of.iter().map(|t| line(format!("{does} {}", t.table), &t.by)).collect::<Vec<_>>();
     let sent = |s: &SentNews| line(data_words(&DataUse { sends: vec![s.sent.clone()], ..DataUse::default() }, None).join(""), &s.by);
@@ -148,7 +164,7 @@ pub fn format_review(r: &Review) -> String {
         out.push("  nothing new: no new effects, routes or grants".into());
     }
     for d in widened {
-        out.push(format!("  ! {} gains {{{}}}  (now {{{}}})", d.route, effect_words(e, &d.added).join(", "), effect_words(e, &d.after).join(", ")));
+        out.push(format!("  ! {} gains {{{}}}  (now {{{}}})", called(&d.route), effect_words(e, &d.added).join(", "), effect_words(e, &d.after).join(", ")));
     }
     if !e.irreversible.is_empty() {
         out.push(format!("  ! irreversible effects reachable: {}  (these cannot be undone by a rollback)", e.irreversible.join(", ")));
@@ -156,15 +172,13 @@ pub fn format_review(r: &Review) -> String {
     if let Some(rt) = &e.routes {
         // What runs in front of a router's handler, and the impl a value answers through, are
         // part of what changes.
-        for x in &rt.added {
-            out.push(format!("  + new route {x}{}", e.route_note(x)));
-        }
-        for x in &rt.changed {
-            out.push(format!("  ~ route {x} now runs different code{}", e.route_note(x)));
-        }
-        for x in &rt.removed {
-            out.push(format!("  - route {x} goes away"));
-        }
+        let lines = |keys: &[String], line: &dyn Fn(String, String) -> String| -> Vec<String> {
+            let named = |x: &String| served(x).map(|s| if schedule::is_schedule_key(x) { s } else { format!("route {s}") });
+            keys.iter().filter_map(|x| Some(line(named(x)?, e.route_note(x)))).collect()
+        };
+        out.extend(lines(&rt.added, &|x, note| format!("  + new {x}{note}")));
+        out.extend(lines(&rt.changed, &|x, note| format!("  ~ {x} now runs different code{note}")));
+        out.extend(lines(&rt.removed, &|x, _| format!("  - {x} goes away")));
     }
     if let Some(g) = &e.grants {
         if !g.added.is_empty() {
@@ -177,7 +191,7 @@ pub fn format_review(r: &Review) -> String {
     for d in &e.data {
         if let Some(does) = data_news(&d.now, d.was.as_ref()) {
             let news = d.news();
-            out.push(format!("  {} {} {does}", if news.writes.is_empty() && news.sends.is_empty() { "~" } else { "!" }, d.route));
+            out.push(format!("  {} {} {does}", if news.writes.is_empty() && news.sends.is_empty() { "~" } else { "!" }, called(&d.route)));
         }
     }
     for x in &e.lowered {
@@ -426,21 +440,25 @@ pub fn format_evidence(e: &Evidence) -> String {
     for d in e.effect_delta.iter().filter(|d| unchanged.is_none() || !same(d)) {
         let delta: Vec<String> = d.added.iter().map(|x| format!("+{x}")).chain(d.removed.iter().map(|x| format!("-{x}"))).collect();
         let tail = if delta.is_empty() { String::new() } else { format!("  ({})", delta.join(" ")) };
-        lines.push(format!("  effects {}: {{{}}}{tail}", d.route, effect_words(e, &d.after).join(", ")));
+        lines.push(format!("  effects {}: {{{}}}{tail}", called(&d.route), effect_words(e, &d.after).join(", ")));
         if let Some(x) = e.data.iter().find(|x| x.route == d.route) {
             let words = data_words(&x.now, x.was.as_ref()).join("; ");
             lines.push(format!("    {}", if words.is_empty() { "uses no table any more" } else { &words }));
         }
     }
     if let Some(r) = &e.routes {
-        let all: Vec<String> =
-            r.added.iter().map(|x| format!("+{x}")).chain(r.changed.iter().map(|x| format!("~{x}"))).chain(r.removed.iter().map(|x| format!("-{x}"))).collect();
-        lines.push(format!("  routes: {}", all.join(", ")));
+        let all: Vec<String> = [("+", &r.added), ("~", &r.changed), ("-", &r.removed)]
+            .into_iter()
+            .flat_map(|(sign, keys)| keys.iter().filter_map(move |x| Some(format!("{sign}{}", served(x)?))))
+            .collect();
+        if !all.is_empty() {
+            lines.push(format!("  routes: {}", all.join(", ")));
+        }
     }
     let responds: Vec<_> = e.responds.iter().flatten().collect();
     let brief = responds.len() > SHOWN;
     for r in responds.into_iter().filter(|r| !brief || changes(&r.route)) {
-        lines.push(format!("  {} answers {} through {}", r.route, r.handler, r.impls.join(", ")));
+        lines.push(format!("  {} answers {} through {}", called(&r.route), r.handler, r.impls.join(", ")));
     }
     for t in e.tables.iter().flatten() {
         let shape = |n: Option<String>, h: &str| match n {

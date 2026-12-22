@@ -13,7 +13,7 @@ use crate::data;
 use crate::hub::verify_hub;
 use crate::keys::{Keyring, Sign, published_key};
 use crate::records::*;
-use crate::review::{data_lines, lowered_line};
+use crate::review::{called, data_lines, lowered_line, served};
 use crate::trust::{EnvRule, NS_APPROVE, Signature, Trust, parse_signature, signed_bytes};
 use crate::util::{count, iso, iso_now, now_ms, people, unknown_field};
 use crate::{Result, err, store_err};
@@ -2011,7 +2011,7 @@ impl Environments {
             let lacks = not_granted(&config.grants, &after);
             if !lacks.is_empty() {
                 let named: Vec<String> = lacks.iter().map(|e| table_names.grant(e)).collect();
-                blocked.push(format!("{route} needs {}, which {env} does not grant", named.join(", ")));
+                blocked.push(format!("{} needs {}, which {env} does not grant", called(route), named.join(", ")));
                 ungranted.extend(lacks);
             }
             // No request waits on a transform: only jobs, schedules and other recipes wait.
@@ -3369,11 +3369,11 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
         let was = |route: &str| next.config.routes.get(route).and_then(|n| old_ns.get(n));
         let repointed: Vec<&String> =
             next.entries.keys().filter(|r| old.entries.get(*r).is_some_and(|o| Some(o) != next.entries.get(*r) && was(r) != Some(o))).collect();
-        if !new_routes.is_empty() {
-            reasons.push(format!("new routes: {}", new_routes.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
-        }
-        if !repointed.is_empty() {
-            reasons.push(format!("routes pointed at other code: {}", repointed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+        for (what, keys) in [("new routes", new_routes), ("routes pointed at other code", repointed)] {
+            let keys: Vec<String> = keys.into_iter().filter_map(|k| served(k)).collect();
+            if !keys.is_empty() {
+                reasons.push(format!("{what}: {}", keys.join(", ")));
+            }
         }
         let names = TableNames::new(cb, &next_ns);
         let mut widened = vec![];
@@ -3391,7 +3391,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
                 add.push(names.effect(&grant_form(cb, e)));
             }
             if !add.is_empty() {
-                widened.push(format!("{route} +{{{}}}", add.join(", ")));
+                widened.push(format!("{} +{{{}}}", called(route), add.join(", ")));
             }
         }
         if !widened.is_empty() {
@@ -3415,7 +3415,7 @@ pub async fn approval_needed_for(cb: &mut Codebase, trust: &Trust, rule: &EnvRul
             for table in &rule.writes {
                 let writers =
                     changes.iter().filter(|c| data::writes(&c.now, table) || c.was.as_ref().is_some_and(|w| data::writes(w, table))).map(|c| &c.route);
-                let writers: Vec<&str> = writers.chain(gone.iter().filter(|(_, did)| data::writes(did, table)).map(|(r, _)| r)).map(String::as_str).collect();
+                let writers: Vec<String> = writers.chain(gone.iter().filter(|(_, did)| data::writes(did, table)).map(|(r, _)| r)).map(|r| called(r)).collect();
                 if !writers.is_empty() {
                     reasons.push(format!("the code that writes {} changes: {}", names.called(table), writers.join(", ")));
                 }

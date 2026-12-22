@@ -1308,10 +1308,12 @@ impl Codebase {
     pub async fn merge(&mut self, from: &str, into: &str, author: &str) -> CbResult<EditResult> {
         let Some((src, _)) = self.get_branch(from).await? else { return Err(err("missing", format!("no branch named '{from}'"))) };
         let heads = self.branch_heads(&src).await?;
-        let (from2, into2) = (from.to_string(), into.to_string());
+        let name = from.to_string();
         let mut r = self
             .bring(into, &heads, author, &move |cs: &[&Change]| {
-                format!("merge {from2} into {into2}: {}", cs.iter().map(|c| c.intent.as_str()).collect::<Vec<_>>().join("; "))
+                let first = cs.first().map(|c| c.intent.as_str()).unwrap_or_default();
+                let more = if cs.len() > 1 { format!(" and {} more", cs.len() - 1) } else { String::new() };
+                format!("Merge {name}: {first}{more}")
             })
             .await?;
         if !r.noop {
@@ -1414,12 +1416,11 @@ impl Codebase {
     /// Add one change (and whatever it depends on that the branch lacks) to a branch.
     pub async fn pick(&mut self, change: &str, into: &str, author: &str) -> CbResult<EditResult> {
         let id = self.change_id(change).await?;
-        let (short, into2) = (short_hash(&id), into.to_string());
         let mut r = self
-            .bring(into, std::slice::from_ref(&id), author, &move |cs: &[&Change]| {
-                let main = cs.iter().find(|c| short_hash(&c.id) == short).map(|c| c.intent.clone()).unwrap_or_default();
-                let with = if cs.len() > 1 { format!(" (with {} it depends on)", cs.len() - 1) } else { String::new() };
-                format!("pick {short} into {into2}: {main}{with}")
+            .bring(into, std::slice::from_ref(&id), author, &|cs: &[&Change]| {
+                let main = cs.iter().find(|c| c.id == id).map(|c| c.intent.as_str()).unwrap_or_default();
+                let with = if cs.len() > 1 { format!(" and {} that it needs", cs.len() - 1) } else { String::new() };
+                format!("Pick \"{main}\"{with}")
             })
             .await?;
         if !r.noop {
@@ -1567,8 +1568,8 @@ impl Codebase {
             let mut removed: Vec<String> = gone.into_iter().collect();
             removed.sort_by_key(|c| g.nodes[c].order_key());
             let c = &g.nodes[&id];
-            let with = if removed.len() > 1 { format!(" (with {} that depend on it)", removed.len() - 1) } else { String::new() };
-            let intent = format!("back out {}: {}{with}", short_hash(&id), c.intent);
+            let with = if removed.len() > 1 { format!(" and {} that need it", removed.len() - 1) } else { String::new() };
+            let intent = format!("Back out \"{}\"{with}", c.intent);
             let info = SetInfo { removed, ..self.info_of(&g, &target, moved) };
             if let Some(r) = self.move_branch(branch, &dst, &etag, ns, ops, todos, author, intent, info).await? {
                 return Ok(r);

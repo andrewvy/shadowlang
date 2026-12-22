@@ -737,7 +737,7 @@ pub async fn save_workbench(cb: &mut Codebase, text: &str, opts: &SaveOptions) -
         renames,
         base: Some(cur.ns.clone()),
         author: opts.author.clone(),
-        intent: opts.intent.clone().or_else(|| doc.intent.clone()).unwrap_or_else(|| format!("workbench: {}", names.join(", "))),
+        intent: opts.intent.clone().or_else(|| doc.intent.clone()).unwrap_or_default(),
         lints: opts.lints.clone(),
         ..Default::default()
     };

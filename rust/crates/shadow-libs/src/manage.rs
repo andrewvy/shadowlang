@@ -749,12 +749,12 @@ pub async fn add_library(cb: &mut Codebase, o: AddOptions<'_>) -> Result<AddResu
     check_shared(cb, &pins).await?;
     let mut libs = vec![LibChange { alias: alias.clone(), def: Some(def) }];
     libs.extend(more);
-    let intent = format!(
-        "add library {alias}: {} {}{}",
-        v.release.name(),
-        v.release.version(),
-        also.iter().map(|a| format!(", and {}: {} {}", a.alias, a.name, a.version)).collect::<String>()
-    );
+    let pinned = |alias: &str, name: &str, version: &str| {
+        let other = if alias == default_alias(name) { String::new() } else { format!(" as {alias}") };
+        format!("{name} {version}{other}")
+    };
+    let all = std::iter::once(pinned(&alias, v.release.name(), v.release.version())).chain(also.iter().map(|a| pinned(&a.alias, &a.name, &a.version)));
+    let intent = format!("Add {}", all.collect::<Vec<_>>().join(", "));
     let edit = cb.edit(o.branch, &EditRequest { libs, author: o.author.into(), intent, ..Default::default() }).await?;
     Ok(AddResult { alias, verified: v, edit, also })
 }
@@ -899,16 +899,10 @@ pub async fn upgrade_library(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Resul
     let Def::Lib(l) = &*cb.def(&def) else { unreachable!("make_pin stores a lib") };
     pins.insert(o.alias.into(), l.clone());
     check_shared(cb, &pins).await?;
+    let (name, from, to) = (plan.to.release.name(), plan.from.release.version(), plan.to.release.version());
+    let intent = if from == to { format!("Change what {name} may use") } else { format!("Upgrade {name} from {from} to {to}") };
     let edit = cb
-        .edit(
-            o.branch,
-            &EditRequest {
-                libs: vec![LibChange { alias: o.alias.into(), def: Some(def) }],
-                author: o.author.into(),
-                intent: format!("upgrade library {}: {} {} -> {}", o.alias, plan.from.release.name(), plan.from.release.version(), plan.to.release.version()),
-                ..Default::default()
-            },
-        )
+        .edit(o.branch, &EditRequest { libs: vec![LibChange { alias: o.alias.into(), def: Some(def) }], author: o.author.into(), intent, ..Default::default() })
         .await?;
     Ok((plan, Some(edit)))
 }
@@ -923,7 +917,7 @@ pub async fn remove_library(cb: &mut Codebase, branch: &str, author: &str, alias
         &EditRequest {
             libs: vec![LibChange { alias: alias.into(), def: None }],
             author: author.into(),
-            intent: format!("remove library {alias}: {} {}", pin.name, pin.version),
+            intent: format!("Remove {} {}", pin.name, pin.version),
             ..Default::default()
         },
     )

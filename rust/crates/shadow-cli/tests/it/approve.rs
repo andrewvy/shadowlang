@@ -168,10 +168,14 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // Then it goes on to what it was asked for, which needs an approval of its own.
     create.next_link();
-    assert!(create.err.contains("✓ morgan can approve changes now.") && create.err.contains("Make prod strict · needs an approval"), "{}", create.err);
+    assert!(
+        create.err.contains("✓ morgan can approve changes now.") && create.err.contains("Require approvals for prod · needs an approval"),
+        "{}",
+        create.err
+    );
     // Asking for the same change again doesn't add another one.
     let e = w.run("human:morgan", &[&strict[..], &["--no-wait"]].concat()).with(3);
-    assert!(e.out.starts_with("Make prod strict: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
+    assert!(e.out.starts_with("Require approvals for prod: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
     assert!(e.out.contains(&format!("shadow trust sign {}\nOnce it is approved, run the same command again.", create.id())), "{}", e.out);
     let waiting: Value = serde_json::from_str(&w.ok(&["trust", "pending", "--json"])).unwrap();
     assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
@@ -430,7 +434,7 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     w.run("human:morgan", &["env", "set", "dev", "--grant", "+Net<https://api.example.com>"]).with(3);
 
     let e = w.run("human:morgan", &["trust", "env", "dev", "--strict", "--approve", "widening", "--no-wait"]).with(3);
-    assert!(e.out.starts_with("Change the rules of dev: it needs an approval.\n"), "{}", e.out);
+    assert!(e.out.starts_with("Change the approvals for dev: it needs an approval.\n"), "{}", e.out);
     w.svc.close().await;
 }
 

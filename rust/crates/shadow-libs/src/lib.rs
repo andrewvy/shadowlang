@@ -1110,7 +1110,7 @@ pub async fn add_std(cb: &mut Codebase, branch: &str, author: &str) -> Result<Ad
             &EditRequest {
                 libs: vec![LibChange { alias: alias.clone(), def: Some(def) }],
                 author: author.into(),
-                intent: format!("add library {alias}: {} {}", v.release.name(), v.release.version()),
+                intent: format!("Add {} {}", v.release.name(), v.release.version()),
                 ..Default::default()
             },
         )

@@ -196,12 +196,12 @@
   },
   {
     "code": 0,
-    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  merge feature into main: warmer hello  (1 op)\n#247279e874  2026-12-19T16:28:12.506Z  human:local  rename greet to text.greet  (1 op)\n#e884563084  2026-12-19T16:28:08.177Z  human:local  users API  (7 ops)\n#ffdf5a10f6  2026-12-19T16:28:07.663Z  human:local  add library std: shadowlang/std 0.1.0  (76 ops)\n",
+    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  Merge feature: warmer hello  (1 op)\n#247279e874  2026-12-19T16:28:12.506Z  human:local  Rename greet to text.greet  (1 op)\n#e884563084  2026-12-19T16:28:08.177Z  human:local  users API  (7 ops)\n#ffdf5a10f6  2026-12-19T16:28:07.663Z  human:local  Add shadowlang/std 0.1.0  (76 ops)\n",
     "stderr": ""
   },
   {
     "code": 0,
-    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  merge feature into main: warmer hello  (1 op)\n",
+    "stdout": "#c15cb8f1aa  2026-12-19T16:28:16.270Z  human:local  welcome email  (2 ops)\n#0943b6bcc5  2026-12-19T16:28:13.898Z  human:local  Merge feature: warmer hello  (1 op)\n",
     "stderr": ""
   },
   {

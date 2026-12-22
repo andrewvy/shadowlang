@@ -116,7 +116,7 @@
   },
   {
     "code": 0,
-    "stdout": "#f1104f1939  2026-12-19T16:28:09.835Z  agent:bot  welcome email  (2 ops)\n#c39d8d1a08  2026-12-19T16:28:07.764Z  human:local  edit app.shd  (7 ops)\n#e7eaed4149  2026-12-19T16:28:07.486Z  human:local  add library std: shadowlang/std 0.1.0  (76 ops)\n",
+    "stdout": "#f1104f1939  2026-12-19T16:28:09.835Z  agent:bot  welcome email  (2 ops)\n#c39d8d1a08  2026-12-19T16:28:07.764Z  human:local  Add greet and 4 more  (7 ops)\n#e7eaed4149  2026-12-19T16:28:07.486Z  human:local  Add shadowlang/std 0.1.0  (76 ops)\n",
     "stderr": ""
   },
   {
