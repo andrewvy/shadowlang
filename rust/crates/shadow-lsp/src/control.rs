@@ -436,13 +436,13 @@ pub async fn control(ws: &mut LspWorkspace, method: &str, p: &Value) -> R<Value>
         }
         "shadow/rename" => {
             let (from, to) = (arg(p, "from"), arg(p, "to"));
-            let req = EditRequest { renames: vec![(from.clone(), to.clone())], author: me, intent: format!("rename {from} to {to}"), ..Default::default() };
+            let req = EditRequest { renames: vec![(from.clone(), to.clone())], author: me, ..Default::default() };
             let r = ws.envs.cb.edit(&arg_or(p, "branch", "main"), &req).await?;
             Ok(json!({ "message": format!("renamed {from} to {to}; no hash changed"), "text": format_edit(&r) }))
         }
         "shadow/delete" => {
             let name = arg(p, "name");
-            let req = EditRequest { deletes: vec![name.clone()], author: me, intent: format!("delete {name}"), ..Default::default() };
+            let req = EditRequest { deletes: vec![name.clone()], author: me, ..Default::default() };
             let r = ws.envs.cb.edit(&arg_or(p, "branch", "main"), &req).await?;
             Ok(json!({ "message": format!("deleted {name}"), "text": format_edit(&r) }))
         }

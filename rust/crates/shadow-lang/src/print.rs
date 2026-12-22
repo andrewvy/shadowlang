@@ -272,15 +272,27 @@ pub fn print_def(name: &str, d: &Def, h: &str, names: &dyn Names) -> String {
 
 /// A pinned library. Not source: libraries change only through `shadow lib`.
 fn print_lib_def(alias: &str, d: &LibDef) -> String {
-    let mut exports: Vec<&String> = d.exports.keys().collect();
-    exports.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
-    let ex: Vec<String> = exports.iter().map(|n| format!("{alias}.{n}")).collect();
-    [
-        format!("// library {alias} = {} {}, published by {}{}", d.name, d.version, d.publisher, if d.human { " (signed with a security key)" } else { "" }),
-        format!("// allowed effects: {{{}}}", d.allow.join(", ")),
-        format!("// exports: {}", if ex.is_empty() { "(none)".to_string() } else { ex.join(", ") }),
-    ]
-    .join("\n")
+    let ex = exported(alias, d, |_| true);
+    format!("{}\n// exports: {}", pin_lines(alias, d), if ex.is_empty() { "(none)".to_string() } else { ex.join(", ") })
+}
+
+/// A pinned library for a review, which has the version it takes the place of, or gives way to,
+/// `beside` it: of what it exports only the names which that one lacks, a line for each.
+pub fn print_pin(alias: &str, d: &LibDef, beside: Option<&LibDef>) -> String {
+    let own = beside.map(|b| exported(alias, d, |n| !b.exports.contains_key(n))).unwrap_or_default();
+    std::iter::once(pin_lines(alias, d)).chain(own.iter().map(|n| format!("// exports {n}"))).collect::<Vec<_>>().join("\n")
+}
+
+fn pin_lines(alias: &str, d: &LibDef) -> String {
+    let signed = if d.human { " (signed with a security key)" } else { "" };
+    format!("// library {alias} = {} {}, published by {}{signed}\n// allowed effects: {{{}}}", d.name, d.version, d.publisher, d.allow.join(", "))
+}
+
+/// These of the names a library exports, as code that uses it calls them.
+fn exported(alias: &str, d: &LibDef, which: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut names: Vec<&String> = d.exports.keys().filter(|n| which(n)).collect();
+    names.sort_by(|a, b| shadow_core::hash::utf16_cmp(a, b));
+    names.into_iter().map(|n| format!("{alias}.{n}")).collect()
 }
 
 const ARG_NAMES: [&str; 6] = ["x", "y", "z", "w", "v", "u"];

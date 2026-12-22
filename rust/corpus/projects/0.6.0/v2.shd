@@ -1,0 +1,391 @@
+use std.{Date, Dec, Instant, Map, Set}
+
+/// An address that mail goes to. `Ada@Example.org` and `ada@example.org` are one.
+opaque type Email = { address: Text } for email.parse, Eq.Email, Order.Email, Hash.Email, Encode.Email, Decode.Email, Column.Email
+
+/// ```
+/// Option.isSome(email.parse("ada@example.org")) == true
+/// email.parse("nobody") == None
+/// ```
+fn email.parse(t: Text): Option<Email> {
+  if Text.contains(t, "@") { Some(Email { address: Text.lower(Text.trim(t)) }) } else { None }
+}
+impl Eq<Email> { fn eq(a: Email, b: Email): Bool { a.address == b.address } }
+impl Order<Email> { fn compare(a: Email, b: Email): Ordering { Order.compare(a.address, b.address) } }
+impl Hash<Email> { fn hash(e: Email): Int { Hash.hash(e.address) } }
+impl Column<Email> {}
+impl Encode<Email> { fn encode(e: Email): Text { e.address } }
+impl Decode<Email> {
+  fn decode(j: Json): Result<Email, Text> {
+    match email.parse(Option.withDefault(Json.text(j), "")) { Some(e) => Ok(e), None => Err("expected an email address") }
+  }
+}
+
+type Address = { street: Text, city: Text }
+/// Someone who buys. The first version had no `phone`, and a new `Option` needs no migration.
+type Customer = { name: Text @Personal, email: Email @Personal, phone: Option<Text> @Personal, address: Address, since: Date, tags: Set<Text>, notes: Option<Text> }
+table customers: Table<Text, Customer>
+
+type Size = Small | Medium | Large
+type Status = Waiting | Paid(Date) | Sent(Date, Text)
+type Line = { item: Text, count: Int, price: Dec }
+type Delivery = Post | Courier(Int)
+/// One order. The first version had no `total`, and an `express` that was true or false.
+type Order = {
+  number: Int, customer: Text, placed: Instant, status: Status, lines: List<Line>, total: Dec,
+  size: Size, rates: Map<Text, Dec>, more: Json, stamp: Bytes, delivery: Delivery
+}
+fn order.fromV1(o: OrderV1): Order {
+  Order {
+    number: o.number, customer: o.customer, placed: o.placed, status: o.status, lines: o.lines, total: totalOf(o.lines),
+    size: o.size, rates: o.rates, more: o.more, stamp: o.stamp, delivery: if o.express { Courier(9) } else { Post }
+  }
+}
+fn order.toV1(o: Order): OrderV1 {
+  OrderV1 {
+    number: o.number, customer: o.customer, placed: o.placed, status: o.status, lines: o.lines,
+    size: o.size, rates: o.rates, more: o.more, stamp: o.stamp, express: o.delivery != Post
+  }
+}
+table orders: Table<Int, Order> { from OrderV1 up order.fromV1 down order.toV1 }
+
+type NewLine = { item: Text, count: Int, price: Dec }
+type NewOrder = { number: Int, customer: Text, placed: Instant, lines: List<NewLine>, size: Size, rates: Map<Text, Dec>, more: Json, stamp: Bytes, express: Option<Bool> }
+
+// ---------- a trait of its own, and a generic function that asks for it ----------
+
+/// What has a price.
+trait Priced<a> { fn price(x: a): Dec }
+impl Priced<Line> { fn price(l: Line): Dec { Dec.mul(l.price, Dec.fromInt(l.count)) } }
+impl Priced<Order> { fn price(o: Order): Dec { o.total } }
+fn totalOf<a: Priced>(xs: List<a>): Dec { List.fold(xs, Dec.zero(), fn(sum, x) => Dec.add(sum, Priced.price(x))) }
+impl bySize: builtin.Order<Order> { fn compare(a: Order, b: Order): Ordering { Order.compare(a.size, b.size) } }
+
+// ---------- customers ----------
+
+type At = { id: Text }
+fn customers.save(id: Path<At>, c: Body<Customer>): Response @Personal / {Db} {
+  Table.put(customers, id.value.id, c.value);
+  Response.json(201, c.value)
+}
+fn customers.show(req: Request): Option<Customer> / {Db} { Table.get(customers, Request.param(req, "id")?) }
+
+/// What to change about a customer. What it leaves out stays.
+type Change = { phone: Patch<Option<Text>>, address: Patch<Address>, notes: Patch<Option<Text>> }
+fn customers.change(id: Path<At>, change: Body<Change>): Option<Customer> / {Db} {
+  let c = change.value;
+  Table.update(customers, id.value.id, fn(row: Option<Customer>) => Option.map(row, fn(was: Customer) => Customer {
+    phone: std.Patch.or(c.phone, was.phone), address: std.Patch.or(c.address, was.address), notes: std.Patch.or(c.notes, was.notes), ..was
+  }))
+}
+
+// ---------- mail: an effect of its own, here answered by a table ----------
+
+effect Mail { fn send(to: Text @Personal, text: Text @Personal): Int }
+type Letter = { to: Text @Personal, text: Text @Personal }
+table outbox: Table<Int, Letter>
+/// Mail goes into the outbox, and `Mail.send` gives the letter's number.
+fn mail.toOutbox<a, e>(f: fn() -> a / {Mail, e}): a / {Db, e} {
+  handle f() with Mail {
+    send(to, text) => {
+      let n = Table.count(outbox) + 1;
+      Table.put(outbox, n, Letter { to, text });
+      resume(n)
+    }
+  }
+}
+fn customers.write(id: Text, text: Text): Option<Int> / {Db, Mail} {
+  let c = Table.get(customers, id)?;
+  Some(Mail.send(Json.text(Json.from(c.email))?, "Dear ${c.name}, ${text}"))
+}
+fn outbox.list(): List<Letter> / {Db} { Table.rows(outbox) }
+
+// ---------- orders ----------
+
+fn orders.make(o: Body<NewOrder>): Result<Response, HttpError> / {Db} {
+  let n = o.value;
+  if Table.get(customers, n.customer) == None { Err(HttpError.new(422, "no such customer: ${n.customer}")) } else {
+    let lines = List.map(n.lines, fn(l: NewLine) => Line { item: l.item, count: l.count, price: l.price });
+    let made = Order {
+      number: n.number, customer: n.customer, placed: n.placed, status: Waiting, size: n.size, rates: n.rates, more: n.more, stamp: n.stamp,
+      lines, total: totalOf(lines), delivery: if Option.withDefault(n.express, false) { Courier(9) } else { Post }
+    };
+    if Table.insert(orders, n.number, made) { Ok(Response.json(201, made)) } else { Err(HttpError.new(409, "there is an order ${n.number}")) }
+  }
+}
+type Number = { number: Int }
+fn orders.show(at: Path<Number>): Option<Order> / {Db} { Table.get(orders, at.value.number) }
+
+type Wanted = { size: Option<Text>, from: Option<Text>, before: Option<Text>, page: Option<Int> }
+/// What a parameter of the address says, as any type that JSON can hold.
+fn read<a: Decode>(t: Option<Text>): Result<Option<a>, HttpError> {
+  match t {
+    Some(said) => match Decode.decode(Json.from(said)) { Ok(x) => Ok(Some(x)), Err(why) => Err(HttpError.badRequest(why)) },
+    None => Ok(None)
+  }
+}
+/// The numbers of the orders that fit, the dearest first, two on a page.
+fn orders.list(w: Query<Wanted>): Result<List<Int>, HttpError> / {Db} {
+  let q = w.value;
+  let all = db.from(orders);
+  let sized = match read(q.size)? { Some(s) => db.where(all, db.eq(.size, s)), None => all };
+  let priced = match read(q.from)? { Some(d) => db.where(sized, db.ge(.total, d)), None => sized };
+  let early = match read(q.before)? { Some(t) => db.where(priced, db.lt(.placed, t)), None => priced };
+  let sorted = early |> db.orderBy(db.desc(.total)) |> db.limit(2) |> db.offset(2 * Option.withDefault(q.page, 0));
+  Ok(List.map(db.all(sorted), fn(o: Order) => o.number))
+}
+
+type Payment = { on: Text, note: Option<Text> }
+/// Pay an order: it changes the order and takes the goods off the shelf, or neither.
+fn orders.pay(at: Path<Number>, paid: FormBody<Payment>): Result<Response, HttpError> / {Db, Events, Jobs} {
+  let on: Option<Date> = read(Some(paid.value.on))?;
+  let Some(day) = on else { Err(HttpError.badRequest("when?")) };
+  let done = catch(fn() => Table.atomic(fn() => {
+    let Some(o) = Table.get(orders, at.value.number) else { Fail.fail(HttpError.notFound("no such order")) };
+    if o.status != Waiting { Fail.fail(HttpError.conflict("paid already")) } else { () };
+    Table.put(orders, o.number, Order { status: Paid(day), ..o });
+    List.map(o.lines, fn(l: Line) => match stock.take(l.item, l.count) { Ok(_) => (), Err(why) => Fail.fail(HttpError.conflict(why)) });
+    Events.publish("orders", "${o.number} is paid");
+    Jobs.enqueue(orders.thank, o.number)
+  }))?;
+  match done { Some(_) => Ok(Response.redirect("/orders/${at.value.number}")), None => Err(HttpError.conflict("try again")) }
+}
+fn orders.thank(number: Int): Result<Unit, Text> / {Db} {
+  let Some(o) = Table.get(orders, number) else { Err("the order is gone") };
+  Table.put(notes, "thanked for ${number}", Note { text: "thank you, ${o.customer}" });
+  Ok(())
+}
+/// What happens to the orders, as it happens.
+fn orders.news(): Response { Response.events(["orders"]) }
+
+// ---------- files ----------
+
+table files: Table<Text, Upload>
+fn files.save(req: Request): Result<Response, HttpError> / {Db} {
+  let Some(file) = Request.file(req, "file") else { Err(HttpError.badRequest("attach a file")) };
+  Table.put(files, file.filename, Upload { sha256: Files.save(file), ..file });
+  Ok(Response.json(201, file))
+}
+type Named = { name: Text }
+fn files.show(at: Path<Named>): Result<Response, HttpError> / {Db} {
+  match Table.get(files, at.value.name) { Some(f) => Ok(Response.file(f.sha256, f.contentType)), None => Err(HttpError.notFound("no such file")) }
+}
+
+// ---------- secrets ----------
+
+table cards: Table<Text, Card>
+/// A card number, sealed with the server's master key.
+type Card = { sealed: Text }
+type NewCard = { number: Text }
+fn cards.save(id: Path<At>, c: Body<NewCard>): Response / {Db, Seal} {
+  Table.put(cards, id.value.id, Card { sealed: Seal.seal("card of ${id.value.id}", Secret.wrap(c.value.number)) });
+  Response.noContent()
+}
+fn cards.lastFour(id: Path<At>): Option<Text> / {Db, Seal, Declassify} {
+  let card = Table.get(cards, id.value.id)?;
+  match Seal.open("card of ${id.value.id}", card.sealed) {
+    Ok(n) => Some(declassify(Secret.map(n, fn(t: Text) => Text.substring(t, Text.length(t) - 4, Text.length(t))), "the last four digits say which card it is")),
+    Err(_) => None
+  }
+}
+/// Another shop tells of a delivery, and signs what it says with the key we share.
+fn hooks.delivered(req: Request): Result<Text, HttpError> / {Db, Secrets} {
+  let wanted = Bytes.hex(Secrets.hmac("sha256", Secrets.get("hookKey"), Bytes.fromText(Request.body(req))));
+  if Request.header(req, "x-signature") != Some(wanted) { Err(HttpError.unauthorized("the signature is wrong")) } else {
+    let what: Delivered = Request.decode(req)?;
+    match Table.update(orders, what.order, fn(row: Option<Order>) => Option.map(row, fn(o: Order) => Order { status: Sent(what.on, what.with), ..o })) {
+      Some(o) => Ok("order ${o.number} was sent"),
+      None => Err(HttpError.notFound("no such order"))
+    }
+  }
+}
+type Delivered = { order: Int, on: Date, with: Text }
+
+// ---------- work outside requests ----------
+
+type Note = { text: Text }
+table notes: Table<Text, Note>
+/// Reminds a customer of an order that is not paid.
+fn orders.remind(number: Int): Unit / {Db} {
+  match Table.get(orders, number) {
+    Some(o) => Table.put(notes, "reminded ${o.customer}", Note { text: "order ${number}: ${o.total} is due" }),
+    None => ()
+  }
+}
+type Reminder = { number: Int, at: Int }
+fn orders.remindAt(r: Path<Reminder>): Response / {Db, Jobs} {
+  Jobs.enqueueAt(r.value.at, orders.remind, r.value.number);
+  Response.text(202, "later")
+}
+
+signal customers.confirmed: Text
+type Run = { id: Text }
+table runs: Table<Text, Run>
+/// Writes to a new customer, waits until they answer, and writes again.
+fn customers.answer(): Text / {Durable} {
+  match Durable.wait(customers.confirmed, 1000 * 60 * 60 * 24 * 365) { Some(text) => text, None => customers.answer() }
+}
+fn customers.welcome(id: Text): Unit / {Db, Clock, Durable} {
+  let before = Clock.now();
+  let first = mail.toOutbox(fn() => customers.write(id, "is this address yours?"));
+  let answer = customers.answer();
+  let second = mail.toOutbox(fn() => customers.write(id, "thank you for writing \"${answer}\"."));
+  Table.put(notes, "welcomed ${id}", Note { text: "letters ${Show.show(first)} and ${Show.show(second)}, ${if before <= Clock.now() { "in order" } else { "out of order" }}" })
+}
+fn customers.greet(id: Path<At>): Response / {Db, Clock, Workflows} {
+  Table.put(runs, id.value.id, Run { id: Workflows.start(customers.welcome, id.value.id) });
+  Response.text(202, "a letter is on its way")
+}
+fn customers.confirm(id: Path<At>, req: Request): Option<Text> / {Db, Workflows} {
+  let run = Table.get(runs, id.value.id)?;
+  if Workflows.signal(run.id, customers.confirmed, Request.body(req)) { Some("thanks") } else { None }
+}
+fn notes.nightly(): Unit / {Db, Clock} { Table.put(notes, "nightly", Note { text: "${Table.count(orders)} orders at ${Clock.now()}" }) }
+fn notes.show(at: Path<Named>): Option<Note> / {Db} { Table.get(notes, at.value.name) }
+
+// ---------- pages ----------
+
+asset look = "shop.css"
+
+fn page(title: Text, inside: Html): Html / {Config} {
+  let shop = Option.withDefault(Config.get("shopName"), "The shop");
+  Html.page("${title}: ${shop}", <><link rel="stylesheet" href={Asset.url(look)} /><h1>{title}</h1>{inside}</>)
+}
+impl Render<Line> { fn render(l: Line): Html { <li class="line" data-count={l.count}>{l.count} x {l.item}, {l.price} each</li> } }
+fn status.text(s: Status): Text {
+  match s { Waiting => "waiting", Paid(on) => "paid on ${on}", Sent(on, with) => "sent on ${on} with ${with}" }
+}
+fn orders.page(at: Path<Number>): Result<Html, HttpError> / {Db, Config} {
+  let Some(o) = Table.get(orders, at.value.number) else { Err(HttpError.notFound("no such order")) };
+  let waiting = o.status == Waiting;
+  Ok(page("Order ${o.number}", <section class="order">
+    <p title={"for \"" ++ o.customer ++ "\" & co"}>{status.text(o.status)}</p>
+    <ul>{o.lines}</ul>
+    <p>Total: {o.total}{if o.delivery == Post { "" } else { ", by courier" }}</p>
+    <form method="post" action={"/orders/${o.number}/pay"}>
+      <input name="on" type="date" required disabled={!waiting} /><button>Pay</button>
+    </form>
+  </section>))
+}
+/// Every order as a line of text, sent as it is read.
+fn orders.export(): Response / {Db} {
+  Response.stream(200, "text/csv", fn() => {
+    Stream.write("number,customer,total\n");
+    List.map(Table.keys(orders), fn(n: Int) => match Table.get(orders, n) {
+      Some(o) => Stream.write("${o.number},${o.customer},${o.total}\n"),
+      None => ()
+    });
+  })
+}
+
+// ---------- what a browser and the sign on the door remember ----------
+
+fn visits.count(req: Request): Response {
+  let seen = Option.withDefault(Option.andThen(Request.cookie(req, "seen"), Text.toInt), 0) + 1;
+  Response.text(200, "visit ${seen}") |> Response.withCookie("seen", Int.toText(seen)) |> Response.withCookieFor("last", "today", 86400)
+}
+fn sign.change(req: Request): Response / {Db} { Db.put("sign", Request.body(req)); Response.noContent() }
+fn sign.read(): Option<Text> / {Db} { Db.get("sign") }
+
+// ---------- for the people who work here ----------
+
+/// Lets in who has the key, and says who they are.
+fn staff.only(req: Request): Result<Text, HttpError> / {Secrets} {
+  let Some(key) = Request.bearer(req) else { Err(HttpError.unauthorized("sign in first")) };
+  if Secrets.matches(Secrets.get("staffKey"), key) { Ok(Option.withDefault(Request.header(req, "x-name"), "someone")) } else { Err(HttpError.forbidden("that is not the key")) }
+}
+type Summary = { by: Text, customers: Int, orders: Int, earned: Dec, sizes: List<Size>, cities: Map<Text, Int>, largest: Option<Int> }
+fn staff.summary(by: Text): Summary / {Db} {
+  let counts = Task.both(fn() => Table.count(customers), fn() => db.from(orders) |> db.count);
+  let all = Table.rows(orders);
+  let cities = List.fold(Table.rows(customers), Map.empty(), fn(m: Map<Text, Int>, c: Customer) => Map.insert(m, c.address.city, Option.withDefault(Map.get(m, c.address.city), 0) + 1));
+  let sorted = List.sort(all, using bySize);
+  Summary {
+    by, customers: counts.first, orders: counts.second, earned: totalOf(all), sizes: List.map(sorted, fn(o) => o.size), cities,
+    largest: Option.map(List.get(List.reverse(sorted), 0), fn(o) => o.number)
+  }
+}
+type NewItem = { code: Text, name: Text, count: Int }
+fn staff.stock(by: Text, item: Body<NewItem>): Response / {Db, Log} {
+  Log.info("${by} adds ${item.value.count} of ${item.value.code}");
+  Response.json(201, stock.add(item.value.code, item.value.name, item.value.count))
+}
+fn staff.shelf(_by: Text): List<stock.Item> / {Db} { stock.all() }
+fn staff.forget(_by: Text, id: Path<At>): Response / {Db} {
+  Table.delete(customers, id.value.id);
+  Response.noContent()
+}
+
+// ---------- everything together ----------
+
+fn shop.header<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {e} {
+  Response.withHeader(next(req), "x-shop", Request.method(req) ++ " " ++ Request.path(req))
+}
+fn nothing(req: Request): Response { Response.error(404, "there is no page ${Request.path(req)}") }
+
+fn app.router(): Router {
+  let everyone = Router.routes([
+    Route.put("/customers/:id", customers.save), Route.get("/customers/:id", customers.show), Route.patch("/customers/:id", customers.change),
+    Route.put("/customers/:id/card", cards.save), Route.get("/customers/:id/card", cards.lastFour),
+    Route.post("/customers/:id/greet", customers.greet), Route.post("/customers/:id/confirm", customers.confirm),
+    Route.post("/orders", orders.make), Route.get("/orders", orders.list), Route.get("/orders.csv", orders.export),
+    Route.get("/orders/:number", orders.show), Route.get("/orders/:number/page", orders.page),
+    Route.post("/orders/:number/pay", orders.pay), Route.post("/orders/:number/remind/:at", orders.remindAt),
+    Route.post("/files", files.save), Route.get("/files/:name", files.show),
+    Route.post("/hooks/delivered", hooks.delivered), Route.get("/notes/:name", notes.show), Route.get("/letters", outbox.list),
+    Route.get("/news", orders.news), Route.get("/visits", visits.count), Route.put("/sign", sign.change), Route.get("/sign", sign.read)
+  ]);
+  let staff = Router.routes([
+    Route.with(staff.only, Router.routes([Route.get("/summary", staff.summary), Route.get("/stock", staff.shelf), Route.post("/stock", staff.stock), Route.delete("/customers/:id", staff.forget)]))
+  ]);
+  Router.all([everyone, Router.routes([Router.nest("/staff", staff)])])
+    |> Router.layer(shop.header)
+    |> Router.layer(Layer.etag)
+    |> Router.layer(Layer.requestId)
+    |> Router.layer(Layer.securityHeaders(SecurityHeaders { hsts: 0, frameAncestors: ["none"], referrerPolicy: "same-origin" }))
+    |> Router.fallback(nothing)
+}
+
+// ---------- tests ----------
+
+fn sample.request(method: Text, path: Text, body: Text): Response / {Test} {
+  Router.handle(app.router(), Request.new(method, path, body))
+}
+fn sample.ada(): Response / {Test} {
+  sample.request("PUT", "/customers/ada", """{"name":"Ada","email":"Ada@Example.org","phone":null,"address":{"street":"1 Main Street","city":"London"},"since":"2026-02-28","tags":["new"],"notes":null}""")
+}
+fn sample.order(number: Int): Response / {Test} {
+  sample.request("POST", "/orders", """{"number":""" ++ Int.toText(number) ++ ""","customer":"ada","placed":"2026-03-01T08:30:00Z","lines":[{"item":"cup","count":2,"price":"3.50"}],"size":"Medium","rates":{"vat":"0.20"},"more":{"gift":[1,null]},"stamp":"AAEC"}""")
+}
+
+test shop.sellsWhatItHas {
+  stock.add("cup", "Cup", 3);
+  sample.ada();
+  let made = [Response.status(sample.order(1)), Response.status(sample.order(1)), Response.status(sample.order(2))];
+  let pay = fn(n: Int) => {
+    let paid = Router.handle(app.router(), Request.post("/orders/${n}/pay") |> Request.withFormField("on", "2026-03-02"));
+    "${Response.status(paid)} ${Response.body(paid)}"
+  };
+  let first = pay(1);
+  made == [201, 409, 201] && first == "302 " && pay(1) == """409 {"error":{"code":"conflict","message":"paid already"}}""" && Text.contains(pay(2), "only 1 of Cup left")
+}
+test order.goesBackAndForth {
+  sample.ada();
+  sample.order(1);
+  match Table.get(orders, 1) { Some(o) => order.fromV1(order.toV1(o)) == o, None => false }
+}
+test customers.getLetters {
+  sample.ada();
+  let sent = mail.toOutbox(fn() => [customers.write("ada", "one"), customers.write("nobody", "two"), customers.write("ada", "three")]);
+  sent == [Some(1), None, Some(2)] && List.map(outbox.list(), fn(l) => l.to) == ["ada@example.org", "ada@example.org"]
+}
+/// Mail that is only counted.
+fn mail.counted<a, e>(f: fn() -> a / {Mail, e}): Int / {e} {
+  handle f() with Mail(n = 0) { send(_to, _text) => resume(n + 1, n + 1), return(_x) => n }
+}
+test mail.isCounted {
+  sample.ada();
+  mail.counted(fn() => { customers.write("ada", "one"); customers.write("ada", "two"); customers.write("nobody", "three") }) == 2
+}
+test email.compares { email.parse("Ada@Example.org") == email.parse("ada@example.org") }
+test order.sizes { List.max([Small, Large, Medium]) == Some(Large) }

@@ -90,6 +90,23 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     assert!(matches(r"promoted prod", &promoted), "{promoted}");
 }
 
+/// What an environment may do is for people to say: by approving it, or by hand where nobody
+/// approves changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn grants_are_for_a_person_to_give() {
+    let mut w = deployed("agent:mcp", "").await;
+    let ws = &mut w.ws;
+    call(ws, "shadow_edit", json!({ "source": "fn api.hello(name: Text): Text / {Clock} { \"${name} at ${Clock.now()}\" }", "intent": "say when" })).await;
+    let said = call(ws, "shadow_request_promotion", json!({ "env": "prod" })).await;
+    let by_hand = "prod takes changes without an approval, so a person grants that: shadow promote prod --grant 'Clock'";
+    assert!(said.contains("needs Clock, which prod does not grant") && said.ends_with(by_hand), "{said}");
+    let args = json!({ "env": "prod", "grant": ["Clock"] });
+    let refused = call_tool(ws, "shadow_request_promotion", args.as_object().unwrap()).await.unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), by_hand);
+    let (prod, _) = ws.envs.get("prod").await.unwrap().unwrap();
+    assert_eq!((prod.seq, prod.config.grants), (1, vec!["Db".to_string(), "Log".into()]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_edit_reports_warnings_fix_returns_fixed_source_lint_lints_a_source() {
     let mut w = fresh("agent:test").await;

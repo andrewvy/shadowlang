@@ -93,6 +93,18 @@ fn effects_argument(case: &Value) -> bool {
     e["label"].as_str() == Some("expected a type") && l.chars().nth(col as usize - 1) == Some('{') && before.trim_end().ends_with(['<', ','])
 }
 
+/// A case the corpus refused at the `?` of `e? x`: that one belongs to the `e` now, and what is
+/// missing is named after it.
+fn question_mark(case: &Value) -> bool {
+    let e = &case["error"];
+    let (Some(line), Some(col)) = (e["pos"]["line"].as_u64(), e["pos"]["col"].as_u64()) else { return false };
+    let Some(l) = case["src"].as_str().and_then(|src| src.lines().nth(line as usize - 1)) else { return false };
+    let after: String = l.chars().skip(col as usize).collect();
+    e["message"].as_str().is_some_and(|m| m.starts_with("expected `;`") && m.ends_with("found `?`"))
+        && after.starts_with(' ')
+        && after.trim_start().starts_with(char::is_alphabetic)
+}
+
 /// Our tree as the corpus read it, for source that writes `\r` in text:
 /// the old lexer kept the `r` and dropped the backslash, so each carriage return in a text literal
 /// goes back to `r`.
@@ -118,7 +130,7 @@ fn parser_matches_the_corpus() {
             keyword_fields += 1;
             continue;
         }
-        if effects_argument(case) {
+        if effects_argument(case) || question_mark(case) {
             continue;
         }
         if std::env::var_os("PARSE_TRACE").is_some() {

@@ -1,6 +1,6 @@
 //! Taking a change back: a change of its own does it, which goes wherever the branch's changes go.
 
-use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap};
+use shadow_codebase::{Codebase, EditRequest, EditResult, NsMap, Undo};
 use shadow_store::MemoryStore;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -130,7 +130,10 @@ async fn a_change_is_backed_out_and_brought_back_by_name() {
     let (with, short) = (cb.ns_hash_of("main").await.unwrap(), shadow_core::short_hash(&bad));
     let r = back_out(&mut cb, &bad, "main").await;
     let out = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
-    assert_eq!(cb.get_change(&out).await.unwrap().intent, format!("back out {short}: in cents"));
+    let out = cb.get_change(&out).await.unwrap();
+    assert_eq!(out.intent, "Back out \"in cents\"");
+    assert_eq!(out.undo, Some(Undo { change: bad.clone(), out: true, took: vec![bad.clone()] }));
+    let out = out.id;
     let without = r.result;
     let e = cb.back_out(&bad, "main", false, "human:me").await.unwrap_err();
     assert_eq!(e.message(), format!("{short} is backed out of 'main' already: in cents"));
@@ -141,7 +144,9 @@ async fn a_change_is_backed_out_and_brought_back_by_name() {
         let r = if how == "pick it" { cb.pick(&bad, how, "human:me").await.unwrap() } else { back_out(&mut cb, &out, how).await };
         assert_eq!(r.result, with, "{how}");
         let back = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
-        assert_eq!(cb.get_change(&back).await.unwrap().intent, format!("bring back {short}: in cents"));
+        let c = cb.get_change(&back).await.unwrap();
+        assert_eq!(c.intent, "Bring back \"in cents\"");
+        assert_eq!(c.undo, Some(Undo { change: bad.clone(), out: false, took: vec![out.clone()] }));
         assert!(cb.pick(&bad, how, "human:me").await.unwrap().noop);
         let e = cb.back_out(&out, how, false, "human:me").await.unwrap_err();
         assert_eq!(e.message(), format!("{short} is on '{how}' already: in cents"));
@@ -162,6 +167,32 @@ async fn says(cb: &mut Codebase, branch: &str) -> String {
     cb.changes(branch, 1).await.unwrap().changes.remove(0).intent
 }
 
+/// What it says is for people: only its record makes a change one that takes another back.
+#[tokio::test]
+async fn no_change_is_a_back_out_by_its_words() {
+    let (mut cb, bad) = a_bad_price().await;
+    edit(&mut cb, "main", "fn half(): Int { total() / 2 }", "Back out \"in cents\"").await;
+    let r = back_out(&mut cb, &bad, "main").await;
+    assert_eq!(ops(&r), ["↻ half", "~ price", "↻ total"]);
+}
+
+#[tokio::test]
+async fn what_a_back_out_takes_back_goes_where_it_goes() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    cb.fork("main", "release").await.unwrap();
+    let before = cb.ns_hash_of("release").await.unwrap();
+    // The second of the two takes away what the first brought, so nothing is left of that to undo.
+    let bad = edit(&mut cb, "main", "fn price(): Int { 300 }\nfn cents(): Int { 100 }", "in cents").await;
+    change(&mut cb, "main", &delete("cents")).await;
+    let r = cb.back_out(&bad, "main", true, "human:me").await.unwrap();
+    assert_eq!(ops(&r), ["~ price", "↻ total"]);
+    let out = cb.change_id(r.patch.as_deref().unwrap()).await.unwrap();
+    let r = cb.pick(&out, "release", "human:me").await.unwrap();
+    assert_eq!(r.result, before, "{:?}", ops(&r));
+    adds_up(&mut cb, "release").await;
+}
+
 #[tokio::test]
 async fn only_what_builds_on_a_change_holds_it() {
     let (mut cb, bad) = a_bad_price().await;
@@ -178,7 +209,7 @@ async fn only_what_builds_on_a_change_holds_it() {
     assert_eq!(ops(&r), ["↻ half", "~ price", "- shown", "- tax", "↻ total"]);
     adds_up(&mut cb, "main").await;
     assert_eq!(body(&mut cb, "main", "half").await.unwrap(), "price() / 2");
-    let intent = format!("back out {bad}: in cents (with 2 that build on it)");
+    let intent = "Back out \"in cents\" and 2 that need it";
     assert_eq!(says(&mut cb, "main").await, intent);
 
     // Those that went along come back with it, and not without it.
@@ -192,7 +223,7 @@ async fn only_what_builds_on_a_change_holds_it() {
     let e = cb.back_out(&bad, "main", true, "human:me").await.unwrap_err();
     assert_eq!(e.message(), format!("{bad} is backed out of 'main' already: in cents"));
     assert_eq!(cb.pick(&bad, "main", "human:me").await.unwrap().result, before);
-    assert_eq!(says(&mut cb, "main").await, format!("bring back {bad}: in cents (with 2 that build on it)"));
+    assert_eq!(says(&mut cb, "main").await, "Bring back \"in cents\" and 2 that need it");
     adds_up(&mut cb, "main").await;
     // Now each of them is one that can be backed out.
     let r = back_out(&mut cb, &shown, "main").await;
@@ -240,7 +271,7 @@ async fn what_came_after_a_back_out_goes_with_it() {
     cb.back_out(&out, "main", true, "human:me").await.unwrap();
     adds_up(&mut cb, "main").await;
     assert_eq!(body(&mut cb, "main", "price").await.unwrap(), "300");
-    assert_eq!(says(&mut cb, "main").await, format!("bring back {short}: in cents (without 1 that builds on its back-out)"));
+    assert_eq!(says(&mut cb, "main").await, "Bring back \"in cents\" without 1 that needs it gone");
     let e = cb.pick(&four, "main", "human:me").await.unwrap_err();
     assert!(e.message().starts_with(&format!("{four_short} is backed out of 'main', along with a change it builds on: ")), "{}", e.message());
 }

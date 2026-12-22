@@ -263,7 +263,7 @@ async fn a_request_takes_a_change_back() {
     cb.back_out(&ten, "undo", false, "agent:claude").await.unwrap();
     requests::open(&mut cb, &opening("undo", "Not ten after all"), "agent:claude", None).await.unwrap();
     let v = requests::view(&mut cb, None, 1).await.unwrap();
-    assert_eq!(intents(&v), [format!("back out {}: ten", shadow_core::short_hash(&ten))]);
+    assert_eq!(intents(&v), ["Back out \"ten\""]);
     assert_eq!(v.names.iter().map(|n| (n.name.as_str(), n.derived)).collect::<Vec<_>>(), [("f", false), ("c", true)]);
     requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
 

@@ -16,7 +16,6 @@ use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
-use shadow_runtime::router::ROUTER;
 use shadow_store::StoreError;
 use std::cell::RefCell;
 use std::io::IsTerminal;
@@ -279,23 +278,25 @@ pub enum Change {
 }
 
 /// `e` says that a change to an environment needs approval. Says where, waits for it, and does it
-/// with `again` once people approved it. `later` is what to do when nobody waits here.
+/// with `again` once people approved it. `later` is what to do when nobody waits here, if carrying
+/// out the request isn't all of it.
 pub async fn change(
     ws: &mut Workspace,
     a: &Args,
     json: bool,
     e: &ShadowError,
-    later: &str,
+    later: Option<&str>,
     again: impl AsyncFn(&mut Workspace, &str) -> R<EnvRecord>,
 ) -> R<Change> {
     let text = |k: &str| e.detail.get(k).and_then(Value::as_str).unwrap_or_default();
     let (env, id) = (text("env"), text("request"));
+    let finish = |id: &str| later.map_or_else(|| format!("Once it is approved: {}", finish_with(env, id)), str::to_string);
     let link = match &ws.hub {
         Some(h) => h.approval_link(env, id).await.ok(),
         None => None,
     };
     let Some(patience) = patience(ws, a, json)? else {
-        waits(e, link.as_deref(), later, json);
+        waits(e, link.as_deref(), &finish(id), json);
         return Ok(Change::Waits(WAITS));
     };
     let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
@@ -314,15 +315,17 @@ pub async fn change(
         let id = on.borrow().what.id.clone();
         again(ws, &id).await
     };
-    match settle(ws, patience, seen, look, again).await? {
+    let settled = settle(ws, patience, seen, look, again).await?;
+    let later = finish(&on.borrow().what.id);
+    match settled {
         Settled::Done(r) => Ok(Change::Done(Box::new(r))),
         Settled::Rejected(e) => Ok(Change::Waits(refused(*e, json)?)),
-        Settled::Stopped => Ok(Change::Waits(unsettled(true, later))),
+        Settled::Stopped => Ok(Change::Waits(unsettled(true, &later))),
         Settled::Over if json => {
-            waits(e, link.as_deref(), later, json);
+            waits(e, link.as_deref(), &later, json);
             Ok(Change::Waits(WAITS))
         }
-        Settled::Over => Ok(Change::Waits(unsettled(false, later))),
+        Settled::Over => Ok(Change::Waits(unsettled(false, &later))),
     }
 }
 
@@ -335,7 +338,7 @@ pub fn reasons(all: &[String]) -> Vec<String> {
     let short = |r: &String| {
         let Some((what, items)) = r.split_once(": ") else { return r.clone() };
         let between = if items.contains("; ") { "; " } else { ", " };
-        let items: Vec<&str> = items.split(between).filter(|i| *i != ROUTER).collect();
+        let items: Vec<&str> = items.split(between).collect();
         let fits = |n: &usize| what.len() + items[..*n].iter().map(|i| i.len() + 2).sum::<usize>() <= WIDE;
         let n = (1..=items.len()).rev().find(fits).unwrap_or(1).min(items.len());
         let more = if n < items.len() { format!(" and {} more", items.len() - n) } else { String::new() };
@@ -539,7 +542,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let on = Asked::new(req);
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
             let settled = settle(ws, patience, seen, look, approved).await?;
-            settled.said(now, finish_with(&on.borrow().what))
+            settled.said(now, finish_with(env, &on.borrow().what.id))
         }
         About::Request(n) => {
             say(ws, &[]);
@@ -587,13 +590,10 @@ impl Settled<Option<()>> {
     }
 }
 
-/// The command that carries out a change once it is approved.
-pub fn finish_with(req: &PendingRequest) -> String {
-    match req.kind.as_str() {
-        "rollback" => format!("shadow rollback {} --to {}", req.env, shadow_core::short_hash(req.ns.as_deref().unwrap_or_default())),
-        "configure" => format!("shadow env finish {} {}", req.env, req.id),
-        _ => format!("shadow promote {}", req.env),
-    }
+/// The command that carries out a change once it is approved: that one, whatever its environment
+/// would be asked for by then.
+pub fn finish_with(env: &str, id: &str) -> String {
+    format!("shadow env finish {env} {id}")
 }
 
 // ---------- the trust log ----------

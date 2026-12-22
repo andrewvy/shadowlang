@@ -7,7 +7,8 @@ use shadow_db::driver::SqlValue;
 use std::path::Path;
 use std::process::Command;
 
-fn copy(from: &Path, to: &Path) {
+/// Copies a file, or a folder with all that is in it.
+pub fn copy(from: &Path, to: &Path) {
     if from.is_dir() {
         std::fs::create_dir_all(to).unwrap();
         for e in std::fs::read_dir(from).unwrap() {
@@ -15,7 +16,8 @@ fn copy(from: &Path, to: &Path) {
             copy(&e.path(), &to.join(e.file_name()));
         }
     } else {
-        std::fs::copy(from, to).unwrap();
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(from, to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
     }
 }
 
@@ -24,7 +26,6 @@ fn open(name: &str) -> tempfile::TempDir {
     let saved = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/projects").join(name);
     let dir = tempfile::tempdir().unwrap();
     copy(&saved.join("store"), &dir.path().join(".shadow/store"));
-    std::fs::create_dir_all(dir.path().join(".shadow/data/live")).unwrap();
     copy(&saved.join("app.db"), &dir.path().join(".shadow/data/live/app.db"));
     dir
 }

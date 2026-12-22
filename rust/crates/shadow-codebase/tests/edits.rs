@@ -654,6 +654,7 @@ fn edits_match_the_corpus() {
             || std_name_was_unknown(&got, &want)
             || email_was_closest(&got, &want)
             || param_had_a_number(&got, &want)
+            || trait_was_elsewhere(&got, &want)
         {
             ok += 1;
         } else {
@@ -712,6 +713,26 @@ fn edits_match_the_corpus() {
 fn param_had_a_number(got: &Value, want: &Value) -> bool {
     let want = serde_json::to_string(want).unwrap();
     want.contains(" declares `$0`") && serde_json::from_str::<Value>(&want.replace("`$0`", "`e`")).unwrap() == *got
+}
+
+/// An unknown trait was pointed out, and fixed, at the start of its `impl` or of the parameter that
+/// it bounds; now where its name is.
+fn trait_was_elsewhere(got: &Value, want: &Value) -> bool {
+    fn without_place(v: &Value) -> Value {
+        match v {
+            Value::Object(m) if v["id"] == "S0320" => {
+                m.iter().filter(|(k, _)| !["pos", "span", "help"].contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())).collect()
+            }
+            Value::Object(m) => m.iter().map(|(k, x)| (k.clone(), without_place(x))).collect(),
+            Value::Array(xs) => xs.iter().map(without_place).collect(),
+            Value::String(s) => {
+                let line = |l: &str| l.split_once(": unknown trait `").map_or(l, |_| l.split(" (line").next().unwrap()).to_string();
+                s.split('\n').map(line).collect::<Vec<_>>().join("\n").into()
+            }
+            v => v.clone(),
+        }
+    }
+    without_place(got) == without_place(want)
 }
 
 /// A misspelt library name (`std.Validate.reqired`) was "#94f5305453 is a library, not a value"

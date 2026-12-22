@@ -1,6 +1,7 @@
 //! Language changes newer than the corpus, through a whole edit: they check, and what `view` prints
 //! reads back to the same hash.
 
+use shadow_codebase::fix::FixOptions;
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_core::strip::def_key;
 use shadow_lang::lint::{Level, LintConfig};
@@ -772,6 +773,79 @@ fn moved(p: Person, city: Text): Person { Person { city, ..p } }
         assert!(v.contains(want), "{name} printed as\n{v}");
     }
     round_trips(&mut cb, &["names", "total", "piped", "ageOf", "parsed", "body", "one", "make", "moved"]).await;
+}
+
+#[tokio::test]
+async fn a_type_can_have_the_name_of_a_built_in_trait_or_effect() {
+    let mut cb = codebase().await;
+    let src = r#"
+type Order = { id: Text, total: Int }
+
+type Show = { title: Text }
+
+type Fail = { why: Text }
+
+impl Order<Order> { fn compare(a: Order, b: Order): Ordering { Order.compare(a.total, b.total) } }
+
+impl byId: Order<Order> { fn compare(a: Order, b: Order): Ordering { Order.compare(a.id, b.id) } }
+
+fn less(a: Order, b: Order): Bool { a < b }
+
+fn most<a: Order + Show>(xs: List<a>): Text { Show.show(List.max(xs)) }
+
+fn title(s: Show): Text { most([s.title]) }
+
+fn refuse(f: Fail): Int / {Fail<Text>} { Fail.fail(f.why) }
+
+fn refused(f: Fail): Text { handle { refuse(f); "" } with Fail { fail(why) => why } }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["Order", "Order.Order", "byId", "less", "most", "title", "refuse", "refused"]).await;
+    // A trait and an effect of your own still come first.
+    assert_eq!(edit(&mut cb, "trait Hash<a> { fn short(x: a): Text }\nimpl Hash<Show> { fn short(s: Show): Text { s.title } }").await, Ok(false));
+    let e = edit_err(&mut cb, "impl Hash<Fail> { fn hash(f: Fail): Int { 1 } }").await;
+    assert!(e.contains("S0323") && e.contains("short"), "{e}");
+    // And another kind of thing is still none.
+    let e = edit_err(&mut cb, "type Row = { n: Int }\nimpl Row<Row> { fn compare(a: Row, b: Row): Ordering { Equal } }").await;
+    assert!(e.contains("S0320") && e.contains("`Row` is a type, not a trait"), "{e}");
+}
+
+#[tokio::test]
+async fn the_fix_for_a_misspelt_trait_goes_where_its_name_is() {
+    let mut cb = codebase().await;
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let src = |show: &str| {
+        format!(
+            "type Point = {{ x: Int }}\nimpl {show}<Point> {{ fn show(p: Point): Text {{ \"\" }} }}\nimpl short: {show}<Point> {{ fn show(p: Point): Text {{ \".\" }} }}\nfn shown<a: Eq + {show}>(x: a): Text {{ Show.show(x) }}\n"
+        )
+    };
+    let fixed = cb.fix_source(&ns, &src("Shw"), &FixOptions { maybe: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fixed.source, src("Show"));
+}
+
+#[tokio::test]
+async fn a_question_mark_comes_before_else_and_with() {
+    let mut cb = codebase().await;
+    let src = r#"
+effect Ask { fn ask(): Int }
+
+fn asked(n: Int): Result<Int, Text> / {Ask} { if n > 0 { Ok(n + Ask.ask()) } else { Err("low") } }
+
+fn found(r: Result<Option<Int>, Text>): Result<Int, Text> { let Some(n) = r? else { Err("none") }; Ok(n) }
+
+fn answered(n: Int): Result<Int, Text> { Ok(handle asked(n)? with Ask { ask() => resume(1) }) }
+"#;
+    assert_eq!(edit(&mut cb, src).await, Ok(false));
+    round_trips(&mut cb, &["asked", "found", "answered"]).await;
+    // One that touches a name is still a hole, and what is missing is named after the `?`.
+    assert_eq!(edit(&mut cb, "fn later(n: Int): Int { n + ?rest }").await, Ok(false));
+    for (src, says) in [
+        ("fn f(n: Int): Int { n ?rest }", "expected `;` or `}` after this expression, found `?`"),
+        ("fn f(r: Option<Int>): Option<Int> { let a = r? let b = 1; Some(a + b) }", "found `let`"),
+    ] {
+        let e = edit_err(&mut cb, src).await;
+        assert!(e.contains(says), "{src}: {e}");
+    }
 }
 
 #[tokio::test]

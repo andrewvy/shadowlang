@@ -856,7 +856,7 @@ async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
     // dev serves code already: the rule vouches for it, and nothing changes until someone approves.
     let id = asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap();
     let v = says(&id).await;
-    assert_eq!((&v["by"], &v["summary"]), (&json!("human:ada"), &json!("Make dev strict")), "{v}");
+    assert_eq!((&v["by"], &v["summary"]), (&json!("human:ada"), &json!("Require approvals for dev")), "{v}");
     assert!(v["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().starts_with("It also approves what dev serves now")), "{v}");
     assert_eq!(asks(&ada, json!({ "env": "dev", "rule": {} })).await.unwrap(), id, "it waits already");
     approve(&id).await;
@@ -864,7 +864,7 @@ async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
 
     // What isn't named stays.
     let id = asks(&ada, json!({ "env": "dev", "rule": { "approve": "widening", "writes": ["payments"] } })).await.unwrap();
-    assert_eq!(says(&id).await["summary"], json!("Change the rules of dev"));
+    assert_eq!(says(&id).await["summary"], json!("Change the approvals for dev"));
     approve(&id).await;
     approve(&asks(&ada, json!({ "env": "dev", "rule": { "rollback": "human" } })).await.unwrap()).await;
     assert_eq!(rule("dev").await, json!({ "approve": "widening", "writes": ["payments"], "min": 1, "rollback": "human" }));
@@ -902,5 +902,65 @@ async fn who_must_approve_is_asked_for_and_waits_for_an_approver() {
     let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
     let (st, v) = api(&svc.url, &ada, "POST", "/v1/deploy/trust/rules", Some(json!({ "env": "dev", "rule": {} }))).await;
     assert_eq!((st, &v["error"]["message"]), (404, &json!("nobody can approve here yet: set up who can first")), "{v}");
+    svc.close().await;
+}
+
+/// A version that needs more than its environment allows brings that along: one change, and one
+/// approval covers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_brings_the_grants_its_version_needs() {
+    let (svc, dir, mut pk, mut envs, ns2, _) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let get = async |path: &str| {
+        let (status, v) = api(&svc.url, &ada, "GET", path, None).await;
+        assert_eq!(status, 200, "{path}: {v}");
+        v
+    };
+    assert_eq!(get(&format!("/v1/deploy/ungranted?env=prod&ns={ns2}")).await["grants"], json!([]));
+
+    let source = r#"fn api.hello(name: Text): Text / {Clock, Log} { Log.info(name); "Hi, ${name}, at ${Clock.now()}" }
+fn api.bye(name: Text): Text / {Clock, Random} { "${Clock.now()} ${Random.int(6)}" }
+test helloGreets { true }"#;
+    let intent = "Say when".to_string();
+    envs.cb.edit("main", &EditRequest { source: Some(source.into()), author: "agent:claude".into(), intent, ..Default::default() }).await.unwrap();
+    let ns3 = envs.cb.ns_hash_of("main").await.unwrap();
+    // `prod` has no route to `api.bye`, and grants Log.
+    assert_eq!(get(&format!("/v1/deploy/ungranted?env=prod&ns={ns3}")).await["grants"], json!(["Clock"]));
+    assert_eq!(get(&format!("/v1/deploy/ungranted?env=dev&ns={ns3}")).await["grants"], json!(["Clock", "Random"]));
+    let refused = envs.promote("prod", &ns3, "agent:claude", PromoteOptions::default()).await.err().expect("a refusal");
+    assert_eq!((refused.code.as_str(), &refused.detail["ungranted"]), ("blocked", &json!(["Clock"])), "{}", refused.message());
+
+    let asked = PromoteOptions { grant: vec!["Clock".into()], ..Default::default() };
+    let waits = envs.promote("prod", &ns3, "agent:claude", asked).await.err().expect("a pending request");
+    assert_eq!(waits.code, "pending", "{}", waits.message());
+    let id = waits.detail["request"].as_str().unwrap().to_string();
+    let grants = json!({ "before": ["Log"], "after": ["Log", "Clock"], "added": ["Clock"], "removed": [] });
+    let list = get("/v1/deploy/requests?env=prod").await;
+    let listed = list["requests"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).unwrap();
+    assert_eq!((&listed["kind"], &listed["title"], &listed["grants"]), (&json!("promote"), &json!("Say when"), &grants), "{listed}");
+    let shown = get(&format!("/v1/deploy/review?env=prod&id={id}")).await;
+    assert_eq!((&shown["matches"], &shown["evidence"]["grants"], &shown["evidence"]["blocked"]), (&json!(true), &grants, &json!([])), "{shown}");
+    assert!(shown["request"]["needs"]["reasons"][0] == json!("grants widen: +Clock"), "{shown}");
+
+    // One with more than grants in it is not a promotion.
+    let agent = envs.cb.store.clone();
+    let mut forged: Value = serde_json::from_str(&agent.get(&format!("pending/prod/{id}")).await.unwrap().unwrap().body).unwrap();
+    forged["config"]["policy"]["requireTests"] = json!(false);
+    let r: shadow_deploy::records::PendingRequest = serde_json::from_value(forged.clone()).unwrap();
+    let other = shadow_deploy::records::request_id_of("prod", &r.prev, r.ns.as_deref(), &r.entries, &r.config);
+    forged["id"] = json!(other);
+    agent.put_if_absent(&format!("pending/prod/{other}"), &forged.to_string()).await.unwrap();
+    let shown = get(&format!("/v1/deploy/review?env=prod&id={other}")).await;
+    assert!(shown["evidenceError"].as_str().unwrap_or_default().contains("carries a different config than prod has"), "{shown}");
+
+    // Approved as a whole, and carried out by its id.
+    let finish = json!({ "request": id, "signer": "agent:claude" });
+    let (_, early) = api(&svc.url, &ada, "POST", "/v1/envs/prod/finish", Some(finish.clone())).await;
+    assert_eq!(early["error"]["code"], json!("pending"), "{early}");
+    approve(&svc, &dir, &mut pk, &id).await;
+    let (status, done) = api(&svc.url, &ada, "POST", "/v1/envs/prod/finish", Some(finish)).await;
+    assert_eq!((status, &done["kind"]), (200, &json!("promote")), "{done}");
+    let prod = get("/v1/deploy/envs").await["envs"].as_array().unwrap().iter().find(|e| e["env"] == json!("prod")).unwrap().clone();
+    assert_eq!((&prod["ns"], &prod["grants"]), (&json!(ns3), &json!(["Log", "Clock"])), "{prod}");
     svc.close().await;
 }

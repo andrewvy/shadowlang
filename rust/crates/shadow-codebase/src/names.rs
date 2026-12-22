@@ -22,14 +22,14 @@ use crate::{Codebase, Kind, NsMap};
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use shadow_core::ast::{Def, Expr, ExprKind, TermDef, TypeDef, plain_name};
-use shadow_core::hash::utf16_cmp;
+use shadow_core::hash::{is_hash_like, utf16_cmp};
 use shadow_core::short_hash;
-use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, table_eff, table_library};
+use shadow_lang::core::{direct_deps, is_builtin_typedef, library_table, map_expr, origin_eff, table_eff, table_library};
 use shadow_lang::print::{Names, print_def, print_head, shorten};
 use shadow_lang::resolve::{NameCtx, type_named};
 use shadow_lang::surface::Import;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// What a definition calls one hash it refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,13 +150,25 @@ impl TableNames {
     }
 }
 
+/// An effect as an environment grants it: the hash of an origin in it becomes the origin's
+/// address, `Net<https://api.example.com>`. The origin has to be loaded.
+pub fn grant_form(cb: &Codebase, e: &str) -> String {
+    if let Some((base, h)) = origin_eff(e).filter(|(_, h)| is_hash_like(h))
+        && let Some(Def::Type(t)) = cb.try_def(h).as_deref()
+        && let Some(origin) = &t.origin
+    {
+        return format!("{base}<{origin}>");
+    }
+    e.to_string()
+}
+
 /// What the definitions of a namespace call the hashes they refer to.
 pub struct Naming<'a> {
     pub(crate) ns: &'a NsMap,
     /// The first name of each hash.
     first: HashMap<&'a str, &'a str>,
-    /// The aliases of the libraries pinned here.
-    libs: Vec<&'a str>,
+    /// The libraries pinned here, by alias.
+    libs: Vec<(&'a str, Option<Arc<Def>>)>,
     lib_names: OnceLock<LibNames<'a>>,
     tables: OnceLock<TableNames>,
     unedited: Unedited,
@@ -170,6 +182,16 @@ struct Unedited {
     lookups: Lookups,
 }
 
+/// Is what a namespace has under a pinned library's name (`held`) what `lib` exports as `name`?
+/// It is, unless an older build let the namespace keep a name of its own there. Taken to be so
+/// where nothing says otherwise: the name is free, or the library is not loaded.
+pub(crate) fn exports(lib: Option<&Def>, name: &str, held: Option<&String>) -> bool {
+    match (lib, held) {
+        (Some(Def::Lib(l)), Some(h)) => l.exports.get(name) == Some(h),
+        _ => true,
+    }
+}
+
 /// Keep the earlier of two names of one hash.
 fn earlier<'a>(map: &mut HashMap<&'a str, &'a str>, h: &'a str, n: &'a str) {
     map.entry(h).and_modify(|f| *f = if utf16_cmp(n, f).is_lt() { n } else { *f }).or_insert(n);
@@ -181,7 +203,7 @@ impl<'a> Naming<'a> {
         let mut libs = vec![];
         for (n, h) in ns {
             if !n.contains('.') && cb.is_lib_hash(h) {
-                libs.push(n.as_str());
+                libs.push((n.as_str(), cb.try_def(h)));
             }
             earlier(&mut first, h, n);
         }
@@ -197,11 +219,12 @@ impl<'a> Naming<'a> {
 
     /// The alias of the library a name is mounted from.
     fn library(&self, name: &str) -> Option<&'a str> {
-        let alias = name.split_once('.').map_or(name, |(a, _)| a);
-        self.libs.iter().copied().find(|a| *a == alias)
+        let (alias, export) = name.split_once('.').map_or((name, None), |(a, n)| (a, Some(n)));
+        let (alias, lib) = self.libs.iter().find(|(a, _)| *a == alias)?;
+        export.is_none_or(|n| exports(lib.as_deref(), n, self.ns.get(name))).then_some(*alias)
     }
 
-    /// Is this name a pinned library's (its alias, or a name mounted under it)?
+    /// Is this name a pinned library's: its alias, or one that it exports?
     pub fn is_library(&self, name: &str) -> bool {
         self.library(name).is_some()
     }
@@ -508,6 +531,12 @@ impl Codebase {
     /// What the code of a namespace calls things.
     pub fn naming<'a>(&self, ns: &'a NsMap) -> Naming<'a> {
         Naming::new(self, ns)
+    }
+
+    /// Does the code of `name`, which is what it was `before`, call something by another name now?
+    pub(crate) fn reworded(&self, before: &Refs, now: &Naming, name: &str) -> bool {
+        let refers = now.ns.get(name).map(|h| self.refers_to(h)).unwrap_or_default();
+        refers.iter().any(|h| before.called(name, h).iter().map(Option::as_deref).ne(now.called(name, h)))
     }
 
     /// Whose names an older version of `name` is read with: the current one's are not its own.

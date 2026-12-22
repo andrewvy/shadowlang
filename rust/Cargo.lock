@@ -2736,6 +2736,7 @@ dependencies = [
  "shadow-db-postgres",
  "shadow-db-sqlite",
  "shadow-deploy",
+ "shadow-docs",
  "shadow-lang",
  "shadow-libs",
  "shadow-lsp",

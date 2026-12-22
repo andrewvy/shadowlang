@@ -122,6 +122,15 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // A promotion takes the grants it needs along (S0702).
+        if e[0] == "S0702" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("shadow promote <env> --grant") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
         // S0909 said that libraries can't hold tables; they can, under their own name.
         if e[0] == "S0909" {
             let got = got.unwrap_or_default();
@@ -136,6 +145,15 @@ fn render_matches_the_corpus() {
             let got = got.unwrap_or_default();
             let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
             if !got.starts_with(title) || !got.contains("brings along") {
+                bad.push(format!("explain {}: got {got:?}", e[0]));
+            }
+            continue;
+        }
+        // S0910: the names under the alias have to be free too.
+        if e[0] == "S0910" {
+            let got = got.unwrap_or_default();
+            let title = e[1].as_str().unwrap_or_default().split("\n\n").next().unwrap_or_default();
+            if !got.starts_with(title) || !got.contains("no names of its own under it") {
                 bad.push(format!("explain {}: got {got:?}", e[0]));
             }
             continue;

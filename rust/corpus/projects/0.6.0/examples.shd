@@ -1,0 +1,363 @@
+type Todo = { title: Text, done: Bool }
+table todos: Table<Text, Todo>
+type State = Open | Closed
+type Person = { name: Text, city: Text }
+type Ticket = { state: State, by: Person }
+origin Api = "https://api.example.com"
+signal approved: Bool
+
+fn home(_r: Request): Text { "home" }
+fn note(r: Request): Text { "note " ++ Option.withDefault(Request.param(r, "id"), "") }
+fn nothingHere(_r: Request): Response { Response.notFound("nothing here") }
+fn signedIn(r: Request): Result<Text, HttpError> {
+  match Request.bearer(r) { Some(token) => Ok(token), None => Err(HttpError.unauthorized("sign in first")) }
+}
+fn mine(token: Text, _r: Request): Text { "the notes of ${token}" }
+fn titleOf(t: Todo): Text { t.title }
+fn shout(t: Text): Text { Text.upper(t) }
+fn theme(color: Text): Asset<Css> / {Derive} { Css.of("a { color: ${color} }") }
+fn welcome(name: Text): Unit / {Log} { Log.info("welcome, ${name}") }
+
+test example.operator { 2 + 3 == 5 }
+test example.operator.n2 { 2 - 3 == -1 }
+test example.operator.n3 { 4 * 5 == 20 }
+test example.operator.n4 { 7 / 2 == 3 }
+test example.operator.n5 { -7 / 2 == -3 }
+test example.operator.n6 { 7 % 2 == 1 }
+test example.operator.n7 { -7 % 2 == -1 }
+test example.operator.n8 { 1 < 2 }
+test example.operator.n9 { "apple" < "pear" }
+test example.operator.n10 { 2 <= 2 }
+test example.operator.n11 { 2 > 1 }
+test example.operator.n12 { 2 >= 2 }
+test example.operator.n13 { [1, 2] == [1, 2] }
+test example.operator.n14 { Some("a") == Some("a") }
+test example.operator.n15 { 1 != 2 }
+test example.operator.n16 { true && !false }
+test example.operator.n17 { false || true }
+test example.operator.n18 { "ab" ++ "cd" == "abcd" }
+test example.operator.n19 { !false }
+test example.neg { neg(3) == -3 }
+test example.Int.toText { Int.toText(42) == "42" }
+test example.Text.length { Text.length("héllo") == 5 }
+test example.Text.length.n2 { Text.length("👍🏽") == 1 }
+test example.Text.toInt { Text.toInt("42") == Some(42) }
+test example.Text.toInt.n2 { Text.toInt("1.5") == None }
+test example.Text.upper { Text.upper("straße") == "STRASSE" }
+test example.Text.lower { Text.lower("ÅSA") == "åsa" }
+test example.Text.trim { Text.trim("  a b \n") == "a b" }
+test example.Text.contains { Text.contains("milk and eggs", "egg") }
+test example.Text.contains.n2 { !Text.contains("Milk", "milk") }
+test example.Text.startsWith { Text.startsWith("/notes/1", "/notes") }
+test example.Text.split { Text.split("a,b,,c", ",") == ["a", "b", "", "c"] }
+test example.Text.chars { Text.chars("a👍🏽é") == ["a", "👍🏽", "é"] }
+test example.Text.substring { Text.substring("shs_abc", 4, 7) == "abc" }
+test example.Text.join { Text.join(["a", "b"], ", ") == "a, b" }
+test example.Text.codePoints { Text.codePoints("aé") == [97, 233] }
+test example.Text.fromCodePoints { Text.fromCodePoints([97, 233]) == Some("aé") }
+test example.Text.fromCodePoints.n2 { Text.fromCodePoints([55296]) == None }
+test example.Text.of { Text.of(3) == "3" }
+test example.Text.of.n2 { Text.of(true) == "true" }
+test example.List.length { List.length(["a", "b"]) == 2 }
+test example.List.isEmpty { List.isEmpty(List.range(0, 0)) }
+test example.List.append { List.append([1, 2], 3) == [1, 2, 3] }
+test example.List.concat { List.concat([1], [2, 3]) == [1, 2, 3] }
+test example.List.get { List.get(["a", "b"], 1) == Some("b") }
+test example.List.get.n2 { List.get(["a", "b"], 2) == None }
+test example.List.range { List.range(0, 3) == [0, 1, 2] }
+test example.List.reverse { List.reverse([1, 2, 3]) == [3, 2, 1] }
+test example.List.sum { List.sum([1, 2, 3]) == 6 }
+test example.List.map { List.map([1, 2], fn(n: Int) => n * 10) == [10, 20] }
+test example.List.filter { List.filter([1, 2, 3], fn(n: Int) => n > 1) == [2, 3] }
+test example.List.fold { List.fold([1, 2, 3], 0, fn(acc: Int, n: Int) => acc + n) == 6 }
+test example.List.sort { List.sort([3, 1, 2]) == [1, 2, 3] }
+test example.List.contains { List.contains(["a", "b"], "b") }
+test example.List.dedup { List.dedup([1, 2, 1]) == [1, 2] }
+test example.List.max { List.max([3, 1, 2]) == Some(3) }
+test example.List.min { List.min([3, 1, 2]) == Some(1) }
+test example.Secret.wrap { Secret.equals(Secret.wrap("abc"), "abc") }
+test example.declassify { declassify(Secret.wrap("abc"), "shown in the docs") == "abc" }
+test example.asPublic { asPublic("Ada", "she agreed to it") == "Ada" }
+test example.catch { catch(fn() => 1) == Ok(1) }
+test example.catch.n2 { catch(fn() => if 1 < 2 { Fail.fail("no") } else { 1 }) == Err("no") }
+test example.Task.both { Task.both(fn() => 1, fn() => "a") == Both { first: 1, second: "a" } }
+test example.Task.all { Task.all([fn() => 1, fn() => 2]) == [1, 2] }
+test example.Task.map { Task.map([1, 2, 3], fn(n: Int) => n * 10) == [10, 20, 30] }
+test example.Task.mapUpTo { Task.mapUpTo(2, [1, 2, 3], fn(n: Int) => n * 10) == [10, 20, 30] }
+test example.Task.race { Task.race([fn() => 1, fn() => 2]) == 1 }
+test example.Task.timeout { Task.timeout(800, fn() => 1) == Some(1) }
+test example.Option.withDefault { Option.withDefault(Some(1), 0) == 1 }
+test example.Option.withDefault.n2 { Option.withDefault(None, 0) == 0 }
+test example.Option.isSome { Option.isSome(Some(1)) }
+test example.Option.map { Option.map(Some(2), fn(n: Int) => n * 10) == Some(20) }
+test example.Option.andThen { Option.andThen(Some("42"), Text.toInt) == Some(42) }
+test example.Option.andThen.n2 { Option.andThen(Some("x"), Text.toInt) == None }
+test example.Response.ok { Response.status(Response.ok("hi")) == 200 }
+test example.Response.created { Response.status(Response.created("1")) == 201 }
+test example.Response.noContent { Response.status(Response.noContent()) == 204 }
+test example.Response.redirect { Response.header(Response.redirect("/login"), "location") == Some("/login") }
+test example.Response.badRequest { Response.status(Response.badRequest("no title")) == 400 }
+test example.Response.unauthorized { Response.status(Response.unauthorized("sign in first")) == 401 }
+test example.Response.forbidden { Response.status(Response.forbidden("admins only")) == 403 }
+test example.Response.notFound { Response.status(Response.notFound("no such note")) == 404 }
+test example.Response.conflict { Response.status(Response.conflict("taken")) == 409 }
+test example.Response.text { Response.body(Response.text(202, "later")) == "later" }
+test example.Response.json { Response.body(Response.json(200, [1, 2])) == "[1,2]" }
+test example.Response.error { Response.body(Response.error(404, "no such note")) == "{\"error\":{\"code\":\"not_found\",\"message\":\"no such note\"}}" }
+test example.HttpError.new { HttpError.new(422, "title: must not be empty").status == 422 }
+test example.HttpError.badRequest { HttpError.badRequest("no title").status == 400 }
+test example.HttpError.unauthorized { HttpError.unauthorized("sign in first").status == 401 }
+test example.HttpError.forbidden { HttpError.forbidden("admins only").status == 403 }
+test example.HttpError.notFound { HttpError.notFound("no such note").status == 404 }
+test example.HttpError.conflict { HttpError.conflict("taken").status == 409 }
+test example.Response.fromError { Response.status(Response.fromError(HttpError.notFound("no such note"))) == 404 }
+test example.Response.withHeader { Response.header(Response.withHeader(Response.ok(""), "x-total", "3"), "X-Total") == Some("3") }
+test example.Response.withoutCookie { Response.headerValues(Response.withoutCookie(Response.withCookie(Response.ok(""), "id", "1"), "id"), "set-cookie") == [] }
+test example.Response.status { Response.status(Response.ok("hi")) == 200 }
+test example.Response.body { Response.body(Response.ok("hi")) == "hi" }
+test example.Response.header { Response.header(Response.json(200, 1), "Content-Type") == Some("application/json") }
+test example.Response.html { Response.body(Response.html(200, <p>Hi</p>)) == "<p>Hi</p>" }
+test example.Html.el { Html.render(Html.el("p", [], [Html.text("a < b")])) == "<p>a &lt; b</p>" }
+test example.Html.text { Html.render(Html.text("a < b")) == "a &lt; b" }
+test example.Html.fragment { Html.render(Html.fragment([<b>1</b>, <i>2</i>])) == "<b>1</b><i>2</i>" }
+test example.Html.of { Html.render(Html.of(["a", "b"])) == "ab" }
+test example.Html.attr { Html.render(Html.el("a", [Html.attr("href", "/notes")], [])) == "<a href=\"/notes\"></a>" }
+test example.Html.page { Text.contains(Html.render(Html.page("Notes", <p>Hi</p>)), "<title>Notes</title>") }
+test example.Html.render { Html.render(<p>{"a < b"}</p>) == "<p>a &lt; b</p>" }
+test example.Html.on { Html.el("button", [Html.on("click", "add")], [Html.text("Add")]) == <button on:click={"add"}>Add</button> }
+test example.Html.onText { Html.el("input", [Html.onText("input", Text.trim)], []) == <input on:input={Text.trim} /> }
+test example.Html.map { Html.render(Html.map(Text.upper, <button on:click={"add"}>Add</button>)) == "<button>Add</button>" }
+test example.Html.static { Html.render(Html.static(<p>Hi</p>)) == "<p>Hi</p>" }
+test example.Html.onSubmit { Html.el("form", [Html.onSubmit(titleOf)], []) == <form on:submit={titleOf}></form> }
+test example.Live.app { Response.status(Live.app("Counter", fn() => 0, fn(n: Int, add: Int) => n + add, fn(n: Int) => <button on:click={1}>{n}</button>)) == 200 }
+test example.Live.appWith { Response.status(Live.appWith("News", fn() => "none", fn(_old: Text, new: Text) => new, fn(t: Text) => <p>{t}</p>, fn(_t: Text) => [Sub.topic("news", Text.trim)])) == 200 }
+test example.Sub.topic { Response.status(Live.appWith("News", fn() => "none", fn(_old: Text, new: Text) => new, fn(t: Text) => <p>{t}</p>, fn(_t: Text) => [Sub.topic("news", Text.trim)])) == 200 }
+test example.Sub.every { Response.status(Live.appWith("News", fn() => "none", fn(_old: Text, new: Text) => new, fn(t: Text) => <p>{t}</p>, fn(_t: Text) => [Sub.every(5000, "tick")])) == 200 }
+test example.Sub.task { Response.status(Live.appWith("News", fn() => "none", fn(_old: Text, new: Text) => new, fn(t: Text) => <p>{t}</p>, fn(_t: Text) => [Sub.task("first", fn() => "slow work", Text.trim)])) == 200 }
+test example.Request.new { Request.path(Request.new("GET", "/notes", "")) == "/notes" }
+test example.Request.withHeader { Request.header(Request.withHeader(Request.get("/"), "X-Team", "red"), "x-team") == Some("red") }
+test example.Request.withoutHeader { Request.header(Request.withoutHeader(Request.withHeader(Request.get("/"), "x-team", "red"), "x-team"), "x-team") == None }
+test example.Request.withoutCookie { Request.cookie(Request.withoutCookie(Request.withCookie(Request.get("/"), "id", "1"), "id"), "id") == None }
+test example.Request.withParam { Request.param(Request.withParam(Request.get("/notes/7"), "id", "7"), "id") == Some("7") }
+test example.Request.method { Request.method(Request.post("/notes")) == "POST" }
+test example.Request.path { Request.path(Request.get("/notes?page=2")) == "/notes" }
+test example.Request.param { Request.param(Request.withParam(Request.get("/notes/7"), "id", "7"), "id") == Some("7") }
+test example.Request.query { Request.query(Request.get("/notes?q=a%20b"), "q") == Some("a b") }
+test example.Request.header { Request.header(Request.withHeader(Request.get("/"), "Accept", "text/html"), "accept") == Some("text/html") }
+test example.Request.body { Request.body(Request.new("POST", "/notes", "milk")) == "milk" }
+test example.Request.json { Request.json(Request.new("POST", "/", "[1]")) == Json.parse("[1]") }
+test example.Request.cookie { Request.cookie(Request.withCookie(Request.get("/"), "id", "1"), "id") == Some("1") }
+test example.Request.form { Request.form(Request.withFormField(Request.post("/"), "title", "Milk & eggs"), "title") == Some("Milk & eggs") }
+test example.Request.files { List.map(Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")), fn(f: Upload) => f.filename) == ["a.txt"] }
+test example.Request.clientIp { Request.clientIp(Request.withClientIp(Request.get("/"), "192.0.2.1")) == "192.0.2.1" }
+test example.Request.id { Request.id(Request.get("/")) == None }
+test example.Request.withCookie { Request.cookie(Request.withCookie(Request.get("/"), "id", "1"), "id") == Some("1") }
+test example.Request.withFile { List.length(Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi"))) == 1 }
+test example.Request.withClientIp { Request.clientIp(Request.withClientIp(Request.get("/"), "192.0.2.1")) == "192.0.2.1" }
+test example.Request.bearer { Request.bearer(Request.withHeader(Request.get("/"), "authorization", "Bearer abc")) == Some("abc") }
+test example.Request.need { Request.need(Request.withParam(Request.get("/notes/7"), "id", "7"), "id") == Ok("7") }
+test example.Request.decode { Request.decode(Request.new("POST", "/", "{\"title\":\"Write\",\"done\":false}")) == Ok(Todo { title: "Write", done: false }) }
+test example.Request.decodeQuery { Request.decodeQuery(Request.get("/?title=Write&done=true")) == Ok(Todo { title: "Write", done: true }) }
+test example.Response.withCookie { Text.startsWith(Option.withDefault(Response.header(Response.withCookie(Response.ok(""), "id", "1"), "set-cookie"), ""), "id=1;") }
+test example.Response.withCookieFor { Text.contains(Option.withDefault(Response.header(Response.withCookieFor(Response.ok(""), "id", "1", 60), "set-cookie"), ""), "Max-Age=60") }
+test example.Response.expireCookie { Text.contains(Option.withDefault(Response.header(Response.expireCookie(Response.ok(""), "id"), "set-cookie"), ""), "Max-Age=0") }
+test example.Response.withCookieOpts { Text.contains(Option.withDefault(Response.header(Response.withCookieOpts(Response.ok(""), "id", "1", CookieOptions { ..Cookie.defaults(), sameSite: "Strict" }), "set-cookie"), ""), "SameSite=Strict") }
+test example.Cookie.defaults { Cookie.defaults().sameSite == "Lax" }
+test example.Response.file { List.map(Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")), fn(u: Upload) => Response.status(Response.file(Files.save(u), "text/plain"))) == [200] }
+test example.Response.events { Response.status(Response.events(["news"])) == 200 }
+test example.Response.namedEvents { Response.status(Response.namedEvents(["news", "alerts"])) == 200 }
+test example.Response.socket { Response.status(Response.socket([], fn(t: Text) => [Text.upper(t)])) == 101 }
+test example.Response.binarySocket { Response.status(Response.binarySocket([], fn(m: SocketMessage) => [m])) == 101 }
+test example.Response.socketWith { Response.status(Response.socketWith([], fn() => ["welcome"], fn(t: Text) => [t])) == 101 }
+test example.Response.binarySocketWith { Response.status(Response.binarySocketWith([], fn() => [TextMessage("welcome")], fn(m: SocketMessage) => [m])) == 101 }
+test example.Bytes.fromText { Bytes.toList(Bytes.fromText("é")) == [195, 169] }
+test example.Bytes.toText { Bytes.toText(Bytes.fromText("hi")) == Some("hi") }
+test example.Bytes.size { Bytes.size(Bytes.fromText("é")) == 2 }
+test example.Bytes.get { Bytes.get(Bytes.fromText("abc"), 0) == Some(97) }
+test example.Bytes.slice { Bytes.slice(Bytes.fromText("abcd"), 1, 3) == Bytes.fromText("bc") }
+test example.Bytes.concat { Bytes.concat(Bytes.fromText("a"), Bytes.fromText("b")) == Bytes.fromText("ab") }
+test example.Bytes.fromList { Bytes.fromList([104, 105]) == Some(Bytes.fromText("hi")) }
+test example.Bytes.fromList.n2 { Bytes.fromList([256]) == None }
+test example.Bytes.toList { Bytes.toList(Bytes.fromText("hi")) == [104, 105] }
+test example.Bytes.base64 { Bytes.base64(Bytes.fromText("hi")) == "aGk=" }
+test example.Bytes.fromBase64 { Bytes.fromBase64("aGk=") == Some(Bytes.fromText("hi")) }
+test example.Bytes.hex { Bytes.hex(Bytes.fromText("hi")) == "6869" }
+test example.Bytes.readInt { Bytes.readInt(Bytes.fromText("hi"), 0, 2) == Some(26729) }
+test example.Bytes.readUint { Bytes.readUint(Bytes.fromText("hi"), 1, 1) == Some(105) }
+test example.Bytes.ofInt { Option.map(Bytes.ofInt(-2, 2), Bytes.toList) == Some([255, 254]) }
+test example.Bytes.ofUint { Option.map(Bytes.ofUint(258, 2), Bytes.toList) == Some([1, 2]) }
+test example.Bytes.ofUint.n2 { Bytes.ofUint(-1, 2) == None }
+test example.Bytes.join { Bytes.join([Bytes.fromText("a"), Bytes.fromText("b")]) == Bytes.fromText("ab") }
+test example.Bytes.find { Bytes.find(Bytes.fromText("a,b,c"), Bytes.fromText(","), 2) == Some(3) }
+test example.Files.save { List.map(Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")), fn(u: Upload) => Text.length(Files.save(u))) == [64] }
+test example.Files.receive { match Files.receive(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")) { Ok(r) => List.length(Request.files(r)) == 1, Err(_) => false } }
+test example.Events.publish { Events.publish("news", "hello") == () }
+test example.Jobs.enqueue { Jobs.enqueue(welcome, "ada") == () }
+test example.Jobs.enqueueAt { Jobs.enqueueAt(Clock.now() + 60000, welcome, "ada") == () }
+test example.Jobs.enqueueOnce { Jobs.enqueueOnce("ada", welcome, "ada") && !Jobs.enqueueOnce("ada", welcome, "ada") }
+test example.Workflows.start { Workflows.start(welcome, "ada") != "" }
+test example.Workflows.signal { Workflows.signal(Workflows.start(welcome, "ada"), approved, true) }
+test example.Durable.sleep { Durable.sleep(3 * 24 * 3600 * 1000) == () }
+test example.Durable.wait { Durable.wait(approved, 1000) == None }
+test example.Durable.all { Durable.all([fn() => 1, fn() => 2]) == [1, 2] }
+test example.Json.parse { Json.parse("{\"a\":1}") == Some(Json.object(["a"], [Json.from(1)])) }
+test example.Json.parse.n2 { Json.parse("{") == None }
+test example.Json.encode { Json.encode(Todo { title: "Write", done: false }) == "{\"done\":false,\"title\":\"Write\"}" }
+test example.Json.from { Json.from([1, 2]) == Option.withDefault(Json.parse("[1,2]"), Json.from(0)) }
+test example.Json.object { Json.encode(Json.object(["b", "a"], [Json.from(1), Json.from(2)])) == "{\"b\":1,\"a\":2}" }
+test example.Json.get { Json.get(Json.object(["a"], [Json.from(1)]), "a") == Some(Json.from(1)) }
+test example.Json.at { Json.at(Json.from([1, 2]), 1) == Some(Json.from(2)) }
+test example.Json.text { Json.text(Json.from("a")) == Some("a") }
+test example.Json.text.n2 { Json.text(Json.from(1)) == None }
+test example.Json.int { Json.int(Json.from(1)) == Some(1) }
+test example.Json.bool { Json.bool(Json.from(true)) == Some(true) }
+test example.Json.list { Json.list(Json.from([1, 2])) == Some([Json.from(1), Json.from(2)]) }
+test example.Json.keys { Json.keys(Json.object(["b", "a"], [Json.from(1), Json.from(2)])) == ["b", "a"] }
+test example.Json.isNull { Option.map(Json.parse("null"), Json.isNull) == Some(true) }
+test example.Json.decode { Json.decode(Json.from([1, 2])) == Ok([1, 2]) }
+test example.Db.get { Db.put("name", "Ada"); Db.get("name") == Some("Ada") }
+test example.Db.get.n2 { Db.get("nobody") == None }
+test example.Db.put { Db.put("name", "Ada"); Db.get("name") == Some("Ada") }
+test example.Db.delete { Db.put("name", "Ada"); Db.delete("name"); Db.get("name") == None }
+test example.Db.keys { Db.put("user:2", "b"); Db.put("user:1", "a"); Db.keys("user:") == ["user:1", "user:2"] }
+test example.Http.forward { Text.contains(Response.body(Http.forward(Api, Request.get("/v1/rate"))), "/v1/rate") }
+test example.Table.get { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.get(todos, "1") == Some(Todo { title: "Write", done: false }) }
+test example.Table.get.n2 { Table.get(todos, "none") == None }
+test example.Table.getMany { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.getMany(todos, ["1", "2"]) == [Some(Todo { title: "Write", done: false }), None] }
+test example.Table.put { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) == 1 }
+test example.Table.insert { Table.insert(todos, "1", Todo { title: "Write", done: false }) && !Table.insert(todos, "1", Todo { title: "Write", done: false }) }
+test example.Table.delete { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.delete(todos, "1"); Table.get(todos, "1") == None }
+test example.Table.keys { Table.put(todos, "b", Todo { title: "Write", done: false }); Table.put(todos, "a", Todo { title: "Write", done: false }); Table.keys(todos) == ["a", "b"] }
+test example.Table.rows { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.rows(todos) == [Todo { title: "Write", done: false }] }
+test example.Table.count { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) == 1 }
+test example.Table.swap { Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) && !Table.swap(todos, "1", None, Some(Todo { title: "Write", done: false })) }
+test example.Table.update { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.update(todos, "1", fn(t: Option<Todo>) => Option.map(t, fn(x: Todo) => Todo { done: true, ..x })) == Some(Todo { title: "Write", done: true }) }
+test example.Table.atomic { Table.atomic(fn() => { Table.put(todos, "1", Todo { title: "Write", done: false }); Table.count(todos) }) == Some(1) }
+test example.Field.get { Field.get(.title, Todo { title: "Write", done: false }) == "Write" }
+test example.Field.set { Field.set(.done, Todo { title: "Write", done: false }, true) == Todo { title: "Write", done: true } }
+test example.Field.update { Field.update(.title, Todo { title: "Write", done: false }, Text.upper) == Todo { title: "WRITE", done: false } }
+test example.Field.then { let by: Field<Ticket, Person> = .by; let city: Field<Person, Text> = .city; Field.path(Field.then(by, city)) == ["by", "city"] }
+test example.Field.path { let f: Field<Ticket, Text> = .by.city; Field.path(f) == ["by", "city"] }
+test example.Field.cell { let f: Field<Ticket, State> = .state; Field.cell(f, Open) == Json.from("Open") }
+test example.Field.values { let f: Field<Ticket, State> = .state; Field.values(f) == Some([Open, Closed]) }
+test example.Clock.now { Clock.now() == 0 }
+test example.Random.int { Random.int(6) < 6 }
+test example.Random.bytes { Bytes.size(Random.bytes(16)) == 16 }
+test example.Config.get { Config.get("shopName") == None }
+test example.RateLimit.take { RateLimit.take("ada", 60, 1) == 0 && RateLimit.take("ada", 60, 1) > 0 }
+test example.Objects.get { Objects.putIfAbsent("a.txt", "hi"); Option.map(Objects.get("a.txt"), fn(o: StoredObject) => o.body) == Some("hi") }
+test example.Objects.putIfAbsent { Objects.putIfAbsent("a.txt", "hi") && !Objects.putIfAbsent("a.txt", "ho") }
+test example.Objects.putIfMatch { Option.isSome(Objects.putIfMatch("a.txt", "hi", None)) && Objects.putIfMatch("a.txt", "ho", None) == None }
+test example.Objects.list { Objects.putIfAbsent("img/a", ""); Objects.putIfAbsent("doc/b", ""); Objects.list("img/", None).keys == ["img/a"] }
+test example.Objects.delete { Objects.putIfAbsent("a.txt", "hi"); Objects.delete("a.txt") && Objects.get("a.txt") == None }
+test example.Seal.seal { Seal.seal("api key of ada", Secret.wrap("abc")) != "abc" }
+test example.Seal.open { match Seal.open("ada", Seal.seal("ada", Secret.wrap("abc"))) { Ok(s) => Secret.equals(s, "abc"), Err(_) => false } }
+test example.Secrets.get { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.bearer(Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "Bearer <secret mail>"), Err(_) => false } }
+test example.Secrets.hmacSha256 { Text.length(Secrets.hmacSha256(Secret.wrap("abc"), "message")) == 64 }
+test example.Secrets.matches { Secrets.matches(Secret.wrap("abc"), "abc") }
+test example.Secret.map { Secret.equals(Secret.map(Secret.wrap("abc"), Text.upper), "ABC") }
+test example.Secret.equals { !Secret.equals(Secret.wrap("abc"), "abd") }
+test example.Secret.pick { Secret.equals(Secret.pick(Secret.wrap("{\"id\":\"a\",\"key\":\"b\"}"), "key"), "b") }
+test example.Signing.newKey { match Signing.publicKey(Signing.newKey()) { Ok(k) => k != "", Err(_) => false } }
+test example.Signing.publicKey { match Signing.publicKey(Signing.newKey()) { Ok(k) => k != "", Err(_) => false } }
+test example.Signing.sign { match Signing.sign(Signing.newKey(), Bytes.fromText("hi")) { Ok(s) => s != "", Err(_) => false } }
+test example.Signing.verify { let k = Signing.newKey(); match Signing.publicKey(k) { Ok(p) => match Signing.sign(k, Bytes.fromText("hi")) { Ok(s) => Signing.verify(p, Bytes.fromText("hi"), s), Err(_) => false }, Err(_) => false } }
+test example.Signing.sshsig { match Signing.sshsig(Signing.newKey(), Bytes.fromText("hi"), "file") { Ok(s) => Text.startsWith(s, "U1NIU0lH"), Err(_) => false } }
+test example.Json.canonical { Option.map(Json.parse("{ \"b\": 1, \"a\": 2 }"), Json.canonical) == Some("{\"a\":2,\"b\":1}") }
+test example.Json.without { Json.without(Json.object(["a", "b"], [Json.from(1), Json.from(2)]), "a") == Json.object(["b"], [Json.from(2)]) }
+test example.Hash.of { Hash.matches(Hash.of(Json.from([1, 2])), Json.from([1, 2])) }
+test example.Hash.matches { !Hash.matches(Hash.of(Json.from([1, 2])), Json.from([2, 1])) }
+test example.Trust.verify { Trust.verify([], None) == Err("the trust log is empty") }
+test example.Log.info { Log.info("saved") == () }
+test example.Http.send { match Http.send(Api, Request.withJson(Request.post("/v1/notes"), "milk")) { Ok(r) => Text.contains(Response.body(r), "/v1/notes"), Err(_) => false } }
+test example.Route.get { Response.body(Router.handle(Router.routes([Route.get("/", home)]), Request.get("/"))) == "home" }
+test example.Route.post { Response.body(Router.handle(Router.routes([Route.post("/", home)]), Request.post("/"))) == "home" }
+test example.Route.put { Response.body(Router.handle(Router.routes([Route.put("/notes/:id", note)]), Request.put("/notes/7"))) == "note 7" }
+test example.Route.patch { Response.body(Router.handle(Router.routes([Route.patch("/notes/:id", note)]), Request.patch("/notes/7"))) == "note 7" }
+test example.Route.delete { Response.body(Router.handle(Router.routes([Route.delete("/notes/:id", note)]), Request.delete("/notes/7"))) == "note 7" }
+test example.Route.any { Response.body(Router.handle(Router.routes([Route.any("/", home)]), Request.put("/"))) == "home" }
+test example.Router.routes { Response.body(Router.handle(Router.routes([Route.get("/", home)]), Request.get("/"))) == "home" }
+test example.Router.nest { Response.body(Router.handle(Router.routes([Router.nest("/v1", Router.routes([Route.get("/", home)]))]), Request.get("/v1"))) == "home" }
+test example.Router.merge { Response.body(Router.handle(Router.merge(Router.routes([Route.get("/", home)]), Router.routes([Route.get("/notes/:id", note)])), Request.get("/notes/7"))) == "note 7" }
+test example.Route.with { Response.status(Router.handle(Router.routes([Route.with(signedIn, Router.routes([Route.get("/mine", mine)]))]), Request.get("/mine"))) == 401 }
+test example.Router.layer { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.requireHeader("x-team", "red")), Request.get("/"))) == 403 }
+test example.Router.fallback { Response.status(Router.handle(Router.fallback(Router.routes([Route.get("/", home)]), nothingHere), Request.get("/x"))) == 404 }
+test example.Router.all { Response.body(Router.handle(Router.all([Router.routes([Route.get("/", home)]), Router.routes([Route.get("/notes/:id", note)])]), Request.get("/notes/7"))) == "note 7" }
+test example.Router.handle { Response.body(Router.handle(Router.routes([Route.get("/", home)]), Request.get("/"))) == "home" }
+test example.Router.limit { Response.status(Router.handle(Router.limit(Router.routes([Route.post("/", Request.body)]), Limits { body: 4 }), Request.withBody(Request.post("/"), "12345"))) == 413 }
+test example.Router.cors { Response.header(Router.handle(Router.cors(Router.routes([Route.get("/", home)]), Cors { origins: ["https://board.example"], methods: ["GET"], headers: [], credentials: false, maxAge: 600 }), Request.withHeader(Request.get("/"), "origin", "https://board.example")), "access-control-allow-origin") == Some("https://board.example") }
+test example.Layer.sameOrigin { Response.status(Router.handle(Router.layer(Router.routes([Route.post("/", home)]), Layer.sameOrigin(["https://app.example"])), Request.withHeader(Request.post("/"), "origin", "https://elsewhere.example"))) == 403 }
+test example.Layer.requireHeader { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.requireHeader("x-team", "red")), Request.get("/"))) == 403 }
+test example.Layer.rateLimit { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.rateLimit(Request.clientIp, 60, 10)), Request.get("/"))) == 200 }
+test example.Layer.rateLimitBy { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.rateLimitBy(fn(r: Request) => RateRule { key: Request.clientIp(r), perMinute: 60, burst: 10 }, fn(ms: Int) => HttpError.new(429, "try again in ${ms} ms"))), Request.get("/"))) == 200 }
+test example.Layer.timeout { Response.status(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.timeout(2000)), Request.get("/"))) == 200 }
+test example.Layer.requestId { Response.header(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.requestId), Request.get("/")), "x-request-id") == Some("req-1") }
+test example.Layer.etag { Option.isSome(Response.header(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.etag), Request.get("/")), "etag")) }
+test example.Layer.securityHeaders { Response.header(Router.handle(Router.layer(Router.routes([Route.get("/", home)]), Layer.securityHeaders(SecurityHeaders { hsts: 31536000, frameAncestors: ["none"], referrerPolicy: "no-referrer" })), Request.get("/")), "referrer-policy") == Some("no-referrer") }
+test example.Asset.url { Text.startsWith(Asset.url(Css.of("a { color: red }")), "/") }
+test example.Asset.size { Asset.size(Css.of("a { color: red }")) == 16 }
+test example.Asset.mediaType { Asset.mediaType(Css.of("a { color: red }")) == "text/css" }
+test example.Asset.sha256 { Text.length(Asset.sha256(Css.of("a { color: red }"))) == 64 }
+test example.Asset.width { Asset.width(Css.of("a { color: red }")) == None }
+test example.Asset.height { Asset.height(Css.of("a { color: red }")) == None }
+test example.Derived.of { Derive.get(Derived.of(shout, "hi")) == "HI" }
+test example.Derived.key { Derived.key(Derived.of(shout, "a")) != Derived.key(Derived.of(shout, "b")) }
+test example.Derive.get { Derive.get(Derived.of(shout, "hi")) == "HI" }
+test example.Derived.url { Text.startsWith(Derived.url(Derived.of(theme, "red")), "/") }
+test example.Asset.text { Asset.text(Css.of("a { color: red }")) == "a { color: red }" }
+test example.Css.of { Asset.mediaType(Css.of("a { color: red }")) == "text/css" }
+test example.Js.of { Asset.mediaType(Js.of("let a = 1")) == "text/javascript" }
+test example.Asset.fromFile { List.map(Request.files(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi")), Asset.fromFile) == [None] }
+test example.Crypto.hash { Option.map(Crypto.hash("sha256", Bytes.fromText("abc")), fn(b: Bytes) => Text.substring(Bytes.hex(b), 0, 8)) == Some("ba7816bf") }
+test example.Crypto.hash.n2 { Crypto.hash("no-such-hash", Bytes.fromText("abc")) == None }
+test example.Crypto.hmac { Option.map(Crypto.hmac("sha256", Bytes.fromText("key"), Bytes.fromText("abc")), Bytes.size) == Some(32) }
+test example.Crypto.verify { !Crypto.verify("ed25519", Bytes.fromText("no key"), Bytes.fromText("abc"), Bytes.fromText("no signature")) }
+test example.Crypto.checkKey { Crypto.checkKey("ed25519", Bytes.fromText("no key")) != Ok(()) }
+test example.Crypto.schemes { List.contains(Crypto.schemes(), "ed25519") }
+test example.Crypto.equal { Crypto.equal(Bytes.fromText("abc"), Bytes.fromText("abc")) }
+test example.Crypto.pbkdf2 { Option.map(Crypto.pbkdf2("sha256", Bytes.fromText("password"), Bytes.fromText("salt"), 1, 4), Bytes.hex) == Some("120fb6cf") }
+test example.Http.read { match Http.read(Api, Request.get("/v1/rate")) { Ok(r) => Text.contains(Response.body(r), "/v1/rate"), Err(_) => false } }
+test example.Origin.parse { Origin.parse("https://hooks.example.com/in") == Origin.parse("https://hooks.example.com") }
+test example.Origin.parse.n2 { Origin.parse("ftp://example.com") == Err("an origin is http:// or https://, not ftp:") }
+test example.Request.get { Request.method(Request.get("/notes")) == "GET" }
+test example.Request.post { Request.method(Request.post("/notes")) == "POST" }
+test example.Request.put { Request.method(Request.put("/notes")) == "PUT" }
+test example.Request.patch { Request.method(Request.patch("/notes")) == "PATCH" }
+test example.Request.delete { Request.method(Request.delete("/notes")) == "DELETE" }
+test example.Request.head { Request.method(Request.head("/notes")) == "HEAD" }
+test example.Request.withBody { Request.body(Request.withBody(Request.post("/"), "milk")) == "milk" }
+test example.Request.withJson { Request.body(Request.withJson(Request.post("/"), [1, 2])) == "[1,2]" }
+test example.Request.withFormField { Request.body(Request.withFormField(Request.post("/"), "title", "a b")) == "title=a+b" }
+test example.Request.withQuery { Request.query(Request.withQuery(Request.get("/notes"), "q", "a b"), "q") == Some("a b") }
+test example.Request.withBytes { Request.header(Request.withBytes(Request.post("/"), "image/png", Bytes.fromText("")), "content-type") == Some("image/png") }
+test example.Request.withTimeout { Request.path(Request.withTimeout(Request.get("/slow"), 60000)) == "/slow" }
+test example.Request.withAuth { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.bearer(Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "Bearer <secret mail>"), Err(_) => false } }
+test example.Request.bodyBytes { Request.bodyBytes(Request.new("POST", "/", "hi")) == Bytes.fromText("hi") }
+test example.Request.headerNames { List.contains(Request.headerNames(Request.withHeader(Request.get("/"), "X-Team", "red")), "x-team") }
+test example.Request.queryAll { Request.queryAll(Request.get("/?tag=a&tag=b"), "tag") == ["a", "b"] }
+test example.Request.file { Option.map(Request.file(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi"), "photo"), fn(f: Upload) => f.size) == Some(2) }
+test example.Request.fileBytes { let r = Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi"); List.map(Request.files(r), fn(f: Upload) => Request.fileBytes(r, f)) == [Bytes.fromText("hi")] }
+test example.Request.readStream { Request.readStream(Request.new("POST", "/", "hello"), 0, fn(n: Int, part: Bytes) => Continue(n + Bytes.size(part))) == Ok(5) }
+test example.Request.readForm { Request.readForm(Request.withFile(Request.post("/"), "photo", "a.txt", "text/plain", "hi"), 0, fn(n: Int, p: FormPart) => match p { FilePart(b) => Continue(n + Bytes.size(b)), _ => Continue(n) }) == Ok(2) }
+test example.Response.bodyBytes { Response.bodyBytes(Response.ok("hi")) == Bytes.fromText("hi") }
+test example.Response.headerNames { List.contains(Response.headerNames(Response.withHeader(Response.ok(""), "X-Total", "3")), "x-total") }
+test example.Response.headerValues { List.length(Response.headerValues(Response.withCookie(Response.withCookie(Response.ok(""), "a", "1"), "b", "2"), "set-cookie")) == 2 }
+test example.Response.isOk { Response.isOk(Response.created("1")) }
+test example.Response.isOk.n2 { !Response.isOk(Response.notFound("")) }
+test example.Response.bytes { Response.header(Response.bytes(200, "image/png", Bytes.fromText("")), "content-type") == Some("image/png") }
+test example.Response.redirectWith { Response.status(Response.redirectWith(303, "/notes")) == 303 }
+test example.Response.decode { Response.decode(Response.json(200, Todo { title: "Write", done: false })) == Ok(Todo { title: "Write", done: false }) }
+test example.Auth.bearer { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.bearer(Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "Bearer <secret mail>"), Err(_) => false } }
+test example.Auth.basic { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.basic("ada", Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "Basic ada:<secret mail>"), Err(_) => false } }
+test example.Auth.header { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.header("x-api-key", Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "x-api-key: <secret mail>"), Err(_) => false } }
+test example.Auth.query { match Http.send(Api, Request.withAuth(Request.post("/v1/emails"), Auth.query("key", Secrets.get("mail")))) { Ok(r) => Text.contains(Response.body(r), "?key=<secret mail>"), Err(_) => false } }
+test example.Secrets.hmac { Bytes.size(Secrets.hmac("sha256", Secret.wrap("abc"), Bytes.fromText("message"))) == 32 }
+test example.Secrets.deriveHmac { Bytes.size(Secrets.hmac("sha256", Secrets.deriveHmac("sha256", Secret.wrap("abc"), Bytes.fromText("v1"), Bytes.fromText("day")), Bytes.fromText("message"))) == 32 }
+test example.Response.stream { Response.status(Response.stream(200, "text/csv", fn() => { Stream.write("a,b\n"); Stream.write("1,2\n") })) == 200 }
+test example.Stream.write { Response.status(Response.stream(200, "text/plain", fn() => Stream.write("one part"))) == 200 }
+test example.Stream.writeBytes { Response.status(Response.stream(200, "image/png", fn() => Stream.writeBytes(Bytes.fromText("one part")))) == 200 }
+test example.Stream.event { Response.status(Response.stream(200, "text/event-stream", fn() => Stream.event("progress", "50"))) == 200 }
+test example.Http.readStream { match Http.readStream(Api, Request.get("/v1/export"), fn(_r: Response) => Continue(0), fn(n: Int, part: Bytes) => Continue(n + Bytes.size(part))) { Ok(size) => size > 0, Err(_) => false } }
+test example.Http.sendStream { match Http.sendStream(Api, Request.post("/v1/export"), fn(_r: Response) => Continue(0), fn(n: Int, part: Bytes) => Continue(n + Bytes.size(part))) { Ok(size) => size > 0, Err(_) => false } }
+test example.EventDecoder.new { EventDecoder.feed(EventDecoder.new(), Bytes.fromText("data: hi\n\n")).events == [ServerEvent { event: "", data: "hi", id: "" }] }
+test example.EventDecoder.feed { List.map(EventDecoder.feed(EventDecoder.new(), Bytes.fromText("data: a\n\nevent: end\ndata: b\n\n")).events, fn(x: ServerEvent) => x.data) == ["a", "b"] }

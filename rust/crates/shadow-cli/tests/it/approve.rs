@@ -4,7 +4,7 @@
 use crate::common::{FakePasskey, client, tmp};
 use serde_json::{Value, json};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -75,6 +75,16 @@ impl World {
         let mut w = Waiting { child, said, err: String::new(), link: String::new() };
         w.next_link();
         w
+    }
+
+    /// What the tools of an agent answer it over MCP.
+    fn mcp(&self, tool: &str, args: Value) -> String {
+        let mut child = self.shadow("agent:claude", &["mcp"]).stdin(Stdio::piped()).spawn().unwrap();
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+        let o = child.wait_with_output().unwrap();
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&o.stderr)));
+        v["result"]["content"][0]["text"].as_str().unwrap().into()
     }
 
     /// Someone who opens that page approves what it shows with their passkey.
@@ -158,10 +168,14 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
 
     // Then it goes on to what it was asked for, which needs an approval of its own.
     create.next_link();
-    assert!(create.err.contains("✓ morgan can approve changes now.") && create.err.contains("Make prod strict · needs an approval"), "{}", create.err);
+    assert!(
+        create.err.contains("✓ morgan can approve changes now.") && create.err.contains("Require approvals for prod · needs an approval"),
+        "{}",
+        create.err
+    );
     // Asking for the same change again doesn't add another one.
     let e = w.run("human:morgan", &[&strict[..], &["--no-wait"]].concat()).with(3);
-    assert!(e.out.starts_with("Make prod strict: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
+    assert!(e.out.starts_with("Require approvals for prod: it needs an approval.\n  Every change to prod needs an approval."), "{}", e.out);
     assert!(e.out.contains(&format!("shadow trust sign {}\nOnce it is approved, run the same command again.", create.id())), "{}", e.out);
     let waiting: Value = serde_json::from_str(&w.ok(&["trust", "pending", "--json"])).unwrap();
     assert_eq!(waiting.as_array().unwrap().len(), 1, "{waiting}");
@@ -172,11 +186,8 @@ async fn a_command_waits_for_an_approval_and_carries_on() {
     // For an agent a promote ends there, and says what a person does.
     let e = w.run("agent:claude", &["promote", "prod"]).with(3);
     assert!(e.out.starts_with("prod needs 1 human approval for this change (first promotion;"), "{}", e.out);
-    assert!(
-        e.out.contains("A person approves it with their passkey:\n  http") && e.out.ends_with("Once it is approved, run the same command again.\n"),
-        "{}",
-        e.out
-    );
+    assert!(e.out.contains("A person approves it with their passkey:\n  http"), "{}", e.out);
+    assert!(e.out.contains("\nOnce it is approved: shadow env finish prod req_"), "{}", e.out);
     let e = w.run("agent:claude", &["promote", "prod", "--json"]).with(3);
     let v: Value = serde_json::from_str(&e.out).unwrap();
     assert_eq!((&v["pending"], &v["env"], &v["needs"]["min"]), (&json!(true), &json!("prod"), &json!(1)), "{v}");
@@ -235,7 +246,7 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
 
     // Nobody comes.
     let e = w.run("human:morgan", &["promote", "prod", "--wait=1s"]).with(3);
-    assert!(e.err.ends_with("Nobody approved it yet. Once it is approved, run the same command again.\n"), "{}", e.err);
+    assert!(e.err.contains("Nobody approved it yet. Once it is approved: shadow env finish prod req_"), "{}", e.err);
 
     // The person at the terminal stops it, which leaves it open.
     #[cfg(unix)]
@@ -244,7 +255,7 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
         std::thread::sleep(Duration::from_millis(300));
         assert!(Command::new("kill").args(["-INT", &promote.child.id().to_string()]).status().unwrap().success());
         let e = promote.end().with(130);
-        assert!(e.err.contains("Stopped waiting. Once it is approved, run the same command again."), "{}", e.err);
+        assert!(e.err.contains(&format!("Stopped waiting. Once it is approved: shadow env finish prod {id}")), "{}", e.err);
         assert!(w.ok(&["requests"]).starts_with(&id));
     }
 
@@ -315,6 +326,82 @@ async fn a_wait_goes_on_after_another_change() {
     w.svc.close().await;
 }
 
+/// What a version needs that its environment doesn't grant comes with it: one approval covers both.
+/// Then it is that change which is carried out, whatever happened to `main` meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_brings_the_grants_it_needs() {
+    let mut w = World::new().await;
+    let save = |w: &World, app: &str| {
+        std::fs::write(w.work.join("app.shd"), app).unwrap();
+        w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    };
+    let served = |w: &World| -> Value { serde_json::from_str(&w.ok(&["env", "show", "prod", "--json"])).unwrap() };
+    w.ok(&["init"]);
+    save(&w, APP);
+    let strict = ["env", "create", "prod", "--strict", "--rollback", "human", "--grant", "Log", "--route", "GET /=home", "--wait=60s"];
+    let mut create = w.waits(&strict);
+    w.set_up(&create.link).await;
+    create.next_link();
+    w.approve(&create.link).await;
+    create.end().with(0);
+    let promote = w.waits(&["promote", "prod", "--wait=60s"]);
+    w.approve(&promote.link).await;
+    promote.end().with(0);
+
+    save(&w, "fn home(): Text / {Clock} { \"it is ${Clock.now()}\" }\n");
+    let e = w.run("agent:claude", &["promote", "prod"]).with(2);
+    let says = "    - GET / needs Clock, which prod does not grant
+      to unblock: promote it with `--grant 'Clock'`: one approval covers both
+      or: remove the Clock call from the code behind GET /";
+    assert!(e.out.contains(says), "{}", e.out);
+    let e = w.run("agent:claude", &["promote", "prod", "--grant", "+Clock"]).with(3);
+    assert!(e.out.contains("(grants widen: +Clock; "), "{}", e.out);
+    let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim().to_string();
+    let asked: Value = serde_json::from_str(&w.ok(&["requests", "--json"])).unwrap();
+    assert_eq!((asked.as_array().unwrap().len(), &asked[0]["id"]), (1, &json!(id)), "{asked}");
+
+    // main moves on, and prod too, with something that needs no approval: the request goes on, with its grants.
+    save(&w, "fn home(): Text / {Random} { \"${Random.int(6)}\" }\n");
+    w.ok(&["env", "set", "prod", "--route", "GET /again=home"]);
+    let approve = w.waits(&["approve", &id, "--wait=60s"]);
+    let now = approve.id();
+    assert_ne!(now, id);
+    w.approve(&approve.link).await;
+    let e = approve.end().with(0);
+    assert!(e.out.ends_with(&format!("Finish with: shadow env finish prod {now}\n")), "{}", e.out);
+    let e = w.run("agent:claude", &["env", "finish", "prod", &id]).with(0);
+    assert!(e.out.starts_with("promoted: prod now serves #"), "{}", e.out);
+    let prod = served(&w);
+    assert_eq!((&prod["ns"], &prod["config"]["grants"]), (&asked[0]["ns"], &json!(["Log", "Clock"])), "{prod}");
+    assert!(prod["entries"].as_object().unwrap().contains_key("GET /again"), "{prod}");
+
+    // Over MCP too: what main is by now needs something else again.
+    let ask = |w: &World, args: Value| w.mcp("shadow_request_promotion", args);
+    let said = ask(&w, json!({ "env": "prod" }));
+    assert!(said.contains("needs Random, which prod does not grant"), "{said}");
+    assert!(said.ends_with("If the code should do that, ask with grant [\"Random\"]: the human approves both at once."), "{said}");
+    let said = ask(&w, json!({ "env": "prod", "grant": ["Random"] }));
+    assert!(said.starts_with("Waiting for a human. prod needs 1 human approval for this change (grants widen: +Random; "), "{said}");
+    let id = said.split("env prod and request ").nth(1).unwrap().trim_end_matches(" to finish.").to_string();
+    let link = said.split(" needs their approval at ").nth(1).unwrap().split(". They").next().unwrap().to_string();
+    assert!(link.contains(&id) && ask(&w, json!({ "env": "prod", "request": id })).starts_with("Waiting for a human."), "{said}");
+    w.approve(&link).await;
+    assert!(ask(&w, json!({ "env": "prod", "request": id })).starts_with("prod now serves #"));
+    assert_eq!(served(&w)["config"]["grants"], json!(["Log", "Clock", "Random"]));
+
+    // Going back is carried out in the same way, and leaves what prod may do as it is.
+    let e = w.run("agent:claude", &["rollback", "prod"]).with(3);
+    let id = e.out.split("Once it is approved: shadow env finish prod ").nth(1).unwrap().trim().to_string();
+    let e = w.run("agent:claude", &["env", "finish", "prod", &id]).with(3);
+    assert!(e.out.starts_with("prod needs 1 human approval for this change (rollback"), "{}", e.out);
+    let finish = w.waits(&["env", "finish", "prod", &id, "--wait=60s"]);
+    w.approve(&finish.link).await;
+    let e = finish.end().with(0);
+    assert!(e.err.ends_with("✓ Approved by morgan.\n") && e.out.starts_with("rolled back prod to #"), "{}{}", e.err, e.out);
+    assert_eq!((&served(&w)["ns"], &served(&w)["config"]["grants"]), (&prod["ns"], &json!(["Log", "Clock", "Random"])));
+    w.svc.close().await;
+}
+
 /// Making an environment strict vouches for what it serves by the time that is approved, its secrets
 /// too: its servers would refuse anything else. Who can approve is set up on the way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -347,7 +434,7 @@ async fn an_environment_becomes_strict_with_what_it_serves() {
     w.run("human:morgan", &["env", "set", "dev", "--grant", "+Net<https://api.example.com>"]).with(3);
 
     let e = w.run("human:morgan", &["trust", "env", "dev", "--strict", "--approve", "widening", "--no-wait"]).with(3);
-    assert!(e.out.starts_with("Change the rules of dev: it needs an approval.\n"), "{}", e.out);
+    assert!(e.out.starts_with("Change the approvals for dev: it needs an approval.\n"), "{}", e.out);
     w.svc.close().await;
 }
 

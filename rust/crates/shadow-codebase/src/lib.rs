@@ -23,13 +23,13 @@ mod reread;
 mod shelf;
 mod unnamed;
 
-pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo};
+pub use changes::{BranchSet, Candidate, Change, ChangeList, ChangeRecord, Graph, Held, Move, Preview, SetInfo, Undo};
 pub use docs::{BuiltDocs, DocCtx, DocEntry, DocLink, DocMap, DocObj, DocPart, DocsPtr, DocsSaved, Example, FoundDoc, LinkTo, lib_alias, with_visibility};
 pub use edit::{EditRequest, EditResult, Edited, Hole, LibChange, PatchObj, PatchOp, Todo};
 pub use env::{Env, EnvBase, NsNames, Pend, PendTable, Pending, PendingTables, table_type};
 pub use friends::{Friends, Opaque};
 pub use index::Kind;
-pub use names::{Called, Naming, TableNames, Written, WrittenNames};
+pub use names::{Called, Naming, TableNames, Written, WrittenNames, grant_form};
 pub use queries::{HISTORY_WALK, Listed, Logged, NameHistory, NameVersion, bundle_key};
 pub use reread::{Mismatch, Misread};
 pub use shelf::Shelf;

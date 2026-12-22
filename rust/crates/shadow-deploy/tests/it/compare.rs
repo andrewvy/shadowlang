@@ -314,6 +314,64 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
     let (intents, o) = compare(&mut cb, Some(&offered), &served).await;
     assert_eq!(intents, None);
     assert_eq!((names(&o), o.follows.clone()), (vec!["geo", "price", "zebra"], vec!["total".to_string(), "totalIsTen".to_string()]));
+
+    // Code of the app's own is shown, also under the library's name: where an older build let it
+    // be, and where it took the place of a library that is gone.
+    let pinned = cb.get_ns(&offered).await.unwrap();
+    let mut own = pinned.clone();
+    own.insert("geo.mine".into(), f.clone());
+    let o = Comparison::new(&mut cb, pinned.clone(), own.clone(), &[]).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["geo.mine"]);
+    own.shift_remove("geo");
+    own.shift_remove("geo.side");
+    own.insert("geo.area".into(), pinned["price"].clone());
+    let o = Comparison::new(&mut cb, pinned, own, &[]).await.outline(&mut cb, 100, None).await;
+    assert_eq!(names(&o), ["geo", "geo.area", "geo.mine"]);
+}
+
+/// A library brings names by the hundred: its entry says which version it is, and what came and went.
+#[tokio::test]
+async fn a_library_shows_its_version_and_the_names_that_came_and_went() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base").await;
+    let served = cb.ns_hash_of("main").await.unwrap();
+    let f = cb.get_ns(&served).await.unwrap()["price"].clone();
+    let mut pin = async |version: &str, names: &[&str]| {
+        let def = LibDef {
+            name: "acme/geo".into(),
+            version: version.into(),
+            release: String::new(),
+            exports: names.iter().map(|n| (n.to_string(), f.clone())).collect(),
+            allow: vec![],
+            publisher: "key".into(),
+            human: false,
+            require_human: false,
+            sealed: None,
+            tables: None,
+            source: None,
+        };
+        let from = cb.ns_hash_of("main").await.unwrap();
+        let libs = vec![LibChange { alias: "geo".into(), def: Some(cb.put_lib(def)) }];
+        cb.edit("main", &EditRequest { author: "human:ada".into(), intent: "Pin geo".into(), libs, ..Default::default() }).await.unwrap();
+        let (before, after) = (cb.get_ns(&from).await.unwrap(), cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap());
+        let o = Comparison::new(&mut cb, before, after, &[]).await.outline(&mut cb, 100, None).await;
+        let code = json!(entry(&o, "geo").code);
+        let lines = code.as_array().unwrap().iter().flat_map(|run| run["lines"].as_array().unwrap());
+        let text = |l: &Value| l["s"].as_array().unwrap().iter().map(|p| p["t"].as_str().unwrap()).collect::<String>();
+        lines.map(|l| format!("{} {}", l["op"].as_str().unwrap(), text(l))).collect::<Vec<_>>()
+    };
+    assert_eq!(pin("1.0.0", &["area", "side"]).await, ["+ // library geo = acme/geo 1.0.0, published by key", "+ // allowed effects: {}"]);
+    assert_eq!(
+        pin("2.0.0", &["area", "volume", "width"]).await,
+        [
+            "- // library geo = acme/geo 1.0.0, published by key",
+            "+ // library geo = acme/geo 2.0.0, published by key",
+            "  // allowed effects: {}",
+            "- // exports geo.side",
+            "+ // exports geo.volume",
+            "+ // exports geo.width",
+        ]
+    );
 }
 
 /// A version that a merge brought to main was made on the branch first: what it says is the merge.

@@ -26,6 +26,22 @@ case.
 | `sealed.json` | values sealed with a known master key | shadow-codestore `tests/it/support.rs` |
 | `std/` | an earlier release of the standard library's source | shadow-libs `tests/known_std.rs` |
 | `projects/shop/` | a project saved by Shadowlang 0.3.0: its source, its store, and the rows of its environment `live` | shadow-cli `tests/it/saved.rs` |
+| `projects/<version>/` | the life of an app on that version: commands, requests and answers (`story.txt`), its source, and the store, database and test keys it left | shadow-cli `tests/it/story.rs` |
+| `surface/<version>.txt` | what that version has: built-ins, std, commands, options, ids of errors and lints, and words that can be names | shadow-cli `tests/it/surface.rs` |
+
+The last two hold what [1.x promises](../../docs/compatibility.md). These commands write them for the
+version in `rust/Cargo.toml`:
+
+```sh
+SHADOW_WRITE_SURFACE=1 cargo test -p shadow-cli --test it what_a_version_had
+SHADOW_WRITE_STORY=1 cargo test -p shadow-cli --test it write_the_story
+```
+
+- A new number needs both. For the story, first copy the source and `story.txt` of the last version
+  into the folder of the new one, and add what has come since. The commands (`$`) and the requests
+  (`>`) in it are written by hand, the answers (`<`) by the test. Read them.
+- The files of a released version are never written again.
+- Until 1.0, a change may break them on purpose. It writes them again, and its title has a `!`.
 
 The trust logs in `deploy.json` and the strict world in `envs.json` were re-signed once, with
 regenerated test keys, when their sample principal was renamed (to `human:morgan`). Hashes, key

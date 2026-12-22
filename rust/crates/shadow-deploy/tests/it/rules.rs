@@ -99,6 +99,12 @@ async fn a_rule_for_a_table_asks_for_every_change_to_what_writes_it() {
     assert_eq!(reasons(&mut live, &rule).await, ["now writes members: POST /join"]);
     live.promote().await;
 
+    // What it may do is said as its code writes it, and where it may send as an address.
+    live.edit(r#"fn total(req: Request): Text / {Db<members>, Net<mail>} { let _ = Http.send(mail, Request.get("/")); "${Table.count(members)}" }"#).await;
+    let widens = "effects widen: GET /total +{Db<members>, Net<https://mail.example>}";
+    assert_eq!(reasons(&mut live, &widening(&[])).await, [widens]);
+    live.edit(r#"fn total(req: Request): Text / {Db<payments>} { "owed: ${owed("a")}" }"#).await;
+
     // The route is as it was: what it calls is not.
     live.edit(r#"fn charge(member: Text, cents: Int): Unit / {Db<payments>} { Table.put(payments, member, Payment { member: member, cents: cents * 100 }) }"#)
         .await;
@@ -247,4 +253,37 @@ async fn a_label_that_moves_into_the_type_of_a_field_is_not_lost() {
     ];
     let mut live = relabelled(&changes).await;
     assert_eq!(reasons(&mut live, &widening(&[])).await, Vec::<String>::new());
+}
+
+/// A schedule is named by what it runs and when. The function that a router's routes come from is
+/// not one of the routes.
+#[tokio::test]
+async fn what_changes_is_named_as_people_know_it() {
+    let mut live = Live::new(&[("ROUTER", "app"), ("SCHEDULE night daily at 03:00 Europe/Paris", "nightly")]).await;
+    live.edit(
+        r#"
+table visits: Table<Text, Int>
+fn hello(req: Request): Text { "hello" }
+fn app(): Router { Router.routes([Route.get("/", hello)]) }
+fn nightly(): Unit { () }"#,
+    )
+    .await;
+    live.promote().await;
+
+    live.edit(
+        r#"
+fn about(req: Request): Text { "about" }
+fn app(): Router { Router.routes([Route.get("/", hello), Route.get("/about", about)]) }
+fn nightly(): Unit / {Db<visits>} { Table.put(visits, "a", 0) }"#,
+    )
+    .await;
+    let night = "schedule night (daily at 03:00 Europe/Paris)";
+    assert_eq!(
+        reasons(&mut live, &widening(&[])).await,
+        ["new routes: GET /about", &format!("effects widen: {night} +{{Db<visits>}}"), &format!("now writes visits: {night}")]
+    );
+    let text = format_evidence(&live.promote().await);
+    assert!(text.contains("  routes: +GET /about\n"), "{text}");
+    assert!(text.contains(&format!("  effects {night}: {{Db<visits>}}  (+Db<visits>)\n    writes +visits\n")), "{text}");
+    assert!(!text.contains("ROUTER") && !text.contains("SCHEDULE"), "{text}");
 }

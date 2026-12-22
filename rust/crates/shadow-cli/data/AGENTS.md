@@ -16,7 +16,7 @@ shadow serve dev --port 8080     # serves dev, and picks up each promote by itse
 
 An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes. An error means nothing was saved, and comes with the fix. `! todo` lines name code that still uses the old version: change it in the next edit. `shadow delete name` removes a definition. Lint warnings don't block. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
 
-Exit code 3 means that a person has to approve the change first, for example one to `prod`. Give them the link the command printed, and run it again once they approved.
+Exit code 3 means that a person has to approve the change first, for example one to `prod`. Give them the link the command printed. Its last line says what to run once they approved.
 
 ## A whole app
 
@@ -178,7 +178,7 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 ```
 
 - **Handlers** return a `Response`, a `Result<_, HttpError>`, an `Option` (`None` is a 404), `Html`, or any other value (200 with JSON: a record is an object with exactly its fields, `None` is `null`, `Open` is `"Open"`). `Body<T>`, `Query<T>`, `Path<T>` and `FormBody<T>` answer 400 and name the field when a request doesn't fit `T`; the record is in `.value`. Take `req: Request` for anything else.
-- **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing.
+- **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing, and how to ask for them.
 - **Tables** have no indexes. Filter `Table.rows(t)`, or make the key do the work (`"${list}/${id}"`).
 - **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
 

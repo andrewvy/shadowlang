@@ -5,7 +5,7 @@
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
-use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap, Shelf};
+use shadow_codebase::{Codebase, EditRequest, EditResult, LibChange, Mismatch, NsMap, Shelf, grant_form};
 use shadow_core::ast::{Def, ExprKind, LibDef};
 use shadow_core::error::ShadowError;
 use shadow_core::hash::{canonical, hash_of, short_hash};
@@ -805,18 +805,6 @@ pub struct Verified {
     pub closure: BTreeSet<String>,
 }
 
-/// An effect as environments grant it: `Http<origin hash>` becomes `Http<https://its.url>`.
-pub fn grant_form(cb: &Codebase, e: &str) -> String {
-    if let Some((base, h)) = shadow_lang::core::origin_eff(e)
-        && shadow_core::hash::has_hash_prefix(h)
-        && let Some(Def::Type(t)) = cb.try_def(h).as_deref()
-        && let Some(o) = &t.origin
-    {
-        return format!("{base}<{o}>");
-    }
-    e.to_string()
-}
-
 /// What a release performs: the granted effects of the code its exports reach, as `--allow` takes
 /// them (`Net<https://api.example.com>`).
 pub async fn performs(cb: &mut Codebase, r: &Release) -> Result<Vec<String>> {
@@ -1122,7 +1110,7 @@ pub async fn add_std(cb: &mut Codebase, branch: &str, author: &str) -> Result<Ad
             &EditRequest {
                 libs: vec![LibChange { alias: alias.clone(), def: Some(def) }],
                 author: author.into(),
-                intent: format!("add library {alias}: {} {}", v.release.name(), v.release.version()),
+                intent: format!("Add {} {}", v.release.name(), v.release.version()),
                 ..Default::default()
             },
         )

@@ -2,8 +2,9 @@
 //! dependents, and move a branch with compare-and-swap.
 
 use crate::batch::{Around, Batch, Reverted};
+use crate::changes::Undo;
 use crate::env::{Ctx, Env, EnvBase, Lookups, NsNames, Pend, PendTable, Pending, PendingTables, impl_index, key_for, table_value_type};
-use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, hash_in, renamed};
+use crate::names::{Came, Naming, Refs, TableNames, Uses, by_name, exports, hash_in, renamed};
 use crate::unnamed::unnamed;
 use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, err_with, lib_alias_of, obj, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -139,6 +140,7 @@ pub struct EditRequest {
     pub renames: Vec<(String, String)>,
     pub deletes: Vec<String>,
     pub author: String,
+    /// Why, in the author's words. Empty: what it does (`Add hello`).
     pub intent: String,
     /// The namespace hash the author built this edit against. Defaults to the branch head.
     pub base: Option<String>,
@@ -163,6 +165,36 @@ fn asset_error(msg: String, pos: shadow_core::error::Pos, label: &str) -> Box<Sh
 }
 
 impl Codebase {
+    /// What an edit does, as the title of a change: `Add hello`, `Change hello and 2 more`,
+    /// `Add dice, change routes`. Its tests are left out unless it has nothing else.
+    fn what(&self, ops: &[PatchOp]) -> String {
+        let is_test = |h: &str| self.try_def(h).is_some_and(|d| matches!(&*d, Def::Test(_)));
+        let done = ops.iter().filter_map(|op| {
+            Some(match op {
+                PatchOp::Add { name, hash } => ("add", name.clone(), is_test(hash)),
+                PatchOp::Replace { name, to, .. } => ("change", name.clone(), is_test(to)),
+                PatchOp::Open { ty, .. } | PatchOp::Close { ty, .. } => ("change", ty.clone(), false),
+                PatchOp::Rename { from, to, hash } => ("rename", format!("{from} to {to}"), is_test(hash)),
+                PatchOp::Delete { name, hash } => ("remove", name.clone(), is_test(hash)),
+                PatchOp::Propagate { .. } => return None,
+            })
+        });
+        let done: Vec<(&str, String, bool)> = done.collect();
+        let only_tests = done.iter().all(|(_, _, test)| *test);
+        let part = |verb: &str| {
+            let names: IndexSet<&String> = done.iter().filter(|(v, _, test)| *v == verb && (only_tests || !test)).map(|(_, name, _)| name).collect();
+            let first = names.first()?;
+            Some(match names.len() {
+                1 => format!("{verb} {first}"),
+                2 => format!("{verb} {first} and {}", names[1]),
+                n => format!("{verb} {first} and {} more", n - 1),
+            })
+        };
+        let said = ["add", "change", "rename", "remove"].into_iter().filter_map(part).collect::<Vec<_>>().join(", ");
+        let mut rest = said.chars();
+        rest.next().map_or("Edit".into(), |c| c.to_uppercase().collect::<String>() + rest.as_str())
+    }
+
     /// `asset name = "path"`: sniff the file the edit carries, keep its bytes in the code store
     /// by sha256, and make the declaration. `"sha256:<hex>"` names an asset already stored
     /// (that is how a printed asset declaration reads back).
@@ -216,6 +248,8 @@ pub struct Edited {
     pub warnings: Vec<Value>,
     /// What the text calls impls that go by another name here, with that name (see `unnamed.rs`).
     pub impls: HashMap<String, String>,
+    /// Of one that only takes changes back: which.
+    pub undo: Option<Undo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -761,7 +795,13 @@ impl Codebase {
 
     fn guard(&self, base: &NsMap, name: &str, what: &str, pos: Option<shadow_core::error::Pos>) -> CbResult<()> {
         let Some(alias) = lib_alias_of(base, name, self) else { return Ok(()) };
-        let Def::Lib(lib) = &*self.def(&base[&alias]) else { return Ok(()) };
+        let def = self.def(&base[&alias]);
+        let Def::Lib(lib) = &*def else { return Ok(()) };
+        // Older builds let a codebase keep a name of its own under an alias. It may leave.
+        let exported = name.split_once('.').is_none_or(|(_, n)| exports(Some(&def), n, base.get(name)));
+        if matches!(what, "delete" | "rename") && !exported {
+            return Ok(());
+        }
         let first = if name == alias {
             format!("to stop using it: `shadow lib remove {alias}`")
         } else {
@@ -858,17 +898,23 @@ impl Codebase {
                 ns.shift_remove(n);
             }
             ns.shift_remove(&ch.alias);
-            for (n, h) in &after {
-                if ns.contains_key(n) {
-                    return Err(err_with(
-                        "exists",
-                        format!("`{n}` is already a name in this codebase, so the library cannot be mounted as `{}`", ch.alias),
-                        obj(&[("name", json!(n))]),
-                        DiagParts::default().id("S0910").help(vec![Help::msg(format!("pick another alias with `--as`, or rename `{n}`"))]),
-                    ));
-                }
-                ns.insert(n.clone(), h.clone());
+            // All names under the alias are the library's: another one would pass for its code.
+            let leaves = |n: &String| req.deletes.contains(n) || moved_names.iter().any(|(from, _)| from == n);
+            let own = |n: &&String| n.split_once('.').is_some_and(|(a, _)| a == ch.alias) && (after.contains_key(*n) || !leaves(n));
+            if next.is_some()
+                && let Some(n) = ns.keys().find(own)
+            {
+                return Err(err_with(
+                    "exists",
+                    format!("`{n}` is already a name in this codebase, so the library cannot be mounted as `{}`", ch.alias),
+                    obj(&[("name", json!(n))]),
+                    DiagParts::default()
+                        .id("S0910")
+                        .notes(vec![format!("every name that starts with `{}.` is the library's", ch.alias)])
+                        .help(vec![Help::msg(format!("pick another alias with `--as`, or rename `{n}`"))]),
+                ));
             }
+            ns.extend(after.iter().map(|(n, h)| (n.clone(), h.clone())));
             if let Some(l) = &next {
                 ns.insert(ch.alias.clone(), ch.def.clone().unwrap());
                 self.check_sealed(&ns, &ch.alias, l)?;
@@ -904,6 +950,12 @@ impl Codebase {
             }
             if next.is_none() {
                 unpinned.insert(ch.alias.clone());
+            }
+        }
+        // The names of a library that this edit pins are taken from here on.
+        if !req.libs.is_empty() {
+            for (_, to) in &moved_names {
+                self.guard(&ns, to, "rename into", None)?;
             }
         }
         renames.extend(moved_names.iter().cloned());
@@ -975,7 +1027,8 @@ impl Codebase {
                 if !moved_names.iter().any(|(_, to)| to == d.name()) {
                     self.check_impl_is_free(&ns, &refs, d, &imports)?;
                 }
-                self.guard(base, d.name(), "edit", Some(d.pos())).map_err(|e| match d {
+                let guarded = [base, &ns].into_iter().try_for_each(|names| self.guard(names, d.name(), "edit", Some(d.pos())));
+                guarded.map_err(|e| match d {
                     // It is this codebase's own, but goes by the trait's name as it is written.
                     Decl::Impl { named: false, trait_, .. } if let Some((lib, short)) = trait_.rsplit_once('.') => {
                         let help = Help::msg(format!("import the trait, and the impl is yours: `use {lib}.{{{short}}}`, then `impl {short}<...>`"));
@@ -1557,7 +1610,7 @@ impl Codebase {
         let lists = self.friend_ops(&opaque, &self.opaque_types(&ns), &req.renames);
         unchanged.retain(|n| !lists.iter().any(|o| o.names().contains(&n.as_str())));
         ops.extend(lists);
-        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls })
+        Ok(Edited { ns, ops, unchanged, todos, holes, warnings, impls, undo: None })
     }
 
     /// Whoever the edit takes off the list of an opaque type may not look inside it any more. A
@@ -1602,10 +1655,11 @@ impl Codebase {
         Ok(())
     }
 
-    /// Is this name a pinned library's?
+    /// Is this name a pinned library's? Where `ns` has something under it, that is what the
+    /// library exports: see [`Codebase::guard`].
     pub(crate) fn is_pinned(&self, ns: &NsMap, name: &str) -> bool {
-        let alias = name.split_once('.').map_or(name, |(a, _)| a);
-        ns.get(alias).is_some_and(|h| self.is_lib_hash(h))
+        let (alias, export) = name.split_once('.').map_or((name, None), |(a, n)| (a, Some(n)));
+        ns.get(alias).is_some_and(|h| self.is_lib_hash(h) && export.is_none_or(|n| exports(self.try_def(h).as_deref(), n, ns.get(name))))
     }
 
     /// What the definition `h` calls its types, from (type, name) pairs. A type that went by
@@ -2087,9 +2141,10 @@ impl Codebase {
                 });
             }
             let time = (self.clock)();
+            let intent = if req.intent.trim().is_empty() { self.what(&r.ops) } else { req.intent.clone() };
             // What the author wrote, as a change in the branch's set (callers are left out: they
             // are derived again wherever the change is applied).
-            let set = match self.record_change(set, &cur_ns, &r, &req.author, &req.intent, &time).await {
+            let set = match self.record_change(set, &cur_ns, &r, &req.author, &intent, &time).await {
                 Ok(s) => s,
                 Err(e) => {
                     self.unsent.clear();
@@ -2102,7 +2157,7 @@ impl Codebase {
                 result: ns_hash.clone(),
                 parent: cur.head.clone(),
                 author: req.author.clone(),
-                intent: req.intent.clone(),
+                intent,
                 time,
                 ops: r.ops.clone(),
                 todos: r.todos.clone(),

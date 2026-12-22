@@ -98,7 +98,7 @@ promote prod: #3ebf55b565 -> #1f5f34fad8
 
 A new effect is caught the same way. If the agent makes `notes.add` post to a chat webhook with `Http.send`, `prod` refuses `+Net<https://chat.example>`, and promote warns that the effect can't be undone.
 
-On a strict environment, a new grant waits for a person. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
+On a strict environment, that waits for a person, who approves the version and its new grant together. The agent can type any name it likes, but it can't touch your security key. You approve the exact change from your own device, and the approval names the code, the routes and the new host or effect. That diff is short enough to read, and it is the whole of what you need to check.
 
 ## What else it's like
 
@@ -128,13 +128,14 @@ Then follow the **[getting-started guide](docs/getting-started.md)**. It goes fr
 ## More docs
 
 - [docs/getting-started.md](docs/getting-started.md): the guide, with a cheat sheet at the end
+- [docs/compatibility.md](docs/compatibility.md): what will stay the same from 1.0 on
 - [docs/storage.md](docs/storage.md): how a store keeps code, on disk or in a bucket
 - [rust/README.md](rust/README.md): the Rust workspace, its crates and how to run the tests
 - [editors/vscode/README.md](editors/vscode/README.md): the VS Code extension
 
 ## Status
 
-Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. What it can't do yet is listed at the end of the guide, under [Limits of the prototype](docs/getting-started.md#limits-of-the-prototype). There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
+Shadowlang is a prototype under rapid development, and breaking changes are expected until 1.0. From then on, [what works keeps working](docs/compatibility.md). The toolchain is written in Rust, and code runs as bytecode compiled from each hash. What it can't do yet is listed at the end of the guide, under [Limits of the prototype](docs/getting-started.md#limits-of-the-prototype). There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
 
 ## Contributing
 
