@@ -278,6 +278,46 @@ async fn only_its_library_gives_a_type_an_order() {
     }
 }
 
+/// Code that needs a trait which a library's type doesn't have is told what an app can do about it,
+/// and that can be done.
+#[tokio::test]
+async fn a_trait_that_a_librarys_type_lacks_says_what_an_app_can_do() {
+    let (reg, _) = money().await;
+    let mut cb = app(&reg, "1.0.0", &[]).await;
+    let wrapped = "type Price = { money: money.Money }
+impl Eq<Price> { fn eq(a: Price, b: Price): Bool { money.cents(a.money) == money.cents(b.money) } }
+impl Order<Price> { fn compare(a: Price, b: Price): Ordering { Order.compare(money.cents(a.money), money.cents(b.money)) } }
+impl Hash<Price> { fn hash(p: Price): Int { Hash.hash(money.cents(p.money)) } }";
+    let decode =
+        "impl Decode<money.Money> { fn decode(j: Json): Result<money.Money, Text> { match Decode.decode(j) { Ok(n) => Ok(money.of(n)), Err(e) => Err(e) } } }";
+    let own = impls("money.Money", "app", "money.cents");
+    let (show, encode) = own.split_once('\n').unwrap();
+    for (uses, says, advice, does) in [
+        ("fn f(a: money.Money, b: money.Money): Bool { a == b }", "when two of `money.Money` are equal", "or wrap the type in one of your own", wrapped),
+        ("fn f(a: money.Money, b: money.Money): Bool { a < b }", "which of two `money.Money` comes first", "or wrap the type in one of your own", wrapped),
+        ("fn f(a: money.Money): Int { Hash.hash(a) }", "how to hash `money.Money`", "or wrap the type in one of your own", wrapped),
+        ("fn f(a: money.Money): Text { Show.show(a) }", "how to show `money.Money`", "or write `impl Show<money.Money> { ... }` with those functions", show),
+        (
+            "fn f(a: money.Money): Json { Json.from(a) }",
+            "how to write `money.Money` as JSON",
+            "or write `impl Encode<money.Money> { ... }` with those functions",
+            encode,
+        ),
+        (
+            "fn f(j: Json): Result<money.Money, HttpError> { Json.decode(j) }",
+            "how to read `money.Money` from JSON",
+            "or write `impl Decode<money.Money> { ... }` with those functions",
+            decode,
+        ),
+    ] {
+        let Err(e) = save(&mut cb, uses).await else { panic!("{uses}") };
+        let e = e.to_json().to_string();
+        assert!(e.contains("S0321") && e.contains(&format!("its library does not say {says}: ")) && e.contains(advice) && !e.contains("`for` list"), "{e}");
+        let uses = if does == wrapped { uses.replace("money.Money", "Price") } else { uses.into() };
+        save(&mut cb, &format!("{does}\n{uses}")).await.unwrap();
+    }
+}
+
 /// A library that shows another one's type in its own way keeps that to itself, once that has an
 /// impl: whoever pins both goes on with it.
 #[tokio::test]
