@@ -680,11 +680,13 @@ pub async fn use_toolchain_std(cb: &mut Codebase) -> Result<Arc<StdRelease>> {
 
 /// What a branch would export as a library: its names written `pub` (`public`), or, for a
 /// branch written before `pub` existed (`None`: the sources of older std releases), every name
-/// without an `internal` segment. Tests and pins are never exported.
+/// without an `internal` segment. Tests and pins are never exported, and neither is an impl that
+/// takes the place of a library's: a codebase that pins this one goes on with the library's.
 pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) -> Result<serde_json::Map<String, Value>> {
     let pins = shadow_codebase::libs_of(ns, cb);
     let mut names: Vec<(&String, &String)> = ns.iter().collect();
     names.sort_by(|a, b| a.0.cmp(b.0));
+    let shadowing = cb.shadowing(ns);
     let mut out = serde_json::Map::new();
     for (n, h) in names {
         if pins.keys().any(|a| n == a || n.starts_with(&format!("{a}."))) {
@@ -694,7 +696,7 @@ pub fn exports_of(cb: &Codebase, ns: &NsMap, public: Option<&BTreeSet<String>>) 
         // An impl without a name goes with its library: every codebase that pins it gets it.
         let unnamed_impl = d.as_term().is_some_and(|t| t.impl_.as_ref().is_some_and(|i| !i.named));
         let exported = match public {
-            Some(p) => p.contains(n) || unnamed_impl,
+            Some(p) => p.contains(n) || unnamed_impl && !shadowing.contains(n),
             None => !is_internal(n),
         };
         if !exported {

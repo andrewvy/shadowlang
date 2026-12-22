@@ -2235,6 +2235,8 @@ impl byName: Order<Planet> {
 fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
 
+You can write an impl for a library's type too, such as a `Show` for the `Money` of a library `money`. If a later release brings one of its own, your code still goes by yours, and `shadow lib upgrade` tells you (`shadowed_impl`). To go by the library's from then on, delete yours with `shadow delete Show.money.Money`: the code that uses it moves over. When two libraries each bring an impl for a type of a third, write your own, which takes the place of both.
+
 `==` asks a type's `Eq`, and `<`, `<=`, `>` and `>=` ask its `Order`: the same ones `List.contains` and `List.sort` go by. With this impl two addresses are equal however they are capitalized, and so are two records that differ in nothing else:
 
 ```shadow

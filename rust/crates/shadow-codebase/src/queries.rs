@@ -2,7 +2,7 @@
 //! history, and bundles (merges are in `changes`).
 
 use crate::edit::{PatchObj, PatchOp};
-use crate::env::{Env, Pending, table_type};
+use crate::env::{Env, Pending, chosen_impls, table_type};
 use crate::names::Naming;
 use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -177,6 +177,7 @@ impl Codebase {
                 _ => {}
             }
         }
+        findings.extend(self.shadowed(ns, &chosen_impls(self, ns, ns.iter(), &pending), &|_| true, &|_| None));
         Ok(apply_levels(&findings, cfg, &mut HashSet::new()))
     }
 

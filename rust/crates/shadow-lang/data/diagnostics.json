@@ -276,7 +276,7 @@
    "S0322",
    {
     "title": "two impls of a trait for one type",
-    "text": "Each branch has at most one canonical impl of a trait for a type, so every call picks the same one. Keep one, or give the other a name and pass it explicitly:\n\n    impl byPlan: Order<User> { ... }\n    List.sort(users, using byPlan)",
+    "text": "Each branch has at most one canonical impl of a trait for a type, so every call picks the same one. Keep one, or give the other a name and pass it explicitly:\n\n    impl byPlan: Order<User> { ... }\n    List.sort(users, using byPlan)\n\nTwo libraries can each bring an impl for a type of a third. One that you write yourself takes the place of both.",
     "next": "delete or rename one of the impls (`impl name: Trait<Type>`)"
    }
   ],
@@ -904,6 +904,14 @@
     "group": "correctness",
     "summary": "a definition calls itself with the arguments it was given",
     "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }"
+   }
+  ],
+  [
+   "shadowed_impl",
+   {
+    "group": "suspicious",
+    "summary": "an `impl` takes the place of a library's for the same type",
+    "text": "Code goes by one impl of a trait for a type. When a library brings one for a type of its own and you have written one too, the code here goes by yours, so an upgrade changes nothing that works. The library's own code goes by its own.\n\n    impl Show<money.Money> { fn show(m: money.Money): Text { ... } }   // written when `money` had none\n\nTo go by the library's from now on, delete yours, and the code that uses it moves over:\n\n    shadow delete Show.money.Money\n\nTo keep yours, silence this for it:\n\n    shadow lint allow shadowed_impl --in Show.money.Money\n\nIt is the same with an impl from a library that has neither the type nor the trait: it takes the place of theirs, and yours takes the place of both."
    }
   ],
   [

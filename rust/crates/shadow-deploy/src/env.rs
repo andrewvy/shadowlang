@@ -32,7 +32,7 @@ use shadow_lang::core::{
 };
 use shadow_lang::labels;
 use shadow_lang::print::Names;
-use shadow_lang::typecheck::{TResult, TypeEnv};
+use shadow_lang::typecheck::{TResult, TypeEnv, impl_head};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::http::{ambiguous_routes, return_problem, route_signature_problem, type_tag_of};
@@ -1619,26 +1619,21 @@ impl Environments {
         Ok((out, reads))
     }
 
-    /// The canonical impls of `Respond` in a namespace, by the hash of the type they answer for.
+    /// The impls of `Respond` that the code of a namespace goes by, by the hash of the type they
+    /// answer for.
     fn respond_impls(&self, ns: &NsMap) -> HashMap<String, RespondImpl> {
         self.trait_impls(ns, "Respond")
     }
 
-    /// The canonical impls of a builtin trait in a namespace, by the hash of their type.
+    /// The impls of a builtin trait that the code of a namespace goes by, by the hash of their type.
     fn trait_impls(&self, ns: &NsMap, trait_: &str) -> HashMap<String, RespondImpl> {
-        let mut out = HashMap::new();
-        for (name, h) in ns {
-            let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
-            if !t.impl_.as_ref().is_some_and(|i| !i.named && i.trait_ == trait_) {
-                continue;
-            }
-            let Type::Fn { ret, .. } = &t.sig else { continue };
-            let Type::Named { args: Some(a), .. } = &**ret else { continue };
-            let Some(Type::Named { h: ty, .. }) = a.first() else { continue };
+        let of = |(name, h): (&str, &str)| {
+            let t = self.cb.try_def(h).and_then(|d| d.as_term().cloned())?;
+            let Some(Type::Named { h: ty, .. }) = impl_head(&t) else { return None };
             let bounded = t.tparams.iter().flatten().any(|p| p.bounds.as_ref().is_some_and(|b| !b.is_empty()));
-            out.insert(ty.clone(), RespondImpl { h: h.clone(), name: name.clone(), bounded });
-        }
-        out
+            Some((ty.clone(), RespondImpl { h: h.to_string(), name: name.to_string(), bounded }))
+        };
+        self.cb.impls_of(ns, trait_).into_iter().filter_map(of).collect()
     }
 
     /// Routes with nothing in front of their handler (`--route`s, and a router's plain routes)

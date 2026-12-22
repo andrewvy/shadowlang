@@ -3,13 +3,14 @@
 
 use crate::format::format_edit;
 use crate::workspace::{R, Workspace, err_help};
-use crate::{Args, out, to_v};
+use crate::{Args, out, stderr_color, to_v};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{EditResult, NsMap, PatchOp, libs_of};
 use shadow_core::ast::Def;
 use shadow_core::error::{Help, ShadowError};
 use shadow_core::hash::short_hash;
 use shadow_deploy::keys::{Sign, SshKeygenSigner, expand_home};
+use shadow_lang::diagnostics::{RenderOpts, render_warnings};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
@@ -221,6 +222,14 @@ fn format_edit_short(r: &EditResult) -> String {
     if hidden > 0 { format!("{text}\n  ({hidden} library name{} mounted, moved or unmounted)", if hidden == 1 { "" } else { "s" }) } else { text }
 }
 
+/// Warn of what an edit of the library `alias` found, as `shadow edit` does.
+fn warn(alias: &str, r: &EditResult) {
+    if !r.warnings.is_empty() {
+        let ro = RenderOpts { source: None, file: Some(alias), color: stderr_color() };
+        eprintln!("\n{}", render_warnings(&r.warnings, &ro, None));
+    }
+}
+
 fn allow_of(a: &Args) -> Option<Vec<String>> {
     a.lint_flags.iter().any(|f| f.0 == Level::Allow).then(|| a.allowed())
 }
@@ -394,6 +403,9 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 &text,
                 json!({ "alias": r.alias, "name": v.release.name(), "version": v.release.version(), "release": v.hash, "publisher": v.publisher, "footprint": v.footprint, "also": r.also, "edit": to_v(&r.edit) }),
             );
+            if !json {
+                warn(&r.alias, &r.edit);
+            }
             Ok(0)
         }
         Some("show") => {
@@ -540,6 +552,9 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 &text,
                 json!({ "from": plan.from.release.version(), "to": plan.to.release.version(), "diff": to_v(&plan.diff), "edit": edit.as_ref().map(to_v) }),
             );
+            if let Some(e) = edit.filter(|_| !json) {
+                warn(arg, &e);
+            }
             Ok(0)
         }
         Some("remove") => {

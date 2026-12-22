@@ -1,10 +1,9 @@
 //! What name resolution and the checker see of a namespace.
 
-use crate::{Codebase, NsMap, TableNames, err, err_with, obj};
+use crate::impls::Chosen;
+use crate::{Codebase, NsMap, TableNames, err};
 use indexmap::{IndexMap, IndexSet};
-use serde_json::json;
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, TypeDef, plain_name};
-use shadow_core::error::{DiagParts, Help};
 use shadow_core::short_hash;
 use shadow_lang::core::{is_builtin_typedef, library_table, map_expr, plain_encode, table_of};
 use shadow_lang::print::Names;
@@ -377,55 +376,18 @@ impl Ctx<'_> {
     }
 }
 
-/// A canonical impl: how to refer to it (by name), its definition, and its name.
-pub type ImplEntry = (Expr, Arc<TermDef>, String);
-
-/// The canonical impls visible to a patch, by `trait|head`. Definitions in the patch replace the
-/// namespace's. With `strict`, two impls of one trait for one type are an error (S0322).
-pub fn impl_index(cb: &Codebase, ns: &NsMap, pending: &Pending, strict: bool) -> TResult<HashMap<String, ImplEntry>> {
-    impl_index_of(cb, ns.iter(), pending, strict)
-}
-
-/// [`impl_index`] over the namespace entries that may be impls (`ns_impls`, in namespace order).
-fn impl_index_of<'n>(
+/// The impl that code goes by for each trait and type (`trait|head`), of those of a namespace and a
+/// patch. What the patch defines takes the place of what its name held. `ns_impls` are the entries
+/// of `ns` that may be impls.
+pub(crate) fn chosen_impls<'n>(
     cb: &Codebase,
+    ns: &NsMap,
     ns_impls: impl Iterator<Item = (&'n String, &'n String)>,
-    pending: &Pending,
-    strict: bool,
-) -> TResult<HashMap<String, ImplEntry>> {
-    let mut index: HashMap<String, ImplEntry> = HashMap::new();
-    let mut add = |name: &str, d: Arc<TermDef>| -> TResult<()> {
-        let Some(key) = impl_key(&d) else { return Ok(()) };
-        if strict && let Some(prev) = index.get(&key) {
-            let short = name.split('.').next().unwrap_or(name).to_lowercase();
-            // A `Column` can't have a name.
-            let help = if key.starts_with("Column|") {
-                "delete one".to_string()
-            } else {
-                format!("delete one, or name one and pass it with `using`: `impl {short}Alt: ...`")
-            };
-            return Err(err_with(
-                "check",
-                format!("two impls of the same trait for one type: `{}` and `{name}`", prev.2),
-                obj(&[("def", json!(name))]),
-                DiagParts::default().id("S0322").label("a second canonical impl").help(vec![Help::msg(help)]),
-            ));
-        }
-        index.insert(key, (Expr::new(ExprKind::BRef { name: name.to_string(), d: None }), d, name.to_string()));
-        Ok(())
-    };
-    for (n, h) in ns_impls {
-        if pending.contains_key(n) {
-            continue;
-        }
-        if let Some(t) = cb.term(h) {
-            add(n, t)?;
-        }
-    }
-    for (n, p) in pending {
-        add(n, p.d.clone())?;
-    }
-    Ok(index)
+    pending: &'n Pending,
+) -> IndexMap<String, Chosen<'n, Arc<TermDef>>> {
+    let stored = ns_impls.filter(|(n, _)| !pending.contains_key(*n)).filter_map(|(n, h)| Some((n.as_str(), cb.term(h)?)));
+    let all = stored.chain(pending.iter().map(|(n, p)| (n.as_str(), p.d.clone())));
+    cb.choose(ns, all.filter_map(|(n, d)| Some((n, impl_key(&d)?, d))))
 }
 
 /// The checker's view of a namespace. Code being checked refers to things by name: a table of
@@ -441,7 +403,8 @@ pub struct Env<'a> {
     sealed: Arc<HashMap<String, String>>,
     /// The namespace's trait impls (name, hash), in namespace order.
     impls: Arc<Vec<(String, String)>>,
-    index: OnceCell<HashMap<String, ImplEntry>>,
+    /// The impl that code goes by for each trait and type: how to refer to it, and its definition.
+    index: OnceCell<HashMap<String, (Expr, Arc<TermDef>)>>,
     done: Option<&'a Done>,
 }
 
@@ -647,8 +610,11 @@ impl TypeEnv for Env<'_> {
         self.pending.get(name)?.flows.clone()
     }
     fn impl_for(&self, trait_: &str, head: &str) -> Option<(Expr, Arc<TermDef>)> {
-        let index = self.index.get_or_init(|| impl_index_of(self.cb, self.impls.iter().map(|(n, h)| (n, h)), self.pending, false).unwrap_or_default());
-        index.get(&format!("{trait_}|{head}")).map(|(r, d, _)| (r.clone(), d.clone()))
+        let index = self.index.get_or_init(|| {
+            let named = |c: Chosen<_>| (Expr::new(ExprKind::BRef { name: c.name.to_string(), d: None }), c.what);
+            chosen_impls(self.cb, self.ns, self.impls.iter().map(|(n, h)| (n, h)), self.pending).into_iter().map(|(k, c)| (k, named(c))).collect()
+        });
+        index.get(&format!("{trait_}|{head}")).cloned()
     }
     fn table_name(&self, e: &Expr) -> Option<String> {
         if let ExprKind::BRef { name, .. } = &e.k
