@@ -1663,11 +1663,12 @@ fn split(ws: Ws) -> (mpsc::UnboundedSender<Message>, futures::stream::SplitStrea
 /// What a socket handler returned, as messages to send: a list of them, a single one, or Unit for none.
 fn socket_messages(v: &Value, binary: bool) -> Vec<Message> {
     let items = match v {
-        Value::Unit => &[][..],
-        _ => v.as_list().unwrap_or(std::slice::from_ref(v)),
+        Value::Unit => vec![],
+        Value::List(xs) => xs.iter().collect(),
+        _ => vec![v],
     };
     items
-        .iter()
+        .into_iter()
         .filter_map(|r| {
             if !binary {
                 return Some(Message::Text(r.as_str().unwrap_or_default().to_string()));

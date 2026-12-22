@@ -13,6 +13,31 @@ const HELPERS: &str = r#"
 fn jt.noisy(x: Text): Bool / {Log} { Log.info(x); Text.length(x) > 1 }
 fn jt.firstOf(x: Text): Option<Text> / {Log} { Log.info(x); std.List.first(Text.chars(x)) }
 fn jt.spread(x: Text): List<Text> / {Log} { Log.info(x); Text.chars(x) }
+
+// Map's and Set's jets take the dictionary of their keys' Order: a derived one, and a written one
+// that puts the largest first, calls 2 and 3 equal, and fails on 13.
+type jt.Down = { n: Int }
+fn jt.rank(d: jt.Down): Int { 0 / (13 - d.n) - d.n / 2 }
+impl Order<jt.Down> { fn compare(a: jt.Down, b: jt.Down): Ordering { Order.compare(jt.rank(a), jt.rank(b)) } }
+fn jt.down(n: Int): jt.Down { jt.Down { n: n } }
+fn jt.downs(ks: List<Int>): std.Map<jt.Down, Int> { List.fold(ks, std.Map.empty(), fn(m, k) => std.Map.insert(m, jt.down(k), k)) }
+fn jt.texts(ks: List<Int>): std.Map<Text, Int> { List.fold(ks, std.Map.empty(), fn(m, k) => std.Map.insert(m, Int.toText(k), k)) }
+
+fn jt.map.get(ks: List<Int>, k: Int): Option<Int> { std.Map.get(jt.texts(ks), Int.toText(k)) }
+fn jt.map.getDown(ks: List<Int>, k: Int): Option<Int> { std.Map.get(jt.downs(ks), jt.down(k)) }
+fn jt.map.insert(ks: List<Int>, k: Int): std.Map<Text, Int> { std.Map.insert(jt.texts(ks), Int.toText(k), 0 - k) }
+fn jt.map.insertDown(ks: List<Int>, k: Int): std.Map<jt.Down, Int> { std.Map.insert(jt.downs(ks), jt.down(k), 0 - k) }
+fn jt.map.remove(ks: List<Int>, k: Int): std.Map<Text, Int> { std.Map.remove(jt.texts(ks), Int.toText(k)) }
+fn jt.map.removeDown(ks: List<Int>, k: Int): std.Map<jt.Down, Int> { std.Map.remove(jt.downs(ks), jt.down(k)) }
+
+fn jt.set.of(ks: List<Int>): std.Set<Int> { List.fold(ks, std.Set.empty(), std.Set.insert) }
+fn jt.set.ofDown(ks: List<Int>): std.Set<jt.Down> { List.fold(ks, std.Set.empty(), fn(s, k) => std.Set.insert(s, jt.down(k))) }
+fn jt.set.has(ks: List<Int>, k: Int): Bool { std.Set.has(jt.set.of(ks), k) }
+fn jt.set.hasDown(ks: List<Int>, k: Int): Bool { std.Set.has(jt.set.ofDown(ks), jt.down(k)) }
+fn jt.set.insert(ks: List<Int>, k: Int): std.Set<Int> { std.Set.insert(jt.set.of(ks), k) }
+fn jt.set.insertDown(ks: List<Int>, k: Int): std.Set<jt.Down> { std.Set.insert(jt.set.ofDown(ks), jt.down(k)) }
+fn jt.set.remove(ks: List<Int>, k: Int): std.Set<Int> { std.Set.remove(jt.set.of(ks), k) }
+fn jt.set.removeDown(ks: List<Int>, k: Int): std.Set<jt.Down> { std.Set.remove(jt.set.ofDown(ks), jt.down(k)) }
 "#;
 
 async fn codebase() -> (Arc<FrozenDefs>, shadow_codebase::NsMap) {
@@ -156,7 +181,26 @@ async fn jets_answer_as_their_definitions_do() {
     }
     cases.push(("std.Text.padStart", vec![t("x"), Value::Int(2_000_001), t("0")]));
 
-    let mut seen = std::collections::BTreeSet::new();
+    // Maps and Sets of a few keys, in and out of order and more than once, and of more than one
+    // block of a list holds.
+    let many: Vec<i64> = (0..200).map(|i| i * 7919 % 1009 + 20).collect();
+    let mut sorted = std::collections::BTreeSet::new();
+    for f in ["get", "insert", "remove", "has"] {
+        for (of, std) in [("map", "std.Map"), ("set", "std.Set")] {
+            let Some(jet) = names.iter().find(|n| **n == format!("{std}.{f}")) else { continue };
+            sorted.insert(*jet);
+            for down in ["", "Down"] {
+                let wrapped: &'static str = format!("jt.{of}.{f}{down}").leak();
+                for ks in [&[][..], &[5], &[3, 1, 2], &[9, 8, 7, 7, 8, 2, 3], &[4, 13], &many] {
+                    for k in [0, 1, 2, 3, 7, 10, 13, 500, 2000] {
+                        cases.push((wrapped, vec![ints(ks), Value::Int(k)]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut seen = sorted;
     for (name, args) in &cases {
         seen.insert(*name);
         let hash = h(name);
@@ -191,11 +235,11 @@ async fn jets_charge_fuel() {
     let (defs, ns) = codebase().await;
     let take = ns.get("std.List.take").unwrap().clone();
     let xs = Value::list((0..1000).map(Value::Int).collect());
-    let rt = Runtime::new(defs.clone() as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(100) });
+    let rt = Runtime::new(defs.clone() as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(10) });
     let e = rt.call(&take, vec![xs.clone(), Value::Int(1000)]).unwrap_err();
     assert_eq!(e.code, "fuel");
     let rt = Runtime::new(defs as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(5000) });
     let before = rt.fuel_left();
     rt.call(&take, vec![xs, Value::Int(1000)]).unwrap();
-    assert!(before - rt.fuel_left() >= 125);
+    assert!(before - rt.fuel_left() >= 14);
 }

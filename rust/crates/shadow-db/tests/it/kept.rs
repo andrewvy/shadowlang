@@ -311,7 +311,7 @@ async fn code_on_another_version_reads_and_writes_whole_rows_during_the_swap() {
         assert_eq!(e.get(2, "a"), r#"hits 1, title "Notes", url "https://a""#);
         assert_eq!(
             show(&Value::some(match e.call(3, "all", &[]) {
-                Value::List(l) => l.iter().last().unwrap().clone(),
+                Value::List(l) => l.last().unwrap().clone(),
                 v => panic!("{v:?}"),
             })),
             r#"hits 0, tags ["late"], title "Late", url "https://b""#
