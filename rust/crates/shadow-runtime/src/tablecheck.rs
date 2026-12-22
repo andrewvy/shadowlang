@@ -198,7 +198,7 @@ pub async fn check_tables(
     // per table, which its engine reports here. None: no server has kept tables yet.
     let sql = read_sql_state(store, env).await?;
     let held = |made: &String| sql.as_ref().is_some_and(|s| s.tables.contains_key(made));
-    // Two libraries of different owners can have one last name, and so can an app's own table.
+    // An app's own table can have the name that a library's gets there (`acme_accounts_users`).
     let mut in_sql: BTreeMap<_, &String> = BTreeMap::new();
     for made in next.keys().chain(sql.iter().flat_map(|s| s.tables.keys())) {
         let of = in_sql.entry(sql_name(made)).or_insert(made);

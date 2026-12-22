@@ -219,7 +219,7 @@ pub enum Stmt {
 }
 
 impl Stmt {
-    /// Call the tables what the database does: `accounts_users`, where the engine knows a
+    /// Call the tables what the database does: `acme_accounts_users`, where the engine knows a
     /// library's table by the name it was made with.
     pub(crate) fn name_tables(&mut self) {
         let named = |t: &mut String| {

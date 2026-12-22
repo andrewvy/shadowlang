@@ -2582,7 +2582,7 @@ fn signBook(name: Text): Unit / {Db<guestbook.*>} { guestbook.sign(name) }
 fn known(name: Text): Bool / {Db<guestbook.visitors>} { Option.isSome(Table.get(guestbook.visitors, name)) }
 ```
 
-The tables live in the app's own database, as `guestbook_visitors` and `guestbook_counts`. `Db<guestbook.*>` stands for all of them, private ones included. A library needs no `--allow` for its own tables, since it can reach no others, but the environment must grant them under the library's full name: `--grant "Db<you/guestbook.*>"`, or one at a time with `Db<you/guestbook.visitors>`.
+The tables live in the app's own database, as `you_guestbook_visitors` and `you_guestbook_counts`. `Db<guestbook.*>` stands for all of them, private ones included. A library needs no `--allow` for its own tables, since it can reach no others, but the environment must grant them under the library's full name: `--grant "Db<you/guestbook.*>"`, or one at a time with `Db<you/guestbook.visitors>`.
 
 An app has one of each of these tables, so all libraries in it that use you/guestbook must agree on them (S0915). To work on the app's own tables, a library takes them as arguments (`Table<k, r, {e}>`, section 12).
 

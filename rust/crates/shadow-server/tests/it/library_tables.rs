@@ -1,6 +1,6 @@
 //! Tables that a library keeps in the environments of the apps that pin it.
 
-use shadow_codebase::{Codebase, EditRequest};
+use shadow_codebase::{Codebase, EditRequest, LibChange};
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_libs::blessed::pin_source;
@@ -25,6 +25,13 @@ async fn promote(libs: &[&str], app: &str, routes: &[(&str, &str)], grants: &[&s
     cb.init().await.unwrap();
     for lib in libs {
         pin_source(&mut cb, "main", "agent:a", lib, "1.0.0", ACCOUNTS, &[]).await.unwrap();
+        // The next one's alias would be the same.
+        if libs.len() > 1 {
+            let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+            let alias = lib.split('/').next().unwrap();
+            let libs = vec![LibChange { alias: "accounts".into(), def: None }, LibChange { alias: alias.into(), def: Some(ns["accounts"].clone()) }];
+            cb.edit("main", &EditRequest { libs, author: "agent:a".into(), intent: "x".into(), ..Default::default() }).await.unwrap();
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store).unwrap(), EnvOptions::default());
@@ -57,10 +64,17 @@ async fn an_environment_grants_a_librarys_tables_by_its_full_name() {
     }
 }
 
-/// The database knows a library's tables by its last name, which another may have too.
+/// Libraries of two owners have tables of their own, though they have one last name.
+#[tokio::test]
+async fn libraries_of_one_name_keep_their_tables_apart() {
+    let app = "fn joined(_req: Request): Int / {Db<acme.*>, Db<other.*>} { acme.join(\"ann\") + other.join(\"bob\") }";
+    let tables = promote(&["acme/accounts", "other/accounts"], app, &ROUTES[..1], &["Db"]).await.unwrap();
+    assert_eq!(tables, ["acme/accounts.users", "acme/accounts.visits", "other/accounts.users", "other/accounts.visits"]);
+}
+
 #[tokio::test]
 async fn two_tables_with_one_name_in_the_database_are_refused() {
-    let app = "table accounts_users: Table<Text, Int>\nfn joined(_req: Request): Int / {Db} { Table.put(accounts_users, \"a\", 1); accounts.join(\"ann\") }";
+    let app = "table acme_accounts_users: Table<Text, Int>\nfn joined(_req: Request): Int / {Db} { Table.put(acme_accounts_users, \"a\", 1); accounts.join(\"ann\") }";
     let e = promote(&["acme/accounts"], app, &ROUTES[..1], &["Db"]).await.unwrap_err();
-    assert!(e.contains("tables accounts_users and accounts.users would both be `accounts_users` in the database"), "{e}");
+    assert!(e.contains("tables accounts.users and acme_accounts_users would both be `acme_accounts_users` in the database"), "{e}");
 }

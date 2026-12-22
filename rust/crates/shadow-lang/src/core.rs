@@ -6,7 +6,7 @@ use crate::typecheck::each_set;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TParam, TermDef, Type, TypeDef};
-use shadow_core::hash::canonical;
+use shadow_core::hash::{canonical, try_hash_with, version};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -207,13 +207,22 @@ pub fn table_library(made: &str) -> Option<(&str, &str)> {
     Some((&made[..dot], &made[dot + 1..]))
 }
 
-/// What a database calls the table made as `made`: `accounts_users` for a library's
-/// `acme/accounts.users`, and any other as it is.
+/// What a database calls the table made as `made`: `acme_accounts_users` for a library's
+/// `acme/accounts.users`, and any other as it is. Postgres cuts names after 63 bytes, so the end
+/// of a longer one is a hash.
 pub fn sql_name(made: &str) -> std::borrow::Cow<'_, str> {
-    match table_library(made) {
-        Some((lib, table)) => format!("{}_{table}", lib.rsplit('/').next().unwrap_or(lib)).replace(['-', '.'], "_").into(),
-        None => made.into(),
+    if table_library(made).is_none() {
+        return made.into();
     }
+    let name = made.replace(['/', '-', '.'], "_");
+    if name.len() <= 63 {
+        return name.into();
+    }
+    // In one hash version for good: rows stay under this name.
+    let sh2 = version("sh2").expect("a hash version");
+    let hash = try_hash_with(sh2, &serde_json::Value::String(made.into())).expect("text has a hash");
+    let hex: String = hash.chars().rev().take(12).collect();
+    format!("{}_{hex}", name.chars().take(50).collect::<String>()).into()
 }
 
 /// Does `set` (the `acme/accounts.*` of a `Db<..>`) stand for the table made as `made`?

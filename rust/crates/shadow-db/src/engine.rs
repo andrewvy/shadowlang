@@ -881,7 +881,8 @@ impl SqlTables {
     /// shapes came first, if the table never had this one.
     fn rewrite(&self, c: &mut Conn, at: &Held, to: Step, newer: bool) -> Result<(Held, PrepareStep), Error> {
         let name = &at.name;
-        let tmp = format!("{name}__shadow_new");
+        // Postgres cuts names after 63 bytes, and this one must not come out as the table's own.
+        let tmp = if name.len() > 50 { "_shadow_new".to_string() } else { format!("{name}__shadow_new") };
         run(c, Stmt::Drop { table: tmp.clone(), if_exists: true })?;
         run(c, Self::create_stmt(&tmp, &to.layout))?;
         // Nothing is kept for the shape it leaves, unless a build that didn't know of this left some.

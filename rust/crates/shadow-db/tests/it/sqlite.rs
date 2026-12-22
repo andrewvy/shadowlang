@@ -201,8 +201,7 @@ async fn rows_live_in_a_real_table_one_column_per_field() {
     }
 }
 
-/// A library's table goes by the library's last name in the database, through a migration too,
-/// and by its full one everywhere else.
+/// A library's table goes by the library's name in the database, through a migration too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_librarys_table_carries_its_name() {
     for (url, dir) in databases() {
@@ -218,7 +217,7 @@ async fn a_librarys_table_carries_its_name() {
         let n = ns(&fx.defs);
         fx.call(&n["add"], vec![t("a"), t("https://a")]);
         fx.call(&n["hit"], vec![t("a")]);
-        let all = "SELECT * FROM short_links_links";
+        let all = "SELECT * FROM acme_short_links_links";
         assert_eq!(rows(&mut fx.peek(), all), [[txt("a"), SqlValue::Int(1), txt("https://a")]]);
 
         edit(&fx.defs, "type Link = { url: Text, hits: Int, title: Text }", vec![]);
@@ -233,6 +232,18 @@ async fn a_librarys_table_carries_its_name() {
         let state = read_sql_state(fx.store.as_ref(), "prod").await.unwrap().unwrap();
         assert_eq!(state.tables.keys().collect::<Vec<_>>(), ["acme/short-links.links"]);
     }
+}
+
+/// Postgres cuts names after 63 bytes: a longer one ends in a hash, always the same.
+#[test]
+fn a_librarys_long_table_names_stay_apart() {
+    use shadow_lang::core::sql_name;
+    assert_eq!(sql_name("acme/short-links.links~2"), "acme_short_links_links~2");
+    assert_eq!(sql_name("links"), "links");
+    let long = |end: &str| sql_name(&format!("acme-international/organization-accounts.invitations_waiting_{end}")).into_owned();
+    let (a, b) = (long("sent"), long("read"));
+    assert!(a != b && a.len() == 63 && b.len() == 63, "{a} {b}");
+    assert_eq!(a, "acme_international_organization_accounts_invitatio_9bf944cd5a69");
 }
 
 #[test]
