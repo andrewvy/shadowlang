@@ -451,3 +451,130 @@ async fn the_last_changes_of_a_name_are_those_no_other_builds_on() {
     }
     assert!(conflicts > 100, "only {conflicts} conflicts");
 }
+
+/// The changes of a set in the words of the rules, however slow.
+struct Set<'a> {
+    changes: &'a HashMap<String, Change>,
+    /// Each with all it depends on, and itself.
+    knows: HashMap<&'a str, HashSet<String>>,
+}
+
+impl Set<'_> {
+    /// Is a change in effect for whoever knows only of these? The last ones that take it back or
+    /// bring it back say so. If they don't agree, whoever says something new does.
+    fn in_effect(&self, c: &str, known: &HashSet<String>) -> bool {
+        let says = |by: &String| {
+            let u = self.changes[by].undo.as_ref()?;
+            u.back.iter().any(|x| x == c).then_some(true).or(u.out.iter().any(|x| x == c).then_some(false))
+        };
+        let words: Vec<(&String, bool)> = known.iter().filter_map(|by| Some((by, says(by)?))).collect();
+        let last: Vec<_> = words.iter().filter(|(by, _)| words.iter().all(|(x, _)| x == by || !self.knows[x.as_str()].contains(*by))).collect();
+        match &last[..] {
+            [] => true,
+            [(_, first), rest @ ..] if rest.iter().all(|(_, says)| says == first) => *first,
+            _ => {
+                let both = known.iter().filter(|x| last.iter().all(|(by, _)| self.knows[by.as_str()].contains(*x))).cloned().collect();
+                !self.in_effect(c, &both)
+            }
+        }
+    }
+
+    /// The changes in effect that wrote `name`, and the last among them: the ones that none of the
+    /// others knows of.
+    fn wrote(&self, name: &str, known: &HashSet<String>) -> [BTreeSet<String>; 2] {
+        let wrote = |c: &&String| self.changes[*c].undo.is_none() && self.changes[*c].touches().contains_key(name);
+        let all: BTreeSet<String> = known.iter().filter(wrote).filter(|c| self.in_effect(c, known)).cloned().collect();
+        let last = all.iter().filter(|c| all.iter().all(|x| x == *c || !self.knows[x.as_str()].contains(*c))).cloned().collect();
+        [all, last]
+    }
+}
+
+/// Three people who write the same few functions again, take each other's changes, and take some
+/// back. A name holds what the last change in effect wrote. It is a conflict if there are two of
+/// those, or if the last one was made on something that is out by now.
+#[tokio::test]
+async fn a_name_holds_what_the_last_change_in_effect_wrote() {
+    let (mut settled, mut conflicts) = (0, 0);
+    for round in 1..=30 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ round);
+        let mut cb = fresh().await;
+        let (names, branches) = (["a0", "b0", "n0"], ["a", "b", "c"]);
+        let write = |name: &str, n: usize| source(&format!("fn {name}(): Int {{ {n} }}"));
+        // What each change wrote, by the change and the name.
+        let mut bodies: HashMap<(String, &str), String> = HashMap::new();
+        for (i, name) in names.into_iter().enumerate() {
+            cb.edit("main", &write(name, i)).await.unwrap();
+            bodies.insert((change_ids(&mut cb, "main").await.remove(0), name), i.to_string());
+        }
+        for b in branches {
+            cb.fork("main", b).await.unwrap();
+        }
+        let mut log = vec![format!("round {round}")];
+        for step in 10..40 {
+            let branch = branches[rng.below(3)];
+            match rng.below(6) {
+                0 | 1 => {
+                    let from = branches[rng.below(3)];
+                    cb.merge(from, branch, "agent:a").await.unwrap();
+                    log.push(format!("{from} into {branch}"));
+                }
+                2 | 3 => {
+                    let all = change_ids(&mut cb, branch).await;
+                    let (id, with_dependents) = (&all[rng.below(all.len())], rng.below(2) == 0);
+                    let back = rng.below(3) == 0;
+                    let r = if back { cb.pick(id, branch, "agent:a").await } else { cb.back_out(id, branch, with_dependents, "agent:a").await };
+                    match r {
+                        Ok(r) if !r.noop => log.push(format!("{branch}: {} {id}", if back { "bring back" } else { "back out" })),
+                        Ok(_) => continue,
+                        Err(e) => {
+                            assert!(["dependents", "usage", "conflict"].contains(&e.code.as_str()), "{}: {}", e.code, e.message());
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    let name = names[rng.below(3)];
+                    let r = cb.edit(branch, &write(name, step)).await.unwrap();
+                    let id = cb.change_id(&r.patch.unwrap()).await.unwrap();
+                    log.push(format!("{branch}: {name} is {step} in {id}"));
+                    bodies.insert((id, name), step.to_string());
+                }
+            }
+            adds_up(&mut cb, branch, &log).await;
+
+            let (ptr, _) = cb.get_branch(branch).await.unwrap().unwrap();
+            let heads = cb.branch_heads(&ptr).await.unwrap();
+            let g = cb.explore(&heads).await.unwrap();
+            let all = g.closure(&heads);
+            let set = Set { changes: &g.nodes, knows: all.iter().map(|c| (c.as_str(), g.closure([c]))).collect() };
+            let (held, ns) = (cb.held(branch).await.unwrap(), ns_of(&mut cb, branch).await);
+            for name in names {
+                let at = format!("{log:#?}\n{name} on {branch}");
+                let is = match ns.contains_key(name) {
+                    true => cb.view(&ns, name).await.unwrap().split(['{', '}']).nth(1).map(|b| b.trim().to_string()),
+                    false => None,
+                };
+                let says = |last: &BTreeSet<String>| {
+                    assert!(last.len() < 2, "{at} should be a conflict of {last:?}");
+                    last.first().map(|c| bodies[&(c.clone(), name)].clone())
+                };
+                let [wrote, last] = set.wrote(name, &all);
+                match held.iter().find(|h| h.name == name) {
+                    None => {
+                        assert_eq!(is, says(&last), "{at}");
+                        settled += 1;
+                    }
+                    Some(h) => {
+                        for c in &h.candidates {
+                            assert!(set.wrote(name, &set.knows[c.change.as_str()])[0] != wrote, "{at}: {} knows all there is", c.change);
+                        }
+                        // It holds what the first of them says.
+                        assert_eq!(is, says(&set.wrote(name, &set.knows[h.candidates[0].change.as_str()])[1]), "{at}, held");
+                        conflicts += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(settled > 1000 && conflicts > 200, "{settled} settled, {conflicts} conflicts");
+}
