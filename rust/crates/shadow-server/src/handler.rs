@@ -137,6 +137,8 @@ pub struct LiveHandler {
     /// each wait for a part may take.
     open: Mutex<HashMap<i64, OpenAnswer>>,
     next_open: std::sync::atomic::AtomicI64,
+    /// Tells the background runner that this server queued a job or started a workflow.
+    pub(crate) queued: Arc<tokio::sync::Notify>,
 }
 
 type OpenAnswer = Arc<tokio::sync::Mutex<(reqwest::Response, std::time::Duration)>>;
@@ -181,6 +183,7 @@ impl LiveHandler {
                 .expect("an HTTP client"),
             open: Default::default(),
             next_open: std::sync::atomic::AtomicI64::new(1),
+            queued: Default::default(),
         }
     }
 
@@ -396,6 +399,9 @@ impl LiveHandler {
 impl EffectHandler for LiveHandler {
     fn jobs_with_tables(&self) -> bool {
         self.sql.is_some()
+    }
+    fn jobs_went_in(&self) {
+        self.queued.notify_one();
     }
     fn begin(self: Arc<Self>, tries: u32, row: Option<[&Value; 2]>) -> Result<Box<dyn Transaction>, Error> {
         self.tables(if row.is_some() { "Table.update" } else { "Table.atomic" })?.clone().begin(tries, row)
@@ -639,6 +645,7 @@ impl EffectHandler for LiveHandler {
                 let store = self.store.clone();
                 let env = self.env.clone();
                 let r = co_await(async move { enqueue(store.as_ref(), &env, &entry).await }).map_err(store_err)?;
+                self.queued.notify_one();
                 Ok(if op == "Jobs.enqueueOnce" { Value::Bool(r.is_some()) } else { Value::Unit })
             }
             "Http.read" | "Http.send" => self.send(op, args, None),
@@ -676,6 +683,7 @@ impl EffectHandler for LiveHandler {
                 let start = FlowStart { f: h, arg, started: now, signals };
                 let (store, env, id2) = (self.store.clone(), self.env.clone(), id.clone());
                 co_await(async move { start_flow(store.as_ref(), &env, &id2, &start).await }).map_err(store_err)?;
+                self.queued.notify_one();
                 Ok(Value::text(id))
             }
             "Workflows.signal" => {
@@ -694,6 +702,7 @@ impl EffectHandler for LiveHandler {
                 }
                 let (store, env, id2, signal2) = (self.store.clone(), self.env.clone(), id.clone(), signal.clone());
                 let sent = co_await(async move { send_flow_signal(store.as_ref(), &env, &id2, &signal2, &v, now_ms()).await }).map_err(store_err)?;
+                self.queued.notify_one();
                 if sent == Sent::NotForIt {
                     let (name, _) = signal_parts(&signal);
                     (self.log)(&format!(

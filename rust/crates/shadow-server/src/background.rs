@@ -1,6 +1,8 @@
 //! The background runner: schedules and jobs, run by the app's own servers.
 //!
-//! Every server of an environment runs this loop. Servers coordinate only through
+//! Every server of an environment runs this loop: once a second, when something falls due that it
+//! knows of, and as soon as this server queues a job or has room for another run. Servers
+//! coordinate only through
 //! the environment's store (see shadow_runtime::background): a run is claimed with a
 //! create-only write, held with a lease the runner renews, and taken over by another
 //! server when the lease runs out. Nothing here goes through a Hub, so schedules and
@@ -34,10 +36,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 /// How often a queue is looked into that nothing the environment grants can add to.
 const LEFTOVERS: Duration = Duration::from_secs(60);
+
+/// Between being told of new work and looking for it, so that many jobs queued at once take one look.
+const GATHER: Duration = Duration::from_millis(5);
 
 /// What this server remembers between passes (all of it can be rebuilt from the store).
 pub(crate) struct Runner {
@@ -57,9 +62,25 @@ pub(crate) struct Runner {
     /// The effect that adds to a queue -> when nothing waited in it.
     empty: Mutex<HashMap<&'static str, Instant>>,
     permits: Arc<Semaphore>,
+    /// When the first thing falls due that the last pass found waiting for its time.
+    next: Mutex<Option<i64>>,
+    /// Told when this server queues work or a run here ends.
+    wake: Arc<Notify>,
 }
 
 impl Runner {
+    /// Something waits until `at`.
+    fn due(&self, at: i64) {
+        let mut next = self.next.lock().unwrap();
+        *next = Some(next.map_or(at, |n| n.min(at)));
+    }
+
+    /// How long to wait for the next pass: until something falls due, but no longer than `every`.
+    fn wait(&self, every: Duration) -> Duration {
+        let next = *self.next.lock().unwrap();
+        next.map_or(every, |at| Duration::from_millis((at - now_ms()).max(1) as u64).min(every))
+    }
+
     /// Whether to look into the queue that `effect` adds to. In every pass if the environment
     /// grants it, since a request on any server may just have added something. If not, only what was
     /// left there before the grant went still has to run: once nothing waits, a look a minute will
@@ -121,6 +142,8 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
         missing: Mutex::new(HashMap::new()),
         empty: Mutex::new(HashMap::new()),
         permits: Arc::new(Semaphore::new(concurrency.max(1))),
+        next: Mutex::new(None),
+        wake: st.handler.queued.clone(),
     });
     let weak = Arc::downgrade(st);
     let mut stop = st.stop.subscribe();
@@ -128,10 +151,12 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(every) => {}
+                _ = tokio::time::sleep(runner.wait(every)) => {}
+                _ = runner.wake.notified() => tokio::time::sleep(GATHER).await,
                 _ = crate::server::stopped(&mut stop) => break,
             }
             let Some(st) = weak.upgrade() else { break };
+            *runner.next.lock().unwrap() = None;
             if let Err(e) = pass(&st, &runner).await {
                 (st.log)(&format!("{}: background runner: {e}", st.env));
             }
@@ -304,13 +329,16 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
             prefix = false;
             continue;
         }
+        // Its time has not come: nothing has run it, and nothing has to be read to know that.
+        if entry.at > now {
+            r.due(entry.at);
+            prefix = false;
+            continue;
+        }
         let target = Target::Job { f: entry.f.clone(), arg: entry.arg.clone(), seq };
         match store.get(&sk).await? {
             None => {
                 prefix = false;
-                if entry.at > now {
-                    continue;
-                }
                 let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
                 let claim = RunState::running(&r.machine, 1, now);
                 if store.put_if_absent(&sk, &claim.to_body()).await?
@@ -333,6 +361,8 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::St
                 if s.claimable(now) {
                     let Ok(permit) = r.permits.clone().try_acquire_owned() else { break };
                     take_over(st, r, sk, o.etag, s, JOB_ATTEMPTS, target, permit).await?;
+                } else if let ("retry", Some(at)) = (s.state.as_str(), s.retry_at) {
+                    r.due(at);
                 }
             }
         }
@@ -442,6 +472,7 @@ fn start(st: &Arc<State>, r: &Arc<Runner>, key: String, etag: String, claim: Run
         }
         r.running.lock().unwrap().remove(&key);
         drop(permit);
+        r.wake.notify_one();
     });
 }
 
@@ -595,6 +626,11 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_stor
             continue;
         }
         if !s.claimable(now) {
+            match s.state.as_str() {
+                "retry" => s.retry_at.into_iter().for_each(|at| r.due(at)),
+                "sleeping" => s.wake.into_iter().for_each(|at| r.due(at)),
+                _ => {}
+            }
             continue;
         }
         let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(any) };
@@ -692,6 +728,7 @@ fn start_flow_run(st: &Arc<State>, r: &Arc<Runner>, id: String, key: String, eta
         }
         r.running.lock().unwrap().remove(&key);
         drop(permit);
+        r.wake.notify_one();
     });
 }
 
