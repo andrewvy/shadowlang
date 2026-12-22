@@ -133,6 +133,11 @@ pub fn has_to_agree(trait_: &str) -> bool {
     matches!(trait_, "Encode" | "Decode") || values_depend_on(trait_)
 }
 
+/// A `Patch` is written as what it sets, not as the variant it is: only its type says so.
+fn written_by_type(trait_: &str, h: &str) -> bool {
+    trait_ == "Encode" && h == "Patch"
+}
+
 /// Is this `None` or `[]`, written out? Both are of a built-in type, which has the one `Eq`.
 fn holds_nothing(e: &Expr) -> bool {
     match &e.k {
@@ -3974,7 +3979,7 @@ impl<'e> Checker<'e> {
                 if let Some(i) = self.impl_of(trait_, &x, w)? {
                     return Ok(slot(i, d));
                 }
-                d.impl_inside |= self.check_derivable(trait_, h, &mut HashSet::new(), w)?;
+                d.impl_inside |= self.check_derivable(trait_, h, &mut HashSet::new(), w)? || written_by_type(trait_, h);
                 match args {
                     Some(a) if !a.is_empty() => {
                         let mut out = Vec::new();
@@ -4464,7 +4469,7 @@ impl<'e> Checker<'e> {
             Type::Named { h, .. } if self.env.impl_for(trait_, h).is_some() => Ok(true),
             Type::Named { h, args } => {
                 let own = all(self, args.as_deref().unwrap_or_default())?;
-                Ok(self.check_derivable(trait_, h, seen, w)? || own)
+                Ok(self.check_derivable(trait_, h, seen, w)? || own || written_by_type(trait_, h))
             }
             Type::SelfRef { args } => all(self, args.as_deref().unwrap_or_default()),
             Type::Request | Type::Response if trait_ == "Eq" => Ok(false),

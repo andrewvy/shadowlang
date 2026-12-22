@@ -32,6 +32,31 @@
    }
   ],
   [
+   "Patch",
+   {
+    "kind": "type",
+    "name": "Patch",
+    "params": [
+     "a"
+    ],
+    "variants": [
+     [
+      "Keep",
+      []
+     ],
+     [
+      "Set",
+      [
+       {
+        "t": "param",
+        "i": 0
+       }
+      ]
+     ]
+    ]
+   }
+  ],
+  [
    "Ordering",
    {
     "kind": "type",

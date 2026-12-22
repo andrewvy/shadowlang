@@ -76,7 +76,7 @@ async fn a_project_on_std_0_3_0_does_what_it_did_and_upgrades() {
     assert!(iso.contains("2026-12-20") && !iso.contains("another version"), "{iso}");
 
     let up = shadow(w, &["lib", "upgrade", "std"]);
-    assert!(up.contains("shadowlang/std 0.3.0 -> 0.5.0") && up.contains("+ Encode.Date") && up.contains("+ Order.Date"), "{up}");
+    assert!(up.contains("shadowlang/std 0.3.0 -> 0.6.0") && up.contains("+ Encode.Date") && up.contains("+ Order.Date"), "{up}");
     // No type of std is another one than before, or every row with a date in it would have to migrate.
     assert!(up.contains("this is a minor change") && !up.contains("type changed"), "{up}");
     assert!(up.contains("↻ shop.json") && up.contains("todo items.json"), "{up}");

@@ -1049,9 +1049,11 @@ The extractors are run left to right, and the first one that fails is the answer
 
 - What decodes: `Int`, `Text`, `Bool`, `Json` (anything), `Bytes` (base64 text), `List`, `Option`, records of those, and variants written the way `Json.from` writes them (`"Bug"`, or `{"tag": "Other", "values": ["x"]}`). This is the built-in trait `Decode`, which a type gets from its structure like `Eq`. A record with a function inside has none, and neither has an opaque type: write `impl Decode<Email> { fn decode(j: Json): Result<Email, Text> { ... } }` (and name `Decode.Email` in the type's `for` list) to decode one through your own checks. A record with an `Email` in it then decodes that field through them too, as one with a `std.Date` reads `"2026-11-30"`.
 - What is written: the same types, by `Json.from(x)`, `Json.encode(x)`, `Response.json(status, x)` and the answer of a handler. This is the built-in trait `Encode`. An opaque type has none until you say how it is written, because its structure is for its own functions only: `impl Encode<Email> { fn encode(e: Email): Text { e.address } }`, named in the `for` list as `Encode.Email` if it looks inside. `encode` may give a `Text`, an `Int`, a `Bool`, or any `Json`. Every record, list and answer that holds an `Email` then writes that. `Json.object(names, values)` makes an object whose field names your code works out.
+- A field a request may leave out unchanged, as in the body of a `PATCH`, is a `Patch<Text>`: `Keep` when the field is missing, `Set("new")` when it has a value, and a `400` when it is `null`. A field that may be set to `null` is a `Patch<Option<Text>>`, and `null` is `Set(None)`. `std.Patch.or(body.value.title, note.title)` is the new value, or the old one for `Keep`.
 - std's types say it for themselves: a `std.Date` is `"2026-11-30"`, a `std.Instant` `"2026-12-20T09:00:00.000Z"`, a `std.Duration` its milliseconds, a `std.Dec` its exact digits as text (`"9.99"`), a `std.Set` a list, and a `std.Map` an object when its keys are written as text or as whole numbers (`{"oslo": 3}`), otherwise a list of `{"first": key, "second": value}`.
 - Inside a handler you can still decode by hand. `Request.decode(req)` reads the body into the record the caller asks for, with an annotation (`let body: NewItem = Request.decode(req)?;`), `Json.decode(j)` does the same for a `Json` you already have, and `Request.bearer(req)` is the token of `Authorization: Bearer ...`, or `None`. `?` works as in Rust: on an `Err` it returns that error from the function at once, and otherwise it unwraps the `Ok` value.
 - `HttpError` is a record, `{ status: Int, code: Text, message: Text }`. Make one with `HttpError.new(status, message)` (the code is the status's word, as for `Response.error`), `.badRequest`, `.unauthorized`, `.forbidden`, `.notFound`, `.conflict`, or as a record literal for a code of your own. `Response.fromError(e)` turns one into a `Response` by hand. Its status must be 400 to 599.
+- To stop a handler in one line, `let note = std.Option.okOr(Table.get(notes, id), HttpError.notFound("no such note"))?;` takes what must exist, and `std.Result.ensure(note.owner == caller.id, HttpError.forbidden("not yours"))?;` checks what must hold.
 
 A `Result` whose error is not an `HttpError` (or a `Response`) has no answer of its own, so `promote` refuses it as a handler. `?` on such a `Result` inside a handler says how to convert it: `std.Result.mapErr(r, HttpError.badRequest)?`. When nothing says which record to decode into, the checker asks for the annotation (`S0324`). A `--route` handler (one without a router) keeps the positional `:param` and body arguments from the start of this section.
 
@@ -2541,9 +2543,9 @@ An import nothing in the file uses gets an `unused_import` warning. Writing a li
 | `std.Pair` | `Pair { first, second }`, `Pair.of`, `Pair.swap` |
 | `std.Int` | `min`, `max`, `clamp`, `abs`, `sign`, `pow` |
 | `std.Option` | `isNone`, `toList`, `orElse`, `filter`, `okOr` |
-| `std.Result` | `isOk`, `map`, `mapErr`, `andThen`, `withDefault`, `toOption`, `collect` (the first `Err` wins) |
-| `std.List` | `take`, `drop`, `first`, `last`, `find`, `findIndex`, `any`, `all`, `count`, `flatMap`, `flatten`, `filterMap`, `partition`, `zip`, `indexed`, `chunk`, `repeat`, `sortBy`, `groupBy`, `frequencies` |
-| `std.Text` | `isBlank`, `repeat`, `replace`, `padStart`, `padEnd`, `words`, `lines`, `endsWith`, `truncate`, `slug` |
+| `std.Result` | `isOk`, `map`, `mapErr`, `andThen`, `withDefault`, `toOption`, `collect` (the first `Err` wins), `ensure(ok, err)` (stop with `err` unless `ok`) |
+| `std.List` | `take`, `drop`, `first`, `last`, `find`, `findIndex`, `any`, `all`, `count`, `flatMap`, `flatten`, `filterMap`, `partition`, `zip`, `indexed`, `chunk`, `repeat`, `sortBy`, `groupBy`, `frequencies`, `unique` |
+| `std.Text` | `isBlank`, `repeat`, `replace`, `padStart`, `padEnd`, `words`, `lines`, `endsWith`, `truncate`, `slug`, `indexOf`, `containsIgnoreCase`, `isDigits`, `isLetters`, `isOnly` |
 | `std.Map` | an opaque sorted map: `empty`, `insert`, `get`, `remove`, `has`, `size`, `isEmpty`, `keys`, `values`, `toList`, `fromList`, `update`, `map`, `filter`, `merge` |
 | `std.Set` | an opaque sorted set: `empty`, `insert`, `remove`, `has`, `size`, `isEmpty`, `toList`, `fromList`, `union`, `intersect`, `difference` |
 | `std.Dec` | exact decimal numbers for money: `of(999, 2)` is 9.99, `parse`, `add`, `sub`, `mul`, `div(a, b, places)`, `round`, `fixed(d, 2)` ("9.90"), `shortest` (3.50 as 3.5), `toUnits` (cents), `fromJson`, `toJson` |
@@ -2551,6 +2553,7 @@ An import nothing in the file uses gets an `unused_import` warning. Writing a li
 | `std.Url` | `encode`, `decode`, `query(pairs)`, `parseQuery`, `parse` into parts, `isLocalPath` (the check before a redirect) |
 | `std.Validate` | `required`, `minLength`, `maxLength`, `email`, `range`, `oneOf`, `problem`, `all` (collects every problem), `messages` |
 | `std.Bytes` | `base64url`, `fromBase64url`, `fromHex`, `startsWith`, `byteAt` |
+| `std.Password` | `hash(password, Random.bytes(16))` makes the text to store, `verify(password, stored)` checks it |
 | `std.Crypto` | hashes, HMAC and signature checks (`shadow lib show std` lists them) |
 
 Every function in it is pure. Functions that take a callback (`std.List.find`) have the callback's effects and no others. `std.Map` is opaque: only its own functions see inside, whatever you name yours.

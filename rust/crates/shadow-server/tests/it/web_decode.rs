@@ -190,3 +190,45 @@ async fn an_int_keeps_every_digit_from_the_request_to_the_answer() {
     assert_eq!(text(c.get(format!("{base}/named/{more}"))).await, (400, "n must be a whole number\n".to_string()));
     srv.stop().await;
 }
+
+const PATCHES: &str = r#"
+type Task = { title: Text, owner: Option<Text>, done: Bool }
+type TaskPatch = { title: Patch<Text>, owner: Patch<Option<Text>>, done: Patch<Bool> }
+
+fn or<a>(p: Patch<a>, old: a): a { match p { Patch.Set(new) => new, Keep => old } }
+
+fn patched(j: Text): Result<Task, HttpError> {
+  let old = Task { title: "old", owner: Some("ann"), done: true };
+  let p: TaskPatch = Request.decode(Request.new("PATCH", "/", j))?;
+  Ok(Task { title: or(p.title, old.title), owner: or(p.owner, old.owner), done: or(p.done, old.done) })
+}
+
+test aMissingFieldIsKept { patched("{}") == Ok(Task { title: "old", owner: Some("ann"), done: true }) }
+test aValueIsSet { patched("{\"title\": \"new\", \"owner\": \"bo\", \"done\": false}") == Ok(Task { title: "new", owner: Some("bo"), done: false }) }
+test nullIsAValueOfAnOption { patched("{\"owner\": null}") == Ok(Task { title: "old", owner: None, done: true }) }
+test nullIsNoText { patched("{\"title\": null}") == Err(HttpError.badRequest("title: expected Text, found null")) }
+test aWrongValueIsNamed { patched("{\"done\": 1}") == Err(HttpError.badRequest("done: expected Bool, found 1")) }
+// What a client sends reads back as what it meant.
+test aPatchIsWrittenAsItIsRead {
+  let p = TaskPatch { title: Patch.Set("new"), owner: Patch.Set(None), done: Keep };
+  Json.encode(p) == "{\"owner\":null,\"title\":\"new\"}" && Request.decode(Request.new("PATCH", "/", Json.encode(p))) == Ok(p)
+}
+fn tasks.patch(req: Request): Result<TaskPatch, HttpError> { Request.decode(req) }
+
+// A type of the program's own by these names is what they mean there.
+type Msg = Set(Int) | Clear
+fn msg(m: Msg): Int { match m { Set(n) => n, Clear => 0 } }
+test ownNamesComeFirst { msg(Set(3)) == 3 }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_tells_a_missing_field_from_null() {
+    // Promoting runs the tests above.
+    let (srv, _dir) = web::serve_app(PATCHES, &[("PATCH /tasks/:id", "tasks.patch")], web::local()).await;
+    let patch = |body: &str| reqwest::Client::new().patch(format!("http://{}/tasks/1", srv.addr)).body(body.to_string()).send();
+    let (s, _, v) = json_of(patch(r#"{"title": "new", "owner": null}"#).await.unwrap()).await;
+    assert_eq!((s, v), (200, json!({ "title": "new", "owner": null })));
+    let (s, _, v) = json_of(patch(r#"{"done": null}"#).await.unwrap()).await;
+    assert_eq!((s, v), (400, err("bad_request", "done: expected Bool, found null")));
+    srv.stop().await;
+}

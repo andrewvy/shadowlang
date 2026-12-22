@@ -360,6 +360,7 @@ pub const STD_SOURCES: &[(&str, &str)] = &[
     ("09-bytes.shd", include_str!("../std/09-bytes.shd")),
     ("10-cbor.shd", include_str!("../std/10-cbor.shd")),
     ("11-crypto.shd", include_str!("../std/11-crypto.shd")),
+    ("12-password.shd", include_str!("../std/12-password.shd")),
 ];
 
 /// Releases of std that earlier toolchains shipped, by hash (sh1 and sh2 builds): a codebase that
@@ -380,11 +381,13 @@ pub const KNOWN_STD: &[(&str, &str)] = &[
     // 0.4.0's opaque types had no `Eq` of their own: `==` compared what is inside them.
     ("0.4.0", "sh1_4ba976bfd648ee7652bd592caa6ffd0b"),
     ("0.4.0", "sh2_6c2b64bcc119ed90226af9e38af75c612bee5e880eb255035bfb83b1f7b21353"),
+    ("0.5.0", "sh1_8b50fc31377d57d2664cef69d98386b6"),
+    ("0.5.0", "sh2_2eb57874d4dc07003ce24c9ae156d5b99895012ed5a183a2db7a34ae07ba1d8e"),
 ];
 
 /// The standard library's version, which is the toolchain's version. It is part of std's release
 /// record, so changing it changes std's release hash.
-pub const STD_VERSION: &str = "0.5.0";
+pub const STD_VERSION: &str = "0.6.0";
 
 /// The toolchain's version, which is the standard library's version.
 pub fn std_version() -> String {
@@ -575,7 +578,7 @@ pub async fn std_release() -> Result<Arc<StdRelease>> {
 /// every std file: a large part of `shadow lib add` or `lib publish`). tests/known_std.rs
 /// builds std and checks these.
 pub const TOOLCHAIN_STD: &[(&str, &str)] =
-    &[("sh1", "sh1_8b50fc31377d57d2664cef69d98386b6"), ("sh2", "sh2_2eb57874d4dc07003ce24c9ae156d5b99895012ed5a183a2db7a34ae07ba1d8e")];
+    &[("sh1", "sh1_7bd703e1b51193d482b4216aa9863dc0"), ("sh2", "sh2_6fa2bcf9755e601c18a7565333344527f00786f32ebcda1211c1b8477c1bab70")];
 
 /// The hash of the std this toolchain builds, when it is known without building it (not with
 /// SHADOW_STD_SOURCE, which builds std from another folder).

@@ -84,10 +84,13 @@ pub async fn std_tests() -> usize {
         }
     }
     let defs = FrozenDefs::of(&cb);
-    let rt = Runtime::new(defs as Arc<dyn Defs>, RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(5_000_000) });
+    let defs = defs as Arc<dyn Defs>;
+    let run = |h: &str| {
+        Runtime::new(defs.clone(), RuntimeOptions { handler: Arc::new(TestHandler::new(None)), granted: None, fuel: Some(5_000_000) }).call(h, vec![])
+    };
     let bad: Vec<String> = tests
         .iter()
-        .filter_map(|(name, h)| match rt.call(h, vec![]) {
+        .filter_map(|(name, h)| match run(h) {
             Ok(Value::Bool(true)) => None,
             Ok(_) => Some(format!("{name} returned false")),
             Err(e) => Some(format!("{name} failed: {}", e.text)),
