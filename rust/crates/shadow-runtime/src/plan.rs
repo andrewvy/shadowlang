@@ -274,7 +274,30 @@ pub fn check(plan: &J, field: &dyn Fn(&str) -> Option<FieldKind>, key: Kind) -> 
     if limit.is_some_and(|l| l > MAX_LIMIT) {
         return Err(bad(format!("a limit is at most {MAX_LIMIT}")));
     }
-    Ok(Plan { cond, order, limit, offset: int("offset")?.unwrap_or(0) })
+    Ok(Plan { cond: without_nul(cond), order, limit, offset: int("offset")?.unwrap_or(0) })
+}
+
+/// The condition without the texts that have a NUL character in them. No row has one (see
+/// [crate::tables::check_texts]), and Postgres takes none, not even to compare with. NUL comes
+/// before every other character, so against a row's text such a value is just after the part of it
+/// before the NUL.
+fn without_nul(c: Cond) -> Cond {
+    let before = |v: &J| v.as_str().and_then(|s| s.split_once('\0')).map(|(b, _)| J::from(b));
+    match c {
+        Cond::Cmp(col, op, v) => match (before(&v), op) {
+            (None, _) => Cond::Cmp(col, op, v),
+            (Some(_), CmpOp::Eq) => Cond::Or(vec![]),
+            (Some(_), CmpOp::Ne) => Cond::All,
+            (Some(b), CmpOp::Lt | CmpOp::Le) => Cond::Cmp(col, CmpOp::Le, b),
+            (Some(b), CmpOp::Gt | CmpOp::Ge) => Cond::Cmp(col, CmpOp::Gt, b),
+        },
+        Cond::In(col, vs) => Cond::In(col, vs.into_iter().filter(|v| before(v).is_none()).collect()),
+        Cond::Text(_, _, t) if t.contains('\0') => Cond::Or(vec![]),
+        Cond::And(cs) => Cond::And(cs.into_iter().map(without_nul).collect()),
+        Cond::Or(cs) => Cond::Or(cs.into_iter().map(without_nul).collect()),
+        Cond::Not(c) => Cond::Not(Box::new(without_nul(*c))),
+        c => c,
+    }
 }
 
 /// Rows strictly after `pos` in the order: (a, b, key) after (va, vb, vk), each field in its direction.

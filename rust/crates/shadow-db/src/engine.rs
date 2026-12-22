@@ -57,7 +57,7 @@ use shadow_runtime::atomic::{CONFLICT, TABLE_MADE, Transaction};
 use shadow_runtime::co::co_await;
 use shadow_runtime::eval::{Defs, EffectHandler, Error, Runtime, RuntimeOptions, rt_error, rt_error_with};
 use shadow_runtime::tablecheck::{Moved, sql_state_key};
-use shadow_runtime::tables::{Edge, IDENTITY, def_edges, find_path, row_tag, table_edges};
+use shadow_runtime::tables::{Edge, IDENTITY, check_texts, def_edges, find_path, has_nul, row_tag, table_edges};
 use shadow_runtime::value::{Value, plain_json, stringify, to_json};
 use shadow_store::ObjectStore;
 use std::cmp::Reverse;
@@ -1226,6 +1226,9 @@ impl SqlTables {
 
     /// `Table.get`: the row under a key.
     pub(crate) fn get<'a>(&'a self, found: &'a Found, key: &Value) -> Result<Read<'a>, Error> {
+        if has_nul(key) {
+            return Ok(Read::new(vec![], |_| Ok(Value::none())));
+        }
         let key = encode_key(&found.0.layout, key)?;
         let ask = Self::ask_rows(found, Self::by_key(&found.0, &key), vec![], Some(std::slice::from_ref(&key)));
         Ok(Read::new(ask, |a| Ok(self.rows_of(found, a)?.pop().map_or_else(Value::none, |(_, row)| Value::some(row)))))
@@ -1238,7 +1241,7 @@ impl SqlTables {
         let name = |k: &Value| shadow_runtime::tables::key_name(k).unwrap_or_default();
         let mut ask = vec![];
         for chunk in keys.chunks(GET_MANY_CHUNK) {
-            let values = chunk.iter().map(|k| encode_key(l, k)).collect::<Result<Vec<_>, _>>()?;
+            let values = chunk.iter().filter(|k| !has_nul(k)).map(|k| encode_key(l, k)).collect::<Result<Vec<_>, _>>()?;
             let cond = Expr::In { col: l.key.name.clone(), kind: l.key.kind, values: values.clone() };
             ask.extend(Self::ask_rows(found, cond, vec![], Some(&values)));
         }
@@ -1332,6 +1335,7 @@ impl SqlTables {
     /// Write a row, or with `update` off only create it. Says whether it did.
     fn upsert(&self, c: &mut Conn, found: &Found, key: &Value, v: &Value, update: bool) -> Result<bool, Error> {
         let (held, steps) = found;
+        check_texts(&held.name, key, v)?;
         let key = &encode_key(&held.layout, key)?;
         if steps.is_empty() {
             return self.write(c, held, key, v, update);
@@ -1405,6 +1409,9 @@ impl SqlTables {
     }
 
     pub(crate) fn delete(&self, c: &mut Conn, (held, _): &Found, key: &Value) -> Result<(), Error> {
+        if has_nul(key) {
+            return Ok(());
+        }
         let key = encode_key(&held.layout, key)?;
         c.later(Stmt::Delete { table: held.name.clone(), cond: Self::by_key(held, &key) })?;
         if !held.left.is_empty() {

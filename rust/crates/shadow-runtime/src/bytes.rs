@@ -44,12 +44,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
     Some((|| -> R<Value> {
         match name {
             "Bytes.fromText" => bytes_value(arg(0).as_str().unwrap_or_default().as_bytes().to_vec()),
-            "Bytes.toText" => {
-                let b = bytes_of(&a[0])?;
-                // TextDecoder drops a leading byte order mark.
-                let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(b);
-                Ok(Value::opt(std::str::from_utf8(b).ok().map(Value::text)))
-            }
+            "Bytes.toText" => Ok(Value::opt(std::str::from_utf8(bytes_of(&a[0])?).ok().map(Value::text))),
             "Bytes.size" => Ok(Value::Int(bytes_of(&a[0])?.len() as i64)),
             "Bytes.get" => {
                 let b = bytes_of(&a[0])?;

@@ -854,9 +854,10 @@ fn ord(o: Ordering) -> i32 {
     }
 }
 
+/// The text two Json values share when they are equal: their canonical text.
 fn json_text(v: &Value) -> String {
     match v {
-        Value::Json(j) => stringify(j),
+        Value::Json(j) => shadow_core::canonical(j),
         _ => String::new(),
     }
 }
