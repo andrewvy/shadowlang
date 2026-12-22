@@ -2,7 +2,7 @@
 //! each of its sections. A page is known by its title's id (`set-up`), as GitHub's links to a
 //! heading are, so a link to a section finds it whichever page it is on.
 
-use super::{Topic, search, stem, topics, words};
+use super::{Topic, asked, search, stem, topics, words};
 use serde_json::{Map, Value, json};
 use shadow_docs::render::{flat, heading_id};
 use shadow_docs::{Resolved, parse};
@@ -218,16 +218,15 @@ impl Pages {
     /// The topics about `query`, best first, each with the page it is on. The last word may be
     /// one that is still being typed.
     pub fn hits(&self, query: &str) -> Value {
-        let found = search(&finished(query));
+        let query = finished(query);
+        let (found, asked) = (search(&query), asked(&query));
         let hits = found.iter().take(HITS).filter_map(|t| {
             // A paragraph that opens in bold has no id: its heading has.
             let heading = if t.heading { title_of(t).to_string() } else { t.under.last()?.clone() };
             let (i, section) = self.place(&heading_id(&heading)).map(|(i, s)| (i, s.map(str::to_string)))?;
-            let body = t.text.split_once('\n').filter(|_| t.heading).map_or(t.text.as_str(), |x| x.1);
-            let about = shadow_docs::summary(&parse(&to_parse(body)), &|_| Resolved::default());
             let page = &self.pages[i];
-            let under = (page.title != title_of(t)).then_some(&page.title).unwrap_or(&self.chapters[page.chapter]);
-            Some(json!({ "title": title_of(t), "page": page.id, "section": section, "in": under, "summary": about }))
+            let under = if page.title == title_of(t) { &self.chapters[page.chapter] } else { &page.title };
+            Some(json!({ "title": title_of(t), "page": page.id, "section": section, "in": under, "summary": says(t, &asked) }))
         });
         hits.collect()
     }
@@ -264,6 +263,29 @@ fn to_parse(text: &str) -> String {
         code ^= fence;
     }
     out
+}
+
+/// Where a topic first says most of the words asked for: that sentence, and the rest of its paragraph.
+fn says(t: &Topic, asked: &[String]) -> String {
+    let own = if t.heading { t.text.split_once('\n') } else { t.text.split_once(".**").or_else(|| t.text.split_once("**\n")) };
+    let mut code = false;
+    let lines = own.map_or("", |x| x.1).lines().filter(|l| {
+        let fence = l.trim_start().starts_with("```");
+        code ^= fence;
+        !code && !fence && !l.starts_with(['|', '#'])
+    });
+    let (mut best, mut most) = ("", 0);
+    for line in lines.map(|l| l.trim_start().trim_start_matches("- ")) {
+        for from in std::iter::once(0).chain(line.match_indices(". ").map(|(i, _)| i + 2)) {
+            let sentence = line[from..].split_inclusive(". ").next().unwrap_or_default();
+            let said: Vec<String> = words(sentence).collect();
+            let n = asked.iter().filter(|a| said.iter().any(|w| stem(w) == **a)).count();
+            if n > most || best.is_empty() {
+                (best, most) = (&line[from..], n);
+            }
+        }
+    }
+    shadow_docs::summary(&parse(&to_parse(best)), &|_| Resolved::default())
 }
 
 /// A question with its last word made whole: the commonest word of the guide that starts so,
@@ -360,6 +382,19 @@ mod tests {
         assert_eq!(on("migrat"), on("migrations"));
         let hit = &pages().hits("retry a job")[0];
         assert!(hit["title"].is_string() && hit["in"].is_string() && !hit["summary"].as_str().unwrap().is_empty(), "{hit}");
+        // What a hit says is where the words are, not how its topic begins or is called.
+        for hit in pages().hits("approve").as_array().unwrap() {
+            let (title, says) = (hit["title"].as_str().unwrap(), hit["summary"].as_str().unwrap());
+            assert!(!says.starts_with(title) && !says.contains("**"), "{hit}");
+        }
+        let hits = pages().hits("setup link");
+        assert!(
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["summary"].as_str().unwrap().starts_with("Open the setup link") || h["summary"].as_str().unwrap().contains(" setup link")),
+            "{hits}"
+        );
         assert!(pages().hits("zebra crossing").as_array().unwrap().is_empty());
     }
 }
