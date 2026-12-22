@@ -241,6 +241,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Table\.atomic|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward|readStream|sendStream) :|(Origin\.parse|Files\.receive) :|(Auth|Stream|EventDecoder)\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll|file|fileBytes|readStream|readForm) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode|stream) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
     let doc_lints = Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import|endless_recursion) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
+    let data = Regex::new(r"\n(    |  [!~] [^\n]* now )(reads|writes|sends|answers with|calls) [^\n]*").unwrap();
     let email = Regex::new(r"\bEmail\b").unwrap();
     // Email and Payments came out of the runtime after it (libraries on Http.send): type
     // searches listed their builtins, and lists of effects named them.
@@ -279,6 +280,8 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
         // Docs came after it: the stale_docs and missing_docs lints in `shadow lint list`, and so did
         // imports and their unused_import lint, and the endless_recursion lint.
         let s = doc_lints.replace_all(&s, "").to_string();
+        // What a route does with data came after it, in the evidence and on the approval screen.
+        let s = data.replace_all(&s, "").to_string();
         // Library READMEs came after it: `shadow lib name`, `--notes`, summaries, and the hint
         // a release without a README gets.
         let s = s
@@ -286,6 +289,10 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
             .replace("\n                 [--notes <changes.md>]     sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major); the\n                                            README's first paragraph is its summary, --notes its release notes\n", "\n                                            sign this branch as a release; the version number must\n                                            match the API change (removed or retyped = major)\n")
             .replace("names and summaries in the registry", "names in the registry")
             .replace("  no README: a README.md says what the library is for and how to start, on the registry and in `shadow doc` (`shadow edit README.md`)\n", "");
+        // `shadow init` writes an AGENTS.md since then.
+        let s = s
+            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\n", "")
+            .replace("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)\\n", "");
         // An approved configure is finished with `shadow env finish <env> <request>` now (a
         // secret sealed again would be another ciphertext, so running the command again can't).
         let s = finish.replace_all(&s, "Finish with: the same shadow env set command").to_string();

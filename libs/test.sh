@@ -53,6 +53,7 @@ LIBS=(
   "anthropic:ai"
   "stripe:"
   "accounts:email,passkeys,ui"
+  "token:db"
 )
 # The effects an app allows a library, the same everywhere.
 allowed() {
@@ -60,6 +61,7 @@ allowed() {
     resend) echo 'Net<https://api.resend.com>' ;;
     anthropic) echo 'Net<https://api.anthropic.com>' ;;
     stripe) echo 'Net<https://api.stripe.com>,Secrets,Clock' ;;
+    token) echo 'Clock,Random' ;;
     accounts) echo 'Clock,Log,Random,RateLimit,Test' ;;
   esac
 }
@@ -114,7 +116,7 @@ app() {
   echo "$res" | grep -v '^✓' && fail=1
   return 0
 }
-app example $HERE/example ui highlight markdown format parts db resend anthropic stripe accounts
+app example $HERE/example ui highlight markdown format parts db token resend anthropic stripe accounts
 app booking $HERE/../examples/booking ui form access format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail

@@ -40,6 +40,17 @@ impl ObjectStore for RoutedStore {
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> R<Option<String>> {
         self.store_for(key).put_if_match(key, body, etag).await
     }
+    async fn put_many(&self, items: &[(String, String)]) -> R<Vec<bool>> {
+        // Code comes in numbers, and all of it lives in the shared store.
+        if items.iter().all(|(key, _)| Arc::ptr_eq(self.store_for(key), &self.shared)) {
+            return self.shared.put_many(items).await;
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for (key, body) in items {
+            out.push(self.put_if_absent(key, body).await?);
+        }
+        Ok(out)
+    }
     async fn get_bytes(&self, key: &str) -> R<Option<Vec<u8>>> {
         self.store_for(key).get_bytes(key).await
     }

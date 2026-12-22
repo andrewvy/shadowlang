@@ -85,8 +85,9 @@ jobs:
             # CI log (the same check every fetch makes). Anything else there gets replaced.
             scripts/fetch-shadow.sh --check --target x86_64-unknown-linux-gnu || add ubuntu-latest x86_64-unknown-linux-gnu
             scripts/fetch-shadow.sh --check --target x86_64-pc-windows-msvc || add windows-latest x86_64-pc-windows-msvc
-            # Apple Silicon. macOS minutes count 10x on a private repo, so only main builds it.
-            scripts/fetch-shadow.sh --check --target aarch64-apple-darwin || add macos-latest aarch64-apple-darwin
+            # Apple Silicon, cross-compiled on an Intel Mac runner: GitHub is often out of macOS arm64
+            # runners for hours, and drops builds queued for one. The Intel runners are a separate pool.
+            scripts/fetch-shadow.sh --check --target aarch64-apple-darwin || add macos-15-intel aarch64-apple-darwin
           fi
           echo "builds: $targets"
           { echo "key=$key"; echo "tag=$tag"; echo "matrix=$targets"; } >> "$GITHUB_OUTPUT"
@@ -229,10 +230,10 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
-    # GitHub is often short of macOS arm64 runners, and a Mac build can wait in the queue until
-    # GitHub cancels it ("not acquired by Runner ... even after multiple attempts"). So at most one
-    # Mac build runs and one waits: a newer main commit's build replaces the waiting one, since only
-    # the newest commit's binary matters. Linux and Windows build for every push as before.
+    # macOS runners can be scarce, and a Mac build can wait in the queue until GitHub cancels it
+    # ("not acquired by Runner ... even after multiple attempts"). So at most one Mac build runs and
+    # one waits: a newer main commit's build replaces the waiting one, since only the newest
+    # commit's binary matters. Linux and Windows build for every push.
     concurrency:
       group: ${{ matrix.target == 'aarch64-apple-darwin' && 'release-mac' || format('release-{0}-{1}', matrix.target, github.run_id) }}
       cancel-in-progress: false
@@ -246,6 +247,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch
         with:
           toolchain: stable
+          targets: ${{ matrix.target }}
       - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -254,13 +256,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build shadow
         working-directory: rust
-        run: cargo build --release --locked -p shadow-cli
+        # --target for every build, so the Mac one (cross-compiled for arm64) is built the same way.
+        run: cargo build --release --locked -p shadow-cli --target ${{ matrix.target }}
       - name: Package
         id: pkg
         run: |
           exe=shadow; [ "${{ runner.os }}" = Windows ] && exe=shadow.exe
-          bin=rust/target/release/$exe
-          "$bin" version
+          bin=rust/target/${{ matrix.target }}/release/$exe
+          # A cross-compiled binary can't run here; the fetch check runs it on its own platform.
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ] && [ "$(uname -m)" != arm64 ]; then file "$bin"; else "$bin" version; fi
           mkdir -p dist
           name=shadow-${{ matrix.target }}
           gzip -9 -c "$bin" > "dist/$name.gz"
@@ -305,7 +309,7 @@ jobs:
     name: Fetch check (${{ matrix.os }})
     needs: [plan, build]
     if: >-
-      always() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && needs.build.result != 'failure' && needs.build.result != 'cancelled'
+      !cancelled() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && needs.build.result != 'failure'
       && (github.event_name != 'schedule' || needs.plan.outputs.matrix != '[]')
     strategy:
       fail-fast: false

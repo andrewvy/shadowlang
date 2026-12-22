@@ -1,0 +1,228 @@
+# Writing Shadowlang in this project
+
+This project's code is Shadowlang: a typed, functional language for web apps with routes, typed tables, markup, live pages and background jobs built in. The code lives in a store (`.shadow`), not in files: you write definitions in `.shd` files and save them with `shadow edit`. This page is enough for most changes.
+
+Look the rest up by name instead of guessing: `shadow doc Table` (any function, type or module), `shadow guide migrations` (a topic of the guide), `shadow explain S0302` (an error code), `shadow find "Text -> Int"` (by type).
+
+## Work loop
+
+```sh
+shadow ls                        # what is there; shadow view name.. prints code, shadow callers name who uses it
+shadow env set dev --router app.router --grant "Db,Clock,Random,Events,Jobs,Net<https://hooks.example.com>"   # once
+shadow edit app.shd --promote    # check and save the file's definitions, run the tests, serve them on dev
+shadow serve dev --port 8080     # serves dev, and picks up each promote by itself
+```
+
+An edit replaces the definitions it names and leaves the others alone, so a file needs only what changes. An error means nothing was saved, and comes with the fix. `! todo` lines name code that still uses the old version: change it in the next edit. `shadow delete name` removes a definition. Lint warnings don't block. Without `--promote` (or `shadow promote`), dev keeps serving the old code.
+
+## A whole app
+
+```shadow
+type User = { name: Text, password: Text }
+type Status = Open | Done
+type Task = { id: Int, list: Text, title: Text, note: Option<Text>, status: Status, by: Text, at: Int }
+
+table users: Table<Text, User>
+table sessions: Table<Text, Text>
+table tasks: Table<Int, Task>            // keys are Int or Text
+table counters: Table<Text, Int>
+
+type SignIn = { name: Text, password: Text }
+type NewTask = { title: Text, note: Option<Text> }                        // an Option field may be missing or null
+type EditTask = { title: Patch<Text>, note: Patch<Option<Text>> }         // Patch: Keep when missing, else Set(value)
+type InList = { list: Text }
+type TaskAt = { id: Int }
+type Page = { limit: Option<Int>, q: Option<Text> }
+
+fn auth.signUp(body: Body<SignIn>): Result<Response, HttpError> / {Db, Random} {
+  let name = Text.trim(body.value.name);
+  Result.ensure(name != "", HttpError.badRequest("name: must not be blank"))?;
+  let user = User { name, password: Password.hash(body.value.password, Random.bytes(16)) };
+  Result.ensure(Table.insert(users, name, user), HttpError.conflict("name: is taken"))?;
+  Ok(auth.start(name))
+}
+
+fn auth.signIn(body: Body<SignIn>): Result<Response, HttpError> / {Db, Random} {
+  let wrong = HttpError.unauthorized("wrong name or password");
+  let user = Option.okOr(Table.get(users, body.value.name), wrong)?;
+  Result.ensure(Password.verify(body.value.password, user.password), wrong)?;
+  Ok(auth.start(user.name))
+}
+
+fn auth.start(name: Text): Response / {Db, Random} {
+  let token = Bytes.hex(Random.bytes(32));
+  Table.put(sessions, auth.key(token), name);
+  Response.withCookieFor(Response.json(200, name), "sid", token, 604800)
+}
+
+fn auth.key(token: Text): Text { Crypto.Digest.hex(Crypto.sha256(Bytes.fromText(token))) }
+
+// A guard: what it gives is the first argument of every handler under it. `Request.bearer(req)` reads a bearer token.
+fn auth.user(req: Request): Result<User, HttpError> / {Db} {
+  let out = HttpError.unauthorized("sign in first");
+  let token = Option.okOr(Request.cookie(req, "sid"), out)?;
+  let name = Option.okOr(Table.get(sessions, auth.key(token)), out)?;
+  Option.okOr(Table.get(users, name), out)
+}
+
+fn tasks.nextId(): Int / {Db} {
+  Option.withDefault(Table.update(counters, "task", fn(n: Option<Int>) => Some(Option.withDefault(n, 0) + 1)), 1)
+}
+
+fn tasks.create(u: User, at: Path<InList>, body: Body<NewTask>): Result<Response, HttpError> / {Db, Clock, Events, Jobs, Net<Hook>} {
+  let title = Text.trim(body.value.title);
+  Result.ensure(title != "" && Text.length(title) <= 200, HttpError.badRequest("title: must be 1 to 200 characters"))?;
+  let task = Task { id: tasks.nextId(), list: at.value.list, title, note: body.value.note, status: Open, by: u.name, at: Clock.now() };
+  Table.put(tasks, task.id, task);
+  Events.publish("list.${task.list}", "changed");
+  Jobs.enqueueAt(task.at + 86400000, tasks.remind, task.id);
+  Ok(Response.json(201, task))
+}
+
+fn tasks.list(_u: User, at: Path<InList>, page: Query<Page>): List<Task> / {Db} {
+  let q = Option.withDefault(page.value.q, "");
+  Table.rows(tasks)
+    |> List.filter(fn(t) => t.list == at.value.list && Text.containsIgnoreCase(t.title, q))
+    |> List.sortBy(fn(t: Task) => 0 - t.at)
+    |> List.take(Int.clamp(Option.withDefault(page.value.limit, 50), 1, 100))
+}
+
+fn tasks.get(_u: User, at: Path<TaskAt>): Option<Task> / {Db} { Table.get(tasks, at.value.id) }       // None answers 404
+
+// Reads and writes that belong together go in one transaction. None: it kept colliding with others.
+fn tasks.edit(u: User, at: Path<TaskAt>, body: Body<EditTask>): Result<Task, HttpError> / {Db} {
+  let done = Table.atomic(fn() => {
+    let old = Option.okOr(Table.get(tasks, at.value.id), HttpError.notFound("no such task"))?;
+    Result.ensure(old.by == u.name, HttpError.forbidden("not your task"))?;
+    let new = Task { title: Patch.or(body.value.title, old.title), note: Patch.or(body.value.note, old.note), ..old };
+    Table.put(tasks, new.id, new);
+    Ok(new)
+  });
+  Option.withDefault(done, Err(HttpError.new(503, "busy, try again")))
+}
+
+// An uploaded file: a multipart form with the field `file`.
+fn tasks.import(u: User, at: Path<InList>, req: Request): Result<Response, HttpError> / {Db, Clock} {
+  let file = Option.okOr(Request.file(req, "file"), HttpError.badRequest("file: is missing"))?;
+  let text = Option.okOr(Bytes.toText(Request.fileBytes(req, file)), HttpError.badRequest("file: must be UTF-8 text"))?;
+  let titles = List.filter(Text.lines(text), fn(l) => !Text.isBlank(l));
+  List.map(titles, fn(title) => {
+    let id = tasks.nextId();
+    Table.put(tasks, id, Task { id, list: at.value.list, title, note: None, status: Open, by: u.name, at: Clock.now() })
+  });
+  Ok(Response.json(200, List.length(titles)))
+}
+
+// A job: one argument, runs after the answer, survives a restart, and is tried again later when it answers `Err`.
+origin Hook = "https://hooks.example.com"
+fn tasks.remind(id: Int): Result<Unit, Text> / {Db, Net<Hook>} {
+  let Some(task) = Table.get(tasks, id) else { Ok(()) };
+  let req = Request.post("/remind") |> Request.withJson(task) |> Request.withTimeout(5000);
+  let res = Result.mapErr(Http.send(Hook, req), fn(_e) => "no answer")?;
+  Result.ensure(Response.isOk(res), "refused")
+}
+
+fn app.router(): Router {
+  let open = Router.routes([Route.post("/sign-up", auth.signUp), Route.post("/sign-in", auth.signIn)]);
+  let signedIn: Router<User> = Router.routes([
+    Route.get("/lists/:list/tasks", tasks.list),
+    Route.post("/lists/:list/tasks", tasks.create),
+    Route.post("/lists/:list/import", tasks.import),
+    Route.get("/tasks/:id", tasks.get),
+    Route.patch("/tasks/:id", tasks.edit),
+    Route.get("/lists/:list", board.page),
+  ]);
+  Router.all([open, Router.routes([Route.with(auth.user, signedIn)])])
+}
+
+test signInIsNeeded { Response.status(Router.handle(app.router(), Request.new("GET", "/lists/a/tasks", ""))) == 401 }
+
+// A live page: it reacts, and follows what others do, with no JavaScript.
+type Board = { user: User, list: Text, tasks: List<Task>, draft: Text }
+type Add = { title: Text }                                                // a form's fields by name
+type Msg = Typed(Text) | Added(Add) | Finished(Int) | Changed(Text)
+
+fn board.load(user: User, list: Text): Board / {Db} {
+  Board { user, list, tasks: List.filter(Table.rows(tasks), fn(t) => t.list == list), draft: "" }
+}
+fn board.update(m: Board, msg: Msg): Board / {Db, Clock, Events} {
+  match msg {
+    Typed(draft) => Board { draft, ..m },
+    Added(f) => {
+      let id = tasks.nextId();
+      Table.put(tasks, id, Task { id, list: m.list, title: f.title, note: None, status: Open, by: m.user.name, at: Clock.now() });
+      Events.publish("list.${m.list}", "changed");
+      board.load(m.user, m.list)
+    },
+    Finished(id) => {
+      Table.update(tasks, id, fn(t: Option<Task>) => Option.map(t, fn(t: Task) => Task { status: Done, ..t }));
+      Events.publish("list.${m.list}", "changed");
+      board.load(m.user, m.list)
+    },
+    Changed(_) => Board { draft: m.draft, ..board.load(m.user, m.list) },
+  }
+}
+fn board.view(m: Board): Html<Msg> {
+  <main>
+    <h1>{m.list}</h1>
+    <form on:submit={Added}><input name="title" value={m.draft} on:input={Typed} required /><button>Add</button></form>
+    <ul>{List.map(m.tasks, fn(t: Task) => <li key={t.id}><input type="checkbox" checked={t.status == Done} on:click={Finished(t.id)} />{t.title}</li>)}</ul>
+  </main>
+}
+fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
+  Live.appWith("Tasks", fn() => board.load(u, at.value.list), board.update, board.view, fn(m: Board) => [Sub.topic("list.${m.list}", Changed)])
+}
+```
+
+- **Handlers** return a `Response`, a `Result<_, HttpError>`, an `Option` (`None` is a 404), `Html`, or any other value (200 with JSON: a record is an object with exactly its fields, `None` is `null`, `Open` is `"Open"`). `Body<T>`, `Query<T>`, `Path<T>` and `FormBody<T>` answer 400 and name the field when a request doesn't fit `T`; the record is in `.value`. Take `req: Request` for anything else.
+- **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing.
+- **Tables** have no indexes. Filter `Table.rows(t)`, or make the key do the work (`"${list}/${id}"`).
+- **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
+
+## Changing a stored type
+
+Edit the type in place. A new `Option` field needs nothing else: stored rows have `None`. For any other change, keep the old shape under a new name and say how to get from one to the other, and back for a rollback:
+
+```shadow
+type NoteV1 = { id: Int, text: Text }                      // exactly the old fields
+type Note = { id: Int, text: Text, tags: List<Text> }
+fn note.up(n: NoteV1): Note { Note { id: n.id, text: n.text, tags: [] } }
+fn note.down(n: Note): NoteV1 { NoteV1 { id: n.id, text: n.text } }
+table notes: Table<Int, Note> { from NoteV1 up note.up down note.down }
+```
+
+## Grammar
+
+```
+file     = { "use" path ["as" name] | "use" path ".{" path, .. "}" } { definition }
+definition = "fn" path [ "<" a [":" Trait ["+" Trait]] , .. ">" ] "(" name ":" type, .. ")" ":" type [ "/" "{" Effect, .. "}" ] "{" block "}"
+         | "type" Path [ "<" a, .. ">" ] "=" ( "{" field ":" type, .. "}" | Case [ "(" type, .. ")" ] "|" .. )
+         | "table" path ":" "Table<" key "," row ">" [ "{" "from" Old "up" f "down" g "}" ]
+         | "test" name "{" block "}"      | "origin" Name "=" "https://.."      | "impl" Trait "<" type ">" "{" fn.. "}"
+type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Result<t, err> | Map<k, v> | Path [<t, ..>]
+         | "fn(" t, .. ")" "->" t [ "/" "{" Effect, .. "}" ]
+block    = { "let" name [":" type] "=" expr ";" | "let" pattern "=" expr "else" "{" block "}" ";" | expr ";" } expr
+expr     = 12 | "text ${expr}" | true | () | [a, b] | name | path(args) | expr.field | expr? | expr |> f(rest) | !e
+         | a + b  a - b  a * b  a / b  a % b  a ++ b  a == b  a != b  a < b  a <= b  a && b  a || b
+         | "if" e "{" block "}" "else" ( "{" block "}" | "if" .. )      | "match" e "{" pattern "=>" expr, .. "}"
+         | "fn(" name [":" type], .. ")" "=>" expr      | "{" block "}"
+         | Type "{" field ":" expr, name, .. , "..old" "}"       (the type's name is required; `name` alone is `name: name`)
+pattern  = Case | Case(pattern, ..) | name | _ | 12 | "text"     (every case must be there; no list patterns or guards)
+comment  = "//" ..      and "///" above a definition for its docs
+```
+
+There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `from` and `test` are keywords. Only top-level functions can call themselves.
+
+## Functions
+
+`shadow doc List.fold` shows a type and an example. The value comes first: `List.map(xs, f)`, `List.fold(xs, start, fn(acc, x) => ..)`.
+
+- **List** map filter fold get length isEmpty append concat reverse contains range(from, to) sort sortBy(xs, key) first last take drop find findIndex any all count flatMap flatten filterMap partition zip indexed chunk groupBy dedup sum
+- **Option** map withDefault isSome isNone andThen okOr orElse filter toList. **Result** map mapErr andThen withDefault isOk toOption collect ensure
+- **Text** length trim lower upper split join(list, sep) contains startsWith endsWith replace substring(t, from, to) chars words lines isBlank isDigits isLetters isOnly containsIgnoreCase padStart padEnd repeat truncate slug toInt. **Int** toText min max clamp abs pow
+- **Map** empty insert get remove has size keys values toList(pairs: `.first`, `.second`) fromList update merge. **Set** empty insert remove has toList fromList union intersect difference
+- **Json** parse encode from get text int bool list object isNull. **Bytes** fromText toText hex fromHex base64 fromBase64 base64url size
+- **Table** get put insert(only if new: Bool) delete update(t, key, fn(Option<row>) => Option<row>) rows keys count atomic
+- **Request** header cookie bearer query json body files file fileBytes form method path. **Response** json(status, value) text html(status, page) noContent redirect withHeader withCookieFor expireCookie events status body
+- **HttpError** new(status, message) badRequest unauthorized forbidden notFound conflict
+- **Clock.now()** (milliseconds) **Random.bytes(n)** **Date** of parse iso addDays addMonths weekday **Time** iso parseIso **Crypto** sha256 hmacSha256 equal **Password** hash verify **Validate** required maxLength email range all **Url** encode decode parse

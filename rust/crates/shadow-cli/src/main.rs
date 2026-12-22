@@ -34,7 +34,7 @@ use shadow_lang::lint::{GROUPS, Level, LintConfig, check_lint_name};
 use shadow_runtime::tablecheck::{Moved, read_sql_state};
 use std::collections::HashMap;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -46,7 +46,8 @@ use workspace::{
 const HELP: &str = "shadow: a live, content-addressed codebase where deploys are pointer moves
 
 Codebase
-  shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME)
+  shadow init [--no-dev] [--no-std]         create a workspace in ./.shadow (or $SHADOW_HOME), and an
+              [--no-agents]                 AGENTS.md that tells coding agents how to work in it
   shadow edit <file|-> [--intent ..] [--base <ns>]   add or replace the definitions in a file
                                             (a Markdown file, docs/intro.md, is the guide `intro`;
                                             README.md is the front page)
@@ -269,6 +270,7 @@ const SWITCHES: &[&str] = &[
     "no-router",
     "replace",
     "no-check",
+    "no-agents",
     "dry-run",
     "own-buckets-allow-http",
     "own-buckets-allow-private",
@@ -628,6 +630,9 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         if init.pinned_std {
             lines.push("pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`".into());
         }
+        if !a.on("no-agents") && add_agents_file(&ws.root)? {
+            lines.push("wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)".into());
+        }
         if let Some(d) = &dev {
             lines.extend([
                 format!("created environment {DEV_ENV}: serves main, grants {{{}}}, no approvals needed", d.config.grants.join(", ")),
@@ -779,6 +784,29 @@ fn merge_lint_config(base: Option<&Value>, flags: &[(Level, String)]) -> R<LintC
         }
     }
     Ok(LintConfig { levels: Some(levels), allow: Some(base.allow.unwrap_or_default()) })
+}
+
+/// What a coding agent needs to know to write Shadowlang.
+const AGENTS: &str = include_str!("../data/AGENTS.md");
+
+/// Put AGENTS.md beside a new store, in the project's folder, and a CLAUDE.md that includes it.
+/// Files that are there already stay as they are. Whether it wrote AGENTS.md.
+fn add_agents_file(store: &Path) -> R<bool> {
+    // A store kept somewhere else (SHADOW_HOME) says nothing about where the project is.
+    let Some(project) = store.parent().filter(|_| store.ends_with(".shadow")) else { return Ok(false) };
+    let write = |name: &str, text: &str| {
+        let path = project.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(err("io", format!("{}: {e}", path.display()))),
+        }
+    };
+    let wrote = write("AGENTS.md", AGENTS)?;
+    if wrote {
+        write("CLAUDE.md", "@AGENTS.md\n")?;
+    }
+    Ok(wrote)
 }
 
 async fn ns_of(ws: &mut Workspace, r: &str) -> R<NsMap> {

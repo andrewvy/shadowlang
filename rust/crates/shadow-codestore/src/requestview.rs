@@ -179,20 +179,14 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
         [] => {
             let state = query.get("state").map(String::as_str).filter(|s| *s != "all");
             let list = requests::list(envs.cb.store.as_ref(), state).await?;
-            let with = query.get("approvals").is_some_and(|v| v == "1");
-            let mut out = vec![];
-            for r in list {
-                let mut v = listed(&r);
-                if with && r.state == "open" && trust.is_some_and(|t| t.branch_rule(&r.target).is_some()) {
-                    let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
-                    if let Ok(p) = envs.cb.preview(&r.target, &heads).await {
-                        let given = requests::approvals(envs.cb.store.as_ref(), r.n).await?;
-                        if let Some(a) = requests::approval_state(trust, &r, &p.changes, &given, shadow_deploy::util::now_ms()) {
-                            v["approval"] = json!(a);
-                        }
+            let mut out: Vec<Value> = list.iter().map(listed).collect();
+            if query.get("approvals").is_some_and(|v| v == "1") {
+                let states = requests::approval_states(&mut envs.cb, trust, &list).await?;
+                for (v, a) in out.iter_mut().zip(states) {
+                    if let Some(a) = a {
+                        v["approval"] = json!(a);
                     }
                 }
-                out.push(v);
             }
             Ok(json!({ "requests": out }))
         }

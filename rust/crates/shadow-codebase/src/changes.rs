@@ -70,6 +70,7 @@ use shadow_core::{hash_of, short_hash};
 use shadow_lang::core::direct_deps;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 /// How many objects to read from the store at once while walking a set.
 const PARALLEL_READS: usize = 16;
@@ -79,6 +80,9 @@ const LEGACY_LOOKBACK: usize = 8;
 
 /// Previews of merges kept in memory.
 const MAX_PREVIEWS: usize = 8;
+
+/// Versions of branches to keep in memory which changes they have.
+const MAX_HAD: usize = 4;
 
 /// One authored name move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,9 +916,14 @@ impl Codebase {
 
     /// Every change these reach (themselves and their dependencies, all the way down).
     pub async fn explore(&self, roots: &[String]) -> CbResult<Graph> {
+        self.explore_past(roots, &HashSet::new()).await
+    }
+
+    /// Every change these reach but those in `have`, which holds all that its own depend on.
+    async fn explore_past(&self, roots: &[String], have: &HashSet<String>) -> CbResult<Graph> {
         let mut g = Graph::default();
         let mut raws: HashMap<String, Value> = HashMap::new();
-        let mut wave: Vec<String> = sorted(roots.to_vec());
+        let mut wave: Vec<String> = sorted(roots.iter().filter(|r| !have.contains(*r)).cloned().collect());
         while !wave.is_empty() {
             self.read_raws(&mut raws, wave.clone()).await?;
             let parents: Vec<String> =
@@ -923,7 +932,7 @@ impl Codebase {
             let mut next = Vec::new();
             for id in &wave {
                 let c = Self::change_from_raw(id, &raws[id], &raws)?;
-                next.extend(c.deps.iter().filter(|d| !g.nodes.contains_key(*d)).cloned());
+                next.extend(c.deps.iter().filter(|d| !have.contains(*d) && !g.nodes.contains_key(*d)).cloned());
                 g.nodes.insert(id.clone(), c);
             }
             wave = sorted(next).into_iter().filter(|d| !g.nodes.contains_key(d)).collect();
@@ -1314,6 +1323,32 @@ impl Codebase {
         let have = g.closure(&old_heads);
         let new: HashSet<String> = g.closure(&new_set.heads).into_iter().filter(|c| !have.contains(c)).collect();
         Ok(g.order(&new).iter().map(|id| g.nodes[id].clone()).collect())
+    }
+
+    /// Every change a branch has. The last few answers are kept.
+    async fn changes_on(&mut self, branch: &BranchPtr) -> CbResult<Arc<HashSet<String>>> {
+        let Some(head) = &branch.head else { return Ok(Arc::default()) };
+        if let Some((_, had)) = self.had.iter().find(|(h, _)| h == head) {
+            return Ok(had.clone());
+        }
+        let heads = frontier_of_patch(head, &self.raw_patch(head).await?)?;
+        let had: Arc<HashSet<String>> = Arc::new(self.explore(&heads).await?.nodes.into_keys().collect());
+        if self.had.len() == MAX_HAD {
+            self.had.remove(0);
+        }
+        self.had.push((head.clone(), had.clone()));
+        Ok(had)
+    }
+
+    /// The changes that adding what `heads` reach to branch `into` would bring, in the order they
+    /// would apply: those [`Codebase::preview`] lists, without trying the merge. Only what the
+    /// branch lacks is read, but for the first question about it.
+    pub async fn incoming(&mut self, into: &str, heads: &[String]) -> CbResult<Vec<Change>> {
+        let Some((dst, _)) = self.get_branch(into).await? else { return Err(err("missing", format!("no branch named '{into}'"))) };
+        let have = self.changes_on(&dst).await?;
+        let mut g = self.explore_past(heads, &have).await?;
+        let order = g.order(&g.nodes.keys().cloned().collect());
+        Ok(order.iter().filter_map(|id| g.nodes.remove(id)).collect())
     }
 
     /// What adding the changes `incoming` reaches to branch `into` would do, without writing
