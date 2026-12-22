@@ -11,6 +11,7 @@ and models (`Net` for one host each), stripe (`Net` for its host, `Secrets` and
 | [`shadowlang/css`](css/css.shd) | | Styles as values: typed declarations (`css.padding([css.px(6), css.px(12)])`, `css.display(Flex)`), classes with hashed names (`css.style("btn", ..)` is `btn-3fa2c1`), states and media (`css.hover`, `css.child`, `css.narrow`), variants (`css.variant(btn, "primary", ..)`), tokens (`css.define`, `css.token`), and a checked stylesheet: a bad property, value or selector is left out and `css.problems(..)` says why |
 | [`shadowlang/ui`](ui/ui.shd) | css | Shadow Hub's design system: `ui.page`, `ui.topBar`, head bands and tabs (`ui.band`, `ui.crumbs`, `ui.tabs`), notices, empty states, badges, buttons, fields, dialogs, menus, messages, facts, item lists, tables that sort (`ui.grid`), pages, avatars, people, versions with word names (`amber-fjord`), who did it (`ui.principal`), terminal figures; a `ui.Theme`, its tokens as `ui.t.*`, and every class as `ui.styles.*` |
 | [`shadowlang/form`](form/form.shd) | ui | Forms as values: `form.over(row) \|> form.field(.minutes, "Minutes", [form.between(5, 480)])` draws the form, reads what was sent into the record, and draws it again with what is wrong next to each field. Fields are typed paths, and what a form doesn't ask for can't be sent |
+| [`shadowlang/records`](records/records.shd) | db, form, ui | Pages over any table: `records.over(items, "/items", "Stock", page) \|> records.column(.name, "Name") \|> records.edits(itemForm)` lists the rows, sorts, searches and pages through them, and adds, changes and removes them. `records.only` keeps each customer to their own rows, and someone who saves over another's change is told first |
 | [`shadowlang/highlight`](highlight/highlight.shd) | css | Shadowlang source split into pieces (keywords, text, comments, type names, labels, numbers) and shown marked: `highlight.source(text)` |
 | [`shadowlang/markdown`](markdown/markdown.shd) | css | Markdown to safe `Html` for text from strangers: `markdown.render(text)`. No raw HTML, links through Html's URL check, images shown as links |
 | [`shadowlang/assets`](assets/assets.shd) | | Images and stylesheets as recipes the runtime makes once and serves for good: `assets.cover(photo, 400, 300)`, `assets.contain(..)`, responsive `assets.picture(..)` and `assets.srcset(..)`, `assets.stylesheet([site, more])`, `assets.preloadFont(..)`, and `assets.warm` to make an upload's sizes when it is saved. The one library that performs an effect (`Derive`), so an app adds it with `shadow lib add shadowlang/assets --allow Derive` |
@@ -37,7 +38,8 @@ page from them; [`example/mail.shd`](example/mail.shd) sends mail,
 [`example/queries.shd`](example/queries.shd) queries its own tables,
 [`example/assistant.shd`](example/assistant.shd) asks a model,
 [`example/shop.shd`](example/shop.shd) takes a payment,
-[`example/members.shd`](example/members.shd) has people sign in, and
+[`example/members.shd`](example/members.shd) has people sign in,
+[`example/stock.shd`](example/stock.shd) lists and edits a table, and
 [`example/todos.shd`](example/todos.shd) is a list that changes without loading its page again.
 
 ## Using them

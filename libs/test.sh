@@ -18,6 +18,7 @@ LIBS=(
   "css:"
   "ui:css"
   "form:ui"
+  "records:db,form,ui"
   "highlight:css"
   "markdown:css"
   "assets:"
@@ -77,7 +78,7 @@ app() {
   echo "$res" | grep -v '^✓' && fail=1
   return 0
 }
-app example $HERE/example ui highlight markdown format parts db resend anthropic stripe accounts
+app example $HERE/example ui form highlight markdown format parts db records resend anthropic stripe accounts
 app booking $HERE/../examples/booking ui form format parts db tzdata resend stripe accounts
 echo "workspaces: $ROOT"
 exit $fail
