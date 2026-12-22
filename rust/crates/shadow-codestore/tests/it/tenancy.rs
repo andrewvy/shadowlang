@@ -13,15 +13,17 @@ use serde_json::{Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::coherent::LEASE_KEY;
 use shadow_codestore::limits::UsageRecord;
-use shadow_codestore::tenancy::{HubOptions, StoreCaller, import_project, open_control};
+use shadow_codestore::tenancy::{HubOptions, StoreCaller, StoreProject, import_project, open_control};
 use shadow_codestore::{ServeStoreOptions, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_deploy::records::EnvRecord;
+use shadow_deploy::util::now_ms;
 use shadow_deploy::{Keyring, verify_hub};
 use shadow_store::http::HttpStore;
 use shadow_store::{MemoryStore, ObjectStore};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,8 +43,8 @@ fn hub_opts(dir: &Path, bucket: Arc<MemoryStore>) -> HubOptions {
 struct World {
     bucket: Arc<MemoryStore>,
     hub: Door,
-    a: (shadow_codestore::tenancy::StoreProject, String),
-    b: (shadow_codestore::tenancy::StoreProject, String),
+    a: (StoreProject, String),
+    b: (StoreProject, String),
 }
 
 async fn hub_world(dir: Option<PathBuf>, bucket: Option<Arc<MemoryStore>>) -> World {
@@ -285,6 +287,186 @@ async fn limits_the_stream_limit_stored_bytes_for_the_hubs_code_and_usage() {
     assert!(records.iter().any(|r| r.org == "beta" && r.counts.stream_seconds >= 0));
 }
 
+/// Projects of a Hub that keeps few of them loaded.
+struct Few {
+    bucket: Arc<dyn ObjectStore>,
+    hub: Door,
+    projects: Vec<(String, String, StoreProject)>,
+}
+
+impl Few {
+    async fn open(o: HubOptions) -> Few {
+        let bucket = o.objects.clone().unwrap_or_else(|| Arc::new(MemoryStore::new()));
+        let hub = Door::open(HubOptions { objects: Some(bucket.clone()), log: quiet(), dir: tmp(), ..o }, Shared::default()).await.unwrap();
+        let mut projects = vec![];
+        for slug in ["acme/one", "acme/two", "acme/three"] {
+            let (p, token) = hub.project(slug, "free").await;
+            projects.push((format!("{}/p/{slug}", hub.url), token, p));
+        }
+        Few { bucket, hub, projects }
+    }
+
+    /// Ask for a project: its Hub key.
+    async fn ask(&self, i: usize) -> String {
+        let (url, token, _) = &self.projects[i];
+        let r = get(&format!("{url}/v1/info"), Some(token)).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.json()["hubKey"].as_str().unwrap().to_string()
+    }
+
+    async fn watch(&self, i: usize) -> reqwest::Response {
+        let (url, token, _) = &self.projects[i];
+        let mut r = common::client().get(format!("{url}/v1/watch?env=dev")).bearer_auth(token).send().await.unwrap();
+        assert_eq!(r.chunk().await.unwrap().unwrap(), ": watching\n\n");
+        r
+    }
+
+    /// The projects that are loaded: they hold their leases.
+    async fn loaded(&self) -> Vec<usize> {
+        let mut loaded = vec![];
+        for (i, (_, _, p)) in self.projects.iter().enumerate() {
+            let lease = self.bucket.get(&format!("p/{}/{LEASE_KEY}", p.id)).await.unwrap();
+            if lease.is_some_and(|l| serde_json::from_str::<Value>(&l.body).unwrap()["until"].as_i64().unwrap() > now_ms()) {
+                loaded.push(i);
+            }
+        }
+        loaded
+    }
+
+    /// Projects stop on their own, after the request that made them.
+    async fn until_loaded(&self, want: &[usize]) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.loaded().await != want {
+            assert!(Instant::now() < end, "{:?} are loaded, not {want:?}", self.loaded().await);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn past_the_limit_the_project_used_longest_ago_is_stopped_but_none_in_use() {
+    let w = Few::open(HubOptions { max_loaded: Some(2), ..Default::default() }).await;
+    let one = w.ask(0).await;
+    let two = w.ask(1).await;
+    w.ask(0).await;
+    assert_eq!(w.loaded().await, [0, 1]);
+    w.ask(2).await;
+    w.until_loaded(&[0, 2]).await;
+    // Somebody listens to the first one from here on: it stays, though the others are used later.
+    let mut watch = w.watch(0).await;
+    assert_eq!(w.ask(1).await, two);
+    w.until_loaded(&[0, 1]).await;
+    w.ask(2).await;
+    w.until_loaded(&[0, 2]).await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), watch.chunk()).await.is_err(), "it still listens");
+    drop(watch);
+    let end = Instant::now() + Duration::from_secs(20);
+    while w.loaded().await.contains(&0) {
+        assert!(Instant::now() < end, "the first one stays without a listener");
+        w.ask(1).await;
+        w.ask(2).await;
+    }
+    assert_eq!(w.ask(0).await, one);
+    w.hub.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_nobody_asks_for_is_stopped_but_none_in_use() {
+    let w = Few::open(HubOptions { idle_ms: Some(100), ..Default::default() }).await;
+    w.ask(0).await;
+    w.ask(1).await;
+    let _watch = w.watch(1).await;
+    w.until_loaded(&[1]).await;
+    w.ask(0).await;
+    w.hub.close().await;
+}
+
+/// A bucket that takes a moment to write that a lease is given up. Counts the projects that start,
+/// and those that start before they have stopped.
+#[derive(Default)]
+struct Leaving {
+    inner: MemoryStore,
+    leaving: Mutex<HashSet<String>>,
+    starts: AtomicUsize,
+    early: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Leaving {
+    async fn get(&self, k: &str) -> shadow_store::Result<Option<shadow_core::StoredObject>> {
+        // What a project reads first when it starts.
+        if let Some(id) = k.strip_prefix("c/projects/").and_then(|k| k.strip_suffix("/files")) {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            self.early.fetch_add(self.leaving.lock().unwrap().contains(id) as usize, Ordering::SeqCst);
+        }
+        self.inner.get(k).await
+    }
+    async fn put_if_absent(&self, k: &str, b: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(k, b).await
+    }
+    async fn put_if_match(&self, k: &str, b: &str, e: Option<&str>) -> shadow_store::Result<Option<String>> {
+        let Some(id) = k.strip_prefix("p/").and_then(|k| k.strip_suffix("/hub/lease")).filter(|_| b.contains("\"until\":0")) else {
+            return self.inner.put_if_match(k, b, e).await;
+        };
+        self.leaving.lock().unwrap().insert(id.into());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let r = self.inner.put_if_match(k, b, e).await;
+        self.leaving.lock().unwrap().remove(id);
+        r
+    }
+    async fn list(&self, p: &str) -> shadow_store::Result<Vec<String>> {
+        self.inner.list(p).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_starts_again_only_when_it_has_stopped_and_keeps_what_is_its() {
+    let bucket = Arc::new(Leaving::default());
+    let w = Few::open(HubOptions { objects: Some(bucket.clone()), max_loaded: Some(1), ..Default::default() }).await;
+    let mut clients = vec![];
+    for (i, (url, token, _)) in w.projects.iter().take(2).enumerate() {
+        let mut c = client_at(url, token);
+        promote(&mut c, &format!("fn hello(): Text {{ \"{i}\" }}")).await;
+        clients.push((w.ask(i).await, c));
+    }
+    bucket.starts.store(0, Ordering::SeqCst);
+    // The first request to one of them stops the other, and that one is asked for right after.
+    for round in 0..10 {
+        let (key, c) = &clients[round % 2];
+        futures::future::join_all((0..4).map(async |n| {
+            let k = format!("data/prod/kv/{round}-{n}");
+            assert!(c.store.put_if_absent(&k, key).await.unwrap());
+            assert_eq!(c.store.get(&k).await.unwrap().unwrap().body, *key);
+            assert_eq!(w.ask(round % 2).await, *key);
+        }))
+        .await;
+    }
+    assert_eq!((bucket.starts.load(Ordering::SeqCst), bucket.early.load(Ordering::SeqCst)), (10, 0));
+    for (key, c) in &mut clients {
+        let (rec, _) = c.envs.get("prod").await.unwrap().unwrap();
+        assert_eq!(rec.hub.unwrap()["key"], json!(*key));
+        assert_eq!(c.store.list("data/prod/kv/").await.unwrap().len(), 20);
+    }
+    w.hub.host.close().await;
+    assert!(w.loaded().await.is_empty());
+    w.hub.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_that_could_not_start_starts_again_for_the_next_request() {
+    let w = Few::open(HubOptions::default()).await;
+    let slug = "acme/late";
+    let (url, late) = (format!("{}/p/{slug}/v1/info", w.hub.url), StoreProject { id: "ab".repeat(16), name: "late".into(), ..w.projects[0].2.clone() });
+    w.hub.dir.lock().unwrap().projects.insert(slug.into(), late.clone());
+    let token = w.hub.token(slug, "admin", &["read"]);
+    // Its keys aren't there yet.
+    let early = futures::future::join_all((0..4).map(|_| get(&url, Some(&token)))).await;
+    assert!(early.iter().all(|r| r.status == 500), "{}", early[0].text);
+    w.hub.host.create(&late.store()).await.unwrap();
+    assert_eq!(get(&url, Some(&token)).await.status, 200);
+    w.hub.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn import_a_single_project_hubs_store_moves_in_with_its_history_hub_key_high_water_marks_and_tokens() {
     // The old world: one Hub, one bucket, an app's runtime token, two promotions.
@@ -309,7 +491,7 @@ async fn import_a_single_project_hubs_store_moves_in_with_its_history_hub_key_hi
     assert!(e.contains("stop it first"), "{e}");
     old.close().await;
     let lease: Value = serde_json::from_str(&old_bucket.get(LEASE_KEY).await.unwrap().unwrap().body).unwrap();
-    assert!(lease["until"].as_f64().unwrap() <= shadow_deploy::util::now_ms() as f64, "{lease}");
+    assert!(lease["until"].as_f64().unwrap() <= now_ms() as f64, "{lease}");
     let r = import_project(&ctl, "acme/bugboard", &old_dir, old_bucket.clone(), bucket.clone(), false, &quiet_log).await.unwrap();
     assert!(r.objects > 5);
     assert_eq!(r.tokens, 3); // the agent's, the app's, and the admin token the old Hub made
@@ -325,13 +507,7 @@ async fn import_a_single_project_hubs_store_moves_in_with_its_history_hub_key_hi
 
     // The program in front lists it with the tokens it already has: here, the door.
     let projects = Shared::default();
-    let p = shadow_codestore::tenancy::StoreProject {
-        id: r.project.id.clone(),
-        org: "acme".into(),
-        name: "bugboard".into(),
-        plan: door::plan_of("free"),
-        members: vec![],
-    };
+    let p = StoreProject { id: r.project.id.clone(), org: "acme".into(), name: "bugboard".into(), plan: door::plan_of("free"), members: vec![] };
     projects.lock().unwrap().projects.insert("acme/bugboard".into(), p);
     for (t, principal, scopes) in [(&agent, "agent:a", vec!["write".to_string()]), (&runtime, "runtime:app", vec!["runtime".to_string()])] {
         let caller = StoreCaller { principal: principal.into(), scopes, envs: None, by: None, token: Some(t.chars().take(24).collect()) };

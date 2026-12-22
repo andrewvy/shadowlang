@@ -17,8 +17,9 @@
 //! (Shadow Hub is one):
 //!
 //! - [tenancy]: the host. Each store under its bucket lease, spread over machines, started on
-//!   its first request and stopped when idle; a store in a bucket of its own; the stores'
-//!   sealed keys and files in the control state ([control]); usage per owner ([limits]).
+//!   its first request and stopped when idle, or when others need the room; a store in a bucket
+//!   of its own; the stores' sealed keys and files in the control state ([control]); usage per
+//!   owner ([limits]).
 //!   The program in front decides who is asking, which store, the plan's limits and where a
 //!   store's own bucket is (the `CodeStoreRef` it passes); nothing here keeps a list of them.
 //! - [ownbucket]: a bucket of a store's own: its address checks, and its key sealed under the
