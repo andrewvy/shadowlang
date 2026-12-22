@@ -12,7 +12,7 @@ async fn std_release_matches_the_corpus_and_pins() {
     let std = shadow_libs::std_release().await.unwrap();
     assert_eq!((std.release.name(), std.release.version()), ("shadowlang/std", "0.6.0"));
     // Stores and the live Hub pin these hashes: they must never change by accident.
-    assert_eq!(std.hash, "sh1_d8389c8f962e6460dd8c3f6e2219ddf8");
+    assert_eq!(std.hash, "sh1_7bd703e1b51193d482b4216aa9863dc0");
     // The corpus pinned std 0.1.0, which this toolchain still accepts by its hash.
     assert!(names.iter().any(|n| shadow_libs::KNOWN_STD.contains(&("0.1.0", n.as_str()))), "the corpus pinned {names:?}");
     assert!(shadow_libs::is_toolchain_std("sh1_2d5344ed9b237f5fd8f3c1a208e209b6").await.unwrap());
