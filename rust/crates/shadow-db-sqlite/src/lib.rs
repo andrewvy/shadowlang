@@ -46,7 +46,7 @@ pub static DIALECT: Dialect = Dialect {
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 5, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 6, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,

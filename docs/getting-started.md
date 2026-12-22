@@ -1327,7 +1327,9 @@ CREATE TABLE "todos" (
 ) STRICT;
 ```
 
-`Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. Lists, variants, nested records and `Json` are kept as plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
+`Int` becomes an integer column, `Text` text, `Bool` 0 or 1, `Bytes` a blob, and an `Option` a column that may be NULL. A type whose constructors take no arguments, such as `type Priority = Low | High`, is kept as their names (`High`). Lists, records, other variants and `Json` are plain JSON (`["a","b"]`, `{"Closed":"dup"}`). Fields come in name order.
+
+A query (the library `shadowlang/db`) compares and sorts by every field that isn't kept as JSON. Code that asks it for one of the others is refused when you save it (`S0321`).
 
 **Renaming a table.** `shadow rename todos tasks` changes what your code calls the table and nothing else. Its rows stay where they are, and nothing migrates. The database and your environments go on calling it by the name it was made with, so its SQL table is still `todos` and the grant for it is still `Db<todos>`. `promote` shows both names (`table tasks (kept as todos)`).
 
@@ -2680,7 +2682,7 @@ Operators, from loosest to tightest: `||`, `&&`, `==` `!=`, `<` `<=` `>` `>=`, `
 
 `Int`, `Text`, `Bool`, `Unit`, `List<T>`, `Option<T>`, `Result<T, E>`, `Secret<T>`, `Ordering` (`Less`, `Equal`, `Greater`), `Request`, `Response`, `Json`, `Table<K, R>`, `Bytes`, `SocketMessage` (`TextMessage`, `BinaryMessage`), `Html<msg>`, `Attribute<msg>` (bare `Html` in a signature: any message type; elsewhere: none), `Sub<msg>`, `Never`, your own record and variant types (generic or not), and function types like `fn(Int, Int) -> Int` or `fn(Text) -> Unit / {Log}`. Any type can carry a label: `Text @Personal`, `Text @Secret`.
 
-Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, and `Respond` for your own types a handler returns. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
+Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), `Hash`, `Show`, `Render` and `AttributeValue` for what markup may show, `Form` for records a form (or `Request.decodeQuery`) fills in, `Encode` for what `Json.from`, `Json.encode`, `Response.json` and a handler's answer write as JSON, `Decode` for what `Request.decode` and `Json.decode` read from it, `Respond` for your own types a handler returns, and `Column` for the types of the fields that a query can compare. Built-in effect: `Fail<e>`, with `catch(fn() => ..)` returning a `Result`.
 
 ### Built-in functions
 

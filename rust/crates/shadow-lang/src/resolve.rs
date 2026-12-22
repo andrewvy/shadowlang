@@ -1053,6 +1053,9 @@ fn resolve_impl_decl(d: &Decl, ctx: &dyn NameCtx) -> RResult<TermDef> {
     if !td.trait_ {
         return Err(fail(format!("`{trait_}` is not a trait"), pos, "not a trait", vec![]));
     }
+    if builtin_typedef(&tk).is_some() && td.record.iter().flatten().next().is_none() {
+        return Err(fail(format!("`{trait_}` takes no impl"), pos, "whether a type has it is seen from the type itself", vec![]));
+    }
     if builtin_typedef(&tk).is_some() && is_builtin_head(&head) {
         return Err(fail(
             format!("builtin types already have `{trait_}`"),

@@ -37,7 +37,7 @@ pub const CALL_MS: u64 = 60_000;
 /// Most connections a server keeps unless the URL says (`pool=`).
 pub const POOL: usize = 10;
 
-pub static DRIVER: DriverModule = DriverModule { api: 5, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 6, name: "postgres", version: VERSION, schemes: &["postgres", "postgresql"], open };
 
 /// The glue the pool calls to connect: settings in as a record of text.
 const GLUE: &str = r#"
@@ -279,7 +279,14 @@ fn column(c: &ColumnSpec) -> Value {
 }
 
 fn order(o: &Order) -> Value {
-    rec(vec![("col", Value::text(&o.col)), ("desc", Value::Bool(o.desc)), ("kind", kind(o.kind)), ("nullable", Value::Bool(o.nullable))])
+    let ranks = o.ranks.iter().map(|(v, rank)| rec(vec![("rank", Value::Int(*rank)), ("value", val(v))])).collect();
+    rec(vec![
+        ("col", Value::text(&o.col)),
+        ("desc", Value::Bool(o.desc)),
+        ("kind", kind(o.kind)),
+        ("nullable", Value::Bool(o.nullable)),
+        ("ranks", Value::list(ranks)),
+    ])
 }
 
 /// A statement as the library's `pg.Stmt`.

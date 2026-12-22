@@ -423,7 +423,7 @@ fn postgres_finds_a_text_key_through_its_index() {
     // In key order, as a migration and `db.after` read a page at a time: the index has that order.
     db.inspect("SET enable_sort = off").unwrap();
     for desc in [false, true] {
-        let plan = pg_plan(&mut db, &read(Cmp::Gt, vec![Order { col: "key".into(), kind: Kind::Text, desc, nullable: false }]));
+        let plan = pg_plan(&mut db, &read(Cmp::Gt, vec![Order { col: "key".into(), kind: Kind::Text, desc, nullable: false, ranks: vec![] }]));
         assert!(plan.contains("Index Scan") && !plan.contains("Sort"), "{plan}");
     }
     // A table made by an older driver has its key in the database's own collation.

@@ -185,8 +185,9 @@ lists each file and the test that reads it.
 App data is moving to SQLite next to the server by default, with Postgres by
 choice and nothing in the Hub.
 
-SQLite databases written by earlier versions are served as they are: the tables,
-columns, plain JSON and `_shadow_*` bookkeeping are stable. Drivers are built
-in and chosen by URL scheme; SHADOW_DB_DRIVER (an old way to load a driver from
-a file, pinned by sha256) is refused rather than ignored.
+Databases written by earlier versions are served. A table that one of them kept
+with other columns is rewritten when a server prepares it, and from then on that
+version can't read it. Drivers are built in and chosen by URL scheme;
+SHADOW_DB_DRIVER (an old way to load a driver from a file, pinned by sha256) is
+refused rather than ignored.
 

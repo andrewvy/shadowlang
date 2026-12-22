@@ -515,6 +515,16 @@ pub struct TypeDef {
     pub signal: Option<Type>,
 }
 
+impl TypeDef {
+    /// The names of its constructors, in the order they are declared, if none of them takes an
+    /// argument: each is a value, and there is no other. None for any other type, and for an
+    /// opaque one, whose constructors are its own business.
+    pub fn names(&self) -> Option<Vec<&str>> {
+        let vs = self.variants.as_ref().filter(|vs| self.opaque.is_none() && !vs.is_empty())?;
+        vs.iter().map(|(n, ts)| ts.is_empty().then_some(n.as_str())).collect()
+    }
+}
+
 /// What a source asset is: its bytes' sha256 (hex), its kind (Image, Css, Js, Font or File),
 /// its media type and size, and an image's width and height when its header says.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

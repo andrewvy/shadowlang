@@ -13,8 +13,12 @@ pub type pg.Expr = ETrue | EFalse | ECmp(Text, pg.Kind, pg.Op, pg.V) | EIsNull(T
 
 pub type pg.ColumnSpec = { kind: pg.Kind, name: Text, nullable: Bool }
 
-// Ascending puts NULLs first, descending last: None comes before every value.
-pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind, nullable: Bool }
+// Where a value goes among the others of its column.
+pub type pg.Rank = { rank: Int, value: pg.V }
+
+// Ascending puts NULLs first, descending last: None comes before every value. A column that isn't
+// sorted by its values has `ranks` for all of them.
+pub type pg.Order = { col: Text, desc: Bool, kind: pg.Kind, nullable: Bool, ranks: List<pg.Rank> }
 
 pub type pg.Conflict = ConflictFail | ConflictIgnore | ConflictUpdate
 
@@ -177,9 +181,18 @@ pub fn pg.expr(e: pg.Expr, ps: List<Option<Text>>): pg.Part {
 
 // Where NULLs go is said only of a column that can hold one: Postgres's own default is the other
 // way around, and it sorts by an index (such as the key's) only if the two agree.
-pub fn pg.order(o: pg.Order): Text {
+pub fn pg.order(o: pg.Order, ps: List<Option<Text>>): pg.Part {
   let nulls = if !o.nullable { "" } else { if o.desc { " NULLS LAST" } else { " NULLS FIRST" } };
-  pg.col(o.col, o.kind) ++ (if o.desc { " DESC" } else { " ASC" }) ++ nulls
+  let how = (if o.desc { " DESC" } else { " ASC" }) ++ nulls;
+  if List.isEmpty(o.ranks) {
+    pg.Part { params: ps, text: pg.col(o.col, o.kind) ++ how }
+  } else {
+    let r = List.fold(o.ranks, pg.Part { params: ps, text: "CASE " ++ pg.quote(o.col) }, fn(acc, x) => {
+      let p = pg.param(x.value, acc.params);
+      pg.Part { params: p.params, text: acc.text ++ " WHEN " ++ p.text ++ " THEN " ++ Int.toText(x.rank) }
+    });
+    pg.Part { params: r.params, text: r.text ++ " END" ++ how }
+  }
 }
 
 pub fn pg.plain(t: Text): pg.Sql { pg.Sql { params: [], text: t } }
@@ -200,20 +213,23 @@ pub fn pg.createSql(t: pg.Create): Text {
 
 pub fn pg.selectSql(s: pg.Select): pg.Sql {
   let w = pg.expr(s.cond, []);
-  let ordered = if List.isEmpty(s.order) { "" } else { " ORDER BY " ++ Text.join(List.map(s.order, fn(o) => pg.order(o)), ", ") };
-  let base = "SELECT " ++ pg.names(s.columns) ++ " FROM " ++ pg.quote(s.table) ++ " WHERE " ++ w.text ++ ordered;
+  let by = List.fold(s.order, pg.Part { params: w.params, text: "" }, fn(acc, o) => {
+    let p = pg.order(o, acc.params);
+    pg.Part { params: p.params, text: acc.text ++ (if acc.text == "" { " ORDER BY " } else { ", " }) ++ p.text }
+  });
+  let base = "SELECT " ++ pg.names(s.columns) ++ " FROM " ++ pg.quote(s.table) ++ " WHERE " ++ w.text ++ by.text;
   match s.limit {
     Some(n) => {
-      let l = pg.param(VInt(n), w.params);
+      let l = pg.param(VInt(n), by.params);
       let o = pg.param(VInt(s.offset), l.params);
       pg.Sql { params: o.params, text: base ++ " LIMIT " ++ l.text ++ " OFFSET " ++ o.text }
     },
     None => {
       if s.offset > 0 {
-        let o = pg.param(VInt(s.offset), w.params);
+        let o = pg.param(VInt(s.offset), by.params);
         pg.Sql { params: o.params, text: base ++ " OFFSET " ++ o.text }
       } else {
-        pg.Sql { params: w.params, text: base }
+        pg.Sql { params: by.params, text: base }
       }
     },
   }

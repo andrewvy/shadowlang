@@ -4,9 +4,10 @@
 use crate::sqlite::{Fx, databases, edit, fields, ns, rows, setup_on, t, txt};
 use indexmap::IndexMap;
 use shadow_codebase::NsMap;
-use shadow_db::PrepareStep;
 use shadow_db::driver::SqlValue;
+use shadow_db::{PrepareStep, SqlTables};
 use shadow_runtime::value::Value;
+use std::sync::Arc;
 
 const V1: &str = r#"
 type Link = { url: Text, hits: Int }
@@ -391,5 +392,89 @@ async fn a_change_with_no_way_back_keeps_nothing() {
         let err = e.fx.tables.prepare(&entries, "v1", &["v2".into()]).unwrap_err();
         assert!(err.text.contains("no migration leads from it"), "{}", err.text);
         assert_eq!(rows(&mut e.fx.peek(), "SELECT title FROM links"), [[txt("")]]);
+    }
+}
+
+/// Leave the table `jobs` as an earlier build would, and restart: it kept constructors as JSON.
+fn earlier_build(e: &mut Env) {
+    let mut db = e.fx.peek();
+    for c in ["state", "was"] {
+        let sql = if e.fx.engine() == "postgres" {
+            format!("ALTER TABLE jobs ALTER COLUMN {c} TYPE JSONB USING to_jsonb({c})")
+        } else {
+            format!("UPDATE jobs SET {c} = json_quote({c}) WHERE {c} IS NOT NULL")
+        };
+        db.inspect(&sql).unwrap();
+    }
+    db.inspect(r#"UPDATE _shadow_tables SET layout = replace(layout, '"kind":"name"', '"kind":"json"')"#).unwrap();
+    e.fx.tables = Arc::new(SqlTables::open(e.fx.open(), e.fx.defs.clone(), "prod", None).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_an_earlier_build_wrote_gets_the_columns_of_this_one() {
+    let same = r#"
+type State = Waiting | Open | Done
+fn finish(k: Text): Option<Job> / {Db} {
+  Table.update(jobs, k, fn(j: Option<Job>) => Option.map(j, fn(x: Job) => Job { ..x, state: Done, was: Some(x.state) }))
+}
+fn get(k: Text): Text / {Db} { Json.encode(Table.get(jobs, k)) }
+fn done(): Int / {Db} {
+  Table.queryCount(jobs, Option.withDefault(Json.parse("{\"cond\": {\"op\": \"in\", \"path\": [\"state\"], \"values\": [\"Done\"]}}"), Json.from(0)))
+}
+fn lastWas(): Text / {Db} {
+  let ranks = "[{\"value\": null, \"rank\": 0}, {\"value\": \"Waiting\", \"rank\": 1}, {\"value\": \"Open\", \"rank\": 2}, {\"value\": \"Done\", \"rank\": 3}]";
+  let plan = "{\"order\": [{\"path\": [\"was\"], \"desc\": true, \"ranks\": " ++ ranks ++ "}], \"limit\": 2}";
+  Json.encode(List.map(Table.query(jobs, Option.withDefault(Json.parse(plan), Json.from(0))), fn(r) => r.value.was))
+}
+"#;
+    let v1 = r#"
+type Job = { by: Text, state: State, was: Option<State> }
+table jobs: Table<Text, Job>
+fn add(k: Text): Unit / {Db} { Table.put(jobs, k, Job { by: "me", state: Open, was: None }) }
+"#;
+    let v2 = r#"
+type Job = { by: Text, state: State, was: Option<State>, note: Text }
+fn fromV1(j: JobV1): Job { Job { by: j.by, state: j.state, was: j.was, note: "" } }
+fn toV1(j: Job): JobV1 { JobV1 { by: j.by, state: j.state, was: j.was } }
+table jobs: Table<Text, Job> { from JobV1 up fromV1 down toV1 }
+fn add(k: Text): Unit / {Db} { Table.put(jobs, k, Job { by: "me", state: Open, was: None, note: "of " ++ k }) }
+"#;
+    for db in databases() {
+        let mut e = Env::new(db, &format!("{v1}{same}"));
+        e.edit(&format!("{v2}{same}"), "Job", "JobV1");
+        e.serve(2);
+        for k in ["a", "b", "c"] {
+            e.call(2, "add", &[k]);
+        }
+        e.call(2, "finish", &["b"]);
+        e.serve(1);
+        assert_eq!(e.kept(), 3);
+        earlier_build(&mut e);
+
+        let get = |e: &Env, v: usize, k: &str| e.call(v, "get", &[k]).as_str().unwrap().to_string();
+        let queries = |e: &Env| (e.call(1, "done", &[]).as_int().unwrap(), e.call(1, "lastWas", &[]).as_str().unwrap().to_string());
+        // Until a server prepares it, code finds what it looks for and writes as the table is.
+        assert_eq!(get(&e, 1, "b"), r#"{"by":"me","state":"Done","was":"Open"}"#);
+        assert_eq!(queries(&e), (1, r#"["Open",null]"#.to_string()));
+        e.call(1, "finish", &["c"]);
+        let held = "SELECT CAST(state AS TEXT) AS state, CAST(was AS TEXT) AS was FROM jobs ORDER BY key";
+        let json = [txt("\"Open\""), txt("\"Done\"")];
+        assert_eq!(rows(&mut e.fx.peek(), held), [[json[0].clone(), SqlValue::Null], [json[1].clone(), json[0].clone()], [json[1].clone(), json[0].clone()]]);
+
+        let steps = e.serve(1);
+        assert_eq!(steps.iter().map(|s| (s.action, s.rows, s.kept, s.restored)).collect::<Vec<_>>(), [("rewritten", Some(3), 0, 0)]);
+        assert_eq!(rows(&mut e.fx.peek(), held), [[txt("Open"), SqlValue::Null], [txt("Done"), txt("Open")], [txt("Done"), txt("Open")]]);
+        assert_eq!(get(&e, 1, "a"), r#"{"by":"me","state":"Open","was":null}"#);
+        assert_eq!(queries(&e), (2, r#"["Open","Open"]"#.to_string()));
+        assert_eq!(e.fx.tables.history(1).unwrap()[0].action, "rewritten");
+
+        // What it kept for the way back is still there, also when both happen at once.
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 3)]);
+        assert_eq!(get(&e, 2, "a"), r#"{"by":"me","note":"of a","state":"Open","was":null}"#);
+        e.serve(1);
+        earlier_build(&mut e);
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 3)]);
+        assert_eq!(get(&e, 2, "c"), r#"{"by":"me","note":"of c","state":"Done","was":"Open"}"#);
+        assert_eq!(rows(&mut e.fx.peek(), held)[2], [txt("Done"), txt("Open")]);
     }
 }

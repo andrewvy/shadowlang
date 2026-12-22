@@ -100,3 +100,63 @@ async fn a_wrong_path_is_an_error_with_a_suggestion() {
     let err = edit(&mut cb, "fn f(): List<Text> { Field.path(.title) }").await.unwrap_err();
     assert!(err.contains("cannot tell which record"), "{err}");
 }
+
+const SHIRTS: &str = r#"
+type Size = Small | Medium | Large
+impl Order<Size> { fn compare(a: Size, b: Size): Ordering { if a == b { Equal } else { if a == Large { Less } else { Greater } } } }
+impl Encode<Size> { fn encode(s: Size): Text { "size" } }
+opaque type Code = { raw: Text } for code
+fn code(raw: Text): Code { Code { raw: raw } }
+type Shirt = { size: Size, was: Option<Size>, cmp: Ordering, name: Text, worn: Option<Int>, photo: Bytes, tags: List<Text>, code: Code, twice: Option<Option<Int>> }
+fn cells<r, a: Column>(f: Field<r, a>, xs: List<a>): List<Json> { List.map(xs, fn(x) => Field.cell(f, x)) }
+"#;
+
+#[tokio::test]
+async fn a_field_says_what_a_table_keeps_in_its_column() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    let src = r#"
+fn size(): Bool { let f: Field<Shirt, Size> = .size; Field.values(f) == Some([Small, Medium, Large]) }
+fn was(): Bool { let f: Field<Shirt, Option<Size>> = .was; Field.values(f) == Some([None, Some(Small), Some(Medium), Some(Large)]) }
+fn cmp(): Bool { let f: Field<Shirt, Ordering> = .cmp; Field.values(f) == Some([Less, Equal, Greater]) }
+fn name(): Bool { let f: Field<Shirt, Text> = .name; Field.values(f) == None }
+fn worn(): Bool { let f: Field<Shirt, Option<Int>> = .worn; Field.values(f) == None }
+fn kept(): Text {
+  let size: Field<Shirt, Size> = .size;
+  let was: Field<Shirt, Option<Size>> = .was;
+  let name: Field<Shirt, Text> = .name;
+  let worn: Field<Shirt, Option<Int>> = .worn;
+  let photo: Field<Shirt, Bytes> = .photo;
+  Json.encode(List.fold([cells(size, [Large]), cells(was, [None, Some(Small)]), cells(name, ["x"]), cells(worn, [None, Some(3)]), cells(photo, [Bytes.fromText("hi")])], [], fn(all, x) => List.concat(all, x)))
+}
+"#;
+    assert_eq!(edit(&mut cb, &format!("{SHIRTS}{src}")).await, Ok(false));
+    let h = cb.ns_hash_of("main").await.unwrap();
+    let ns = cb.get_ns(&h).await.unwrap();
+    cb.load_ns(&ns).await.unwrap();
+    let defs: Arc<dyn Defs> = CodebaseDefs::new(cb);
+    for compiled in [false, true] {
+        for n in ["size", "was", "cmp", "name", "worn"] {
+            assert_eq!(run(&defs, &ns[n], compiled)["result"], json!(true), "{n}");
+        }
+        // Not what the type is written as: a table keeps the constructor.
+        assert_eq!(run(&defs, &ns["kept"], compiled)["result"], json!(r#"["Large",null,"Small","x",null,3,"aGk="]"#));
+    }
+}
+
+#[tokio::test]
+async fn a_field_that_has_no_column_of_its_own_is_refused() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    assert_eq!(edit(&mut cb, SHIRTS).await, Ok(false));
+    for (ty, path) in [("List<Text>", "tags"), ("Code", "code"), ("Option<Option<Int>>", "twice")] {
+        let err = edit(&mut cb, &format!("fn f(x: Shirt): Json {{ let f: Field<Shirt, {ty}> = .{path}; Field.cell(f, Field.get(f, x)) }}")).await.unwrap_err();
+        for part in [&format!("`{ty}` has no `Column`"), &format!("`Field.cell` needs `Column<{ty}>`"), "keep what a query looks for in a field of its own"] {
+            assert!(err.contains(part), "{part} is not in {err}");
+        }
+    }
+    let err = edit(&mut cb, "fn f<r, a: Column>(f: Field<r, Option<a>>): Json { Field.cell(f, None) }").await.unwrap_err();
+    assert!(err.contains("`Option<a>` has no `Column`") && err.contains("take a `Field<_, a>` instead"), "{err}");
+    let err = edit(&mut cb, "impl Column<Code> {}").await.unwrap_err();
+    assert!(err.contains("`Column` takes no impl"), "{err}");
+}

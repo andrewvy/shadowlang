@@ -26,7 +26,13 @@ db.from(todos)
 - Compare with [db.eq], [db.ne], [db.lt], [db.le], [db.gt], [db.ge], [db.isIn], [db.contains] and [db.startsWith], and put conditions together with [db.and], [db.or] and [db.not]. Several [db.where]s must all hold.
 - [db.all] gives the rows, [db.rows] the rows with their keys, [db.first] one of them, and [db.count] only how many.
 
-None comes before every Some, false before true, and text is ordered by code point. The key breaks the last tie, so the order is always the same.
+None comes before every Some, false before true, and text is ordered by code point. A type whose constructors take no arguments goes by the order it names them in, or by its own `Eq` and `Order`: with `type Priority = Low | Normal | High`, `db.ge(.priority, Normal)` keeps the normal and the high ones, and `db.desc(.priority)` puts the high ones first. The key breaks the last tie, so the order is always the same.
+
+A table keeps lists, records and constructors with arguments as JSON, which no database compares the way Shadowlang does. A query on such a field is an error when the code is saved: keep what you look for in a field of its own. A function of yours that takes any field says so with `Column`:
+
+```text
+fn newest<k, r, a: Order + Column, e>(t: Table<k, r, {e}>, f: Field<r, a>): Option<r> / {e} { db.first(db.from(t) |> db.orderBy(db.desc(f))) }
+```
 
 ## Pages
 

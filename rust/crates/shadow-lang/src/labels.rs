@@ -58,7 +58,10 @@ pub fn is_question(name: &str) -> bool {
 /// More questions, and functions that only say that something was done.
 fn says_nothing(name: &str) -> bool {
     is_question(name)
-        || matches!(name, "Response.status" | "Bytes.size" | "Field.path" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start")
+        || matches!(
+            name,
+            "Response.status" | "Bytes.size" | "Field.path" | "Field.values" | "Table.count" | "Table.queryCount" | "RateLimit.take" | "Workflows.start"
+        )
         || matches!(builtin(name).map(|b| &b.sig), Some(Type::Fn { ret, .. }) if matches!(**ret, Type::Unit | Type::Never))
 }
 

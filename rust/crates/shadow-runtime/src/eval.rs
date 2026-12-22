@@ -863,6 +863,8 @@ impl Runtime {
                     f.insert("answers".into(), Value::list(ds[..n].to_vec()));
                     f.insert("extractors".into(), Value::list(ds[n..].to_vec()));
                     Value::rec(f)
+                } else if trait_ == "Column" {
+                    self.column_dict(ty)?
                 } else {
                     let impls = parts.impls.iter().map(|i| self.impl_inside(i, fr)).collect::<R<_>>()?;
                     let others = parts.others.iter().zip(&ds[parts.params.len()..]).filter_map(|(o, v)| match &o.k {
@@ -882,6 +884,20 @@ impl Runtime {
         }
         let f = self.eval(e, env, fr)?;
         self.apply(&f, vec![])
+    }
+
+    /// The dictionary of a `Column` has no methods either: it holds the values of a type whose
+    /// constructors take no arguments, for `Field.values`.
+    fn column_dict(&self, t: &Type) -> R<Value> {
+        let (t, nullable) = if let Type::Option { a } = t { (&**a, true) } else { (t, false) };
+        let mut values = None;
+        if let Type::Named { h, args } = t
+            && let Some(names) = self.shape_of(h, args.as_deref().unwrap_or_default())?.td.names()
+        {
+            let all = names.into_iter().map(|n| Value::ctor(n, vec![]));
+            values = Some(Value::list(if nullable { std::iter::once(Value::none()).chain(all.map(Value::some)).collect() } else { all.collect() }));
+        }
+        Ok(Value::rec(Fields::from_iter([("values", Value::opt(values))])))
     }
 
     /// An impl that a structural dictionary uses for a type inside its own: what it is for.

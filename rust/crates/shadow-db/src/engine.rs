@@ -201,7 +201,7 @@ fn calls(path: &[Edge]) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrepareStep {
     pub table: String,
-    /// created, kept, migrated or recreated.
+    /// created, kept, migrated, rewritten (the same rows, with the columns of this build) or recreated.
     pub action: &'static str,
     pub from: Option<String>,
     pub to: String,
@@ -421,8 +421,12 @@ fn insert_many(c: &mut Conn, table: &str, columns: &[ColumnSpec], rows: Vec<Vec<
     Ok(())
 }
 
+fn sorted(col: &str, kind: Kind, desc: bool) -> Order {
+    Order { col: col.into(), kind, desc, nullable: false, ranks: vec![] }
+}
+
 fn by(col: &str, kind: Kind) -> Vec<Order> {
-    vec![Order { col: col.into(), kind, desc: false, nullable: false }]
+    vec![sorted(col, kind, false)]
 }
 
 pub(crate) fn run(c: &mut Conn, s: Stmt) -> Result<Answer, Error> {
@@ -741,12 +745,20 @@ impl SqlTables {
             ));
         }
         self.record_edges(c, d)?;
-        if cur.shape == tag {
+        if cur.shape == tag && cur.layout.writes_as(&layout) {
             if cur.def != h {
                 // same shape, new declaration (another migration added)
                 self.set_held(c, &Held { def: h.into(), ..(*cur).clone() })?;
             }
             return Ok(vec![did("kept", None, None)]);
+        }
+        if cur.shape == tag {
+            // An earlier build wrote these rows with other columns.
+            let same = Step { shape: tag.clone(), row_type: d.row.clone(), layout, there: vec![], back: Some(vec![]), left: None };
+            let (next, step) = self.rewrite(c, &cur, same, false)?;
+            self.log(c, &d.name, Some(&tag), &tag, step.action, step.rows.unwrap_or_default(), version)?;
+            self.set_held(c, &Held { def: h.into(), ..next })?;
+            return Ok(vec![step]);
         }
         let own = table_edges(self.defs.as_ref(), d);
         let mut edges = own.clone();
@@ -875,9 +887,9 @@ impl SqlTables {
         Ok((out, any))
     }
 
-    /// Bring a table one step on: every row goes into a fresh table beside it, which takes its
-    /// place. What the new shape can't give back of a row is kept. `newer` says which of the two
-    /// shapes came first, if the table never had this one.
+    /// Bring a table one step on, or give it other columns for the shape it has: every row goes
+    /// into a fresh table beside it, which takes its place. What the new shape can't give back of a
+    /// row is kept. `newer` says which of the two shapes came first, if the table never had this one.
     fn rewrite(&self, c: &mut Conn, at: &Held, to: Step, newer: bool) -> Result<(Held, PrepareStep), Error> {
         let name = &at.name;
         let tmp = format!("{name}__shadow_new");
@@ -938,8 +950,11 @@ impl SqlTables {
         run(c, Stmt::Drop { table: name.clone(), if_exists: false })?;
         run(c, Stmt::Rename { from: tmp, to: name.clone() })?;
         self.forget_kept(c, name, &to.shape)?;
-        let step =
-            PrepareStep { table: name.clone(), action: "migrated", from: Some(at.shape.clone()), to: to.shape.clone(), rows: Some(done), kept, restored };
+        let action = if to.shape == at.shape { "rewritten" } else { "migrated" };
+        let step = PrepareStep { table: name.clone(), action, from: Some(at.shape.clone()), to: to.shape.clone(), rows: Some(done), kept, restored };
+        if to.shape == at.shape {
+            return Ok((Held { layout: to.layout, ..at.clone() }, step));
+        }
         let mut left = at.left.clone();
         let (nth, was) = match left.iter().position(|l| l.shape == to.shape) {
             Some(i) => (left.remove(i).nth, at.nth),
@@ -1080,7 +1095,7 @@ impl SqlTables {
             tables.insert(text(r.get("name")), json!({ "shape": text(r.get("shape")), "key": key, "def": text(r.get("def")) }));
         }
         let mut edges = Map::new();
-        let order = ["name", "src", "dst"].iter().map(|c| Order { col: c.to_string(), kind: Kind::Text, desc: false, nullable: false }).collect();
+        let order = ["name", "src", "dst"].iter().map(|c| sorted(c, Kind::Text, false)).collect();
         for r in rows(&mut c, select("_shadow_edges", strs(&["name", "src", "dst", "fn"]), Expr::True, order))? {
             let list = edges.entry(text(r.get("name"))).or_insert_with(|| Json::Array(vec![]));
             if let Json::Array(xs) = list {
@@ -1233,14 +1248,15 @@ impl SqlTables {
 
     /// `Table.query`: the plan checked against this code's row type, then run by the database.
     /// During a swap, code on the other version reads rows in a shape the database no longer
-    /// holds: then every row is converted and the plan runs in memory, slow but right.
+    /// holds: then every row is converted and the plan runs in memory, slow but right. So it does
+    /// on a table that an earlier build made, until a server has prepared it.
     fn query<'a>(&'a self, found: &'a Found, d: &TableDef, plan: &Json, count: bool) -> Result<Read<'a>, Error> {
         use shadow_runtime::plan;
         let fields = plan::row_fields(&*self.defs, &d.row)?;
-        let plan = plan::check(plan, &|f| fields.get(f).copied(), plan::key_kind(&d.key))?;
+        let plan = plan::check(plan, &|f| fields.get(f).cloned(), plan::key_kind(&d.key))?;
         let (held, steps) = found;
         let l = &held.layout;
-        if !steps.is_empty() {
+        if !steps.is_empty() || !crate::query::can_run(l, &plan) {
             return Ok(Read::new(Self::ask_rows(found, Expr::True, by(&l.key.name, l.key.kind), None), move |a| {
                 let pairs = self.rows_of(found, a)?;
                 let get = |r: &(Value, Value), col: &plan::Col| plan::cell(&r.0, &r.1, col);
@@ -1450,7 +1466,7 @@ impl SqlTables {
             table: "_shadow_migrations".into(),
             columns: strs(&["at", "name", "src", "dst", "action", "rows", "version"]),
             cond: Expr::True,
-            order: vec![Order { col: "at".into(), kind: Kind::Text, desc: true, nullable: false }],
+            order: vec![sorted("at", Kind::Text, true)],
             limit: Some(limit.max(1) as i64),
             offset: 0,
         };
