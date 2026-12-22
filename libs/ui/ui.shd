@@ -455,7 +455,9 @@ pub fn stylesheet(th: Theme, extra: List<css.Style>): Html {
 
 // ---------- the page ----------
 
-/// A whole page: the stylesheet, a top bar, a head band, and the body in `<main>`.
+/// A whole page: the stylesheet, a top bar, a head band, and the body in `<main>`. Going from one
+/// such page to another, the browser keeps what is the same, such as the bar, still on the screen
+/// and fades the rest.
 ///
 /// ```
 /// let html = Html.render(ui.page("Hello", ui.topBar(ui.bar("Acme")), ui.noHead(), ui.notice(Success, "Saved", "")));
@@ -476,7 +478,14 @@ pub fn page(
 
 /// The same with your theme and your own styles added to the sheet.
 pub fn pageWith(th: Theme, extra: List<css.Style>, title: Text, top: Html, head: Html, body: Html): Html {
-  Html.page(title, <div>{stylesheet(th, extra)}{top}{head}<main class={styles.main()}>{body}</main></div>)
+  Html.page(title, <div>{stylesheet(th, extra)}{steady()}{top}{head}<main class={styles.main()}>{body}</main></div>)
+}
+
+/// What makes the step from one page of a site to the next smooth, for a page you lay out
+/// yourself: both pages have it. It is the browser's own (cross-document view transitions), and
+/// an older browser shows the next page at once. Nothing fades for a reader who asked for less motion.
+pub fn steady(): Html {
+  <style>{"@media (prefers-reduced-motion: no-preference) { @view-transition { navigation: auto; } } ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation-duration: 0.12s; }"}</style>
 }
 
 pub fn none(): Html { Html.fragment([]) }
