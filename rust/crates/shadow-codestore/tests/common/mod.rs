@@ -7,13 +7,31 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use shadow_codestore::{GuardOptions, GuardedStore};
+use shadow_deploy::env::EnvOptions;
+use shadow_deploy::load_hub_key;
+use shadow_store::DirStore;
+use shadow_store::http::HttpStore;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// A fresh temporary folder, kept for the test's life (the OS cleans the temp folder).
 pub fn tmp() -> PathBuf {
     tempfile::tempdir().unwrap().keep()
+}
+
+/// The options of a client that has the Hub change its environments, as `shadow` does.
+pub fn asking(hub: &Arc<HttpStore>) -> EnvOptions {
+    EnvOptions { remote: Some(hub.clone()), ..Default::default() }
+}
+
+/// The store that a service in `dir` serves, as its own calls write it: no token is behind what
+/// comes this way, and the rest of its checks hold.
+pub fn own_side(dir: &Path) -> GuardedStore {
+    let hub = Some(Arc::new(load_hub_key(dir).unwrap()));
+    GuardedStore::new(Arc::new(DirStore::open(dir.join("objects")).unwrap()), GuardOptions { hub, ..Default::default() })
 }
 
 pub fn sha(b: &[u8]) -> Vec<u8> {

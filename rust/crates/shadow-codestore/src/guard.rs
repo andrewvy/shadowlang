@@ -104,7 +104,8 @@ pub struct GuardOptions {
     pub shared: Option<Arc<Shared>>,
     /// Accept a development root. Only local stores and tests want one.
     pub allow_dev_root: bool,
-    /// Writes from callers pass `as`, stamped into pending requests as `responsible`.
+    /// This store writes the requests that wait for approval itself, and notes in each who is
+    /// answerable for it. So one that isn't there was never asked for.
     pub stamps: bool,
     /// Whose libraries this store holds, when it is a library registry.
     pub registry: Option<RegistryOf>,
@@ -405,13 +406,12 @@ impl GuardedStore {
         Ok(())
     }
 
-    /// A pending request carries the person the Hub says asked for it, whatever the client wrote
-    /// there; so do a new merge request and a comment (a merge request keeps the person who
-    /// opened it: `check` refuses an update that changes it).
+    /// A new merge request and a comment carry the person the Hub says wrote them, whatever the
+    /// client put there (a merge request keeps the person who opened it: `check` refuses an update
+    /// that changes it).
     fn stamped(&self, key: &str, body: String, r#as: Option<&str>, create: bool) -> R<String> {
         let Some(who) = r#as else { return Ok(body) };
-        let request = create && (requests::number_of_key(key).is_some() || comments::place(key).is_some());
-        if !key.starts_with("pending/") && !request {
+        if !create || (requests::number_of_key(key).is_none() && comments::place(key).is_none()) {
             return Ok(body);
         }
         let mut v: Value = serde_json::from_str(&body).map_err(|_| guard(format!("{key}: body is not JSON")))?;
@@ -677,7 +677,11 @@ impl GuardedStore {
                 None => None,
             };
             let next = known_record(env, value).map_err(|e| guard(e.message()))?;
-            return self.check_env(env, old.as_ref(), &next, r#as).await;
+            // What goes live there is what this Hub worked out and checked itself (`/v1/envs`).
+            if r#as.is_some() && self.trust().await?.is_some_and(|t| t.rule(env).is_some()) {
+                return Err(guard(format!("{env} is strict, so only the Hub writes its record: ask the Hub to promote, configure or roll back {env}")));
+            }
+            return self.check_env(env, old.as_ref(), &next).await;
         }
         // A secret sealed to an environment's key: create-only and named by its digest, so a
         // record that pins it pins these bytes. Nobody but that environment's servers can open
@@ -699,6 +703,10 @@ impl GuardedStore {
         if key.starts_with("pending/") {
             if !create_only {
                 return Err(guard("pending requests are immutable"));
+            }
+            // People approve what a request says, so it is this Hub that says it.
+            if r#as.is_some() {
+                return Err(guard("only the Hub writes the requests that wait for approval: ask it for the change, and it makes one if the change needs one"));
             }
             let r = known_request(value).map_err(|e| guard(format!("{key}: {}", e.message())))?;
             if key != format!("pending/{}/{}", r.env, r.id) || !request_id_matches(&r.id, &r.env, &r.prev, r.ns.as_deref(), &r.entries, &r.config) {
@@ -839,7 +847,7 @@ impl GuardedStore {
         Ok(())
     }
 
-    async fn check_env(&self, env: &str, old: Option<&EnvRecord>, next: &EnvRecord, r#as: Option<&str>) -> R<()> {
+    async fn check_env(&self, env: &str, old: Option<&EnvRecord>, next: &EnvRecord) -> R<()> {
         if next.env != env {
             return Err(guard(format!("record for {} written to refs/env/{env}", next.env)));
         }
@@ -932,7 +940,7 @@ impl GuardedStore {
                 not_initiator: need.not_initiator,
                 fresh: true,
                 responsible: Some(&responsible),
-                also_not: r#as,
+                also_not: None,
             },
         );
         if !cover.ok {

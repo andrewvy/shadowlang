@@ -14,6 +14,7 @@ use crate::core::{
     erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, left_out_of, local_eff, map_children, map_type,
     parse_local_eff, plain_dict, plain_encode, signal_type, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
+use crate::cover;
 use crate::flows::{facts_in, may_store_flows, worth_storing};
 use crate::kept::{Kept, carries, unkept, why_not_sent};
 use crate::labels::{self, LabelContext, check_labels};
@@ -145,6 +146,9 @@ pub struct CheckResult {
     /// The effects the body actually performs.
     pub performed: Vec<String>,
     pub holes: Vec<(String, String)>,
+    /// The arms of a `match` that take nothing which those before them leave: the match by its
+    /// place in [cover::matches_in], and the arm's.
+    pub never: Vec<(usize, usize)>,
     /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
     /// writes JSON, `Eq` where it compares) and the type. `def` says nothing of these.
     pub plain: Vec<Plain>,
@@ -577,6 +581,8 @@ pub struct Checker<'e> {
     looked_inside: usize,
     /// What is done by the structure of a type alone (`CheckResult::plain`).
     plain: Vec<Plain>,
+    /// Arms that take nothing: the match by its [key], and the arm's place.
+    never: Vec<(usize, usize)>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
     /// The variables for the effect parameters of the definition that a name stands for.
@@ -743,7 +749,13 @@ pub fn check_and_look(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv,
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
-    Ok(CheckResult { effects: declared, performed: perf, holes, plain: c.plain, gives, def })
+    let never = if c.never.is_empty() {
+        vec![]
+    } else {
+        let matches = cover::matches_in(&d.body);
+        c.never.iter().filter_map(|(m, arm)| Some((matches.iter().position(|e| *e as usize == *m)?, *arm))).collect()
+    };
+    Ok(CheckResult { effects: declared, performed: perf, holes, never, plain: c.plain, gives, def })
 }
 
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
@@ -808,6 +820,7 @@ impl<'e> Checker<'e> {
             deriving: vec![],
             looked_inside: 0,
             plain: vec![],
+            never: vec![],
             field_effs: HashMap::new(),
             eff_vars: HashMap::new(),
         }
@@ -2449,7 +2462,7 @@ impl<'e> Checker<'e> {
                 self.expect(&et, &tt, x)?;
                 Ok(tt)
             }
-            ExprKind::Match { scrut, cases, .. } => {
+            ExprKind::Match { scrut, cases, let_else } => {
                 let st = self.infer(scrut, locals, effs)?;
                 let mut rt: Option<Type> = None;
                 let mut first: Option<Arc<NodeSpan>> = None;
@@ -2474,7 +2487,12 @@ impl<'e> Checker<'e> {
                         }
                     }
                 }
-                self.check_exhaustive(e, scrut, cases, &st)?;
+                self.check_exhaustive(scrut, cases, &st)?;
+                if !*let_else {
+                    let pats: Vec<&Pat> = cases.iter().map(|c| &c.pat).collect();
+                    let never = cover::never_reached(&pats, &st, &|t| self.shape(t));
+                    self.never.extend(never.into_iter().map(|i| (key(e), i)));
+                }
                 Ok(match rt {
                     Some(t) => t,
                     None => self.fresh(),
@@ -4656,65 +4674,67 @@ impl<'e> Checker<'e> {
         }
     }
 
-    fn check_exhaustive(&mut self, m: &Expr, scrut: &Expr, cases: &[Case], t: &Type) -> CR<()> {
-        if cases.iter().any(|c| matches!(c.pat, Pat::Wild | Pat::Bind { .. })) {
-            return Ok(());
-        }
-        let r = self.resolve(t);
-        let all: Option<Vec<(String, usize)>> = match &r {
-            Type::Option { .. } => Some(vec![("Some".into(), 1), ("None".into(), 0)]),
-            Type::Bool => Some(vec![("true".into(), 0), ("false".into(), 0)]),
-            // A record has no constructors: it takes a `_` arm, as a number does.
-            Type::Named { h, .. } => self.type_def(h)?.variants.as_ref().map(|vs| vs.iter().map(|(n, a)| (n.clone(), a.len())).collect()),
-            _ => None,
-        };
-        // A constructor counts as covered if some arm matches it with only irrefutable sub-patterns.
-        let mut covered: HashSet<String> = HashSet::new();
-        for c in cases {
-            match &c.pat {
-                Pat::Ctor { ctor, args, .. } if args.iter().all(|a| matches!(a, Pat::Wild | Pat::Bind { .. })) => {
-                    covered.insert(ctor.clone());
-                }
-                Pat::Lit { v: Value::Bool(b) } => {
-                    covered.insert(b.to_string());
-                }
-                _ => {}
+    /// What a value of this type can be, for the patterns of a match on it.
+    fn shape(&self, t: &Type) -> cover::Shape {
+        let ctors: Vec<(String, Vec<Type>)> = match &self.resolve(t) {
+            Type::Option { a } => vec![("Some".into(), vec![(**a).clone()]), ("None".into(), vec![])],
+            Type::Bool => vec![("true".into(), vec![]), ("false".into(), vec![])],
+            // A record has no constructors: it takes a `_` arm, as a number does. A pattern that
+            // names a constructor has its type loaded.
+            Type::Named { h, args } => {
+                let td = self.type_def(h).ok()?;
+                let args = args.as_deref().unwrap_or_default();
+                let fields = |ts: &[Type]| ts.iter().map(|t| self.field_type(t, h, args)).collect();
+                td.variants.as_ref()?.iter().map(|(n, ts)| (n.clone(), fields(ts))).collect()
             }
-        }
-        let missing: Vec<(String, usize)> = match &all {
-            Some(all) => all.iter().filter(|(n, _)| !covered.contains(n)).cloned().collect(),
-            None => vec![("_".into(), 0)],
+            _ => return None,
         };
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let arms: Vec<String> =
-            missing.iter().map(|(n, a)| format!("{n}{} => ?todo", if *a > 0 { format!("({})", vec!["_"; *a].join(", ")) } else { String::new() })).collect();
+        Some(Rc::new(ctors))
+    }
+
+    /// Whether the arms of a match take every value there is, also inside of what they name.
+    fn check_exhaustive(&mut self, scrut: &Expr, cases: &[Case], t: &Type) -> CR<()> {
+        let pats: Vec<&Pat> = cases.iter().map(|c| &c.pat).collect();
+        let left = cover::left_out(&pats, t, &|t| self.shape(t));
+        let (missing, too_many) = match left {
+            Ok(missing) if missing.is_empty() => return Ok(()),
+            Ok(missing) => (missing, false),
+            Err(cover::TooMany) => (vec![Pat::Wild], true),
+        };
+        let arms: Vec<String> = missing.iter().map(|p| format!("{} => ?todo", cover::shown(p))).collect();
+        // A constructor that no arm names goes by its name alone.
+        let named = |ctor: &str| pats.iter().any(|p| matches!(p, Pat::Ctor { ctor: c, .. } if c == ctor));
+        let names: Vec<String> = missing
+            .iter()
+            .map(|p| match p {
+                Pat::Ctor { ctor, args, .. } if !named(ctor) && args.iter().all(cover::takes_all) => ctor.clone(),
+                p => cover::shown(p),
+            })
+            .collect();
+        let ticked: Vec<String> = names.iter().map(|n| tick(n)).collect();
         let last_body = cases.last().and_then(|c| c.body.span.clone());
         let scrut_span = scrut.span.clone().or_else(|| self.at.clone());
-        let names: Vec<String> = missing.iter().map(|(n, _)| tick(n)).collect();
-        let shown = self.show(&r);
-        let _ = m;
+        let any = matches!(missing[..], [Pat::Wild]);
+        let (label, notes) = if too_many {
+            ("these patterns have too many cases to look at each".into(), vec!["a match that is this large needs a `_` arm, or to be split in two".into()])
+        } else if any {
+            ("values other than the listed ones are not covered".into(), vec![format!("a match on {} needs a `_` arm", tick(&self.show(&self.resolve(t))))])
+        } else {
+            (format!("{} not covered", list(&ticked)), vec![])
+        };
         Err(self.fail(
             "S0306",
-            if all.is_some() {
-                format!("match is not exhaustive; missing: {}", missing.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "))
-            } else {
-                "match is not exhaustive".into()
-            },
-            DiagParts { span: scrut_span.as_deref().map(span_of_node), ..Default::default() }
-                .label(if all.is_some() { format!("{} not covered", list(&names)) } else { "values other than the listed ones are not covered".into() })
-                .notes(if all.is_some() { vec![] } else { vec![format!("a match on {} needs a `_` arm", tick(&shown))] })
-                .help(vec![Help {
-                    message: format!(
-                        "add {} for {}; the typed hole keeps the patch checking until you fill it",
-                        if missing.len() > 1 { "arms" } else { "an arm" },
-                        list(&names)
-                    ),
-                    edits: last_body.and_then(|l| l.end).map(|end| vec![Edit { span: at(end), text: format!(", {}", arms.join(", ")) }]),
-                    applicability: Some(Applicability::Placeholder),
-                }]),
-            &[("missing", json!(missing.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()))],
+            if any { "match is not exhaustive".into() } else { format!("match is not exhaustive; missing: {}", names.join(", ")) },
+            DiagParts { span: scrut_span.as_deref().map(span_of_node), ..Default::default() }.label(label).notes(notes).help(vec![Help {
+                message: format!(
+                    "add {} for {}; the typed hole keeps the patch checking until you fill it",
+                    if names.len() > 1 { "arms" } else { "an arm" },
+                    list(&ticked)
+                ),
+                edits: last_body.and_then(|l| l.end).map(|end| vec![Edit { span: at(end), text: format!(", {}", arms.join(", ")) }]),
+                applicability: Some(Applicability::Placeholder),
+            }]),
+            &[("missing", json!(names))],
         ))
     }
 }

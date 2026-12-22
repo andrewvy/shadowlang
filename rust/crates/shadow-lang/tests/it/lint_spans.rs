@@ -119,7 +119,7 @@ fn rust_lint(src: &str) -> (Vec<Value>, Vec<Value>) {
         })
     };
     let none: Vec<String> = vec![];
-    let lenv = LintEnv { effects_of: &effects_of, source: Some(src), performed: Some(&none), names: &shadow_lang::print::NoNames };
+    let lenv = LintEnv { effects_of: &effects_of, source: Some(src), performed: Some(&none), never: &[], names: &shadow_lang::print::NoNames };
     let mut findings = vec![];
     for (name, t, test) in &defs {
         for f in lint_term(name, t, *test, &lenv) {

@@ -353,7 +353,7 @@ not a number: abc
 - `let { title, done: finished } = t;` reads fields into names in one step.
 - `type Priority = Low | Medium | High` is a **variant** (also called an enum, a tagged union or a sum type). `Low`, `Medium` and `High` are its *constructors*, and they can carry values too: `type Shape = Circle(Int) | Rect(Int, Int)`.
 - `match` picks the first arm whose pattern fits. Patterns can be constructors (`Some(n)`), literals (`0`, `"yes"`, `true`), a name that captures the value, or `_` for "anything".
-- `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`.
+- `match` must be **exhaustive**. Leave out `Medium` above and the patch is rejected with `missing: Medium`. The arms are looked at together, also inside of what they name: `Ok(true)`, `Ok(false)` and `Err(e)` take every `Result<Bool, Text>`, and without the second it says `missing: Ok(false)`.
 - `Option<T>` is either `Some(value)` or `None`. Functions that might not have an answer, like `Text.toInt` or `List.get`, return one.
 - `let Some(n) = Text.toInt(input) else { "not a number" };` takes the value out, or makes the whole block the `else` value when it doesn't match. It works with any one pattern, as in `let Ok(user) = load(id) else { Response.notFound() };`.
 
@@ -2011,6 +2011,7 @@ What makes this hold:
 - **An approval is for one exact change.** It signs the version, the routes, the grants, the state of `prod` it started from and the evidence it saw, and it expires after an hour. If someone pushes a different version, the approval doesn't fit it.
 - **What waits goes on waiting.** When something else changes `prod` first, the service asks for the rest again, from what `prod` is by then, with everything that was said about it. The link stays good, and approvals given before don't count any more. A request ends there only when nothing of it is left to do, when both changed the same thing, or when it would no longer go through, and it says which.
 - **The touch is the proof.** The service only counts signatures that carry the key's "a person was present" flag, from keys in the trust log. An agent can mint as many keys named `human:you` as it likes; none of them are enrolled.
+- **The service makes the change itself.** `shadow promote`, `rollback` and `env set` only ask it to. It works out what `prod` would serve, checks that, and writes both the request that waits for you and, once you approved, the new version. It takes neither from a client.
 - **Readers check too.** `shadow serve` and every other command refuse a strict environment whose record isn't covered by approvals, so writing around the service doesn't help. Going back to the version served just before needs no new approval.
 - **No is an answer too.** `shadow reject req_55cd3cc0ad29b776 "not before Monday"` closes a request: approvals no longer count for it, and asking again says who rejected it and why. Only a person can open it again with `shadow reopen`, when a person rejected it.
 - **Riskier changes need more people.** Once two or more people are enrolled, code that can reach an effect that can't be undone (`Net`, `Declassify`) needs two of them, and the person who asked for the change can't be the only one who approves it. Add a person with `shadow trust add-key human:sam --key <their key>`.

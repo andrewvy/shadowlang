@@ -5,6 +5,7 @@
 //! pedantic lints are off until turned on.
 
 use crate::core::{builtin, eff_base, grant_covers, table_eff};
+use crate::cover;
 use crate::print::{Names, print_effect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -199,6 +200,8 @@ pub struct LintEnv<'a> {
     pub source: Option<&'a str>,
     /// Effects the body actually performs, from the typechecker.
     pub performed: Option<&'a [String]>,
+    /// Arms that are never reached, as the typechecker gives them.
+    pub never: &'a [(usize, usize)],
     /// How the code being linted names types and tables, to print effects as it writes them.
     pub names: &'a dyn Names,
 }
@@ -499,6 +502,8 @@ fn is_pure(e: &Expr, env: &LintEnv) -> bool {
 
 struct Linter<'a> {
     out: Vec<Finding>,
+    /// The arms of a match that are never reached, by where that is in memory.
+    never: HashSet<(*const Expr, usize)>,
     lines: Option<Lines<'a>>,
     env: &'a LintEnv<'a>,
     d: &'a TermDef,
@@ -751,14 +756,18 @@ impl Linter<'_> {
                 for (i, c) in cases.iter().enumerate() {
                     let Case { pat, body, span: arm } = c;
                     let dup = seen.iter().any(|p| covers(p, pat));
-                    if catch_all.is_some() || dup {
+                    if catch_all.is_some() || dup || self.never.contains(&(e as *const Expr, i)) {
                         let removal = arm.as_ref().and_then(|a| self.lines.as_ref().and_then(|l| l.removal(a)));
                         self.out.push(
                             Finding::new(
                                 "unreachable_pattern",
                                 "unreachable match arm".into(),
                                 *arm,
-                                if catch_all.is_some() { "an earlier arm matches everything" } else { "an earlier arm already matches this" },
+                                match () {
+                                    _ if catch_all.is_some() => "an earlier arm matches everything",
+                                    _ if dup => "an earlier arm already matches this",
+                                    _ => "the earlier arms already match all of this",
+                                },
                             )
                             .help(fix(
                                 "remove it, or move it above the arm that catches it",
@@ -819,7 +828,9 @@ impl Linter<'_> {
 
 /// Lint one term definition. Returns findings for every lint, whatever its level.
 pub fn lint_term(name: &str, d: &TermDef, is_test: bool, env: &LintEnv) -> Vec<Finding> {
-    let mut l = Linter { out: vec![], lines: env.source.map(Lines::new), env, d, is_test };
+    let matches = if env.never.is_empty() { vec![] } else { cover::matches_in(&d.body) };
+    let never = env.never.iter().filter_map(|&(m, arm)| Some((*matches.get(m)?, arm))).collect();
+    let mut l = Linter { out: vec![], never, lines: env.source.map(Lines::new), env, d, is_test };
     let ds = d.spans.clone();
 
     // A canonical impl is named after its trait and type (`Show.User`), not written by hand.
