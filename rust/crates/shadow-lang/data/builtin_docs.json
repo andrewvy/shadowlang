@@ -9,7 +9,7 @@
  "Bytes.size": "How many bytes there are.",
  "Bytes.slice": "The bytes from `start` up to `end`, not including `end`.",
  "Bytes.toList": "The bytes as numbers 0 to 255.",
- "Bytes.toText": "Bytes read as UTF-8 text, if they are valid UTF-8.",
+ "Bytes.toText": "Bytes read as UTF-8 text, if they are valid UTF-8. A byte order mark at the start stays.",
  "Clock.now": "The time in milliseconds since 1970. Tests see 0.",
  "Config.get": "A setting of the environment, by name.",
  "Cookie.defaults": "Cookie options to start from: `HttpOnly`, `Secure`, `SameSite=Lax`, path `/`, for the session.",

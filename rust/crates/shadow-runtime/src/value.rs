@@ -1440,7 +1440,8 @@ fn same_bytes(a: &[u8], b: &[u8], left: &mut usize) -> Option<bool> {
     Some(a == b)
 }
 
-/// Whether two JSON values are written the same (`stringify`), counted as in [equals_within].
+/// Whether two JSON values are the same but for the order of names in an object (their canonical
+/// text is the same), counted as in [equals_within].
 fn json_equals_within(a: &serde_json::Value, b: &serde_json::Value, left: &mut usize) -> Option<bool> {
     use serde_json::Value as J;
     pay(left, 1)?;
@@ -1468,13 +1469,15 @@ fn json_equals_within(a: &serde_json::Value, b: &serde_json::Value, left: &mut u
             }
             true
         }
-        // The names count in the order they are written.
+        // In any order: a database may keep them in one of its own.
         (J::Object(x), J::Object(y)) => {
             if x.len() != y.len() {
                 return Some(false);
             }
-            for ((k, p), (l, q)) in x.iter().zip(y) {
-                if !same_bytes(k.as_bytes(), l.as_bytes(), left)? || !json_equals_within(p, q, left)? {
+            for (k, p) in x {
+                pay(left, k.len() / 32)?;
+                let Some(q) = y.get(k) else { return Some(false) };
+                if !json_equals_within(p, q, left)? {
                     return Some(false);
                 }
             }

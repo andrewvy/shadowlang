@@ -1332,6 +1332,8 @@ shadow serve prod --db postgres://app@db.example.com/myapp    # or SHADOW_DB=pos
 
 The same types become `BIGINT`, `TEXT`, `BOOLEAN`, `BYTEA` and `JSONB`. This is also how several machines serve one environment: they all point at the same database.
 
+Rows mean the same on every database. `JSONB` keeps the names of an object in an order of its own, so two `Json` values with the same names and values are equal (`==`) in whatever order they are written. Postgres has no text with a NUL character (`\u{0}`), so no table takes one, in a row or in a key.
+
 A password goes in the URL (`postgres://app:secret@db.example.com:5432/myapp`), and signing in uses SCRAM-SHA-256, Postgres's default. The connection uses TLS when the server offers it, and checks the server's certificate. Add `?sslmode=require` to refuse a server without TLS, or `?sslmode=disable` for a database on the same private network that has no TLS. Each server keeps up to 10 connections open and shares them between requests; `?pool=30` changes that.
 
 Either way, migrations run on swap as above. If any row fails, nothing changes, and the server keeps serving the version it had and says why in its log. `promote` and `rollback` check the migration paths against what the database holds (the server tells the store) without opening it, so a one-way change blocks rollback straight away. Run `shadow gc` with the same `--data` or `--db` as the server, so it can see which stored files the rows use.

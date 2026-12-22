@@ -83,6 +83,16 @@ const QUERIES: &[&str] = &[
     "db.from(todos) |> db.orderBy(db.asc(.due)) |> db.orderBy(db.desc(.prio)) |> db.limit(3) |> db.offset(1)",
     "db.from(todos) |> db.orderBy(db.asc(.tag)) |> db.offset(2)",
     "db.from(todos) |> db.limit(0)",
+    // No text in a table has a NUL character, and it comes before every other one.
+    "db.from(todos) |> db.where(db.eq(.title, \"Ab\\u{0}\"))",
+    "db.from(todos) |> db.where(db.ne(.title, \"Ab\\u{0}\"))",
+    "db.from(todos) |> db.where(db.lt(.title, \"Ab\\u{0}c\"))",
+    "db.from(todos) |> db.where(db.le(.title, \"Ab\\u{0}\"))",
+    "db.from(todos) |> db.where(db.gt(.title, \"Ab\\u{0}c\"))",
+    "db.from(todos) |> db.where(db.not(db.ge(.title, \"Ab\\u{0}\")))",
+    "db.from(todos) |> db.where(db.isIn(.title, [\"Ab\\u{0}\", \"Abc\", \"\\u{0}\"]))",
+    "db.from(todos) |> db.where(db.contains(.title, \"\\u{0}\"))",
+    "db.from(todos) |> db.where(db.not(db.startsWith(.title, \"Ab\\u{0}\")))",
     "db.from(todos) |> db.where(db.eq(.done, false)) |> db.orderBy(db.asc(.prio)) |> db.limit(2)",
 ];
 

@@ -206,6 +206,40 @@ fn storable(v: &Value, wher: &str) -> Result<(), Error> {
     }
 }
 
+/// Whether a text in `v` has a NUL character in it.
+pub fn has_nul(v: &Value) -> bool {
+    use serde_json::Value as J;
+    fn json(j: &J) -> bool {
+        match j {
+            J::String(s) => s.contains('\0'),
+            J::Array(xs) => xs.iter().any(json),
+            J::Object(m) => m.iter().any(|(k, x)| k.contains('\0') || json(x)),
+            _ => false,
+        }
+    }
+    match v {
+        Value::Text(s) => s.contains('\0'),
+        Value::Json(j) => json(j),
+        Value::List(xs) => xs.iter().any(has_nul),
+        Value::Rec(f) => f.values().any(has_nul),
+        Value::Ctor(c) => c.a.iter().any(has_nul),
+        _ => false,
+    }
+}
+
+/// Refuse a row, or its key, with a NUL character in a text. Postgres has no such text, so no table
+/// takes one: what a program can store doesn't depend on the database under it.
+pub fn check_texts(table: &str, key: &Value, row: &Value) -> Result<(), Error> {
+    let part = if has_nul(key) {
+        "the key"
+    } else if has_nul(row) {
+        "a text in the row"
+    } else {
+        return Ok(());
+    };
+    Err(rt_error("runtime", format!("table {table}: {part} has a NUL character (\\u{{0}}) in it, which a database can't store")))
+}
+
 /// Check that a value can be kept in a table: it holds no functions.
 pub fn check_storable(v: &Value, wher: &str) -> Result<(), Error> {
     storable(v, wher)
@@ -296,6 +330,7 @@ impl MemTables {
         if let Some(v) = v {
             check_data(v, "a row")?;
             storable(v, &format!("table {}", d.name))?;
+            check_texts(&d.name, k, v)?;
         }
         let mut rows = self.rows.lock().unwrap();
         let t = Arc::make_mut(rows.entry(d.name.clone()).or_default());
