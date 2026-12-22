@@ -981,7 +981,7 @@ fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<Stri
             let name = shadow_lang::print::Names::term(&names, x).unwrap_or_else(|| short_hash(x));
             let comp = x.contains('.').then(|| key_of(x).to_string());
             let is_test = matches!(&*d, Def::Test(_));
-            let mut again = match shadow_lang::typecheck::check_term(&name, &shadow_codebase::by_hash(x, t), is_test, &env) {
+            let mut again = match shadow_lang::typecheck::check_term(&name, &shadow_lang::core::by_hash(x, t), is_test, &env) {
                 Ok(r) => r.def,
                 Err(e) => {
                     let mut refused = lib_error(

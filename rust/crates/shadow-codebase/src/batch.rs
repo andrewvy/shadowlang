@@ -419,7 +419,7 @@ fn uses(d: &TermDef, n: &str) -> bool {
     hit
 }
 
-/// The errors that depend on what a callee does with its parameters (S0337, S0340 to S0345).
+/// The errors that depend on what a callee does with its parameters (S0337, S0340 to S0346).
 fn about_labels(e: &ShadowError) -> bool {
     e.id.as_ref().is_some_and(|id| id == "S0337" || id.starts_with("S034"))
 }

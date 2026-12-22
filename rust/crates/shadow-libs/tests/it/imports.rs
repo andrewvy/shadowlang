@@ -133,3 +133,31 @@ async fn an_import_no_name_goes_through_is_a_warning() {
     let r = cb.edit("main", &req("use std.Dec.Rounding\n\nfn uw.down(): Rounding { Rounding.Down }")).await.unwrap();
     assert!(r.warnings.iter().all(|w| w["lint"] != "unused_import"), "{:?}", r.warnings);
 }
+
+const SHORT: &str = r#"
+fn im.top(xs: List<Int>): List<Int> { List.take(List.sortBy(xs, fn(x: Int) => 0 - x), 2) }
+fn im.slug(t: Text): Text { Text.slug(t) }
+fn im.counts(): Map<Text, Int> { Map.insert(Map.empty(), "a", 1) }
+fn im.down(): Dec.Rounding { Dec.Rounding.Down }
+fn im.pair(): Pair<Int, Int> { Pair.of(1, 2) }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_nothing_else_has_is_stds() {
+    let mut cb = codebase().await;
+    cb.edit("main", &req(FULL)).await.unwrap();
+    let short = cb.edit("main", &req(SHORT)).await.unwrap();
+    assert!(short.ops.is_empty(), "{:?}", short.ops);
+    // Names std doesn't have are still unknown.
+    assert_eq!(fails(&mut cb, "fn f(): List<Int> { List.tkae([1], 1) }").await, "S0201");
+
+    // The branch's own names come first, in the patch that makes them and later.
+    cb.edit("main", &req("fn List.take(n: Int): Int { n }\nfn own(): Int { List.take(1) }")).await.unwrap();
+    cb.edit("main", &req("fn later(): Int { List.take(2) }\nfn rest(): List<Int> { List.drop([1], 1) }")).await.unwrap();
+    // With a type of its own, std's functions for the type of that name are not mixed in.
+    cb.edit("main", &req("type Date = { day: Int }\nfn today(): Date { Date { day: 1 } }")).await.unwrap();
+    assert_eq!(fails(&mut cb, "fn next(d: Date): Date { Date.addDays(d, 1) }").await, "S0201");
+    // So do the names of the file's imports.
+    cb.edit("main", &req("fn my.Set.size(n: Int): Int { n }")).await.unwrap();
+    cb.edit("main", &req("use my.Set\nfn size(): Int { Set.size(3) }")).await.unwrap();
+}

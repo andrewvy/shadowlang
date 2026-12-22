@@ -309,9 +309,9 @@ type Pers = { id: Int, email: Text @Personal }
 fn go(ps: List<Pers>): Unit / {Log} { List.map(List.map(ps, Json.encode), Log.info); () }
 
 === encode impl of an opaque type: S0340 | personal data reaches `Log.info`
-opaque type Mail = { at: Text @Personal } for mail
+opaque type Mail = { at: Text @Personal } for mail, Encode.Mail
 fn mail(t: Text): Mail { Mail { at: t } }
-impl Encode<Mail> { fn encode(m: Mail): Text { "a mail" } }
+impl Encode<Mail> { fn encode(m: Mail): Text { m.at } }
 fn go(m: Mail): Unit / {Log} { Log.info(Json.encode(m)) }
 
 === show impl: S0341 | the impl method `show` returns personal data
@@ -524,3 +524,143 @@ fn go(t: Tree<User>): Unit / {Log} { say(t) }
 type Found<a> = Nothing | It(a, Int)
 fn say<a: Encode>(f: Found<a>): Unit / {Log} { match f { Nothing => (), It(x, n) => Log.info(Json.encode(x)) } }
 fn go(u: User): Unit / {Log} { say(It(u, 1)) }
+
+=== sent: S0346 | secret data reaches `Http.send` | this is secret
+origin crm = "https://crm.example.org"
+fn go(u: User): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withBody(u.pin)); () }
+
+=== sent as JSON: S0346 | secret data reaches `Http.send`
+origin crm = "https://crm.example.org"
+fn go(u: User): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withJson(u)); () }
+
+=== read with: S0346 | secret data reaches `Http.read`
+origin crm = "https://crm.example.org"
+fn go(u: User): Unit / {Http<crm>} { Http.read(crm, Request.get("/users") |> Request.withHeader("x-pin", u.pin)); () }
+
+=== address made of it: S0346 | secret data reaches `Http.read`
+fn go(u: User): Unit / {Http<public>} { match Origin.parse("https://${u.pin}.example.org") { Ok(o) => { Http.read(o, Request.get("/")); () }, Err(e) => () } }
+
+=== sent by another: S0346 | secret data passed to `sync`, which sends its parameter 1 to another server
+origin crm = "https://crm.example.org"
+fn sync(t: Text): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withBody(t)); () }
+fn go(u: User): Unit / {Net<crm>} { sync(u.pin) }
+
+=== sent by one in map: S0346 | secret data passed to `sync`
+origin crm = "https://crm.example.org"
+fn sync(t: Text): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withBody(t)); () }
+fn go(us: List<User>): Unit / {Net<crm>} { List.map(List.map(us, .pin), sync); () }
+
+=== sent whole by a generic one: S0346 | secret data passed to `sync`, which sends all of a value that it gets to another server
+origin crm = "https://crm.example.org"
+fn sync<a: Encode>(x: a): Unit / {Net<crm>} { Http.send(crm, Request.post("/users") |> Request.withJson(x)); () }
+fn go(u: User): Unit / {Net<crm>} { sync(u) }
+
+=== answer with a field: S0346 | `show` answers requests with secret data | what it answers holds `User.pin`, which is secret
+fn show(r: Request): User { User { id: 1, name: "a", email: "b", pin: "c" } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== answer with a field further in: S0346 | `show` answers requests with secret data | what it answers holds `User.pin`, which is secret
+type Page = { users: List<User>, next: Option<Int> }
+fn show(r: Request): Result<Option<Page>, HttpError> { Ok(None) }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== answer that says so: S0346 | `show` answers requests with secret data | what it answers is secret
+fn show(r: Request): Response @Secret { Response.json(200, User { id: 1, name: "a", email: "b", pin: "c" }) }
+fn app(): Router { Router.routes([Route.post("/me", show)]) }
+
+=== answer by a lambda: S0346 | what it answers is secret
+fn app(u: User): Router { Router.routes([Route.get("/me", fn(r: Request) => u.pin)]) }
+
+=== answer where nothing else fits: S0346 | `show` answers requests with secret data
+fn show(r: Request): User { User { id: 1, name: "a", email: "b", pin: "c" } }
+fn app(): Router { Router.fallback(Router.routes([]), show) }
+
+=== refusal of a guard: S0346 | `who` answers requests with secret data | the impl for `Refused` gives out secret data
+type Refused = { why: Text, pin: Text @Secret }
+impl Respond<Refused> { fn respond(r: Refused): Response { Response.json(403, r) } }
+fn who(r: Request): Result<Int, Refused> { Ok(1) }
+fn me(n: Int, r: Request): Text { "" }
+fn app(): Router { Router.routes([Route.with(who, Router.routes([Route.get("/me", me)]))]) }
+
+=== answer of a layer: S0346 | `add` answers requests with secret data
+fn pin(): Text @Secret { "1" }
+fn add<e>(r: Request, next: fn(Request) -> Response / {e}): Response @Secret / {e} { Response.withHeader(next(r), "x-pin", pin()) }
+fn app(): Router { Router.layer(Router.routes([]), add) }
+
+=== handler of a generic route: S0346 | secret data passed to `at`, which answers requests with
+fn show(r: Request): User { User { id: 1, name: "a", email: "b", pin: "c" } }
+fn at<h: Handler>(path: Text, x: h): Route { Route.get(path, x) }
+fn app(): Router { Router.routes([at("/me", show)]) }
+
+=== own Encode that shows it: S0346 | `show` answers requests with secret data | the impl for `Card` gives out secret data
+type Card = { name: Text, pin: Text @Secret }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from([c.name, c.pin]) } }
+fn show(r: Request): Card { Card { name: "a", pin: "1" } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Respond that shows it: S0346 | `show` answers requests with secret data | the impl for `Card` gives out secret data
+type Card = { name: Text, pin: Text @Secret }
+fn text(c: Card): Text @Secret { "${c.name} ${c.pin}" }
+impl Respond<Card> { fn respond(c: Card): Response { Response.text(200, text(c)) } }
+fn show(r: Request): Card { Card { name: "a", pin: "1" } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== own Encode through that of another type: S0346 | `show` answers requests with secret data | the impl for `Wallet` gives out secret data
+type Card = { name: Text, pin: Text @Secret }
+type Wallet = { cards: List<Card>, owner: Option<Wallet> }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from([c.name, c.pin]) } }
+impl Encode<Wallet> { fn encode(w: Wallet): Json { Json.object(["cards", "owner"], [Json.from(w.cards), Json.from(w.owner)]) } }
+fn show(r: Request): Wallet { Wallet { cards: [], owner: None } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }
+
+=== streamed: S0346 | secret data reaches `Stream.write` | who may get personal data, but no secrets
+fn show(u: User): Response { Response.stream(200, "text/csv", fn() => Stream.write(u.pin)) }
+
+=== streamed as an event: S0346 | secret data reaches `Stream.event`
+fn say(u: User): Unit / {Stream} { Stream.event("pin", u.pin) }
+
+=== streamed by another: S0346 | secret data passed to `line`, which answers requests with its parameter 1
+fn line(t: Text): Unit / {Stream} { Stream.write("${t}\n") }
+fn show(u: User): Response { Response.stream(200, "text/csv", fn() => line(u.pin)) }
+
+=== sent raw: S0346 | secret data reaches `Net.send`
+origin smtp = "tcp://mail.example.org:25"
+fn go(u: User): Unit / {Net} { match Net.connect(smtp) { Ok(s) => { Net.send(s, Bytes.fromText(u.pin)); () }, Err(e) => () } }
+
+=== answers of a socket: S0341 | `chat` returns secret data
+fn chat(u: User): Response { Response.socket([], fn(t: Text) => [u.pin]) }
+
+=== live view: S0341 | `page` returns secret data
+type Step = Next
+fn page(u: User): Response { Live.app("me", fn() => u, fn(m: User, s: Step) => m, fn(m: User) => Html.el("p", [Html.on("click", Next)], [Html.text(m.pin)])) }
+
+=== in a cookie: S0341 | `keep` returns secret data
+fn keep(u: User): Response { Response.withCookie(Response.ok("hi"), "pin", u.pin) }
+
+=== another impl for one call: S0340 | secret data reaches `Log.info`
+type Card = { name: Text, pin: Text @Secret }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl whole: Encode<Card> { fn encode(c: Card): Json { Json.from([c.name, c.pin]) } }
+fn go(c: Card): Unit / {Log} { Log.info(Json.encode(c)); Log.info(Json.encode(c, using whole)) }
+
+=== another impl for a call of a generic one: S0340 | secret data reaches `Log.info`
+type Card = { name: Text, pin: Text @Secret }
+impl Encode<Card> { fn encode(c: Card): Json { Json.from(c.name) } }
+impl whole: Encode<Card> { fn encode(c: Card): Json { Json.from([c.name, c.pin]) } }
+fn js<a: Encode>(x: a): Text { Json.encode(x) }
+fn go(c: Card): Unit / {Log} { Log.info(js(c)); Log.info(js(c, using whole)) }
+
+=== own Encode for another use of the type: S0340 | secret data reaches `Log.info`
+type Box<a> = { item: a, pin: Text @Secret }
+impl Encode<Box<Int>> { fn encode(b: Box<Int>): Json { Json.from(b.item) } }
+fn go(b: Box<Text>): Unit / {Log} { Log.info(Json.encode(b)) }
+
+=== own Encodes that use each other: S0346 | the impl for `Outer` gives out secret data
+type Low = { n: Int, pin: Text @Secret }
+type Mid = { low: Option<Low>, pin: Text @Secret }
+type Outer = { mid: Mid, low: Low }
+impl Encode<Low> { fn encode(d: Low): Json { if d.n == 0 { Json.from("end") } else { Json.from(Mid { low: None, pin: "x" }) } } }
+impl Encode<Mid> { fn encode(b: Mid): Json { Json.from([Json.encode(b.low), b.pin]) } }
+impl Encode<Outer> { fn encode(a: Outer): Json { let n = Text.length(Json.encode(a.mid)); Json.object(["n", "low"], [Json.from(n), Json.from(a.low)]) } }
+fn show(r: Request): Outer { let low = Low { n: 1, pin: "" }; Outer { mid: Mid { low: None, pin: "" }, low: low } }
+fn app(): Router { Router.routes([Route.get("/me", show)]) }

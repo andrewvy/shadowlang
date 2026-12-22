@@ -3,7 +3,6 @@
 
 use crate::edit::{PatchObj, PatchOp};
 use crate::env::{Env, Pending, table_type};
-use crate::impls::by_hash;
 use crate::names::Naming;
 use crate::{CbResult, Codebase, NsMap, err, err_with, key_of, store_err};
 use indexmap::{IndexMap, IndexSet};
@@ -11,7 +10,7 @@ use serde_json::{Map, json};
 use shadow_core::ast::{Def, ExprKind, StoredDef};
 use shadow_core::error::{DiagParts, Help};
 use shadow_core::{nested, short_hash};
-use shadow_lang::core::{direct_deps, signal_type, walk_expr};
+use shadow_lang::core::{by_hash, direct_deps, signal_type, walk_expr};
 use shadow_lang::lint::{LintConfig, LintEnv, LintReport, apply_levels, lint_recursion, lint_term, lint_type};
 use shadow_lang::print::{Names, print_effect, print_sig, print_type};
 use shadow_lang::resolve::suggest;

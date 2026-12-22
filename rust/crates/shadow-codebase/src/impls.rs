@@ -12,8 +12,8 @@ use crate::index::Kind;
 use crate::names::Came;
 use crate::{CbResult, Codebase, NsMap};
 use indexmap::IndexSet;
-use shadow_core::ast::{Expr, ExprKind, TermDef, Type};
-use shadow_lang::core::{is_builtin_typedef, left_out_of, map_expr, walk_derived, walk_expr, walk_type, written_type};
+use shadow_core::ast::{ExprKind, TermDef, Type};
+use shadow_lang::core::{by_hash, is_builtin_typedef, left_out_of, walk_derived, walk_expr, walk_type, written_type};
 use shadow_lang::typecheck::{check_term, has_to_agree, values_depend_on};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -222,19 +222,6 @@ fn for_every_use(d: &TermDef) -> Option<String> {
     let Some(Type::Named { h, args }) = of.first() else { return None };
     let mut seen = HashSet::new();
     args.iter().flatten().all(|a| matches!(a, Type::Param { i } if seen.insert(*i))).then(|| h.clone())
-}
-
-/// The definition `h`, with what it says of the others in its cycle by their hashes instead of
-/// their places in it: to check it again.
-pub fn by_hash(h: &str, d: &TermDef) -> TermDef {
-    let mut d = d.clone();
-    if let Some((cycle, _)) = h.rsplit_once('.') {
-        d.body = map_expr(d.body, &mut |e| match e.k {
-            ExprKind::CRef { i, d } => Expr { k: ExprKind::Ref { h: format!("{cycle}.{i}"), d }, span: e.span },
-            k => Expr { k, span: e.span },
-        });
-    }
-    d
 }
 
 /// The traits that code may go by without saying so (`left_out`).

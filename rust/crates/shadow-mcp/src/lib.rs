@@ -136,8 +136,8 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_doc",
-            description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, or an error code. With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
-            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect or error code; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
+            description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, an error code, or a topic of the language's guide in a few words (`migrations`, `sign in with a cookie`). With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
+            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect, error code or guide topic; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
         },
         Tool {
             name: "shadow_query",
@@ -479,8 +479,10 @@ async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let ns = ns_of(ws, Some(&branch)).await?;
     let map = ws.envs.cb.doc_map(&branch).await?;
     let name = opt(a, "name").unwrap_or_default();
-    let v = shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await?;
-    Ok(v.markdown(&|_| None))
+    match shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await {
+        Ok(v) => Ok(v.markdown(&|_| None)),
+        Err(e) => shadow_tools::guide::instead(&name).map(|(text, _)| format!("From the guide:\n\n{text}")).ok_or_else(|| e.into()),
+    }
 }
 
 async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
@@ -512,7 +514,10 @@ async fn shadow_find(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
         let hits = nav.find_route(method.as_deref(), path, opt(a, "env").as_deref(), &branch).await?;
         let text = hits
             .iter()
-            .map(|h| format!("{} {} -> {} ({}); reaches {}", h.env, h.route, h.name, route_status(h), h.reaches.join(", ")))
+            .map(|h| {
+                let reaches = if h.near { String::new() } else { format!("; reaches {}", h.reaches.join(", ")) };
+                format!("{} {} -> {} ({}){reaches}", h.env, h.route, h.name, route_status(h))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         return Ok(if text.is_empty() { "(no route matches)".into() } else { text });
@@ -777,7 +782,7 @@ async fn shadow_request_promotion(ws: &mut Workspace, a: &Map<String, Value>) ->
 
 fn instructions(ws: &Workspace) -> String {
     format!(
-        "Shadowlang stores code as hash-linked definitions. Find code with shadow_find, read with shadow_ls/shadow_view/shadow_query and docs with shadow_doc, change code only with shadow_edit (pass the namespace hash you read as base), verify with shadow_test and shadow_check. You act as {}, an agent: strict environments need a human's approval, made on their own device. Errors come back with a code (such as S0302), the lines they point at, `help:` fixes and a `next:` step; structuredContent.error.help[].edits holds exact edits, and ones marked applicability \"machine\" are safe to apply as is. shadow_explain gives the long form of a code. The standard library is usually pinned as std: use std.List.take, std.Map.insert, std.Text.slug, std.Result.collect, std.Validate.email and the rest by those full names (shadow_lib show std lists them); other libraries come in with shadow_lib add. Successful edits can come back with lint warnings (code that checks but is probably not what you meant), in the same shape; shadow_fix applies the safe fixes to a source and shadow_lint checks a source or the whole branch. HTTP handlers take one Text per route :param (plus the body for POST/PUT/PATCH) or a single Request, and return Text (200), a Response for other statuses and headers (Response.created, Response.notFound, Response.redirect, Response.json, Response.withHeader), an Option (None is a 404), or any other value, sent as JSON.",
+        "Shadowlang stores code as hash-linked definitions. Find code with shadow_find, read with shadow_ls/shadow_view/shadow_query and docs with shadow_doc, change code only with shadow_edit (pass the namespace hash you read as base), verify with shadow_test and shadow_check. You act as {}, an agent: strict environments need a human's approval, made on their own device. Errors come back with a code (such as S0302), the lines they point at, `help:` fixes and a `next:` step; structuredContent.error.help[].edits holds exact edits, and ones marked applicability \"machine\" are safe to apply as is. shadow_explain gives the long form of a code. The standard library is usually pinned as std: List.take, Map.insert, Text.slug, Result.collect, Validate.email and the rest work with or without the std. prefix (shadow_lib show std lists them); other libraries come in with shadow_lib add. Successful edits can come back with lint warnings (code that checks but is probably not what you meant), in the same shape; shadow_fix applies the safe fixes to a source and shadow_lint checks a source or the whole branch. HTTP handlers take one Text per route :param (plus the body for POST/PUT/PATCH) or a single Request, and return Text (200), a Response for other statuses and headers (Response.created, Response.notFound, Response.redirect, Response.json, Response.withHeader), an Option (None is a 404), or any other value, sent as JSON.",
         agent(ws)
     )
 }

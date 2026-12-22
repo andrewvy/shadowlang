@@ -433,6 +433,14 @@
    }
   ],
   [
+   "S0346",
+   {
+    "title": "secret data would leave the server",
+    "text": "Data labelled `@Secret` stays on the server: it can't be in what a route answers, nor in a request to another server, directly or through a function that sends its parameter. `@Personal` data may go to both.\n\nA handler's value is answered whole, so `show` can't be the handler of a route here:\n\n    type Member = { id: Text, name: Text, apiKey: Text @Secret }\n    fn show(req: Request): Option<Member> / {Db<members>} { Table.get(members, Option.withDefault(Request.param(req, \"id\"), \"\")) }\n\nAnswer with a type that has no such field. Or say what a `Member` looks like from outside, in an `impl Encode<Member>` or `impl Respond<Member>` that leaves the key out: what that gives is what counts.\n\nWhere the data really may leave, such as a new key that its owner is shown once, say why with `asPublic(value, \"reason\")`, around the answer or the text that is sent. A key that another server asks for is better kept as a `Secret`, which `Request.withAuth` sends without your code reading it.",
+    "next": "leave the secret out of what is answered or sent, or say why it may leave with `asPublic(value, \"reason\")`"
+   }
+  ],
+  [
    "S0401",
    {
     "title": "undeclared effect",

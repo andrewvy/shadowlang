@@ -119,6 +119,8 @@ pub struct CheckResult {
     /// What it does by the structure of a type alone, and where: the trait (`Encode` where it
     /// writes JSON, `Eq` where it compares) and the type. `def` says nothing of these.
     pub plain: Vec<Plain>,
+    /// For an impl: how sensitive what its methods give out is.
+    pub gives: shadow_core::ast::Label,
     /// The definition with the checker's choices filled in: dictionaries for trait bounds and methods.
     pub def: TermDef,
 }
@@ -673,6 +675,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     }
     c.keep_apart(d).map_err(diag)?;
     // Tests may do what they like with labelled data.
+    let mut gives = shadow_core::ast::Label::Public;
     let labels = if is_test {
         None
     } else {
@@ -684,7 +687,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
             type_of: &|e: &Expr| types.get(&key(e)).map(|t| subst_view.zonk_ro(t)),
             show: &|t: &Type| subst_view.show_ro(t),
         };
-        check_labels(d, &cx)?;
+        gives = check_labels(d, &cx)?;
         let (later, under) = ((!later.is_empty()).then(|| later.into_iter().collect()), (!under.is_empty()).then_some(under));
         worth_storing(TermLabels { later, under, ..facts_in(d, env) })
     };
@@ -697,7 +700,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
-    Ok(CheckResult { effects: declared, performed: perf, holes, plain: c.plain, def })
+    Ok(CheckResult { effects: declared, performed: perf, holes, plain: c.plain, gives, def })
 }
 
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any

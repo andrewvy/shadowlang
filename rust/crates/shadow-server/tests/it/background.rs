@@ -41,6 +41,17 @@ fn boom(id: Text): Unit / {Db} {
   Db.put("boom", Int.toText(1 / 0))
 }
 
+// It can't do its work now, and says so.
+fn busy(id: Text): Result<Unit, Text> / {Db} {
+  bump("busy");
+  if id == "late" { Err("private words about ${id}") } else { Ok(()) }
+}
+
+fn ask(id: Text, body: Text): Response / {Db, Jobs} {
+  Jobs.enqueue(busy, id);
+  Response.created(id)
+}
+
 fn signup(id: Text, body: Text): Response / {Db, Jobs} {
   Jobs.enqueue(welcome, id);
   Response.created(id)
@@ -67,6 +78,7 @@ fn routes() -> IndexMap<String, String> {
         ("POST /later/:id", "later"),
         ("POST /once/:id", "once"),
         ("POST /explode/:id", "explode"),
+        ("POST /ask/:id", "ask"),
         ("SCHEDULE ticker every minute", "tick"),
     ]
     .iter()
@@ -308,6 +320,27 @@ async fn enqueue_once_and_failures() {
     assert!(s.error.as_deref().unwrap_or("").contains("error "), "{s:?}");
     assert!(s.retry_at.unwrap() > s.started);
     assert!(fx.logs.lock().unwrap().iter().any(|l| l.contains("job ") && l.contains("failed (error")));
+    for s in fx.servers {
+        s.stop().await;
+    }
+}
+
+/// A job that answers `Err` failed and is tried again; one that answers `Ok` is done. What the
+/// `Err` holds is in neither the job's record nor the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_that_answers_err_is_tried_again() {
+    let fx = setup(1).await;
+    post(&fx.servers[0], "/ask/ready").await;
+    post(&fx.servers[0], "/ask/late").await;
+    let pending = until(|| async {
+        let (p, _) = bg::scan(fx.store.as_ref(), "prod").await.unwrap();
+        (p.len() == 1 && p[0].state.as_ref().is_some_and(|s| s.state == "retry")).then_some(p)
+    })
+    .await;
+    let s = pending[0].state.clone().unwrap();
+    assert!(s.attempt == 1 && s.error.as_deref().is_some_and(|e| e.ends_with("it answered Err")), "{s:?}");
+    let logs = fx.logs.lock().unwrap().join("\n");
+    assert!(logs.contains("it answered Err") && !logs.contains("private words"), "{logs}");
     for s in fx.servers {
         s.stop().await;
     }

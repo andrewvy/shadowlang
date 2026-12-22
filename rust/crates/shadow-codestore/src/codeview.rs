@@ -44,8 +44,8 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_tools::docview;
-use shadow_tools::nav::{Navigator, Query, parse_query};
-use std::collections::HashMap;
+use shadow_tools::nav::{Navigator, Query, RouteHit, parse_query};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1107,17 +1107,27 @@ async fn lib(envs: &mut Environments, ns: &NsMap, map: &DocMap, alias: &str, at_
 
 // ---------- find ----------
 
+/// Of a release only what it exports is found: the rest has no page there.
 async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, map: &DocMap, text: &str) -> R<Value> {
+    let exports: Option<HashSet<&str>> = at.release.as_ref().map(|r| r.exports.iter().map(String::as_str).collect());
+    let shown = |name: &str| exports.as_ref().is_none_or(|e| e.contains(name));
+    let most = if exports.is_some() { usize::MAX } else { MAX_FIND };
     let cb = &envs.cb;
     let (kind, mut hits, words) = match parse_query(text) {
-        Query::Type(t) => ("type", Navigator::find_by_type(cb, ns, &t, MAX_FIND)?, None),
+        Query::Type(t) => ("type", Navigator::find_by_type(cb, ns, &t, most)?, None),
         Query::Effect(e) => ("effect", Navigator::find_by_effect(cb, ns, &e)?, None),
-        Query::Name(n) => ("name", Navigator::find_by_name(cb, ns, &n, MAX_FIND), Some(n)),
+        Query::Name(n) => ("name", Navigator::find_by_name(cb, ns, &n, most), Some(n)),
         Query::Route { method, path } => return find_route(envs, tok, at, method.as_deref(), &path).await,
     };
+    hits.retain(|h| h.hash.is_none() || shown(&h.name));
     hits.truncate(MAX_FIND);
     // A name search also reads the docs: names whose docs say the words come after the names
     // that match, with the words in their place.
+    let by_name = words.is_some();
+    let modules = match &words {
+        Some(w) => tree::modules_by_name(envs, ns, map, at.release.as_ref().map(|r| r.exports.as_slice()), w).await,
+        None => vec![],
+    };
     if let Some(words) = words.filter(|w| w.trim().chars().count() >= 3) {
         let want = words.trim().to_lowercase();
         if hits.len() < MAX_FIND {
@@ -1129,7 +1139,7 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
                 break;
             }
             let Some(hash) = ns.get(name) else { continue };
-            if hits.iter().any(|h| &h.name == name) {
+            if !shown(name) || hits.iter().any(|h| &h.name == name) {
                 continue;
             }
             let Ok(Some(f)) = envs.cb.find_doc(ns, map, name).await else { continue };
@@ -1158,20 +1168,41 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
     }
     let docs = envs.cb.docs_of(ns, map, hits.iter().filter(|h| h.hash.is_some()).map(|h| h.name.clone()).collect()).await;
     envs.cb.preload_docs(docs).await;
+    let naming = envs.cb.naming(ns);
+    // Someone who asks for a name gets what a list of names says beside it. Someone who asks for a
+    // type gets types, to hold against their own.
+    let sigs: Vec<Option<String>> = hits.iter().map(|h| h.hash.as_deref().filter(|_| by_name).and_then(|x| tree::sig(&envs.cb, &naming, &h.name, x))).collect();
     let mut out = vec![];
-    for h in &hits {
+    for (h, sig) in hits.iter().zip(sigs) {
         let mut v = h.to_json();
+        if let Some(sig) = sig {
+            v["sig"] = json!(sig);
+        }
         if h.hash.is_some()
             && let Some(s) = summary_of(envs, ns, map, &h.name).await
         {
             v["summary"] = json!(s);
         }
+        if h.hash.is_some() && h.kind != "lib" && naming.is_library(&h.name) {
+            v["lib"] = json!(h.name.split('.').next());
+        }
         out.push(v);
+    }
+    // A module goes before the names that match as well: most of those are in it.
+    for m in modules.into_iter().rev() {
+        let at = out.partition_point(|h| h["score"].as_f64() < m["score"].as_f64());
+        out.insert(at, m);
+    }
+    out.truncate(MAX_FIND);
+    // The score as a whole number, for whoever puts the hits of several projects in one order.
+    for h in &mut out {
+        h["rank"] = json!((h["score"].as_f64().unwrap_or(0.0) * 100.0).round() as i64);
     }
     Ok(json!({ "kind": kind, "hits": out }))
 }
 
-/// The words where they first appear in a doc (any case), with a little on each side.
+/// Where a doc says the words, in any case, with a little on each side: all of them in a row, or else
+/// each of them somewhere, shown around the first.
 fn snippet(plain: &str, want: &str) -> Option<String> {
     let flat: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower: Vec<char> = flat.chars().flat_map(char::to_lowercase).collect();
@@ -1180,10 +1211,20 @@ fn snippet(plain: &str, want: &str) -> Option<String> {
     if lower.len() != chars.len() {
         return None;
     }
-    let w: Vec<char> = want.chars().collect();
-    let i = lower.windows(w.len()).position(|x| x == w.as_slice())?;
-    let from = i.saturating_sub(30);
-    let to = (i + w.len() + 30).min(chars.len());
+    let find = |w: &str| {
+        let w: Vec<char> = w.chars().collect();
+        lower.windows(w.len()).position(|x| x == w.as_slice()).map(|i| (i, i + w.len()))
+    };
+    let (start, end) = find(want).or_else(|| want.split_whitespace().map(find).collect::<Option<Vec<_>>>()?.into_iter().min())?;
+    // From the start of a word to the end of one.
+    let mut from = start.saturating_sub(30);
+    while from > 0 && from < start && chars[from - 1] != ' ' {
+        from += 1;
+    }
+    let mut to = (end + 30).min(chars.len());
+    while to < chars.len() && chars[to] != ' ' {
+        to += 1;
+    }
     let mut s: String = chars[from..to].iter().collect();
     if from > 0 {
         s = format!("…{s}");
@@ -1194,7 +1235,8 @@ fn snippet(plain: &str, want: &str) -> Option<String> {
     Some(s)
 }
 
-/// What handles a request, in each environment this token may see.
+/// What handles a request or, when nothing does, the routes its path is a part of, in each
+/// environment this token may see.
 async fn find_route(envs: &mut Environments, tok: &TokenRecord, at: &At, method: Option<&str>, path: &str) -> R<Value> {
     let mut names: Vec<String> = envs.list().await?.into_iter().filter(|e| env_name_ok(e) && may_see_env(tok, e)).collect();
     names.sort();
@@ -1203,13 +1245,11 @@ async fn find_route(envs: &mut Environments, tok: &TokenRecord, at: &At, method:
     for env in names {
         // An environment whose record can't be read is left out (`refs` says why).
         let Ok(found) = Navigator::new(envs).find_route(method, path, Some(&env), &at.ns).await else { continue };
-        hits.extend(found.iter().map(|h| h.to_json()));
-        if hits.len() >= MAX_FIND {
-            hits.truncate(MAX_FIND);
-            break;
-        }
+        hits.extend(found);
     }
-    Ok(json!({ "kind": "route", "hits": hits }))
+    let mut hits = RouteHit::nearest(hits);
+    hits.truncate(MAX_FIND);
+    Ok(json!({ "kind": "route", "hits": hits.iter().map(RouteHit::to_json).collect::<Vec<_>>() }))
 }
 
 #[cfg(test)]

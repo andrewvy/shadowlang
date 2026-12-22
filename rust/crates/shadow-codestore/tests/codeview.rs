@@ -292,7 +292,7 @@ async fn a_release_says_what_it_performs_and_what_its_versions_changed() {
         ("1.0.0", "pub fn loud(t: Text): Text { Text.upper(t) }\npub fn quiet(t: Text): Text { Text.lower(t) }", None),
         (
             "2.0.0",
-            "/// Says it, and writes it down.\npub fn say(t: Text): Text / {Log} { Log.info(t); loud(t) }\npub fn quiet(t: Text, n: Int): Text { Text.substring(t, 0, n) }",
+            "/// Says it, and writes it down.\npub fn say(t: Text): Text / {Log} { Log.info(t); louder(t) }\nfn louder(t: Text): Text { loud(t) ++ \"!\" }\npub fn quiet(t: Text, n: Int): Text { Text.substring(t, 0, n) }",
             Some("Now [say] writes it down.".to_string()),
         ),
     ] {
@@ -325,6 +325,11 @@ async fn a_release_says_what_it_performs_and_what_its_versions_changed() {
     let r = ok(&w, &t, &format!("/v1/code/release?at=release:{}", releases[0])).await;
     assert_eq!((r["performs"].to_string(), r["versions"].as_array().unwrap().len()), ("[]".into(), 1));
     assert_eq!(get(&w, &t, "/v1/code/release?at=main").await.0, 400);
+    // A search finds what a release exports, by name, by type and in its docs.
+    let find = async |q: &str| ok(&w, &t, &format!("/v1/code/find?at=release:{}&q={}", releases[1], enc(q))).await["hits"].clone();
+    assert_eq!(names_of(&find("loud").await), ["loud"]);
+    assert_eq!(names_of(&find("Text -> Text").await).iter().filter(|n| n.starts_with("loud")).count(), 1);
+    assert_eq!(names_of(&find("writes it").await), ["say"]);
 
     // std, with its docs, by a short name and by the hash that answers give.
     let std = ok(&w, &t, "/v1/code/release?at=release:std").await;
@@ -362,6 +367,51 @@ async fn find_by_name_type_effect_and_route() {
     assert!(f["hits"][0]["reaches"].as_array().unwrap().iter().any(|r| r == "greeting"));
     assert_eq!(get(&w, &t, &format!("/v1/code/find?q={}", enc("!NoSuchEffect"))).await.0, 400);
     assert_eq!(get(&w, &t, "/v1/code/find").await.0, 400);
+}
+
+/// What a search by name finds reads as it does in a list, the project's own before its libraries'.
+#[tokio::test]
+async fn a_search_by_name_lists_the_projects_own_names_first() {
+    let mut w = world().await;
+    let t = w.writer.clone();
+    shadow_libs::add_std(&mut w.envs.cb, "main", "agent:a").await.unwrap();
+    let zoo = "type zoo.Animal = { name: Text }\nfn zoo.take(xs: List<zoo.Animal>, n: Int): List<zoo.Animal> { std.List.take(xs, n) }";
+    edit(&mut w, EditRequest { source: Some(zoo.into()), intent: "a zoo".into(), ..Default::default() }).await;
+    let f = ok(&w, &t, "/v1/code/find?q=take").await;
+    assert_eq!(names_of(&f["hits"])[..2], ["zoo.take", "std.List.take"]);
+    assert_eq!(f["hits"][0]["sig"], "(xs: List<zoo.Animal>, n: Int): List<zoo.Animal>");
+    assert_eq!(ok(&w, &t, "/v1/code/find?q=zoo.Animal").await["hits"][0]["sig"], "{ name: Text }");
+    // By type, what is found is a type as well.
+    let f = ok(&w, &t, &format!("/v1/code/find?q={}", enc("List<zoo.Animal>, Int -> List<zoo.Animal>"))).await;
+    assert_eq!((&f["hits"][0]["name"], &f["hits"][0]["sig"]), (&Value::from("zoo.take"), &Value::from("fn(List<zoo.Animal>, Int) -> List<zoo.Animal>")));
+    // What is a library's says whose.
+    assert_eq!((&f["hits"][0]["lib"], &ok(&w, &t, "/v1/code/find?q=std.List.take").await["hits"][0]["lib"]), (&Value::Null, &Value::from("std")));
+}
+
+/// A module is found too, before what is in it, and docs by several words in any order.
+#[tokio::test]
+async fn a_search_finds_modules_and_what_docs_say() {
+    let mut w = world().await;
+    let t = w.writer.clone();
+    shadow_libs::add_std(&mut w.envs.cb, "main", "agent:a").await.unwrap();
+    edit(&mut w, EditRequest { source: Some(SHOP.into()), intent: "a shop".into(), ..Default::default() }).await;
+    let find = async |q: &str| ok(&w, &t, &format!("/v1/code/find?q={}", enc(q))).await["hits"].clone();
+    let shop = find("shop").await;
+    assert_eq!(names_of(&shop)[..3], ["shop", "shop.cart", "shop.cart.tax"]);
+    assert_eq!((&shop[0]["kind"], &shop[0]["n"], &shop[0]["names"]), (&Value::from("module"), &Value::from(5), &serde_json::json!(["Item", "Refusal"])));
+    let cart = &find("cart").await[0];
+    assert_eq!((cart["name"].as_str(), cart["summary"].as_str()), (Some("shop.cart"), Some("What someone is about to buy, and what it costs.")));
+    // A library's module comes after the project's own names, and the library itself is no module.
+    let list = find("list").await;
+    assert_eq!((&list[0]["name"], &list[0]["kind"]), (&Value::from("std.List"), &Value::from("module")));
+    assert_eq!(find("std").await.as_array().unwrap().iter().filter(|h| h["name"] == "std").count(), 1);
+    // Every word is somewhere in the name, or in the doc.
+    assert_eq!(names_of(&find("total cart").await), ["shop.cart.total"]);
+    let ranks: Vec<i64> = shop.as_array().unwrap().iter().map(|h| h["rank"].as_i64().unwrap()).collect();
+    assert!(ranks[0] == 0 && ranks[1] == 200 && ranks.is_sorted(), "{ranks:?}");
+    let see = find("first visitors").await;
+    assert_eq!((see[0]["name"].as_str(), see[0]["why"].as_str()), (Some("home"), Some("What visitors see first.")));
+    assert!(names_of(&find("visitors never").await).is_empty());
 }
 
 #[tokio::test]
