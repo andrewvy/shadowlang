@@ -1673,17 +1673,30 @@ impl Runtime {
         };
         Some((|| -> R<Value> {
             if read {
-                let plan = match op {
-                    "Table.get" => {
-                        serde_json::json!({"cond": {"op": "eq", "path": ["$key"], "value": crate::http::to_wire_json(&arg(1), 0).unwrap_or(serde_json::Value::Null)}, "limit": 1})
-                    }
-                    "Table.query" | "Table.queryCount" => crate::value::plain_json(&arg(1)),
-                    _ => serde_json::json!({}),
-                };
-                let rows = self.perform("Db.read", vec![t, Value::json(plan)])?;
-                let rows = rows.as_list().unwrap_or_default();
+                let wire = |k: &Value| crate::http::to_wire_json(k, 0).unwrap_or(serde_json::Value::Null);
+                let ask = |plan: serde_json::Value| self.perform("Db.read", vec![t.clone(), Value::json(plan)]);
                 let key = |r: &Value| back(r.field("key").unwrap_or(&Value::Unit));
                 let value = |r: &Value| back(r.field("value").unwrap_or(&Value::Unit));
+                if op == "Table.getMany" {
+                    // The rows come in any order, and a key without one gives None.
+                    let name = |k: &Value| crate::tables::key_name(k).unwrap_or_default();
+                    let keys = arg(1).as_list().unwrap_or_default().to_vec();
+                    let mut found = std::collections::HashMap::new();
+                    for part in keys.chunks(crate::plan::MAX_PARAMS) {
+                        let values: Vec<_> = part.iter().map(wire).collect();
+                        let rows = ask(serde_json::json!({"cond": {"op": "in", "path": ["$key"], "values": values}}))?;
+                        for r in rows.as_list().unwrap_or_default() {
+                            found.insert(name(&key(r)?), value(r)?);
+                        }
+                    }
+                    return Ok(Value::list(keys.iter().map(|k| Value::opt(found.get(&name(k)).cloned())).collect()));
+                }
+                let rows = ask(match op {
+                    "Table.get" => serde_json::json!({"cond": {"op": "eq", "path": ["$key"], "value": wire(&arg(1))}, "limit": 1}),
+                    "Table.query" | "Table.queryCount" => crate::value::plain_json(&arg(1)),
+                    _ => serde_json::json!({}),
+                })?;
+                let rows = rows.as_list().unwrap_or_default();
                 return match op {
                     "Table.get" => Ok(Value::opt(rows.first().map(value).transpose()?)),
                     "Table.keys" => Ok(Value::list(rows.iter().map(key).collect::<R<Vec<_>>>()?)),
@@ -2471,7 +2484,7 @@ pub(crate) fn path_value(names: &[String]) -> Value {
 /// The operation of the Db core that a table operation is to a handler of `Db` in the program.
 fn table_core(op: &str) -> Option<&'static str> {
     match op {
-        "Table.get" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => Some("Db.read"),
+        "Table.get" | "Table.getMany" | "Table.keys" | "Table.rows" | "Table.count" | "Table.query" | "Table.queryCount" => Some("Db.read"),
         _ => op.starts_with("Table.").then_some("Db.write"),
     }
 }
