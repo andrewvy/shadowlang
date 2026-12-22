@@ -195,7 +195,7 @@ const PATCHES: &str = r#"
 type Task = { title: Text, owner: Option<Text>, done: Bool }
 type TaskPatch = { title: Patch<Text>, owner: Patch<Option<Text>>, done: Patch<Bool> }
 
-fn or<a>(p: Patch<a>, old: a): a { match p { Set(new) => new, Keep => old } }
+fn or<a>(p: Patch<a>, old: a): a { match p { Patch.Set(new) => new, Keep => old } }
 
 fn patched(j: Text): Result<Task, HttpError> {
   let old = Task { title: "old", owner: Some("ann"), done: true };
@@ -210,10 +210,10 @@ test nullIsNoText { patched("{\"title\": null}") == Err(HttpError.badRequest("ti
 test aWrongValueIsNamed { patched("{\"done\": 1}") == Err(HttpError.badRequest("done: expected Bool, found 1")) }
 // What a client sends reads back as what it meant.
 test aPatchIsWrittenAsItIsRead {
-  let p = TaskPatch { title: Set("new"), owner: Set(None), done: Keep };
+  let p = TaskPatch { title: Patch.Set("new"), owner: Patch.Set(None), done: Keep };
   Json.encode(p) == "{\"owner\":null,\"title\":\"new\"}" && Request.decode(Request.new("PATCH", "/", Json.encode(p))) == Ok(p)
 }
-fn tasks.patch(_id: Int, body: Body<TaskPatch>): TaskPatch { body.value }
+fn tasks.patch(req: Request): Result<TaskPatch, HttpError> { Request.decode(req) }
 
 // A type of the program's own by these names is what they mean there.
 type Msg = Set(Int) | Clear
