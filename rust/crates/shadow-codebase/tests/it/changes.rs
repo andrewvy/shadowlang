@@ -313,9 +313,9 @@ async fn what_a_branch_would_bring_is_known_without_trying_the_merge() {
     assert_eq!(brings(&mut cb, &offered).await, ["as many as f", "thirty"]);
     cb.merge("work", "main", "human:me").await.unwrap();
     assert!(brings(&mut cb, &offered).await.is_empty());
-    // What main gives up is brought again.
+    // Nor is what main backed out since.
     cb.back_out(&thirty, "main", false, "human:me").await.unwrap();
-    assert_eq!(brings(&mut cb, &offered).await, ["thirty"]);
+    assert!(brings(&mut cb, &offered).await.is_empty());
     assert_eq!(cb.incoming("gone", &offered).await.unwrap_err().code, "missing");
 }
 
@@ -516,9 +516,10 @@ async fn backing_out_one_change_keeps_later_work() {
     edit(&mut cb, "only", "fn f(): Int { 10 }", "f").await;
     edit(&mut cb, "only", "fn x(): Int { k() }", "x").await;
     assert_eq!(ns(&mut cb, "only").await.0, h);
-    assert!(!heads(&mut cb, "main").await.contains(&idg));
-    assert_eq!(cb.back_out(&idg, "main", false, "human:me").await.unwrap_err().code, "missing");
-    // And applying what is left from nothing agrees.
+    let e = cb.back_out(&idg, "main", false, "human:me").await.unwrap_err();
+    assert!(e.message().contains("is backed out of 'main' already"), "{}", e.message());
+    assert_eq!(cb.back_out(&idg, "only", false, "human:me").await.unwrap_err().code, "missing");
+    // And applying all of it from nothing agrees.
     let hs = heads(&mut cb, "main").await;
     let m2 = cb.materialize(&hs).await.unwrap();
     assert_eq!(cb.put_ns(&m2), h);

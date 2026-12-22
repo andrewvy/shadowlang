@@ -45,6 +45,11 @@ pub(crate) fn is_pair(name: &str) -> bool {
     name.contains(FOR)
 }
 
+/// The type and the definition of a [`pair`].
+pub(crate) fn in_pair(name: &str) -> Option<(&str, &str)> {
+    name.split_once(FOR)
+}
+
 /// An opaque type of a codebase's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opaque {

@@ -78,7 +78,7 @@ fn changes_merge_pick_and_back_out_from_the_command_line() {
     assert!(out.contains("- extra"), "{out}");
     assert_eq!(json(work, &["ls"]), before);
     let e = fails(work, &["back-out", &id]);
-    assert!(e.contains("is not on 'main'"), "{e}");
+    assert!(e.contains("is backed out of 'main' already: extra"), "{e}");
     let e = fails(work, &["pick"]);
     assert!(e.contains("needs `<change>`"), "{e}");
 }

@@ -248,6 +248,34 @@ async fn a_request_offers_only_what_its_branch_adds() {
     assert_eq!(main.keys().map(String::as_str).collect::<Vec<_>>(), ["five", "four", "one", "three"]);
 }
 
+/// Taking a change back is something to offer, and what main took back stays out of it when a
+/// request comes from a branch that still has it.
+#[tokio::test]
+async fn a_request_takes_a_change_back() {
+    let intents = |v: &requests::View| v.changes.iter().map(|c| c.intent.clone()).collect::<Vec<_>>();
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", BASE, "base", "human:ada").await;
+    edit(&mut cb, "main", "fn f(): Int { 10 }", "ten", "agent:claude").await;
+    let ten = cb.changes("main", 1).await.unwrap().changes.remove(0).id;
+    for branch in ["undo", "older"] {
+        cb.fork("main", branch).await.unwrap();
+    }
+    cb.back_out(&ten, "undo", false, "agent:claude").await.unwrap();
+    requests::open(&mut cb, &opening("undo", "Not ten after all"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 1).await.unwrap();
+    assert_eq!(intents(&v), ["Back out \"ten\""]);
+    assert_eq!(v.names.iter().map(|n| (n.name.as_str(), n.derived)).collect::<Vec<_>>(), [("f", false), ("c", true)]);
+    requests::merge(&mut cb, None, 1, "human:ada").await.unwrap();
+
+    edit(&mut cb, "older", "fn h(): Int { f() }", "h", "agent:claude").await;
+    requests::open(&mut cb, &opening("older", "One more"), "agent:claude", None).await.unwrap();
+    let v = requests::view(&mut cb, None, 2).await.unwrap();
+    assert_eq!((intents(&v), v.names.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()), (vec!["h".to_string()], vec!["h"]));
+    requests::merge(&mut cb, None, 2, "human:ada").await.unwrap();
+    let main = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    assert_eq!(cb.view(&main, "f").await.unwrap(), "fn f(): Int {\n  1\n}");
+}
+
 /// It lists every change of the branch that no other depends on, also those that main has, and
 /// not the patch the branch was at.
 #[tokio::test]

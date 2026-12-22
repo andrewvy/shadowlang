@@ -119,8 +119,10 @@ const HELP: &str = "Codebase
   shadow branches [--on main]               what each branch has now, and how far that is ahead of main or behind it
   shadow log | fork <from> <to> | merge <from> [into]   merge adds the changes <from> has to [into]
   shadow changes [branch] [--limit 20]      a branch's changes, newest first, and the conflicts it holds
-  shadow pick <change> [--into main]        add a change, and what it depends on, to a branch
-  shadow back-out <change> [--on main] [--with-dependents]   remove one change; later work stays
+  shadow pick <change> [--into main]        add a change, and what it depends on, to a branch, or bring
+                                            back one that was backed out there
+  shadow back-out <change> [--on main] [--with-dependents]   take one change back; later work stays. This
+                                            is a change too, which a request can offer
   shadow diff <nsA|branch> <nsB|branch>
 
 Requests
