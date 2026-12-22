@@ -50,6 +50,16 @@ After the answer the form is emptied, and a `<dialog>` it is in closes. When som
 
 A search form with `live-auto` asks while someone types, and only the newest answer is shown. `live-address="off"` leaves the address as it is, for a link such as "Show more".
 
+## The contents of a page
+
+Between ordinary pages the browser can already keep the header still, and `ui.page` of `shadowlang/ui` asks it to. Use parts for it when something outside the contents has to last from page to page, such as a player, a chat or a half-written message. Then the contents are a part like any other:
+
+```shadow
+let contents = parts.inside("contents", <h1>Orders</h1>);
+let orders = fn(req: Request) => parts.page(req, [contents], Html.page("Orders", <div><nav><a live="parts" href="/orders">Orders</a></nav>{parts.show(contents)}</div>));
+Text.contains(Response.body(orders(Request.new("GET", "/orders", ""))), "<title>Orders</title>")
+```
+
 ## What stays
 
 Parts are fitted into the page rather than thrown in, so the reader keeps the focus, the scroll position, what they opened and what they are typing. Give the rows of a list an `id`, and each row stays itself when others come and go.
