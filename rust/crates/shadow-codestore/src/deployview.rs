@@ -33,9 +33,9 @@ use shadow_core::nested;
 use shadow_deploy::Trust;
 use shadow_deploy::comments::{self, About, Comment};
 use shadow_deploy::compare::History;
-use shadow_deploy::env::Environments;
+use shadow_deploy::env::{Environments, routed_of};
 use shadow_deploy::lineage::{self, Line, Stand, Step};
-use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evidence_core_hash, record_hash, request_id_of};
+use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, evidence_core_hash, record_hash, request_id_of};
 use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::util::iso;
 use shadow_runtime::schedule;
@@ -262,14 +262,10 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
     let mut out = vec![];
     let made = History::default().made(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned()).await;
     for (env, rec) in recs {
-        // Handler names: a --route table names them; a router's come from the evidence.
+        // Handler names: a --route table names them, and a router the others.
         let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
-        if let Some(h) = &rec.evidence
-            && let Some(ev) = get_json::<Evidence>(store, &format!("evidence/{h}")).await?
-        {
-            for r in ev.routed.unwrap_or_default() {
-                handlers.insert(r.route, r.handler);
-            }
+        for r in routed_of(&mut cb, &rec).await.unwrap_or_default() {
+            handlers.insert(r.route, r.handler);
         }
         let routes: Vec<(&String, &String)> = rec.entries.iter().filter(|(k, _)| is_route(k)).take(MAX_ROUTES).collect();
         let _ = cb.preload(routes.iter().map(|(_, h)| h.as_str())).await;
