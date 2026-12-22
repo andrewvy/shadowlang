@@ -485,6 +485,26 @@ pub enum Value {
 /// The constructor an environment secret's handle is made with: no program can write it.
 pub const ENV_SECRET: &str = "#envSecret";
 
+/// What a handler of `Db` gets of a table: it can pass that on, but not look inside. The program
+/// has it as a `DbKey`, a `DbValue` or a `DbPlan`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Sealed {
+    Key,
+    Row,
+    Plan,
+}
+
+impl Sealed {
+    /// The constructor that it is made with: no program can write it.
+    fn ctor(self) -> &'static str {
+        match self {
+            Sealed::Key => "#dbKey",
+            Sealed::Row => "#dbRow",
+            Sealed::Plan => "#dbPlan",
+        }
+    }
+}
+
 pub struct CtorVal {
     pub c: Str,
     pub a: Vec<Value>,
@@ -896,6 +916,19 @@ impl Value {
                 Value::Ctor(c) if &*c.c == ENV_SECRET => c.a.first().and_then(|n| n.as_str()),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+    /// `v`, which is `what` of the table `t`, for a handler of `Db` to pass on. It is as closed as
+    /// a secret, and only `t` takes it back.
+    pub(crate) fn sealed(what: Sealed, t: &Value, v: Value) -> Value {
+        Value::Secret(Arc::new(Value::ctor(what.ctor(), vec![t.clone(), v])))
+    }
+    /// What is in it, if it is `what` of a table, and that table.
+    pub(crate) fn unsealed(&self, what: Sealed) -> Option<(&Value, &Value)> {
+        let Value::Secret(v) = self else { return None };
+        match &**v {
+            Value::Ctor(c) if &*c.c == what.ctor() => Some((c.a.first()?, c.a.get(1)?)),
             _ => None,
         }
     }

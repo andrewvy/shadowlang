@@ -89,6 +89,45 @@ async fn rows_hold_only_what_a_table_can() {
 }
 
 #[tokio::test]
+async fn a_handler_of_db_only_passes_keys_rows_and_plans_on() {
+    let read = |does: &str| {
+        format!(
+            "fn f(): Int / {{Db, Log}} {{ handle Table.count(ones) with Db {{ read(t, plan) => {{ let rows = Db.read(t, plan); {does}; resume(rows) }} }} }}"
+        )
+    };
+    let write = |does: &str| {
+        format!("fn f(): Unit / {{Db, Log}} {{ handle Table.put(ones, 1, One {{ a: 1 }}) with Db {{ write(cs) => {{ {does}; resume(Db.write(cs)) }} }} }}")
+    };
+    let note = "a handler of `Db` can hold a `DbValue` back or pass it on, but not look inside";
+    let refused = [
+        (read("List.map(rows, fn(r) => r.value.a)"), vec!["S0326", "`DbValue` is opaque", note]),
+        (read("List.map(rows, fn(r) => Log.info(Json.encode(r.value)))"), vec!["S0321", note]),
+        (read("List.map(rows, fn(r) => r.value == r.value)"), vec!["S0321", note]),
+        (read("Log.info(Show.show(rows))"), vec!["S0321", "`DbKey`"]),
+        (read("Log.info(Json.encode(plan))"), vec!["S0321", "`DbPlan`"]),
+        (write("List.map(cs, fn(c) => match c.then { ThenPut(row) => Log.info(Show.show(row)), _ => () })"), vec!["S0321", note]),
+        (write("List.map(cs, fn(c) => c.key == c.key)"), vec!["S0321", "`DbKey`"]),
+        // None can be made, from JSON or as a row's type is.
+        (write("Db.write(List.map(cs, fn(c) => DbChange { ..c, then: ThenPut(One { a: 2 }) }))"), vec!["S0302", "expected `DbValue`, found `One`"]),
+        ("fn f(): List<DbRow> / {Db} { Db.read(Table.ref(ones), Json.from([1])) }".into(), vec!["S0302", "expected `DbPlan`, found `Json`"]),
+        ("fn f(j: Json): Result<DbRow, HttpError> { Json.decode(j) }".into(), vec!["S0321", "`DbKey` is opaque"]),
+        // Or kept for later.
+        ("table t: Table<Int, DbRow>".into(), vec!["rows are data, and DbRow holds a value of type `DbKey`, which cannot be stored"]),
+        ("fn work(r: DbRow): Unit { () }\nfn f(r: DbRow): Unit / {Jobs} { Jobs.enqueue(work, r) }".into(), vec!["S0406", "holds a value of type `DbKey`"]),
+    ];
+    let refused: Vec<(&str, &[&str])> = refused.iter().map(|(src, says)| (src.as_str(), says.as_slice())).collect();
+    all_refused(&refused).await;
+    let held = "fn f(): Int / {Db} {
+  handle { Table.put(ones, 1, One { a: 1 }); Table.count(ones) } with Db(held: List<DbChange> = []) {
+    read(t, plan) => { let rows = Db.read(t, plan); resume(List.filter(rows, fn(_r) => t == Table.ref(ones))) },
+    write(cs) => resume(true, List.concat(held, List.map(cs, fn(c) => DbChange { ..c, expect: ExpectAny }))),
+    return(n) => { Db.write(held); n },
+  }
+}";
+    all_fine(&[held]).await;
+}
+
+#[tokio::test]
 async fn recipes_are_named_and_hold_only_data() {
     all_refused(&[
         (

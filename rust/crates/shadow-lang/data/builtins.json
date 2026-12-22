@@ -292,6 +292,30 @@
    }
   ],
   [
+   "DbKey",
+   {
+    "kind": "type",
+    "name": "DbKey",
+    "opaque": []
+   }
+  ],
+  [
+   "DbValue",
+   {
+    "kind": "type",
+    "name": "DbValue",
+    "opaque": []
+   }
+  ],
+  [
+   "DbPlan",
+   {
+    "kind": "type",
+    "name": "DbPlan",
+    "opaque": []
+   }
+  ],
+  [
    "DbRow",
    {
     "kind": "type",
@@ -300,13 +324,15 @@
      [
       "key",
       {
-       "t": "Json"
+       "t": "named",
+       "h": "DbKey"
       }
      ],
      [
       "value",
       {
-       "t": "Json"
+       "t": "named",
+       "h": "DbValue"
       }
      ]
     ]
@@ -330,7 +356,8 @@
       "ExpectRow",
       [
        {
-        "t": "Json"
+        "t": "named",
+        "h": "DbValue"
        }
       ]
      ]
@@ -347,7 +374,8 @@
       "ThenPut",
       [
        {
-        "t": "Json"
+        "t": "named",
+        "h": "DbValue"
        }
       ]
      ],
@@ -378,7 +406,8 @@
      [
       "key",
       {
-       "t": "Json"
+       "t": "named",
+       "h": "DbKey"
       }
      ],
      [
@@ -6484,7 +6513,8 @@
        "h": "TableRef"
       },
       {
-       "t": "Json"
+       "t": "named",
+       "h": "DbPlan"
       }
      ],
      "ret": {

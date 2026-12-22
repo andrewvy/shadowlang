@@ -54,13 +54,10 @@ fn shuffle(): List<Bool> / {Db} {
 
 fn after(): List<Bool> / {Db} { [Table.get(accounts, "bob") == None, balance("cy") == 1, Table.count(accounts) == 2] }
 
-// The core directly: a batch whose second change expects a row that is not there writes nothing.
+// Several writes that a handler sends as one: nothing is written when one of them expects a row that is not there.
 fn staleBatch(): List<Bool> / {Db} {
-  let t = Table.ref(accounts);
-  let ok = Db.write([
-    DbChange { table: t, key: Json.from("ada"), expect: ExpectAny, then: ThenDelete },
-    DbChange { table: t, key: Json.from("nobody"), expect: ExpectRow(Json.from(1)), then: ThenDelete },
-  ]);
+  let ok = handle { Table.delete(accounts, "ada"); Table.swap(accounts, "nobody", Some(Account { owner: "No", balance: 1 }), None) }
+  with Db(all: List<DbChange> = []) { write(cs) => resume(true, List.concat(all, cs)), return(_) => Db.write(all) };
   [ok, Table.get(accounts, "ada") != None]
 }
 "#;
