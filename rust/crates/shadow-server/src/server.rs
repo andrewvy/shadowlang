@@ -1406,6 +1406,22 @@ fn coding_for(accept: &str) -> Option<&'static str> {
     }
 }
 
+/// `body` in brotli, at a quality that suits a page made for one request.
+///
+/// The encoder gets all of it at once, and the smallest window that holds it. Given the body in
+/// pieces and its usual window, it first clears 8 MB for what may still come, which takes nearly
+/// as long as compressing a page. The answer is as small either way.
+fn brotli(body: &[u8]) -> Option<Vec<u8>> {
+    // Not under 18: up to 16 the encoder looks for matches in another, far slower way.
+    let lgwin = (18..22).find(|w| body.len() <= (1 << w) - 16).unwrap_or(22);
+    let params = brotli::enc::BrotliEncoderParams { quality: 5, lgwin, ..Default::default() };
+    let mut out = Vec::with_capacity(body.len() / 3);
+    let (mut input, mut output) = (vec![0; body.len()], [0; 4096]);
+    let alloc = brotli::enc::StandardAlloc::default();
+    brotli::BrotliCompressCustomAlloc(&mut &body[..], &mut out, &mut input, &mut output, &params, alloc).ok()?;
+    Some(out)
+}
+
 /// Compress an answer's body for a client that accepts it (decision D7: on for text of 1 KiB
 /// or more, in the server, so no program needs to think about it). An `ETag` becomes weak,
 /// since the bytes sent are no longer the body it names.
@@ -1421,11 +1437,7 @@ fn compress(status: u16, mut headers: Vec<(String, String)>, body: Bytes, accept
     headers.push(h("vary", "accept-encoding"));
     let Some(coding) = accept.and_then(coding_for) else { return (headers, body) };
     let out = match coding {
-        "br" => {
-            let mut out = Vec::with_capacity(body.len() / 3);
-            let params = brotli::enc::BrotliEncoderParams { quality: 5, lgwin: 22, ..Default::default() };
-            brotli::BrotliCompress(&mut &body[..], &mut out, &params).ok().map(|_| out)
-        }
+        "br" => brotli(&body),
         _ => {
             use std::io::Write;
             let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(body.len() / 3), flate2::Compression::new(6));
@@ -2334,5 +2346,31 @@ mod route_tests {
         assert!(sig("ANY /x/:id", &["Text".into()]).unwrap().contains("ANY /x/:id answers any method, so its handler takes one Request"));
         assert!(sig("FALLBACK", &[]).unwrap().contains("takes one Request; this one takes nothing"));
         assert!(sig("ROUTER", &[]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod compress_tests {
+    #[test]
+    fn a_page_is_as_small_in_a_window_that_fits_it() {
+        // Text of words that come back now and then, near and far.
+        let mut seed = 7u64;
+        let mut text = String::new();
+        while text.len() < 1 << 20 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            text.push_str(&format!("<li class=\"row\">{}</li>", (seed >> 33) % 5000));
+        }
+        // Around the encoder's first block (64 KiB) and the smallest window.
+        for n in [1, 1024, 65_535, 65_536, 65_537, (1 << 18) - 16, (1 << 18) - 15, 1 << 20] {
+            let body = &text.as_bytes()[..n];
+            let ours = super::brotli(body).unwrap();
+            let mut back = vec![];
+            brotli::BrotliDecompress(&mut &ours[..], &mut back).unwrap();
+            assert!(back == body, "{n} bytes come back as they were");
+            let mut widest = vec![];
+            let params = brotli::enc::BrotliEncoderParams { quality: 5, lgwin: 22, ..Default::default() };
+            brotli::BrotliCompress(&mut &body[..], &mut widest, &params).unwrap();
+            assert!(ours.len() <= widest.len(), "{n} bytes: {} and {}", ours.len(), widest.len());
+        }
     }
 }
