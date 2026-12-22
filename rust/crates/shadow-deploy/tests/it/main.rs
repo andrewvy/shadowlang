@@ -3,6 +3,7 @@
 //! variables) stay in binaries of their own next to this folder.
 
 mod agility;
+mod compare;
 mod fly;
 mod platform;
 mod requests;

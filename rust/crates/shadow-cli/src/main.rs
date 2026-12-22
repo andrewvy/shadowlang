@@ -9,6 +9,7 @@ mod hubcli;
 mod hubmigrate;
 mod libcli;
 mod rehash;
+mod requestcli;
 mod storecli;
 mod vault;
 mod workspace;
@@ -68,7 +69,8 @@ Codebase
   shadow back-out <change> [--on main] [--with-dependents]   remove one change; later work stays
   shadow diff <nsA|branch> <nsB|branch>
   shadow request open <branch> [--into main] --title .. [--description ..]   offer a branch's changes
-  shadow request ls [--state open|merged|closed|all] | show <n>   what a request brings, its names and comments
+  shadow request ls [--state open|merged|closed|all] | show <n> [name..] [--all]   what a request changes: every diff
+                                            of a small one, an outline of a large one; or the diffs of these names
   shadow request comment <n> <text> [--about <name>] | looks-good <n> | revise <n> | merge <n> | close <n> | reopen <n>
   shadow request approve <n> [--key <security key>]   sign off on what it offers (on a Hub without a key: a passkey link)
 
@@ -205,6 +207,7 @@ impl Args {
 }
 
 const SWITCHES: &[&str] = &[
+    "all",
     "any",
     "check",
     "md",
@@ -403,7 +406,19 @@ fn main() -> ExitCode {
         .unwrap_or(ExitCode::FAILURE)
 }
 
+/// Leave quietly when the program reading the output went away (`| head`), which is no error.
+fn stop_with_the_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        if p.payload_as_str().is_some_and(|m| m.starts_with("failed printing to stdout") && m.contains("os error 32")) {
+            std::process::exit(0);
+        }
+        report(p);
+    }));
+}
+
 fn cli_main() -> ExitCode {
+    stop_with_the_reader();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     shadow_libs::set_std_cache_dir(user_cache_dir());
     let json = argv.iter().any(|a| a == "--json");
@@ -1862,66 +1877,7 @@ async fn request_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
             out(json, &text, to_v(&list));
             Ok(0)
         }
-        "show" => {
-            let trust = ws.envs.trust().await?;
-            let mut v = requests::view(&mut ws.envs.cb, trust.as_deref(), num(2)?).await?;
-            v.checks = requests::checks(&mut ws.envs, &v).await?;
-            let mut t = vec![line(&v.request)];
-            if !v.request.description.is_empty() {
-                t.push(format!("\n{}", v.request.description));
-            }
-            t.push(format!("\n{} change(s):", v.changes.len()));
-            for c in &v.changes {
-                t.push(format!("  {}  {}  {}", short_hash(&c.id), c.author, c.intent));
-            }
-            t.extend(requests::names_text(&v, ""));
-            if v.more_names > 0 {
-                t.push(format!("\n... and {} more name(s)", v.more_names));
-            }
-            for h in &v.held {
-                t.push(format!("\nconflict: {} ({} ways)", h.name, h.candidates.len()));
-            }
-            for c in &v.comments {
-                t.push(format!("\n{} {}{}: {}", c.at, c.author, c.name.as_deref().map(|n| format!(" on {n}")).unwrap_or_default(), c.text));
-            }
-            if !v.request.looks_good.is_empty() {
-                t.push(format!("\nlooks good to {}", v.request.looks_good.join(", ")));
-            }
-            if let Some(c) = &v.checks {
-                t.push(format!(
-                    "\nchecks on {} plus this request: {} definitions, {} that no longer check; tests {} of {} pass ({} ran, {} from the cache)",
-                    short_hash(&c.against),
-                    c.definitions,
-                    c.errors,
-                    c.passed,
-                    c.tests,
-                    c.ran,
-                    c.tests - c.ran
-                ));
-                for f in &c.failing {
-                    t.push(format!(
-                        "  fails{}: {}{}",
-                        if f.new { " (new)" } else { "" },
-                        f.name,
-                        f.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default()
-                    ));
-                }
-            }
-            if let Some(a) = &v.approval {
-                let by = if a.approved_by.is_empty() { "nobody yet".to_string() } else { a.approved_by.join(", ") };
-                t.push(format!("\napprovals: {} of {} ({by})", a.approved_by.len(), a.needed));
-            }
-            if v.source_moved == Some(true) {
-                t.push(format!("\n{} has changes this request doesn't offer yet: shadow request revise {}", v.request.source, v.request.n));
-            }
-            match (&v.blocked, v.mergeable) {
-                (Some(b), _) => t.push(format!("\ncan't merge yet: {b}")),
-                (None, true) => t.push(format!("\nready: shadow request merge {}", v.request.n)),
-                _ => {}
-            }
-            out(json, &t.join("\n"), to_v(&v));
-            Ok(0)
-        }
+        "show" => requestcli::show(ws, a, num(2)?, &line, json).await,
         "comment" => {
             let n = num(2)?;
             let on = a.flag("about").map(str::to_string);

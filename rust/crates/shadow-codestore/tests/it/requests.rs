@@ -102,6 +102,53 @@ async fn a_request_is_opened_discussed_and_merged_through_the_store() {
 }
 
 #[tokio::test]
+async fn a_review_reads_an_outline_then_the_rest_a_few_names_at_a_time() {
+    let mut w = world().await;
+    let test = EditRequest { source: Some("test fIsTen { f() == 10 }".into()), author: "agent:a".into(), intent: "Test it".into(), ..Default::default() };
+    w.cb.edit("ten", &test).await.unwrap();
+    let writer = w.writer.clone();
+    let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    let get = |p: &'static str| call(&w, &reader, "GET", p, None);
+
+    // Nothing ran its checks yet, so the outline doesn't say what they would.
+    let (s, v) = get("/v1/requests/1?outline=100").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!((v["names"][0]["name"].as_str(), v["names"][0]["added"].as_u64(), &v["follows"]), (Some("f"), Some(1), &json!(["c"])));
+    assert!(v.get("checks").is_none(), "{v}");
+    assert_eq!(v["changes"][0]["intent"], "Ten instead of one");
+    assert!(v["changes"][0].get("moves").is_none() && v["mergeable"] == true, "{v}");
+    assert!(v["names"][0]["code"][0]["lines"].as_array().is_some_and(|l| l.len() == 4), "{v}");
+    let (_, bare) = get("/v1/requests/1?outline=0").await;
+    assert!(bare["names"][0].get("code").is_none(), "{bare}");
+    let (s, n) = get("/v1/requests/1/names?of=f,c,nope").await;
+    assert_eq!((s, n["names"].as_array().map(Vec::len)), (200, Some(2)), "{n}");
+    assert_eq!(n["names"][0]["code"], v["names"][0]["code"]);
+    let (_, c) = get("/v1/requests/1/checks").await;
+    assert_eq!((c["checks"]["definitions"].as_u64(), c["checks"]["errors"].as_u64()), (Some(3), Some(0)), "{c}");
+    assert_eq!((c["checks"]["passed"].as_u64(), c["checks"]["ran"].as_u64()), (Some(1), Some(1)), "{c}");
+    let (_, v) = get("/v1/requests/1?outline=100").await;
+    assert_eq!((v["checks"]["passed"].as_u64(), v["checks"]["ran"].as_u64()), (Some(1), Some(0)), "{v}");
+
+    // The same between two versions.
+    let main = json!(w.cb.ns_hash_of("main").await.unwrap());
+    let ten = json!(w.cb.ns_hash_of("ten").await.unwrap());
+    let between = format!("from={}&to={}", main.as_str().unwrap(), ten.as_str().unwrap());
+    let (s, d) = call(&w, &reader, "GET", &format!("/v1/compare?{between}&outline=100"), None).await;
+    assert_eq!((s, &d["names"][0]["code"], &d["follows"]), (200, &v["names"][0]["code"], &json!(["c"])), "{d}");
+    assert_eq!(d["changes"][0]["intent"], "Ten instead of one");
+    let (s, d) = call(&w, &reader, "GET", &format!("/v1/compare/names?{between}&of=f"), None).await;
+    assert_eq!((s, &d["names"][0]["code"]), (200, &v["names"][0]["code"]), "{d}");
+
+    // What asks for nothing, or for too much, is told so; without a token nobody reads.
+    for p in ["/v1/requests/1/names", "/v1/requests/1?outline=many", "/v1/compare", "/v1/requests/1?outline=1&since=2", "/v1/requests/1/nope"] {
+        let (s, e) = get(p).await;
+        assert!((400..500).contains(&s) && e["error"]["message"].is_string(), "{p}: {s} {e}");
+    }
+    assert_eq!(call(&w, "no-such-token", "GET", "/v1/compare", None).await.0, 401);
+}
+
+#[tokio::test]
 async fn raw_writes_to_requests_follow_the_same_rules() {
     let mut w = world().await;
     let store = w.cb.store.clone();

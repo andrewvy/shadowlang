@@ -1426,33 +1426,49 @@ impl Environments {
         r
     }
 
-    async fn run_tests_now(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
+    /// Every test's result, when each was kept from an earlier run; None when one would have to run.
+    pub async fn kept_tests(&mut self, ns: &NsMap) -> Result<Option<Vec<TestResult>>> {
         self.cb.load_ns(ns).await?;
+        let tests = self.tests_of(ns);
+        Ok(self.kept(tests).await.into_iter().map(|(_, r)| r).collect())
+    }
+
+    /// The tests of a namespace, as (name, hash), by name.
+    fn tests_of(&self, ns: &NsMap) -> Vec<(String, String)> {
         let mut tests: Vec<(String, String)> =
             ns.iter().filter(|(_, h)| matches!(*self.cb.def(h), Def::Test(_))).map(|(n, h)| (n.clone(), h.clone())).collect();
         tests.sort_by(|a, b| shadow_core::hash::utf16_cmp(&a.0, &b.0).then(shadow_core::hash::utf16_cmp(&a.1, &b.1)));
+        tests
+    }
+
+    /// Each of these tests with the result kept from an earlier run, if there is one.
+    async fn kept(&self, tests: Vec<(String, String)>) -> Vec<((String, String), Option<TestResult>)> {
+        let store = self.store();
+        let found = futures::future::join_all(tests.iter().map(|(_, h)| {
+            let store = store.clone();
+            let key = Self::test_key(h);
+            async move { store.get(&key).await.ok().flatten().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()) }
+        }))
+        .await;
+        let result = |(name, hash): &(String, String), c: Value| TestResult {
+            name: name.clone(),
+            hash: hash.clone(),
+            pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
+            cached: true,
+            error: c.get("error").and_then(Value::as_str).map(str::to_string),
+        };
+        tests.into_iter().zip(found).map(|(t, c)| (t.clone(), c.map(|c| result(&t, c)))).collect()
+    }
+
+    async fn run_tests_now(&mut self, ns: &NsMap, fresh: bool) -> Result<Vec<TestResult>> {
+        self.cb.load_ns(ns).await?;
+        let tests = self.tests_of(ns);
         let mut out = vec![];
         let mut new_results = vec![];
-        let cached: Vec<Option<Value>> = if fresh {
-            vec![None; tests.len()]
-        } else {
-            let store = self.store();
-            futures::future::join_all(tests.iter().map(|(_, h)| {
-                let store = store.clone();
-                let key = Self::test_key(h);
-                async move { store.get(&key).await.ok().flatten().and_then(|o| serde_json::from_str::<Value>(&o.body).ok()) }
-            }))
-            .await
-        };
-        for ((name, h), c) in tests.into_iter().zip(cached) {
-            if let Some(c) = c {
-                out.push(TestResult {
-                    name,
-                    hash: h,
-                    pass: c.get("pass").and_then(Value::as_bool).unwrap_or(false),
-                    cached: true,
-                    error: c.get("error").and_then(Value::as_str).map(str::to_string),
-                });
+        let tests = if fresh { tests.into_iter().map(|t| (t, None)).collect() } else { self.kept(tests).await };
+        for ((name, h), kept) in tests {
+            if let Some(r) = kept {
+                out.push(r);
                 continue;
             }
             let (pass, error) = self.run_test_uncached(&h).await;

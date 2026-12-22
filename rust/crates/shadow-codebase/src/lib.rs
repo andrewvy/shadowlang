@@ -346,7 +346,12 @@ pub struct Codebase {
     /// Loaded definitions whose whole closure is loaded too (`preload`). Nothing is ever
     /// unloaded, so what is here needs no second look.
     whole: HashSet<String>,
+    /// The last merges previewed, newest last: what was asked, and the answer.
+    previews: Vec<(PreviewOf, Preview)>,
 }
+
+/// What a preview depends on: the target's names, its head patch, and what would come in.
+type PreviewOf = (String, Option<String>, Vec<String>);
 
 impl Codebase {
     pub fn new(store: Arc<dyn ObjectStore>) -> Codebase {
@@ -363,6 +368,7 @@ impl Codebase {
             index_dir: None,
             typed: HashSet::new(),
             whole: HashSet::new(),
+            previews: Vec::new(),
         };
         for (name, td) in &shadow_lang::core::tables().typedefs {
             cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));

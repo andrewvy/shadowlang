@@ -21,7 +21,8 @@
 //!
 //! Not here yet: one numbering shared with promotion requests (decision 5).
 
-use crate::records::{Approval, safe_key_id};
+use crate::compare::{Comparison, Outline, Wrote};
+use crate::records::{Approval, TestResult, safe_key_id};
 use crate::trust::{BranchRule, NS_MERGE, Trust};
 use crate::util::{iso, iso_now, now_ms, parse_iso};
 use crate::{Result, err, store_err};
@@ -29,8 +30,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, EditResult, Held, NsMap, Todo};
 use shadow_store::ObjectStore;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+pub use crate::compare::{Entry, NameChange, for_tests};
 pub use crate::diff::{Line, Part, line_diff};
 
 /// Requests `list` returns at most, newest first.
@@ -39,6 +41,8 @@ pub const MAX_LIST: usize = 200;
 pub const MAX_COMMENTS: usize = 500;
 /// Names a view shows with their source.
 pub const MAX_NAMES: usize = 200;
+/// Failing tests named at most.
+const MAX_FAILING: usize = 50;
 /// Longest title and description, and comment.
 pub const MAX_TITLE: usize = 200;
 pub const MAX_TEXT: usize = 20_000;
@@ -129,40 +133,6 @@ pub struct Opening {
     pub description: String,
 }
 
-/// One name a request changes on its target.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NameChange {
-    pub name: String,
-    /// The name it had, when the request only renames it (same hash under a new name).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub renamed_from: Option<String>,
-    pub before: Option<String>,
-    pub after: Option<String>,
-    /// What it is: "fn", "test", "type", "table" or "lib" (of what it was, once removed).
-    pub kind: String,
-    /// A test, or a definition kept for tests (`for_tests`): shown apart from the code.
-    pub for_tests: bool,
-    /// Moved by the merge to follow what a change moved (a caller), not written by a change, or
-    /// written again with the same source: it reads the same and only uses new versions.
-    pub derived: bool,
-    /// The changes that wrote it.
-    pub by: Vec<String>,
-    /// The definition's source, line by line.
-    pub lines: Vec<Line>,
-    /// Its type before and after, as a diff, when a function's type changed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sig: Vec<Line>,
-    /// Effects its type allows now that it didn't (all of them for a new function), and
-    /// effects it no longer allows.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub effects_added: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub effects_removed: Vec<String>,
-    /// The tests that reach it after the merge, by name (empty for tests, types and what is removed).
-    pub tested_by: Vec<String>,
-}
-
 /// A request as its page shows it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,25 +192,34 @@ pub struct Failing {
 /// Run the checks on what merging the request now would give. Tests run through the test
 /// cache, so after the first run only tests whose code changed run again.
 pub async fn checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
-    let Some((against, before, after)) = &v.result else { return Ok(None) };
+    let Some((_, before, after)) = &v.result else { return Ok(None) };
     let tests = envs.run_tests(after).await?;
-    let failed: Vec<&crate::records::TestResult> = tests.iter().filter(|t| !t.pass).collect();
-    let mut failing = vec![];
-    if !failed.is_empty() {
-        let was: std::collections::HashMap<String, bool> = envs.run_tests(before).await?.into_iter().map(|t| (t.name, t.pass)).collect();
-        for t in failed.iter().take(50) {
-            failing.push(Failing { name: t.name.clone(), error: t.error.clone(), new: was.get(&t.name).is_none_or(|p| *p) });
-        }
-    }
-    Ok(Some(Checks {
+    let was = if tests.iter().all(|t| t.pass) { vec![] } else { envs.run_tests(before).await? };
+    Ok(checks_of(v, &tests, &was))
+}
+
+/// The same checks from results kept from earlier runs; None when a test would have to run.
+pub async fn kept_checks(envs: &mut crate::env::Environments, v: &View) -> Result<Option<Checks>> {
+    let Some((_, before, after)) = &v.result else { return Ok(None) };
+    let Some(tests) = envs.kept_tests(after).await? else { return Ok(None) };
+    let was = if tests.iter().all(|t| t.pass) { Some(vec![]) } else { envs.kept_tests(before).await? };
+    Ok(was.and_then(|was| checks_of(v, &tests, &was)))
+}
+
+/// `was` holds the target's own results, needed only when a test fails.
+fn checks_of(v: &View, tests: &[TestResult], was: &[TestResult]) -> Option<Checks> {
+    let (against, _, after) = v.result.as_ref()?;
+    let was: HashMap<&str, bool> = was.iter().map(|t| (t.name.as_str(), t.pass)).collect();
+    let failed = tests.iter().filter(|t| !t.pass).take(MAX_FAILING);
+    Some(Checks {
         against: against.clone(),
         definitions: after.len(),
         errors: v.todos.len(),
         tests: tests.len(),
         passed: tests.iter().filter(|t| t.pass).count(),
         ran: tests.iter().filter(|t| !t.cached).count(),
-        failing,
-    }))
+        failing: failed.map(|t| Failing { name: t.name.clone(), error: t.error.clone(), new: was.get(t.name.as_str()).is_none_or(|p| *p) }).collect(),
+    })
 }
 
 /// How long a merge approval stays good. It names the exact changes offered, so it carries
@@ -768,199 +747,101 @@ pub fn waiting_for(r: &Request, a: &ApprovalState) -> String {
     s
 }
 
-/// Name segments that mark a definition kept for tests (`board.fixture.issue`, `tests.seed`).
-const TEST_SEGMENTS: [&str; 7] = ["test", "tests", "testing", "fixture", "fixtures", "mock", "mocks"];
-
-/// Is a definition part of the tests rather than the code: a test, or named under a segment
-/// such as `fixture` or `tests` (a request's page shows these apart, as tests).
-pub fn for_tests(name: &str, kind: &str) -> bool {
-    kind == "test" || name.split('.').any(|s| TEST_SEGMENTS.iter().any(|t| s.eq_ignore_ascii_case(t)))
-}
-
-fn kind_name(k: Option<shadow_codebase::Kind>) -> &'static str {
-    use shadow_codebase::Kind;
-    match k {
-        Some(Kind::Test) => "test",
-        Some(Kind::Type) => "type",
-        Some(Kind::Table) => "table",
-        Some(Kind::Lib) => "lib",
-        Some(Kind::Fn | Kind::Impl) | None => "fn",
-    }
-}
-
-async fn source_of(cb: &mut Codebase, ns: &NsMap, name: &str) -> String {
-    cb.view(ns, name).await.unwrap_or_default()
-}
-
-async fn name_changes(cb: &mut Codebase, before: &NsMap, after: &NsMap, changes: &[Change]) -> (Vec<NameChange>, usize) {
-    let mut written: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    for c in changes {
-        for n in c.touches().into_keys() {
-            written.entry(n).or_default().push(c.id.clone());
-        }
-    }
-    // Code that only calls things by other names now keeps its hash: its text changed all the same.
-    let mut renames_calls: HashSet<&String> = HashSet::new();
-    for (n, h) in after.iter().filter(|(n, h)| written.contains_key(*n) && before.get(*n) == Some(h)) {
-        if before.written().get(n) != after.written().get(n) && cb.preload([h]).await.is_ok() && source_of(cb, before, n).await != source_of(cb, after, n).await
-        {
-            renames_calls.insert(n);
-        }
-    }
-    let mut names: Vec<&String> = before
-        .keys()
-        .chain(after.keys())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .filter(|n| before.get(*n) != after.get(*n) || renames_calls.contains(n))
-        .collect();
-    // What the changes wrote first, then what followed them; by name within each.
-    names.sort_by(|a, b| written.contains_key(*b).cmp(&written.contains_key(*a)).then_with(|| shadow_core::hash::utf16_cmp(a, b)));
-    // A name a change renamed (or that went away while another came with the same hash) shows
-    // as one entry, under its new name. Renames chain: a -> b, then b -> c is a -> c.
-    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for c in changes {
-        for m in &c.moves {
-            if let shadow_codebase::Move::Rename { from, to, .. } = m {
-                let first = renamed.remove(from).unwrap_or_else(|| from.clone());
-                renamed.insert(to.clone(), first);
-            }
-        }
-    }
-    renamed.retain(|to, from| !before.contains_key(to) && after.contains_key(to) && before.contains_key(from) && !after.contains_key(from));
-    let mut gone: std::collections::HashMap<&String, Vec<&String>> = std::collections::HashMap::new();
-    let taken: HashSet<String> = renamed.values().cloned().collect();
-    for n in names.iter().filter(|n| !after.contains_key(**n) && !taken.contains(**n)) {
-        if let Some(h) = before.get(*n) {
-            gone.entry(h).or_default().push(n);
-        }
-    }
-    let mut by_hash = vec![];
-    for n in names.iter().filter(|n| !before.contains_key(**n) && !renamed.contains_key(**n)) {
-        if let Some(old) = after.get(*n).and_then(|h| gone.get_mut(h)).and_then(|v| (!v.is_empty()).then(|| v.remove(0))) {
-            by_hash.push(((*n).clone(), old.clone()));
-        }
-    }
-    renamed.extend(by_hash);
-    let old_names: HashSet<&String> = renamed.values().collect();
-    names.retain(|n| !old_names.contains(n));
-    let more = names.len().saturating_sub(MAX_NAMES);
-    let names: Vec<&String> = names.into_iter().take(MAX_NAMES).collect();
-    // Which tests reach what this request writes (functions only: a type is reached through them).
-    let targets: HashSet<String> = names
-        .iter()
-        .filter_map(|n| after.get(*n))
-        .filter(|h| matches!(cb.kind_of(h), Some(shadow_codebase::Kind::Fn | shadow_codebase::Kind::Impl) | None))
-        .cloned()
-        .collect();
-    let reaching = cb.tests_reaching(after, &targets).await.unwrap_or_default();
-    let mut out = vec![];
-    for name in names {
-        let from = renamed.get(name).cloned();
-        let old_name = from.as_ref().unwrap_or(name);
-        let (b, a) = (before.get(old_name).cloned(), after.get(name).cloned());
-        let old = if b.is_some() { source_of(cb, before, old_name).await } else { String::new() };
-        let new = if a.is_some() { source_of(cb, after, name).await } else { String::new() };
-        let kind = kind_name(a.as_deref().or(b.as_deref()).and_then(|h| cb.kind_of(h)));
-        let was = if b.is_some() { cb.term_facts(before, old_name).await.ok().flatten() } else { None };
-        let is = if a.is_some() { cb.term_facts(after, name).await.ok().flatten() } else { None };
-        // Its type, when it changed (both versions are functions).
-        let sig = match (&was, &is) {
-            (Some((x, _)), Some((y, _))) if x != y => line_diff(x, y),
-            _ => vec![],
-        };
-        let effs = |f: &Option<(String, Vec<String>)>| f.as_ref().map(|x| x.1.clone()).unwrap_or_default();
-        let (ew, ei) = (effs(&was), effs(&is));
-        let lines = line_diff(&old, &new);
-        let same = from.is_none() && b.is_some() && a.is_some() && sig.is_empty() && lines.iter().all(|l| l.op == " ");
-        let tested_by = if kind == "test" { vec![] } else { a.as_ref().and_then(|h| reaching.get(h)).cloned().unwrap_or_default() };
-        out.push(NameChange {
-            name: name.clone(),
-            renamed_from: from.clone(),
-            kind: kind.into(),
-            for_tests: for_tests(name, kind),
-            before: b,
-            after: a,
-            derived: !written.contains_key(name) || same,
-            by: written.get(name).cloned().unwrap_or_default(),
-            lines,
-            sig,
-            effects_added: ei.iter().filter(|e| !ew.contains(e)).cloned().collect(),
-            effects_removed: ew.iter().filter(|e| !ei.contains(e)).cloned().collect(),
-            tested_by,
-        });
-    }
-    (out, more)
-}
-
-/// Everything a request's page shows.
+/// Everything a request's page shows, with the first MAX_NAMES names' whole sources.
 pub async fn view(cb: &mut Codebase, trust: Option<&Trust>, n: u64) -> Result<View> {
+    let (mut v, diff) = compared(cb, trust, n, None).await?;
+    if let Some(d) = diff {
+        let names: Vec<&String> = d.written.iter().chain(&d.follows).collect();
+        v.more_names = names.len().saturating_sub(MAX_NAMES);
+        v.names = d.read(cb, &names[..names.len().min(MAX_NAMES)]).await;
+    }
+    Ok(v)
+}
+
+/// A request as a review opens it: everything about it, and every name it writes, the first
+/// ones with their code (as many as show `room` lines). `view.names` stays empty.
+pub async fn outline(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, room: usize) -> Result<(View, Outline)> {
+    let (v, diff) = compared(cb, trust, n, since).await?;
+    let o = match diff {
+        Some(d) => d.outline(cb, room).await,
+        None => Outline::default(),
+    };
+    Ok((v, o))
+}
+
+/// What a request does to these names, with their code: the rest of an outline, a few at a time.
+/// Names it doesn't change are left out.
+pub async fn entries(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>, names: &[&str]) -> Result<Vec<Entry>> {
+    let (_, diff) = compared(cb, trust, n, since).await?;
+    Ok(match diff {
+        Some(d) => d.entries(cb, names).await,
+        None => vec![],
+    })
+}
+
+/// A request without its names, and what it changes, compared but not read. `since` compares
+/// with what one of its revisions (1 is the first) would have given instead of with the target:
+/// what changed for someone who read that revision.
+async fn compared(cb: &mut Codebase, trust: Option<&Trust>, n: u64, since: Option<usize>) -> Result<(View, Option<Comparison>)> {
     let (r, _) = need(cb.store.as_ref(), n).await?;
     let comments = comments(cb.store.as_ref(), n).await?;
     let offered = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
     let source_moved = heads_of(cb, &r.source).await?.map(|h| h != offered);
-    if let Some(m) = r.merged.clone() {
-        let mut changes = vec![];
-        for id in &m.changes {
-            changes.push(cb.get_change(id).await?);
+    let earlier = match since {
+        Some(k) if r.merged.is_some() => return Err(err("usage", format!("#{n} is merged; there is nothing to compare revision {k} with"))),
+        Some(k) => {
+            let Some(rev) = k.checked_sub(1).and_then(|i| r.revisions.get(i)) else { return Err(err("missing", format!("#{n} has no revision {k}"))) };
+            Some(rev.heads.clone())
         }
-        let before = cb.get_ns(&m.base).await?;
-        let after = cb.get_ns(&m.result).await?;
-        let (names, more_names) = name_changes(cb, &before, &after, &changes).await;
-        return Ok(View {
-            request: r,
-            changes,
-            names,
-            more_names,
-            held: vec![],
-            todos: vec![],
-            comments,
-            source_moved,
-            mergeable: false,
-            blocked: None,
-            approval: None,
-            checks: None,
-            result: None,
-        });
-    }
-    if cb.get_branch(&r.target).await?.is_none() {
-        let why = format!("branch '{}' is gone", r.target);
-        return Ok(View {
-            request: r,
-            changes: vec![],
-            names: vec![],
-            more_names: 0,
-            held: vec![],
-            todos: vec![],
-            comments,
-            source_moved,
-            mergeable: false,
-            blocked: Some(why),
-            approval: None,
-            checks: None,
-            result: None,
-        });
-    }
-    let p = cb.preview(&r.target, &offered).await?;
-    let (names, more_names) = name_changes(cb, &p.before, &p.ns, &p.changes).await;
-    let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
-    let approval = if r.state == "open" { approval_state(trust, &r, &p.changes, &given, now_ms()) } else { None };
-    let why = blocked(&p).or_else(|| approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&r, a)));
-    let mergeable = r.state == "open" && why.is_none();
-    let result = (r.state == "open").then(|| (p.base.clone(), p.before.clone(), p.ns.clone()));
-    Ok(View {
+        None => None,
+    };
+    let mut v = View {
         request: r,
-        changes: p.changes,
-        names,
-        more_names,
-        held: p.held,
-        todos: p.todos,
+        changes: vec![],
+        names: vec![],
+        more_names: 0,
+        held: vec![],
+        todos: vec![],
         comments,
         source_moved,
-        mergeable,
-        blocked: why,
-        approval,
+        mergeable: false,
+        blocked: None,
+        approval: None,
         checks: None,
-        result,
-    })
+        result: None,
+    };
+    if let Some(m) = &v.request.merged {
+        for id in &m.changes {
+            v.changes.push(cb.get_change(id).await?);
+        }
+        let (before, after) = (cb.get_ns(&m.base).await?, cb.get_ns(&m.result).await?);
+        let wrote: Vec<Wrote> = v.changes.iter().map(Wrote::change).collect();
+        let diff = Comparison::new(cb, before, after, &wrote).await;
+        return Ok((v, Some(diff)));
+    }
+    if cb.get_branch(&v.request.target).await?.is_none() {
+        v.blocked = Some(format!("branch '{}' is gone", v.request.target));
+        return Ok((v, None));
+    }
+    let p = cb.preview(&v.request.target, &offered).await?;
+    let diff = match earlier {
+        Some(heads) => {
+            let was = cb.preview(&v.request.target, &heads).await?;
+            let read: HashSet<&String> = was.changes.iter().map(|c| &c.id).collect();
+            let wrote: Vec<Wrote> = p.changes.iter().filter(|c| !read.contains(&c.id)).map(Wrote::change).collect();
+            Comparison::new(cb, was.ns, p.ns.clone(), &wrote).await
+        }
+        None => {
+            let wrote: Vec<Wrote> = p.changes.iter().map(Wrote::change).collect();
+            Comparison::new(cb, p.before.clone(), p.ns.clone(), &wrote).await
+        }
+    };
+    let given = if trust.is_some() { approvals(cb.store.as_ref(), n).await? } else { vec![] };
+    let open = v.request.state == "open";
+    v.approval = if open { approval_state(trust, &v.request, &p.changes, &given, now_ms()) } else { None };
+    v.blocked = blocked(&p).or_else(|| v.approval.as_ref().filter(|a| !a.covered).map(|a| waiting_for(&v.request, a)));
+    v.mergeable = open && v.blocked.is_none();
+    v.result = open.then_some((p.base, p.before, p.ns));
+    (v.changes, v.held, v.todos) = (p.changes, p.held, p.todos);
+    Ok((v, Some(diff)))
 }
