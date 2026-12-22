@@ -115,6 +115,7 @@ pub fn cond(l: &Layout, c: &Cond) -> Result<Expr, Error> {
             match op {
                 TextOp::Contains => Expr::Contains { col: c, text: needle.clone() },
                 TextOp::StartsWith => Expr::StartsWith { col: c, text: needle.clone() },
+                TextOp::ContainsIgnoreCase => Expr::ContainsIgnoreCase { col: c, text: needle.clone() },
             }
         }
         Cond::And(cs) => Expr::And(cs.iter().map(|c| cond(l, c)).collect::<Result<_, _>>()?),

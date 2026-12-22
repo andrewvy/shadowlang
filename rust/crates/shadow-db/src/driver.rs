@@ -29,7 +29,8 @@ use std::borrow::Cow;
 /// 6: [`Order`] may say where each value of the column goes, and a condition or a sort may read a
 /// value inside a column that holds JSON ([`Place`]).
 /// 7: decimals ([`Kind::Dec`]).
-pub const DRIVER_API: u32 = 7;
+/// 8: [`Expr::ContainsIgnoreCase`].
+pub const DRIVER_API: u32 = 8;
 
 /// How a Shadowlang value is kept in one column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +121,11 @@ pub enum Expr {
     },
     /// The text column starts with this text (case-sensitive).
     StartsWith {
+        col: Place,
+        text: String,
+    },
+    /// The same as `Contains`, with both in small letters.
+    ContainsIgnoreCase {
         col: Place,
         text: String,
     },
@@ -353,6 +359,8 @@ pub struct Dialect {
     pub dec_order: &'static str,
     /// The function that finds text in text: `f(haystack, needle)`, 1-based, 0 when absent.
     pub find_text: &'static str,
+    /// The function that gives a text in small letters, by Unicode's full lower case.
+    pub lower_text: &'static str,
     /// What LIMIT says for "no limit", when only an OFFSET is wanted.
     pub no_limit: &'static str,
 }

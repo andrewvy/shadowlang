@@ -6,17 +6,19 @@
 //! Uses its own SQLite build (rusqlite, bundled), the same on every platform.
 
 use rusqlite::config::DbConfig;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use shadow_db::driver::{Answer, Database, Dialect, DriverModule, Failed, Kind, Lock, SqlDriver, SqlRow, SqlValue, Stmt, Why};
 use shadow_runtime::cells::Dec;
 use shadow_runtime::co::co_await;
+use shadow_runtime::plan::small;
 use std::cmp::Ordering;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as Turns, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
-pub const VERSION: &str = "0.3.0";
+pub const VERSION: &str = "0.4.0";
 
 pub static DIALECT: Dialect = Dialect {
     name: "sqlite",
@@ -47,10 +49,12 @@ pub static DIALECT: Dialect = Dialect {
     // Named by our own statements alone: a table that names it is one that others can't open.
     dec_order: " COLLATE shadow_dec",
     find_text: "instr",
+    // SQLite's own `lower` knows only the letters of ASCII.
+    lower_text: "shadow_lower",
     no_limit: "-1",
 };
 
-pub static DRIVER: DriverModule = DriverModule { api: 7, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
+pub static DRIVER: DriverModule = DriverModule { api: 8, name: "sqlite", version: VERSION, schemes: &["sqlite"], open };
 
 struct Sqlite {
     db: Connection,
@@ -64,6 +68,12 @@ impl Sqlite {
         // has changed the table since, makes it look again.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
         db.create_collation("shadow_dec", by_value)?;
+        // For our own statements alone too (`DIRECTONLY`), not for what a table is made of.
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_DIRECTONLY;
+        db.create_scalar_function("shadow_lower", 1, flags, |c| match c.get_raw(0) {
+            ValueRef::Text(t) => Ok(Some(small(&String::from_utf8_lossy(t)))),
+            _ => Ok(None),
+        })?;
         db.set_prepared_statement_cache_capacity(500);
         Ok(Sqlite { db })
     }

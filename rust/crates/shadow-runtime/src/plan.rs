@@ -12,7 +12,7 @@
 //!   "limit":  50, "offset": 0 }                optional
 //! Cond = { "op": "eq" | "ne" | "lt" | "le" | "gt" | "ge", "path": [f, ..], "value": v }
 //!      | { "op": "in", "path": [f, ..], "values": [v, ..] }
-//!      | { "op": "contains" | "startsWith", "path": [f, ..], "value": "text" }
+//!      | { "op": "contains" | "startsWith" | "containsIgnoreCase", "path": [f, ..], "value": "text" }
 //!      | { "op": "and" | "or", "args": [Cond, ..] } | { "op": "not", "args": [Cond] } | { "op": "all" }
 //! ```
 //!
@@ -31,6 +31,10 @@
 //!   So a condition names the ones it looks for (`in`), and a sort by such a field says where each
 //!   one goes: `"ranks": [{ "value": "Low", "rank": 0 }, ..]`, every value once.
 //! - `contains` and `startsWith` are case-sensitive and take the value literally (no wildcards).
+//!   They look for its code points, which every database can do. So "👍" is found in "👍🏽", though
+//!   `Text.contains`, which matches whole characters, says that it isn't there.
+//! - `containsIgnoreCase` looks for the small letters of the value in the small letters of the
+//!   field: Unicode's full lower case of each text as a whole ([`small`]).
 //! - Every condition is true or false, never unknown: `not` of a comparison with `None` is defined.
 
 use crate::cells::Cell;
@@ -72,6 +76,12 @@ pub enum CmpOp {
 pub enum TextOp {
     Contains,
     StartsWith,
+    ContainsIgnoreCase,
+}
+
+/// A text in small letters, as `containsIgnoreCase` compares it.
+pub fn small(s: &str) -> String {
+    s.to_lowercase()
 }
 
 /// The names on the way to a field in a table, which keeps what is in an opaque type around one
@@ -214,14 +224,19 @@ impl Checker<'_> {
                 let p = path_text(x);
                 Cond::In(col, vs.iter().map(|v| self.value(v, &of, &p)).collect::<Result<_, _>>()?)
             }
-            "contains" | "startsWith" => {
+            "contains" | "startsWith" | "containsIgnoreCase" => {
                 let (col, of) = self.col(x)?;
                 if of != (Compared { is: ColumnType::Text, nullable: false }) {
                     return Err(bad(format!("`{op}` reads a Text field, and `.{}` is not one", path_text(x))));
                 }
                 self.count()?;
                 let Some(v) = x.get("value").and_then(|v| v.as_str()) else { return Err(bad(format!("`{op}` takes text"))) };
-                Cond::Text(col, if op == "contains" { TextOp::Contains } else { TextOp::StartsWith }, v.to_string())
+                let op = match op {
+                    "contains" => TextOp::Contains,
+                    "startsWith" => TextOp::StartsWith,
+                    _ => TextOp::ContainsIgnoreCase,
+                };
+                Cond::Text(col, op, v.to_string())
             }
             "and" | "or" => {
                 let args = x.get("args").and_then(|a| a.as_array()).ok_or_else(|| bad(format!("`{op}` takes a list of conditions")))?;
@@ -232,7 +247,7 @@ impl Checker<'_> {
                 let arg = x.get("args").and_then(|a| a.as_array()).filter(|a| a.len() == 1).map(|a| &a[0]).ok_or_else(|| bad("`not` takes one condition"))?;
                 Cond::Not(Box::new(self.cond(arg, depth + 1)?))
             }
-            other => return Err(bad(format!("unknown condition `{other}`"))),
+            other => return Err(bad(format!("unknown condition `{other}`, which a newer shadowlang/db may ask for and this `shadow` doesn't know"))),
         })
     }
 
@@ -428,6 +443,7 @@ fn holds<T>(c: &Cond, r: &T, get: &dyn Fn(&T, &Col) -> Cell) -> bool {
             Cell::Text(s) => match op {
                 TextOp::Contains => s.contains(needle.as_str()),
                 TextOp::StartsWith => s.starts_with(needle.as_str()),
+                TextOp::ContainsIgnoreCase => small(&s).contains(&small(needle)),
             },
             _ => false,
         },

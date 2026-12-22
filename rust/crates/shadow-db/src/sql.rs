@@ -61,6 +61,11 @@ impl W<'_> {
                 let p = self.param(&SqlValue::Text(text.clone()));
                 format!("{}({}, {p}) = 1", self.d.find_text, at(col))
             }
+            Expr::ContainsIgnoreCase { col, text } => {
+                let p = self.param(&SqlValue::Text(text.clone()));
+                let (find, lower) = (self.d.find_text, self.d.lower_text);
+                format!("{find}({lower}({}), {lower}({p})) > 0", at(col))
+            }
             Expr::And(xs) if xs.is_empty() => "1 = 1".into(),
             Expr::Or(xs) if xs.is_empty() => "1 = 0".into(),
             Expr::And(xs) => format!("({})", xs.iter().map(|x| self.expr(x)).collect::<Vec<_>>().join(" AND ")),
