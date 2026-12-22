@@ -1506,6 +1506,8 @@ impl Render<Tag> { fn render(t: Tag): Html { <span class="badge">{t.name}</span>
 
 `AttributeValue` is the same idea for attribute values.
 
+A function that shows whatever has a look says so with a bound, as in `fn box<t: Render>(x: t): Html { <div>{x}</div> }`. `Render` gives markup without events, so markup with `on:` attributes (below) goes to a function that takes it as `Html`: `fn card(body: Html): Html { <div>{body}</div> }`.
+
 **Forms and live updates.** Pages get their behaviour from a few `live` attributes, read by the live script. Without the script, the page still works as a plain page.
 
 | Attribute | What it does |
