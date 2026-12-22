@@ -796,8 +796,8 @@
    "S0910",
    {
     "title": "alias already in use",
-    "text": "A library is mounted under an alias (`text` for acme/text). The alias must not be a name in the codebase or another library's alias.",
-    "next": "pick another alias with `--as`, or upgrade the library already pinned there"
+    "text": "A library is mounted under an alias (`text` for acme/text), and every name that starts with it (`text.shout`) is the library's. So the alias must not be a name in the codebase or another library's alias, and the codebase can have no names of its own under it.",
+    "next": "pick another alias with `--as`, rename what is in the way, or upgrade the library already pinned there"
    }
   ],
   [

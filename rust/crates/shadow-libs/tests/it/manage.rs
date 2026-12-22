@@ -101,6 +101,53 @@ async fn a_published_library_installs_and_mounts_only_its_exports() {
     assert_eq!(id_of(add_library(&mut app, add("acme/text", Some(&reg), &[])).await).0, "S0910");
 }
 
+/// Code of the app's own under the alias would pass for the library's.
+#[tokio::test]
+async fn a_library_takes_every_name_under_its_alias() {
+    let reg = registry();
+    let mut lib = fresh().await;
+    edit(&mut lib, TEXT_V1).await;
+    publish(&mut lib, &reg, &publisher("agent:acme").await, "acme/text", "1.0.0").await.unwrap();
+    let mut app = fresh().await;
+    app.fork("main", "pinned").await.unwrap();
+    add_library(&mut app, AddOptions { branch: "pinned", ..add("acme/text", Some(&reg), &[]) }).await.unwrap();
+    let pinned = app.ns_hash_of("pinned").await.unwrap();
+    let def = app.get_ns(&pinned).await.unwrap()["text"].clone();
+    edit(&mut app, "fn text.trimmed(t: Text): Text { Text.trim(t) }\nfn long(t: Text): Bool { Text.length(t) > 9 }").await;
+    let (id, says) = id_of(add_library(&mut app, add("acme/text", Some(&reg), &[])).await);
+    assert_eq!(id, "S0910", "{says}");
+    assert!(says.contains("rename `text.trimmed`"), "{says}");
+
+    // The edit that pins it may take a name away from there, and bring none.
+    let pin = |source: &str, renames: &[(&str, &str)]| EditRequest {
+        libs: vec![shadow_codebase::LibChange { alias: "text".into(), def: Some(def.clone()) }],
+        source: Some(source.into()),
+        renames: renames.iter().map(|(from, to)| (from.to_string(), to.to_string())).collect(),
+        author: "human:me".into(),
+        intent: "pin text".into(),
+        ..Default::default()
+    };
+    let leaves = ("text.trimmed", "trimmed");
+    assert_eq!(id_of(app.edit("main", &pin("fn text.long(t: Text): Bool { long(t) }", &[leaves])).await).0, "S0901");
+    assert_eq!(id_of(app.edit("main", &pin("", &[leaves, ("long", "text.long")])).await).0, "S0901");
+    app.edit("main", &pin("", &[leaves])).await.unwrap();
+    let mut names = ns(&mut app).await;
+    let under: Vec<&str> = names.keys().filter(|n| n.starts_with("text.")).map(String::as_str).collect();
+    assert_eq!(under, ["text.banner", "text.shout"]);
+
+    // An older build let it have both. The app's own name can go.
+    let own = names["trimmed"].clone();
+    names.insert("text.trimmed".into(), own);
+    point_at(&mut app, names.clone()).await;
+    assert_eq!(app.own_names(&names).await.unwrap(), ["long", "trimmed", "text.trimmed"]);
+    let rename =
+        |from: &str, to: &str| EditRequest { renames: vec![(from.into(), to.into())], author: "human:me".into(), intent: "x".into(), ..Default::default() };
+    assert_eq!(id_of(app.edit("main", &rename("text.shout", "shout")).await).0, "S0901");
+    app.edit("main", &rename("text.trimmed", "trim")).await.unwrap();
+    let names = ns(&mut app).await;
+    assert_eq!(app.own_names(&names).await.unwrap(), ["long", "trim", "trimmed"]);
+}
+
 /// Installing checks a library's code again, one definition at a time, and asks for what was
 /// published. That includes which parameters a function logs, wherever that function is written.
 #[tokio::test]
