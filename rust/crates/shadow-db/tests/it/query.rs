@@ -96,13 +96,13 @@ fn source() -> String {
     let mut s = format!("{APP}\n");
     for (i, q) in QUERIES.iter().enumerate() {
         s.push_str(&format!(
-            "fn q{i}(): db.Query<Text, Todo> {{ {q} }}\nfn run{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.rows(q{i}()) }}\nfn eval{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.eval(q{i}(), base()) }}\nfn count{i}(): Int / {{Db}} {{ db.count(q{i}()) }}\nfn evalCount{i}(): Int / {{Db}} {{ List.length(db.eval(db.offset(q{i}(), 0), base())) }}\n"
+            "fn q{i}(): db.Query<Text, Todo, {{Db<todos>}}> {{ {q} }}\nfn run{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.rows(q{i}()) }}\nfn eval{i}(): List<TableRow<Text, Todo>> / {{Db}} {{ db.eval(q{i}(), base()) }}\nfn count{i}(): Int / {{Db}} {{ db.count(q{i}()) }}\nfn evalCount{i}(): Int / {{Db}} {{ List.length(db.eval(db.offset(q{i}(), 0), base())) }}\n"
         ));
     }
     // Paging: pages of two, in two orders, put together, are the whole query.
     s.push_str(
         r#"
-fn pages(q: db.Query<Text, Todo>, after: Option<db.Cursor>, fuel: Int): List<Todo> / {Db} {
+fn pages(q: db.Query<Text, Todo, {Db<todos>}>, after: Option<db.Cursor>, fuel: Int): List<Todo> / {Db} {
   let p = db.page(q, 2, after);
   match p.next {
     Some(c) => if fuel > 0 {

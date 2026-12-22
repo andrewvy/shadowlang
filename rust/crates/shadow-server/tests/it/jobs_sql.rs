@@ -55,7 +55,7 @@ async fn a_job_queued_in_a_transaction_runs_only_if_it_went_in() {
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
-    shadow_libs::blessed::pin_source(&mut cb, "main", "agent:a", "shadowlang/db", "0.1.0", &lib, &["Db"]).await.unwrap();
+    shadow_libs::blessed::pin_source(&mut cb, "main", "agent:a", "shadowlang/db", "0.1.0", &lib, &[]).await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
     let req = EditRequest { source: Some(APP.into()), author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     envs.cb.edit("main", &req).await.unwrap();

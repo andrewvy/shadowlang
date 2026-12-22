@@ -11,11 +11,19 @@ fn demo.seed(): Unit / {Db} {
   Table.put(demo.tasks, "d", demo.Task { title: "Post", done: false, due: None })
 }
 
+// Any query over tasks: it performs what the query's table does.
+fn demo.titles<e>(q: db.Query<Text, demo.Task, {e}>): List<Text> / {e} { List.map(db.all(q), fn(t) => t.title) }
+
+// Asking one table performs `Db` for that table alone.
+fn demo.open(n: Int): List<Text> / {Db<demo.tasks>} {
+  demo.titles(db.from(demo.tasks) |> db.where(db.eq(.done, false)) |> db.orderBy(db.desc(.due)) |> db.limit(n))
+}
+
 test demo.keepsSortsAndCuts {
   demo.seed();
-  let titles = fn(q: db.Query<Text, demo.Task>) => List.map(db.all(q), fn(t) => t.title);
+  let titles = fn(q: db.Query<Text, demo.Task, {Db<demo.tasks>}>) => demo.titles(q);
   let open = db.from(demo.tasks) |> db.where(db.eq(.done, false));
-  titles(open |> db.orderBy(db.desc(.due))) == ["Milk", "Rent", "Post"] && titles(open |> db.orderBy(db.asc(.title)) |> db.limit(1)) == ["Milk"] && db.count(open) == 3
+  demo.open(2) == ["Milk", "Rent"] && titles(open |> db.orderBy(db.desc(.due))) == ["Milk", "Rent", "Post"] && titles(open |> db.orderBy(db.asc(.title)) |> db.limit(1)) == ["Milk"] && db.count(open) == 3
     && titles(db.from(demo.tasks) |> db.where(db.or(db.contains(.title, "read"), db.gt(.due, Some(2))))) == ["Milk", "bread"]
 }
 
