@@ -99,6 +99,7 @@ Environments
                                             and answers reads from memory (one machine; others wait for the lease)
                [--tls-cert c.pem --tls-key k.pem]   HTTP/2 over TLS, HTTP/1.1 on the same port
                [--no-background] [--jobs 4]  run no schedules or jobs here | at most N at once (default 4)
+               [--request-memory 256]       MiB the code of one request or job may hold (default 256; 0: no limit)
                [--db sqlite:app.db]         where typed tables live (or SHADOW_DB; also postgres://..); by default
                                             SQLite in the data folder (<--data folder>/sqlite/<env>.db, else
                                             .shadow/data/<env>/app.db); a --data bucket needs --db. Each new
@@ -363,8 +364,9 @@ const MAIN_STACK: usize = 64 * 1024 * 1024;
 /// mimalloc instead of the system allocator: about 1.6 times faster on record-heavy programs,
 /// keeps a free list per thread so evaluation threads don't contend, and builds on Windows,
 /// Linux and macOS alike (see docs/compiling.md, "Memory allocation").
+/// It counts what each thread holds, so a server can stop a request that holds too much.
 #[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static ALLOC: shadow_runtime::memory::Counting<mimalloc::MiMalloc> = shadow_runtime::memory::Counting(mimalloc::MiMalloc);
 
 /// Where `shadow` keeps what it can rebuild, shared by every workspace of this user (today the
 /// std this toolchain builds): SHADOW_CACHE_DIR, else the platform's user cache folder. None with
@@ -2505,6 +2507,10 @@ async fn serve_command(ws: &mut Workspace, a: &Args) -> R<u8> {
     }
     if let Some(n) = a.flag("jobs") {
         opts.background_concurrency = n.parse().ok().filter(|n| *n > 0).ok_or_else(|| err("usage", "--jobs takes a whole number above 0"))?;
+    }
+    if let Some(n) = a.flag("request-memory") {
+        let mib: usize = n.parse().map_err(|_| err("usage", "--request-memory takes a whole number of MiB, or 0 for no limit"))?;
+        opts.request_memory = (mib > 0).then(|| mib.saturating_mul(1 << 20));
     }
     // The Objects effect's store, and where the Seal effect's master key comes from.
     if let Some(o) = a.flag("objects").map(str::to_string).or_else(|| std::env::var("SHADOW_OBJECTS").ok()).filter(|o| !o.is_empty()) {

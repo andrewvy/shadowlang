@@ -15,6 +15,7 @@ pub mod html;
 pub mod http;
 pub mod images;
 pub mod jets;
+pub mod memory;
 pub mod net;
 pub mod netguard;
 pub mod objects;

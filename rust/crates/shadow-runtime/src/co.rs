@@ -112,6 +112,7 @@ struct Restore {
     current: *const CoYielder,
     limit: usize,
     low: usize,
+    memory: isize,
 }
 
 impl Drop for Restore {
@@ -119,6 +120,7 @@ impl Drop for Restore {
         CURRENT.with(|c| c.set(self.current));
         LIMIT.with(|l| l.set(self.limit));
         LOW.with(|l| l.set(self.low));
+        crate::memory::replace(self.memory);
     }
 }
 
@@ -169,16 +171,21 @@ pub(crate) async fn drive<R: 'static, H: Hooks>(body: impl FnOnce() -> R + 'stat
     });
     let mut live = Live { pending: None, co };
     let mut input: Boxed = Box::new(());
+    // What this coroutine may still take of memory: its own, whatever else runs while it waits.
+    let mut memory = crate::memory::left();
     loop {
         let step = {
-            let _restore = Restore { current: CURRENT.with(|c| c.get()), limit: LIMIT.with(|l| l.get()), low: LOW.with(|l| l.get()) };
+            let _restore =
+                Restore { current: CURRENT.with(|c| c.get()), limit: LIMIT.with(|l| l.get()), low: LOW.with(|l| l.get()), memory: crate::memory::left() };
             CURRENT.with(|c| c.set(me.get()));
             LIMIT.with(|l| l.set(limit));
             LOW.with(|l| l.set(low));
+            crate::memory::replace(memory);
             hooks.swap();
             let step = live.co.resume(input);
             hooks.swap();
             low = LOW.with(|l| l.get());
+            memory = crate::memory::left();
             step
         };
         match step {
@@ -265,6 +272,29 @@ mod tests {
             assert_eq!(run(|| down(4000)).await.unwrap(), (1..=4000u64).map(|n| u64::from(n as u8)).sum::<u64>());
             assert_eq!(spare(), 0);
         });
+    }
+
+    #[test]
+    fn each_coroutine_keeps_its_own_memory_figure() {
+        use crate::memory::{left, replace};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        let outside = left();
+        // Both wait while the other runs: what one may still take is not the other's.
+        let waits = |mine: isize, ms: u64| {
+            move || {
+                replace(mine);
+                co_await(tokio::time::sleep(std::time::Duration::from_millis(ms)));
+                left()
+            }
+        };
+        let (a, b) = local.block_on(&rt, async {
+            let a = tokio::task::spawn_local(run(waits(1000, 10)));
+            let b = tokio::task::spawn_local(run(waits(5, 1)));
+            (a.await.unwrap().unwrap(), b.await.unwrap().unwrap())
+        });
+        assert_eq!((a, b), (1000, 5));
+        assert_eq!(left(), outside);
     }
 
     #[test]
