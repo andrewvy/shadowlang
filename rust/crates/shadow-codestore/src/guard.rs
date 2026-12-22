@@ -706,8 +706,8 @@ impl GuardedStore {
             }
             // What ran before it is what people read of it once its environment moved on.
             let cur = self.inner.get(&format!("refs/env/{}", r.env)).await?.and_then(|o| serde_json::from_str::<EnvRecord>(&o.body).ok());
-            if let (Some(before), Some(cur)) = (&r.before, cur.filter(|c| record_hash_is(&r.prev, c)))
-                && *before != entry_changes(&cur.entries, &r.entries)
+            if let Some(cur) = cur.filter(|c| record_hash_is(&r.prev, c))
+                && (r.from != cur.ns || r.before.as_ref().is_some_and(|before| *before != entry_changes(&cur.entries, &r.entries)))
             {
                 return Err(guard(format!("{key}: {} ran something else before it", r.env)));
             }
