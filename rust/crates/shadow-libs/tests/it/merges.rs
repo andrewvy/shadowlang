@@ -173,6 +173,45 @@ async fn code_is_not_left_on_a_library_that_a_merge_takes_away() {
     assert_eq!(has(&mut app, "without").await, ": ");
 }
 
+/// A library goes by another alias on one branch, while another writes code with the one it had.
+#[tokio::test]
+async fn code_follows_a_library_to_its_new_alias() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let mut app = app(&reg, &["work"]).await;
+    app.edit("work", &on("fn twice(): Text { hello.hi() ++ hello.hi() }")).await.unwrap();
+    add_library(&mut app, AddOptions { version: Some("1.0.0"), alias: Some("hey"), ..add("acme/hello", Some(&reg), &[]) }).await.unwrap();
+    edit(&mut app, "fn greet(): Text { hey.hi() ++ \"!\" }").await;
+    remove_library(&mut app, "main", "agent:test", "hello").await.unwrap();
+    for (from, into) in [("work", "main"), ("main", "work")] {
+        let r = app.merge(from, into, "human:me").await.unwrap();
+        assert!(r.todos.is_empty(), "{:?}", r.todos);
+        let ns = names(&mut app, into).await;
+        assert!(app.view(&ns, "twice").await.unwrap().contains("hey.hi() ++ hey.hi()"));
+    }
+    assert_eq!(names(&mut app, "main").await, names(&mut app, "work").await);
+}
+
+/// Code that is left on what a new release no longer has doesn't follow a function of the
+/// codebase's own that is the same.
+#[tokio::test]
+async fn code_left_on_an_older_release_follows_nothing_else() {
+    let reg = registry();
+    greetings(&reg, &publisher("agent:acme").await, "acme/hello").await;
+    let mut app = app(&reg, &[]).await;
+    upgrade(&mut app, &reg, "main", "1.1.0").await.unwrap();
+    edit(&mut app, "fn mine(): Text { \"two of acme/hello\" }\nfn both(): Text { hello.two() ++ mine() }").await;
+    let r = upgrade(&mut app, &reg, "main", "2.0.0").await.unwrap().unwrap();
+    let [t] = &r.todos[..] else { panic!("{:?}", r.todos) };
+    assert!(t.name == "both" && t.error.starts_with("uses `hello.two`, which the new release no longer exports"), "{}", t.error);
+    let before = names(&mut app, "main").await;
+    let r = edit(&mut app, "fn mine(): Text { \"mine\" }").await;
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+    let after = names(&mut app, "main").await;
+    let two = shadow_core::short_hash(&before["mine"]);
+    assert_eq!(app.view(&after, "both").await.unwrap(), format!("fn both(): Text {{\n  {two}() ++ mine()\n}}"));
+}
+
 #[tokio::test]
 async fn a_merge_brings_no_name_of_the_codebases_own_under_an_alias() {
     let reg = registry();

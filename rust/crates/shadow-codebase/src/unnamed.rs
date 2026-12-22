@@ -25,6 +25,11 @@ impl Codebase {
         impl_key(&*self.term(h)?)
     }
 
+    /// Is this an impl without a name of its own?
+    pub(crate) fn nameless(&self, hash: &str) -> bool {
+        self.kind_of(hash) == Some(Kind::Impl) && self.term(hash).is_some_and(|d| impl_key(&d).is_some())
+    }
+
     /// The impls without a name of their own that are `ns`'s, with what each is for.
     fn unnamed_impls<'a>(&self, ns: &'a NsMap) -> impl Iterator<Item = (&'a str, String)> {
         ns.keys().filter(|n| !self.is_pinned(ns, n)).filter_map(|n| Some((n.as_str(), self.is_for(ns, n)?)))

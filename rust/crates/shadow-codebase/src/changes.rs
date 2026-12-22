@@ -917,17 +917,17 @@ fn ns_ops(before: &NsMap, after: &NsMap, written: &HashSet<String>, reworded: im
 /// Do these moves leave every other definition as it is? They do when no name they put in place
 /// held something else, nothing that they took away has no name now, every name their definitions
 /// use holds what it held for the author, and no hash they touch or use has two names (so nothing
-/// needs to say which one code was written with).
+/// needs to say which one code was written with), nor does anything that is said about them.
 fn settled(before: &NsMap, after: &NsMap, applied: &[&Move], renamed: &IndexMap<String, String>, came: &Came) -> bool {
     let differs = |was: &str, is: &str| before.get(was).is_some_and(|b| after.get(is).is_some_and(|a| a != b));
     let moved = |m: &&Move| m.names().iter().any(|n| differs(n, n));
-    let gone = |m: &&Move| matches!(m, Move::Delete { name, .. } if before.contains_key(name) && !after.contains_key(name));
+    let gone = |m: &&Move| m.names().iter().any(|n| before.contains_key(*n) && !after.contains_key(*n) && !renamed.contains_key(*n));
     let mut uses = came.calls.values().flatten();
     let behind = |(h, c): (&String, &Called)| match c {
         Called::By(n) => after.get(n) != Some(h),
         Called::Each(_) => true,
     };
-    if !before.written().is_empty() || applied.iter().any(|m| moved(m) || gone(m)) || renamed.iter().any(|(was, is)| differs(was, is)) || uses.any(behind) {
+    if applied.iter().any(|m| moved(m) || gone(m)) || renamed.iter().any(|(was, is)| differs(was, is)) || uses.any(behind) {
         return false;
     }
     let touched: HashSet<&str> = applied
@@ -944,7 +944,11 @@ fn settled(before: &NsMap, after: &NsMap, applied: &[&Move], renamed: &IndexMap<
         let mut seen = HashSet::new();
         ns.values().filter(|h| touched.contains(h.as_str())).all(|h| seen.insert(h))
     };
-    alone(before) && alone(after)
+    let names: HashSet<&str> = applied.iter().flat_map(|m| m.names()).collect();
+    let said = |(of, m): (&String, &IndexMap<String, Called>)| {
+        names.contains(of.as_str()) || m.iter().any(|(h, c)| touched.contains(h.as_str()) || c.names().iter().any(|n| names.contains(n.as_str())))
+    };
+    alone(before) && alone(after) && !before.written().iter().any(said)
 }
 
 /// A page of a branch's changes, newest first.
@@ -1334,13 +1338,12 @@ impl Codebase {
         if !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await? {
             return Ok((ns, vec![]));
         }
-        let Edited { ns, mut todos, mut stranded, .. } = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;
-        // Whoever left the others behind has said so.
-        stranded.retain(|s| before.contains_key(&s.uses) || before.get(&s.name) != ns.get(&s.name));
+        let Edited { ns, mut todos, stranded, .. } = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;
         self.check_left(&ns, g, &moved.held, &stranded).await?;
         for s in stranded {
             if todos.iter().all(|t| t.name != s.name) {
-                let error = format!("uses `{}`, which is gone; it keeps running the old version until you change it", s.uses);
+                let same = ns.iter().find(|(_, h)| **h == s.hash).map(|(n, _)| format!(". `{n}` has the same code")).unwrap_or_default();
+                let error = format!("uses `{}`, which is gone; it keeps running the old version until you change it{same}", s.uses);
                 todos.push(Todo { hash: ns[&s.name].clone(), name: s.name, error });
             }
         }

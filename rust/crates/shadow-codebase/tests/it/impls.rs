@@ -207,6 +207,28 @@ async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
     replays(&mut cb, "main").await;
 }
 
+/// Code doesn't say what an impl is called that has no name of its own, so it stays with one that
+/// goes and comes back under another.
+#[tokio::test]
+async fn code_stays_with_an_impl_that_is_written_again_for_a_renamed_type() {
+    let show = |ty: &str| format!("impl Show<{ty}> {{ fn show(k: {ty}): Text {{ k.name }} }}");
+    let mut cb = codebase(&[KEY, &show("Key")]).await;
+    cb.fork("main", "x").await.unwrap();
+    saved(&mut cb, "x", "fn shown(k: Key): Text { Show.show(k) }").await;
+    let before = ns(&mut cb, "main").await;
+    delete(&mut cb, "main", "Show.Key").await;
+    let rename = EditRequest { renames: vec![("Key".into(), "Name".into())], author: "agent:a".into(), ..Default::default() };
+    cb.edit("main", &rename).await.unwrap();
+    saved(&mut cb, "main", &show("Name")).await;
+    assert_eq!(ns(&mut cb, "main").await["Show.Name"], before["Show.Key"]);
+    for (from, into) in [("x", "main"), ("main", "x")] {
+        let r = cb.merge(from, into, "agent:a").await.unwrap();
+        assert!(r.todos.is_empty(), "{:?}", r.todos);
+        assert!(ns(&mut cb, into).await.written().is_empty());
+        replays(&mut cb, into).await;
+    }
+}
+
 /// Code that writes plain data as JSON says nothing of the types it writes. It is found by the types
 /// that it, and what it calls, are about.
 #[tokio::test]

@@ -300,6 +300,56 @@ async fn merges_follow_names_in_every_order() {
     assert_eq!(seen.len(), 1);
 }
 
+/// One branch deletes `maxTags`, and another writes code with it. `pageSize` is the same code.
+#[tokio::test]
+async fn code_written_with_a_name_that_is_gone_follows_no_other_name_that_holds_its_body() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "fn pageSize(): Int { 20 }\nfn maxTags(): Int { 20 }\nfn links(): Int { 1 + pageSize() }\n").await;
+    for branch in ["less", "more", "back"] {
+        cb.fork("main", branch).await.unwrap();
+    }
+    let gone = cb.edit("less", &EditRequest { deletes: vec!["maxTags".into()], ..request() }).await.unwrap();
+    cb.edit("more", &source("fn tags(): Int { 2 + maxTags() + pageSize() }")).await.unwrap();
+    for (from, into) in [("less", "more"), ("more", "less")] {
+        let r = cb.merge(from, into, "human:me").await.unwrap();
+        let [t] = &r.todos[..] else { panic!("{:?}", r.todos) };
+        assert_eq!(
+            (t.name.as_str(), t.error.as_str()),
+            ("tags", "uses `maxTags`, which is gone; it keeps running the old version until you change it. `pageSize` has the same code")
+        );
+    }
+    let n = ns_of(&mut cb, "less").await;
+    assert_eq!(n, ns_of(&mut cb, "more").await);
+    let shown = calls(&cb.view(&n, "tags").await.unwrap());
+    assert!(shown[0].starts_with('#') && shown[1] == "pageSize", "{shown:?}");
+    let (ptr, _) = cb.get_branch("less").await.unwrap().unwrap();
+    let heads = cb.branch_set(&ptr).await.unwrap().heads;
+    let made = cb.materialize(&heads).await.unwrap();
+    assert_eq!(cb.put_ns(&made), ptr.ns);
+
+    // An edit of the other name moves what was written with that, and later merges have nothing to
+    // say about the rest.
+    let r = cb.edit("less", &source("fn pageSize(): Int { 50 }")).await.unwrap();
+    assert_eq!(ops(&r), set(["~ pageSize", "> links", "> tags"]));
+    let n = ns_of(&mut cb, "less").await;
+    assert_eq!((value(&cb, &n["links"]), value(&cb, &n["tags"])), (51, 72));
+    cb.edit("back", &source("fn more(): Int { 3 }")).await.unwrap();
+    assert!(cb.merge("back", "less", "human:me").await.unwrap().todos.is_empty());
+
+    // Whoever has the name again calls it, and follows it.
+    let id = cb.change_id(gone.patch.as_deref().unwrap()).await.unwrap();
+    cb.back_out(&id, "more", false, "human:me").await.unwrap();
+    let n = ns_of(&mut cb, "more").await;
+    assert_eq!(calls(&cb.view(&n, "tags").await.unwrap()), ["maxTags", "pageSize"]);
+    let r = cb.edit("more", &source("fn maxTags(): Int { 5 }")).await.unwrap();
+    assert_eq!(ops(&r), set(["~ maxTags", "> tags"]));
+    // Written with the other one, it is that one's.
+    let r = cb.edit("less", &source("fn tags(): Int { 2 + pageSize() }")).await.unwrap();
+    assert!(r.todos.is_empty());
+    let r = cb.edit("less", &source("fn pageSize(): Int { 60 }")).await.unwrap();
+    assert_eq!(ops(&r), set(["~ pageSize", "> links", "> tags"]));
+}
+
 #[tokio::test]
 async fn backing_out_an_edit_gives_its_callers_back_and_no_others() {
     let mut cb = fresh().await;
@@ -583,6 +633,107 @@ async fn any_merges_follow_names() {
             agrees(&mut cb, "main", &m, &format!("seed {seed}, round {round}")).await;
         }
     }
+}
+
+/// Numbers, which often share a body, and sums that call them by name.
+#[derive(Clone, Default)]
+struct Sums {
+    numbers: BTreeMap<String, i64>,
+    /// What each calls: a name, or what that was if it is gone.
+    sums: BTreeMap<String, Vec<Result<String, i64>>>,
+}
+
+impl Sums {
+    fn is_called(&self, name: &str) -> bool {
+        self.sums.values().flatten().any(|c| c.as_ref().is_ok_and(|c| c == name))
+    }
+
+    /// An edit of the names with this letter: of a number, a sum, or one number less.
+    fn edit(&mut self, rng: &mut Rng, letter: char, new: &str) -> EditRequest {
+        let all: Vec<String> = self.numbers.keys().cloned().collect();
+        let own: Vec<String> = all.iter().filter(|n| n.starts_with(letter)).cloned().collect();
+        let free: Vec<String> = own.iter().filter(|n| !self.is_called(n)).cloned().collect();
+        match rng.below(8) {
+            0 | 1 if !free.is_empty() => {
+                let name = rng.pick(&free);
+                self.numbers.remove(name);
+                EditRequest { deletes: vec![name.clone()], ..request() }
+            }
+            2..=4 => {
+                let name = if own.is_empty() || rng.below(3) == 0 { format!("{letter}{new}") } else { rng.pick(&own).clone() };
+                let n = 1 + rng.below(3) as i64;
+                self.numbers.insert(name.clone(), n);
+                source(&format!("fn {name}(): Int {{ {n} }}"))
+            }
+            _ => {
+                let own: Vec<String> = self.sums.keys().filter(|n| n.contains(letter)).cloned().collect();
+                let name = if own.is_empty() || rng.below(3) > 0 { format!("sum.{letter}{new}") } else { rng.pick(&own).clone() };
+                let calls: Vec<String> = (0..1 + rng.below(3)).map(|_| rng.pick(&all).clone()).collect();
+                let text = format!("fn {name}(): Int {{ 0{} }}", calls.iter().map(|c| format!(" + {c}()")).collect::<String>());
+                self.sums.insert(name, calls.into_iter().map(Ok).collect());
+                source(&text)
+            }
+        }
+    }
+}
+
+/// What one branch deletes, the other may have written code with. That stays on what it was, as a
+/// to-do of the merge that brings the two together, and follows nothing else with the same body.
+#[tokio::test]
+async fn any_merges_leave_code_on_what_is_gone() {
+    let mut left = 0;
+    for seed in 1..=10u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407));
+        let mut cb = fresh().await;
+        let mut m = Sums { numbers: ["a1", "a2", "a3", "b1", "b2", "b3"].map(|n| (n.to_string(), 1 + rng.below(2) as i64)).into(), ..Sums::default() };
+        edit(&mut cb, &m.numbers.iter().map(|(n, v)| format!("fn {n}(): Int {{ {v} }}\n")).collect::<String>()).await;
+        for round in 0..6 {
+            let (side, after) = (format!("side{round}"), format!("seed {seed}, round {round}"));
+            cb.fork("main", &side).await.unwrap();
+            // Each side changes names of its own, and calls any.
+            let mut both = Sums::default();
+            for (letter, branch) in [('a', "main"), ('b', side.as_str())] {
+                let mut here = m.clone();
+                for step in 0..1 + rng.below(4) {
+                    let req = here.edit(&mut rng, letter, &format!("{round}{step}"));
+                    cb.edit(branch, &req).await.unwrap_or_else(|e| panic!("{after}: {:?} {}", req.source, e.message()));
+                }
+                both.numbers.extend(here.numbers.into_iter().filter(|(n, _)| n.contains(letter)));
+                both.sums.extend(here.sums.into_iter().filter(|(n, _)| n.contains(letter)));
+            }
+            let mut todos = BTreeSet::new();
+            for (name, calls) in &mut both.sums {
+                for c in calls {
+                    if let Some(n) = c.as_ref().ok().filter(|n| !both.numbers.contains_key(*n)) {
+                        *c = Err(m.numbers[n]);
+                        todos.insert(name.clone());
+                    }
+                }
+            }
+            left += todos.len();
+            m = both;
+
+            for (from, into) in [(side.as_str(), "main"), ("main", side.as_str())] {
+                let r = cb.merge(from, into, "human:me").await.unwrap();
+                assert_eq!(r.todos.iter().map(|t| t.name.clone()).collect::<BTreeSet<_>>(), todos, "{after}, into {into}: {:?}", r.todos);
+                let n = ns_of(&mut cb, into).await;
+                assert_eq!(n.keys().collect::<BTreeSet<_>>(), m.numbers.keys().chain(m.sums.keys()).collect(), "{after}");
+                for (name, called) in &m.sums {
+                    let text = cb.view(&n, name).await.unwrap();
+                    let sum: i64 = called.iter().map(|c| c.as_ref().map_or_else(|n| *n, |c| m.numbers[c])).sum();
+                    assert_eq!(value(&cb, &n[name]), sum, "{after}, into {into}: {text}");
+                    let shown: Vec<Option<String>> = calls(&text).into_iter().map(|c| Some(c).filter(|c| !c.starts_with('#'))).collect();
+                    assert_eq!(shown, called.iter().map(|c| c.clone().ok()).collect::<Vec<_>>(), "{after}, into {into}: {text}");
+                }
+            }
+            let (ptr, _) = cb.get_branch("main").await.unwrap().unwrap();
+            assert_eq!(cb.ns_hash_of(&side).await.unwrap(), ptr.ns, "{after}");
+            let heads = cb.branch_set(&ptr).await.unwrap().heads;
+            let made = cb.materialize(&heads).await.unwrap();
+            assert_eq!(cb.put_ns(&made), ptr.ns, "{after}");
+        }
+    }
+    assert!(left >= 15, "only {left} were left on what is gone");
 }
 
 #[tokio::test]
