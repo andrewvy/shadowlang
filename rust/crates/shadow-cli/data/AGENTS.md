@@ -9,6 +9,7 @@ Look the rest up by name instead of guessing: `shadow doc Table` (any function, 
 ```sh
 shadow ls                        # what is there; shadow ls text finds names and types that have the text
 shadow view name other           # prints code; shadow callers name says who uses it
+shadow lib add shadowlang/db     # once: the db.* functions, which ask a table for some of its rows
 shadow env set dev --router app.router --grant "Db,Clock,Random,Events,Jobs,Net<https://hooks.example.com>"   # once
 shadow edit app.shd --promote    # check and save the file's definitions, run the tests, serve them on dev
 shadow serve dev --port 8080     # serves dev, and picks up each promote by itself
@@ -83,11 +84,12 @@ fn tasks.create(u: User, at: Path<InList>, body: Body<NewTask>): Result<Response
 }
 
 fn tasks.list(_u: User, at: Path<InList>, page: Query<Page>): List<Task> / {Db} {
-  let q = Option.withDefault(page.value.q, "");
-  Table.rows(tasks)
-    |> List.filter(fn(t) => t.list == at.value.list && Text.containsIgnoreCase(t.title, q))
-    |> List.sortBy(fn(t: Task) => 0 - t.at)
-    |> List.take(Int.clamp(Option.withDefault(page.value.limit, 50), 1, 100))
+  db.from(tasks)
+    |> db.where(db.eq(.list, at.value.list))
+    |> db.where(db.contains(.title, Option.withDefault(page.value.q, "")))
+    |> db.orderBy(db.desc(.at))
+    |> db.limit(Int.clamp(Option.withDefault(page.value.limit, 50), 1, 100))
+    |> db.all
 }
 
 fn tasks.get(_u: User, at: Path<TaskAt>): Option<Task> / {Db} { Table.get(tasks, at.value.id) }       // None answers 404
@@ -146,7 +148,7 @@ type Add = { title: Text }                                                // a f
 type Msg = Typed(Text) | Added(Add) | Finished(Int) | Changed(Text)
 
 fn board.load(user: User, list: Text): Board / {Db} {
-  Board { user, list, tasks: List.filter(Table.rows(tasks), fn(t) => t.list == list), draft: "" }
+  Board { user, list, tasks: db.from(tasks) |> db.where(db.eq(.list, list)) |> db.all, draft: "" }
 }
 fn board.update(m: Board, msg: Msg): Board / {Db, Clock, Events} {
   match msg {
@@ -179,7 +181,7 @@ fn board.page(u: User, at: Path<InList>): Response / {Db, Clock, Events} {
 
 - **Handlers** return a `Response`, a `Result<_, HttpError>`, an `Option` (`None` is a 404), `Html`, or any other value (200 with JSON: a record is an object with exactly its fields, `None` is `null`, `Open` is `"Open"`). `Body<T>`, `Query<T>`, `Path<T>` and `FormBody<T>` answer 400 and name the field when a request doesn't fit `T`; the record is in `.value`. Take `req: Request` for anything else.
 - **Effects** come after `/`: every effect a function performs, those of the functions it calls included. An environment has to grant them: `shadow promote` names the ones that are missing, and how to ask for them.
-- **Tables** have no indexes. Filter `Table.rows(t)`, or make the key do the work (`"${list}/${id}"`).
+- **Tables**: `Table.get` finds a row by its key. To find rows by anything else, write a query (`db.from`), which loads only those. `Table.rows` loads the whole table. `db.contains` minds capital letters; for a search that doesn't, filter what the query gives with `Text.containsIgnoreCase`.
 - **Pages**: `Html.page(title, body)` is a whole page that doesn't react. Text in markup is always escaped. Server-sent events: `Response.events(["list.a"])`. WebSockets: `Response.socketWith(topics, onOpen, onMessage)`.
 
 ## Changing a stored type
@@ -205,7 +207,7 @@ definition = "fn" path [ "<" a [":" Trait ["+" Trait]] , .. ">" ] "(" name ":" t
 type     = Int | Text | Bool | Unit | Bytes | Json | List<t> | Option<t> | Result<t, err> | Map<k, v> | Path [<t, ..>]
          | "fn(" t, .. ")" "->" t [ "/" "{" Effect, .. "}" ]
 block    = { "let" name [":" type] "=" expr ";" | "let" pattern "=" expr "else" "{" block "}" ";" | expr ";" } expr
-expr     = 12 | "text ${expr}" | true | () | [a, b] | name | path(args) | expr.field | expr? | expr |> f(rest) | !e
+expr     = 12 | "text ${expr}" | true | () | [a, b] | name | path(args) | expr.field | .field (names a field, for `db`) | expr? | expr |> f(rest) | !e
          | a + b  a - b  a * b  a / b  a % b  a ++ b  a == b  a != b  a < b  a <= b  a && b  a || b
          | "if" e "{" block "}" "else" ( "{" block "}" | "if" .. )      | "match" e "{" pattern "=>" expr, .. "}"
          | "fn(" name [":" type], .. ")" "=>" expr      | "{" block "}"
@@ -214,7 +216,7 @@ pattern  = Case | Case(pattern, ..) | name | _ | 12 | "text"     (every case mus
 comment  = "//" ..      and "///" above a definition for its docs
 ```
 
-There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `from` and `test` are keywords. Only top-level functions can call themselves.
+There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), negative literal (write `0 - 1`) or floating-point number (`Dec` is exact: `Dec.parse("9.99")`). `e?` gives what is inside `Ok` or `Some`, and otherwise ends the function with the `Err` or `None`. A block's last expression has no `;`. `test` is a keyword. Only top-level functions can call themselves.
 
 ## Functions
 
@@ -225,7 +227,8 @@ There is no `return`, loop, `null`, `throw`, assignment, method call (`x.f()`), 
 - **Text** length trim lower upper split join(list, sep) contains startsWith endsWith replace substring(t, from, to) chars words lines isBlank isDigits isLetters isOnly containsIgnoreCase padStart padEnd repeat truncate slug toInt. **Int** toText min max clamp abs pow
 - **Map** empty insert get remove has size keys values toList(pairs: `.first`, `.second`) fromList update merge. **Set** empty insert remove has toList fromList union intersect difference
 - **Json** parse encode from get text int bool list object isNull. **Bytes** fromText toText hex fromHex base64 fromBase64 base64url size
-- **Table** get put insert(only if new: Bool) delete update(t, key, fn(Option<row>) => Option<row>) rows keys count atomic
+- **Table** get getMany(t, keys) put insert(only if new: Bool) delete update(t, key, fn(Option<row>) => Option<row>) rows keys count atomic
+- **db** (a query) from(table) where(q, condition) orderBy(q, order) limit offset (what it gives) all first count rows(with their keys) page(q, size, after) (conditions) eq(.field, value) ne lt le gt ge isIn(.field, list) contains startsWith and or not (orders) asc(.field) desc
 - **Request** header cookie bearer query json body files file fileBytes form method path. **Response** json(status, value) text html(status, page) noContent redirect withHeader withCookieFor expireCookie events status body
 - **HttpError** new(status, message) badRequest unauthorized forbidden notFound conflict
 - **Clock.now()** (milliseconds) **Random.bytes(n)** **Date** of parse iso addDays addMonths weekday **Time** iso parseIso **Crypto** sha256 hmacSha256 equal **Password** hash verify **Validate** required maxLength email range all **Url** encode decode parse

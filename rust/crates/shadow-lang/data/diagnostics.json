@@ -915,6 +915,14 @@
    }
   ],
   [
+   "whole_table",
+   {
+    "group": "suspicious",
+    "summary": "every row of a table is read, and only some of them are used",
+    "text": "`Table.rows(t)` loads the whole table. That is fine where all of it is needed, such as for an export, or where it stays small. To use some of its rows, ask the database for those with the library `shadowlang/db`, and only what the query answers with is loaded:\n\n    List.filter(Table.rows(tasks), fn(t) => t.list == list)          // loads every task\n    db.from(tasks) |> db.where(db.eq(.list, list)) |> db.all        // loads those of one list\n\n`db.first` gives one row, `db.count` how many there are, and `db.orderBy` with `db.limit` the first few: `shadow doc db` has them all. `Table.count(t)` counts a whole table.\n\nYou see this once the library is added (`shadow lib add shadowlang/db`), and not in tests. Where the table stays small, silence it:\n\n    shadow lint allow whole_table --in tasks.open --reason \"never more than twenty\""
+   }
+  ],
+  [
    "unused_variable",
    {
     "group": "suspicious",
