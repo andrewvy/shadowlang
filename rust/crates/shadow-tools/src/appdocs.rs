@@ -10,9 +10,10 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, DocMap, NsMap, TableNames};
 use shadow_core::ast::{Def, Label, Type, plain_name};
 use shadow_core::error::ShadowError;
-use shadow_deploy::env::Environments;
+use shadow_deploy::env::{Environments, behind};
 use shadow_lang::print::print_type;
 use shadow_runtime::{router, schedule};
+use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Box<ShadowError>>;
 
@@ -123,21 +124,23 @@ fn is_named(t: &Type, n: &str) -> bool {
 }
 
 /// How a handler's declared return type answers (see `shadow_runtime::http::render_value`).
-fn answers_of(ret: &Type, show: &dyn Fn(&Type) -> String) -> Vec<Answer> {
+/// `responds`: the parts of its value that the program's `impl Respond` answers, in any way.
+fn answers_of(ret: &Type, responds: &[&str], show: &dyn Fn(&Type) -> String) -> Vec<Answer> {
     let a = |status: u16, kind: &str, ty: Option<String>| Answer { status, kind: kind.into(), ty };
     match ret {
+        _ if responds.contains(&"value") => vec![a(0, "any", None)],
         Type::Unit => vec![a(204, "empty", None)],
         Type::Text => vec![a(200, "text", None)],
         Type::Response => vec![a(0, "any", None)],
         t if is_named(t, "Html") => vec![a(200, "html", None)],
         t if is_named(t, "HttpError") => vec![a(0, "error", None)],
         Type::Option { a: inner } => {
-            let mut out = answers_of(inner, show);
+            let mut out = answers_of(inner, &[], show);
             out.push(a(404, "text", None));
             out
         }
         Type::Named { h, args: Some(args) } if h == "Result" && args.len() == 2 => {
-            let mut out = answers_of(&args[0], show);
+            let mut out = answers_of(&args[0], if responds.contains(&"ok") { &["value"] } else { &[] }, show);
             if is_named(&args[1], "HttpError") {
                 out.push(a(0, "error", None));
             } else if matches!(args[1], Type::Response) {
@@ -167,8 +170,12 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         if route == router::ROUTER {
             continue;
         }
-        let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
         let effects = effects_as_called(&envs.effects_of(hash));
+        // What promote made for a route calls the handler, which is what there is to read.
+        let served = envs.cb.get_def(hash).await?;
+        let made = behind(&envs.cb, &served);
+        let hash = made.as_ref().map_or(hash.as_str(), |m| m.handler);
+        let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         let d = envs.cb.get_def(hash).await?;
         let Def::Fn(t) = &*d else { continue };
@@ -178,12 +185,13 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         let sig = show(&t.sig);
         if schedule::is_schedule_key(route) {
             let (sname, when) = schedule::split_key(route).unwrap_or((route.as_str(), ""));
-            schedules.push(ScheduleDoc { name: sname.into(), when: when.into(), handler: name, hash: hash.clone(), effects, summary: s });
+            schedules.push(ScheduleDoc { name: sname.into(), when: when.into(), handler: name, hash: hash.into(), effects, summary: s });
             continue;
         }
         let (method, path) = route.split_once(' ').unwrap_or((route.as_str(), ""));
         let Type::Fn { params, ret, .. } = &t.sig else { continue };
-        let request = params.len() == 1 && matches!(params[0], Type::Request);
+        // Behind guards, layers or extractors, it is served with the whole request too.
+        let request = matches!(&served.as_term().unwrap_or(t).sig, Type::Fn { params, .. } if matches!(&params[..], [Type::Request]));
         let mut ps = vec![];
         if !request {
             let parts: Vec<&str> = path.split('/').filter(|p| p.starts_with(':') || p.starts_with('*')).collect();
@@ -194,13 +202,17 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
                 }
             }
         }
-        let answers = answers_of(ret, &show);
+        let mut answers = answers_of(ret, made.as_ref().map_or(&[], |m| &m.responds), &show);
+        let any = Answer { status: 0, kind: "any".into(), ty: None };
+        if made.is_some_and(|m| m.guarded) && !answers.contains(&any) {
+            answers.push(any);
+        }
         let page = answers.iter().any(|a| a.kind == "html");
         routes.push(RouteDoc {
             method: method.into(),
             path: path.into(),
             handler: name,
-            hash: hash.clone(),
+            hash: hash.into(),
             sig,
             request,
             params: ps,
@@ -240,8 +252,9 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
 }
 
 /// A JSON Schema for a type as the wire carries it (`to_wire_json`): records are objects,
-/// Option may be null, a sum type is any of its variants' tags.
-fn schema(cb: &Codebase, t: &Type, depth: usize) -> Value {
+/// Option may be null, a sum type is any of its variants' tags, and a type with an `Encode` of its
+/// own is what that says (`written`).
+fn schema(cb: &Codebase, written: &HashMap<String, Type>, t: &Type, depth: usize) -> Value {
     if depth > 8 {
         return json!({});
     }
@@ -251,14 +264,18 @@ fn schema(cb: &Codebase, t: &Type, depth: usize) -> Value {
         Type::Bool => json!({ "type": "boolean" }),
         Type::Unit => json!({ "type": "null" }),
         Type::Json => json!({}),
-        Type::List { a } => json!({ "type": "array", "items": schema(cb, a, depth + 1) }),
-        Type::Option { a } => json!({ "anyOf": [schema(cb, a, depth + 1), { "type": "null" }] }),
+        Type::List { a } => json!({ "type": "array", "items": schema(cb, written, a, depth + 1) }),
+        Type::Option { a } => json!({ "anyOf": [schema(cb, written, a, depth + 1), { "type": "null" }] }),
         Type::Named { h, .. } => match cb.try_def(h).as_deref() {
             Some(Def::Type(td)) => {
-                if let Some(rec) = &td.record {
+                if let Some(t) = written.get(h) {
+                    let mut s = schema(cb, written, t, depth + 1);
+                    s["title"] = json!(plain_name(&td.name));
+                    s
+                } else if let Some(rec) = &td.record {
                     let mut props = Map::new();
                     for (f, ft) in rec {
-                        props.insert(f.clone(), schema(cb, ft, depth + 1));
+                        props.insert(f.clone(), schema(cb, written, ft, depth + 1));
                     }
                     let req: Vec<&String> = rec.iter().filter(|(_, ft)| !matches!(ft, Type::Option { .. })).map(|(f, _)| f).collect();
                     json!({ "type": "object", "title": plain_name(&td.name), "properties": props, "required": req })
@@ -276,6 +293,8 @@ fn schema(cb: &Codebase, t: &Type, depth: usize) -> Value {
 /// Request describe only their path and answers.
 pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &str) -> Result<Value> {
     let app = app_docs(envs, env, map).await?;
+    let ns = envs.cb.get_ns(&app.ns).await?;
+    let written = envs.cb.written_types(&ns);
     let mut paths = Map::new();
     for r in &app.routes {
         if r.method == "ANY" || r.path.is_empty() {
@@ -310,7 +329,7 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
         let mut parameters = vec![];
         let mut body = None;
         for (i, p) in r.params.iter().enumerate() {
-            let s = params_t.get(i).map(|t| schema(&envs.cb, t, 0)).unwrap_or_else(|| json!({ "type": "string" }));
+            let s = params_t.get(i).map(|t| schema(&envs.cb, &written, t, 0)).unwrap_or_else(|| json!({ "type": "string" }));
             if p.place == "path" {
                 parameters.push(json!({ "name": p.name, "in": "path", "required": true, "schema": s }));
             } else {
@@ -342,7 +361,7 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
             let (code, v) = match (a.status, a.kind.as_str()) {
                 (200, "json") => (
                     "200".to_string(),
-                    json!({ "description": "OK", "content": { "application/json": { "schema": ok_t.as_ref().map(|t| schema(&envs.cb, t, 0)).unwrap_or(json!({})) } } }),
+                    json!({ "description": "OK", "content": { "application/json": { "schema": ok_t.as_ref().map(|t| schema(&envs.cb, &written, t, 0)).unwrap_or(json!({})) } } }),
                 ),
                 (200, "text") => ("200".into(), json!({ "description": "OK", "content": { "text/plain": { "schema": { "type": "string" } } } })),
                 (200, "html") => ("200".into(), json!({ "description": "A page", "content": { "text/html": {} } })),
@@ -352,7 +371,7 @@ pub async fn openapi(envs: &mut Environments, env: &str, map: &DocMap, title: &s
                     "4XX".into(),
                     json!({ "description": "An HttpError", "content": { "application/json": { "schema": { "type": "object", "properties": { "error": { "type": "object" } } } } } }),
                 ),
-                _ => ("default".into(), json!({ "description": "The handler's own Response" })),
+                _ => ("default".into(), json!({ "description": "A Response that the handler, or a guard in front of it, builds" })),
             };
             responses.entry(code).or_insert(v);
         }

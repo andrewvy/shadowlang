@@ -365,20 +365,23 @@ pub const STD_SOURCES: &[(&str, &str)] = &[
 /// Releases of std that earlier toolchains shipped, by hash (sh1 and sh2 builds): a codebase that
 /// pinned one still verifies, and `shadow lib upgrade std` moves it to this toolchain's std. Their
 /// source is not shipped: the hash names the release record, which names its namespace and every
-/// export by hash, and the pinned definitions are in the codebase's own store, where verifying
-/// re-checks each of them. corpus/std/<version>/ keeps the source for the test that these hashes
-/// are what that source builds to.
+/// export by hash, and the pinned definitions are in the codebase's own store. corpus/std/0.1.0
+/// keeps the source of the first for the test that these hashes are what it builds to, and
+/// corpus/projects/ a project saved with a later one.
 pub const KNOWN_STD: &[(&str, &str)] = &[
     ("0.1.0", "sh1_2d5344ed9b237f5fd8f3c1a208e209b6"),
     ("0.1.0", "sh2_cc29b45cf1b409c062d3d83791ffc289434decd034f5a731f48ecda6bf83948c"),
     // 0.2.0 had std.Text.chars and std.Bytes.readUint, which 0.3.0 left to the builtins.
     ("0.2.0", "sh1_21443da1dba0c12a91f96a813ddf1ff0"),
     ("0.2.0", "sh2_e34b798a3957e826c5fbc99c5abbbd179df2b173fb7120799759a3dc8e2211f1"),
+    // 0.3.0's opaque types had no JSON of their own: `Json.from` wrote what is inside them.
+    ("0.3.0", "sh1_4aa4eb33931224d34b01bd43fa01d491"),
+    ("0.3.0", "sh2_8573199606bbf0762f2faec3a89a82f24db5e8068c6f199d8dbcf76d6dcfcbe4"),
 ];
 
 /// The standard library's version, which is the toolchain's version. It is part of std's release
 /// record, so changing it changes std's release hash.
-pub const STD_VERSION: &str = "0.3.0";
+pub const STD_VERSION: &str = "0.4.0";
 
 /// The toolchain's version, which is the standard library's version.
 pub fn std_version() -> String {
@@ -567,7 +570,7 @@ pub async fn std_release() -> Result<Arc<StdRelease>> {
 /// every std file: a large part of `shadow lib add` or `lib publish`). tests/known_std.rs
 /// builds std and checks these.
 pub const TOOLCHAIN_STD: &[(&str, &str)] =
-    &[("sh1", "sh1_4aa4eb33931224d34b01bd43fa01d491"), ("sh2", "sh2_8573199606bbf0762f2faec3a89a82f24db5e8068c6f199d8dbcf76d6dcfcbe4")];
+    &[("sh1", "sh1_4ba976bfd648ee7652bd592caa6ffd0b"), ("sh2", "sh2_6c2b64bcc119ed90226af9e38af75c612bee5e880eb255035bfb83b1f7b21353")];
 
 /// The hash of the std this toolchain builds, when it is known without building it (not with
 /// SHADOW_STD_SOURCE, which builds std from another folder).
@@ -658,6 +661,11 @@ pub async fn is_toolchain_std(hash: &str) -> Result<bool> {
         return Ok(h == hash);
     }
     Ok(std_release().await?.hash == hash)
+}
+
+/// Is this the version of a std that an earlier toolchain built?
+pub fn is_earlier_std(version: &str) -> bool {
+    toolchain_std_hash().is_some() && version != STD_VERSION
 }
 
 /// Give a codebase the docs of the standard library this toolchain builds, so names under a
@@ -816,7 +824,18 @@ pub fn grant_form(cb: &Codebase, e: &str) -> String {
 /// Verify a release already in the codebase's store: its signature (or, for the standard
 /// library, that this toolchain builds the same bytes), its exports and dependency pins, no
 /// tables, and every definition it brings in re-checked to the same bytes.
-pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>) -> futures_lite::LocalFut<'a, Result<Verified>> {
+pub async fn verify_release(cb: &mut Codebase, h: &str, memo: &mut HashMap<String, Verified>) -> Result<Verified> {
+    read_release(cb, h, memo, true).await
+}
+
+/// A release that was verified before, when it was pinned here or published. Its definitions are
+/// not checked again: a checker that has become stricter since must not keep a codebase from
+/// moving on to the next release.
+pub async fn verified_before(cb: &mut Codebase, h: &str) -> Result<Verified> {
+    read_release(cb, h, &mut HashMap::new(), false).await
+}
+
+fn read_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMap<String, Verified>, recheck: bool) -> futures_lite::LocalFut<'a, Result<Verified>> {
     Box::pin(async move {
         if let Some(v) = memo.get(h) {
             return Ok(v.clone());
@@ -862,7 +881,7 @@ pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMa
             if &pin.release != drel || &pin.name != dname || &pin.version != dver {
                 return Err(lib_error("S0903", format!("{who}: its pin `{alias}` does not match its record"), &[], &[]));
             }
-            let v = verify_release(cb, drel, memo).await?;
+            let v = read_release(cb, drel, memo, recheck).await?;
             if v.release.exports() != pin.exports {
                 return Err(lib_error(
                     "S0903",
@@ -907,9 +926,10 @@ pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMa
         // Not for the std this toolchain builds: its hash says it is exactly what this
         // toolchain's own checker made (TOOLCHAIN_STD; tests/toolchain_std.rs keeps it right),
         // so checking it again gives the same bytes, and it is on the path of every `init`,
-        // `lib add` and `lib publish`.
-        let own_std = toolchain_std_hash() == Some(h);
-        let owned_checked: &[String] = if own_std { &[] } else { &owned };
+        // `lib add` and `lib publish`. An earlier std is what the checker of its time made, which
+        // may have let more through than this one.
+        let own_std = toolchain_std_hash() == Some(h) || KNOWN_STD.iter().any(|(_, k)| *k == h);
+        let owned_checked: &[String] = if own_std || !recheck { &[] } else { &owned };
         let pending = Default::default();
         let tables = IndexMap::new();
         let env = shadow_codebase::Env::new(cb, &ns, &pending, &tables).with_sealed(sealed.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -932,12 +952,16 @@ pub fn verify_release<'a>(cb: &'a mut Codebase, h: &'a str, memo: &'a mut HashMa
             let mut again = match shadow_lang::typecheck::check_term(&name, &as_refs, is_test, &env) {
                 Ok(r) => r.def,
                 Err(e) => {
-                    return Err(lib_error(
+                    let mut refused = lib_error(
                         "S0903",
                         format!("{who}: `{name}` does not check: {}", e.text),
                         &["do not install it"],
-                        &["the stored definition says one thing and its code another; it was not built by Shadowlang, or was changed after"],
-                    ));
+                        &[
+                            "the stored definition says one thing and its code another: it was not built by Shadowlang, was changed after, or is from an older Shadowlang that allowed this, and needs a new release",
+                        ],
+                    );
+                    refused.detail.insert("definition".into(), json!(name));
+                    return Err(refused);
                 }
             };
             // Stored code refers to everything by hash, what the checker looked up by name

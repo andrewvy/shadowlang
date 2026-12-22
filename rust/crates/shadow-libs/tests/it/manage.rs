@@ -870,12 +870,10 @@ async fn only_a_library_says_who_looks_inside_its_opaque_types() {
     // The release says who may: without that, its own code does not check.
     let stripped = ns(&mut lib).await;
     point_at(&mut lib, stripped).await;
-    let r = publish(&mut lib, &reg, &signer, "acme/mail", "1.2.0").await;
-    let r = match r {
-        Ok(_) => id_of(upgrade_library(&mut app, &up("mail", &reg)).await),
-        Err(e) => id_of::<()>(Err(e)),
-    };
+    let r = id_of(publish(&mut lib, &reg, &signer, "acme/mail", "1.2.0").await);
     assert!(r.0 == "S0903" && r.1.contains("is opaque"), "{r:?}");
+    // Whoever publishes can change their own code, and is told so.
+    assert!(r.1.contains("change it with `shadow edit`") && !r.1.contains("do not install it"), "{r:?}");
 }
 
 #[tokio::test]

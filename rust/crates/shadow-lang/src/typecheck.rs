@@ -9,8 +9,9 @@
 //! checker only borrows the tree, so addresses are stable until it returns.
 
 use crate::core::{
-    DerivedDict, FieldTypes, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, flat_bounds, grant_covers,
-    is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, subst_params, tables, walk_type, wrappable_ops,
+    DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, flat_bounds,
+    grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, plain_encode, subst_params, tables, walk_type,
+    wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels, worth_storing};
@@ -37,6 +38,11 @@ pub trait TypeEnv {
     /// Whether the type comes with a library.
     fn in_library(&self, _h: &str) -> bool {
         false
+    }
+    /// The alias of the library that the type comes with, when this toolchain has a newer
+    /// release of it.
+    fn outdated(&self, _h: &str) -> Option<String> {
+        None
     }
     /// Display name for a ref / bref, for error messages.
     fn term_name(&self, _e: &Expr) -> Option<String> {
@@ -96,15 +102,22 @@ pub struct CheckResult {
     /// The effects the body actually performs.
     pub performed: Vec<String>,
     pub holes: Vec<(String, String)>,
+    /// The types it writes as JSON by their structure alone, and where. `def` says nothing of these.
+    pub written: Vec<(Type, Option<Span>)>,
     /// The definition with the checker's choices filled in: dictionaries for trait bounds and methods.
     pub def: TermDef,
 }
 
-/// Whether values can depend on which impl of the trait their type has: a `std.Map` is in the
-/// order of its keys' `Order`. So all code has to agree on it. The other built-in traits say how
-/// a value is shown or read, and code may differ on that. What a trait of your own is for, only
-/// you know.
+/// Whether all code has to use the same impl of the trait for a type. Values can depend on it: a
+/// `std.Map` is in the order of its keys' `Order`. Or one part of a program writes what another
+/// reads (`Encode` and `Decode`). The other built-in traits say how a value is shown, and code may
+/// differ on that. What a trait of your own is for, only you know.
 pub fn has_to_agree(trait_: &str) -> bool {
+    matches!(trait_, "Encode" | "Decode") || values_depend_on(trait_)
+}
+
+/// Whether values can depend on which impl of the trait their type has.
+pub fn values_depend_on(trait_: &str) -> bool {
     matches!(trait_, "Eq" | "Order" | "Hash") || builtin_typedef(trait_).is_none()
 }
 
@@ -449,6 +462,8 @@ pub struct Checker<'e> {
     deriving: Vec<(String, Type)>,
     /// The types looked at for the first of `deriving`.
     looked_inside: usize,
+    /// The types written as JSON by their structure alone, and where (`CheckResult::written`).
+    written: Vec<(Type, Option<Span>)>,
     /// The effects of each field, for a record literal whose fields aren't written in the order of their names.
     field_effs: HashMap<usize, Vec<Effs>>,
 }
@@ -608,7 +623,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     let mut perf: Vec<String> = performed.into_iter().collect::<IndexSet<_>>().into_iter().collect();
     perf.sort();
     let holes = c.holes.clone().into_iter().map(|(n, t)| (n, c.show(&t))).collect();
-    Ok(CheckResult { effects: declared, performed: perf, holes, def })
+    Ok(CheckResult { effects: declared, performed: perf, holes, written: c.written, def })
 }
 
 /// The dictionary of `trait_` for `t` that code gets where `via` needs it, for a use outside of any
@@ -658,6 +673,7 @@ impl<'e> Checker<'e> {
             getters: HashMap::new(),
             deriving: vec![],
             looked_inside: 0,
+            written: vec![],
             field_effs: HashMap::new(),
         }
     }
@@ -3128,7 +3144,7 @@ impl<'e> Checker<'e> {
                 &[],
             ));
         };
-        if has_to_agree(&itrait)
+        if values_depend_on(&itrait)
             && let Some(callee_def) = self.env.term_def(f)
             && let Some((i, _)) = flat_bounds(callee_def.tparams.as_deref()).get(idx)
             && let Some(held) = self.opaque_of(&callee_def.sig, *i as u32, &mut HashSet::new())
@@ -3244,7 +3260,12 @@ impl<'e> Checker<'e> {
                 ExprKind::Ref { h, .. } => ExprKind::Ref { h: h.clone(), d: Some(ds) },
                 ExprKind::CRef { i, .. } => ExprKind::CRef { i: *i, d: Some(ds) },
                 ExprKind::BRef { name, .. } => ExprKind::BRef { name: name.clone(), d: Some(ds) },
-                ExprKind::Builtin { name, .. } => ExprKind::Builtin { name: name.clone(), d: Some(ds) },
+                ExprKind::Builtin { name, .. } => {
+                    // Plain data: left out (see `writes_json`).
+                    let plain = if let [d] = &ds[..] { plain_encode(d) } else { None };
+                    self.written.extend(plain.map(|t| (t.clone(), w.at.as_deref().map(NodeSpan::span))));
+                    ExprKind::Builtin { name: name.clone(), d: plain.is_none().then_some(ds) }
+                }
                 k => k.clone(),
             };
             Expr { k, span: e.span.clone() }
@@ -3385,7 +3406,11 @@ impl<'e> Checker<'e> {
 
     /// The dictionary of a trait at a type: a bound of this definition, an impl, or the type's structure.
     fn dict_for(&mut self, trait_: &str, t0: &Type, w: &Want) -> CR<Expr> {
-        let t = self.zonk(t0);
+        let mut t = self.zonk(t0);
+        if trait_ == "Encode" {
+            // Nothing says what `Json.from([])` is a list of, as no value of that type is there.
+            t = map_type(t, &mut |x| if matches!(x, Type::Var { .. }) { Type::Unit } else { x });
+        }
         let tn = self.trait_name(trait_);
         if matches!(t, Type::Var { .. }) {
             // A decoder is chosen by the type the caller wants back, so say where that type goes.
@@ -3681,6 +3706,8 @@ impl<'e> Checker<'e> {
                 Ok(slot(e, d))
             }
             Type::Int | Type::Text | Type::Bool | Type::Unit | Type::Json => Ok(x),
+            // Which messages markup sends is not in what it is written as.
+            Type::Named { h, .. } if h == "Html" && trait_ == "Encode" => Ok(x),
             Type::List { a } => Ok(Type::List { a: Box::new(self.desc_derive(trait_, a, whole, w, d)?) }),
             Type::Option { a } => Ok(Type::Option { a: Box::new(self.desc_derive(trait_, a, whole, w, d)?) }),
             Type::Named { h, args } => {
@@ -3952,10 +3979,11 @@ impl<'e> Checker<'e> {
         )
     }
 
-    /// The impls of `Respond` a handler's value answers through, for the Handler dictionary:
-    /// none (so a handler without one keeps the empty dictionary it always had), or three
-    /// places, for the whole value, a `Result`'s `Ok` and its `Err`, each the impl or an empty
-    /// Handler dictionary where there is none. Promote finds the same impls for the route.
+    /// The impls of `Respond` a handler's value answers through, and the `Encode` of what it answers
+    /// as JSON, for the Handler dictionary: none (so a handler that needs none keeps the empty
+    /// dictionary it always had), or three places, for the whole value, a `Result`'s `Ok` and its
+    /// `Err`, each the dictionary or an empty Handler dictionary where there is none. Promote finds
+    /// the same ones for the route.
     fn handler_answers(&mut self, t: &Type, w: &Want) -> CR<Vec<Expr>> {
         let Type::Fn { ret, .. } = t else { return Ok(vec![]) };
         let ret = self.zonk(ret);
@@ -3974,6 +4002,17 @@ impl<'e> Checker<'e> {
                 if own(&x) {
                     found[i + 1] = self.impl_of("Respond", &x, w)?;
                 }
+            }
+        }
+        if let Some((role, json)) = answers_json(&ret)
+            && found[0].is_none()
+            && let at = usize::from(role == "ok")
+            && found[at].is_none()
+        {
+            let d = self.dict_for("Encode", json, w)?;
+            match plain_encode(&d) {
+                Some(t) => self.written.push((t.clone(), w.at.as_deref().map(NodeSpan::span))),
+                None => found[at] = Some(d),
             }
         }
         if found.iter().all(Option::is_none) {
@@ -3998,19 +4037,7 @@ impl<'e> Checker<'e> {
             return Err(self.fail(
                 "S0321",
                 format!("{} is opaque, so it has no structural {}", tick(&outer), tick(&tn)),
-                DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>")))).notes(if h == "Secret" {
-                    vec!["secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into()]
-                } else {
-                    vec![if trait_ == "Decode" {
-                        format!(
-                            "decoding its structure would build {} without the functions the type names: decode plain data (Text, Int, a record of them) and build it with those functions, or write {} and name the impl in the type's `for` list",
-                            tick(&outer),
-                            tick(&format!("impl {tn}<{outer}> {{ ... }}"))
-                        )
-                    } else {
-                        format!("an opaque type decides what it shows: write {} and name the impl in the type's `for` list if it needs to see inside", tick(&format!("impl {tn}<{outer}> {{ ... }}")))
-                    }]
-                }),
+                DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>")))).note(self.opaque_note(trait_, h, &outer)),
                 &[],
             ));
         }
@@ -4036,6 +4063,35 @@ impl<'e> Checker<'e> {
         Ok(own)
     }
 
+    /// How to give an opaque type a trait that it can't have from its structure.
+    fn opaque_note(&self, trait_: &str, h: &str, outer: &str) -> String {
+        let shown = tick(outer);
+        let own = tick(&format!("impl {trait_}<{outer}> {{ ... }}"));
+        match trait_ {
+            "Encode" if h == "Secret" => "a secret cannot be written as JSON; read it with `declassify(s, \"reason\")` first".into(),
+            _ if h == "Secret" => "secrets cannot be shown, ordered or hashed; read one with `declassify(s, \"reason\")` first".into(),
+            "Encode" if builtin_typedef(h).is_some() => format!("{shown} is not data: write what you need of it, such as its name or its URL"),
+            "Encode" if self.env.in_library(h) => {
+                if let Some(alias) = self.env.outdated(h) {
+                    return format!(
+                        "this `{alias}` is older than the toolchain's, which may say how to write {shown} as JSON: run `shadow lib upgrade {alias}`"
+                    );
+                }
+                format!(
+                    "its library does not say how to write {shown} as JSON: write what one of the library's functions gives for it, such as its text, or write {own} with those functions"
+                )
+            }
+            "Encode" => format!(
+                "writing its structure would show what only the functions the type names may see: write {}, and name it in the type's `for` list if it needs to see inside",
+                tick(&format!("impl Encode<{outer}> {{ fn encode(x: {outer}): Text {{ ... }} }}"))
+            ),
+            "Decode" => format!(
+                "decoding its structure would build {shown} without the functions the type names: decode plain data (Text, Int, a record of them) and build it with those functions, or write {own} and name the impl in the type's `for` list"
+            ),
+            _ => format!("an opaque type decides what it shows: write {own} and name the impl in the type's `for` list if it needs to see inside"),
+        }
+    }
+
     fn derivable_field(&mut self, trait_: &str, ft: &Type, tn: &str, outer: &str, seen: &mut HashSet<String>, w: &Want) -> CR<bool> {
         let mut all = |c: &mut Checker, ts: &[Type]| {
             let mut own = false;
@@ -4046,6 +4102,7 @@ impl<'e> Checker<'e> {
         };
         match ft {
             Type::List { a } | Type::Option { a } => all(self, std::slice::from_ref(&**a)),
+            Type::Named { h, .. } if h == "Html" && trait_ == "Encode" => Ok(false),
             Type::Named { h, .. } if self.env.impl_for(trait_, h).is_some() => Ok(true),
             Type::Named { h, args } => {
                 let own = all(self, args.as_deref().unwrap_or_default())?;

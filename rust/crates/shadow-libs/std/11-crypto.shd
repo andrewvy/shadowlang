@@ -44,6 +44,15 @@ pub fn Crypto.Digest.parse(t: Text): Option<Crypto.Digest> {
   }
 }
 
+/// Its text, `"sha256:<hex>"`.
+impl Encode<Crypto.Digest> { fn encode(d: Crypto.Digest): Text { Crypto.Digest.text(d) } }
+
+impl Decode<Crypto.Digest> {
+  fn decode(j: Json): Result<Crypto.Digest, Text> {
+    Option.okOr(Option.andThen(Json.text(j), Crypto.Digest.parse), "expected a digest such as sha256:<lowercase hex>")
+  }
+}
+
 /// Does `data` hash to `d` (with d's algorithm)? Compared in constant time.
 pub fn Crypto.Digest.matches(d: Crypto.Digest, data: Bytes): Bool {
   match Crypto.hash(Crypto.Digest.alg(d), data) {
@@ -93,6 +102,27 @@ pub fn Crypto.PublicKey.scheme(k: Crypto.PublicKey): Text { k.scheme }
 
 /// The key's bytes, in its scheme's encoding.
 pub fn Crypto.PublicKey.bytes(k: Crypto.PublicKey): Bytes { k.key }
+
+/// The key as `<scheme>:<base64url>`, which Crypto.PublicKey.parse reads back.
+pub fn Crypto.PublicKey.text(k: Crypto.PublicKey): Text { Crypto.PublicKey.scheme(k) ++ ":" ++ Bytes.base64url(Crypto.PublicKey.bytes(k)) }
+
+/// Reads PublicKey.text back, and checks the key as Crypto.publicKey does.
+pub fn Crypto.PublicKey.parse(t: Text): Option<Crypto.PublicKey> {
+  let parts = Text.split(t, ":");
+  let scheme = Option.withDefault(List.get(parts, 0), "");
+  if List.length(parts) != 2 { None } else {
+    Option.andThen(Bytes.fromBase64url(Option.withDefault(List.get(parts, 1), "")), fn(b: Bytes) => Result.toOption(Crypto.publicKey(scheme, b)))
+  }
+}
+
+/// Its text, `"ed25519:<base64url>"`.
+impl Encode<Crypto.PublicKey> { fn encode(k: Crypto.PublicKey): Text { Crypto.PublicKey.text(k) } }
+
+impl Decode<Crypto.PublicKey> {
+  fn decode(j: Json): Result<Crypto.PublicKey, Text> {
+    Option.okOr(Option.andThen(Json.text(j), Crypto.PublicKey.parse), "expected a public key such as ed25519:<base64url>")
+  }
+}
 
 /// Whether the key's scheme resists quantum computers (ML-DSA, or a hybrid with it).
 pub fn Crypto.PublicKey.isPostQuantum(k: Crypto.PublicKey): Bool {
@@ -228,4 +258,14 @@ test cryptoWorks {
     && Bytes.hex(Crypto.hmacSha256(Bytes.fromText("Jefe"), Bytes.fromText("what do ya want for nothing?"))) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
     && Bytes.hex(Crypto.derInteger(Option.withDefault(Bytes.fromList([0, 0, 128]), Bytes.empty()))) == "02020080"
     && Crypto.schemeOfCose(0 - 49) == Some("mldsa65") && !Result.isOk(Crypto.publicKey("ed25519", abc))
+}
+
+test digestsAndKeysAreJson {
+  let d = Crypto.sha256(Bytes.fromText("abc"));
+  let k = Bytes.fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") |> Option.andThen(fn(b: Bytes) => Result.toOption(Crypto.publicKey("ed25519", b)));
+  let digest: Result<Crypto.Digest, HttpError> = Json.decode(Json.from(d));
+  let key: Result<Option<Crypto.PublicKey>, HttpError> = Json.decode(Json.from(k));
+  let bad: Result<Crypto.PublicKey, HttpError> = Json.decode(Json.from("ed25519:YWJj"));
+  Json.encode(d) == Json.encode(Crypto.Digest.text(d)) && Json.encode(k) == "\"ed25519:11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"" && Option.isSome(k)
+    && Result.toOption(digest) == Some(d) && Result.toOption(key) == Some(k) && !Result.isOk(bad)
 }

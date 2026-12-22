@@ -25,22 +25,66 @@ fn api.home(): Html { <p>Hi</p> }
 fn nightly(): Unit / {Log} { Log.info("tick") }
 "#;
 
-#[tokio::test]
-async fn an_environment_documents_its_routes_schedules_and_tables() {
+/// `app` promoted to prod with these routes and grants.
+async fn promoted(app: &str, routes: &[(&str, &str)], grants: &[&str]) -> (Environments, tempfile::TempDir) {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let dir = tempfile::tempdir().unwrap();
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();
-    cb.edit("main", &EditRequest { source: Some(APP.into()), author: "human:a".into(), intent: "app".into(), ..Default::default() }).await.unwrap();
+    cb.edit("main", &EditRequest { source: Some(app.into()), author: "human:a".into(), intent: "app".into(), ..Default::default() }).await.unwrap();
     let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store).unwrap(), EnvOptions::default());
-    let routes: IndexMap<String, String> =
-        [("GET /notes/:id", "api.note"), ("PUT /notes/:id", "api.save"), ("GET /", "api.home"), ("SCHEDULE nightly daily at 03:00 UTC", "nightly")]
-            .into_iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
-    envs.create("prod", Some(routes), Some(vec!["Db".into(), "Log".into()]), None, "human:a").await.unwrap();
+    let routes: IndexMap<String, String> = routes.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    envs.create("prod", Some(routes), Some(grants.iter().map(|g| g.to_string()).collect()), None, "human:a").await.unwrap();
     let h = envs.cb.ns_hash_of("main").await.unwrap();
     envs.promote("prod", &h, "human:a", PromoteOptions::default()).await.unwrap();
+    (envs, dir)
+}
+
+/// What a route says is read from its handler, whatever promote made to serve it: a route through
+/// a guard or an impl is served by a definition of its own.
+#[tokio::test]
+async fn a_route_is_documented_from_its_handler() {
+    const APP: &str = r#"
+        opaque type Token = { raw: Text } for token.make, Encode.Token
+        fn token.make(raw: Text): Token { Token { raw: raw } }
+        impl Encode<Token> { fn encode(t: Token): Text { "tok:" ++ t.raw } }
+        type Note = { id: Int, by: Token }
+        type Teapot = { size: Int }
+        impl Respond<Teapot> { fn respond(t: Teapot): Response { Response.text(418, "short") } }
+
+        /// Reads one note.
+        fn api.note(req: Request): Option<Note> { Some(Note { id: 1, by: token.make("a") }) }
+        fn api.tea(req: Request): Teapot { Teapot { size: 1 } }
+        fn api.signedIn(req: Request): Result<Text, HttpError> { Ok("me") }
+        fn api.mine(me: Text, req: Request): List<Note> { [] }
+        fn api.router(): Router { Router.routes([
+          Route.get("/notes/:id", api.note), Route.get("/tea", api.tea), Route.with(api.signedIn, Router.routes([Route.get("/mine", api.mine)]))
+        ]) }
+    "#;
+    let (mut envs, _dir) = promoted(APP, &[("ROUTER", "api.router")], &[]).await;
+    let map = envs.cb.doc_map("main").await.unwrap();
+    let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();
+    let r: Vec<String> = app
+        .routes
+        .iter()
+        .map(|r| {
+            let answers: Vec<String> = r.answers.iter().map(|a| format!("{} {}", a.status, a.ty.as_deref().unwrap_or(&a.kind))).collect();
+            format!("{} {}: {} {}", r.path, r.handler, r.request, answers.join(", "))
+        })
+        .collect();
+    assert_eq!(r, ["/mine api.mine: true 200 List<Note>, 0 any", "/notes/:id api.note: true 200 Note, 404 text", "/tea api.tea: true 0 any"]);
+    assert_eq!((app.routes[1].summary.as_str(), app.routes[1].sig.as_str()), ("Reads one note.", "fn(Request) -> Option<Note>"));
+
+    // A type is written as its own `Encode` says.
+    let oa = shadow_tools::appdocs::openapi(&mut envs, "prod", &map, "Notes").await.unwrap();
+    let note = &oa["paths"]["/notes/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+    assert_eq!((note["by"]["type"].as_str(), note["by"]["title"].as_str(), note["id"]["type"].as_str()), (Some("string"), Some("Token"), Some("integer")));
+}
+
+#[tokio::test]
+async fn an_environment_documents_its_routes_schedules_and_tables() {
+    let routes = [("GET /notes/:id", "api.note"), ("PUT /notes/:id", "api.save"), ("GET /", "api.home"), ("SCHEDULE nightly daily at 03:00 UTC", "nightly")];
+    let (mut envs, _dir) = promoted(APP, &routes, &["Db", "Log"]).await;
     let map = envs.cb.doc_map("main").await.unwrap();
 
     let app = shadow_tools::appdocs::app_docs(&mut envs, "prod", &map).await.unwrap();

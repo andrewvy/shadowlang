@@ -63,26 +63,26 @@ pub fn db.cmpText(x: Text, y: Text): Ordering {
 
 pub opaque type db.Cond<r> = { node: db.Node, test: fn(r) -> Bool } for db.compareWith, db.isIn, db.contains, db.startsWith, db.and, db.or, db.not, db.always, db.holds, db.condNode
 
-pub fn db.compareWith<r, a>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): db.Cond<r> {
+pub fn db.compareWith<r, a: Encode>(op: Text, f: Field<r, a>, v: a, keep: fn(Ordering) -> Bool): db.Cond<r> {
   let j = Json.from(v);
   db.Cond { node: db.node(op, Field.path(f), j, [], []), test: fn(x: r) => keep(db.cmp(Json.from(Field.get(f, x)), j)) }
 }
 
 // The field equals the value. Comparing an Option field with None finds the rows without one.
-pub fn db.eq<r, a: Eq>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("eq", f, v, fn(o) => o == Equal) }
+pub fn db.eq<r, a: Eq + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("eq", f, v, fn(o) => o == Equal) }
 
-pub fn db.ne<r, a: Eq>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ne", f, v, fn(o) => o != Equal) }
+pub fn db.ne<r, a: Eq + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ne", f, v, fn(o) => o != Equal) }
 
-pub fn db.lt<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("lt", f, v, fn(o) => o == Less) }
+pub fn db.lt<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("lt", f, v, fn(o) => o == Less) }
 
-pub fn db.le<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("le", f, v, fn(o) => o != Greater) }
+pub fn db.le<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("le", f, v, fn(o) => o != Greater) }
 
-pub fn db.gt<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("gt", f, v, fn(o) => o == Greater) }
+pub fn db.gt<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("gt", f, v, fn(o) => o == Greater) }
 
-pub fn db.ge<r, a: Order>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ge", f, v, fn(o) => o != Less) }
+pub fn db.ge<r, a: Order + Encode>(f: Field<r, a>, v: a): db.Cond<r> { db.compareWith("ge", f, v, fn(o) => o != Less) }
 
 // The field is one of the values (at most 1,000).
-pub fn db.isIn<r, a: Eq>(f: Field<r, a>, vs: List<a>): db.Cond<r> {
+pub fn db.isIn<r, a: Eq + Encode>(f: Field<r, a>, vs: List<a>): db.Cond<r> {
   let js = List.map(vs, fn(v) => Json.from(v));
   db.Cond {
     node: db.node("in", Field.path(f), Json.from(()), js, []),
@@ -125,11 +125,11 @@ pub fn db.condNode<r>(c: db.Cond<r>): db.Node { c.node }
 
 pub opaque type db.Sort<r> = { sort: db.SortJ, cell: fn(r) -> Json } for db.asc, db.desc, db.sortJ, db.sortCell, db.isDesc
 
-pub fn db.asc<r, a: Order>(f: Field<r, a>): db.Sort<r> {
+pub fn db.asc<r, a: Order + Encode>(f: Field<r, a>): db.Sort<r> {
   db.Sort { sort: db.SortJ { path: Field.path(f), desc: false }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
 }
 
-pub fn db.desc<r, a: Order>(f: Field<r, a>): db.Sort<r> {
+pub fn db.desc<r, a: Order + Encode>(f: Field<r, a>): db.Sort<r> {
   db.Sort { sort: db.SortJ { path: Field.path(f), desc: true }, cell: fn(x: r) => Json.from(Field.get(f, x)) }
 }
 
@@ -193,7 +193,7 @@ pub type db.Page<r> = { rows: List<r>, next: Option<db.Cursor> }
 
 // One page of n rows after the cursor (the first page with None), in the query's order.
 // Keyset paging: a page is found by the last row's sort values and key, never by counting rows.
-pub fn db.page<k, r>(q: db.Query<k, r>, n: Int, after: Option<db.Cursor>): db.Page<r> / {Db} {
+pub fn db.page<k: Encode, r>(q: db.Query<k, r>, n: Int, after: Option<db.Cursor>): db.Page<r> / {Db} {
   let at = Option.map(after, fn(c) => c.at);
   let got = Table.query(q.table, db.plan(db.Query { after: at, limit: Some(n + 1), offset: 0, ..q }));
   let rows = db.take(got, n);
@@ -221,7 +221,7 @@ pub fn db.cursorFrom(t: Text): Option<db.Cursor> {
 
 // The query run over rows in memory, with the query's own Shadowlang meaning. Tests use it
 // for tables they hold in a list, and every driver must answer the same.
-pub fn db.eval<k, r>(q: db.Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
+pub fn db.eval<k: Encode, r>(q: db.Query<k, r>, rows: List<TableRow<k, r>>): List<TableRow<k, r>> {
   let kept = List.filter(rows, fn(row) => List.isEmpty(List.filter(q.conds, fn(c) => !db.holds(c, row.value))) && db.isAfter(q.sorts, q.after, row));
   let sorted = db.sortWith(kept, fn(a, b) => db.cmpRows(q.sorts, a, b));
   let skipped = db.drop(sorted, q.offset);
@@ -231,7 +231,7 @@ pub fn db.eval<k, r>(q: db.Query<k, r>, rows: List<TableRow<k, r>>): List<TableR
   }
 }
 
-pub fn db.cmpRows<k, r>(sorts: List<db.Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
+pub fn db.cmpRows<k: Encode, r>(sorts: List<db.Sort<r>>, a: TableRow<k, r>, b: TableRow<k, r>): Ordering {
   let byKey = db.cmp(Json.from(a.key), Json.from(b.key));
   List.fold(List.reverse(sorts), byKey, fn(later, s) => {
     let o = db.cmp(db.sortCell(s, a.value), db.sortCell(s, b.value));
@@ -249,7 +249,7 @@ pub fn db.flip(o: Ordering): Ordering {
 }
 
 // Whether a row comes after the cursor position in the order.
-pub fn db.isAfter<k, r>(sorts: List<db.Sort<r>>, after: Option<db.After>, row: TableRow<k, r>): Bool {
+pub fn db.isAfter<k: Encode, r>(sorts: List<db.Sort<r>>, after: Option<db.After>, row: TableRow<k, r>): Bool {
   match after {
     None => true,
     Some(at) => db.afterFrom(sorts, at.values, at.key, row),
@@ -257,7 +257,7 @@ pub fn db.isAfter<k, r>(sorts: List<db.Sort<r>>, after: Option<db.After>, row: T
 }
 
 // The row's position against the cursor's, field by field, then by key.
-pub fn db.afterFrom<k, r>(sorts: List<db.Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
+pub fn db.afterFrom<k: Encode, r>(sorts: List<db.Sort<r>>, vals: List<Json>, key: Json, row: TableRow<k, r>): Bool {
   let byKey = db.cmp(Json.from(row.key), key);
   let o = List.fold(List.reverse(List.range(0, List.length(sorts))), byKey, fn(later, i) => match List.get(sorts, i) {
     Some(s) => {

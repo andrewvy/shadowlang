@@ -2,7 +2,7 @@
 //! source. Names are resolved at view time, so a
 //! rename shows up everywhere at once.
 
-use crate::core::{eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, msg_only_param, parse_local_eff, pat_binds};
+use crate::core::{eff_param_index, is_builtin_typedef, is_eff_param, is_local_eff, msg_only_param, parse_local_eff, pat_binds, written_scalar};
 use serde_json::Value;
 use shadow_core::ast::{Def, Expr, ExprKind, Label, LibDef, Pat, TParam, TableDef, TermDef, Type, TypeDef};
 use shadow_core::short_hash;
@@ -290,8 +290,12 @@ fn print_impl(name: &str, d: &TermDef, h: &str, names: &dyn Names) -> String {
             let ExprKind::Lam { params, body: b } = &lam.k else { return format!("  fn {m}(): _ {{ {} }}", p.expr(lam, &[], 2)) };
             let ps: Vec<String> = params.iter().map(|x| format!("{}: {}", x.n, print_type(&x.t, names, None, &tps))).collect();
             let scope: Vec<String> = params.iter().map(|x| x.n.clone()).collect();
-            let (rt, inner) = match &b.k {
-                ExprKind::Let { t: Some(t), value, body, .. } if matches!(body.k, ExprKind::Local { i: 0 }) => (print_type(t, names, None, &tps), &**value),
+            let scalar = if th == "Encode" { written_scalar(b) } else { None };
+            let (rt, inner) = match (&b.k, scalar) {
+                (_, Some((t, value))) => (print_type(t, names, None, &tps), value),
+                (ExprKind::Let { t: Some(t), value, body, .. }, _) if matches!(body.k, ExprKind::Local { i: 0 }) => {
+                    (print_type(t, names, None, &tps), &**value)
+                }
                 _ => ("_".to_string(), &**b),
             };
             format!("  fn {m}({}): {rt} {{\n{}\n  }}", ps.join(", "), p.block_body(inner, &scope, 2))

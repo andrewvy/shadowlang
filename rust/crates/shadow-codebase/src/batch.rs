@@ -246,7 +246,8 @@ impl Batch {
         let p = &self.pending[n];
         let r = check_term(n, &p.d, p.test, &self.env(cx))?;
         let edited = cx.edited.contains(n);
-        match self.built_in(cx, &r.def.body, None) {
+        let written = || r.written.iter().find_map(|(ty, at)| self.stranded_in(cx, "Encode", ty, &[]).map(|s| (s, *at)));
+        match self.built_in(cx, &r.def.body, None).or_else(written) {
             Some((s, at)) if edited && s.behind => Err(self.stays_behind(n, vec![(&s.impl_, at)])),
             Some((s, _)) if edited || uses(&p.d, &s.impl_) => {
                 Err(Box::new(ShadowError::simple("type", format!("it uses {}, which is for another version of its type", tick(&s.impl_)))))
@@ -329,8 +330,14 @@ impl Batch {
         let parts = DerivedDict::of(d);
         let written = |name: &String| self.pending.get(name).map(|p| p.d.clone()).or_else(|| cx.cb.term(cx.ns.get(name)?));
         let inside: Vec<Arc<TermDef>> = parts.impls.iter().filter_map(|i| if let ExprKind::BRef { name, .. } = &i.k { written(name) } else { None }).collect();
-        let stranded = self.stranded.iter().find(|(key, _)| cx.cb.goes_by_structure(trait_, ty, &inside, std::iter::once(*key)));
-        stranded.map(|(_, s)| (s, at)).or_else(|| parts.dicts().find_map(|c| self.built_in(cx, c, at)))
+        let stranded = self.stranded_in(cx, trait_, ty, &inside);
+        stranded.map(|s| (s, at)).or_else(|| parts.dicts().find_map(|c| self.built_in(cx, c, at)))
+    }
+
+    /// The impl of `trait_` for another version of `ty`, or of a type inside that is not one of those
+    /// that `inside` are for, if there is one.
+    fn stranded_in(&self, cx: &Around, trait_: &str, ty: &Type, inside: &[Arc<TermDef>]) -> Option<&Stranded> {
+        self.stranded.iter().find(|(key, _)| cx.cb.goes_by_structure(trait_, ty, inside, std::iter::once(*key))).map(|(_, s)| s)
     }
 
     /// The error of new code that fits the rest of the edit, but not the old version of something

@@ -68,6 +68,14 @@ fn render_matches_the_corpus() {
             }
             continue;
         }
+        // S0321: `Encode` and `Decode` came later, and with them what an opaque type has.
+        if e[0] == "S0321" {
+            let got = got.unwrap_or_default();
+            if !got.starts_with("S0321: no impl of a trait for a type\n\n") || !got.contains("An opaque type has only what its own module says") {
+                bad.push(format!("explain S0321: got {got:?}"));
+            }
+            continue;
+        }
         // S0323: a type that holds one with an impl needed its own then, and now uses that one.
         if e[0] == "S0323" {
             let got = got.unwrap_or_default();

@@ -10,7 +10,7 @@
 //! method of a fallback is `FALLBACK` (its pattern is empty).
 
 use crate::eval::{Ctl, Deadline, R, READ_OPS, Runtime, TIMEOUT, fail};
-use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as};
+use crate::http::{Answers, answers, error_to_response, http_error, render_value, render_value_as, render_value_by};
 use crate::value::*;
 use shadow_core::ast::Type;
 use std::sync::Arc;
@@ -550,10 +550,12 @@ fn is_response(v: &Value) -> bool {
     v.tag() == Some("resp")
 }
 
-/// The program's `impl Respond` dictionaries a route answers through, by what they answer:
-/// the handler's whole value, or the `Ok` or the `Err` of its `Result`. Promote finds them for
-/// the handler's declared return type and passes them as the dictionaries of `Router.serve`
-/// or `Router.respond`, with their roles (`["value"]`, `["ok", "err"]`, ...) as an argument.
+/// The dictionaries a route answers through, by what they answer: the handler's whole value, or the
+/// `Ok` or the `Err` of its `Result`. Each is the program's `impl Respond`, or the `Encode` of a
+/// value that is answered as JSON (none for plain data, which is written the same without). Promote
+/// finds them for the handler's declared return type and passes them as the dictionaries of
+/// `Router.serve` or `Router.respond`, with their roles (`["value"]`, `["ok", "err"]`, ...) as an
+/// argument.
 #[derive(Default, Clone)]
 struct Responders {
     value: Option<Value>,
@@ -577,10 +579,9 @@ impl Responders {
         }
         rs
     }
-    /// From a Handler dictionary's three places: an impl has a `respond` method; an empty
-    /// place has none.
+    /// From a Handler dictionary's three places: an empty place has no method.
     fn of_answers(a: &[Value]) -> Responders {
-        let at = |i: usize| a.get(i).filter(|d| d.field("respond").is_some()).cloned();
+        let at = |i: usize| a.get(i).filter(|d| ["respond", "encode"].iter().any(|m| d.field(m).is_some())).cloned();
         Responders { value: at(0), ok: at(1), err: at(2), args: vec![] }
     }
     fn roles(&self) -> Value {
@@ -596,10 +597,13 @@ impl Responders {
     }
 }
 
-/// A handler's value as a Response: through the program's impl where it has one for that part
-/// of the value, else by the rule of the handler's declared type, as without one.
+/// A handler's value as a Response: through the dictionary there is for that part of the value,
+/// else by the rule of the handler's declared type, as without one.
 fn render_with(rt: &Runtime, v: &Value, rule: Answers, rs: &Responders) -> R<Value> {
     let respond = |d: &Value, x: &Value| -> R<Value> {
+        if d.field("encode").is_some() {
+            return render_value_by(x, &|x| rt.call_method(d, "encode", vec![x.clone()]));
+        }
         let out = rt.call_method(d, "respond", vec![x.clone()])?;
         if !is_response(&out) {
             return fail("runtime", format!("an impl Respond must return a Response, not {}", show_value(&out)));

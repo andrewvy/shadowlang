@@ -13,8 +13,8 @@ use shadow_deploy::keys::{Sign, SshKeygenSigner, expand_home};
 use shadow_lang::lint::Level;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, PublishOptions, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release, library_tests, plan_upgrade,
-    publish_library, remove_library, required_bump, std_release, upgrade_library, verify_pins, verify_release,
+    AddOptions, ApiDiff, PublishOptions, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release, is_earlier_std, library_tests,
+    plan_upgrade, publish_library, remove_library, required_bump, std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -49,9 +49,9 @@ fn usage(msg: &str) -> Box<ShadowError> {
     Box::new(e)
 }
 
-fn publisher_text(publisher: &str, human: bool) -> String {
+fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
     if publisher == "toolchain" {
-        return "built by this toolchain from source".into();
+        return if is_earlier_std(version) { "built by an earlier toolchain" } else { "built by this toolchain from source" }.into();
     }
     format!("signed by {publisher}{}", if human { " with a security key" } else { " (software key)" })
 }
@@ -201,7 +201,11 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                             r["version"].as_str().unwrap_or_default(),
                             r["exports"],
                             allow.join(", "),
-                            publisher_text(r["publisher"].as_str().unwrap_or_default(), r["human"].as_bool().unwrap_or(false))
+                            publisher_text(
+                                r["publisher"].as_str().unwrap_or_default(),
+                                r["version"].as_str().unwrap_or_default(),
+                                r["human"].as_bool().unwrap_or(false)
+                            )
                         )
                     })
                     .collect::<Vec<_>>()
@@ -235,7 +239,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 v.release.name(),
                 v.release.version(),
                 short_hash(&v.hash),
-                publisher_text(&v.publisher, v.human)
+                publisher_text(&v.publisher, v.release.version(), v.human)
             )];
             if !v.release.summary().is_empty() {
                 lines.push(format!("  {}", v.release.summary()));
@@ -283,7 +287,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
             let mut memo = HashMap::new();
             let mut versions: Vec<String> = vec![];
             let v: Verified = if let Some(p) = &pin {
-                verify_release(cb, &p.release, &mut memo).await?
+                verified_before(cb, &p.release).await?
             } else if arg == STD_ALIAS || arg == STD_NAME {
                 let std = std_release().await?;
                 std.fetch_into(cb.store.as_ref()).await?;
@@ -332,7 +336,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 lines.push(format!("  {}", v.release.summary()));
             }
             lines.extend([
-                format!("  {}", publisher_text(&v.publisher, v.human)),
+                format!("  {}", publisher_text(&v.publisher, v.release.version(), v.human)),
                 format!(
                     "  performs {{{}}}{}",
                     v.footprint.join(", "),
@@ -389,7 +393,7 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                     p.from.release.name(),
                     p.from.release.version(),
                     p.to.release.version(),
-                    publisher_text(&p.to.publisher, p.to.human)
+                    publisher_text(&p.to.publisher, p.to.release.version(), p.to.human)
                 )
             };
             if s == "diff" || a.on("dry-run") {

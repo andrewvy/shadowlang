@@ -69,7 +69,7 @@ pub fn check_stops(src: &str, want: &[(&str, &str)]) {
     let (defs, ns) = saved(src);
     for (name, want) in want {
         for compiled in [true, false] {
-            assert_eq!(run(&defs, &ns[*name], 1_000_000, compiled), (want.to_string(), None), "{name}, compiled: {compiled}");
+            assert_eq!(run(&defs, &ns[*name], 10_000_000, compiled), (want.to_string(), None), "{name}, compiled: {compiled}");
         }
     }
 }

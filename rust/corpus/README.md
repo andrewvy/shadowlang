@@ -24,7 +24,8 @@ case.
 | `cli/*.json`, `cli/workbench.shd` | command-line, library and MCP sessions, normalized (work folder as `<work>`) | shadow-cli `tests/reference.rs`, `tests/mcp.rs` |
 | `lint_spans.json` | `shadow lint --json` on one file that exercises every expression span | shadow-lang `tests/it/lint_spans.rs` |
 | `sealed.json` | values sealed with a known master key | shadow-codestore `tests/it/support.rs` |
-| `std/` | earlier releases of the standard library's source | shadow-libs `tests/known_std.rs` |
+| `std/` | an earlier release of the standard library's source | shadow-libs `tests/known_std.rs` |
+| `projects/shop/` | a project saved by Shadowlang 0.3.0: its source, its store, and the rows of its environment `live` | shadow-cli `tests/it/saved.rs` |
 
 The trust logs in `deploy.json` and the strict world in `envs.json` were re-signed once, with
 regenerated test keys, when their sample principal was renamed (to `human:morgan`). Hashes, key

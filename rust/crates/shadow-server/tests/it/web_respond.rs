@@ -116,7 +116,7 @@ async fn handlers_values_answer_through_the_programs_impls() {
     srv.stop().await;
 }
 
-async fn env_with(src: &str, routes: &[(&str, &str)]) -> (Environments, String) {
+pub async fn env_with(src: &str, routes: &[(&str, &str)]) -> (Environments, String) {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let mut cb = Codebase::new(store.clone());
     cb.init().await.unwrap();

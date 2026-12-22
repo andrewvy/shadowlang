@@ -580,6 +580,35 @@
    }
   ],
   [
+   "Encode",
+   {
+    "kind": "type",
+    "name": "Encode",
+    "params": [
+     "a"
+    ],
+    "trait": true,
+    "record": [
+     [
+      "encode",
+      {
+       "t": "fn",
+       "params": [
+        {
+         "t": "param",
+         "i": 0
+        }
+       ],
+       "ret": {
+        "t": "Json"
+       },
+       "eff": []
+      }
+     ]
+    ]
+   }
+  ],
+  [
    "HttpError",
    {
     "kind": "type",
@@ -3300,7 +3329,13 @@
       "t": "Response"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Encode"
+     ]
+    ]
    }
   ],
   [
@@ -5960,7 +5995,13 @@
       "t": "Text"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Encode"
+     ]
+    ]
    }
   ],
   [
@@ -5972,6 +6013,38 @@
       {
        "t": "gen",
        "n": "a"
+      }
+     ],
+     "ret": {
+      "t": "Json"
+     },
+     "eff": []
+    },
+    "bounds": [
+     [
+      "a",
+      "Encode"
+     ]
+    ]
+   }
+  ],
+  [
+   "Json.object",
+   {
+    "sig": {
+     "t": "fn",
+     "params": [
+      {
+       "t": "List",
+       "a": {
+        "t": "Text"
+       }
+      },
+      {
+       "t": "List",
+       "a": {
+        "t": "Json"
+       }
       }
      ],
      "ret": {
@@ -10199,7 +10272,13 @@
       "t": "Request"
      },
      "eff": []
-    }
+    },
+    "bounds": [
+     [
+      "a",
+      "Encode"
+     ]
+    ]
    }
   ],
   [
@@ -11160,14 +11239,16 @@
    "Bytes",
    [
     "Eq",
-    "Decode"
+    "Decode",
+    "Encode"
    ]
   ],
   [
    "Html",
    [
     "Eq",
-    "Render"
+    "Render",
+    "Encode"
    ]
   ],
   [
@@ -11268,7 +11349,8 @@
   "Order",
   "Show",
   "Hash",
-  "Decode"
+  "Decode",
+  "Encode"
  ],
  "builtinTypes": [
   "Int",

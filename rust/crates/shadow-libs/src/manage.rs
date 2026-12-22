@@ -388,7 +388,7 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
         }
         let (v, h) = reg.release_of(o.name, Some(latest)).await?;
         fetch_release(reg.store.clone(), cb.store.as_ref(), &h).await?;
-        before = Some(verify_release(cb, &h, &mut memo).await?);
+        before = Some(verified_before(cb, &h).await?);
         previous = Some((v, h));
     }
     let docs = match cb.docs_ptr(o.branch).await? {
@@ -476,7 +476,14 @@ pub async fn publish_library(cb: &mut Codebase, o: PublishOptions<'_>) -> Result
     let sig = o.signer.sign(&signed_bytes(&release), NS_RELEASE).map_err(|e| lib_error("S0902", e.message(), &[], &[]))?;
     let hash = hash_of(&release);
     cb.store.put_if_absent(&format!("releases/{hash}"), &json!({ "release": release, "sig": sig.to_value() }).to_string()).await.map_err(store_err)?;
-    let verified = verify_release(cb, &hash, &mut memo).await?;
+    let verified = verify_release(cb, &hash, &mut memo).await.map_err(|mut e| {
+        // Its own code, which is in the branch as an earlier Shadowlang saved it.
+        if e.detail.contains_key("definition") && e.message().starts_with(&format!("{} {}: ", o.name, o.version)) {
+            e.notes = vec!["an earlier version of Shadowlang saved this, and allowed it".into()];
+            e.help = vec![shadow_core::error::Help::msg("change it with `shadow edit` to what this version accepts, then publish")];
+        }
+        e
+    })?;
     let diff = diff_api(cb, before.as_ref(), &verified).await?;
     if let Some((pv, _)) = &previous {
         check_bump(pv, o.version, &diff, o.name)?;
@@ -661,7 +668,7 @@ async fn pinned(cb: &mut Codebase, branch: &str, alias: &str, with_list: bool) -
 pub async fn plan_upgrade(cb: &mut Codebase, o: &UpgradeOptions<'_>) -> Result<UpgradePlan> {
     let (_, pin) = pinned(cb, o.branch, o.alias, true).await?;
     let mut memo = HashMap::new();
-    let from = verify_release(cb, &pin.release, &mut memo).await?;
+    let from = verified_before(cb, &pin.release).await?;
     let hash = if pin.name == STD_NAME {
         let std = std_release().await?;
         std.fetch_into(cb.store.as_ref()).await?;

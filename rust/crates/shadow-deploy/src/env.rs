@@ -22,7 +22,9 @@ use shadow_codebase::{Codebase, EnvBase, NsMap, TableNames};
 use shadow_core::ast::{Def, Expr, ExprKind, Param, TermDef, Type, plain_name};
 use shadow_core::error::{DiagParts, Help, ShadowError};
 use shadow_core::{canonical, hash_of, nested, short_hash};
-use shadow_lang::core::{eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin};
+use shadow_lang::core::{
+    answers_json, eff_base, eff_index, effect_info, grant_covers, granted_effects, is_local_eff, msg_only_param, normalize_origin, plain_encode,
+};
 use shadow_lang::typecheck::TResult;
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
@@ -268,12 +270,12 @@ fn ref_to(h: &str) -> Expr {
 /// and the handler to `Router.serve`. Its hash is fixed by theirs, so the same router always
 /// flattens to the same table.
 ///
-/// With impls of `Respond` for the handler's value (`resp`), they are the call's dictionaries
-/// and their roles its fourth argument, so the impls' hashes fix this one's too. Without, the
-/// call is the three-argument one routes have always had, so their hashes do not move.
-fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[(&str, String)], extract: &[Expr]) -> Def {
-    // The impls of Respond by role, then one extractor dictionary per handler parameter (`arg`).
-    let mut dicts: Vec<(&str, Expr)> = resp.iter().map(|(r, h)| (*r, ref_to(h))).collect();
+/// What the handler's value is answered through (`resp`) are the call's dictionaries, with their
+/// roles its fourth argument, so the hashes of the impls in them fix this one's too. Without
+/// any, the call is the three-argument one routes have always had, so their hashes do not move.
+fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[Answer], extract: &[Expr]) -> Def {
+    // What it answers through, by role, then one extractor dictionary per handler parameter (`arg`).
+    let mut dicts: Vec<Answer> = resp.to_vec();
     dicts.extend(extract.iter().map(|e| ("arg", e.clone())));
     let serve = Expr::new(ExprKind::Builtin {
         name: shadow_runtime::router::SERVE.to_string(),
@@ -295,22 +297,22 @@ fn chain_def(steps: Vec<Expr>, handler: &str, eff: Vec<String>, resp: &[(&str, S
     })
 }
 
-/// A builtin whose dictionaries are these impls (`None` without any).
-fn builtin_with(name: &str, resp: &[(&str, String)]) -> Expr {
-    let d = (!resp.is_empty()).then(|| resp.iter().map(|(_, h)| ref_to(h)).collect());
+/// A builtin with these dictionaries (`None` without any).
+fn builtin_with(name: &str, resp: &[Answer]) -> Expr {
+    let d = (!resp.is_empty()).then(|| resp.iter().map(|(_, d)| d.clone()).collect());
     Expr::new(ExprKind::Builtin { name: name.to_string(), d })
 }
 
-/// What each impl answers (`"value"`, `"ok"`, `"err"`), in the order of the dictionaries.
-fn roles(resp: &[(&str, String)]) -> Expr {
+/// What each answers (`"value"`, `"ok"`, `"err"`), in the order of the dictionaries.
+fn roles(resp: &[Answer]) -> Expr {
     Expr::new(ExprKind::List { items: resp.iter().map(|(r, _)| lit_text(r)).collect() })
 }
 
 /// The definition a route with nothing in front of its handler is served by when the handler's
-/// value answers through impls of `Respond`: the handler's parameters (so the server passes
+/// value is answered through dictionaries: the handler's parameters (so the server passes
 /// what it passed the handler), its effects, and a body that answers its value through them:
 /// `fn(id: Text): Response { Router.respond(h(id), ["value"]) }`.
-fn respond_def(handler: &str, t: &TermDef, resp: &[(&str, String)]) -> Option<Def> {
+fn respond_def(handler: &str, t: &TermDef, resp: &[Answer]) -> Option<Def> {
     let Type::Fn { params, eff, .. } = &t.sig else { return None };
     let names: Vec<String> = match &t.body.k {
         ExprKind::Lam { params: ps, .. } if ps.len() == params.len() => ps.iter().map(|p| p.n.clone()).collect(),
@@ -335,6 +337,37 @@ fn respond_def(handler: &str, t: &TermDef, resp: &[(&str, String)]) -> Option<De
         labels: None,
         spans: None,
     }))
+}
+
+/// What a definition made for a route (`chain_def`, `respond_def`) serves.
+pub struct Behind<'a> {
+    /// The handler it calls.
+    pub handler: &'a str,
+    /// Guards or layers are in front of it, which can answer in its place.
+    pub guarded: bool,
+    /// The parts of its value (`value`, `ok`, `err`) that the program's `impl Respond` answers.
+    pub responds: Vec<&'a str>,
+}
+
+/// Reads a definition made for a route back; `None` for any other, a handler served as it is.
+pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
+    let ExprKind::Lam { body, .. } = &d.as_term()?.body.k else { return None };
+    let ExprKind::Call { f, args, .. } = &body.k else { return None };
+    let ExprKind::Builtin { name, d } = &f.k else { return None };
+    let (handler, guarded, roles) = match (name.as_str(), args.first().map(|a| &a.k)) {
+        (shadow_runtime::router::SERVE, Some(ExprKind::List { items })) => (args.get(1)?, !items.is_empty(), args.get(3)),
+        (shadow_runtime::router::RESPOND, Some(ExprKind::Call { f, .. })) => (&**f, false, args.get(1)),
+        _ => return None,
+    };
+    let ExprKind::Ref { h: handler, .. } = &handler.k else { return None };
+    let roles = match roles.map(|r| &r.k) {
+        Some(ExprKind::List { items }) => items.as_slice(),
+        _ => &[],
+    };
+    let own = |d: &Expr| matches!(&d.k, ExprKind::Ref { h, .. } if cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")));
+    let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d));
+    let responds = responds.filter_map(|(r, _)| if let ExprKind::Lit { v, .. } = &r.k { v.as_str() } else { None }).collect();
+    Some(Behind { handler, guarded, responds })
 }
 
 /// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the
@@ -378,6 +411,25 @@ fn responders<'a>(ret: &Type, impls: &'a HashMap<String, RespondImpl>) -> Vec<(&
         }
         _ => vec![],
     }
+}
+
+/// A part of a handler's value (`value`, `ok`, `err`), and the dictionary it is answered through.
+type Answer = (&'static str, Expr);
+
+/// What the value of a handler that returns `ret` is answered through: the program's impls of
+/// `Respond` for it (`found`), and the `Encode` of what is answered as JSON. Plain data is written
+/// the same without one, so there is none for it. Fails with why it can't be written.
+fn answered_through(ret: &Type, found: &[(&'static str, &RespondImpl)], encode: &dyn Fn(&Type) -> TResult<Expr>) -> std::result::Result<Vec<Answer>, String> {
+    let mut out: Vec<Answer> = found.iter().map(|(r, i)| (*r, ref_to(&i.h))).collect();
+    if let Some((role, t)) = answers_json(ret)
+        && !found.iter().any(|(r, _)| *r == role || *r == "value")
+    {
+        let d = encode(t).map_err(|e| std::iter::once(e.message()).chain(e.notes.iter().cloned()).collect::<Vec<_>>().join("; "))?;
+        if plain_encode(&d).is_none() {
+            out.insert(0, (role, d));
+        }
+    }
+    Ok(out)
 }
 
 async fn get_json<T: serde::de::DeserializeOwned>(cb: &Codebase, key: &str) -> Result<Option<(T, String)>> {
@@ -1155,7 +1207,7 @@ impl Environments {
             };
             self.entry_problem(ns, &key, &hname, &t, false)?;
             // A route with nothing in front of its handler gets its impls later, as a --route does.
-            let mut resp: Vec<(&str, String)> = vec![];
+            let mut resp: Vec<Answer> = vec![];
             let mut extract: Vec<Expr> = vec![];
             let mut reads: Vec<String> = vec![];
             // A handler that takes anything but one Request is served through Router.serve,
@@ -1197,7 +1249,11 @@ impl Environments {
                             impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect(),
                         });
                     }
-                    resp = found.iter().map(|(r, i)| (*r, i.h.clone())).collect();
+                    let encode = |t: &Type| self.cb.dictionary(ns, &base, "Encode", t, &hname);
+                    match answered_through(ret, &found, &encode) {
+                        Ok(r) => resp = r,
+                        Err(m) => problems.push(format!("{key} in {name}: what the handler {hname} returns can't be answered: {m}")),
+                    }
                 }
                 effects.extend(eff.iter().cloned());
             }
@@ -1376,9 +1432,9 @@ impl Environments {
     }
 
     /// Routes with nothing in front of their handler (`--route`s, and a router's plain routes)
-    /// whose handler's value answers through impls of `Respond`: each is served by a definition
-    /// made for it (`respond_def`) instead of the handler itself. Routes without one keep
-    /// pointing at their handler, as before.
+    /// whose handler's value is answered through dictionaries, an impl of `Respond` or the
+    /// `Encode` of more than plain data: each is served by a definition made for it
+    /// (`respond_def`) instead of the handler itself. Other routes point at their handler.
     async fn answer_through_impls(
         &mut self,
         ns: &NsMap,
@@ -1387,29 +1443,37 @@ impl Environments {
         impls: &HashMap<String, RespondImpl>,
         responds: &mut Vec<Responds>,
     ) -> Result<()> {
-        if impls.is_empty() {
-            return Ok(());
-        }
         let names = self.cb.names(ns);
+        let base = std::cell::LazyCell::new(|| EnvBase::new(&self.cb, ns));
         let mut made = vec![];
         for (route, h) in entries.iter() {
             if route == shadow_runtime::router::ROUTER || shadow_runtime::schedule::is_schedule_key(route) {
                 continue;
             }
             let Some(t) = self.cb.try_def(h).and_then(|d| d.as_term().cloned()) else { continue };
+            // What a handler with type parameters returns is not known, and no route may have one.
             let Type::Fn { ret, .. } = &t.sig else { continue };
-            let found = responders(ret, impls);
-            if found.is_empty() {
+            if t.tparams.is_some() && answers_json(ret).is_some() {
                 continue;
             }
+            let found = responders(ret, impls);
             if let Some((_, i)) = found.iter().find(|(_, i)| i.bounded) {
                 blocked.push(bounded_impl(route, &i.name));
                 continue;
             }
-            let resp: Vec<(&str, String)> = found.iter().map(|(r, i)| (*r, i.h.clone())).collect();
-            let Some(def) = respond_def(h, &t, &resp) else { continue };
             let handler = shadow_lang::print::Names::term(&names, h).unwrap_or_else(|| short_hash(h));
-            responds.push(Responds { route: route.clone(), handler, impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect() });
+            let resp = match answered_through(ret, &found, &|t| self.cb.dictionary(ns, &base, "Encode", t, &handler)) {
+                Ok(r) if r.is_empty() => continue,
+                Ok(r) => r,
+                Err(m) => {
+                    blocked.push(format!("{route}: what {handler} returns can't be answered: {m}"));
+                    continue;
+                }
+            };
+            let Some(def) = respond_def(h, &t, &resp) else { continue };
+            if !found.is_empty() {
+                responds.push(Responds { route: route.clone(), handler, impls: found.iter().map(|(r, i)| format!("{r} {}", i.name)).collect() });
+            }
             made.push((route.clone(), def));
         }
         for (route, def) in made {

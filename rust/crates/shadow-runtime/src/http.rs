@@ -246,10 +246,20 @@ pub const BODY_BYTES: &str = "bytes";
 
 /// The JSON form of a value. Records become objects, lists arrays, Some(x) x,
 /// None and Unit null, a variant without arguments its name, any other variant
-/// {"tag": name, "values": [...]}.
+/// {"tag": name, "values": [...]}. It knows nothing of types: a value that may hold one of a type
+/// with its own `Encode` is written through the dictionary of its type (structural.rs), which
+/// writes the rest as this does.
 pub fn to_wire_json(v: &Value, depth: usize) -> R<serde_json::Value> {
     encodable(v, "a value's JSON")?;
     wire(v, depth)
+}
+
+/// The most values inside each other that one is written as JSON with.
+const MAX_WIRE_NESTING: usize = 64;
+
+/// Fail for a value inside this many others.
+pub(crate) fn wire_depth(depth: usize) -> R<()> {
+    if depth > MAX_WIRE_NESTING { fail("runtime", "value is nested too deeply to encode as JSON") } else { Ok(()) }
 }
 
 /// The deepest a Json value made here may nest: what parsing allows (128) and as much again.
@@ -265,11 +275,9 @@ fn nests_past(j: &serde_json::Value, levels: usize) -> bool {
     }
 }
 
-fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
+pub(crate) fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
     use serde_json::Value as J;
-    if depth > 64 {
-        return fail("runtime", "value is nested too deeply to encode as JSON");
-    }
+    wire_depth(depth)?;
     Ok(match v {
         Value::Unit => J::Null,
         Value::Bool(b) => J::Bool(*b),
@@ -290,14 +298,7 @@ fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
             if &*c.c == "None" {
                 return Ok(J::Null);
             }
-            if c.a.is_empty() {
-                J::String(c.c.to_string())
-            } else {
-                let mut m = serde_json::Map::new();
-                m.insert("tag".into(), J::String(c.c.to_string()));
-                m.insert("values".into(), J::Array(c.a.iter().map(|x| wire(x, depth + 1)).collect::<R<_>>()?));
-                J::Object(m)
-            }
+            variant_json(&c.c, c.a.iter().map(|x| wire(x, depth + 1)).collect::<R<_>>()?)
         }
         Value::Json(j) => {
             // A Json value put inside another again and again would nest past what any reader's
@@ -319,6 +320,46 @@ fn wire(v: &Value, depth: usize) -> R<serde_json::Value> {
         },
         _ => return fail("runtime", "a function cannot be encoded as JSON"),
     })
+}
+
+/// A variant as JSON: its name, or an object with that and the values it holds.
+pub(crate) fn variant_json(name: &str, values: Vec<serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value as J;
+    if values.is_empty() {
+        return J::String(name.to_string());
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("tag".into(), J::String(name.to_string()));
+    m.insert("values".into(), J::Array(values));
+    J::Object(m)
+}
+
+/// The built-in functions that write a value as JSON.
+pub(crate) const JSON_WRITERS: [&str; 4] = ["Json.from", "Json.encode", "Response.json", "Request.withJson"];
+
+/// What one of them answers: `json` gives the JSON of the value it is called with.
+pub(crate) fn write_json_by(name: &str, a: &[Value], json: impl FnOnce(&Value) -> R<Value>) -> R<Value> {
+    let arg = |i: usize| a.get(i).unwrap_or(&Value::Unit);
+    match name {
+        "Json.from" => json(arg(0)),
+        "Json.encode" => json(arg(0)).map(|j| Value::text(json_text(&j))),
+        "Response.json" => json(arg(1)).and_then(|j| response(arg(0), &json_text(&j), "application/json")),
+        _ => json(arg(1)).and_then(|j| request_with_body(arg(0), "application/json", &json_text(&j))),
+    }
+}
+
+/// The object with these fields, in the order that reading its text back gives.
+fn json_object(names: &Value, values: &Value) -> R<Value> {
+    let what = "a JSON object";
+    encodable(names, what)?;
+    encodable(values, what)?;
+    let fields = names.as_list().unwrap_or_default().iter().zip(values.as_list().unwrap_or_default());
+    let fields = fields.map(|(n, v)| Ok((n.as_str().unwrap_or_default().to_string(), wire(v, 1)?)));
+    Ok(Value::json(js_key_order(serde_json::Value::Object(fields.collect::<R<_>>()?))))
+}
+
+fn json_text(j: &Value) -> String {
+    if let Value::Json(j) = j { stringify(j) } else { String::new() }
 }
 
 pub fn parse_json(text: &str) -> Option<serde_json::Value> {
@@ -663,10 +704,6 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         "Response.notFound" => error_response(&Value::Int(404), &txt(0)),
         "Response.conflict" => error_response(&Value::Int(409), &txt(0)),
         "Response.text" => response(&arg(0), &txt(1), plain),
-        "Response.json" => (|| {
-            let body = stringify(&to_wire_json(&arg(1), 0)?);
-            response(&arg(0), &body, "application/json")
-        })(),
         "Response.error" => error_response(&arg(0), &txt(1)),
         "HttpError.new" => new_http_error(&arg(0), &txt(1)),
         "HttpError.badRequest" => Ok(http_error(400, &txt(0))),
@@ -694,10 +731,6 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
             Ok(make_request(&name["Request.".len()..], &txt(0), "", vec![], vec![]))
         }
         "Request.withBody" => Ok(without(&with(&r, "body", Value::text(txt(1))), BODY_BYTES)),
-        "Request.withJson" => (|| {
-            let body = stringify(&to_wire_json(&arg(1), 0)?);
-            request_with_body(&r, "application/json", &body)
-        })(),
         "Request.withFormField" => {
             let ct = lookup(&r, "headers", "content-type").and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
             let prev =
@@ -928,8 +961,7 @@ pub(crate) fn call(name: &str, a: &[Value]) -> Option<R<Value>> {
         },
 
         "Json.parse" => Ok(Value::opt(parse_json(&txt(0)).map(Value::json))),
-        "Json.encode" => to_wire_json(&arg(0), 0).map(|x| Value::text(stringify(&x))),
-        "Json.from" => to_wire_json(&arg(0), 0).map(Value::json),
+        "Json.object" => json_object(&arg(0), &arg(1)),
         "Json.get" => Ok(Value::opt(match j(0) {
             serde_json::Value::Object(o) => o.get(&txt(1)).cloned().map(Value::json),
             _ => None,
@@ -1039,6 +1071,11 @@ pub fn answers(ret: &Type) -> Answers {
 /// server answers by this (`wire::render`), and so do routes behind guards and layers, which
 /// turn their handler's value into a Response inside the run (`router`).
 pub fn render_value(v: &Value) -> R<Value> {
+    render_value_by(v, &|x| to_wire_json(x, 0).map(Value::json))
+}
+
+/// `render_value`, for a value whose JSON `json` gives.
+pub(crate) fn render_value_by(v: &Value, json: &dyn Fn(&Value) -> R<Value>) -> R<Value> {
     const TEXT: &str = "text/plain; charset=utf-8";
     match v {
         Value::Text(s) => Ok(resp(200, vec![("content-type", TEXT.to_string())], s, vec![])),
@@ -1046,11 +1083,8 @@ pub fn render_value(v: &Value) -> R<Value> {
         Value::Obj(_) if v.tag() == Some("resp") => Ok(v.clone()),
         Value::Obj(_) if v.tag() == Some("html") => crate::html::html_response(&Value::Int(200), v),
         Value::Ctor(c) if &*c.c == "None" => Ok(resp(404, vec![("content-type", TEXT.to_string())], "not found\n", vec![])),
-        Value::Ctor(c) if &*c.c == "Some" => render_value(&c.a[0]),
-        other => {
-            let j = to_wire_json(other, 0)?;
-            Ok(resp(200, vec![("content-type", "application/json".to_string())], &stringify(&j), vec![]))
-        }
+        Value::Ctor(c) if &*c.c == "Some" => render_value_by(&c.a[0], json),
+        other => Ok(resp(200, vec![("content-type", "application/json".to_string())], &json_text(&json(other)?), vec![])),
     }
 }
 

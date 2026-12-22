@@ -21,6 +21,7 @@ mod web_cookie_options;
 mod web_cookies;
 mod web_decode;
 mod web_derived;
+mod web_encode;
 mod web_errors;
 mod web_events;
 mod web_extract;
