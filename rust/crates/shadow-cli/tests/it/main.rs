@@ -4,6 +4,8 @@
 
 #[path = "../../../shadow-codestore/tests/common/mod.rs"]
 mod common;
+#[path = "../../../shadow-libs/tests/common/examples.rs"]
+mod examples;
 
 mod agents;
 mod algorithms;
@@ -26,4 +28,6 @@ mod serve;
 mod short_lists;
 mod sql;
 mod std_upgrade;
+mod story;
+mod surface;
 mod trust_rules;

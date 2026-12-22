@@ -2965,4 +2965,6 @@ Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it gra
 
 ### Limits of the prototype
 
+Until 1.0, a new version can ask you to change your code. [What stays the same in 1.x](compatibility.md) says what 1.0 will promise.
+
 A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels follow data, not what can be concluded from it: whether a secret equals some text is Public. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store.

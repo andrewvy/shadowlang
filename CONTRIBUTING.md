@@ -54,6 +54,28 @@ cargo fmt --all
 cargo clippy -p shadow-runtime --all-targets
 ```
 
+## What 1.x keeps
+
+[docs/compatibility.md](docs/compatibility.md) says what will not change once 1.0 is out. Two tests in
+`shadow-cli` hold every build to it, today for the version that is being made: one plays an app's
+saved story, the other goes through a list of all there is
+([rust/corpus/README.md](rust/corpus/README.md) says how to write them again until 1.0).
+
+Some changes break the promise although they look like additions:
+
+- a new constructor or field in a public type of std or in a built-in type: a `match` on it, or code
+  that makes one, stops compiling. A new way for a request to fail goes into
+  `Unreachable`, with a text;
+- a lint in the group `correctness`: it refuses code;
+- a word that becomes reserved;
+- another form of a column, a stored record or a hash. A part of a record that readers may not leave
+  out raises its `v`, so that older versions stop there instead of guessing;
+- a lower limit or a higher step price;
+- a change to a std function, unless it fixes something the docs say. Give the better one a new name.
+
+What is only new needs no change to the list or the story. A release writes both for its number, and
+from 1.0 on std's hash belongs to its number too.
+
 ## Commits and pull requests
 
 We use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). Every commit

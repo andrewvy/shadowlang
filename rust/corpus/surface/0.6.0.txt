@@ -1,0 +1,1502 @@
+a name can be alias
+a name can be allow
+a name can be and
+a name can be annotation
+a name can be any
+a name can be as
+a name can be assert
+a name can be asset
+a name can be atomic
+a name can be base
+a name can be become
+a name can be borrow
+a name can be box
+a name can be break
+a name can be by
+a name can be case
+a name can be catch
+a name can be channel
+a name can be clone
+a name can be component
+a name can be constraint
+a name can be continue
+a name can be copy
+a name can be data
+a name can be declare
+a name can be default
+a name can be defer
+a name can be delete
+a name can be deny
+a name can be derive
+a name can be do
+a name can be doc
+a name can be down
+a name can be drop
+a name can be dyn
+a name can be each
+a name can be effect
+a name can be except
+a name can be export
+a name can be extends
+a name can be extern
+a name can be final
+a name can be finally
+a name can be forall
+a name can be forbid
+a name can be foreign
+a name can be friend
+a name can be get
+a name can be given
+a name can be global
+a name can be goto
+a name can be handle
+a name can be has
+a name can be has_many
+a name can be hole
+a name can be if_let
+a name can be impl
+a name can be implements
+a name can be in
+a name can be index
+a name can be infix
+a name can be inline
+a name can be input
+a name can be instance
+a name can be internal
+a name can be into
+a name can be invariant
+a name can be is
+a name can be join
+a name can be key
+a name can be lambda
+a name can be law
+a name can be lazy
+a name can be lib
+a name can be lint
+a name can be macro
+a name can be map
+a name can be match_all
+a name can be migrate
+a name can be mod
+a name can be module
+a name can be move
+a name can be mut
+a name can be namespace
+a name can be new
+a name can be of
+a name can be on
+a name can be opaque
+a name can be open
+a name can be operator
+a name can be option
+a name can be or
+a name can be origin
+a name can be over
+a name can be override
+a name can be package
+a name can be param
+a name can be pass
+a name can be perform
+a name can be pipe
+a name can be policy
+a name can be pre
+a name can be print
+a name can be private
+a name can be proc
+a name can be property
+a name can be protected
+a name can be pub
+a name can be public
+a name can be pure
+a name can be query
+a name can be random
+a name can be read
+a name can be rec
+a name can be recipe
+a name can be record
+a name can be ref
+a name can be references
+a name can be region
+a name can be register
+a name can be requires
+a name can be reserve
+a name can be reset
+a name can be result
+a name can be resume
+a name can be route
+a name can be row
+a name can be rule
+a name can be schedule
+a name can be scope
+a name can be sealed
+a name can be secret
+a name can be select
+a name can be self
+a name can be send
+a name can be set
+a name can be signal
+a name can be single
+a name can be spawn
+a name can be state
+a name can be static
+a name can be step
+a name can be super
+a name can be sync
+a name can be synchronized
+a name can be table
+a name can be tag
+a name can be task
+a name can be template
+a name can be test_all
+a name can be then
+a name can be this
+a name can be to
+a name can be trait
+a name can be transaction
+a name can be transform
+a name can be trust
+a name can be typealias
+a name can be typeof
+a name can be unchecked
+a name can be union
+a name can be unique
+a name can be unless
+a name can be unsafe
+a name can be until
+a name can be up
+a name can be update
+a name can be using
+a name can be val
+a name can be validate
+a name can be variant
+a name can be version
+a name can be view
+a name can be virtual
+a name can be void
+a name can be volatile
+a name can be wait
+a name can be warn
+a name can be when
+a name can be where
+a name can be with
+a name can be within
+a name can be workflow
+a name can be write
+a name can be yield
+built-in ! : fn(Bool) -> Bool
+built-in != : fn(a, a) -> Bool
+built-in % : fn(Int, Int) -> Int
+built-in && : fn(Bool, Bool) -> Bool
+built-in * : fn(Int, Int) -> Int
+built-in + : fn(Int, Int) -> Int
+built-in ++ : fn(Text, Text) -> Text
+built-in - : fn(Int, Int) -> Int
+built-in / : fn(Int, Int) -> Int
+built-in < : fn(a, a) -> Bool
+built-in <= : fn(a, a) -> Bool
+built-in == : fn(a, a) -> Bool
+built-in > : fn(a, a) -> Bool
+built-in >= : fn(a, a) -> Bool
+built-in Asset.fromFile : fn(Upload) -> Option<Asset<Image>>
+built-in Asset.height : fn(Asset<k>) -> Option<Int>
+built-in Asset.mediaType : fn(Asset<k>) -> Text
+built-in Asset.sha256 : fn(Asset<k>) -> Text
+built-in Asset.size : fn(Asset<k>) -> Int
+built-in Asset.text : fn(Asset<k>) -> Text / {Derive}
+built-in Asset.url : fn(Asset<k>) -> Text
+built-in Asset.width : fn(Asset<k>) -> Option<Int>
+built-in Auth.basic : fn(Text, Secret<Text>) -> Auth
+built-in Auth.bearer : fn(Secret<Text>) -> Auth
+built-in Auth.header : fn(Text, Secret<Text>) -> Auth
+built-in Auth.query : fn(Text, Secret<Text>) -> Auth
+built-in Bytes.base64 : fn(Bytes) -> Text
+built-in Bytes.concat : fn(Bytes, Bytes) -> Bytes
+built-in Bytes.find : fn(Bytes, Bytes, Int) -> Option<Int>
+built-in Bytes.fromBase64 : fn(Text) -> Option<Bytes>
+built-in Bytes.fromList : fn(List<Int>) -> Option<Bytes>
+built-in Bytes.fromText : fn(Text) -> Bytes
+built-in Bytes.get : fn(Bytes, Int) -> Option<Int>
+built-in Bytes.hex : fn(Bytes) -> Text
+built-in Bytes.join : fn(List<Bytes>) -> Bytes
+built-in Bytes.ofInt : fn(Int, Int) -> Option<Bytes>
+built-in Bytes.ofUint : fn(Int, Int) -> Option<Bytes>
+built-in Bytes.readInt : fn(Bytes, Int, Int) -> Option<Int>
+built-in Bytes.readUint : fn(Bytes, Int, Int) -> Option<Int>
+built-in Bytes.size : fn(Bytes) -> Int
+built-in Bytes.slice : fn(Bytes, Int, Int) -> Bytes
+built-in Bytes.toList : fn(Bytes) -> List<Int>
+built-in Bytes.toText : fn(Bytes) -> Option<Text>
+built-in Clock.now : fn() -> Int / {Clock}
+built-in CodeStore.bucket : fn(CodeStoreRef, Text, Text, Text, List<Text>) -> Result<CodeStoreBucket, Response> / {CodeStore}
+built-in CodeStore.create : fn(CodeStoreRef) -> Result<Text, Text> / {CodeStore}
+built-in CodeStore.drop : fn(CodeStoreRef) -> Result<Int, Text> / {CodeStore}
+built-in CodeStore.serve : fn(Request, CodeStoreRef, Text, Option<CodeStoreCaller>) -> Response / {CodeStore}
+built-in CodeStore.usage : fn(CodeStoreRef) -> CodeStoreUsage / {CodeStore}
+built-in Config.get : fn(Text) -> Option<Text> / {Config}
+built-in Cookie.defaults : fn() -> CookieOptions
+built-in Crypto.checkKey : fn(Text, Bytes) -> Result<Unit, Text>
+built-in Crypto.equal : fn(Bytes, Bytes) -> Bool
+built-in Crypto.hash : fn(Text, Bytes) -> Option<Bytes>
+built-in Crypto.hmac : fn(Text, Bytes, Bytes) -> Option<Bytes>
+built-in Crypto.pbkdf2 : fn(Text, Bytes, Bytes, Int, Int) -> Option<Bytes>
+built-in Crypto.schemes : fn() -> List<Text>
+built-in Crypto.verify : fn(Text, Bytes, Bytes, Bytes) -> Bool
+built-in Css.of : fn(Text) -> Asset<Css> / {Derive}
+built-in Db.delete : fn(Text) -> Unit / {Db}
+built-in Db.get : fn(Text) -> Option<Text> / {Db}
+built-in Db.keys : fn(Text) -> List<Text> / {Db}
+built-in Db.put : fn(Text, Text) -> Unit / {Db}
+built-in Db.read : fn(TableRef, DbPlan) -> List<DbRow> / {Db}
+built-in Db.write : fn(List<DbChange>) -> Bool / {Db}
+built-in Derive.get : fn(Derived<a>) -> a / {Derive}
+built-in Derived.key : fn(Derived<a>) -> Text
+built-in Derived.of : fn(fn(i) -> a / {Derive}, i) -> Derived<a>
+built-in Derived.url : fn(Derived<Asset<k>>) -> Text
+built-in Durable.all : fn(List<fn() -> a / {e}>) -> List<a> / {Durable, e}
+built-in Durable.sleep : fn(Int) -> Unit / {Durable}
+built-in Durable.wait : fn(Signal<a>, Int) -> Option<a> / {Durable}
+built-in EventDecoder.feed : fn(EventDecoder, Bytes) -> DecodedEvents
+built-in EventDecoder.new : fn() -> EventDecoder
+built-in Events.publish : fn(Text, Text) -> Unit / {Events}
+built-in Field.cell : fn(Field<r, a>, a) -> Json
+built-in Field.get : fn(Field<r, a>, r) -> a
+built-in Field.path : fn(Field<r, a>) -> List<Text>
+built-in Field.set : fn(Field<r, a>, r, a) -> r
+built-in Field.then : fn(Field<r, b>, Field<b, a>) -> Field<r, a>
+built-in Field.update : fn(Field<r, a>, r, fn(a) -> a / {e}) -> r / {e}
+built-in Field.values : fn(Field<r, a>) -> Option<List<a>>
+built-in Files.receive : fn(Request) -> Result<Request, HttpError> / {Db, Receive}
+built-in Files.save : fn(Upload) -> Text / {Db}
+built-in Hash.matches : fn(Text, Json) -> Bool
+built-in Hash.of : fn(Json) -> Text
+built-in Html.attr : fn(Text, a) -> Attribute<m>
+built-in Html.el : fn(Text, List<Attribute<m>>, List<Html<m>>) -> Html<m>
+built-in Html.fragment : fn(List<Html<m>>) -> Html<m>
+built-in Html.map : fn(fn(a) -> b, Html<a>) -> Html<b>
+built-in Html.of : fn(a) -> Html<m>
+built-in Html.on : fn(Text, m) -> Attribute<m>
+built-in Html.onSubmit : fn(fn(r) -> m) -> Attribute<m>
+built-in Html.onText : fn(Text, fn(Text) -> m) -> Attribute<m>
+built-in Html.page : fn(Text, Html<m>) -> Html<m>
+built-in Html.render : fn(Html<m>) -> Text
+built-in Html.static : fn(Html) -> Html<m>
+built-in Html.text : fn(Text) -> Html<m>
+built-in Http.forward : fn(Origin, Request) -> Response / {Net}
+built-in Http.read : fn(Origin, Request) -> Result<Response, HttpFailure> / {Http}
+built-in Http.readStream : fn(Origin, Request, fn(Response) -> Step<s> / {e}, fn(s, Bytes) -> Step<s> / {e}) -> Result<s, HttpFailure> / {Http, e}
+built-in Http.send : fn(Origin, Request) -> Result<Response, HttpFailure> / {Net}
+built-in Http.sendStream : fn(Origin, Request, fn(Response) -> Step<s> / {e}, fn(s, Bytes) -> Step<s> / {e}) -> Result<s, HttpFailure> / {Net, e}
+built-in HttpError.badRequest : fn(Text) -> HttpError
+built-in HttpError.conflict : fn(Text) -> HttpError
+built-in HttpError.forbidden : fn(Text) -> HttpError
+built-in HttpError.new : fn(Int, Text) -> HttpError
+built-in HttpError.notFound : fn(Text) -> HttpError
+built-in HttpError.unauthorized : fn(Text) -> HttpError
+built-in Image.crop : fn(Pixels, Int, Int, Int, Int) -> Pixels
+built-in Image.decode : fn(Asset<Image>) -> Pixels / {Derive}
+built-in Image.encode : fn(Pixels, Text, Int) -> Asset<Image> / {Derive}
+built-in Image.height : fn(Pixels) -> Int
+built-in Image.resize : fn(Pixels, Int, Int) -> Pixels
+built-in Image.width : fn(Pixels) -> Int
+built-in Int.toText : fn(Int) -> Text
+built-in Jobs.enqueue : fn(fn(a) -> b / {e}, a) -> Unit / {Jobs, e}
+built-in Jobs.enqueueAt : fn(Int, fn(a) -> b / {e}, a) -> Unit / {Jobs, e}
+built-in Jobs.enqueueOnce : fn(Text, fn(a) -> b / {e}, a) -> Bool / {Jobs, e}
+built-in Js.of : fn(Text) -> Asset<Js> / {Derive}
+built-in Json.at : fn(Json, Int) -> Option<Json>
+built-in Json.bool : fn(Json) -> Option<Bool>
+built-in Json.canonical : fn(Json) -> Text
+built-in Json.decode : fn(Json) -> Result<a, HttpError>
+built-in Json.encode : fn(a) -> Text
+built-in Json.from : fn(a) -> Json
+built-in Json.get : fn(Json, Text) -> Option<Json>
+built-in Json.int : fn(Json) -> Option<Int>
+built-in Json.isNull : fn(Json) -> Bool
+built-in Json.keys : fn(Json) -> List<Text>
+built-in Json.list : fn(Json) -> Option<List<Json>>
+built-in Json.object : fn(List<Text>, List<Json>) -> Json
+built-in Json.parse : fn(Text) -> Option<Json>
+built-in Json.text : fn(Json) -> Option<Text>
+built-in Json.without : fn(Json, Text) -> Json
+built-in Layer.etag : fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in Layer.rateLimit : fn(fn(Request) -> Text, Int, Int) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {RateLimit, e}
+built-in Layer.rateLimitBy : fn(fn(Request) -> RateRule / {e1}, fn(Int) -> HttpError) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {RateLimit, e1, e}
+built-in Layer.requestId : fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in Layer.requireHeader : fn(Text, Text) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in Layer.sameOrigin : fn(List<Text>) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in Layer.securityHeaders : fn(SecurityHeaders) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in Layer.timeout : fn(Int) -> fn(Request, fn(Request) -> Response / {e}) -> Response / {e}
+built-in List.append : fn(List<a>, a) -> List<a>
+built-in List.concat : fn(List<a>, List<a>) -> List<a>
+built-in List.contains : fn(List<a>, a) -> Bool
+built-in List.dedup : fn(List<a>) -> List<a>
+built-in List.filter : fn(List<a>, fn(a) -> Bool / {e}) -> List<a> / {e}
+built-in List.fold : fn(List<a>, b, fn(b, a) -> b / {e}) -> b / {e}
+built-in List.get : fn(List<a>, Int) -> Option<a>
+built-in List.isEmpty : fn(List<a>) -> Bool
+built-in List.length : fn(List<a>) -> Int
+built-in List.map : fn(List<a>, fn(a) -> b / {e}) -> List<b> / {e}
+built-in List.max : fn(List<a>) -> Option<a>
+built-in List.min : fn(List<a>) -> Option<a>
+built-in List.range : fn(Int, Int) -> List<Int>
+built-in List.reverse : fn(List<a>) -> List<a>
+built-in List.sort : fn(List<a>) -> List<a>
+built-in List.sum : fn(List<Int>) -> Int
+built-in Live.app : fn(Text, fn() -> model / {e}, fn(model, msg) -> model / {e}, fn(model) -> Html<msg>) -> Response / {e}
+built-in Live.appWith : fn(Text, fn() -> model / {e}, fn(model, msg) -> model / {e}, fn(model) -> Html<msg>, fn(model) -> List<Sub<msg>> / {e}) -> Response / {e}
+built-in Log.info : fn(Text) -> Unit / {Log}
+built-in Net.close : fn(Socket) -> Unit / {Net}
+built-in Net.connect : fn(Origin) -> Result<Socket, Text> / {Net}
+built-in Net.recv : fn(Socket, Int) -> Result<Bytes, Text> / {Net}
+built-in Net.send : fn(Socket, Bytes) -> Result<Unit, Text> / {Net}
+built-in Net.startTls : fn(Socket) -> Result<Unit, Text> / {Net}
+built-in Objects.delete : fn(Text) -> Bool / {Objects}
+built-in Objects.get : fn(Text) -> Option<StoredObject> / {Objects}
+built-in Objects.list : fn(Text, Option<Text>) -> ObjectPage / {Objects}
+built-in Objects.putIfAbsent : fn(Text, Text) -> Bool / {Objects}
+built-in Objects.putIfMatch : fn(Text, Text, Option<Text>) -> Option<Text> / {Objects}
+built-in Option.andThen : fn(Option<a>, fn(a) -> Option<b> / {e}) -> Option<b> / {e}
+built-in Option.isSome : fn(Option<a>) -> Bool
+built-in Option.map : fn(Option<a>, fn(a) -> b / {e}) -> Option<b> / {e}
+built-in Option.withDefault : fn(Option<a>, a) -> a
+built-in Origin.parse : fn(Text) -> Result<Origin, Text>
+built-in Random.bytes : fn(Int) -> Bytes / {Random}
+built-in Random.int : fn(Int) -> Int / {Random}
+built-in RateLimit.take : fn(Text, Int, Int) -> Int / {RateLimit}
+built-in Records.hash : fn(Json) -> Text
+built-in Records.keyPath : fn(Json) -> Text
+built-in Records.verify : fn(Json, List<Json>, Option<Text>, Option<Text>) -> Result<Unit, Text>
+built-in Request.bearer : fn(Request) -> Option<Text>
+built-in Request.body : fn(Request) -> Text
+built-in Request.bodyBytes : fn(Request) -> Bytes
+built-in Request.clientIp : fn(Request) -> Text
+built-in Request.cookie : fn(Request, Text) -> Option<Text>
+built-in Request.decode : fn(Request) -> Result<a, HttpError>
+built-in Request.decodeQuery : fn(Request) -> Result<a, HttpError>
+built-in Request.delete : fn(Text) -> Request
+built-in Request.file : fn(Request, Text) -> Option<Upload>
+built-in Request.fileBytes : fn(Request, Upload) -> Bytes
+built-in Request.files : fn(Request) -> List<Upload>
+built-in Request.form : fn(Request, Text) -> Option<Text>
+built-in Request.get : fn(Text) -> Request
+built-in Request.head : fn(Text) -> Request
+built-in Request.header : fn(Request, Text) -> Option<Text>
+built-in Request.headerNames : fn(Request) -> List<Text>
+built-in Request.id : fn(Request) -> Option<Text>
+built-in Request.json : fn(Request) -> Option<Json>
+built-in Request.method : fn(Request) -> Text
+built-in Request.need : fn(Request, Text) -> Result<Text, HttpError>
+built-in Request.new : fn(Text, Text, Text) -> Request
+built-in Request.param : fn(Request, Text) -> Option<Text>
+built-in Request.patch : fn(Text) -> Request
+built-in Request.path : fn(Request) -> Text
+built-in Request.post : fn(Text) -> Request
+built-in Request.put : fn(Text) -> Request
+built-in Request.query : fn(Request, Text) -> Option<Text>
+built-in Request.queryAll : fn(Request, Text) -> List<Text>
+built-in Request.readForm : fn(Request, s, fn(s, FormPart) -> Step<s> / {e}) -> Result<s, HttpError> / {Receive, e}
+built-in Request.readStream : fn(Request, s, fn(s, Bytes) -> Step<s> / {e}) -> Result<s, HttpError> / {Receive, e}
+built-in Request.withAuth : fn(Request, Auth) -> Request
+built-in Request.withBody : fn(Request, Text) -> Request
+built-in Request.withBytes : fn(Request, Text, Bytes) -> Request
+built-in Request.withClientIp : fn(Request, Text) -> Request
+built-in Request.withCookie : fn(Request, Text, Text) -> Request
+built-in Request.withFile : fn(Request, Text, Text, Text, Text) -> Request
+built-in Request.withFormField : fn(Request, Text, Text) -> Request
+built-in Request.withHeader : fn(Request, Text, Text) -> Request
+built-in Request.withJson : fn(Request, a) -> Request
+built-in Request.withParam : fn(Request, Text, Text) -> Request
+built-in Request.withQuery : fn(Request, Text, Text) -> Request
+built-in Request.withTimeout : fn(Request, Int) -> Request
+built-in Request.withoutCookie : fn(Request, Text) -> Request
+built-in Request.withoutHeader : fn(Request, Text) -> Request
+built-in Response.badRequest : fn(Text) -> Response
+built-in Response.binarySocket : fn(List<Text>, fn(SocketMessage) -> List<SocketMessage> / {e}) -> Response / {e}
+built-in Response.binarySocketWith : fn(List<Text>, fn() -> List<SocketMessage> / {e}, fn(SocketMessage) -> List<SocketMessage> / {e}) -> Response / {e}
+built-in Response.body : fn(Response) -> Text
+built-in Response.bodyBytes : fn(Response) -> Bytes
+built-in Response.bytes : fn(Int, Text, Bytes) -> Response
+built-in Response.conflict : fn(Text) -> Response
+built-in Response.created : fn(Text) -> Response
+built-in Response.decode : fn(Response) -> Result<a, HttpError>
+built-in Response.error : fn(Int, Text) -> Response
+built-in Response.events : fn(List<Text>) -> Response
+built-in Response.expireCookie : fn(Response, Text) -> Response
+built-in Response.file : fn(Text, Text) -> Response
+built-in Response.forbidden : fn(Text) -> Response
+built-in Response.fromError : fn(HttpError) -> Response
+built-in Response.header : fn(Response, Text) -> Option<Text>
+built-in Response.headerNames : fn(Response) -> List<Text>
+built-in Response.headerValues : fn(Response, Text) -> List<Text>
+built-in Response.html : fn(Int, Html) -> Response
+built-in Response.isOk : fn(Response) -> Bool
+built-in Response.json : fn(Int, a) -> Response
+built-in Response.namedEvents : fn(List<Text>) -> Response
+built-in Response.noContent : fn() -> Response
+built-in Response.notFound : fn(Text) -> Response
+built-in Response.ok : fn(Text) -> Response
+built-in Response.redirect : fn(Text) -> Response
+built-in Response.redirectWith : fn(Int, Text) -> Response
+built-in Response.socket : fn(List<Text>, fn(Text) -> List<Text> / {e}) -> Response / {e}
+built-in Response.socketWith : fn(List<Text>, fn() -> List<Text> / {e}, fn(Text) -> List<Text> / {e}) -> Response / {e}
+built-in Response.status : fn(Response) -> Int
+built-in Response.stream : fn(Int, Text, fn() -> Unit / {Stream, e}) -> Response / {e}
+built-in Response.text : fn(Int, Text) -> Response
+built-in Response.unauthorized : fn(Text) -> Response
+built-in Response.withCookie : fn(Response, Text, Text) -> Response
+built-in Response.withCookieFor : fn(Response, Text, Text, Int) -> Response
+built-in Response.withCookieOpts : fn(Response, Text, Text, CookieOptions) -> Response
+built-in Response.withHeader : fn(Response, Text, Text) -> Response
+built-in Response.withoutCookie : fn(Response, Text) -> Response
+built-in Route.any : fn(Text, h) -> Route<c>
+built-in Route.delete : fn(Text, h) -> Route<c>
+built-in Route.get : fn(Text, h) -> Route<c>
+built-in Route.patch : fn(Text, h) -> Route<c>
+built-in Route.post : fn(Text, h) -> Route<c>
+built-in Route.put : fn(Text, h) -> Route<c>
+built-in Route.with : fn(g, Router<d>) -> Route<c>
+built-in Router.all : fn(List<Router<c>>) -> Router<c>
+built-in Router.cors : fn(Router<c>, Cors) -> Router<c>
+built-in Router.fallback : fn(Router<c>, h) -> Router<c>
+built-in Router.handle : fn(Router, Request) -> Response / {Test}
+built-in Router.layer : fn(Router<c>, fn(Request, fn(Request) -> Response / {e}) -> Response / {e1}) -> Router<c>
+built-in Router.limit : fn(Router<c>, Limits) -> Router<c>
+built-in Router.merge : fn(Router<c>, Router<c>) -> Router<c>
+built-in Router.nest : fn(Text, Router<c>) -> Route<c>
+built-in Router.routes : fn(List<Route<c>>) -> Router<c>
+built-in Seal.open : fn(Text, Text) -> Result<Secret<Text>, Text> / {Seal}
+built-in Seal.seal : fn(Text, Secret<Text>) -> Text / {Seal}
+built-in Secret.equals : fn(Secret<Text>, Text) -> Bool
+built-in Secret.map : fn(Secret<a>, fn(a) -> b) -> Secret<b> / {Declassify}
+built-in Secret.pick : fn(Secret<Text>, Text) -> Secret<Text>
+built-in Secret.wrap : fn(a) -> Secret<a>
+built-in Secrets.deriveHmac : fn(Text, Secret<a>, Bytes, Bytes) -> Secret<Bytes>
+built-in Secrets.get : fn(Text) -> Secret<Text> / {Secrets}
+built-in Secrets.hmac : fn(Text, Secret<a>, Bytes) -> Bytes / {Secrets}
+built-in Secrets.hmacSha256 : fn(Secret<Text>, Text) -> Text / {Secrets}
+built-in Secrets.matches : fn(Secret<Text>, Text) -> Bool / {Secrets}
+built-in Signing.newKey : fn() -> Secret<Text> / {Random}
+built-in Signing.publicKey : fn(Secret<Text>) -> Result<Text, Text>
+built-in Signing.sign : fn(Secret<Text>, Bytes) -> Result<Text, Text>
+built-in Signing.sshsig : fn(Secret<Text>, Bytes, Text) -> Result<Text, Text>
+built-in Signing.verify : fn(Text, Bytes, Text) -> Bool
+built-in Sshsig.verify : fn(Text, Bytes, Text, Text) -> Result<Text, Text>
+built-in Stream.event : fn(Text, Text) -> Unit / {Stream}
+built-in Stream.write : fn(Text) -> Unit / {Stream}
+built-in Stream.writeBytes : fn(Bytes) -> Unit / {Stream}
+built-in Sub.every : fn(Int, msg) -> Sub<msg>
+built-in Sub.task : fn(Text, fn() -> a / {e}, fn(a) -> msg) -> Sub<msg> / {e}
+built-in Sub.topic : fn(Text, fn(Text) -> msg) -> Sub<msg>
+built-in Table.atomic : fn(fn() -> a / {e}) -> Option<a> / {e}
+built-in Table.count : fn(Table<k, r>) -> Int / {Db}
+built-in Table.delete : fn(Table<k, r>, k) -> Unit / {Db}
+built-in Table.get : fn(Table<k, r>, k) -> Option<r> / {Db}
+built-in Table.getMany : fn(Table<k, r>, List<k>) -> List<Option<r>> / {Db}
+built-in Table.insert : fn(Table<k, r>, k, r) -> Bool / {Db}
+built-in Table.keys : fn(Table<k, r>) -> List<k> / {Db}
+built-in Table.put : fn(Table<k, r>, k, r) -> Unit / {Db}
+built-in Table.query : fn(Table<k, r>, Json) -> List<TableRow<k, r>> / {Db}
+built-in Table.queryCount : fn(Table<k, r>, Json) -> Int / {Db}
+built-in Table.ref : fn(Table<k, r>) -> TableRef
+built-in Table.rows : fn(Table<k, r>) -> List<r> / {Db}
+built-in Table.swap : fn(Table<k, r>, k, Option<r>, Option<r>) -> Bool / {Db}
+built-in Table.update : fn(Table<k, r>, k, fn(Option<r>) -> Option<r>) -> Option<r> / {Db}
+built-in Task.all : fn(List<fn() -> a / {e}>) -> List<a> / {e}
+built-in Task.both : fn(fn() -> a / {e}, fn() -> b / {e}) -> Both<a, b> / {e}
+built-in Task.map : fn(List<x>, fn(x) -> a / {e}) -> List<a> / {e}
+built-in Task.mapUpTo : fn(Int, List<x>, fn(x) -> a / {e}) -> List<a> / {e}
+built-in Task.race : fn(List<fn() -> a / {e}>) -> a / {e}
+built-in Task.timeout : fn(Int, fn() -> a / {e}) -> Option<a> / {Clock, e}
+built-in Text.chars : fn(Text) -> List<Text>
+built-in Text.codePoints : fn(Text) -> List<Int>
+built-in Text.contains : fn(Text, Text) -> Bool
+built-in Text.fromCodePoints : fn(List<Int>) -> Option<Text>
+built-in Text.join : fn(List<Text>, Text) -> Text
+built-in Text.length : fn(Text) -> Int
+built-in Text.lower : fn(Text) -> Text
+built-in Text.of : fn(a) -> Text
+built-in Text.split : fn(Text, Text) -> List<Text>
+built-in Text.startsWith : fn(Text, Text) -> Bool
+built-in Text.substring : fn(Text, Int, Int) -> Text
+built-in Text.toInt : fn(Text) -> Option<Int>
+built-in Text.trim : fn(Text) -> Text
+built-in Text.upper : fn(Text) -> Text
+built-in Trust.checkSig : fn(List<Json>, Option<Text>, Json, Text, Json, Int) -> Result<Json, Text>
+built-in Trust.verify : fn(List<Json>, Option<Text>) -> Result<Json, Text>
+built-in Workflows.signal : fn(Text, Signal<a>, a) -> Bool / {Workflows}
+built-in Workflows.start : fn(fn(a) -> b / {Durable, e}, a) -> Text / {Workflows, e}
+built-in asPublic : fn(a, Text) -> a / {Declassify}
+built-in catch : fn(fn() -> a / {Fail<e>, e}) -> Result<a, e> / {e}
+built-in declassify : fn(Secret<a>, Text) -> a / {Declassify}
+built-in effect Clock, which can be undone
+built-in effect CodeStore, which can be undone
+built-in effect Config, which can be undone
+built-in effect Db, which can be undone
+built-in effect Declassify, which cannot be undone
+built-in effect Derive, which can be undone
+built-in effect Durable, which can be undone
+built-in effect Events, which can be undone
+built-in effect Fail<e> { fn fail(x: e): Never }
+built-in effect Http, which can be undone
+built-in effect Jobs, which can be undone
+built-in effect Log, which can be undone
+built-in effect Net, which cannot be undone
+built-in effect Objects, which can be undone
+built-in effect Random, which can be undone
+built-in effect RateLimit, which can be undone
+built-in effect Receive, which can be undone
+built-in effect Seal, which can be undone
+built-in effect Secrets, which can be undone
+built-in effect Stream, which can be undone
+built-in effect Test, which can be undone
+built-in effect Workflows, which can be undone
+built-in neg : fn(Int) -> Int
+built-in opaque type Asset<k>
+built-in opaque type Attribute<msg>
+built-in opaque type Auth
+built-in opaque type Bytes
+built-in opaque type Css
+built-in opaque type DbKey
+built-in opaque type DbPlan
+built-in opaque type DbValue
+built-in opaque type Derived<a>
+built-in opaque type EventDecoder
+built-in opaque type File
+built-in opaque type Font
+built-in opaque type Html<msg>
+built-in opaque type Image
+built-in opaque type Js
+built-in opaque type Origin
+built-in opaque type Pixels
+built-in opaque type Route<c>
+built-in opaque type Router<c>
+built-in opaque type Secret<a> = { value: a }
+built-in opaque type Signal<a>
+built-in opaque type Socket
+built-in opaque type Sub<msg>
+built-in opaque type TableRef
+built-in trait AttributeValue<a> { fn attributeValue(x: a): Option<Text> }
+built-in trait Column<a> {}
+built-in trait Decode<a> { fn decode(x: Json): Result<a, Text> }
+built-in trait Encode<a> { fn encode(x: a): Json }
+built-in trait Eq<a> { fn eq(x: a, y: a): Bool }
+built-in trait Extract<a> { fn extract(x: Request): Result<a, HttpError> }
+built-in trait Form<a> { fn fromForm(x: Json): Result<a, Text> }
+built-in trait Handler<a> {}
+built-in trait Hash<a> { fn hash(x: a): Int }
+built-in trait Order<a> { fn compare(x: a, y: a): Ordering }
+built-in trait Render<a> { fn render(x: a): Html }
+built-in trait Respond<a> { fn respond(x: a): Response }
+built-in trait Show<a> { fn show(x: a): Text }
+built-in trait ToText<a> { fn toText(x: a): Text }
+built-in type Body<a> = { value: a }
+built-in type Bool
+built-in type Both<a, b> = { first: a, second: b }
+built-in type CodeStoreBucket = { address: Text, keyHint: Text, sealed: Text }
+built-in type CodeStoreCaller = { by: Text, envs: List<Text>, principal: Text, scopes: List<Text>, token: Text }
+built-in type CodeStoreRef = { bucket: Option<CodeStoreBucket>, kind: Text, location: Text, maxStreams: Int, name: Text, names: List<Text>, owner: Text, state: Text, url: Text }
+built-in type CodeStoreUsage = { ownBucket: Bool, storedBytes: Int }
+built-in type CookieOptions = { httpOnly: Bool, maxAge: Option<Int>, path: Text, sameSite: Text }
+built-in type Cors = { credentials: Bool, headers: List<Text>, maxAge: Int, methods: List<Text>, origins: List<Text> }
+built-in type DbChange = { expect: DbExpect, key: DbKey, table: TableRef, then: DbThen }
+built-in type DbExpect = | ExpectAny | ExpectAbsent | ExpectRow(DbValue)
+built-in type DbRow = { key: DbKey, value: DbValue }
+built-in type DbThen = | ThenPut(DbValue) | ThenDelete | ThenKeep
+built-in type DecodedEvents = { decoder: EventDecoder, events: List<ServerEvent> }
+built-in type Field<r, a>
+built-in type FormBody<a> = { value: a }
+built-in type FormPart = | FormField(Text, Text) | FileStart(Text, Text, Text) | FilePart(Bytes) | FileEnd
+built-in type HttpError = { code: Text, message: Text, status: Int }
+built-in type HttpFailure = | TimedOut | Unreachable(Text) | UnknownHost | TlsFailed(Text) | TooLarge(Int) | Blocked(Text)
+built-in type Int
+built-in type Json
+built-in type Limits = { body: Int }
+built-in type List
+built-in type ObjectPage = { keys: List<Text>, next: Option<Text> }
+built-in type Option
+built-in type Ordering = | Less | Equal | Greater
+built-in type Patch<a> = | Keep | Set(a)
+built-in type Path<a> = { value: a }
+built-in type Query<a> = { value: a }
+built-in type RateRule = { burst: Int, key: Text, perMinute: Int }
+built-in type Request
+built-in type Response
+built-in type Result<a, e> = | Ok(a) | Err(e)
+built-in type SecurityHeaders = { frameAncestors: List<Text>, hsts: Int, referrerPolicy: Text }
+built-in type ServerEvent = { event: Text, data: Text, id: Text }
+built-in type SocketMessage = | TextMessage(Text) | BinaryMessage(Bytes)
+built-in type Step<s> = | Continue(s) | Stop(s)
+built-in type StoredObject = { body: Text, etag: Text }
+built-in type Table<k, r>
+built-in type TableRow<k, r> = { key: k, value: r }
+built-in type Text
+built-in type Unit
+built-in type Upload = { field: Text, filename: Text, contentType: Text, size: Int, sha256: Text }
+built-in || : fn(Bool, Bool) -> Bool
+error S0100
+error S0101
+error S0102
+error S0103
+error S0104
+error S0105
+error S0106
+error S0107
+error S0108
+error S0109
+error S0110
+error S0111
+error S0112
+error S0201
+error S0202
+error S0203
+error S0204
+error S0205
+error S0301
+error S0302
+error S0303
+error S0304
+error S0305
+error S0306
+error S0307
+error S0308
+error S0309
+error S0310
+error S0311
+error S0312
+error S0313
+error S0314
+error S0320
+error S0321
+error S0322
+error S0323
+error S0324
+error S0325
+error S0326
+error S0327
+error S0330
+error S0331
+error S0332
+error S0333
+error S0334
+error S0335
+error S0336
+error S0337
+error S0340
+error S0341
+error S0342
+error S0343
+error S0344
+error S0345
+error S0346
+error S0347
+error S0401
+error S0402
+error S0403
+error S0404
+error S0405
+error S0406
+error S0407
+error S0408
+error S0501
+error S0502
+error S0503
+error S0504
+error S0505
+error S0506
+error S0507
+error S0601
+error S0602
+error S0603
+error S0604
+error S0605
+error S0606
+error S0607
+error S0608
+error S0609
+error S0610
+error S0611
+error S0612
+error S0701
+error S0702
+error S0703
+error S0704
+error S0801
+error S0802
+error S0804
+error S0901
+error S0902
+error S0903
+error S0904
+error S0905
+error S0906
+error S0907
+error S0908
+error S0909
+error S0910
+error S0911
+error S0912
+error S0913
+error S0914
+error S0915
+error S0916
+error S0917
+error S0918
+error S1001
+error S1002
+error S1003
+every command --as
+every command --help
+every command --json
+every command --no-browser
+every command --no-wait
+every command --on
+every command --version
+every command --wait
+lint bool_comparison (complexity)
+lint deprecated (suspicious)
+lint endless_recursion (correctness)
+lint eq_op (correctness)
+lint if_same_then_else (suspicious)
+lint let_and_return (style)
+lint missing_docs (pedantic)
+lint name_case (style)
+lint needless_bool (complexity)
+lint redundant_closure (style)
+lint shadowed_name (pedantic)
+lint stale_docs (suspicious)
+lint unreachable_pattern (suspicious)
+lint unused_effect (suspicious)
+lint unused_import (suspicious)
+lint unused_value (suspicious)
+lint unused_variable (suspicious)
+lints that refuse code: eq_op, endless_recursion
+shadow agent
+shadow agent --by
+shadow agent --key
+shadow agent --scopes
+shadow agent --ttl
+shadow agent enroll
+shadow approve
+shadow approve --by
+shadow approve --env
+shadow approve --key
+shadow back-out
+shadow back-out --with-dependents
+shadow branches
+shadow call
+shadow call --config
+shadow call --data
+shadow call --data-lease
+shadow call --db
+shadow call --grant
+shadow callers
+shadow changes
+shadow changes --limit
+shadow check
+shadow check --approve-as
+shadow check --data
+shadow check --db
+shadow check --drop-pending
+shadow check --from
+shadow check --notify
+shadow check --one-way
+shadow check --to
+shadow comment
+shadow comment --about
+shadow comment --env
+shadow delete
+shadow delete --intent
+shadow deps
+shadow diff
+shadow diff branch>
+shadow doc
+shadow doc --app
+shadow doc --check
+shadow doc --list
+shadow doc --md
+shadow doc --openapi
+shadow doc --out
+shadow doc --title
+shadow edit
+shadow edit --allow
+shadow edit --approve-as
+shadow edit --base
+shadow edit --data
+shadow edit --db
+shadow edit --deny
+shadow edit --drop-pending
+shadow edit --intent
+shadow edit --notify
+shadow edit --one-way
+shadow edit --promote
+shadow edit --warn
+shadow env
+shadow env --approve
+shadow env --by
+shadow env --force
+shadow env --grant
+shadow env --irreversible-min
+shadow env --key
+shadow env --like
+shadow env --min
+shadow env --no-router
+shadow env --not-initiator
+shadow env --relaxed
+shadow env --rollback
+shadow env --route
+shadow env --router
+shadow env --routes
+shadow env --schedule
+shadow env --strict
+shadow env --unroute
+shadow env --unschedule
+shadow env --writes
+shadow env create
+shadow env finish
+shadow env ls
+shadow env rm
+shadow env set
+shadow env show
+shadow explain
+shadow find
+shadow find --env
+shadow fix
+shadow fix --allow
+shadow fix --deny
+shadow fix --dry-run
+shadow fix --holes
+shadow fix --maybe
+shadow fix --warn
+shadow fork
+shadow forward
+shadow forward --approve-as
+shadow forward --data
+shadow forward --db
+shadow forward --drop-pending
+shadow forward --notify
+shadow forward --one-way
+shadow forward --to
+shadow gc
+shadow gc --data
+shadow gc --db
+shadow gc --dry-run
+shadow gc --events
+shadow gc --files
+shadow guide
+shadow hash
+shadow hub
+shadow hub --admin-token-file
+shadow hub --app
+shadow hub --bring
+shadow hub --bucket
+shadow hub --config
+shadow hub --data
+shadow hub --data-lease
+shadow hub --days
+shadow hub --db
+shadow hub --dir
+shadow hub --env
+shadow hub --env-bucket
+shadow hub --env-objects
+shadow hub --force
+shadow hub --from
+shadow hub --from-dir
+shadow hub --gc-every
+shadow hub --host
+shadow hub --hub
+shadow hub --hub-env
+shadow hub --hub-url
+shadow hub --leave
+shadow hub --link
+shadow hub --name
+shadow hub --no-link
+shadow hub --no-memory
+shadow hub --note
+shadow hub --objects
+shadow hub --operator-token-file
+shadow hub --org
+shadow hub --out
+shadow hub --packs
+shadow hub --port
+shadow hub --print-setup-link
+shadow hub --project
+shadow hub --projects
+shadow hub --public-url
+shadow hub --region
+shadow hub --role
+shadow hub --scopes
+shadow hub --systemd
+shadow hub --tls-cert
+shadow hub --tls-key
+shadow hub --trust-root
+shadow hub --yes
+shadow hub bucket
+shadow hub check
+shadow hub fly
+shadow hub invite
+shadow hub join
+shadow hub login
+shadow hub logout
+shadow hub me
+shadow hub open
+shadow hub operator
+shadow hub org
+shadow hub plan
+shadow hub project
+shadow hub registry
+shadow hub serve
+shadow hub sessions
+shadow hub token
+shadow hub use
+shadow init
+shadow init --no-agents
+shadow init --no-dev
+shadow init --no-std
+shadow jobs
+shadow jobs --data
+shadow jobs --db
+shadow jobs drop
+shadow jobs retry
+shadow key
+shadow key use
+shadow lib
+shadow lib --allow
+shadow lib --dry-run
+shadow lib --handoff-key
+shadow lib --key
+shadow lib --notes
+shadow lib --registry
+shadow lib --require-human
+shadow lib --version
+shadow lib --withdraw
+shadow lib add
+shadow lib diff
+shadow lib handover
+shadow lib ls
+shadow lib name
+shadow lib propose
+shadow lib proposed
+shadow lib publish
+shadow lib remove
+shadow lib search
+shadow lib show
+shadow lib test
+shadow lib upgrade
+shadow lib verify
+shadow lint
+shadow lint --allow
+shadow lint --deny
+shadow lint --in
+shadow lint --reason
+shadow lint --warn
+shadow lint allow
+shadow lint list
+shadow lint reset
+shadow lint set
+shadow log
+shadow log --limit
+shadow ls
+shadow ls --all
+shadow ls --long
+shadow lsp
+shadow mcp
+shadow merge
+shadow merge --into
+shadow pack
+shadow pack --budget
+shadow pick
+shadow pick --into
+shadow promote
+shadow promote --approve-as
+shadow promote --data
+shadow promote --db
+shadow promote --drop-pending
+shadow promote --from
+shadow promote --notify
+shadow promote --one-way
+shadow promote --to
+shadow reject
+shadow reject --about
+shadow reject --env
+shadow rename
+shadow rename --intent
+shadow reopen
+shadow reopen --about
+shadow reopen --env
+shadow request
+shadow request --about
+shadow request --all
+shadow request --by
+shadow request --description
+shadow request --into
+shadow request --key
+shadow request --state
+shadow request --title
+shadow request approve
+shadow request ask
+shadow request close
+shadow request comment
+shadow request looks-good
+shadow request ls
+shadow request merge
+shadow request open
+shadow request reject
+shadow request reopen
+shadow request revise
+shadow request show
+shadow requests
+shadow rollback
+shadow rollback --data
+shadow rollback --db
+shadow rollback --notify
+shadow rollback --to
+shadow run
+shadow run --config
+shadow save
+shadow save --allow
+shadow save --deny
+shadow save --intent
+shadow save --warn
+shadow schedules
+shadow schedules --data
+shadow schedules --db
+shadow scratch
+shadow scratch --callers
+shadow scratch --env
+shadow scratch --find
+shadow scratch --out
+shadow secret
+shadow secret --for
+shadow secret --force
+shadow secret keygen
+shadow secret ls
+shadow secret rm
+shadow secret set
+shadow serve
+shadow serve --client-ip-header
+shadow serve --code-store
+shadow serve --code-store-objects
+shadow serve --code-store-packs
+shadow serve --config
+shadow serve --data
+shadow serve --data-lease
+shadow serve --db
+shadow serve --env-key-file
+shadow serve --gc-every
+shadow serve --host
+shadow serve --jobs
+shadow serve --keep
+shadow serve --machine-id
+shadow serve --master-key-file
+shadow serve --no-background
+shadow serve --objects
+shadow serve --own-buckets-allow-http
+shadow serve --own-buckets-allow-private
+shadow serve --port
+shadow serve --request-memory
+shadow serve --secure-cookies
+shadow serve --tls-cert
+shadow serve --tls-key
+shadow serve --usage-webhook
+shadow store
+shadow store --dry-run
+shadow store --force
+shadow store --grace
+shadow store --to
+shadow store info
+shadow store rehash
+shadow store repack
+shadow store serve
+shadow store token
+shadow store upgrade
+shadow store verify
+shadow test
+shadow trust
+shadow trust --agent
+shadow trust --allow
+shadow trust --always
+shadow trust --any
+shadow trust --approvals
+shadow trust --approve
+shadow trust --by
+shadow trust --dev
+shadow trust --distrust
+shadow trust --hub
+shadow trust --human
+shadow trust --irreversible-min
+shadow trust --key
+shadow trust --min
+shadow trust --next
+shadow trust --none
+shadow trust --not-initiator
+shadow trust --off
+shadow trust --reason
+shadow trust --relaxed
+shadow trust --require-post-quantum
+shadow trust --retire
+shadow trust --rollback
+shadow trust --strict
+shadow trust --threshold
+shadow trust --writes
+shadow trust add-key
+shadow trust algorithms
+shadow trust branch
+shadow trust env
+shadow trust hub
+shadow trust init
+shadow trust pending
+shadow trust revoke
+shadow trust show
+shadow trust sign
+shadow view
+shadow workflows
+shadow workflows --data
+shadow workflows --db
+shadow workflows cancel
+std Bytes.base64url : fn(Bytes) -> Text
+std Bytes.byteAt : fn(Bytes, Int) -> Int
+std Bytes.empty : fn() -> Bytes
+std Bytes.fromBase64url : fn(Text) -> Option<Bytes>
+std Bytes.fromHex : fn(Text) -> Option<Bytes>
+std Bytes.startsWith : fn(Bytes, Bytes) -> Bool
+std Cbor.bytes : fn(Cbor.Value) -> Option<Bytes>
+std Cbor.bytesAt : fn(Cbor.Value, Int) -> Option<Bytes>
+std Cbor.decode : fn(Bytes) -> Result<Cbor.Value, Text>
+std Cbor.decodePrefix : fn(Bytes) -> Result<Pair<Cbor.Value, Int>, Text>
+std Cbor.encode : fn(Cbor.Value) -> Bytes
+std Cbor.encodeHead : fn(Int, Int) -> Bytes
+std Cbor.get : fn(Cbor.Value, Cbor.Value) -> Option<Cbor.Value>
+std Cbor.head : fn(Bytes, Int) -> Result<Cbor.Head, Text>
+std Cbor.int : fn(Cbor.Value) -> Option<Int>
+std Cbor.intAt : fn(Cbor.Value, Int) -> Option<Int>
+std Cbor.ints : fn(List<Int>) -> Bytes
+std Cbor.item : fn(Bytes, Int, Int) -> Result<Cbor.Item, Text>
+std Cbor.items : fn(Bytes, Int, Int, Int) -> Result<Cbor.Items, Text>
+std Cbor.string : fn(Bytes, Cbor.Head) -> Result<Bytes, Text>
+std Cbor.text : fn(Cbor.Value) -> Option<Text>
+std Crypto.Digest.alg : fn(Crypto.Digest) -> Text
+std Crypto.Digest.bytes : fn(Crypto.Digest) -> Bytes
+std Crypto.Digest.hex : fn(Crypto.Digest) -> Text
+std Crypto.Digest.known : fn(Text, Bytes) -> Crypto.Digest
+std Crypto.Digest.matches : fn(Crypto.Digest, Bytes) -> Bool
+std Crypto.Digest.parse : fn(Text) -> Option<Crypto.Digest>
+std Crypto.Digest.text : fn(Crypto.Digest) -> Text
+std Crypto.PublicKey.bytes : fn(Crypto.PublicKey) -> Bytes
+std Crypto.PublicKey.coseAlg : fn(Crypto.PublicKey) -> Option<Int>
+std Crypto.PublicKey.isPostQuantum : fn(Crypto.PublicKey) -> Bool
+std Crypto.PublicKey.parse : fn(Text) -> Option<Crypto.PublicKey>
+std Crypto.PublicKey.scheme : fn(Crypto.PublicKey) -> Text
+std Crypto.PublicKey.text : fn(Crypto.PublicKey) -> Text
+std Crypto.PublicKey.verify : fn(Crypto.PublicKey, Bytes, Bytes) -> Bool
+std Crypto.coseAlgOf : fn(Text) -> Option<Int>
+std Crypto.der : fn(Int, Bytes) -> Bytes
+std Crypto.derInteger : fn(Bytes) -> Bytes
+std Crypto.digest : fn(Text, Bytes) -> Option<Crypto.Digest>
+std Crypto.fromCoseKey : fn(Cbor.Value) -> Result<Crypto.PublicKey, Text>
+std Crypto.fromJwk : fn(Json, Int) -> Result<Crypto.PublicKey, Text>
+std Crypto.hmacSha256 : fn(Bytes, Bytes) -> Bytes
+std Crypto.publicKey : fn(Text, Bytes) -> Result<Crypto.PublicKey, Text>
+std Crypto.rsaKey : fn(Bytes, Bytes) -> Bytes
+std Crypto.schemeOfCose : fn(Int) -> Option<Text>
+std Crypto.sha256 : fn(Bytes) -> Crypto.Digest
+std Crypto.sha384 : fn(Bytes) -> Crypto.Digest
+std Crypto.sha3of256 : fn(Bytes) -> Crypto.Digest
+std Crypto.sha3of512 : fn(Bytes) -> Crypto.Digest
+std Crypto.sha512 : fn(Bytes) -> Crypto.Digest
+std Crypto.token : fn(Text, Bytes) -> Text
+std Date.addDays : fn(Date, Int) -> Date
+std Date.addMonths : fn(Date, Int) -> Date
+std Date.addYears : fn(Date, Int) -> Date
+std Date.day : fn(Date) -> Int
+std Date.daysBetween : fn(Date, Date) -> Int
+std Date.daysInMonth : fn(Int, Int) -> Int
+std Date.fromDays : fn(Int) -> Date
+std Date.isLeapYear : fn(Int) -> Bool
+std Date.iso : fn(Date) -> Text
+std Date.month : fn(Date) -> Int
+std Date.of : fn(Int, Int, Int) -> Option<Date>
+std Date.parse : fn(Text) -> Option<Date>
+std Date.toDays : fn(Date) -> Int
+std Date.toInstant : fn(Date) -> Instant
+std Date.weekday : fn(Date) -> Weekday
+std Date.year : fn(Date) -> Int
+std DateTime.iso : fn(DateTime) -> Text
+std DateTime.of : fn(Date, Int, Int, Int) -> DateTime
+std DateTime.toLocalMs : fn(DateTime) -> Int
+std Dec.abs : fn(Dec) -> Dec
+std Dec.add : fn(Dec, Dec) -> Dec
+std Dec.ceil : fn(Dec) -> Dec
+std Dec.compare : fn(Dec, Dec) -> Ordering
+std Dec.div : fn(Dec, Dec, Int) -> Option<Dec>
+std Dec.divWith : fn(Dec, Dec, Int, Dec.Rounding) -> Option<Dec>
+std Dec.fixed : fn(Dec, Int) -> Text
+std Dec.floor : fn(Dec) -> Dec
+std Dec.fromInt : fn(Int) -> Dec
+std Dec.fromJson : fn(Json) -> Option<Dec>
+std Dec.isZero : fn(Dec) -> Bool
+std Dec.lessThan : fn(Dec, Dec) -> Bool
+std Dec.max : fn(Dec, Dec) -> Dec
+std Dec.min : fn(Dec, Dec) -> Dec
+std Dec.mul : fn(Dec, Dec) -> Dec
+std Dec.neg : fn(Dec) -> Dec
+std Dec.of : fn(Int, Int) -> Dec
+std Dec.parse : fn(Text) -> Option<Dec>
+std Dec.places : fn(Dec) -> Int
+std Dec.round : fn(Dec, Int) -> Dec
+std Dec.roundWith : fn(Dec, Int, Dec.Rounding) -> Dec
+std Dec.shortest : fn(Dec) -> Dec
+std Dec.sign : fn(Dec) -> Int
+std Dec.sub : fn(Dec, Dec) -> Dec
+std Dec.sum : fn(List<Dec>) -> Dec
+std Dec.toInt : fn(Dec) -> Int
+std Dec.toJson : fn(Dec) -> Json
+std Dec.toText : fn(Dec) -> Text
+std Dec.toUnits : fn(Dec, Int) -> Int
+std Dec.toUnitsWith : fn(Dec, Int, Dec.Rounding) -> Int
+std Dec.units : fn(Dec) -> Int
+std Dec.zero : fn() -> Dec
+std Decode.Crypto.Digest : fn() -> Decode<Crypto.Digest>
+std Decode.Crypto.PublicKey : fn() -> Decode<Crypto.PublicKey>
+std Decode.Date : fn() -> Decode<Date>
+std Decode.Dec : fn() -> Decode<Dec>
+std Decode.Duration : fn() -> Decode<Duration>
+std Decode.Instant : fn() -> Decode<Instant>
+std Decode.Map : <k: Decode + Order, v: Decode> fn() -> Decode<Map<k, v>>
+std Decode.Set : <a: Decode + Order> fn() -> Decode<Set<a>>
+std Duration.abs : fn(Duration) -> Duration
+std Duration.add : fn(Duration, Duration) -> Duration
+std Duration.days : fn(Int) -> Duration
+std Duration.hours : fn(Int) -> Duration
+std Duration.minutes : fn(Int) -> Duration
+std Duration.ms : fn(Int) -> Duration
+std Duration.neg : fn(Duration) -> Duration
+std Duration.seconds : fn(Int) -> Duration
+std Duration.sub : fn(Duration, Duration) -> Duration
+std Duration.times : fn(Duration, Int) -> Duration
+std Duration.toDays : fn(Duration) -> Int
+std Duration.toHours : fn(Duration) -> Int
+std Duration.toMinutes : fn(Duration) -> Int
+std Duration.toMs : fn(Duration) -> Int
+std Duration.toSeconds : fn(Duration) -> Int
+std Duration.toText : fn(Duration) -> Text
+std Duration.weeks : fn(Int) -> Duration
+std Duration.zero : fn() -> Duration
+std Encode.Crypto.Digest : fn() -> Encode<Crypto.Digest>
+std Encode.Crypto.PublicKey : fn() -> Encode<Crypto.PublicKey>
+std Encode.Date : fn() -> Encode<Date>
+std Encode.Dec : fn() -> Encode<Dec>
+std Encode.Duration : fn() -> Encode<Duration>
+std Encode.Instant : fn() -> Encode<Instant>
+std Encode.Map : <k: Encode, v: Encode> fn() -> Encode<Map<k, v>>
+std Encode.Set : <a: Encode> fn() -> Encode<Set<a>>
+std Eq.Crypto.Digest : fn() -> Eq<Crypto.Digest>
+std Eq.Crypto.PublicKey : fn() -> Eq<Crypto.PublicKey>
+std Eq.Date : fn() -> Eq<Date>
+std Eq.DateTime : fn() -> Eq<DateTime>
+std Eq.Dec : fn() -> Eq<Dec>
+std Eq.Duration : fn() -> Eq<Duration>
+std Eq.Instant : fn() -> Eq<Instant>
+std Eq.Map : <k: Eq, v: Eq> fn() -> Eq<Map<k, v>>
+std Eq.Set : <a: Eq> fn() -> Eq<Set<a>>
+std Eq.Zone : fn() -> Eq<Zone>
+std Hash.Crypto.Digest : fn() -> Hash<Crypto.Digest>
+std Hash.Crypto.PublicKey : fn() -> Hash<Crypto.PublicKey>
+std Hash.Date : fn() -> Hash<Date>
+std Hash.DateTime : fn() -> Hash<DateTime>
+std Hash.Dec : fn() -> Hash<Dec>
+std Hash.Duration : fn() -> Hash<Duration>
+std Hash.Instant : fn() -> Hash<Instant>
+std Hash.Map : <k: Hash, v: Hash> fn() -> Hash<Map<k, v>>
+std Hash.Set : <a: Hash> fn() -> Hash<Set<a>>
+std Hash.Zone : fn() -> Hash<Zone>
+std Int.abs : fn(Int) -> Int
+std Int.clamp : fn(Int, Int, Int) -> Int
+std Int.max : fn(Int, Int) -> Int
+std Int.min : fn(Int, Int) -> Int
+std Int.pow : fn(Int, Int) -> Int
+std Int.sign : fn(Int) -> Int
+std List.all : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}
+std List.any : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Bool / {e}
+std List.chunk : <a> fn(List<a>, Int) -> List<List<a>>
+std List.count : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Int / {e}
+std List.drop : <a> fn(List<a>, Int) -> List<a>
+std List.filterMap : <a, b, e> fn(List<a>, fn(a) -> Option<b> / {e}) -> List<b> / {e}
+std List.find : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}
+std List.findIndex : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Option<Int> / {e}
+std List.first : <a> fn(List<a>) -> Option<a>
+std List.flatMap : <a, b, e> fn(List<a>, fn(a) -> List<b> / {e}) -> List<b> / {e}
+std List.flatten : <a> fn(List<List<a>>) -> List<a>
+std List.frequencies : <a: Order> fn(List<a>) -> Map<a, Int>
+std List.groupBy : <a, k: Order, e> fn(List<a>, fn(a) -> k / {e}) -> Map<k, List<a>> / {e}
+std List.indexed : <a> fn(List<a>) -> List<Pair<Int, a>>
+std List.last : <a> fn(List<a>) -> Option<a>
+std List.partition : <a, e> fn(List<a>, fn(a) -> Bool / {e}) -> Pair<List<a>, List<a>> / {e}
+std List.repeat : <a> fn(a, Int) -> List<a>
+std List.sortBy : <a, k: Order> fn(List<a>, fn(a) -> k) -> List<a>
+std List.take : <a> fn(List<a>, Int) -> List<a>
+std List.unique : <a: Eq> fn(List<a>) -> List<a>
+std List.zip : <a, b> fn(List<a>, List<b>) -> List<Pair<a, b>>
+std Map.empty : <k, v> fn() -> Map<k, v>
+std Map.filter : <k, v, e> fn(Map<k, v>, fn(k, v) -> Bool / {e}) -> Map<k, v> / {e}
+std Map.fromList : <k: Order, v> fn(List<Pair<k, v>>) -> Map<k, v>
+std Map.get : <k: Order, v> fn(Map<k, v>, k) -> Option<v>
+std Map.has : <k: Order, v> fn(Map<k, v>, k) -> Bool
+std Map.insert : <k: Order, v> fn(Map<k, v>, k, v) -> Map<k, v>
+std Map.isEmpty : <k, v> fn(Map<k, v>) -> Bool
+std Map.keys : <k, v> fn(Map<k, v>) -> List<k>
+std Map.map : <k, v, w, e> fn(Map<k, v>, fn(v) -> w / {e}) -> Map<k, w> / {e}
+std Map.merge : <k: Order, v> fn(Map<k, v>, Map<k, v>) -> Map<k, v>
+std Map.remove : <k: Order, v> fn(Map<k, v>, k) -> Map<k, v>
+std Map.size : <k, v> fn(Map<k, v>) -> Int
+std Map.toList : <k, v> fn(Map<k, v>) -> List<Pair<k, v>>
+std Map.update : <k: Order, v, e> fn(Map<k, v>, k, fn(Option<v>) -> Option<v> / {e}) -> Map<k, v> / {e}
+std Map.values : <k, v> fn(Map<k, v>) -> List<v>
+std Option.filter : <a, e> fn(Option<a>, fn(a) -> Bool / {e}) -> Option<a> / {e}
+std Option.isNone : <a> fn(Option<a>) -> Bool
+std Option.okOr : <a, x> fn(Option<a>, x) -> Result<a, x>
+std Option.orElse : <a> fn(Option<a>, Option<a>) -> Option<a>
+std Option.toList : <a> fn(Option<a>) -> List<a>
+std Order.Crypto.Digest : fn() -> Order<Crypto.Digest>
+std Order.Crypto.PublicKey : fn() -> Order<Crypto.PublicKey>
+std Order.Date : fn() -> Order<Date>
+std Order.DateTime : fn() -> Order<DateTime>
+std Order.Dec : fn() -> Order<Dec>
+std Order.Duration : fn() -> Order<Duration>
+std Order.Instant : fn() -> Order<Instant>
+std Order.Map : <k: Order, v: Order> fn() -> Order<Map<k, v>>
+std Order.Set : <a: Order> fn() -> Order<Set<a>>
+std Order.Zone : fn() -> Order<Zone>
+std Pair.of : <a, b> fn(a, b) -> Pair<a, b>
+std Pair.swap : <a, b> fn(Pair<a, b>) -> Pair<b, a>
+std Password.hash : fn(Text, Bytes) -> Text
+std Password.verify : fn(Text, Text) -> Bool
+std Patch.or : <a> fn(Patch<a>, a) -> a
+std Render.Dec : fn() -> Render<Dec>
+std Result.andThen : <a, b, x, e> fn(Result<a, x>, fn(a) -> Result<b, x> / {e}) -> Result<b, x> / {e}
+std Result.collect : <a, x> fn(List<Result<a, x>>) -> Result<List<a>, x>
+std Result.ensure : <x> fn(Bool, x) -> Result<Unit, x>
+std Result.isOk : <a, x> fn(Result<a, x>) -> Bool
+std Result.map : <a, b, x, e> fn(Result<a, x>, fn(a) -> b / {e}) -> Result<b, x> / {e}
+std Result.mapErr : <a, x, y, e> fn(Result<a, x>, fn(x) -> y / {e}) -> Result<a, y> / {e}
+std Result.toOption : <a, x> fn(Result<a, x>) -> Option<a>
+std Result.withDefault : <a, x> fn(Result<a, x>, a) -> a
+std Set.difference : <a: Order> fn(Set<a>, Set<a>) -> Set<a>
+std Set.empty : <a> fn() -> Set<a>
+std Set.fromList : <a: Order> fn(List<a>) -> Set<a>
+std Set.has : <a: Order> fn(Set<a>, a) -> Bool
+std Set.insert : <a: Order> fn(Set<a>, a) -> Set<a>
+std Set.intersect : <a: Order> fn(Set<a>, Set<a>) -> Set<a>
+std Set.isEmpty : <a> fn(Set<a>) -> Bool
+std Set.remove : <a: Order> fn(Set<a>, a) -> Set<a>
+std Set.size : <a> fn(Set<a>) -> Int
+std Set.toList : <a> fn(Set<a>) -> List<a>
+std Set.union : <a: Order> fn(Set<a>, Set<a>) -> Set<a>
+std Show.Crypto.Digest : fn() -> Show<Crypto.Digest>
+std Show.Crypto.PublicKey : fn() -> Show<Crypto.PublicKey>
+std Show.Date : fn() -> Show<Date>
+std Show.Dec : fn() -> Show<Dec>
+std Show.Duration : fn() -> Show<Duration>
+std Show.Instant : fn() -> Show<Instant>
+std Show.Map : <k: Show, v: Show> fn() -> Show<Map<k, v>>
+std Show.Set : <a: Show> fn() -> Show<Set<a>>
+std Show.Zone : fn() -> Show<Zone>
+std Text.bytes : fn(Text) -> Bytes
+std Text.containsIgnoreCase : fn(Text, Text) -> Bool
+std Text.endsWith : fn(Text, Text) -> Bool
+std Text.graphemes : fn(Text) -> List<Text>
+std Text.indexOf : fn(Text, Text) -> Option<Int>
+std Text.isBlank : fn(Text) -> Bool
+std Text.isDigits : fn(Text) -> Bool
+std Text.isLetters : fn(Text) -> Bool
+std Text.isOnly : fn(Text, Text) -> Bool
+std Text.lines : fn(Text) -> List<Text>
+std Text.padEnd : fn(Text, Int, Text) -> Text
+std Text.padStart : fn(Text, Int, Text) -> Text
+std Text.repeat : fn(Text, Int) -> Text
+std Text.replace : fn(Text, Text, Text) -> Text
+std Text.reverse : fn(Text) -> Text
+std Text.slug : fn(Text) -> Text
+std Text.truncate : fn(Text, Int) -> Text
+std Text.words : fn(Text) -> List<Text>
+std Time.add : fn(Instant, Duration) -> Instant
+std Time.atOffset : fn(Instant, Int) -> DateTime
+std Time.between : fn(Instant, Instant) -> Duration
+std Time.date : fn(Instant) -> Date
+std Time.epoch : fn() -> Instant
+std Time.fromLocal : fn(DateTime, Zone) -> Instant
+std Time.fromMs : fn(Int) -> Instant
+std Time.fromSeconds : fn(Int) -> Instant
+std Time.http : fn(Instant) -> Text
+std Time.inZone : fn(Instant, Zone) -> DateTime
+std Time.isAfter : fn(Instant, Instant) -> Bool
+std Time.isBefore : fn(Instant, Instant) -> Bool
+std Time.iso : fn(Instant) -> Text
+std Time.isoAt : fn(Instant, Int) -> Text
+std Time.isoIn : fn(Instant, Zone) -> Text
+std Time.parseIso : fn(Text) -> Option<Instant>
+std Time.startOfDay : fn(Instant) -> Instant
+std Time.sub : fn(Instant, Duration) -> Instant
+std Time.toMs : fn(Instant) -> Int
+std Time.toSeconds : fn(Instant) -> Int
+std ToText.Date : fn() -> ToText<Date>
+std ToText.Dec : fn() -> ToText<Dec>
+std ToText.Duration : fn() -> ToText<Duration>
+std ToText.Instant : fn() -> ToText<Instant>
+std Url.decode : fn(Text) -> Option<Text>
+std Url.decodeForm : fn(Text) -> Option<Text>
+std Url.encode : fn(Text) -> Text
+std Url.encodeForm : fn(Text) -> Text
+std Url.encodePath : fn(Text) -> Text
+std Url.encodeQueryValue : fn(Text) -> Text
+std Url.isLocalPath : fn(Text) -> Bool
+std Url.parse : fn(Text) -> Option<Url.Parts>
+std Url.parseQuery : fn(Text) -> List<Pair<Text, Text>>
+std Url.query : fn(List<Pair<Text, Text>>) -> Text
+std Url.toText : fn(Url.Parts) -> Text
+std Validate.all : fn(List<List<Validate.Problem>>) -> Result<Unit, List<Validate.Problem>>
+std Validate.email : fn(Text, Text) -> List<Validate.Problem>
+std Validate.maxLength : fn(Text, Text, Int) -> List<Validate.Problem>
+std Validate.messages : fn(List<Validate.Problem>) -> List<Text>
+std Validate.minLength : fn(Text, Text, Int) -> List<Validate.Problem>
+std Validate.oneOf : fn(Text, Text, List<Text>) -> List<Validate.Problem>
+std Validate.problem : fn(Text, Text) -> List<Validate.Problem>
+std Validate.range : fn(Text, Int, Int, Int) -> List<Validate.Problem>
+std Validate.required : fn(Text, Text) -> List<Validate.Problem>
+std Weekday.name : fn(Weekday) -> Text
+std Weekday.number : fn(Weekday) -> Int
+std Weekday.short : fn(Weekday) -> Text
+std Zone.abbrAt : fn(Zone, Instant) -> Text
+std Zone.changes : fn(Zone) -> List<Zone.Change>
+std Zone.first : fn(Zone) -> Zone.Period
+std Zone.fixed : fn(Text, Int) -> Zone
+std Zone.isDst : fn(Zone, Instant) -> Bool
+std Zone.make : fn(Text, Zone.Period, List<Zone.Change>, Text) -> Option<Zone>
+std Zone.name : fn(Zone) -> Text
+std Zone.offsetAt : fn(Zone, Instant) -> Int
+std Zone.periodAt : fn(Zone, Instant) -> Zone.Period
+std Zone.posix : fn(Text, Text) -> Option<Zone>
+std Zone.rule : fn(Zone) -> Option<Zone.Rule>
+std Zone.utc : fn() -> Zone
+std opaque type Crypto.Digest #4f70f76b6a
+std opaque type Crypto.PublicKey #5d2f7d1508
+std opaque type Date #830206767f
+std opaque type Dec #9d4edf5ec7
+std opaque type Duration #5f02afadaf
+std opaque type Instant #b39b03a4a4
+std opaque type Map #e563362f28
+std opaque type Set #009d1a0c1d
+std opaque type Zone #1f81834f66
+std type Cbor.Head = { arg: Int, major: Int, next: Int } #8ea18a9244
+std type Cbor.Item = { next: Int, value: Cbor.Value } #3d5d71f4bb
+std type Cbor.Items = { next: Int, values: List<Cbor.Value> } #29212c6efe
+std type Cbor.Value = | CInt(Int) | CBytes(Bytes) | CText(Text) | CArray(List<Cbor.Value>) | CMap(List<Pair<Cbor.Value, Cbor.Value>>) | CBool(Bool) | CNull #bf9c806c5f
+std type DateTime = { date: Date, hour: Int, minute: Int, ms: Int, second: Int } #225207e8f1
+std type Dec.Rounding = | HalfUp | HalfEven | Down | Floor | Ceiling #f975c0d47d
+std type Pair<a, b> = { first: a, second: b } #142e388ce1
+std type Url.Parts = { fragment: Text, host: Text, path: Text, port: Option<Int>, query: Text, scheme: Text, user: Text } #b0ea484f53
+std type Validate.Problem = { field: Text, message: Text } #878d04bf63
+std type Weekday = | Monday | Tuesday | Wednesday | Thursday | Friday | Saturday | Sunday #006e17ff18
+std type Zone.Change = { at: Instant, period: Zone.Period } #4e9bff0f07
+std type Zone.Period = { abbr: Text, dst: Bool, offset: Int } #139950703c
+std type Zone.Rule = { dst: Option<Zone.Period>, end: Zone.When, start: Zone.When, std: Zone.Period } #0c267d33b2
+std type Zone.When = { month: Int, seconds: Int, week: Int, weekday: Int } #06341aac5a

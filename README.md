@@ -128,13 +128,14 @@ Then follow the **[getting-started guide](docs/getting-started.md)**. It goes fr
 ## More docs
 
 - [docs/getting-started.md](docs/getting-started.md): the guide, with a cheat sheet at the end
+- [docs/compatibility.md](docs/compatibility.md): what will stay the same from 1.0 on
 - [docs/storage.md](docs/storage.md): how a store keeps code, on disk or in a bucket
 - [rust/README.md](rust/README.md): the Rust workspace, its crates and how to run the tests
 - [editors/vscode/README.md](editors/vscode/README.md): the VS Code extension
 
 ## Status
 
-Shadowlang is a prototype under rapid development, and breaking changes are expected. The toolchain is written in Rust, and code runs as bytecode compiled from each hash. What it can't do yet is listed at the end of the guide, under [Limits of the prototype](docs/getting-started.md#limits-of-the-prototype). There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
+Shadowlang is a prototype under rapid development, and breaking changes are expected until 1.0. From then on, [what works keeps working](docs/compatibility.md). The toolchain is written in Rust, and code runs as bytecode compiled from each hash. What it can't do yet is listed at the end of the guide, under [Limits of the prototype](docs/getting-started.md#limits-of-the-prototype). There is no built-in email or payments effect: those are libraries, an effect plus a handler per provider built on `Http.send`.
 
 ## Contributing
 

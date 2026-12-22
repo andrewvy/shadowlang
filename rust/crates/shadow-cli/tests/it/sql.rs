@@ -40,9 +40,15 @@ impl Srv {
     }
 
     pub fn of(env: &str, work: &Path, db: &str) -> Srv {
+        Srv::with(env, work, db, &[])
+    }
+
+    /// One that is started with more options.
+    pub fn with(env: &str, work: &Path, db: &str, more: &[String]) -> Srv {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
         let mut child = Command::new(env!("CARGO_BIN_EXE_shadow"))
             .args(["serve", env, "--port", &port, "--host", "127.0.0.1", "--db", db])
+            .args(more)
             .current_dir(work)
             .env("SHADOW_HOME", work.join(".shadow"))
             .env("NO_COLOR", "1")
@@ -69,6 +75,11 @@ impl Srv {
             }
         });
         Srv { child, base: format!("http://127.0.0.1:{port}"), log }
+    }
+
+    /// The address of a page.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
     }
 
     pub async fn get(&self, path: &str) -> String {
@@ -113,21 +124,27 @@ async fn serves_tables_from_sqlite_and_migrates_them_between_servers() {
     between_servers(tmp.path(), &db, "sqlite").await;
 }
 
-/// The same on Postgres, through the driver written in Shadowlang, when SHADOW_TEST_POSTGRES=host:port
-/// names a server with a role `trusty` that signs in without a password and may create databases.
-#[tokio::test(flavor = "multi_thread")]
-async fn serves_tables_from_postgres_and_migrates_them_between_servers() {
+/// A new database in Postgres, when SHADOW_TEST_POSTGRES=host:port names a server with a role
+/// `trusty` that signs in without a password and may create databases.
+pub fn postgres() -> Option<String> {
     let Ok(addr) = std::env::var("SHADOW_TEST_POSTGRES") else {
         eprintln!("skipped: set SHADOW_TEST_POSTGRES=host:port to run against a Postgres server");
-        return;
+        return None;
     };
     let name = format!("shadow_cli_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
     let drivers = [&shadow_db_postgres::DRIVER];
     let admin = shadow_db::open_database(&format!("postgres://trusty@{addr}/trusty?sslmode=disable"), &drivers, None, None).unwrap();
     admin.connect().unwrap().inspect(&format!("CREATE DATABASE {name}")).unwrap();
     admin.close().unwrap();
+    Some(format!("postgres://trusty@{addr}/{name}?sslmode=disable"))
+}
+
+/// The same on Postgres, through the driver written in Shadowlang.
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_tables_from_postgres_and_migrates_them_between_servers() {
+    let Some(db) = postgres() else { return };
     let tmp = tempfile::tempdir().unwrap();
-    between_servers(tmp.path(), &format!("postgres://trusty@{addr}/{name}?sslmode=disable"), "postgres").await;
+    between_servers(tmp.path(), &db, "postgres").await;
 }
 
 async fn between_servers(work: &Path, db: &str, engine: &str) {
