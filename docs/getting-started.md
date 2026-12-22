@@ -267,7 +267,7 @@ The pieces:
 | `if c { a } else { b }` | An expression: both branches must have the same type. `else if` chains work. |
 | `fn(n: Int) => n + 1` | An anonymous function (a lambda). Passed straight to a function, it may leave out its parameter types, which come from that function: `List.map(numbers, fn(n) => n + 1)`. To pass a function that already has a name, write the name: `List.map(numbers, fizz)`. |
 | `xs \|> List.map(fizz) \|> List.length` | A pipe: the value on the left goes in as the first argument, so this is `List.length(List.map(xs, fizz))`. `x \|> f` is `f(x)`. It binds looser than any other operator (`a + b \|> f` is `f(a + b)`), and code prints back the way you wrote it, pipe or nested call. |
-| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `std.List.take`, `std.List.sortBy` and friends. |
+| `List.map`, `List.filter`, `List.fold` | The usual list tools. See the [cheat sheet](#14-cheat-sheet) for the rest, and the standard library (section 13) for `List.take`, `List.sortBy` and friends. |
 
 There are no loops and no variables that change. Where you'd write a loop, use `List.map`, `List.filter` or `List.fold` (a "reduce" that carries a running value, here the total), or recursion. Recursion works as you'd expect (`factorial` calls itself). Functions that call each other also work, and they get stored as a single unit with one hash.
 
@@ -2414,11 +2414,11 @@ shadow run topWords "the cat and the hat" 1
 [{ first: "the", second: 2 }]
 ```
 
-`std.Pair` is the one exception to "in full": every file can write `Pair`, `Pair { first, second }` and `Pair.of`, as it writes `Option` and `Result`, unless the branch defines a `Pair` of its own.
+The `std.` can be left out: `List.take`, `Map.insert`, `Pair<Text, Int>` and `Date.addMonths` mean std's when nothing else has that name. A name of your own always comes first, and if you define a type called `Date`, no `Date.` name is std's any more. `shadow view` shows the full names.
 
 ### Shorter names: `use`
 
-Writing `std.List` every time gets long. A file can start with `use` lines, and its code then writes those names short:
+Other libraries' names, and parts of std's, need a `use` line to be written short. A file can start with several:
 
 ```shadow
 use std.List
@@ -2455,7 +2455,7 @@ When a `use` line makes a name mean both a builtin and something of yours (say `
 
 Everything the language names can be written that way: `builtin.Result`, `builtin.Fail`, `builtin.Some`. Without it, a name is yours if you have defined it. Code you already saved is never affected by any of this: it holds hashes, not names. So if you add a `Result` of your own, `shadow view` shows `builtin.Result` in the functions that used the language's, and what it shows can be saved again as it is.
 
-An import nothing in the file uses gets an `unused_import` warning. Writing `List.take` without the import gets an error whose help names `std.List.take` and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
+An import nothing in the file uses gets an `unused_import` warning. Writing a library's name short without the import gets an error whose help has the full name and the `use` line that would bring it in. In the editor, hover, go to definition and completion all follow the file's `use` lines.
 
 `shadow lib show std` lists every name with its type. What's in it:
 
@@ -2706,8 +2706,8 @@ effect Counter { fn next(): Int }                    // your own effect
 origin stripe = "https://api.stripe.com"             // a website, for Http<stripe> (Net<public>: any public address)
 type Member = { id: Text, email: Text @Personal }    // labelled field (@Personal, @Secret)
 opaque type Token = { raw: Text } for issue, spend   // only issue and spend see inside
-std.List.take(xs, 2)                                 // a library's name, used in full
-use std.List                                         // at the top of a file: List.take(xs, 2)
+std.List.take(xs, 2)  List.take(xs, 2)               // a library's name in full; std's also without `std.`
+use ui.{Line, page}                                  // at the top of a file: ui.page as page
 use std.{Map, Text.words}  use std.Text.slug as slug // several names; one name, renamed
 <p class="note">Hi {name}</p>                        // markup: an Html value, escaped when sent
 <input checked={done} required />  <>...</>          // Bool attributes, fragment

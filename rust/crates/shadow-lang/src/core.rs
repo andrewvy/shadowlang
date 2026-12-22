@@ -176,17 +176,6 @@ pub fn grantable(e: &str) -> bool {
 /// Effects whose grant narrows to a key prefix: `Objects<p/>` covers `Objects<p/a>` and `Objects<p/a/>`.
 pub const PREFIX_EFFECTS: &[&str] = &["Objects"];
 
-/// Standard library types (pinned as `std`) that code may name without the `std.` prefix, with
-/// their functions (`Pair.of`), when the branch has no type of that name itself. Names resolve to
-/// hashes, so this changes no stored definition.
-pub const PRELUDE_TYPES: &[&str] = &["Pair"];
-
-/// The `std.` name a bare name stands for, if it is a prelude type or one of its functions.
-pub fn prelude_name(name: &str) -> Option<(String, &'static str)> {
-    let head = name.split('.').next().unwrap_or(name);
-    PRELUDE_TYPES.iter().find(|t| **t == head).map(|t| (format!("std.{name}"), *t))
-}
-
 /// Effects whose grant can name `public`: `Http<public>` and `Net<public>` cover every origin, but
 /// a call they cover reaches only addresses on the public internet (see [public_only]).
 pub const PUBLIC_EFFECTS: &[&str] = &["Http", "Net"];
