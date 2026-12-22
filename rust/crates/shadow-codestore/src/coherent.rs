@@ -12,9 +12,11 @@
 //! Tigris), and every code page lists the store's branches and environments.
 
 use async_trait::async_trait;
+use futures::{StreamExt, TryStreamExt};
 use indexmap::IndexMap;
 use serde_json::json;
 use shadow_core::StoredObject;
+use shadow_store::bucket::PUT_MANY_IN_FLIGHT;
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -302,20 +304,23 @@ impl CoherentStore {
         }
     }
 
-    /// After a write of `key` reached the bucket (or failed): a list that started after the
-    /// write's `bump` but read the bucket before the write landed is dropped here, and a read of
-    /// `key` that overlapped the write is not remembered (it may have seen the old value).
-    fn landed(&self, key: &str) {
+    /// Start a write of `key`.
+    fn writing<'a>(&'a self, key: &'a str) -> Writing<'a> {
         self.bump(key);
+        self.forget(key);
+        Writing { store: self, key }
     }
 
-    /// A write whose outcome is unknown (a timeout, a dropped connection) may or may not have
-    /// landed, so memory no longer knows `key`: the next read goes to the bucket.
-    fn failed<T>(&self, key: &str, r: R<T>) -> R<T> {
-        if r.is_err() {
-            self.forget(key);
+    /// Compare-and-swap in the bucket, and remember what is there now.
+    async fn swap(&self, key: &str, body: &str, etag: Option<&str>) -> R<Option<String>> {
+        let writing = self.writing(key);
+        let tag = self.inner.put_if_match(key, body, etag).await;
+        drop(writing);
+        let tag = tag?;
+        if let Some(t) = &tag {
+            self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() }));
         }
-        r
+        Ok(tag)
     }
 
     fn known_list(&self, prefix: &str) -> Option<Arc<Vec<String>>> {
@@ -368,6 +373,21 @@ impl CoherentStore {
     }
 }
 
+/// A write of `key` on its way to the bucket. It may land without a word: its answer gets lost, or
+/// the request it is for is cut off. So what was remembered of the key goes when the write starts.
+/// Reads and lists that ran alongside it, which may have seen the bucket as it was before, are not
+/// remembered.
+struct Writing<'a> {
+    store: &'a CoherentStore,
+    key: &'a str,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        self.store.bump(self.key);
+    }
+}
+
 /// The message a standby Hub answers writes with (HTTP 503).
 pub const UNAVAILABLE: &str = "this hub is standing by: another one holds the bucket lease. Try again in a few seconds";
 
@@ -396,16 +416,8 @@ impl ObjectStore for CoherentStore {
         if let Some(Some(_)) = self.known(key) {
             return Ok(false); // known to exist
         }
-        self.bump(key);
         // A compare-and-swap against "nothing there" is a create-only write that also gives the new tag.
-        let tag = self.inner.put_if_match(key, body, None).await;
-        self.landed(key);
-        let tag = self.failed(key, tag)?;
-        match &tag {
-            Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
-            None => self.forget(key),
-        }
-        Ok(tag.is_some())
+        Ok(self.swap(key, body, None).await?.is_some())
     }
     async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> R<Option<String>> {
         self.may_write(key)?;
@@ -414,15 +426,11 @@ impl ObjectStore for CoherentStore {
         {
             return Ok(None); // memory is the truth while the lease holds
         }
-        self.bump(key);
-        let tag = self.inner.put_if_match(key, body, etag).await;
-        self.landed(key);
-        let tag = self.failed(key, tag)?;
-        match &tag {
-            Some(t) => self.remember(key, Some(StoredObject { body: body.into(), etag: t.clone() })),
-            None => self.forget(key),
-        }
-        Ok(tag)
+        self.swap(key, body, etag).await
+    }
+    async fn put_many(&self, items: &[(String, String)]) -> R<Vec<bool>> {
+        let writes: Vec<_> = items.iter().map(|(key, body)| self.put_if_absent(key, body)).collect();
+        futures::stream::iter(writes).buffered(PUT_MANY_IN_FLIGHT).try_collect().await
     }
     // Bytes (packs, dictionaries) are named by their content and never change: nothing to remember.
     async fn get_bytes(&self, key: &str) -> R<Option<Vec<u8>>> {
@@ -430,12 +438,8 @@ impl ObjectStore for CoherentStore {
     }
     async fn put_bytes_if_absent(&self, key: &str, body: &[u8]) -> R<bool> {
         self.may_write(key)?;
-        self.bump(key);
-        let ok = self.inner.put_bytes_if_absent(key, body).await;
-        self.landed(key);
-        let ok = self.failed(key, ok)?;
-        self.forget(key);
-        Ok(ok)
+        let _writing = self.writing(key);
+        self.inner.put_bytes_if_absent(key, body).await
     }
     async fn list(&self, prefix: &str) -> R<Vec<String>> {
         if let Some(keys) = self.known_list(prefix) {
@@ -457,10 +461,10 @@ impl ObjectStore for CoherentStore {
     }
     async fn delete(&self, key: &str) -> R<bool> {
         self.may_write(key)?;
-        self.bump(key);
+        let writing = self.writing(key);
         let ok = self.inner.delete(key).await;
-        self.landed(key);
-        let ok = self.failed(key, ok)?;
+        drop(writing);
+        let ok = ok?;
         self.remember(key, None);
         Ok(ok)
     }

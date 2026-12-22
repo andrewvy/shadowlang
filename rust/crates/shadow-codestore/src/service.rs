@@ -388,7 +388,11 @@ impl ProjectService {
         let (writes, _) = tokio::sync::broadcast::channel::<String>(4096);
         let w2 = writes.clone();
         let on_write: crate::guard::OnWrite = Arc::new(move |k: &str| {
-            let _ = w2.send(k.to_string());
+            // Nothing else: a listener that falls behind loses the oldest keys, and a merge can
+            // write more code at once than the channel holds.
+            if k.starts_with("refs/env/") || k.starts_with("data/") {
+                let _ = w2.send(k.to_string());
+            }
         });
         let dir = o.dir.clone();
         let log2 = log.clone();
