@@ -1,13 +1,17 @@
 (()=>{"use strict";
 const streams=new Map();
-async function refresh(el){if(!el.isConnected)return;try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text()}catch(e){}}
+// Whether the server answered.
+async function refresh(el){if(!el.isConnected)return true;el.setAttribute("aria-busy","true");try{const r=await fetch(el.getAttribute("live-src"),{headers:{"x-live":"1"},credentials:"same-origin"});if(r.ok)el.innerHTML=await r.text();return true}catch(e){return false}finally{el.removeAttribute("aria-busy")}}
 function follow(el){if(el.__live)return;el.__live=1;const url=el.getAttribute("live-events"),topics=(el.getAttribute("live-topic")||"message").split(/\s+/).filter(Boolean);
 let s=streams.get(url);if(!s){s={es:new EventSource(url),els:new Set(),topics:new Set(),t:0};streams.set(url,s);const go=()=>{clearTimeout(s.t);s.t=setTimeout(()=>s.els.forEach(refresh),100)};s.go=go;
 // Unnamed events (Response.events) arrive as "message", their topic in the id ("topic@seq").
 s.es.addEventListener("message",e=>{const t=String(e.lastEventId||"").split("@")[0];if(s.topics.has("message")||s.topics.has(t))go()})}
 s.els.add(el);for(const t of topics){if(s.topics.has(t))continue;s.topics.add(t);if(t!=="message")s.es.addEventListener(t,s.go)}}
-function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow)}
-function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.textContent=msg}
+// `live-when="seen"`: loaded once, about a screen before it scrolls into view; again if the server was out of reach.
+let eye;
+function watch(el){if(el.__seen)return;el.__seen=1;eye=eye||new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){const t=e.target;eye.unobserve(t);refresh(t).then(ok=>{if(!ok)setTimeout(()=>{if(t.isConnected)eye.observe(t)},3000)})}},{rootMargin:"1000px 0px"});eye.observe(el)}
+function scan(){document.querySelectorAll("[live-src][live-events]").forEach(follow);document.querySelectorAll("[live-src][live-when=seen]").forEach(watch)}
+function say(f,msg){let el=f.querySelector("[live-error]");if(!el){el=document.createElement("p");el.className="live-error";el.setAttribute("live-error","");el.setAttribute("role","alert");f.prepend(el)}el.hidden=!msg;el.textContent=msg}
 const b64u=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
 const unb64u=t=>Uint8Array.from(atob(String(t).replace(/-/g,"+").replace(/_/g,"/")),c=>c.charCodeAt(0));
 const why=(text,r)=>{try{const j=JSON.parse(text);const m=j&&(j.error&&(j.error.message||j.error)||j.error_description||j.message);if(typeof m==="string"&&m)return m}catch(x){}return text.trim()||r.status+" "+r.statusText};
@@ -19,13 +23,18 @@ if(kind==="create"){pk.user={...k.user,id:unb64u(k.user.id)};pk.excludeCredentia
 const c=await navigator.credentials.create({publicKey:pk});return{registration:{credentialId:b64u(c.rawId),attestationObject:b64u(c.response.attestationObject),clientDataJSON:b64u(c.response.clientDataJSON)}}}
 pk.allowCredentials=creds(k.allowCredentials);const c=await navigator.credentials.get({publicKey:pk});
 return{assertion:{credentialId:b64u(c.rawId),authenticatorData:b64u(c.response.authenticatorData),clientDataJSON:b64u(c.response.clientDataJSON),signature:b64u(c.response.signature)}}}
+// What a form holds now is what a reset goes back to.
+const keep=f=>{for(const c of f.elements){if(c.type==="checkbox"||c.type==="radio")c.defaultChecked=c.checked;else if(c.tagName==="SELECT")for(const o of c.options)o.defaultSelected=o.selected;else if("defaultValue"in c)c.defaultValue=c.value}};
+// `live-auto`: sent whenever one of its fields changes; what changes while it is being sent goes next.
+document.addEventListener("change",e=>{const f=e.target&&e.target.form;if(f&&f.hasAttribute("live")&&f.hasAttribute("live-auto"))f.requestSubmit()});
 document.addEventListener("submit",async e=>{const f=e.target;if(!(f instanceof HTMLFormElement)||!f.hasAttribute("live"))return;e.preventDefault();
+const auto=f.hasAttribute("live-auto");if(f.__busy){f.__again=auto;return}f.__busy=true;let sent=false;
 const sub=e.submitter||null,attr=n=>sub&&sub.hasAttribute(n)?sub.getAttribute(n):f.getAttribute(n);
 const action=sub&&sub.hasAttribute("formaction")?sub.formAction:f.action,method=((sub&&sub.getAttribute("formmethod"))||f.getAttribute("method")||"post").toUpperCase();
 const mode=f.getAttribute("live")||"json",fd=new FormData(f,sub||undefined),headers={};let body;
 if(mode==="multipart")body=fd;else if(mode==="text"){const v=[...fd.values()].find(x=>typeof x==="string");body=v===undefined?"":v;headers["content-type"]="text/plain; charset=utf-8"}
 else{const o={};for(const[k,v]of fd)if(typeof v==="string")o[k]=v===""?null:v;body=JSON.stringify({...o,...hashed(f)});headers["content-type"]="application/json"}
-const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>b.disabled=true);
+const btns=[...f.querySelectorAll("button,input[type=submit]")];btns.forEach(b=>b.disabled=true);if(f.querySelector("[live-error]"))say(f,"");
 try{let r=await fetch(action,{method,headers,body,credentials:"same-origin"});let text=await r.text();
 if(!r.ok){say(f,why(text,r));return}
 const pk=f.getAttribute("live-passkey");
@@ -42,13 +51,17 @@ try{more=await passkey("get",d.request)}catch(x){say(f,x&&x.name==="NotAllowedEr
 r=await fetch(nu,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...o,...more}),credentials:"same-origin"});text=await r.text();
 if(!r.ok){say(f,why(text,r));return}try{d=JSON.parse(text)||{}}catch(x){d={}}}
 if(d.done===false){say(f,typeof d.message==="string"?d.message:"not finished yet");return}}}
+sent=true;
+// `live-refresh="id id"`: these parts load again (from their `live-src`) instead of the page.
+const parts=attr("live-refresh");if(parts!==null){if(auto)keep(f);else f.reset();for(const id of parts.split(/\s+/)){const el=id&&document.getElementById(id);if(el&&el.hasAttribute("live-src"))refresh(el)}return}
 const done=attr("live-done");if(done!==null){const u=same(done);if(u)location.assign(u);else location.reload();return}
 const then=attr("live-then");if(!then){location.reload();return}
 let data={};try{data=JSON.parse(text)||{}}catch(x){}
 const val=k=>data[k]==null?"":String(data[k]),whole=/^\{(\w+)\}$/.exec(then);
 const u=same(whole?val(whole[1]):then.replace(/\{(\w+)\}/g,(_,k)=>encodeURIComponent(val(k))));
 if(u)location.assign(u);else location.reload()}
-catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false)}});
+catch(x){say(f,"could not reach the server")}finally{btns.forEach(b=>b.disabled=false);f.__busy=false;
+const again=f.__again;f.__again=false;if(auto&&!sent)f.reset();else if(again)f.requestSubmit()}});
 function app(root){if(root.__app)return;root.__app=1;let ws,v=0,delay=500,seq=0,acked=0;const timers=new Map(),lastN=new WeakMap();
 const at=p=>{let n=root;for(const i of p)n=n&&n.childNodes[i];return n};
 const sync=el=>{const t=el.tagName;if(el===document.activeElement&&(lastN.get(el)||0)>acked)return;if((t==="INPUT"||t==="TEXTAREA")&&el.type!=="checkbox"&&el.type!=="radio"&&el.hasAttribute("value"))el.value=el.getAttribute("value");if(t==="INPUT")el.checked=el.hasAttribute("checked");if(t==="OPTION")el.selected=el.hasAttribute("selected")};

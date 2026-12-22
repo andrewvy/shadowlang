@@ -1,13 +1,13 @@
-//! The live script's passkey ceremony (`live-passkey` forms), run with Node against a stub
-//! browser (tests/js/live_passkey.cjs). Skipped where Node is not installed.
+//! The live script (data/live.js), run with Node against a stub browser (tests/js/*.cjs): the
+//! passkey ceremony, parts that follow events, and parts and forms that work without a reload.
+//! Skipped where Node is not installed.
 
 use std::path::PathBuf;
 use std::process::Command;
 
-#[test]
-fn live_script_runs_the_passkey_ceremony() {
+fn run(test: &str) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Ok(out) = Command::new("node").arg(dir.join("tests/js/live_passkey.cjs")).arg(dir.join("data/live.js")).output() else {
+    let Ok(out) = Command::new("node").arg(dir.join("tests/js").join(test)).arg(dir.join("data/live.js")).output() else {
         eprintln!("node is not installed: skipping the live script test");
         return;
     };
@@ -16,12 +16,16 @@ fn live_script_runs_the_passkey_ceremony() {
 }
 
 #[test]
+fn live_script_runs_the_passkey_ceremony() {
+    run("live_passkey.cjs");
+}
+
+#[test]
 fn live_script_refreshes_on_unnamed_and_named_events() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let Ok(out) = Command::new("node").arg(dir.join("tests/js/live_events.cjs")).arg(dir.join("data/live.js")).output() else {
-        eprintln!("node is not installed: skipping the live script test");
-        return;
-    };
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && text.trim() == "ok", "{text}");
+    run("live_events.cjs");
+}
+
+#[test]
+fn live_script_loads_parts_when_seen_and_saves_without_a_reload() {
+    run("live_parts.cjs");
 }
