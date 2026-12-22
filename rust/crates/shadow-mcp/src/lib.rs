@@ -136,8 +136,8 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "shadow_doc",
-            description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, or an error code. With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
-            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect or error code; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
+            description: "Read the docs for a name: a definition (its `///` doc, its fields' and variants' docs, signature and effects), a namespace page (`doc List`, with every name under it and its one-line summary), a pinned library by its alias (`ui`: its README, guides in reading order such as `ui.getting-started`, and exports with summaries; start here to integrate a library), a guide, a built-in, an effect, an error code, or a topic of the language's guide in a few words (`migrations`, `sign in with a cookie`). With no name: the codebase's README and guides. `stale: true` means the code changed after the doc was written. To write docs, put `///` lines above a definition in shadow_edit's source; a doc-only edit changes no hash and needs no promote. Links are written [Name] and are checked.",
+            input_schema: json!({ "type": "object", "properties": { "name": str_("a definition, namespace, library alias, guide, built-in, effect, error code or guide topic; leave out for the README"), "branch": str_("branch, default main") }, "required": [] }),
         },
         Tool {
             name: "shadow_query",
@@ -479,8 +479,10 @@ async fn shadow_doc(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {
     let ns = ns_of(ws, Some(&branch)).await?;
     let map = ws.envs.cb.doc_map(&branch).await?;
     let name = opt(a, "name").unwrap_or_default();
-    let v = shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await?;
-    Ok(v.markdown(&|_| None))
+    match shadow_tools::docview::doc_view(&mut ws.envs, &ns, &map, &name).await {
+        Ok(v) => Ok(v.markdown(&|_| None)),
+        Err(e) => shadow_tools::guide::answer(&name).map(|(text, _)| format!("From the guide:\n\n{text}")).ok_or(e),
+    }
 }
 
 async fn shadow_query(ws: &mut Workspace, a: &Map<String, Value>) -> TR<String> {

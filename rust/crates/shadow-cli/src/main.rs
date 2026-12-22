@@ -55,6 +55,7 @@ Codebase
   shadow ls | view <name> | deps <name> | callers <name> | pack <name>
   shadow doc [--list]                       the README and guides (a README.md saved with `shadow edit`)
   shadow doc <name> [--md]                  a definition's, built-in's, namespace's or library's docs
+  shadow guide [words..]                    what the language's guide says about them; alone, its topics
   shadow doc --check                        stale docs and links whose target is gone
   shadow doc --out <dir> [--title ..]       the docs as a static site: HTML, Markdown copies, llms.txt
   shadow doc --app <env> | --openapi <env>  what an environment serves: routes, schedules, tables; or OpenAPI 3.1
@@ -384,7 +385,7 @@ fn asset_files(source: &str, file: &str) -> Vec<(String, Vec<u8>)> {
 }
 
 const OTHER_COMMANDS: &[&str] =
-    &["init", "doc", "edit", "lint", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
+    &["init", "doc", "guide", "edit", "lint", "ls", "test", "log", "branches", "changes", "scratch", "mcp", "lsp", "help", "explain", "requests", "gc", "hash"];
 
 fn commands() -> Vec<String> {
     OTHER_COMMANDS.iter().copied().chain(USAGE.iter().map(|u| u.0)).map(str::to_string).collect()
@@ -568,6 +569,20 @@ async fn main_inner(argv: &[String]) -> R<u8> {
         } else {
             println!("{text}");
         }
+        return Ok(0);
+    }
+    if cmd == "guide" {
+        use shadow_tools::guide::{answer, contents, topics};
+        let asked = a.pos[1..].join(" ");
+        if asked.is_empty() {
+            let titles: Vec<&str> = topics().iter().map(|t| t.title.as_str()).collect();
+            out(a.on("json"), &format!("{}\n\nshadow guide <words> prints the topics about them.", contents()), json!(titles));
+            return Ok(0);
+        }
+        let Some((text, v)) = answer(&asked) else {
+            return Err(err_help("missing", format!("the guide says nothing about `{asked}`"), "S0504", &["`shadow guide` lists its topics"]));
+        };
+        out(a.on("json"), &text, v);
         return Ok(0);
     }
     if cmd == "hash" {
@@ -2251,7 +2266,15 @@ async fn doc_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) -> 
         );
         return Ok(0);
     };
-    let v = doc_view(&mut ws.envs, &ns, &map, name).await?;
+    let v = match doc_view(&mut ws.envs, &ns, &map, name).await {
+        Ok(v) => v,
+        // No definition (`Upload`, `FormBody`, `origin`), but the guide may say what it is.
+        Err(e) => {
+            let Some((text, v)) = shadow_tools::guide::names(name).then(|| shadow_tools::guide::answer(name)).flatten() else { return Err(e) };
+            out(json, &format!("From the guide (shadow guide {name}):\n\n{text}"), json!({ "guide": v }));
+            return Ok(0);
+        }
+    };
     let text = if a.on("md") { v.markdown(&|_| None) } else { v.terminal(stdout_color()) };
     out(json, &text, v.json(&|_| None));
     Ok(0)

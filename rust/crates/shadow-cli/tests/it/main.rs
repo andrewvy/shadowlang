@@ -8,6 +8,7 @@ mod changes_rehash;
 mod edit_files;
 mod effects;
 mod env_rm;
+mod guide;
 mod libs_assets;
 #[cfg(unix)]
 mod libs_script;
