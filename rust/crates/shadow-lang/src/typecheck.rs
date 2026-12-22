@@ -10,8 +10,8 @@
 
 use crate::core::{
     DerivedDict, FieldTypes, answers_json, builtin, builtin_typedef, eff_head, eff_param, eff_param_index, effect_info, effect_of_op, effect_params,
-    flat_bounds, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff, plain_encode, subst_params,
-    table_effects, table_of, tables, walk_type, wrappable_ops,
+    erase_effect_args, flat_bounds, gives_itself, grant_covers, is_eff_param, is_local_eff, later_args, local_eff, map_children, map_type, parse_local_eff,
+    plain_encode, subst_params, table_effects, table_of, tables, walk_type, wrappable_ops,
 };
 use crate::kept::{Kept, SECRET, unkept};
 use crate::labels::{LabelContext, check_labels, worth_storing};
@@ -317,6 +317,41 @@ fn may_be(a: &Type, b: &Type) -> Fit {
         }
         _ => Fit::No,
     }
+}
+
+/// Match an effect parameter of an impl head: each time it is there it stands for the same effects.
+fn match_eff_param(e: &str, effects: &[String], sub: &mut HashMap<u32, Type>) -> Fit {
+    let effects = Type::of_effects(effects.to_vec());
+    let before = sub.entry(eff_param_index(e) as u32).or_insert_with(|| effects.clone());
+    may_be(before, &effects)
+}
+
+/// Can an impl for tables with the effects `own` have a table with the effects `has`? Its methods
+/// perform no more than `own` on the table they are given, so that has to cover `has`. A table
+/// they give out is taken to perform no more than `has`.
+fn match_table(own: &[String], has: &[String], gives: bool, sub: &mut HashMap<u32, Type>) -> Fit {
+    // A table performs nothing but `Db`.
+    let takes_any = own.iter().any(|e| is_eff_param(e) || e == "Db");
+    let covered = |es: &[String], by: &[String]| {
+        es.iter().filter(|e| !is_eff_param(e)).fold(Fit::Yes, |fit, e| {
+            fit.and(|| match () {
+                () if by.contains(e) || grant_covers(by, e) => Fit::Yes,
+                // An effect parameter of the code being checked can stand for it.
+                () if by.iter().any(|e| is_eff_param(e)) => Fit::Depends,
+                () => Fit::No,
+            })
+        })
+    };
+    let takes = || match () {
+        () if takes_any => Fit::Yes,
+        () if has.iter().any(|e| is_eff_param(e)) => covered(has, own).and(|| Fit::Depends),
+        () => covered(has, own),
+    };
+    own.iter()
+        .filter(|e| is_eff_param(e))
+        .fold(Fit::Yes, |fit, e| fit.and(|| match_eff_param(e, has, sub)))
+        .and(takes)
+        .and(|| if gives { covered(own, has) } else { Fit::Yes })
 }
 
 #[derive(Clone)]
@@ -3577,12 +3612,23 @@ impl<'e> Checker<'e> {
             return self.handler_dict(&t, w);
         }
         let shown = self.show(&t);
+        // A table with an impl that is only for what other tables perform.
+        let (help, notes) = match (table_effects(&t), &t, self.env.impl_for(trait_, "Table")) {
+            (Some(_), Type::Named { h, args: Some(a) }, Some((r, _))) if a.len() >= 2 => {
+                let name = self.env.term_name(&r).map_or_else(|| "its impl for tables".to_string(), |n| tick(&n));
+                let any = self.show(&Type::Named { h: h.clone(), args: Some(a[..2].to_vec()) });
+                let any = any.strip_suffix('>').unwrap_or(&any);
+                (
+                    format!("write the impl for tables with any effects: {}", tick(&format!("impl<e> {tn}<{any}, {{e}}>> {{ ... }}"))),
+                    vec![format!("{name} is for tables of another type, or with other effects")],
+                )
+            }
+            _ => (format!("write one: {}", tick(&format!("impl {tn}<{shown}> {{ ... }}"))), vec![]),
+        };
         Err(self.fail(
             "S0321",
             format!("no impl of {} for {}", tick(&tn), tick(&shown)),
-            DiagParts::default()
-                .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown}>"))))
-                .help(vec![Help::msg(format!("write one: {}", tick(&format!("impl {tn}<{shown}> {{ ... }}"))))]),
+            DiagParts::default().label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{shown}>")))).notes(notes).help(vec![Help::msg(help)]),
             &[],
         ))
     }
@@ -3612,7 +3658,8 @@ impl<'e> Checker<'e> {
             _ => return Ok(None),
         };
         let mut sub: HashMap<u32, Type> = HashMap::new();
-        match self.match_head(&head, t, &mut sub) {
+        let gives = gives_itself(&self.trait_def(trait_)?);
+        match self.match_head(&head, t, gives, &mut sub) {
             Fit::Yes => {}
             Fit::No => return Ok(None),
             Fit::Depends => return Err(self.depends(trait_, &r, &head, t, w)),
@@ -3640,8 +3687,9 @@ impl<'e> Checker<'e> {
     }
 
     /// Match an impl head (with type parameters) against the type an impl is needed for, which
-    /// can have type parameters too: those of the code being checked.
-    fn match_head(&self, pat: &Type, t: &Type, sub: &mut HashMap<u32, Type>) -> Fit {
+    /// can have type parameters too: those of the code being checked. `gives`: the impl can give
+    /// out a value of this type, so one that performs more than `t` says would go unseen.
+    fn match_head(&self, pat: &Type, t: &Type, gives: bool, sub: &mut HashMap<u32, Type>) -> Fit {
         let t = self.zonk(t);
         if let Type::Param { i } = pat {
             let Some(prev) = sub.get(i) else {
@@ -3657,14 +3705,14 @@ impl<'e> Checker<'e> {
             return Fit::No;
         }
         match (pat, &t) {
-            (Type::List { a: p }, Type::List { a: x }) | (Type::Option { a: p }, Type::Option { a: x }) => self.match_head(p, x, sub),
+            (Type::List { a: p }, Type::List { a: x }) | (Type::Option { a: p }, Type::Option { a: x }) => self.match_head(p, x, gives, sub),
             (Type::Named { h: ph, args: pa }, Type::Named { h: th, args: ta }) => {
                 if ph != th {
                     return Fit::No;
                 }
-                // An impl for a table is for every table of the type, whatever working on it performs.
                 if let ("Table", Some([pk, pr, ..]), Some([k, r, ..])) = (&ph[..], pa.as_deref(), ta.as_deref()) {
-                    return self.match_head(pk, k, sub).and(|| self.match_head(pr, r, sub));
+                    let (own, has) = (table_effects(pat).unwrap_or_default(), table_effects(&t).unwrap_or_default());
+                    return self.match_head(pk, k, true, sub).and(|| self.match_head(pr, r, true, sub)).and(|| match_table(&own, &has, gives, sub));
                 }
                 self.match_heads(pa.as_deref().unwrap_or_default(), ta.as_deref().unwrap_or_default(), sub)
             }
@@ -3675,27 +3723,22 @@ impl<'e> Checker<'e> {
                     && let [e] = &eff[..]
                     && is_eff_param(e) =>
             {
-                match sub.get(&(eff_param_index(e) as u32)) {
-                    Some(before) if before.as_effects() != Some(te) => Fit::No,
-                    Some(_) => Fit::Yes,
-                    None => {
-                        sub.insert(eff_param_index(e) as u32, t.clone());
-                        Fit::Yes
-                    }
-                }
+                match_eff_param(e, te, sub)
             }
             (Type::Fn { params: pa, ret: pr, eff: pe }, Type::Fn { params: ta, ret: tr, eff: te }) => {
-                self.match_heads(pa, ta, sub).and(|| self.match_head(pr, tr, sub)).and(|| self.match_effects(pe, te, sub))
+                self.match_heads(pa, ta, sub).and(|| self.match_head(pr, tr, true, sub)).and(|| self.match_effects(pe, te, sub))
             }
             _ => Fit::Yes,
         }
     }
 
+    /// Match the arguments of a type. How it uses them is not looked into, so they have to be the
+    /// same, as those of a value that is given out.
     fn match_heads(&self, pats: &[Type], ts: &[Type], sub: &mut HashMap<u32, Type>) -> Fit {
         if pats.len() != ts.len() {
             return Fit::No;
         }
-        pats.iter().zip(ts).fold(Fit::Yes, |fit, (p, t)| fit.and(|| self.match_head(p, t, sub)))
+        pats.iter().zip(ts).fold(Fit::Yes, |fit, (p, t)| fit.and(|| self.match_head(p, t, true, sub)))
     }
 
     /// Match the effects of a function in an impl head: the same ones, no more and no fewer.
@@ -3759,12 +3802,7 @@ impl<'e> Checker<'e> {
             _ => {}
         });
         let place = |t: &Type| {
-            map_type(t.clone(), &mut |x| match x {
-                x if x.as_effects().is_some() => Type::of_effects(vec![]),
-                Type::Named { h, args: Some(mut args) } if h == "Table" => {
-                    args.truncate(2);
-                    Type::Named { h, args: Some(args) }
-                }
+            map_type(erase_effect_args(t.clone()), &mut |x| match x {
                 Type::Param { i } => Type::Param { i: params.iter().position(|p| *p == i).unwrap_or_default() as u32 },
                 x => x,
             })
@@ -3795,6 +3833,10 @@ impl<'e> Checker<'e> {
         self.looked_inside += 1;
         found.seen.push(t.clone());
         let Some((r, bounds)) = self.own_impl(trait_, t, w)? else {
+            // Its impl is for other uses of the type, so it needs a structure to have the trait from.
+            if self.env.impl_for(trait_, h).is_some() {
+                self.desc_derive(trait_, t, t, w, &mut Slots::default())?;
+            }
             let td = self.type_def(h)?;
             if td.opaque.is_none() {
                 for x in FieldTypes::of(&td, h, args).all() {

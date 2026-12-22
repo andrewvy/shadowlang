@@ -268,3 +268,66 @@ fn passes<e>(g: Grow<Int, {e}>): Int / {e} { g.run() }
     assert_eq!(edit(&mut cb, "fn a(g: Grow<Int, {Db}>): Int / {Db} { passes(g) }").await, Ok(false));
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
+
+/// An impl for a table has to be good for what working on the table performs, both ways round if
+/// it can give one back.
+#[tokio::test]
+async fn an_impl_for_a_table_is_for_its_effects() {
+    let store = |head: &str, does: &str, body: &str| {
+        format!("trait Store<s> {{ fn size(x: s): Int / {{{does}}} }}\nimpl Store<{head}> {{ fn size(t: {head}): Int / {{{does}}} {{ {body} }} }}")
+    };
+    let one = store("Table<Text, Link, {Db<archive>}>", "Db<archive>", "Table.count(t)");
+    let any = store("Table<Text, Link>", "Db", "Table.count(t)");
+    let swap = "trait Swap<s> { fn swap(x: s): s }\nimpl Swap<Table<Text, Link>> { fn swap(t: Table<Text, Link>): Table<Text, Link> { archive } }";
+    let same = "trait Swap<s> { fn swap(x: s): s }\nimpl<e> Swap<Table<Text, Link, {e}>> { fn swap(t: Table<Text, Link, {e}>): Table<Text, Link, {e}> { t } }";
+    let make = "trait Mk<s> { fn mk(x: Int): s }\nimpl Mk<Table<Text, Link>> { fn mk(n: Int): Table<Text, Link> { archive } }";
+    let hand = "trait Hand<s> { fn hand(x: s, f: fn(s) -> Int): Int }\nimpl Hand<Table<Text, Link>> { fn hand(t: Table<Text, Link>, f: fn(Table<Text, Link>) -> Int): Int { f(archive) } }";
+    let each = "trait Turn<s> { fn turn(x: s): s }\ntype Two<a, b> = { x: a, y: b }\nimpl<e> Turn<Two<Table<Text, Link, {e}>, Table<Text, Link, {e}>>> { fn turn(t: Two<Table<Text, Link, {e}>, Table<Text, Link, {e}>>): Two<Table<Text, Link, {e}>, Table<Text, Link, {e}>> { Two { x: t.y, y: t.x } } }";
+    let fits = [
+        format!("{one}\nfn a(): Int / {{Db<archive>}} {{ Store.size(archive) }}"),
+        format!(
+            "{any}\nfn a(): Int / {{Db}} {{ Store.size(archive) + Store.size(links) }}\nfn b<e>(t: Table<Text, Link, {{e}}>): Int / {{Db}} {{ Store.size(t) }}"
+        ),
+        format!("{swap}\nfn a(t: Table<Text, Link>): Int / {{Db}} {{ Table.count(Swap.swap(t)) }}"),
+        format!(
+            "{same}\nfn a(): Int / {{Db<links>}} {{ Table.count(Swap.swap(links)) }}\nfn b<e>(t: Table<Text, Link, {{e}}>): Int / {{e}} {{ Table.count(Swap.swap(t)) }}"
+        ),
+        format!("{make}\nfn a(): Int / {{Db}} {{ let t: Table<Text, Link> = Mk.mk(1); Table.count(t) }}"),
+        format!("{each}\nfn a(): Int / {{Db<links>}} {{ let t = Turn.turn(Two {{ x: links, y: links }}); Table.count(t.x) }}"),
+    ];
+    fine(&fits.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let bad: [(String, &[&str]); 11] = [
+        (format!("{one}\nfn a(): Int / {{Db<archive>}} {{ Store.size(links) }}"), &["S0321", "no impl of `Store`", "impl<e> Store<Table<Text, Link, {e}>>"]),
+        (format!("{one}\nfn a(t: Table<Text, Link>): Int / {{Db<archive>}} {{ Store.size(t) }}"), &["S0321"]),
+        (format!("{one}\nfn a<e>(t: Table<Text, Link, {{e}}>): Int / {{Db<archive>}} {{ Store.size(t) }}"), &["S0324"]),
+        (
+            format!(
+                "{one}\nfn id<e>(t: Table<Text, Link, {{e}}>): Table<Text, Link, {{e}}> {{ t }}\nfn a(): Int / {{Db<archive>}} {{ Store.size(id(links)) }}"
+            ),
+            &["S0321"],
+        ),
+        (format!("{swap}\nfn a(): Int / {{Db<links>}} {{ Table.count(Swap.swap(links)) }}"), &["S0321"]),
+        (format!("{swap}\nfn a<e>(t: Table<Text, Link, {{e}}>): Int / {{e}} {{ Table.count(Swap.swap(t)) }}"), &["S0324"]),
+        (format!("{make}\nfn a(): Int / {{Db<links>}} {{ let t: Table<Text, Link, {{Db<links>}}> = Mk.mk(1); Table.count(t) }}"), &["S0321"]),
+        (format!("{make}\nfn a(): Int {{ let t: Table<Text, Link, {{}}> = Mk.mk(1); Table.count(t) }}"), &["S0321"]),
+        (format!("{hand}\nfn a(): Int {{ Hand.hand(links, fn(t) => 1) }}"), &["S0321"]),
+        (format!("{each}\nfn a(): Int / {{Db<links>}} {{ let t = Turn.turn(Two {{ x: links, y: archive }}); Table.count(t.x) }}"), &["S0321"]),
+        (
+            format!("{each}\nfn a<e>(u: Table<Text, Link, {{e}}>): Int / {{Db<links>}} {{ let t = Turn.turn(Two {{ x: links, y: u }}); Table.count(t.x) }}"),
+            &["S0324"],
+        ),
+    ];
+    refused(&bad.iter().map(|(s, p)| (&s[..], *p)).collect::<Vec<_>>()).await;
+}
+
+/// A type inside another has the trait only if an impl of its own fits it, or its structure has it.
+#[tokio::test]
+async fn an_impl_for_other_uses_does_not_count_inside_a_type() {
+    let ty = "opaque type Shut<e> = { run: fn() -> Int / {e}, key: Text } for shut\nfn shut(key: Text): Shut<{Db<links>}> { Shut { run: fn() => Table.count(links), key: key } }\nimpl Show<Shut<{}>> { fn show(s: Shut<{}>): Text { \"shut\" } }";
+    refused(&[
+        (&format!("{ty}\ntype App = {{ s: Shut<{{Db<links>}}>, n: Int }}\nfn a(): Text {{ Show.show(App {{ s: shut(\"k\"), n: 1 }}) }}"), &["S0321", "opaque"]),
+        ("type Box<a> = { x: a }\nimpl Show<Box<Int>> { fn show(b: Box<Int>): Text { \"box\" } }\ntype App = { b: Box<fn(Int) -> Int>, n: Int }\nfn a(p: App): Text { Show.show(p) }", &["S0321"]),
+    ])
+    .await;
+    fine(&[&format!("{ty}\ntype App = {{ s: Shut<{{}}>, n: Int }}\nfn a(p: App): Text {{ Show.show(p) }}")]).await;
+}

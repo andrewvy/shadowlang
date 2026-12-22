@@ -412,6 +412,41 @@ pub fn map_type(t: Type, f: &mut dyn FnMut(Type) -> Type) -> Type {
     f(r)
 }
 
+/// A type without the effects that its type arguments bring: which impl a value has is settled
+/// when code is checked, and says nothing of them when it runs.
+pub fn erase_effect_args(t: Type) -> Type {
+    map_type(t, &mut |x| match x {
+        x if x.as_effects().is_some() => Type::of_effects(vec![]),
+        Type::Named { h, args: Some(mut args) } if h == "Table" => {
+            args.truncate(2);
+            Type::Named { h, args: Some(args) }
+        }
+        x => x,
+    })
+}
+
+/// Can a trait's methods give out a value of the type the trait is for: in what they return, or to
+/// a function they take? Where it is an argument of another type, the answer is yes.
+pub fn gives_itself(trait_def: &TypeDef) -> bool {
+    fn gives(t: &Type, out: bool) -> bool {
+        let inside = |ts: &[Type]| {
+            let mut found = false;
+            ts.iter().for_each(|t| walk_type(t, &mut |x| found |= matches!(x, Type::Param { i: 0 })));
+            found
+        };
+        match t {
+            Type::Param { i: 0 } => out,
+            Type::List { a } | Type::Option { a } => gives(a, out),
+            Type::Fn { params, ret, eff } => {
+                params.iter().any(|p| gives(p, !out)) || gives(ret, out) || eff.iter().any(|e| is_local_eff(e) && inside(&parse_local_eff(e).1))
+            }
+            Type::Named { args: Some(args), .. } | Type::SelfRef { args: Some(args) } => inside(args),
+            _ => false,
+        }
+    }
+    trait_def.record.iter().flatten().any(|(_, t)| gives(t, true))
+}
+
 /// Visit every node of a type (post-order), without rebuilding it.
 pub fn walk_type(t: &Type, f: &mut dyn FnMut(&Type)) {
     match t {
