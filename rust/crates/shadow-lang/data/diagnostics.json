@@ -748,8 +748,8 @@
    "S0909",
    {
     "title": "table in a library",
-    "text": "Libraries cannot hold tables: a table's name is its storage identity, and two apps using one library would share it. Take a `Table<k, r>` as an argument instead and keep the table in the app.",
-    "next": "move the table into the app and pass it in"
+    "text": "A library's tables carry its name: `users` in you/accounts is the table `you/accounts.users` in every app, so no app and no other library has a table of that name, and the library can't reach their rows.\n\nA branch gives its tables that name once it has the library's name itself. A table made before is made again by `shadow lib name you/accounts`; rows saved on the branch until then stay under the old name. A release from someone else that declares a table under another name is refused: it could read or change rows that aren't its own.\n\nTo work on an app's table, take it as an argument: `fn newest<r, e>(t: Table<Text, r, {e}>): List<r> / {e}`.",
+    "next": "run `shadow lib name <owner/name>` in the library, then publish"
    }
   ],
   [
@@ -814,6 +814,14 @@
     "title": "a type that would have two owners",
     "text": "An opaque type belongs to whoever declares it: only the definitions on its `for` list may build it or look inside. A library's opaque types stay the library's own wherever it is pinned.\n\nWhat a type is comes from its name and its shape. When two libraries, or a library and your own code, each declare an opaque type with the same name and the same fields, that is one type, and either side could build values the other takes for its own. A pin that would bring them together is refused.\n\nA type you declare after the pin is always one of your own.",
     "next": "change the fields of your own type first, or pin only one of the two libraries"
+   }
+  ],
+  [
+   "S0918",
+   {
+    "title": "rows left behind by a release",
+    "text": "The release before kept rows of another type in this table. Apps that upgrade have such rows, and can't add a migration to a library's table, so the release must bring one.\n\nName the old row type, then save the table with the way from it, and the way back for rollbacks:\n\n    pub table users: Table<Text, User> { from UserV1 up userFromV1 down userToV1 }",
+    "next": "add the migration to the table in the library, then publish"
    }
   ],
   [

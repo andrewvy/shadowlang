@@ -1001,7 +1001,9 @@ impl Parser {
         let mut es = Vec::new();
         while !self.is_sym("}") {
             let mut name = self.dotted_name("an effect name")?;
-            if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
+            if let Some(all) = self.all_tables() {
+                name.push_str(&format!("<{all}>"));
+            } else if self.is_sym("<") && self.peek(1).t == T::Text && self.is_sym_at(">", 2) {
                 // `Http<"https://api.stripe.com">`: an origin written out.
                 self.next();
                 let v = self.next().v;
@@ -1029,6 +1031,27 @@ impl Parser {
         }
         self.expect_sym("}", None)?;
         Ok(es)
+    }
+
+    /// `<accounts.*>` after `Db`: every table of a library, as `accounts.*`.
+    fn all_tables(&mut self) -> Option<String> {
+        if !self.is_sym("<") || self.peek(1).t != T::Ident {
+            return None;
+        }
+        let mut n = 1;
+        let mut lib = self.peek(1).v.clone();
+        while self.is_sym_at(".", n + 1) && self.peek(n + 2).t == T::Ident {
+            lib.push('.');
+            lib.push_str(&self.peek(n + 2).v);
+            n += 2;
+        }
+        if !(self.is_sym_at(".", n + 1) && self.is_sym_at("*", n + 2) && self.is_sym_at(">", n + 3)) {
+            return None;
+        }
+        for _ in 0..n + 4 {
+            self.next();
+        }
+        Some(format!("{lib}.*"))
     }
 
     /// A type's argument: a type, or a set of effects (`Setup<{Db, e}>`).

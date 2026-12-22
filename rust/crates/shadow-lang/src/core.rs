@@ -6,7 +6,7 @@ use crate::typecheck::each_set;
 use indexmap::IndexSet;
 use serde::Deserialize;
 use shadow_core::ast::{Def, Expr, ExprKind, HandleClause, Pat, TParam, TermDef, Type, TypeDef};
-use shadow_core::hash::canonical;
+use shadow_core::hash::{canonical, try_hash_with, version};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -194,12 +194,54 @@ pub const PUBLIC_EFFECTS: &[&str] = &["Http", "Net"];
 /// The target of a grant that covers every origin on the public internet: `Net<public>`.
 pub const PUBLIC: &str = "public";
 
-/// Does a set of grants allow this effect? A bare grant covers all of its targets, and a prefix
+/// The name a library's table is made with: `acme/accounts.users` for `users`. Nobody else can
+/// make a table of that name, so it is the same table in every codebase that pins the library.
+pub fn library_table(lib: &str, name: &str) -> String {
+    format!("{lib}.{name}")
+}
+
+/// The library that a table made as `made` belongs to, and the table's name there.
+pub fn table_library(made: &str) -> Option<(&str, &str)> {
+    let slash = made.find('/')?;
+    let dot = slash + made[slash..].find('.')?;
+    Some((&made[..dot], &made[dot + 1..]))
+}
+
+/// What a database calls the table made as `made`: `acme_accounts_users` for a library's
+/// `acme/accounts.users`, and any other as it is. Postgres cuts names after 63 bytes, so the end
+/// of a longer one is a hash.
+pub fn sql_name(made: &str) -> std::borrow::Cow<'_, str> {
+    if table_library(made).is_none() {
+        return made.into();
+    }
+    let name = made.replace(['/', '-', '.'], "_");
+    if name.len() <= 63 {
+        return name.into();
+    }
+    // In one hash version for good: rows stay under this name.
+    let sh2 = version("sh2").expect("a hash version");
+    let hash = try_hash_with(sh2, &serde_json::Value::String(made.into())).expect("text has a hash");
+    let hex: String = hash.chars().rev().take(12).collect();
+    format!("{}_{hex}", name.chars().take(50).collect::<String>()).into()
+}
+
+/// Does `set` (the `acme/accounts.*` of a `Db<..>`) stand for the table made as `made`?
+fn in_library(set: &str, made: &str) -> bool {
+    set.strip_suffix(".*").is_some_and(|lib| table_library(made).is_some_and(|(l, _)| l == lib))
+}
+
+/// Does a set of grants allow this effect? A bare grant covers all of its targets, a grant for a
+/// library's tables (`Db<acme/accounts.*>`) each of them, and a prefix
 /// grant ([PREFIX_EFFECTS]) every target that starts with its prefix. `Http<public>` and
 /// `Net<public>` cover every origin, as a bare `Http` or `Net` does.
 pub fn grant_covers<'a>(grants: impl IntoIterator<Item = &'a String>, e: &str) -> bool {
     grants.into_iter().any(|g| {
         if g == e || g == eff_base(e) {
+            return true;
+        }
+        if let (Some(set), Some(made)) = (table_eff(g), table_eff(e))
+            && in_library(set, made)
+        {
             return true;
         }
         let base = eff_base(g);

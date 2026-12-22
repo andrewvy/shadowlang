@@ -631,8 +631,13 @@ pub async fn lib_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str)
                 Ok(m)
             })
             .await?;
+            let moved = cb.name_tables(branch, &identity).await?;
             let alias = shadow_libs::default_alias(n);
             let mut text = format!("this branch is the library {n}: its docs may write its names as users do, `{alias}.x`");
+            if !moved.is_empty() {
+                let list = moved.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ");
+                text.push_str(&format!("\n  made {list} again as the library's: rows saved here so far stay under the old name"));
+            }
             if map.lib.as_deref().is_some_and(|o| o != n) {
                 text.push_str(&format!("\n  it was {}: save the docs again so their examples check under `{alias}`", map.lib.as_deref().unwrap_or_default()));
             }

@@ -279,6 +279,7 @@ async fn what_lies_between_two_versions_is_what_their_patches_wrote() {
         human: false,
         require_human: false,
         sealed: None,
+        tables: None,
         source: None,
     };
     let def = cb.put_lib(pin("1.0.0"));

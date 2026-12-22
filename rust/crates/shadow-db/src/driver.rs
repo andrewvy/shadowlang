@@ -16,6 +16,8 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use shadow_core::error::ShadowError;
+use shadow_lang::core::sql_name;
+use std::borrow::Cow;
 
 /// The interface version this runtime speaks. Bumped only for a change drivers must follow.
 /// 2: statements as data ([`Stmt`]) instead of SQL text, and databases that pool connections.
@@ -233,6 +235,33 @@ pub enum Stmt {
         table: String,
         cond: Expr,
     },
+}
+
+impl Stmt {
+    /// Call the tables what the database does: `acme_accounts_users`, where the engine knows a
+    /// library's table by the name it was made with.
+    pub(crate) fn name_tables(&mut self) {
+        let named = |t: &mut String| {
+            if let Cow::Owned(n) = sql_name(t) {
+                *t = n;
+            }
+        };
+        match self {
+            Stmt::Begin { .. } | Stmt::Commit | Stmt::Rollback | Stmt::Save | Stmt::Undo | Stmt::Keep => {}
+            Stmt::Rename { from, to } => {
+                named(from);
+                named(to);
+            }
+            Stmt::Create { table, .. }
+            | Stmt::Drop { table, .. }
+            | Stmt::Select { table, .. }
+            | Stmt::Count { table, .. }
+            | Stmt::Insert { table, .. }
+            | Stmt::InsertMany { table, .. }
+            | Stmt::Delete { table, .. }
+            | Stmt::Expect { table, .. } => named(table),
+        }
+    }
 }
 
 /// What a statement did: the rows it read, and how many rows it changed.

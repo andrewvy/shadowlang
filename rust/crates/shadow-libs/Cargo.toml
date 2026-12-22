@@ -9,6 +9,7 @@ license.workspace = true
 shadow-core.workspace = true
 shadow-store.workspace = true
 shadow-lang.workspace = true
+shadow-runtime.workspace = true
 shadow-codebase.workspace = true
 shadow-deploy.workspace = true
 serde.workspace = true
@@ -20,7 +21,6 @@ shadow-docs.workspace = true
 ed25519-dalek = { version = "2" }
 
 [dev-dependencies]
-shadow-runtime.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
 mimalloc = { version = "0.1", default-features = false }

@@ -2492,7 +2492,7 @@ The standard library is built from the toolchain's source on your machine, so it
 
 ### Publishing a library
 
-Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). Libraries can't hold tables: take a `Table<k, r, {e}>` as an argument instead.
+Any branch can be published. Its exports are the names written `pub`; everything else is private: the library's own code can use it, but others can't. Marking a name `pub` never changes its hash, and an export can't mention a private type in its signature (S0914). A library can keep tables of its own ("Libraries that keep data" below).
 
 Libraries live in a **registry**: a folder, a bucket, or a Hub (section 10). Tell `shadow` where it is once:
 
@@ -2555,6 +2555,50 @@ fn greetAll(names: List<Text>): List<Text> { List.map(names, greetings.hello) }
 ```
 
 Each pin remembers the registry it came from, and upgrades go back there. `shadow lib ls` lists what's pinned, `shadow lib test greetings` runs the library's own tests, and `shadow lib verify` checks every pin again from its hash up. `shadow ls` shows each library as one row.
+
+### Libraries that keep data
+
+Some libraries need tables: accounts have users and sessions. The library declares them like any others, and its functions use them. Give the branch the library's name first, since its tables carry it:
+
+```
+shadow lib name you/guestbook
+```
+
+```shadow
+pub type Visitor = { name: Text }
+pub table visitors: Table<Text, Visitor>
+table counts: Table<Text, Int>
+
+pub fn sign(name: Text): Unit / {Db<visitors>, Db<counts>} {
+  Table.put(visitors, name, Visitor { name: name });
+  Table.put(counts, "all", Table.count(visitors))
+}
+pub fn total(): Int / {Db<counts>} { Option.withDefault(Table.get(counts, "all"), 0) }
+test signs { sign("Ada"); total() == 1 }
+```
+
+An app that adds it declares nothing. It calls the functions, and reads the tables that are `pub`:
+
+```shadow
+fn signBook(name: Text): Unit / {Db<guestbook.*>} { guestbook.sign(name) }
+fn known(name: Text): Bool / {Db<guestbook.visitors>} { Option.isSome(Table.get(guestbook.visitors, name)) }
+```
+
+The tables live in the app's own database, as `you_guestbook_visitors` and `you_guestbook_counts`. `Db<guestbook.*>` stands for all of them, private ones included. A library needs no `--allow` for its own tables, since it can reach no others, but the environment must grant them under the library's full name: `--grant "Db<you/guestbook.*>"`, or one at a time with `Db<you/guestbook.visitors>`.
+
+An app has one of each of these tables, so all libraries in it that use you/guestbook must agree on them (S0915). To work on the app's own tables, a library takes them as arguments (`Table<k, r, {e}>`, section 12).
+
+**When the library changes its rows**, it brings the migration. To publish a `Visitor` with another field, save the new type, name the old one (`shadow rename '#<hash>' VisitorV1`), and give the table the way there and back:
+
+```shadow
+pub type Visitor = { name: Text, from: Text }
+fn visitorFromV1(v: VisitorV1): Visitor { Visitor { name: v.name, from: "" } }
+fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
+
+pub table visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 }
+```
+
+An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. A release that would leave rows behind can't be published (S0918).
 
 ### Upgrading
 
@@ -2743,7 +2787,7 @@ Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it gra
 
 ### Limits of the prototype
 
-A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. Libraries can't hold tables, and there's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. The [README](../README.md) has the full list.
+A handler's clause resumes at most once, so you can't write backtracking search with handlers yet, and a producer can't be paused and picked up later from outside its `handle` (as zipping two generators would need). A live view's model lives in the server's memory for each connection: a reconnect starts again from `init`, and a promote that changes the model's type reloads open pages (there is no model migration yet). Labels track where data goes in code you write; they don't follow data into the database and back out. Two types can't refer to each other. A derived `Decode` reports only the first field that doesn't fit. There's no shared audit log of releases yet: a registry you don't run can still withhold a new version from you (it can't forge one). Tables have no indexes yet. A table's key type can't change. Outside a transaction, jobs are queued separately from table writes, so a request that fails after `Jobs.enqueue` still leaves the job queued, and promote's check of waiting jobs sees the queue only when the Hub and the servers share the environment's store. The [README](../README.md) has the full list.
 
 ### Coming soon
 

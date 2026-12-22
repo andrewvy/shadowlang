@@ -8,6 +8,7 @@ mod compile_warm;
 mod gc;
 mod http_client;
 mod jobs_sql;
+mod library_tables;
 mod serve;
 mod socket_open;
 mod sql;

@@ -346,6 +346,9 @@ pub struct Codebase {
     ns_cache: HashMap<String, NsMap>,
     /// Content-addressed writes not sent yet.
     unsent: Vec<(String, String)>,
+    /// The library that the branch being edited is (`shadow lib name`): its tables are made under
+    /// that name.
+    library: Option<String>,
     /// Doc objects and doc maps by key, as read or written.
     doc_cache: HashMap<String, Value>,
     /// Library doc maps by release hash (None: the release has no docs).
@@ -378,6 +381,7 @@ impl Codebase {
             stored: HashMap::new(),
             ns_cache: HashMap::new(),
             unsent: Vec::new(),
+            library: None,
             doc_cache: HashMap::new(),
             lib_docs: HashMap::new(),
             info: HashMap::new(),

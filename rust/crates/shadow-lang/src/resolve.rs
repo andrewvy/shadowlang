@@ -598,7 +598,7 @@ fn indexed_effect(base: &str, arg: &str, pos: Pos, at: Option<Span>, ctx: Option
     };
     if base == "Db" {
         let ok = arg.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+            && arg.strip_suffix(".*").unwrap_or(arg).bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
         if !ok {
             return Err(fail(format!("`Db<{arg}>` does not name a table"), "write `Db<tableName>`", vec![]));
         }
