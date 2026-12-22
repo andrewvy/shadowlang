@@ -20,8 +20,8 @@ use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
 use shadow_codebase::Codebase;
-use shadow_core::StoredObject;
 use shadow_core::hash::{canonical, hash_of, short_hash};
+use shadow_core::{StoredObject, check_object};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
 use shadow_deploy::records::{Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, record_hash, record_hash_is, request_id_matches};
 use shadow_deploy::requests::{self, Comment, Request};
@@ -102,6 +102,10 @@ pub struct GuardOptions {
 
 /// Prefixes clients may write without content checks. Everything else is checked or refused.
 const FREE_PREFIXES: [&str; 6] = ["refs/ns/", "refs/docs/", "testcache/", "docresults/", "outbox/", "data/"];
+
+/// Prefixes under which a body only has to hash to its key, and what to call what is there.
+const ADDRESSED: [(&str, &str); 5] =
+    [("defs/", "definitions"), ("bundles/", "bundles"), ("ns/", "namespaces"), ("patches/", "patches"), ("evidence/", "evidence")];
 
 pub struct GuardedStore {
     pub inner: Arc<dyn ObjectStore>,
@@ -512,6 +516,13 @@ impl GuardedStore {
         if FREE_PREFIXES.iter().any(|p| key.starts_with(p)) {
             return Ok(());
         }
+        // `check_object` has the stack for code that nests thousands of levels.
+        if let Some((_, what)) = ADDRESSED.iter().find(|(prefix, _)| key.starts_with(prefix)) {
+            if !create_only {
+                return Err(guard(format!("{what} are immutable")));
+            }
+            return check_object(key, body).map_err(guard);
+        }
         let value: Value = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(_) if key.starts_with("keys/") => Value::Null,
@@ -543,47 +554,6 @@ impl GuardedStore {
                 return Err(guard("assets are immutable"));
             }
             return shadow_core::asset::read_asset_body(key, body).map(|_| ()).map_err(guard);
-        }
-        if key.starts_with("defs/") {
-            let ok = value.is_object() && (value.get("members").is_some_and(Value::is_array) || value.get("def").is_some_and(Value::is_object));
-            if !ok {
-                return Err(guard(format!("{key}: not a stored definition")));
-            }
-            let h = shadow_core::strip::def_key_with(key_version, &value).map_err(|_| guard(format!("{key}: not a stored definition")))?;
-            return content_addressed(&h, "definitions");
-        }
-        if key.starts_with("bundles/") {
-            // A copy of definitions for fast loading: named by its entry points, each one must hash to its key.
-            if !create_only {
-                return Err(guard("bundles are immutable"));
-            }
-            let roots: Option<Vec<String>> =
-                value.get("roots").and_then(Value::as_array).and_then(|a| a.iter().map(|r| r.as_str().map(str::to_string)).collect());
-            let defs = value.get("defs").and_then(Value::as_object);
-            let (Some(roots), Some(defs)) = (roots, defs) else { return Err(guard(format!("{key}: not a bundle"))) };
-            if shadow_core::verify::bundle_key(roots.iter().map(String::as_str)) != key {
-                return Err(guard(format!("{key}: does not match the entry points it lists")));
-            }
-            for (k, d) in defs {
-                let ok = shadow_core::hash::checkable_version(k).is_ok_and(|v| shadow_core::strip::def_key_with(v, d).ok().as_deref() == Some(k.as_str()));
-                if !ok {
-                    return Err(guard(format!("{key}: definition {} does not hash to its key", short_hash(k))));
-                }
-            }
-            return Ok(());
-        }
-        if key.starts_with("ns/") {
-            let names = value.get("names").and_then(Value::as_object).cloned().unwrap_or_default();
-            let mut kv: Vec<(&String, &Value)> = names.iter().collect();
-            kv.sort_by(|a, b| shadow_core::hash::utf16_cmp(a.0, b.0));
-            let sorted: serde_json::Map<String, Value> = kv.into_iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            if canonical(&Value::Object(sorted.clone())) != canonical(&Value::Object(names)) {
-                return Err(guard(format!("{key}: names must be sorted")));
-            }
-            return content_addressed(&hash_of(&json!({ "ns": sorted })), "namespaces");
-        }
-        if key.starts_with("patches/") {
-            return content_addressed(&hash_of(&value), "patches");
         }
         // Docs and doc maps sit beside the code: content-addressed, and never part of a hash.
         if key.starts_with("docs/") {
@@ -624,9 +594,6 @@ impl GuardedStore {
                 return Err(guard(format!("{key}: {name} belongs to {owner}, and no handoff from it leads to this release's key")));
             }
             return Ok(());
-        }
-        if key.starts_with("evidence/") {
-            return content_addressed(&hash_of(&value), "evidence");
         }
         if key.starts_with("keys/") {
             if !create_only {

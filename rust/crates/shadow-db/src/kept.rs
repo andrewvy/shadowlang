@@ -24,6 +24,7 @@ use crate::columns::{Column, Layout, TypeEnv, from_json, to_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use shadow_core::ast::Type;
+use shadow_core::nested;
 use shadow_runtime::eval::Error;
 use shadow_runtime::value::{Value, stringify, value_equals};
 use std::sync::Arc;
@@ -74,7 +75,7 @@ fn whole_type(c: &Column) -> Type {
 /// may give the keys of a `Json` in another order, or 1.0 for 1.
 fn plain(env: &TypeEnv, c: &Column, v: &Value) -> Result<Json, Error> {
     let j = to_json(env, &whole_type(c), v)?;
-    Ok(serde_json::from_str(&stringify(&j)).unwrap_or(j))
+    Ok(nested::from_str(&stringify(&j)).unwrap_or(j))
 }
 
 /// The fields of `row` that `back`, the same row sent to the next shape and back, holds
@@ -97,7 +98,7 @@ pub fn lost(env: &TypeEnv, l: &Layout, row: &Value, back: &Value) -> Result<Opti
 /// What `kept` holds of a row, less what changed since: the fields that `came` (the row by the
 /// migrations they were kept by) still has as those give them.
 pub fn unchanged<'a>(env: &TypeEnv, l: &'a Layout, kept: &str, came: &Value) -> Result<Fields<'a>, Error> {
-    let kept: Map<String, Json> = serde_json::from_str(kept).unwrap_or_default();
+    let kept: Map<String, Json> = nested::from_str(kept).unwrap_or_default();
     let mut out = vec![];
     for c in &l.columns {
         let (Some(Json::Array(pair)), Some(now)) = (kept.get(&c.name), part(c, came)) else { continue };

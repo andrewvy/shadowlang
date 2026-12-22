@@ -16,6 +16,7 @@ use crate::handler::{now_ms, rand36};
 use crate::server::{Gated, Held, RESTART, State, background_runtime, error_id, sig_params};
 use shadow_core::ast::Def;
 use shadow_core::hash::short_hash;
+use shadow_core::nested;
 use shadow_deploy::records::EnvRecord;
 use shadow_runtime::background::{
     HOLE_MS, JOB_ATTEMPTS, JobEntry, LEASE_MS, RunState, TICK_ATTEMPTS, WINDOW, active_flows, backoff_ms, counter, end_flow, fill_hole, floor_key,
@@ -133,7 +134,7 @@ async fn forward(st: &Arc<State>) -> Result<(), String> {
     let s2 = sql.clone();
     let rows = st.pool.run(move || s2.queued_jobs(200)).await?.map_err(|e| e.message())?;
     for (id, job) in rows {
-        match serde_json::from_str::<JobEntry>(&job) {
+        match nested::from_str::<JobEntry>(&job) {
             Ok(mut entry) => {
                 let now = now_ms();
                 if entry.at == 0 {

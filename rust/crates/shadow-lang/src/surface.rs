@@ -232,11 +232,63 @@ pub struct SExpr {
     pub start: Option<Pos>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<Pos>,
+    /// How many levels deep the code it stands for nests. The parser refuses more than
+    /// [`MAX_LEVELS`], so what recurses over code never runs out of stack.
+    #[serde(skip)]
+    pub levels: usize,
+}
+
+/// The most levels that code may nest (S0109). A level is one to three levels of the JSON it is
+/// stored as, and that has a limit of its own (`shadow_core::nested`).
+pub const MAX_LEVELS: usize = 2000;
+
+impl SExprKind {
+    /// The levels this makes once resolved, or a few more.
+    fn levels(&self) -> usize {
+        fn most<'a>(es: impl IntoIterator<Item = &'a SExpr>) -> usize {
+            es.into_iter().map(|e| e.levels).max().unwrap_or(0)
+        }
+        match self {
+            SExprKind::Int { .. }
+            | SExprKind::Text { .. }
+            | SExprKind::Bool { .. }
+            | SExprKind::Unit
+            | SExprKind::FieldPath { .. }
+            | SExprKind::Hole { .. } => 1,
+            // `a.b.c` may be the field `c` of the field `b`.
+            SExprKind::Path { parts } => parts.len(),
+            SExprKind::Call { f, args, using, .. } => 1 + f.levels.max(most(args)).max(most(using.iter().flatten())),
+            SExprKind::Field { e, .. } | SExprKind::Unop { e, .. } | SExprKind::Try { e } => 1 + e.levels,
+            SExprKind::Binop { l, r, .. } => 1 + l.levels.max(r.levels),
+            SExprKind::If { c, t, e } => 1 + most([&**c, &**t, &**e]),
+            // Each statement holds the rest of its block.
+            SExprKind::Block { stmts, result } => stmts.iter().rev().fold(result.as_ref().map_or(1, |r| r.levels), |rest, s| {
+                1 + match s {
+                    SStmt::Let { value, .. } | SStmt::Expr { e: value, .. } => rest.max(value.levels),
+                    SStmt::LetElse { value, els, .. } => rest.max(value.levels).max(els.levels),
+                    // One statement for the value, and one that reads each field.
+                    SStmt::LetFields { fields, value, .. } => value.levels.max(fields.len() + rest.max(2)),
+                }
+            }),
+            SExprKind::Match { scrut, cases, .. } => 1 + scrut.levels.max(most(cases.iter().map(|c| &c.body))),
+            SExprKind::Lam { body, .. } => 1 + body.levels,
+            SExprKind::List { items } => 1 + most(items),
+            SExprKind::Record { fields, base, .. } => {
+                let written = most(fields.iter().map(|(_, x)| x));
+                // `T { f: x, ..base }` is `let b = base; T { f: x, g: b.g }`.
+                1 + base.as_ref().map_or(written, |b| b.levels.max(1 + written.max(2)))
+            }
+            SExprKind::Handle { body, state, clauses, .. } => {
+                1 + body.levels.max(most(state.as_ref().map(|s| &*s.init))).max(most(clauses.iter().map(|c| &c.body)))
+            }
+        }
+    }
 }
 
 impl SExpr {
     pub fn new(kind: SExprKind, pos: Pos) -> SExpr {
-        SExpr { kind, pos, start: None, end: None }
+        let levels = kind.levels();
+        SExpr { kind, pos, start: None, end: None, levels }
     }
     pub fn with_end(mut self, end: Pos) -> SExpr {
         self.end = Some(end);

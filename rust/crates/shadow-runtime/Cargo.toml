@@ -32,7 +32,7 @@ tokio = { workspace = true, features = ["net"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 webpki-roots = "1"
-stacker = "0.1"
+stacker.workspace = true
 # Records keep up to four values inside their one allocation.
 smallvec = "1"
 corosensei = "0.3"

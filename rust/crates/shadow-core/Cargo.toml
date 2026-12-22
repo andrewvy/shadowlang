@@ -15,6 +15,7 @@ base64.workspace = true
 ryu-js.workspace = true
 unicode-segmentation.workspace = true
 unicode-normalization.workspace = true
+stacker.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }

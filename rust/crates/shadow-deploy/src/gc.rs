@@ -24,6 +24,7 @@ use crate::env::Environments;
 use crate::{Result, err, store_err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use shadow_core::nested;
 use shadow_runtime::tablecheck::read_sql_state;
 use shadow_store::ObjectStore;
 use std::collections::BTreeSet;
@@ -117,7 +118,7 @@ pub async fn collect_outputs(store: &dyn shadow_store::ObjectStore, opts: &GcOpt
     evidence.extend(store.list("evidence/").await.map_err(store_err)?.into_iter().filter(|k| !served.contains(k)));
     for k in evidence {
         let Some(o) = store.get(&k).await.map_err(store_err)? else { continue };
-        let Ok(e) = serde_json::from_str::<serde_json::Value>(&o.body) else { continue };
+        let Ok(e) = nested::from_str::<serde_json::Value>(&o.body) else { continue };
         let Some(outs) = e["outputs"].as_array() else { continue };
         let when = e["time"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp_millis() as f64).unwrap_or(0.0);
         if !served.contains(&k) && now - when > OUTPUTS_WINDOW {

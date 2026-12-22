@@ -20,7 +20,7 @@ use shadow_codebase::fix::{FixOptions, line_diff};
 use shadow_codebase::{EditRequest, NsMap};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::{Help, ShadowError};
-use shadow_core::{FsStore, check_object, short_hash};
+use shadow_core::{FsStore, check_object, nested, short_hash};
 use shadow_deploy::env::PromoteOptions;
 use shadow_deploy::keys::expand_home;
 use shadow_deploy::records::{EnvRecord, Evidence, adoption_of};
@@ -356,11 +356,10 @@ fn stderr_color() -> bool {
     std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Stack for the thread that runs the CLI and for the runtime's workers. The front end
-/// recurses over the syntax tree, and debug builds use large frames: Windows gives the
-/// main thread only 1 MiB, which `shadow init` overflows while pinning std. This is
-/// address space reserved, not memory committed.
-const MAIN_STACK: usize = 64 * 1024 * 1024;
+/// Stack for the thread that runs the CLI and for the runtime's workers, which recurse over code.
+/// The main thread the system makes has less: 1 MiB on Windows, which `shadow init` overflows
+/// while pinning std.
+const MAIN_STACK: usize = nested::STACK;
 
 /// mimalloc instead of the system allocator: about 1.6 times faster on record-heavy programs,
 /// keeps a free list per thread so evaluation threads don't contend, and builds on Windows,
@@ -1045,7 +1044,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                         .await
                         .map_err(|e| err("store", e.to_string()))?
                         .ok_or_else(|| err("missing", format!("no evidence {h}")))?;
-                    let evidence: Evidence = serde_json::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
+                    let evidence: Evidence = nested::from_str(&o.body).map_err(|e| err("integrity", e.to_string()))?;
                     out(json, &format_evidence(&evidence), json!({ "blocked": true, "evidence": to_v(&evidence) }));
                     Ok(2)
                 }
@@ -1061,7 +1060,7 @@ async fn command(ws: &mut Workspace, cmd: &str, a: &Args, json: bool) -> R<u8> {
                     let ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let notified = notify_servers(a.flag("notify")).await;
                     let evidence: Option<Evidence> = match &r.evidence {
-                        Some(h) => ws.store.get(&format!("evidence/{h}")).await.ok().flatten().and_then(|o| serde_json::from_str(&o.body).ok()),
+                        Some(h) => ws.store.get(&format!("evidence/{h}")).await.ok().flatten().and_then(|o| nested::from_str(&o.body).ok()),
                         None => None,
                     };
                     let (rows, moved) = match &evidence {
@@ -1723,7 +1722,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|o| serde_json::from_str::<shadow_deploy::records::Evidence>(&o.body).ok()),
+                    .and_then(|o| nested::from_str::<shadow_deploy::records::Evidence>(&o.body).ok()),
                 None => None,
             };
             let routed = evidence.as_ref().and_then(|e| e.routed.clone()).unwrap_or_default();

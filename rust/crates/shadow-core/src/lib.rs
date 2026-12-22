@@ -9,6 +9,7 @@ pub mod ast;
 pub mod error;
 pub mod fsstore;
 pub mod hash;
+pub mod nested;
 pub mod strip;
 pub mod text;
 pub mod verify;

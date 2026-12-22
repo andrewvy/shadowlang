@@ -2789,6 +2789,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stacker",
  "unicode-normalization",
  "unicode-segmentation",
  "windows-sys 0.59.0",

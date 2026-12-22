@@ -2,7 +2,7 @@
 //! reports, with its spans, labels and fixes, is pinned by the corpus;
 //! `tests/it/parse.rs` checks that over real and mutated programs.
 
-use crate::lexer::{DocLine, MARKUP_VOID, PResult, T, Tok, check_delimiters, lex_with_docs, perr};
+use crate::lexer::{DocLine, MARKUP_VOID, ONE_TOO_MANY, PResult, T, Tok, check_delimiters, lex_with_docs, perr, too_deep};
 use crate::surface::*;
 use serde_json::{Map, json};
 use shadow_core::error::{Applicability, DiagParts, Edit, Help, JsNum, Label, Pos, ShadowError, Span};
@@ -149,13 +149,25 @@ pub struct Parser {
     imports: Vec<Import>,
     /// The declarations marked `pub`.
     public: Vec<String>,
+    /// How many constructs that hold another one are being parsed.
+    open: usize,
 }
 
 impl Parser {
     pub fn new(src: &str) -> PResult<Parser> {
         let (toks, doc_lines) = lex_with_docs(src)?;
         check_delimiters(&toks)?;
-        Ok(Parser { toks, i: 0, doc_lines, anchors: Vec::new(), members: Vec::new(), param_starts: Vec::new(), imports: Vec::new(), public: Vec::new() })
+        Ok(Parser {
+            toks,
+            i: 0,
+            doc_lines,
+            anchors: Vec::new(),
+            members: Vec::new(),
+            param_starts: Vec::new(),
+            imports: Vec::new(),
+            public: Vec::new(),
+            open: 0,
+        })
     }
 
     fn peek(&self, o: usize) -> &Tok {
@@ -198,6 +210,26 @@ impl Parser {
     }
     fn fail<X>(&self, t: &Tok, message: impl Into<String>, parts: DiagParts) -> PResult<X> {
         self.fail_with(t, message, parts, Map::new())
+    }
+
+    /// Parse something held by what is being parsed. Everything that nests goes through here.
+    fn inside<X>(&mut self, parse: impl FnOnce(&mut Parser) -> PResult<X>) -> PResult<X> {
+        if self.open >= MAX_LEVELS {
+            return Err(too_deep(self.p().span(), ONE_TOO_MANY));
+        }
+        self.open += 1;
+        let r = parse(self);
+        self.open -= 1;
+        r
+    }
+
+    /// `e`, if it doesn't nest too deep: for what grows without going through [`Parser::inside`],
+    /// such as a chain of operators. It is a `what`, and token `at` is where it grew.
+    fn sized(&self, e: SExpr, at: usize, what: &str) -> PResult<SExpr> {
+        if e.levels <= MAX_LEVELS {
+            return Ok(e);
+        }
+        Err(too_deep(self.toks[at.min(self.toks.len() - 1)].span(), format!("this {what} makes {} levels", e.levels)))
     }
 
     /// `what` names the construct being parsed, for the label: "after the parameters".
@@ -976,6 +1008,10 @@ impl Parser {
     }
 
     pub fn ty(&mut self) -> PResult<SType> {
+        self.inside(Self::ty_inner)
+    }
+
+    fn ty_inner(&mut self) -> PResult<SType> {
         let pos = self.p().pos;
         if self.is_kw("fn") {
             self.next();
@@ -1087,7 +1123,7 @@ impl Parser {
     }
 
     pub fn block(&mut self) -> PResult<SExpr> {
-        let pos = self.p().pos;
+        let (at, pos) = (self.i, self.p().pos);
         self.expect_sym("{", Some("to start a block"))?;
         let mut stmts = Vec::new();
         let mut result: Option<Box<SExpr>> = None;
@@ -1180,10 +1216,16 @@ impl Parser {
             break;
         }
         self.expect_sym("}", None)?;
-        Ok(SExpr::new(SExprKind::Block { stmts, result }, pos).with_end(self.last_end()))
+        let block = SExpr::new(SExprKind::Block { stmts, result }, pos).with_end(self.last_end());
+        self.sized(block, at, "block")
     }
 
     pub fn expr(&mut self, min_prec: u32) -> PResult<SExpr> {
+        self.inside(|p| p.chain(min_prec))
+    }
+
+    /// Operators and what is between them, down to `min_prec`.
+    fn chain(&mut self, min_prec: u32) -> PResult<SExpr> {
         let mut l = self.unary()?;
         loop {
             let t = self.p().clone();
@@ -1206,14 +1248,16 @@ impl Parser {
             if p < min_prec {
                 break;
             }
+            let at = self.i;
             self.next();
             let r = self.expr(p + 1)?;
             let start = l.first();
-            if t.v == "|>" {
-                l = Self::pipe(l, r, t.pos, start, self.last_end());
-                continue;
-            }
-            l = SExpr::new(SExprKind::Binop { op: t.v.clone(), l: Box::new(l), r: Box::new(r) }, t.pos).with_start(start).with_end(self.last_end());
+            l = if t.v == "|>" {
+                Self::pipe(l, r, t.pos, start, self.last_end())
+            } else {
+                SExpr::new(SExprKind::Binop { op: t.v.clone(), l: Box::new(l), r: Box::new(r) }, t.pos).with_start(start).with_end(self.last_end())
+            };
+            l = self.sized(l, at, "chain")?;
         }
         Ok(l)
     }
@@ -1222,7 +1266,7 @@ impl Parser {
         let t = self.p().clone();
         if t.t == T::Sym && (t.v == "!" || t.v == "-") {
             self.next();
-            let e = self.unary()?;
+            let e = self.inside(Self::unary)?;
             return Ok(SExpr::new(SExprKind::Unop { op: t.v.clone(), e: Box::new(e) }, t.pos).with_end(self.last_end()));
         }
         if t.is_ident("not") {
@@ -1243,6 +1287,7 @@ impl Parser {
 
     fn postfix(&mut self, mut e: SExpr) -> PResult<SExpr> {
         loop {
+            let at = self.i;
             if self.is_sym("(") {
                 let pos = self.next().pos;
                 let mut args = Vec::new();
@@ -1292,6 +1337,7 @@ impl Parser {
             } else {
                 return Ok(e);
             }
+            e = self.sized(e, at, "chain")?;
         }
     }
 
@@ -1317,6 +1363,7 @@ impl Parser {
     /// the `++` chain written by hand, with each part through Text.of (the ToText trait). Empty
     /// text between parts is left out, so the printer can write the same chain back as the text.
     fn interpolation(&mut self) -> PResult<SExpr> {
+        let at = self.i;
         let first = self.next();
         let mut parts: Vec<SExpr> = Vec::new();
         if !first.v.is_empty() {
@@ -1352,6 +1399,7 @@ impl Parser {
         for r in it {
             let (start, end, pos) = (l.first(), r.end.unwrap_or(r.pos), r.first());
             l = SExpr::new(SExprKind::Binop { op: "++".into(), l: Box::new(l), r: Box::new(r) }, pos).with_start(start).with_end(end);
+            l = self.sized(l, at, "text")?;
         }
         Ok(l.with_start(first.pos).with_end(self.last_end()))
     }
@@ -1444,7 +1492,7 @@ impl Parser {
                 self.next();
                 kids.push(self.html_call("text", vec![text(&c.v, c.pos)], c.pos));
             } else if c.t == T::MOpen {
-                kids.push(self.markup()?);
+                kids.push(self.inside(Self::markup)?);
             } else if self.is_sym("{") {
                 self.next();
                 if self.is_sym("}") {
@@ -1490,7 +1538,9 @@ impl Parser {
     }
 
     fn primary(&mut self) -> PResult<SExpr> {
-        let mut e = self.primary_inner()?;
+        let at = self.i;
+        let e = self.primary_inner()?;
+        let mut e = self.sized(e, at, "expression")?;
         if e.end.is_none() {
             e.end = Some(self.last_end());
         }
@@ -1592,7 +1642,7 @@ impl Parser {
                     );
                 }
                 self.next();
-                let els = if self.is_kw("if") { self.primary()? } else { self.block()? };
+                let els = if self.is_kw("if") { self.inside(Self::primary)? } else { self.block()? };
                 return Ok(SExpr::new(SExprKind::If { c: Box::new(c), t: Box::new(th), e: Box::new(els) }, pos));
             }
             if t.v == "match" {
@@ -1854,6 +1904,10 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> PResult<SPat> {
+        self.inside(Self::pattern_inner)
+    }
+
+    fn pattern_inner(&mut self) -> PResult<SPat> {
         let t = self.p().clone();
         if self.is_sym("_") {
             self.next();

@@ -25,6 +25,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_core::ast::{Def, Type, TypeDef};
+use shadow_core::nested;
 use shadow_runtime::eval::{Defs, Error, check_data, rt_error};
 use shadow_runtime::value::{CtorVal, Fields, Value, json_int, stringify};
 use std::collections::HashMap;
@@ -405,6 +406,10 @@ pub fn from_json(env: &TypeEnv, t: &Type, j: &Json) -> Result<Value, Error> {
 
 // ---------- values <-> columns ----------
 
+/// The most levels the JSON in a column may nest: past it, SQLite says that it isn't JSON. A
+/// value nests fewer, as a variant with values inside takes two.
+const MAX_LEVELS: usize = 1000;
+
 fn cell(env: &TypeEnv, c: &Column, v: &Value) -> Result<SqlValue, Error> {
     let mut v = v;
     if c.nullable {
@@ -425,7 +430,16 @@ fn cell(env: &TypeEnv, c: &Column, v: &Value) -> Result<SqlValue, Error> {
             Value::Bytes(b) => SqlValue::Bytes((**b).clone()),
             _ => return Err(bad("a value", &c.ty)),
         },
-        Kind::Json => SqlValue::Text(stringify(&to_json(env, &c.ty, v)?)),
+        Kind::Json => {
+            let json = stringify(&to_json(env, &c.ty, v)?);
+            // Each level is two characters at least, so most rows needn't be looked through.
+            let levels = if json.len() > 2 * MAX_LEVELS { nested::nesting(&json) } else { 0 };
+            if levels > MAX_LEVELS {
+                let what = format!("column {} would nest {levels} levels of JSON, and a table keeps at most {MAX_LEVELS}", c.name);
+                return Err(rt_error("limit", what));
+            }
+            SqlValue::Text(json)
+        }
     })
 }
 
@@ -459,7 +473,7 @@ fn uncell(env: &TypeEnv, c: &Column, x: &SqlValue) -> Result<Value, Error> {
         },
         Kind::Json => {
             let j: Json = match x {
-                SqlValue::Text(s) => serde_json::from_str(s).map_err(|e| err(format!("column {} is not JSON ({e})", c.name)))?,
+                SqlValue::Text(s) => nested::from_str(s).map_err(|e| err(format!("column {} is not JSON ({e})", c.name)))?,
                 SqlValue::Int(n) => Json::from(*n),
                 SqlValue::Real(f) => serde_json::Number::from_f64(*f).map(Json::Number).unwrap_or(Json::Null),
                 SqlValue::Bool(b) => Json::Bool(*b),

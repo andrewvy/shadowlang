@@ -1,6 +1,6 @@
 //! With tables in a SQL database, a job queued inside db.atomic is written in the same
 //! transaction as the rows, then handed to the queue by the background runner: a request
-//! whose transaction fails queues nothing.
+//! whose transaction fails queues nothing. What a job is given may nest deep.
 
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
@@ -20,10 +20,26 @@ fn welcome(id: Text): Unit / {Db} {
   Db.put("welcomed-" ++ id, "yes")
 }
 
+type Nest = End | In(Nest)
+
+fn nest(levels: Int, held: Nest): Nest {
+  if levels == 0 { held } else { nest(levels - 1, In(held)) }
+}
+
+fn levels(n: Nest, seen: Int): Int {
+  match n { End => seen, In(held) => levels(held, seen + 1) }
+}
+
+fn measure(n: Nest): Unit / {Db} {
+  Db.put("measured-" ++ Int.toText(levels(n, 0)), "yes")
+}
+
 fn pay(id: Text, body: Text): Response / {Db, Jobs} {
+  Jobs.enqueue(measure, nest(400, End));
   let r = catch(fn() => db.atomic(fn() => {
     Table.put(orders, id, Purchase { who: id, paid: true });
     Jobs.enqueue(welcome, id);
+    Jobs.enqueue(measure, nest(300, End));
     if body == "fail" { Fail.fail("refused") } else { id }
   }));
   match r { Ok(v) => Response.created(v), Err(e) => Response.ok(e) }
@@ -75,15 +91,17 @@ async fn a_job_queued_in_a_transaction_runs_only_if_it_went_in() {
 
     assert_eq!(post("/pay/ada", "").await.0, 201);
     assert_eq!(post("/pay/bob", "fail").await, (200, "refused".to_string()));
-    let mut welcomed = None;
-    for _ in 0..500 {
-        welcomed = kv("welcomed-ada").await;
-        if welcomed.is_some() {
-            break;
+    for wrote in ["welcomed-ada", "measured-300", "measured-400"] {
+        let mut found = None;
+        for _ in 0..500 {
+            found = kv(wrote).await;
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(found.as_deref(), Some("yes"), "{wrote}: {:?}", logs.lock().unwrap());
     }
-    assert_eq!(welcomed.as_deref(), Some("yes"), "{:?}", logs.lock().unwrap());
     // Give a job for bob every chance to show up: it must not.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(kv("welcomed-bob").await, None);
