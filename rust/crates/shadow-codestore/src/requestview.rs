@@ -4,7 +4,7 @@
 //! | --- | --- |
 //! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
-//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Once merged, `envs`: each environment and whether it serves the request (`has`). |
+//! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Each candidate of `held` says what its change was made for (`intent`) and whether the request brings it (`here`). Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
 //! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{comments}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
@@ -21,7 +21,7 @@
 //! large the request is. Past that the last names go without code, then they are only counted
 //! (`moreNames`, `moreFollows`); so are the oldest changes and comments and the last of the names
 //! that hold a merge up (`moreChanges`, `moreComments`, `moreHeld`, `moreTodos`), and older
-//! comments only say how they begin (`cut`).
+//! comments only say how they begin, as one line of plain text (`cut`).
 //!
 //! Reading needs read scope; the rest needs write or admin. A request's `author` is the
 //! token's principal and `responsible` the person answerable for it, whatever the body says.
@@ -35,6 +35,7 @@
 use crate::service::{Body, ProjectService, TokenRecord, json_res};
 use hyper::Response;
 use serde_json::{Value, json};
+use shadow_codebase::Codebase;
 use shadow_core::error::ShadowError;
 use shadow_deploy::compare::{Comparison, Outline, Wrote, between, json_size};
 use shadow_deploy::env::Environments;
@@ -97,6 +98,26 @@ fn change_json(id: &str, author: &str, intent: &str, time: &str, n: usize) -> Va
     json!({ "id": id, "author": author, "intent": requests::said(intent, n), "time": time })
 }
 
+/// The first names both sides changed, and what each change did it for. `here`: the request
+/// brings this one; the target has the others.
+async fn held_json(cb: &Codebase, v: &requests::View) -> Value {
+    let own: HashMap<&str, &str> = v.changes.iter().map(|c| (c.id.as_str(), c.intent.as_str())).collect();
+    let mut held = vec![];
+    for h in v.held.iter().take(requests::MAX_STUCK) {
+        let mut sides = vec![];
+        for c in &h.candidates {
+            let here = own.get(c.change.as_str());
+            let intent = match here {
+                Some(i) => i.to_string(),
+                None => cb.get_change(&c.change).await.map(|c| c.intent).unwrap_or_default(),
+            };
+            sides.push(json!({ "change": c.change, "hash": c.hash, "intent": requests::said(&intent, 2 * v.held.len()), "here": here.is_some() }));
+        }
+        held.push(json!({ "name": h.name, "candidates": sides }));
+    }
+    json!(held)
+}
+
 /// A request in a list: without what can be long and only its own page shows.
 fn listed(r: &Request) -> Value {
     let mut v = json!(r);
@@ -146,10 +167,13 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             Some(room) => {
                 let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM), count(query, "width")?).await?;
                 v.checks = requests::kept_checks(envs, &v).await?;
+                let held = held_json(&envs.cb, &v).await;
                 v.shorten();
                 let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time, v.changes.len())).collect();
-                v.changes.clear();
-                let mut out = outline_json(json!(v), o, changes);
+                (v.changes, v.held) = (vec![], vec![]);
+                let mut out = json!(v);
+                out["held"] = held;
+                let mut out = outline_json(out, o, changes);
                 if let Some(m) = &v.request.merged {
                     out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
                 }

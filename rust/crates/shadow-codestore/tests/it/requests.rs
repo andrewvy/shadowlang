@@ -199,6 +199,19 @@ async fn a_request_links_the_names_people_write_and_says_where_it_is_served() {
     assert_eq!(v["envs"].as_array().unwrap().len(), 1, "{v}");
 }
 
+#[tokio::test]
+async fn a_conflict_says_what_each_side_changed_it_for() {
+    let mut w = world().await;
+    let writer = w.writer.clone();
+    call(&w, &writer, "POST", "/v1/requests", Some(json!({ "source": "ten", "title": "Make f ten" }))).await;
+    let twelve = EditRequest { source: Some("fn f(): Int { 12 }".into()), author: "agent:a".into(), intent: "Twelve is better".into(), ..Default::default() };
+    w.cb.edit("main", &twelve).await.unwrap();
+    let (_, v) = call(&w, &writer, "GET", "/v1/requests/1?outline=0", None).await;
+    let sides = v["held"][0]["candidates"].as_array().unwrap();
+    let said: Vec<_> = sides.iter().map(|c| (c["intent"].as_str().unwrap(), c["here"] == true)).collect();
+    assert_eq!((&v["held"][0]["name"], said), (&json!("f"), vec![("Ten instead of one", true), ("Twelve is better", false)]), "{v}");
+}
+
 /// A program in Shadowlang reads 1 MiB of JSON at once, so a request with more than that to say
 /// still has a page: its newest comments are whole, older ones say how they begin.
 #[tokio::test]
@@ -213,8 +226,8 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
     let reader = add_token(&w.dir, "human:bob", &["read".into()], None).unwrap();
     let get = |p: &'static str| call(&w, &reader, "GET", p, None);
     // More than are read, each of 3,000 characters.
-    let said =
-        |i: usize| json!({ "author": "agent:a", "text": format!("{i}: `f` {}", "é is one letter ".repeat(200)), "at": "2026-12-22T07:00:00.000Z" }).to_string();
+    let text = |i: usize| format!("{i}: `f`\n\n- **is**\n- {}", "é is one letter ".repeat(200));
+    let said = |i: usize| json!({ "author": "agent:a", "text": text(i), "at": "2026-12-22T07:00:00.000Z" }).to_string();
     for i in 1..=520 {
         assert!(w.cb.store.put_if_absent(&format!("comments/1/{i:06}"), &said(i)).await.unwrap());
     }
@@ -226,7 +239,7 @@ async fn a_request_with_a_very_long_conversation_still_fits_a_page() {
     let whole = comments.iter().filter(|c| c.get("cut").is_none()).count();
     assert!(whole > 10 && comments[500 - whole..].iter().all(|c| c["doc"].is_array() && c.get("cut").is_none()), "the newest {whole}");
     let old = &comments[0];
-    assert!(old["cut"] == true && old.get("doc").is_none() && old["text"].as_str().unwrap().starts_with("21: `f` é"), "{old}");
+    assert!(old["cut"] == true && old.get("doc").is_none() && old["text"].as_str().unwrap().starts_with("21: f is é is one"), "{old}");
     assert!((190..=200).contains(&old["text"].as_str().unwrap().chars().count()), "{old}");
     // What it changes has its place beside them.
     assert!(v["names"][0]["code"].is_array() && v["changes"][0]["intent"] == "Ten instead of one", "{}", v["names"]);

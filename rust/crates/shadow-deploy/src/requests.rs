@@ -135,7 +135,7 @@ pub struct Comment {
     /// only in a `View`.
     #[serde(skip_deserializing, skip_serializing_if = "Value::is_null")]
     pub doc: Value,
-    /// Only how it begins: `View::shorten` left the rest out.
+    /// Only how it begins, in plain text: `View::shorten` left the rest out.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
 }
@@ -203,7 +203,7 @@ impl View {
             if n <= left {
                 left -= n;
             } else if n > MAX_CUT {
-                (c.text, c.doc, c.cut) = (begin(&c.text, MAX_CUT), Value::Null, true);
+                (c.text, c.doc, c.cut) = (gist(&c.text), Value::Null, true);
             }
         }
         self.more_changes = self.changes.len().saturating_sub(MAX_CHANGES);
@@ -216,6 +216,12 @@ impl View {
             t.error = begin(&t.error, MAX_ERROR);
         }
     }
+}
+
+/// How a message in Markdown begins, as one line of plain text.
+fn gist(md: &str) -> String {
+    let text = shadow_docs::render::plain(&shadow_docs::tree::parse(md), &|_| Default::default());
+    begin(&text.split_whitespace().collect::<Vec<_>>().join(" "), MAX_CUT)
 }
 
 /// The first characters of a text that is longer.
