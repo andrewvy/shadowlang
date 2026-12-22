@@ -2,10 +2,10 @@
 //! served read every row an environment holds?
 
 use crate::tables::{Edge, find_path, row_tag, table_edges_in};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use shadow_codebase::Codebase;
-use shadow_core::ast::{Def, TableDef};
+use shadow_core::ast::{Def, TableDef, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::short_hash;
 use shadow_store::ObjectStore;
@@ -37,6 +37,19 @@ pub struct TableEvidence {
     /// The version served now could not read rows the new version writes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub one_way: Option<bool>,
+    /// Fields of the row served now that the new version's has none of. The database keeps them
+    /// for as long as the environment can go back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drops: Vec<String>,
+}
+
+/// The fields of a row type, if it is a record that code reads by field.
+fn fields(cb: &Codebase, row: &Type) -> Vec<String> {
+    let Type::Named { h, .. } = row else { return vec![] };
+    match cb.try_def(h).as_deref() {
+        Some(Def::Type(t)) if t.opaque.is_none() => t.record.iter().flatten().map(|(f, _)| f.clone()).collect(),
+        _ => vec![],
+    }
 }
 
 /// Tables reachable from these entry points, by name (sorted), each with every definition found.
@@ -86,10 +99,26 @@ pub struct SqlTable {
     pub key: String,
 }
 
+/// What the last migration did to one table: a server going to a version brings its rows there.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Moved {
+    pub table: String,
+    pub from: Option<String>,
+    pub to: String,
+    pub rows: usize,
+    /// Rows with fields this shape has no room for, kept for the way back.
+    pub kept: usize,
+    /// Rows that got such fields back.
+    pub restored: usize,
+}
+
 pub struct SqlState {
     pub engine: String,
     pub tables: BTreeMap<String, SqlTable>,
     pub edges: BTreeMap<String, Vec<Edge>>,
+    /// The version (its namespace) whose tables were migrated last, and what that did.
+    pub version: Option<String>,
+    pub moved: Vec<Moved>,
 }
 
 pub async fn read_sql_state(store: &dyn ObjectStore, env: &str) -> Result<Option<SqlState>> {
@@ -97,7 +126,9 @@ pub async fn read_sql_state(store: &dyn ObjectStore, env: &str) -> Result<Option
     let Ok(j) = serde_json::from_str::<Json>(&o.body) else { return Ok(None) };
     let Some(tables) = j.get("tables").filter(|t| !t.is_null() && t.as_bool() != Some(false)) else { return Ok(None) };
     let s = |v: Option<&Json>| v.and_then(Json::as_str).unwrap_or("").to_string();
-    let mut out = SqlState { engine: s(j.get("engine")), tables: BTreeMap::new(), edges: BTreeMap::new() };
+    let moved = j.get("moved").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
+    let version = j.get("version").and_then(Json::as_str).map(str::to_string);
+    let mut out = SqlState { engine: s(j.get("engine")), tables: BTreeMap::new(), edges: BTreeMap::new(), version, moved };
     for (name, t) in tables.as_object().into_iter().flatten() {
         out.tables.insert(name.clone(), SqlTable { shape: s(t.get("shape")), key: s(t.get("key")) });
     }
@@ -182,7 +213,12 @@ pub async fn check_tables(
             served_name: None,
             shapes: shapes.clone(),
             one_way: None,
+            drops: vec![],
         };
+        if let Some(w) = &was {
+            let kept = fields(cb, &d.row);
+            ev.drops = fields(cb, &w.row).into_iter().filter(|f| !kept.contains(f)).collect();
+        }
         let rn = type_name(&tag);
         ev.row_name = rn.clone();
         if let Some(s) = ev.served.clone().filter(|s| *s != tag) {

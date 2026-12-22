@@ -654,8 +654,9 @@ pub fn evidence_core(e: &Evidence) -> Value {
     if let Some(c) = &e.config_change {
         m.insert("configChange".into(), serde_json::to_value(c).unwrap_or(Value::Null));
     }
-    // Stored shapes can grow while a request waits, so they are shown but not signed.
-    if let Some(t) = e.tables.as_ref().filter(|t| !t.is_empty()) {
+    // Stored shapes can grow while a request waits, so they are shown but not signed. What a
+    // rollback does to tables follows from its two versions, and is only shown.
+    if let Some(t) = e.tables.as_ref().filter(|t| !t.is_empty() && e.kind != "rollback") {
         let list: Vec<Value> = t
             .iter()
             .map(|t| {

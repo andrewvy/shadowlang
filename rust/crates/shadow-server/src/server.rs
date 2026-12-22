@@ -262,7 +262,9 @@ impl State {
         }
         let entries = rec.entries.clone();
         let ns2 = ns.clone();
-        let r = self.pool.run(move || tables.prepare(&entries, &ns2)).await;
+        // The versions a rollback, or going forward again, can bring back.
+        let window: Vec<String> = rec.history.iter().chain(&rec.rolled_back).cloned().collect();
+        let r = self.pool.run(move || tables.prepare(&entries, &ns2, &window)).await;
         let r = match r {
             Ok(Ok(steps)) => Ok(steps),
             Ok(Err(e)) => Err(e.message()),
@@ -271,6 +273,16 @@ impl State {
         match r {
             Ok(steps) => {
                 for s in steps.iter().filter(|s| s.action != "kept") {
+                    let rows = s.rows.map(|n| {
+                        let mut out = format!(" ({n} row{}", if n == 1 { "" } else { "s" });
+                        if s.restored > 0 {
+                            out += &format!(", {} with kept fields given back", s.restored);
+                        }
+                        if s.kept > 0 {
+                            out += &format!(", {} with fields kept for the way back", s.kept);
+                        }
+                        out + ")"
+                    });
                     (self.log)(&format!(
                         "{}: table {} {}{} {} {}{} for {}",
                         self.env,
@@ -279,7 +291,7 @@ impl State {
                         s.from.as_deref().map(|f| format!(" from {}", short_hash(f))).unwrap_or_default(),
                         if s.action == "created" { "as" } else { "to" },
                         short_hash(&s.to),
-                        s.rows.map(|n| format!(" ({n} row{})", if n == 1 { "" } else { "s" })).unwrap_or_default(),
+                        rows.unwrap_or_default(),
                         short_hash(&ns)
                     ));
                 }

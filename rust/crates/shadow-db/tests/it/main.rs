@@ -6,5 +6,6 @@ mod atomic;
 mod atomic_jobs;
 #[path = "../common/mod.rs"]
 mod common;
+mod kept;
 mod query;
 mod sqlite;

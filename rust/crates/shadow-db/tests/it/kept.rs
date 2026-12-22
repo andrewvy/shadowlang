@@ -1,0 +1,395 @@
+//! What a migration drops is kept for the way back: after a rollback, going forward again gives
+//! every row the fields the older version had no room for (shadow_db::kept).
+
+use crate::sqlite::{Fx, databases, edit, fields, ns, rows, setup_on, t, txt};
+use indexmap::IndexMap;
+use shadow_codebase::NsMap;
+use shadow_db::PrepareStep;
+use shadow_db::driver::SqlValue;
+use shadow_runtime::value::Value;
+
+const V1: &str = r#"
+type Link = { url: Text, hits: Int }
+table links: Table<Text, Link>
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0 }) }
+"#;
+
+/// Every version's: an edit that changes `Link` checks them against the new one.
+const SAME: &str = r#"
+fn hit(code: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, hits: x.hits + 1 }))
+}
+fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }
+fn drop(code: Text): Unit / {Db} { Table.delete(links, code) }
+fn all(): List<Link> / {Db} { Table.rows(links) }
+"#;
+
+const V2: &str = r#"
+type Link = { url: Text, hits: Int, title: Text }
+fn linkFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "" } }
+fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
+table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0, title: "" }) }
+fn name(code: Text, title: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, title: title }))
+}
+"#;
+
+const V3: &str = r#"
+type Link = { url: Text, hits: Int, title: Text, tags: List<Text> }
+fn linkFromV2(o: LinkV2): Link { Link { url: o.url, hits: o.hits, title: o.title, tags: [] } }
+fn linkToV2(l: Link): LinkV2 { LinkV2 { url: l.url, hits: l.hits, title: l.title } }
+table links: Table<Text, Link> {
+  from LinkV1 up linkFromV1 down linkToV1
+  from LinkV2 up linkFromV2 down linkToV2
+}
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0, title: "", tags: [] }) }
+fn name(code: Text, title: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, title: title }))
+}
+fn tag(code: Text, tag: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, tags: [tag] }))
+}
+"#;
+
+/// An environment that goes from version to version, each brought to the database as a server does.
+struct Env {
+    fx: Fx,
+    versions: Vec<NsMap>,
+}
+
+impl Env {
+    fn new((url, dir): (String, Option<tempfile::TempDir>), src: &str) -> Env {
+        let fx = setup_on(url, dir, src, false);
+        let versions = vec![ns(&fx.defs)];
+        Env { fx, versions }
+    }
+
+    /// Make the next version, with the row type `Link` (or whichever) it replaces renamed.
+    fn edit(&mut self, src: &str, ty: &str, old_name: &str) {
+        edit(&self.fx.defs, "", vec![(ty.into(), old_name.into())]);
+        edit(&self.fx.defs, src, vec![]);
+        self.versions.push(ns(&self.fx.defs));
+    }
+
+    fn links(db: (String, Option<tempfile::TempDir>), n: usize) -> Env {
+        let mut e = Env::new(db, &format!("{V1}{SAME}"));
+        for (i, src) in [V2, V3].into_iter().take(n - 1).enumerate() {
+            e.edit(&format!("{src}{SAME}"), "Link", &format!("LinkV{}", i + 1));
+        }
+        e
+    }
+
+    /// Serve version `v` (from 1), one of those the environment can go to being `window`.
+    fn serve_in(&self, v: usize, window: &[usize]) -> Vec<PrepareStep> {
+        let entries: IndexMap<String, String> = self.versions[v - 1].iter().map(|(n, h)| (n.clone(), h.clone())).collect();
+        let window: Vec<String> = window.iter().map(|v| format!("v{v}")).collect();
+        self.fx.tables.prepare(&entries, &format!("v{v}"), &window).unwrap_or_else(|e| panic!("{}", e.message()))
+    }
+
+    fn serve(&self, v: usize) -> Vec<PrepareStep> {
+        self.serve_in(v, &(1..=self.versions.len()).collect::<Vec<_>>())
+    }
+
+    /// Call a function of version `v`, whatever the database holds.
+    fn call(&self, v: usize, f: &str, args: &[&str]) -> Value {
+        self.fx.call(&self.versions[v - 1][f], args.iter().map(|a| t(a)).collect())
+    }
+
+    fn get(&self, v: usize, code: &str) -> String {
+        show(&self.call(v, "get", &[code]))
+    }
+
+    fn kept(&self) -> i64 {
+        let n = rows(&mut self.fx.peek(), "SELECT CAST(count(*) AS TEXT) AS n FROM _shadow_kept");
+        let SqlValue::Text(n) = &n[0][0] else { panic!("{n:?}") };
+        n.parse().unwrap()
+    }
+}
+
+fn show(v: &Value) -> String {
+    fields(v).into_iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")
+}
+
+/// (rows, kept, restored) of each step.
+fn counts(steps: &[PrepareStep]) -> Vec<(usize, usize, usize)> {
+    steps.iter().filter(|s| s.action == "migrated").map(|s| (s.rows.unwrap(), s.kept, s.restored)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn going_forward_after_a_rollback_gives_rows_their_dropped_fields_back() {
+    for db in databases() {
+        let e = Env::links(db, 2);
+        e.serve(1);
+        for c in ["a", "b", "c", "d"] {
+            e.call(1, "add", &[c]);
+        }
+        assert_eq!(counts(&e.serve(2)), [(4, 0, 0)], "nothing is lost on the way up");
+        for c in ["a", "b", "c"] {
+            e.call(2, "name", &[c, &format!("Title {c}")]);
+        }
+
+        // back: three rows have a title the first version has no room for
+        assert_eq!(counts(&e.serve(1)), [(4, 3, 0)]);
+        assert_eq!(e.get(1, "a"), r#"hits 0, url "https://a""#);
+        e.call(1, "hit", &["a"]);
+        e.call(1, "drop", &["b"]);
+        e.call(1, "drop", &["c"]);
+        e.call(1, "add", &["c"]);
+
+        // forward: the hit stays, the title is back, and a row deleted meanwhile is gone with its title
+        assert_eq!(counts(&e.serve(2)), [(3, 0, 1)]);
+        assert_eq!(e.get(2, "a"), r#"hits 1, title "Title a", url "https://a""#);
+        assert!(matches!(e.call(2, "get", &["b"]), Value::Ctor(c) if &*c.c == "None"));
+        assert_eq!(e.get(2, "c"), r#"hits 0, title "", url "https://c""#);
+        assert_eq!(e.get(2, "d"), r#"hits 0, title "", url "https://d""#);
+        assert_eq!(e.kept(), 0, "nothing is kept of what the table holds again");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_two_steps_apart_keep_what_each_step_drops() {
+    for db in databases() {
+        let e = Env::links(db, 3);
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.serve(2);
+        e.call(2, "name", &["a", "Notes"]);
+        e.serve(3);
+        e.call(3, "tag", &["a", "new"]);
+
+        assert_eq!(counts(&e.serve(1)), [(1, 1, 0), (1, 1, 0)], "back through the second version");
+        assert_eq!(e.get(1, "a"), r#"hits 0, url "https://a""#);
+        e.call(1, "hit", &["a"]);
+        assert_eq!(counts(&e.serve(3)), [(1, 0, 1), (1, 0, 1)]);
+        assert_eq!(e.get(3, "a"), r#"hits 1, tags ["new"], title "Notes", url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_made_from_one_that_was_rolled_back_gets_what_that_one_kept() {
+    for db in databases() {
+        let e = Env::links(db, 3);
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.serve(2);
+        e.call(2, "name", &["a", "Notes"]);
+        e.serve(1);
+        // the third version, which migrates from the second one's rows, is new to this database
+        assert_eq!(counts(&e.serve(3)), [(1, 0, 1), (1, 0, 0)]);
+        assert_eq!(e.get(3, "a"), r#"hits 0, tags [], title "Notes", url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_with_a_way_from_every_earlier_one_takes_the_newest() {
+    let v3 = V3.replace("  from LinkV1 up linkFromV1 down linkToV1\n", "  from LinkV1 up straightFromV1 down straightToV1\n")
+        + r#"
+fn straightFromV1(o: LinkV1): Link { Link { url: o.url, hits: o.hits, title: "none", tags: [] } }
+fn straightToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }
+"#;
+    for (rolled_back, db) in databases().into_iter().map(|d| (true, d)).chain(databases().into_iter().map(|d| (false, d))) {
+        let mut e = Env::links(db, 2);
+        e.edit(&format!("{v3}{SAME}"), "Link", "LinkV2");
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.serve(2);
+        e.call(2, "name", &["a", "Notes"]);
+        if rolled_back {
+            e.serve(1);
+        }
+        assert_eq!(e.serve(3).len(), if rolled_back { 2 } else { 1 });
+        assert_eq!(e.get(3, "a"), r#"hits 0, tags [], title "Notes", url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_made_after_the_rollback_wins_and_never_mixes_with_what_was_kept() {
+    let v1 = r#"
+type Person = { name: Text, note: Text }
+table people: Table<Text, Person>
+fn put(k: Text, name: Text): Unit / {Db} { Table.put(people, k, Person { name: name, note: "" }) }
+fn rename(k: Text, name: Text): Option<Person> / {Db} {
+  Table.update(people, k, fn(p: Option<Person>) => Option.map(p, fn(x: Person) => Person { ..x, name: name }))
+}
+fn get(k: Text): Option<Person> / {Db} { Table.get(people, k) }
+"#;
+    let v2 = r#"
+type Person = { first: Text, last: Text, note: Text, title: Text }
+fn fromV1(p: PersonV1): Person {
+  let parts = Text.split(p.name, " ");
+  Person { first: Option.withDefault(List.get(parts, 0), ""), last: Text.join(List.filter(parts, fn(x: Text) => Some(x) != List.get(parts, 0)), " "), note: p.note, title: "" }
+}
+fn toV1(p: Person): PersonV1 { PersonV1 { name: p.first ++ " " ++ p.last, note: p.note } }
+table people: Table<Text, Person> { from PersonV1 up fromV1 down toV1 }
+fn put(k: Text, name: Text): Unit / {Db} { Table.put(people, k, fromV1(PersonV1 { name: name, note: "" })) }
+fn get(k: Text): Option<Person> / {Db} { Table.get(people, k) }
+fn rename(k: Text, first: Text, last: Text): Option<Person> / {Db} {
+  Table.update(people, k, fn(p: Option<Person>) => Option.map(p, fn(x: Person) => Person { ..x, first: first, last: last, title: "Dr" }))
+}
+"#;
+    for db in databases() {
+        let mut e = Env::new(db, v1);
+        e.edit(v2, "Person", "PersonV1");
+        e.serve(1);
+        e.call(1, "put", &["k", "x"]);
+        e.call(1, "put", &["m", "x"]);
+        e.serve(2);
+        e.call(2, "rename", &["k", "Mary Ann", "Smith"]);
+        e.call(2, "rename", &["m", "Mary Ann", "Smith"]);
+        e.serve(1);
+        assert_eq!(e.get(1, "k"), r#"name "Mary Ann Smith", note """#);
+        // The first name alone would still be what the migration gives, and must not come back
+        // beside the new last name.
+        e.call(1, "rename", &["k", "Mary Ann Jones"]);
+        e.serve(2);
+        assert_eq!(e.get(2, "k"), r#"first "Mary", last "Ann Jones", note "", title "Dr""#);
+        assert_eq!(e.get(2, "m"), r#"first "Mary Ann", last "Smith", note "", title "Dr""#);
+        // and the same for a request still on the first version
+        e.call(1, "rename", &["m", "Mary Ann Jones"]);
+        assert_eq!(e.get(2, "m"), r#"first "Mary", last "Ann Jones", note "", title "Dr""#);
+        assert_eq!(e.get(1, "m"), r#"name "Mary Ann Jones", note """#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_the_next_version_removes_comes_back_on_a_rollback() {
+    let v1 = r#"
+type Task = { title: Text, done: Bool, extra: Json, due: Option<Int> }
+table tasks: Table<Int, Task>
+fn add(k: Int, extra: Json): Unit / {Db} { Table.put(tasks, k, Task { title: "t", done: false, extra: extra, due: Some(k) }) }
+fn get(k: Int): Option<Task> / {Db} { Table.get(tasks, k) }
+"#;
+    let v2 = r#"
+type Task = { title: Text, done: Bool }
+fn fromV1(t: TaskV1): Task { Task { title: t.title, done: t.done } }
+fn toV1(t: Task): TaskV1 { TaskV1 { title: t.title, done: t.done, extra: Json.from(0), due: None } }
+table tasks: Table<Int, Task> { from TaskV1 up fromV1 down toV1 }
+fn add(k: Int, extra: Json): Unit / {Db} { Table.put(tasks, k, Task { title: "t", done: false }) }
+fn get(k: Int): Option<Task> / {Db} { Table.get(tasks, k) }
+fn finish(k: Int): Option<Task> / {Db} {
+  Table.update(tasks, k, fn(t: Option<Task>) => Option.map(t, fn(x: Task) => Task { ..x, done: true }))
+}
+"#;
+    for db in databases() {
+        let mut e = Env::new(db, v1);
+        e.edit(v2, "Task", "TaskV1");
+        e.serve(1);
+        let extra = Value::Json(std::sync::Arc::new(serde_json::json!({ "z": 1, "a": [1.5, null], "file": "f".repeat(64) })));
+        e.fx.call(&e.versions[0]["add"], vec![Value::Int(7), extra]);
+        let before = e.fx.call(&e.versions[0]["get"], vec![Value::Int(7)]);
+        assert_eq!(counts(&e.serve(2)), [(1, 1, 0)]);
+        // gc finds the files that only a kept field mentions
+        assert!(e.fx.tables.texts().unwrap().iter().any(|x| x.contains(&"f".repeat(64))));
+        // a request still on the first version sees its row whole
+        assert_eq!(show(&e.fx.call(&e.versions[0]["get"], vec![Value::Int(7)])), show(&before));
+        e.fx.call(&e.versions[1]["finish"], vec![Value::Int(7)]);
+        assert_eq!(counts(&e.serve(1)), [(1, 0, 1)]);
+        let after = e.fx.call(&e.versions[0]["get"], vec![Value::Int(7)]);
+        assert_eq!(show(&after), show(&before).replace("done false", "done true"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_on_another_version_reads_and_writes_whole_rows_during_the_swap() {
+    for db in databases() {
+        let e = Env::links(db, 3);
+        e.serve(3);
+        e.call(3, "add", &["a"]);
+        e.call(2, "name", &["a", "Notes"]);
+        e.call(3, "tag", &["a", "new"]);
+
+        // after a rollback, a request still on a later version finds and leaves its own fields
+        e.serve(1);
+        assert_eq!(e.get(3, "a"), r#"hits 0, tags ["new"], title "Notes", url "https://a""#);
+        e.call(3, "tag", &["a", "late"]);
+        e.call(3, "hit", &["a"]);
+        e.call(3, "add", &["b"]);
+        e.call(3, "tag", &["b", "late"]);
+        e.call(2, "name", &["b", "Late"]);
+        assert_eq!(e.get(1, "a"), r#"hits 1, url "https://a""#);
+        assert_eq!(e.get(2, "a"), r#"hits 1, title "Notes", url "https://a""#);
+        assert_eq!(
+            show(&Value::some(match e.call(3, "all", &[]) {
+                Value::List(l) => l.iter().last().unwrap().clone(),
+                v => panic!("{v:?}"),
+            })),
+            r#"hits 0, tags ["late"], title "Late", url "https://b""#
+        );
+        e.serve(3);
+        assert_eq!(e.get(3, "a"), r#"hits 1, tags ["late"], title "Notes", url "https://a""#);
+        assert_eq!(e.get(3, "b"), r#"hits 0, tags ["late"], title "Late", url "https://b""#);
+
+        // and one on an earlier version leaves the later fields alone
+        e.call(1, "hit", &["a"]);
+        assert_eq!(e.get(3, "a"), r#"hits 2, tags ["late"], title "Notes", url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_kept_goes_once_no_version_the_environment_can_go_to_uses_it() {
+    for db in databases() {
+        let e = Env::links(db, 3);
+        e.serve(3);
+        e.call(3, "add", &["a"]);
+        e.call(2, "name", &["a", "Notes"]);
+        e.call(3, "tag", &["a", "new"]);
+        e.serve_in(2, &[3]);
+        e.serve_in(1, &[2, 3]);
+        assert_eq!(e.kept(), 2);
+        // the third version leaves the window: only the second one's title is still kept
+        e.fx.tables.prepare(&IndexMap::from([("get".to_string(), e.versions[0]["get"].clone())]), "v1", &["v2".to_string()]).unwrap();
+        assert_eq!(e.kept(), 1);
+        e.serve_in(2, &[1]);
+        assert_eq!(e.get(2, "a"), r#"hits 0, title "Notes", url "https://a""#);
+        assert_eq!(e.get(3, "a"), r#"hits 0, tags [], title "Notes", url "https://a""#);
+        // and with nothing to go back to, nothing is kept
+        e.serve_in(1, &[]);
+        assert_eq!(e.kept(), 0);
+        e.serve_in(2, &[1]);
+        assert_eq!(e.get(2, "a"), r#"hits 0, title "", url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_from_an_earlier_build_keeps_fields_for_the_versions_it_served() {
+    let v2 = r#"
+type Link = { url: Text }
+fn linkFromV1(o: LinkV1): Link { Link { url: o.url } }
+fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: 0 } }
+table links: Table<Text, Link> { from LinkV1 up linkFromV1 down linkToV1 }
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code }) }
+fn hit(code: Text): Option<Link> / {Db} { Table.get(links, code) }
+fn get(code: Text): Option<Link> / {Db} { Table.get(links, code) }
+fn all(): List<Link> / {Db} { Table.rows(links) }
+"#;
+    for db in databases() {
+        let mut e = Env::new(db, &format!("{V1}{SAME}"));
+        e.edit(v2, "Link", "LinkV1");
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.call(1, "hit", &["a"]);
+        // as an earlier build leaves it: no note of the versions it served
+        e.fx.peek().inspect("DELETE FROM _shadow_versions").unwrap();
+        assert_eq!(counts(&e.serve_in(2, &[1])), [(1, 1, 0)]);
+        e.serve_in(1, &[2]);
+        assert_eq!(e.get(1, "a"), r#"hits 1, url "https://a""#);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_with_no_way_back_keeps_nothing() {
+    let one_way = format!("{V2}{SAME}").replace(" down linkToV1", "").replace("fn linkToV1(l: Link): LinkV1 { LinkV1 { url: l.url, hits: l.hits } }\n", "");
+    for db in databases() {
+        let mut e = Env::new(db, &format!("{V1}{SAME}"));
+        e.edit(&one_way, "Link", "LinkV1");
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        assert_eq!(counts(&e.serve(2)), [(1, 0, 0)]);
+        assert_eq!(e.kept(), 0);
+        let entries = IndexMap::from([("get".to_string(), e.versions[0]["get"].clone())]);
+        let err = e.fx.tables.prepare(&entries, "v1", &["v2".into()]).unwrap_err();
+        assert!(err.text.contains("no migration leads from it"), "{}", err.text);
+        assert_eq!(rows(&mut e.fx.peek(), "SELECT title FROM links"), [[txt("")]]);
+    }
+}

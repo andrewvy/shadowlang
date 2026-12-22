@@ -149,8 +149,15 @@ pub(crate) fn format_evidence(e: &Evidence) -> String {
             .map(short_hash)
             .collect();
         let older = if older.is_empty() { String::new() } else { format!(", older rows migrate on read ({})", older.join(", ")) };
-        let one_way = if t.get("oneWay").and_then(Value::as_bool).unwrap_or(false) { "  (one-way: the version served now cannot read new rows)" } else { "" };
-        lines.push(format!("  table {}: {change}{older}{one_way}", s(t, "name").unwrap_or_default()));
+        let one_way = t.get("oneWay").and_then(Value::as_bool).unwrap_or(false);
+        let drops: Vec<&str> = t.get("drops").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let drops = match drops.join(", ") {
+            d if d.is_empty() => d,
+            d if one_way => format!(", without {d}"),
+            d => format!(", without {d} (kept while {} can {})", e.env, if e.kind == "rollback" { "go forward again" } else { "roll back" }),
+        };
+        let one_way = if one_way { "  (one-way: the version served now cannot read new rows)" } else { "" };
+        lines.push(format!("  table {}: {change}{drops}{older}{one_way}", s(t, "name").unwrap_or_default()));
     }
     for l in e.libraries.iter().flatten() {
         lines.push(format!("  library {}: {}", l.alias, library_line(l)));
