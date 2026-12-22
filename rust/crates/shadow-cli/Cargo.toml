@@ -33,6 +33,11 @@ indexmap.workspace = true
 regex = "1"
 reqwest.workspace = true
 url.workspace = true
+# A secret typed at a prompt, without showing it.
+rpassword = "7.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
