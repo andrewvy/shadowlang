@@ -756,6 +756,14 @@ impl Codebase {
         self.preload(hs).await
     }
 
+    /// Load what an [`Env`] of `ns` looks at, other than the code that is checked.
+    pub async fn load_for_checks(&mut self, ns: &NsMap) -> CbResult<()> {
+        if !self.load_partial(ns, &[]).await? {
+            self.load_ns(ns).await?;
+        }
+        Ok(())
+    }
+
     /// Load what an edit of `ns` needs when the index describes the namespace: every type,
     /// table, library pin and trait impl, the definitions behind `names`, and every type those
     /// use. False, with nothing loaded, when the index does not cover the namespace.

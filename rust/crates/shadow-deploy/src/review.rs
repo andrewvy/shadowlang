@@ -1,10 +1,13 @@
 //! What people read about a change of version: its evidence, and the approval screen before
 //! signing. Shared by the command line, the editor, the agent tools and the approval page.
 
+use crate::data::{By, News, SentNews, TableNews};
 use crate::env::Review;
-use crate::records::{Evidence, Inside, LeftTable, LibraryChange};
+use crate::records::{DataUse, Evidence, Inside, LeftTable, LibraryChange, Sent};
+use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
+use shadow_core::ast::Label;
 use shadow_core::short_hash;
 use shadow_lang::core::{sql_name, table_eff, table_library};
 use std::sync::LazyLock;
@@ -47,6 +50,58 @@ fn inside_line(x: &Inside) -> String {
     format!("{} may now look inside the opaque type {}", shadow_lang::typecheck::list(&x.by), x.ty)
 }
 
+/// What code does with data, `reads members`, `answers with Member.email (personal)`, with a `+`
+/// at what `was` doesn't have.
+fn data_words(d: &DataUse, was: Option<&DataUse>) -> Vec<String> {
+    let news = was.map(|w| d.beyond(w)).unwrap_or_default();
+    let mark = |new: bool| if new { "+" } else { "" };
+    let mut out = vec![];
+    for (does, tables, new) in [("reads", &d.reads, &news.reads), ("writes", &d.writes, &news.writes)] {
+        if !tables.is_empty() {
+            let tables: Vec<String> = tables.iter().map(|t| format!("{}{t}", mark(new.contains(t)))).collect();
+            out.push(format!("{does} {}", tables.join(", ")));
+        }
+    }
+    let mut to: IndexMap<(&str, Option<&str>), Vec<&Sent>> = IndexMap::new();
+    for s in &d.sends {
+        to.entry((&s.to, s.reason.as_deref())).or_default().push(s);
+    }
+    for ((to, reason), sent) in to {
+        let labelled = |label: Option<Label>| {
+            let some = || sent.iter().filter(|s| s.label == label);
+            let kind = label.map(|l| format!("{l:?} ").to_lowercase()).unwrap_or_default();
+            let what = |s: &&Sent| format!("{}{}", mark(news.sends.contains(s)), s.what.clone().unwrap_or(format!("{kind}data")));
+            let named = some().any(|s| s.what.is_some()) && label.is_some();
+            some().next().map(|_| some().map(what).collect::<Vec<_>>().join(", ") + &if named { format!(" ({})", kind.trim()) } else { String::new() })
+        };
+        let what = [Some(Label::Secret), Some(Label::Personal), None].into_iter().filter_map(labelled).collect::<Vec<_>>().join(", ");
+        out.push(match to {
+            "response" => format!("answers with {what}"),
+            "public" => format!("calls {what} public{}", reason.map(|r| format!(" (\"{r}\")")).unwrap_or_default()),
+            to => format!("sends {what} to {to}"),
+        });
+    }
+    out
+}
+
+/// What code does with data that it did not do before: `now writes bookings`.
+pub fn data_news(now: &DataUse, was: Option<&DataUse>) -> Option<String> {
+    let words = data_words(&was.map_or_else(|| now.clone(), |was| now.beyond(was)), None).join("; ");
+    (!words.is_empty()).then(|| format!("{}{words}", if was.is_some() { "now " } else { "" }))
+}
+
+/// What some functions do with data that they did not do before, and which ones: a line each.
+pub fn data_lines(news: &News) -> Vec<String> {
+    let line = |what: String, by: &By| {
+        let more = if by.more > 0 { format!(" and {} more", by.more) } else { String::new() };
+        format!("{what}: {}{more}", by.by.join(", "))
+    };
+    let tables = |does: &str, of: &[TableNews]| of.iter().map(|t| line(format!("{does} {}", t.table), &t.by)).collect::<Vec<_>>();
+    let sent = |s: &SentNews| line(data_words(&DataUse { sends: vec![s.sent.clone()], ..DataUse::default() }, None).join(""), &s.by);
+    let more = (news.more > 0).then(|| format!("and {} more", news.more));
+    [tables("writes", &news.writes), news.sends.iter().map(sent).collect(), tables("reads", &news.reads), more.into_iter().collect()].concat()
+}
+
 /// Effects as an environment grants them, `Db<notes>`: a table by the name it was made with,
 /// and what the new version calls it where that is another name. A library's goes by the
 /// library's name.
@@ -81,6 +136,7 @@ pub fn format_review(r: &Review) -> String {
         && e.left.is_empty()
         && e.inside.is_empty()
         && back.is_empty()
+        && e.data.iter().all(|d| d.news().is_empty())
     {
         out.push("  nothing new: no new effects, routes or grants".into());
     }
@@ -109,6 +165,12 @@ pub fn format_review(r: &Review) -> String {
         }
         if !g.removed.is_empty() {
             out.push(format!("  - grants removed: {}", g.removed.join(", ")));
+        }
+    }
+    for d in &e.data {
+        if let Some(does) = data_news(&d.now, d.was.as_ref()) {
+            let news = d.news();
+            out.push(format!("  {} {} {does}", if news.writes.is_empty() && news.sends.is_empty() { "~" } else { "!" }, d.route));
         }
     }
     for x in &e.inside {
@@ -340,6 +402,10 @@ pub fn format_evidence(e: &Evidence) -> String {
         let delta: Vec<String> = d.added.iter().map(|x| format!("+{x}")).chain(d.removed.iter().map(|x| format!("-{x}"))).collect();
         let tail = if delta.is_empty() { String::new() } else { format!("  ({})", delta.join(" ")) };
         lines.push(format!("  effects {}: {{{}}}{tail}", d.route, effect_words(e, &d.after).join(", ")));
+        if let Some(x) = e.data.iter().find(|x| x.route == d.route) {
+            let words = data_words(&x.now, x.was.as_ref()).join("; ");
+            lines.push(format!("    {}", if words.is_empty() { "uses no table any more" } else { &words }));
+        }
     }
     if let Some(r) = &e.routes {
         let all: Vec<String> =

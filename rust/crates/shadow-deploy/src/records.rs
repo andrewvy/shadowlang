@@ -7,6 +7,7 @@ use crate::util::parse_iso;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use shadow_core::ast::Label;
 use shadow_core::{canonical, hash_of};
 
 pub const NS_RECORD: &str = "shadowlang-env";
@@ -532,6 +533,10 @@ pub struct Evidence {
     /// definitions that entry points reach. It follows from the two versions, which are signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inside: Vec<Inside>,
+    /// What each entry point that is new or changes does with the program's data. That follows
+    /// from the two versions too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data: Vec<RouteData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub libraries: Option<Vec<LibraryChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,6 +574,81 @@ pub struct Inside {
     #[serde(rename = "type")]
     pub ty: String,
     pub by: Vec<String>,
+}
+
+/// What code does with the data of a program, by the names that a version has: which tables it may
+/// read and write, and which labelled data leaves the server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DataUse {
+    /// Tables by their names, or what no table can be called: `any table`, `a table it is given`,
+    /// `the key-value store`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+    /// The same, and `uploaded files`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<Sent>,
+}
+
+impl DataUse {
+    /// What it does that `was` doesn't say.
+    pub fn beyond(&self, was: &DataUse) -> DataUse {
+        let tables = |now: &[String], was: &[String]| {
+            let any = was.iter().any(|t| t == "any table");
+            now.iter().filter(|t| !was.contains(t) && !(any && !t.contains(' '))).cloned().collect()
+        };
+        DataUse {
+            reads: tables(&self.reads, &was.reads),
+            writes: tables(&self.writes, &was.writes),
+            sends: self.sends.iter().filter(|s| !was.sends.contains(s)).cloned().collect(),
+        }
+    }
+
+    /// Whether both do some of the same.
+    pub fn shares(&self, other: &DataUse) -> bool {
+        let table = |a: &[String], b: &[String]| a.iter().any(|t| b.contains(t));
+        table(&self.reads, &other.reads) || table(&self.writes, &other.writes) || self.sends.iter().any(|s| other.sends.contains(s))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == DataUse::default()
+    }
+}
+
+/// Labelled data that leaves the server.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sent {
+    /// None: the code calls it public, and no type or signature has a label for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
+    /// What has the label: `Member.email`, or `mail(to)` for a parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub what: Option<String>,
+    /// Another server's origin, `any server` for one that is known as the code runs, `response` for
+    /// whoever asked, or `public` for what the code calls that.
+    pub to: String,
+    /// Why it is public, in the code's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What an entry point does with the program's data.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RouteData {
+    pub route: String,
+    #[serde(flatten)]
+    pub now: DataUse,
+    /// What it does in the version served now. None: that doesn't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<DataUse>,
+}
+
+impl RouteData {
+    /// What it doesn't do in the version served now.
+    pub fn news(&self) -> DataUse {
+        self.was.as_ref().map_or_else(|| self.now.clone(), |was| self.now.beyond(was))
+    }
 }
 
 /// A route whose handler's return type (or its `Result`'s `Ok` or `Err`) answers through an
@@ -632,6 +712,7 @@ impl Evidence {
             tables: None,
             left: vec![],
             inside: vec![],
+            data: vec![],
             libraries: None,
             approval: None,
             routed: None,
