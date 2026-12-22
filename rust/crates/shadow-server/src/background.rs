@@ -568,6 +568,8 @@ async fn run(st: &Arc<State>, target: &Target) -> RunOut {
                 });
                 let rt = background_runtime(&st2, gated.clone(), &rec);
                 match rt.call(&h2, args) {
+                    // What it says stays out of the log and the job's record: it may be personal.
+                    Ok(Value::Ctor(c)) if &*c.c == "Err" => Eval::Err(shadow_runtime::eval::rt_error("runtime", "it answered Err")),
                     Ok(_) => Eval::Ok,
                     Err(e) => {
                         if e.code == RESTART
