@@ -1,0 +1,154 @@
+// shadowlang/email: a message, the effect that sends it, and handlers for tests.
+//
+// An app performs `Email` and never says who delivers. One line at the edge of the app picks a
+// provider's library (shadowlang/resend, shadowlang/postmark), which handles the effect and may
+// reach that provider's host and no other. A test uses `email.outbox` instead.
+
+// ---------- messages ----------
+
+/// One message. Build it with [email.message] and add to it with [email.withHtml],
+/// [email.sentBy] and the rest. It is plain data, so a job can carry it.
+///
+/// `sender` is None for the address the provider was given, and `once` is a key that names this
+/// message, for providers that send a key only once.
+pub type Message = { sender: Option<Text>, to: List<Text>, cc: List<Text>, bcc: List<Text>, replyTo: Option<Text>, subject: Text, text: Text, html: Option<Text>, once: Option<Text> }
+
+/// A plain text message to one address.
+///
+/// ```shadow
+/// email.message("ada@example.com", "Welcome", "Good to have you.").to == ["ada@example.com"]
+/// ```
+pub fn message(to: Text, subject: Text, text: Text): Message {
+  Message { sender: None, to: [to], cc: [], bcc: [], replyTo: None, subject, text, html: None, once: None }
+}
+
+/// The message with an HTML version next to its text. Mail programs that can't show HTML, and
+/// people who turned it off, get the text.
+pub fn withHtml(m: Message, html: Html): Message { Message { html: Some(Html.render(html)), ..m } }
+
+/// The message with one more address it goes to. Everyone it goes to sees the others.
+pub fn alsoTo(m: Message, address: Text): Message { Message { to: List.append(m.to, address), ..m } }
+
+/// The message with a copy to an address, which everyone sees.
+pub fn copyTo(m: Message, address: Text): Message { Message { cc: List.append(m.cc, address), ..m } }
+
+/// The message with a copy to an address, which nobody else sees.
+pub fn hiddenCopyTo(m: Message, address: Text): Message { Message { bcc: List.append(m.bcc, address), ..m } }
+
+/// The message from an address of its own, rather than the one the provider was given.
+pub fn sentBy(m: Message, address: Text): Message { Message { sender: Some(address), ..m } }
+
+/// The message with the address that answers go to.
+pub fn repliesTo(m: Message, address: Text): Message { Message { replyTo: Some(address), ..m } }
+
+/// The message named by a key, so a job that runs twice doesn't send it twice. It works with
+/// providers that keep keys, and each provider's library says whether it does.
+pub fn once(m: Message, key: Text): Message { Message { once: Some(key), ..m } }
+
+/// A name and an address as one: `"Ada Lovelace" <ada@example.com>`. Quotes, backslashes and
+/// line breaks can't end the name early.
+///
+/// ```shadow
+/// email.named("Ada \"Countess\"", "ada@example.com") == "\"Ada Countess\" <ada@example.com>"
+/// ```
+pub fn named(name: Text, address: Text): Text {
+  let safe = Text.join(List.filter(Text.split(name, ""), fn(c) => c != "\"" && c != "\\" && c != "\n" && c != "\r\n" && c != "<" && c != ">"), "");
+  "\"${safe}\" <${address}>"
+}
+
+// ---------- checking ----------
+
+/// What is wrong with a message, if anything: nobody to send it to, or an address that isn't
+/// exactly one. Providers ask this first, so an address someone typed can't bring others along
+/// (`ada@example.com, everyone@example.com`).
+///
+/// ```shadow
+/// email.wrongWith(email.message("ada@example.com, bo@example.com", "Hi", "")) == Some("not one address: ada@example.com, bo@example.com")
+/// ```
+pub fn wrongWith(m: Message): Option<Text> {
+  let all = List.concat(List.concat(m.to, m.cc), m.bcc);
+  let more = List.concat(match m.sender { Some(a) => [a], None => [] }, match m.replyTo { Some(a) => [a], None => [] });
+  match std.List.find(List.concat(all, more), fn(a) => !internal.isOne(a)) {
+    Some(a) => Some("not one address: ${a}"),
+    None => if List.isEmpty(m.to) { Some("nobody to send it to") } else { None },
+  }
+}
+
+// One address, alone or after a quoted name (what `named` writes).
+fn internal.isOne(address: Text): Bool {
+  let parts = Text.split(address, "\"");
+  let rest = if List.length(parts) == 3 && List.get(parts, 0) == Some("") { Option.withDefault(List.get(parts, 2), "") } else { address };
+  let has = fn(t: Text) => Text.contains(rest, t);
+  List.length(Text.split(rest, "@")) == 2 && !has(",") && !has(";") && !has("\"") && !has("\n") && !has("\r\n")
+}
+
+// ---------- sending ----------
+
+/// Why a message wasn't taken. `Refused` won't get better by trying again (a bad address, a
+/// key that isn't valid); `TryLater` might (too many at once, no answer). The text is for logs.
+pub type Problem = Refused(Text) | TryLater(Text)
+
+/// Sending mail. `send` gives the provider's id for the message, or why it wasn't taken. Taken is
+/// not delivered: a provider learns about a full inbox later.
+pub effect Email {
+  fn send(m: Message): Result<Text, Problem>
+}
+
+/// Whether trying again might help.
+pub fn canRetry(p: Problem): Bool {
+  match p { TryLater(_) => true, Refused(_) => false }
+}
+
+/// What went wrong, in words, for a log.
+pub fn problemText(p: Problem): Text {
+  match p { TryLater(why) => why, Refused(why) => why }
+}
+
+// ---------- without a provider ----------
+
+/// What a function gave, and every message it sent, oldest first.
+pub type Outbox<a> = { value: a, sent: List<Message> }
+
+/// Runs f and keeps its mail instead of sending it, for tests.
+///
+/// ```shadow
+/// let ran = email.outbox(fn() => email.Email.send(email.message("ada@example.com", "Hi", "Hello")));
+/// List.map(ran.sent, fn(m) => m.subject) == ["Hi"]
+/// ```
+pub fn outbox<a, e>(f: fn() -> a / {Email, e}): Outbox<a> / {e} {
+  handle f() with Email(sent = []) {
+    send(m) => resume(Ok("test"), List.append(sent, m)),
+    return(value) => Outbox { value, sent },
+  }
+}
+
+/// Runs f with a provider that takes nothing, to test what the app does then.
+pub fn failing<a, e>(p: Problem, f: fn() -> a / {Email, e}): a / {e} {
+  handle f() with Email { send(_) => resume(Err(p)) }
+}
+
+test keepsWhatWasSent {
+  let ran = outbox(fn() => {
+    let first = Email.send(message("ada@example.com", "One", "1"));
+    let _ = Email.send(message("bo@example.com", "Two", "2") |> alsoTo("cy@example.com"));
+    first
+  });
+  ran.value == Ok("test") && List.map(ran.sent, fn(m) => m.to) == [["ada@example.com"], ["bo@example.com", "cy@example.com"]]
+}
+
+test failsAsAsked {
+  failing(TryLater("busy"), fn() => Email.send(message("ada@example.com", "One", "1"))) == Err(TryLater("busy"))
+}
+
+test aNameCannotAddAnAddress {
+  named("Eve\" <eve@example.com>, \"x\nBcc: y", "a@example.com") == "\"Eve eve@example.com, xBcc: y\" <a@example.com>"
+}
+
+test onlySingleAddressesPass {
+  let bad = fn(a: Text) => Option.isSome(wrongWith(message(a, "Hi", "Hi")));
+  !bad("ada@example.com") && !bad(named("Lovelace, Ada", "ada@example.com")) && bad("ada") && bad("ada@example.com;bo@example.com") && bad("ada@example.com\nBcc: bo@example.com") && bad("\"x\" <a@example.com>, b@example.com") && wrongWith(Message { to: [], ..message("a@example.com", "", "") }) == Some("nobody to send it to")
+}
+
+test htmlIsRendered {
+  (message("a@example.com", "Hi", "Hi") |> withHtml(<p>{"a < b"}</p>)).html == Some("<p>a &lt; b</p>")
+}

@@ -1,0 +1,74 @@
+// shadowlang/postmark: sends shadowlang/email messages through Postmark (https://postmarkapp.com).
+// It reaches api.postmarkapp.com and nothing else.
+
+use email.{Email}
+
+/// Where Postmark's API is. An app names it in its effects: `Net<postmark.Api>`.
+pub origin Api = "https://api.postmarkapp.com"
+
+type Payload = { From: Text, To: Text, Cc: Text, Bcc: Text, ReplyTo: Text, Subject: Text, TextBody: Text, HtmlBody: Option<Text>, MessageStream: Text }
+
+type Taken = { MessageID: Text }
+
+type Wrong = { ErrorCode: Int, Message: Text }
+
+/// Runs f and sends its mail through Postmark's transactional stream, from `sender` unless a
+/// message says otherwise. `sender` is an address Postmark has confirmed for you, and `token` is
+/// the server's API token.
+///
+/// Postmark keeps no keys, so a message with one ([email.once]) that is sent twice arrives twice.
+///
+/// ```shadow
+/// postmark.with(Secrets.get("postmark"), "hi@example.com", fn() => email.Email.send(email.message("ada@example.com", "Welcome", "Good to have you.")))
+/// ```
+pub fn with<a, e>(token: Secret<Text>, sender: Text, f: fn() -> a / {Email, e}): a / {Net<Api>, e} {
+  handle f() with Email {
+    send(m) => resume(match email.wrongWith(m) {
+      Some(why) => Err(email.Refused(why)),
+      None => match Http.send(Api, internal.request(sender, m) |> Request.withAuth(Auth.header("X-Postmark-Server-Token", token))) {
+        Ok(r) => internal.answer(r),
+        Err(_) => Err(email.TryLater("Postmark didn't answer")),
+      },
+    }),
+  }
+}
+
+// The request for a message, without the token.
+fn internal.request(sender: Text, m: email.Message): Request {
+  let many = fn(xs: List<Text>) => Text.join(xs, ", ");
+  let body = Payload { From: Option.withDefault(m.sender, sender), To: many(m.to), Cc: many(m.cc), Bcc: many(m.bcc), ReplyTo: Option.withDefault(m.replyTo, ""), Subject: m.subject, TextBody: m.text, HtmlBody: m.html, MessageStream: "outbound" };
+  Request.post("/email") |> Request.withJson(internal.withoutBlanks(Json.from(body))) |> Request.withHeader("Accept", "application/json")
+}
+
+// Fields nobody filled in are left out rather than sent empty.
+fn internal.withoutBlanks(j: Json): Json {
+  List.fold(Json.keys(j), j, fn(acc, k) => match Json.get(j, k) {
+    Some(v) => if Json.isNull(v) || Json.text(v) == Some("") { Json.without(acc, k) } else { acc },
+    None => acc,
+  })
+}
+
+fn internal.answer(r: Response): Result<Text, email.Problem> {
+  let status = Response.status(r);
+  if Response.isOk(r) {
+    let taken: Result<Taken, HttpError> = Response.decode(r);
+    Ok(match taken { Ok(t) => t.MessageID, Err(_) => "" })
+  } else {
+    let said: Result<Wrong, HttpError> = Response.decode(r);
+    let why = "Postmark answered ${Int.toText(status)}: ${match said { Ok(w) => "${w.Message} (code ${Int.toText(w.ErrorCode)})", Err(_) => "no reason given" }}";
+    Err(if status == 429 || status >= 500 { email.TryLater(why) } else { email.Refused(why) })
+  }
+}
+
+test writesWhatPostmarkReads {
+  let req = internal.request("hi@example.com", email.message("ada@example.com", "Hi", "Hello") |> email.alsoTo("bo@example.com"));
+  let want = Json.parse("""{"From":"hi@example.com","To":"ada@example.com, bo@example.com","Subject":"Hi","TextBody":"Hello","MessageStream":"outbound"}""");
+  Request.json(req) == want && Request.path(req) == "/email"
+}
+
+test readsAnswers {
+  let ok = internal.answer(Response.text(200, """{"To":"ada@example.com","MessageID":"m-1","ErrorCode":0,"Message":"OK"}"""));
+  let bad = internal.answer(Response.text(422, """{"ErrorCode":406,"Message":"Inactive recipient."}"""));
+  let down = internal.answer(Response.text(503, ""));
+  ok == Ok("m-1") && bad == Err(email.Refused("Postmark answered 422: Inactive recipient. (code 406)")) && down == Err(email.TryLater("Postmark answered 503: no reason given"))
+}

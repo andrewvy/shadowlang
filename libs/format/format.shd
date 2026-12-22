@@ -1,0 +1,231 @@
+// shadowlang/format: values as people read them, in English.
+//
+// Everything is pure. Functions about time take the moment it is now as an argument, so a test
+// says when it is, and a page passes std.Time.fromMs(Clock.now()).
+
+// ---------- numbers ----------
+
+/// A whole number with commas between thousands.
+///
+/// ```shadow
+/// format.number(1234567) == "1,234,567" && format.number(-1200) == "-1,200" && format.number(999) == "999"
+/// ```
+pub fn number(n: Int): Text {
+  if n < 0 { "-" ++ internal.grouped(Text.substring(Int.toText(n), 1, 40)) } else { internal.grouped(Int.toText(n)) }
+}
+
+// Commas between thousands, for a text of digits.
+fn internal.grouped(digits: Text): Text {
+  let size = Text.length(digits);
+  let head = size - size / 3 * 3;
+  let rest = List.map(List.range(0, size / 3), fn(i) => Text.substring(digits, head + i * 3, head + i * 3 + 3));
+  Text.join(if head == 0 { rest } else { List.concat([Text.substring(digits, 0, head)], rest) }, ",")
+}
+
+/// A decimal with commas and exactly `places` digits after the point.
+///
+/// ```shadow
+/// format.decimal(std.Dec.of(1234567, 2), 2) == "12,345.67" && format.decimal(std.Dec.of(-5, 1), 2) == "-0.50"
+/// ```
+pub fn decimal(d: std.Dec, places: Int): Text {
+  let whole = std.Dec.fixed(std.Dec.abs(d), places);
+  let parts = Text.split(whole, ".");
+  let zero = std.Dec.isZero(std.Dec.round(d, places));
+  let sign = if std.Dec.sign(d) < 0 && !zero { "-" } else { "" };
+  let digits = internal.grouped(Option.withDefault(List.get(parts, 0), "0"));
+  sign ++ digits ++ match List.get(parts, 1) { Some(cents) => "." ++ cents, None => "" }
+}
+
+/// A large number in short: one digit after the point below ten of a unit, none above.
+///
+/// ```shadow
+/// format.short(950) == "950" && format.short(1240) == "1.2K" && format.short(48200) == "48K" && format.short(3100000) == "3.1M"
+/// ```
+pub fn short(n: Int): Text {
+  internal.scaled(n, 1000, ["", "K", "M", "B", "T"])
+}
+
+/// A size in bytes, in units of 1,000 as disks and downloads are sold.
+///
+/// ```shadow
+/// format.bytes(512) == "512 B" && format.bytes(3400000) == "3.4 MB"
+/// ```
+pub fn bytes(n: Int): Text {
+  internal.scaled(n, 1000, [" B", " KB", " MB", " GB", " TB", " PB"])
+}
+
+// n in the largest of the units it fills, each `step` times the one before it. Rounding can fill
+// the next unit (999,960 is 1M, not 1,000K).
+fn internal.scaled(n: Int, step: Int, units: List<Text>): Text {
+  let size = std.Int.abs(n);
+  let sign = if n < 0 { "-" } else { "" };
+  let one = fn(i: Int) => std.Int.pow(step, i);
+  let last = List.length(units) - 1;
+  let fits = List.fold(List.range(1, last + 1), 0, fn(at, i) => if size * 2 >= one(i) * 2 - one(i - 1) { i } else { at });
+  let unit = Option.withDefault(List.get(units, fits), "");
+  if fits == 0 {
+    sign ++ Int.toText(size) ++ unit
+  } else {
+    let tenths = (size * 10 + one(fits) / 2) / one(fits);
+    if tenths < 100 && tenths - tenths / 10 * 10 != 0 {
+      "${sign}${Int.toText(tenths / 10)}.${Int.toText(tenths - tenths / 10 * 10)}${unit}"
+    } else {
+      sign ++ internal.grouped(Int.toText(if tenths < 100 { tenths / 10 } else { (size + one(fits) / 2) / one(fits) })) ++ unit
+    }
+  }
+}
+
+/// A share as a percentage: 0.125 is "12.5%". At most one digit after the point.
+///
+/// ```shadow
+/// format.percent(std.Dec.of(125, 3)) == "12.5%" && format.percent(std.Dec.of(1, 0)) == "100%"
+/// ```
+pub fn percent(share: std.Dec): Text {
+  std.Dec.toText(std.Dec.round(std.Dec.mul(share, std.Dec.fromInt(100)), 1)) ++ "%"
+}
+
+// ---------- money ----------
+
+/// An amount of money, with the sign its currency is written with, or its code where the sign
+/// would be unclear. `code` is the currency's ISO 4217 code.
+///
+/// ```shadow
+/// format.money(std.Dec.of(123450, 2), "USD") == "$1,234.50" && format.money(std.Dec.of(-5, 0), "EUR") == "-€5.00" && format.money(std.Dec.of(1200, 0), "JPY") == "¥1,200" && format.money(std.Dec.of(99, 0), "NOK") == "NOK 99.00"
+/// ```
+pub fn money(amount: std.Dec, code: Text): Text {
+  let digits = decimal(std.Dec.abs(amount), places(code));
+  let zero = std.Dec.isZero(std.Dec.round(amount, places(code)));
+  let sign = if std.Dec.sign(amount) < 0 && !zero { "-" } else { "" };
+  match code {
+    "USD" => "${sign}$" ++ digits,
+    "EUR" => "${sign}€" ++ digits,
+    "GBP" => "${sign}£" ++ digits,
+    "JPY" => "${sign}¥" ++ digits,
+    "INR" => "${sign}₹" ++ digits,
+    _ => "${sign}${code} " ++ digits,
+  }
+}
+
+/// An amount kept as a whole number of the currency's smallest unit, as payment services count
+/// it: 1999 cents, or 1200 yen.
+///
+/// ```shadow
+/// format.cents(1999, "USD") == "$19.99" && format.cents(1200, "JPY") == "¥1,200"
+/// ```
+pub fn cents(units: Int, code: Text): Text { money(std.Dec.of(units, places(code)), code) }
+
+/// How many digits after the point a currency's amounts have (ISO 4217): 2 for most.
+pub fn places(code: Text): Int {
+  let none = ["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"];
+  let three = ["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"];
+  if List.contains(none, code) { 0 } else if List.contains(three, code) { 3 } else { 2 }
+}
+
+// ---------- words ----------
+
+/// How many of something, with the word to match: `count(1, "file", "files")`.
+///
+/// ```shadow
+/// format.count(1, "file", "files") == "1 file" && format.count(1200, "person", "people") == "1,200 people" && format.count(0, "file", "files") == "0 files"
+/// ```
+pub fn count(n: Int, one: Text, many: Text): Text { "${number(n)} ${if n == 1 { one } else { many }}" }
+
+/// Items in a sentence, with "and" before the last.
+///
+/// ```shadow
+/// format.list(["Ada", "Bo", "Cy"]) == "Ada, Bo and Cy" && format.list(["Ada"]) == "Ada"
+/// ```
+pub fn list(items: List<Text>): Text {
+  let size = List.length(items);
+  if size < 2 {
+    Text.join(items, "")
+  } else {
+    Text.join(std.List.take(items, size - 1), ", ") ++ " and " ++ Option.withDefault(std.List.last(items), "")
+  }
+}
+
+/// The first `max` characters, with "…" in place of what was cut.
+///
+/// ```shadow
+/// format.cut("Hello there", 6) == "Hello…" && format.cut("Hello", 5) == "Hello"
+/// ```
+pub fn cut(text: Text, max: Int): Text {
+  if Text.length(text) <= max { text } else { Text.trim(Text.substring(text, 0, std.Int.max(0, max - 1))) ++ "…" }
+}
+
+// ---------- time ----------
+
+/// How long ago a moment was. After a month it is the date, in UTC. A moment that hasn't come
+/// yet (two clocks that disagree) is "just now".
+///
+/// ```shadow
+/// let now = std.Time.fromSeconds(1000000);
+/// format.ago(now, std.Time.fromSeconds(1000000 - 300)) == "5 min ago" && format.ago(now, std.Time.fromSeconds(1000000 - 90000)) == "yesterday"
+/// ```
+pub fn ago(now: std.Instant, at: std.Instant): Text {
+  let minutes = std.Duration.toMinutes(std.Time.between(at, now));
+  if minutes < 1 { "just now" }
+  else if minutes < 60 { "${Int.toText(minutes)} min ago" }
+  else if minutes < 1440 { "${Int.toText(minutes / 60)} h ago" }
+  else if minutes < 2880 { "yesterday" }
+  else if minutes < 43200 { "${Int.toText(minutes / 1440)} days ago" }
+  else { date(std.Time.date(at)) }
+}
+
+/// How long until a moment. After a month it is the date, in UTC. A moment that has passed is "now".
+///
+/// ```shadow
+/// let now = std.Time.fromSeconds(1000000);
+/// format.until(now, std.Time.fromSeconds(1000000 + 7200)) == "in 2 h"
+/// ```
+pub fn until(now: std.Instant, at: std.Instant): Text {
+  let minutes = std.Duration.toMinutes(std.Time.between(now, at));
+  if std.Time.isBefore(at, now) { "now" }
+  else if minutes < 1 { "in a moment" }
+  else if minutes < 60 { "in ${Int.toText(minutes)} min" }
+  else if minutes < 1440 { "in ${Int.toText(minutes / 60)} h" }
+  else if minutes < 2880 { "in 1 day" }
+  else if minutes < 43200 { "in ${Int.toText(minutes / 1440)} days" }
+  else { "on " ++ date(std.Time.date(at)) }
+}
+
+/// A date with its month in words, which no reader takes for another day.
+///
+/// ```shadow
+/// Option.map(std.Date.of(2026, 3, 4), fn(d) => format.date(d)) == Some("4 Mar 2026")
+/// ```
+pub fn date(d: std.Date): Text { "${Int.toText(std.Date.day(d))} ${internal.month(d)} ${Int.toText(std.Date.year(d))}" }
+
+fn internal.month(d: std.Date): Text {
+  Option.withDefault(List.get(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], std.Date.month(d) - 1), "")
+}
+
+/// A date with its weekday: "Wed 4 Mar 2026".
+pub fn day(d: std.Date): Text { "${std.Weekday.short(std.Date.weekday(d))} ${date(d)}" }
+
+/// A time of day on a 24-hour clock: "09:05".
+pub fn time(hour: Int, minute: Int): Text { "${std.Text.padStart(Int.toText(hour), 2, "0")}:${std.Text.padStart(Int.toText(minute), 2, "0")}" }
+
+test numbersAtTheEdges {
+  number(0) == "0" && number(1000) == "1,000" && number(-999) == "-999" && short(0) == "0" && short(999) == "999" && short(1000) == "1K" && short(999960) == "1M" && short(-1500) == "-1.5K" && short(9960) == "10K" && bytes(1000000) == "1 MB" && bytes(999999) == "1 MB"
+}
+
+test decimalsNearZero {
+  decimal(std.Dec.of(-4, 3), 2) == "0.00" && decimal(std.Dec.of(1000, 0), 0) == "1,000" && money(std.Dec.of(-4, 3), "USD") == "$0.00" && percent(std.Dec.zero()) == "0%"
+}
+
+test moneyByCurrency {
+  cents(5, "USD") == "$0.05" && cents(-1999, "GBP") == "-£19.99" && cents(12345, "KWD") == "KWD 12.345"
+}
+
+test timesAtTheEdges {
+  let now = std.Time.fromSeconds(1800000000);
+  let back = fn(s: Int) => ago(now, std.Time.fromSeconds(1800000000 - s));
+  let on = fn(s: Int) => until(now, std.Time.fromSeconds(1800000000 + s));
+  back(-60) == "just now" && back(59) == "just now" && back(60) == "1 min ago" && back(3600) == "1 h ago" && back(86400) == "yesterday" && back(172800) == "2 days ago" && back(2592000) == "16 Dec 2026"
+    && on(-1) == "now" && on(30) == "in a moment" && on(86400) == "in 1 day" && on(2592000) == "on 14 Feb 2027"
+}
+
+test wordsAtTheEdges {
+  list([]) == "" && list(["a", "b"]) == "a and b" && cut("abc", 0) == "…" && time(9, 5) == "09:05"
+}
