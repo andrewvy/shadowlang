@@ -93,6 +93,7 @@ async fn find_by_name_exact_last_segment_prefix_and_fuzzy() {
         assert!(found(by_words).contains(&"notes.add".to_string()), "the beginnings of its words: {by_words}");
     }
     assert_eq!(found("agu"), ["api.getUser"]);
+    assert_eq!(found("add notes"), ["notes.add"], "each word somewhere in it");
     // The letters in order, as `greet` has those of `get`, only when nothing matches better.
     assert!(found("ntsadd").contains(&"notes.add".to_string()));
     let get = found("get");
@@ -141,6 +142,29 @@ async fn find_by_effect_direct_and_through_whom() {
     let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, "net").unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
     assert_eq!(hits, [("billing.charge".to_string(), "calls Http.send".to_string()), ("shop.checkout".to_string(), "via billing.charge".to_string())]);
     assert!(Navigator::find_by_effect(&envs.cb, &ns, "Paymnts").unwrap_err().message().contains("unknown effect"));
+    // Half a name is told what it may become.
+    let near = |e: &str| Navigator::find_by_effect(&envs.cb, &ns, e).unwrap_err().detail["suggestions"].clone();
+    assert_eq!((near("ra"), near("Randon")), (serde_json::json!(["Random", "RateLimit"]), serde_json::json!(["Random"])));
+}
+
+/// An effect that the code declares is found as a built-in one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_by_an_effect_of_ones_own() {
+    let (mut envs, _d) = setup().await;
+    let src = r#"
+effect mail.Post { fn send(to: Text): Bool }
+fn mail.welcome(who: Text): Bool / {mail.Post} { mail.Post.send(who) }
+fn mail.again(who: Text): Bool / {mail.Post, Log} { Log.info(who); mail.welcome(who) }
+fn mail.quiet(who: Text): Bool / {Log} { handle mail.again(who) with mail.Post { send(_) => resume(true) } }
+"#;
+    edit(&mut envs.cb, src, "human:morgan", "mail").await;
+    let ns = ns(&mut envs).await;
+    for named in ["mail.Post", "post"] {
+        let hits: Vec<(String, String)> = Navigator::find_by_effect(&envs.cb, &ns, named).unwrap().into_iter().map(|h| (h.name, h.why.unwrap())).collect();
+        assert_eq!(hits, [("mail.welcome".to_string(), "calls mail.Post.send".to_string()), ("mail.again".to_string(), "via mail.welcome".to_string())]);
+    }
+    let unknown = Navigator::find_by_effect(&envs.cb, &ns, "mail.Pots").unwrap_err();
+    assert!(unknown.message().contains("mail.Post"), "{}", unknown.message());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
