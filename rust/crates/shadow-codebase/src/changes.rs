@@ -1329,6 +1329,7 @@ impl Codebase {
                 lists.entry(ty.clone()).or_default();
             }
         }
+        self.check_met(&before, &ns, &applied, &moved.held).await?;
         self.bring_friends(&before, &mut ns, &applied, &lists).await?;
         if !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await? {
             return Ok((ns, vec![]));

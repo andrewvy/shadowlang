@@ -2181,11 +2181,10 @@ impl Codebase {
                 touched.iter().filter(|n| set.held.iter().any(|h| h.name == **n)).filter(as_here).cloned().partition(|n| alone || lists(n));
             r.unchanged.retain(|n| !settled.contains(n));
             r.ops.extend(settled.into_iter().map(|name| PatchOp::Replace { from: r.ns[&name].clone(), to: r.ns[&name].clone(), name }));
-            for h in set.held.iter().filter(|h| r.ops.iter().any(|o| o.names().contains(&h.name.as_str()))) {
-                if let Err(e) = self.check_settled(&r.ns, h).await {
-                    self.unsent.clear();
-                    return Err(e);
-                }
+            let (settled, left): (Vec<_>, Vec<_>) = set.held.iter().cloned().partition(|h| r.ops.iter().any(|o| o.names().contains(&h.name.as_str())));
+            if let Err(e) = self.check_settled(&r.ns, &settled, &left).await {
+                self.unsent.clear();
+                return Err(e);
             }
             let used = self.deprecated_uses(&r.ns, &doc_base, &built, &r.ops).await;
             let at = |n: &str| decl_span(req.source.as_deref()?, n, &r.impls);

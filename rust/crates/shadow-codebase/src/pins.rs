@@ -4,10 +4,13 @@
 //! it so (see `edit.rs`), and so does whatever applies changes: a pin takes its names with it.
 //! Where changes that know nothing of each other each moved one, the alias is held as a conflict,
 //! and its names are those of the pin that it follows. They are no conflicts of their own.
+//!
+//! What a pin is refused for, changes that bring the same together are refused for.
 
 use crate::changes::{Graph, Held, Move};
 use crate::edit::Stranded;
-use crate::{CbResult, Codebase, Kind, NsMap, err_with, obj};
+use crate::shared::check_shared;
+use crate::{CbResult, Codebase, Kind, NsMap, err_with, libs_of, obj};
 use indexmap::IndexMap;
 use serde_json::json;
 use shadow_core::ast::{Def, LibDef};
@@ -178,21 +181,77 @@ impl Codebase {
         Ok(())
     }
 
-    /// [`Codebase::check_left`], for an edit that settles which of these pins an alias has.
-    pub(crate) async fn check_settled(&mut self, ns: &NsMap, held: &Held) -> CbResult<()> {
-        let mut pins = vec![];
-        for h in held.candidates.iter().filter_map(|c| c.hash.as_ref()) {
-            pins.extend(self.pin(h).await?);
+    /// Refuse what changes bring together that `shadow lib add` refuses: an opaque type with two
+    /// owners, and libraries that don't agree on what they share. `ns` has all their moves.
+    pub(crate) async fn check_met(&mut self, before: &NsMap, ns: &NsMap, applied: &[&Move], held: &[Held]) -> CbResult<()> {
+        let names: HashSet<&str> = applied.iter().flat_map(|m| m.names()).filter(|n| before.get(*n) != ns.get(*n)).collect();
+        let moved: HashSet<&String> = names.iter().flat_map(|n| before.get(*n).into_iter().chain(ns.get(*n))).collect();
+        let unread: Vec<&String> = moved.iter().filter(|h| self.kind_of(h).is_none_or(|k| k == Kind::Type)).copied().collect();
+        self.load_shallow(unread).await?;
+        let moves = |k: Kind| moved.iter().any(|h| self.kind_of(h) == Some(k));
+        let (pins, types) = (moves(Kind::Lib), moves(Kind::Type));
+        if pins {
+            self.load_for_checks(ns).await?;
+        } else if types {
+            let libs = ns.iter().filter(|(n, h)| !n.contains('.') && self.kind_of(h).is_none_or(|k| k == Kind::Lib));
+            self.load_shallow(libs.map(|(_, h)| h.clone()).collect::<Vec<_>>()).await?;
+        } else {
+            return Ok(());
         }
-        let live: HashSet<&String> = ns.values().collect();
-        let mut stranded = vec![];
-        for (export, x) in pins.iter().flat_map(|l| &l.exports).filter(|(_, x)| !live.contains(x)) {
-            for (n, _) in ns.iter().filter(|(n, h)| !self.is_pinned(ns, n) && self.info(h).is_some_and(|i| i.deps.contains(x))) {
-                stranded.push(Stranded { name: n.clone(), uses: format!("{}.{export}", held.name), hash: x.clone() });
+        let both = |mut e: Box<ShadowError>| {
+            e.notes.push("neither side has both; change it on one of them first".into());
+            e
+        };
+        let libs = libs_of(ns, self);
+        self.load_shallow(libs.values().flat_map(|l| l.sealed.iter().flatten()).map(|(h, _)| h)).await?;
+        for (alias, lib) in &libs {
+            self.check_sealed(ns, alias, lib).map_err(both)?;
+        }
+        if pins {
+            self.check_agreed(ns, held).await.map_err(both)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse libraries that don't agree on what they share, unless it is still open which ones
+    /// `ns` has: one that is held as a conflict is looked at when that is settled.
+    async fn check_agreed(&mut self, ns: &NsMap, held: &[Held]) -> CbResult<()> {
+        for h in held.iter().filter(|h| !h.name.contains('.')) {
+            for c in &h.candidates {
+                if let Some(h) = &c.hash
+                    && self.pin(h).await?.is_some()
+                {
+                    return Ok(());
+                }
             }
         }
-        for s in &stranded {
-            self.check_pinned(ns, s, &pins).await?;
+        let libs = libs_of(ns, self);
+        check_shared(self, &libs).await
+    }
+
+    /// Whoever settles a conflict over a library with an edit is refused what a merge is
+    /// ([`Codebase::check_left`]) and what a pin is. `left`: the conflicts that stay.
+    pub(crate) async fn check_settled(&mut self, ns: &NsMap, settled: &[Held], left: &[Held]) -> CbResult<()> {
+        let mut any = false;
+        for held in settled {
+            let mut pins = vec![];
+            for h in held.candidates.iter().filter_map(|c| c.hash.as_ref()) {
+                pins.extend(self.pin(h).await?);
+            }
+            any |= !pins.is_empty();
+            let live: HashSet<&String> = ns.values().collect();
+            let mut stranded = vec![];
+            for (export, x) in pins.iter().flat_map(|l| &l.exports).filter(|(_, x)| !live.contains(x)) {
+                for (n, _) in ns.iter().filter(|(n, h)| !self.is_pinned(ns, n) && self.info(h).is_some_and(|i| i.deps.contains(x))) {
+                    stranded.push(Stranded { name: n.clone(), uses: format!("{}.{export}", held.name), hash: x.clone() });
+                }
+            }
+            for s in &stranded {
+                self.check_pinned(ns, s, &pins).await?;
+            }
+        }
+        if any {
+            self.check_agreed(ns, left).await?;
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Libraries where branches meet: one that both moved, and one that only one of them has.
 
-use crate::manage::{add, edit, fresh, id_of, publish, publisher, registry};
+use crate::manage::{add, color_and_paint, color_with_order, edit, fresh, id_of, publish, publisher, registry};
 use shadow_codebase::{Codebase, EditRequest, NsMap};
 use shadow_deploy::env::{Environments, PromoteOptions};
 use shadow_deploy::keys::{Keyring, SoftwareSigner};
@@ -38,7 +38,11 @@ async fn pin(app: &mut Codebase, reg: &Registry, branch: &str, name: &str, versi
 }
 
 async fn upgrade(app: &mut Codebase, reg: &Registry, branch: &str, version: &str) -> Result<Option<shadow_codebase::EditResult>> {
-    let o = UpgradeOptions { branch, author: "human:me", alias: "hello", version: Some(version), registry: Some(reg), allow: None };
+    move_to(app, reg, branch, "hello", version).await
+}
+
+async fn move_to(app: &mut Codebase, reg: &Registry, branch: &str, alias: &str, version: &str) -> Result<Option<shadow_codebase::EditResult>> {
+    let o = UpgradeOptions { branch, author: "human:me", alias, version: Some(version), registry: Some(reg), allow: None };
     Ok(upgrade_library(app, &o).await?.1)
 }
 
@@ -193,6 +197,92 @@ async fn a_merge_brings_no_name_of_the_codebases_own_under_an_alias() {
         assert_eq!(names(&mut app, "pins").await, names(&mut app, "own").await);
         assert_eq!(held(&mut app, "pins").await, Vec::<String>::new());
     }
+}
+
+/// Merges both ways are refused with this id, and say this. Each starts with nothing read yet.
+async fn refused(app: &Codebase, a: &str, b: &str, id: &str, says: &str) {
+    for (from, into) in [(a, b), (b, a)] {
+        let mut app = Codebase::new(app.store.clone());
+        let (got, said) = id_of(app.merge(from, into, "human:me").await);
+        assert!(got == id && said.contains(says), "{from} into {into}: {got} {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_merge_gives_no_opaque_type_two_owners() {
+    let reg = registry();
+    let email = "opaque type Email = { raw: Text } for";
+    for (by, name, how) in [("agent:acme", "acme/mail", "if Text.contains(t, \"@\") { t } else { \"\" }"), ("agent:post", "post/office", "t")] {
+        let mut lib = fresh().await;
+        edit(&mut lib, &format!("pub {email} made\npub fn made(t: Text): Email {{ Email {{ raw: {how} }} }}")).await;
+        publish(&mut lib, &reg, &publisher(by).await, name, "1.0.0").await.unwrap();
+    }
+    let mut app = fresh().await;
+    for branch in ["mail", "office", "own"] {
+        app.fork("main", branch).await.unwrap();
+    }
+    for (branch, name) in [("mail", "acme/mail"), ("office", "post/office")] {
+        add_library(&mut app, AddOptions { branch, ..add(name, Some(&reg), &[]) }).await.unwrap();
+    }
+    app.edit("own", &on(&format!("{email} forge\nfn forge(t: Text): Email {{ Email {{ raw: t }} }}"))).await.unwrap();
+    refused(&app, "mail", "office", "S0917", "opaque type `Email` is the same type as one of").await;
+    refused(&app, "mail", "own", "S0917", "acme/mail's opaque type `Email` is the same type as this codebase's own `Email`").await;
+    // With other fields it is another type.
+    app.edit("own", &on("opaque type Email = { text: Text } for forge\nfn forge(t: Text): Email { Email { text: t } }")).await.unwrap();
+    app.merge("own", "mail", "human:me").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_merge_brings_no_libraries_together_that_disagree() {
+    let reg = color_and_paint().await;
+    let mut app = fresh().await;
+    add_library(&mut app, AddOptions { version: Some("1.0.0"), ..add("acme/color", Some(&reg), &[]) }).await.unwrap();
+    for branch in ["paint", "newer", "new", "without"] {
+        app.fork("main", branch).await.unwrap();
+    }
+    remove_library(&mut app, "without", "human:me", "color").await.unwrap();
+    add_library(&mut app, AddOptions { branch: "paint", ..add("acme/paint", Some(&reg), &[]) }).await.unwrap();
+    move_to(&mut app, &reg, "newer", "color", "1.1.0").await.unwrap();
+    move_to(&mut app, &reg, "new", "color", "2.0.0").await.unwrap();
+    refused(&app, "paint", "new", "S0915", "`color` here is acme/color 2.0.0, which has a different `Color`").await;
+    refused(&app, "paint", "without", "S0915", "this codebase does not pin acme/color").await;
+    app.merge("newer", "paint", "human:me").await.unwrap();
+
+    // While it is open which color it is, nothing says whether they agree. Settling it does.
+    for branch in ["without", "new"] {
+        app.merge("paint", branch, "human:me").await.unwrap();
+        assert_eq!(held(&mut app, branch).await, ["color"]);
+    }
+    let gone = app.edit("without", &EditRequest { deletes: vec!["color".into()], ..on("") }).await;
+    assert_eq!(id_of(gone).0, "S0915");
+    assert_eq!(id_of(move_to(&mut app, &reg, "new", "color", "2.0.0").await).0, "S0915");
+    for branch in ["without", "new"] {
+        assert_eq!(held(&mut app, branch).await, ["color"]);
+    }
+    move_to(&mut app, &reg, "new", "color", "1.1.0").await.unwrap();
+    add_library(&mut app, AddOptions { branch: "without", version: Some("1.1.0"), ..add("acme/color", Some(&reg), &[]) }).await.unwrap();
+    for branch in ["without", "new"] {
+        assert_eq!(held(&mut app, branch).await, Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn libraries_that_a_merge_brings_together_agree_on_an_order() {
+    let (reg, signer) = color_with_order().await;
+    let old = |branch| AddOptions { branch, version: Some("1.0.0"), ..add("acme/color", Some(&reg), &[]) };
+    let mut sorter = fresh().await;
+    add_library(&mut sorter, old("main")).await.unwrap();
+    edit(&mut sorter, "pub fn sorted(xs: List<color.Color>): List<color.Color> { List.sort(xs) }").await;
+    publish(&mut sorter, &reg, &signer, "acme/sorter", "1.0.0").await.unwrap();
+
+    let mut app = fresh().await;
+    add_library(&mut app, old("main")).await.unwrap();
+    for branch in ["sorter", "newer"] {
+        app.fork("main", branch).await.unwrap();
+    }
+    add_library(&mut app, AddOptions { branch: "sorter", ..add("acme/sorter", Some(&reg), &[]) }).await.unwrap();
+    move_to(&mut app, &reg, "newer", "color", "1.1.0").await.unwrap();
+    refused(&app, "sorter", "newer", "S0915", "uses the `Order` that `color.Color` has in acme/color 1.0.0").await;
 }
 
 /// The change that an operation made on a branch.
