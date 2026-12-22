@@ -30,6 +30,7 @@ use shadow_lang::core::{
     normalize_origin, plain_encode, subst_params,
 };
 use shadow_lang::labels;
+use shadow_lang::print::Names;
 use shadow_lang::typecheck::{TResult, TypeEnv};
 use shadow_runtime::eval::{Runtime, RuntimeOptions};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
@@ -401,6 +402,9 @@ fn respond_def(handler: &str, t: &TermDef, resp: &[Answer]) -> Option<Def> {
 pub struct Behind<'a> {
     /// The handler it calls.
     pub handler: &'a str,
+    /// What is in front of it, outermost first, of what is a definition: `("guard", hash)` or
+    /// `("layer", hash)`.
+    pub chain: Vec<(&'a str, &'a str)>,
     /// The guards in front of it, outermost first. Each can answer in its place.
     pub guards: Vec<&'a str>,
     /// Layers are in front of it, which can answer in its place too.
@@ -424,15 +428,13 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
     let ExprKind::Ref { h: handler, .. } = &handler.k else { return None };
     let text = |e: &'a Expr| if let ExprKind::Lit { v, .. } = &e.k { v.as_str() } else { None };
     // Each step is `["guard", f]` or `["layer", f]`.
-    let named = |kind: &str| -> Vec<&'a str> {
-        let step = |step: &'a Expr| match &step.k {
-            ExprKind::List { items } if items.first().and_then(text) == Some(kind) => {
-                items.get(1).and_then(|f| if let ExprKind::Ref { h, .. } = &f.k { Some(h.as_str()) } else { None })
-            }
-            _ => None,
-        };
-        steps.iter().filter_map(step).collect()
+    let step = |step: &'a Expr| {
+        let ExprKind::List { items } = &step.k else { return None };
+        let ExprKind::Ref { h, .. } = &items.get(1)?.k else { return None };
+        Some((text(items.first()?)?, h.as_str()))
     };
+    let chain: Vec<(&str, &str)> = steps.iter().filter_map(step).collect();
+    let named = |kind: &str| -> Vec<&'a str> { chain.iter().filter(|(k, _)| *k == kind).map(|(_, h)| *h).collect() };
     let guards = named("guard");
     let roles = match roles.map(|r| &r.k) {
         Some(ExprKind::List { items }) => items.as_slice(),
@@ -440,7 +442,38 @@ pub fn behind<'a>(cb: &Codebase, d: &'a Def) -> Option<Behind<'a>> {
     };
     let own = |d: &Expr| matches!(&d.k, ExprKind::Ref { h, .. } if cb.try_def(h).is_some_and(|d| d.as_term().and_then(|t| t.impl_.as_ref()).is_some_and(|i| i.trait_ == "Respond")));
     let responds = roles.iter().zip(d.iter().flatten()).filter(|(_, d)| own(d)).filter_map(|(r, _)| text(r)).collect();
-    Some(Behind { handler, layered: guards.len() < steps.len(), guards, layers: named("layer"), responds })
+    Some(Behind { handler, layered: guards.len() < steps.len(), guards, layers: named("layer"), responds, chain })
+}
+
+/// What answers each route that `rec` has from its router. The evidence of the promote that
+/// brought its version says so; after a rollback it is read back from what is served, which
+/// leaves out what a handler reads and the route's settings.
+pub async fn routed_of(cb: &mut Codebase, rec: &EnvRecord) -> Result<Vec<Routed>> {
+    let said = match &rec.evidence {
+        Some(h) => get_json::<Evidence>(cb, &format!("evidence/{h}")).await?.and_then(|(e, _)| e.routed),
+        None => None,
+    };
+    let (None, Some(router), Some(ns)) = (&said, rec.config.routes.get(shadow_runtime::router::ROUTER), &rec.ns) else {
+        return Ok(said.unwrap_or_default());
+    };
+    let ns = cb.get_ns(ns).await?;
+    let own: Vec<(&String, &String)> = rec.entries.iter().filter(|(route, _)| !rec.config.routes.contains_key(*route)).collect();
+    cb.preload(own.iter().map(|(_, h)| h.as_str())).await?;
+    let names = cb.names(&ns);
+    let name = |h: &str| names.term(h).unwrap_or_else(|| short_hash(h));
+    let routed = own.into_iter().filter_map(|(route, h)| {
+        let d = cb.try_def(h)?;
+        let made = behind(cb, &d);
+        Some(Routed {
+            route: route.clone(),
+            router: router.clone(),
+            handler: name(made.as_ref().map_or(h.as_str(), |m| m.handler)),
+            chain: made.iter().flat_map(|m| &m.chain).map(|(kind, h)| format!("{kind} {}", name(h))).collect(),
+            reads: vec![],
+            settings: vec![],
+        })
+    });
+    Ok(routed.collect())
 }
 
 /// An empty dictionary, for a handler parameter no dictionary fills (a `Request`, or the
@@ -2096,7 +2129,6 @@ impl Environments {
 
     /// Hash -> name for every type in a namespace, with replaced versions as "an earlier X".
     fn type_names(&self, ns: &NsMap) -> HashMap<String, String> {
-        use shadow_lang::print::Names;
         let names = self.cb.names(ns);
         let mut out = HashMap::new();
         for d in self.cb.defs_snapshot().keys() {
@@ -2388,7 +2420,9 @@ impl Environments {
         evidence.approvals = used.iter().map(|a| UsedApproval { principal: a.principal.clone(), key_id: a.key_id() }).collect();
         evidence_hash = evidence.hash();
         self.put_evidence(&evidence_hash, &evidence).await?;
-        if next.evidence.is_some() {
+        // A change of configuration leaves what the version served is known by: its routes, its
+        // tests and its static outputs are in the evidence of the promote that brought it.
+        if kind != "configure" {
             next.evidence = Some(evidence_hash.clone());
         }
         next.approvals = Some(used);

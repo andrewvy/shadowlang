@@ -10,7 +10,7 @@ use common::{FakePasskey, tmp};
 use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
-use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs};
+use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions, RemoteEnvs, routed_of};
 use shadow_deploy::{EnvRule, Keyring, Trust, verify_hub};
 use shadow_server::{KeptStore, ServeOptions, Server, serve};
 use shadow_store::http::HttpStore;
@@ -153,6 +153,15 @@ async fn a_router_through_a_hub_is_promoted_with_signed_evidence_and_served_from
     let key = envs.cb.store.describe().await.unwrap().hub_key.unwrap();
     verify_hub(&raw, &key).unwrap();
     assert_eq!(envs.get("live").await.unwrap().unwrap().0.entries, p.record.entries);
+
+    // After a rollback, whose evidence is about tables, the same is read back from what is served.
+    let next = "fn app.hello(req: Request): Text { \"good day\" }";
+    envs.cb.edit("main", &EditRequest { source: Some(next.into()), author: "agent:a".into(), intent: "politer".into(), ..Default::default() }).await.unwrap();
+    let ns2 = envs.cb.ns_hash_of("main").await.unwrap();
+    envs.promote("live", &ns2, "agent:a", PromoteOptions::default()).await.unwrap();
+    let back = envs.rollback("live", None, "agent:a", None).await.unwrap();
+    assert_ne!(back.evidence, p.record.evidence);
+    assert_eq!(routed_of(&mut envs.cb, &back).await.unwrap(), routed);
 
     // A server reading the Hub with a runtime token answers the flattened routes.
     let rt = store(&svc, &add_token(&dir, "runtime:a", &["runtime".into()], None).unwrap());

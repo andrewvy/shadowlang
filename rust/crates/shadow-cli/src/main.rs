@@ -1942,8 +1942,7 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                 (Some(k), Some(t)) => t.describe_key(k),
                 _ => format!("{}{}", r.signer, if r.key_id.is_some() { " (key not enrolled)" } else { "" }),
             };
-            // What each route from a router runs, and which values answer through an impl, as the
-            // evidence of the last promote names them.
+            // Which values answer through an impl, as the evidence of the last promote names them.
             let evidence = match &r.evidence {
                 Some(h) => ws
                     .envs
@@ -1956,8 +1955,8 @@ async fn env_command(ws: &mut Workspace, a: &Args, json: bool) -> R<u8> {
                     .and_then(|o| nested::from_str::<shadow_deploy::records::Evidence>(&o.body).ok()),
                 None => None,
             };
-            let routed = evidence.as_ref().and_then(|e| e.routed.clone()).unwrap_or_default();
             let responds = evidence.and_then(|e| e.responds).unwrap_or_default();
+            let routed = shadow_deploy::env::routed_of(&mut ws.envs.cb, &r).await?;
             out(json, &env_show(&name, &r, &signed_by, rule.as_ref(), &routed, &responds), to_v(&r));
         }
         "ls" => {

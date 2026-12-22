@@ -158,7 +158,7 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     let ns = envs.cb.ns_hash_of("main").await.unwrap();
     let (id, _) = pending(envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await);
     approve(&svc, &agent, &mut pk, &id).await;
-    envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
+    let promoted = envs.promote("prod", &ns, "agent:claude", PromoteOptions::default()).await.unwrap();
 
     // Giving prod a key to seal secrets to is a change a human approves.
     let (private, public) = secrets::generate();
@@ -171,6 +171,8 @@ async fn on_a_strict_environment_secrets_wait_for_a_human_who_approves_exactly_w
     // Asking again doesn't write it: finishing the approved request does.
     let rec = envs.finish("prod", &id, "agent:claude", None).await.unwrap();
     assert_eq!(secrets::env_public_key(&rec).as_deref(), Some(public.as_str()));
+    // The record still names the evidence of the promote: servers read the version's outputs there.
+    assert_eq!(rec.evidence, promoted.record.evidence);
 
     // The agent seals a value: the Hub stores ciphertext, create-only and named by its digest.
     let (body, digest) = secrets::seal(&public, "prod", "apiKey", b"sk_live_RIGHT").unwrap();
