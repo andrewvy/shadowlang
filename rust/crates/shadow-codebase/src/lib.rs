@@ -343,6 +343,9 @@ pub struct Codebase {
     index_dir: Option<PathBuf>,
     /// Loaded definitions whose types are all loaded too (`load_shallow`).
     typed: HashSet<String>,
+    /// Loaded definitions whose whole closure is loaded too (`preload`). Nothing is ever
+    /// unloaded, so what is here needs no second look.
+    whole: HashSet<String>,
 }
 
 impl Codebase {
@@ -359,6 +362,7 @@ impl Codebase {
             info: HashMap::new(),
             index_dir: None,
             typed: HashSet::new(),
+            whole: HashSet::new(),
         };
         for (name, td) in &shadow_lang::core::tables().typedefs {
             cb.defs.insert(name.clone(), Arc::new(Def::Type(td.clone())));
@@ -506,15 +510,24 @@ impl Codebase {
 
     /// Load the transitive dependency closure of these hashes into memory.
     pub async fn preload<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<()> {
-        self.storage_closure(hashes).await.map(|_| ())
+        let new: IndexSet<String> = hashes.into_iter().filter(|h| !self.whole.contains(h.as_ref())).map(|h| h.as_ref().to_string()).collect();
+        let reached = self.load_reached(new, true).await?;
+        self.whole.extend(reached);
+        Ok(())
     }
 
     /// The storage keys of every definition these hashes reach, loading them as it goes.
     pub async fn storage_closure<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, hashes: I) -> CbResult<IndexSet<String>> {
+        let seen = self.load_reached(hashes.into_iter().map(|h| h.as_ref().to_string()).collect(), false).await?;
+        Ok(seen.iter().filter(|h| !is_builtin_typedef(h)).map(|h| key_of(h).to_string()).collect())
+    }
+
+    /// Every definition these hashes reach, loading them as it goes; `past` stops at definitions
+    /// whose closure is loaded already, and leaves them out.
+    async fn load_reached(&mut self, mut wave: IndexSet<String>, past: bool) -> CbResult<IndexSet<String>> {
         let mut seen: IndexSet<String> = IndexSet::new();
-        let mut wave: IndexSet<String> = hashes.into_iter().map(|h| h.as_ref().to_string()).collect();
         while !wave.is_empty() {
-            wave.retain(|h| !seen.contains(h));
+            wave.retain(|h| !seen.contains(h) && !(past && self.whole.contains(h)));
             for h in &wave {
                 seen.insert(h.clone());
             }
@@ -539,7 +552,7 @@ impl Codebase {
             }
             wave = next;
         }
-        Ok(seen.iter().filter(|h| !is_builtin_typedef(h)).map(|h| key_of(h).to_string()).collect())
+        Ok(seen)
     }
 
     /// Queue a create-only write of a content-addressed object.

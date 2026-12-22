@@ -98,3 +98,50 @@ async fn cached_definitions_come_from_disk_and_a_tampered_copy_is_evicted() {
     assert_eq!(e.code, "integrity", "a bad copy in the store itself is refused after one fresh read");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What `preload` has loaded with everything it reaches is not walked again, and nothing is taken
+/// for whole that isn't: a definition read alone, or one whose closure failed to load.
+#[tokio::test]
+async fn a_closure_is_loaded_whole_and_only_once() {
+    let store = Arc::new(MemoryStore::new());
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let app = "fn low(): Int { 1 }\nfn mid(): Int { low() + 1 }\nfn top(): Int { mid() + 1 }\nfn other(): Int { mid() + 2 }";
+    cb.edit("main", &EditRequest { source: Some(app.into()), author: "agent:a".into(), intent: "app".into(), ..Default::default() }).await.unwrap();
+    let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
+    let h = |n: &str| ns.get(n).unwrap().clone();
+    let (low, mid, top, other) = (h("low"), h("mid"), h("top"), h("other"));
+
+    // Read alone, then with what it reaches.
+    let mut cb = Codebase::new(store.clone());
+    cb.get_def(&top).await.unwrap();
+    assert!(!cb.is_loaded(&mid));
+    cb.preload([&top]).await.unwrap();
+    assert!(cb.is_loaded(&mid) && cb.is_loaded(&low));
+
+    // A second definition that reaches loaded ones loads only what is new.
+    let counting = Arc::new(Counting { inner: store.clone(), gets: Mutex::new(vec![]) });
+    let mut cb = Codebase::new(counting.clone());
+    cb.preload([&top]).await.unwrap();
+    cb.preload([&other, &top]).await.unwrap();
+    assert!(cb.is_loaded(&other));
+    for x in [&low, &mid, &top, &other] {
+        assert_eq!(counting.reads(&format!("defs/{x}")), 1);
+    }
+    // The keys of a closure are still all of them.
+    let keys = cb.storage_closure([&top]).await.unwrap();
+    assert!([&low, &mid, &top].iter().all(|x| keys.contains(*x)), "{keys:?}");
+
+    // Something it reaches is missing: that fails, and loads once it is there.
+    let part = Arc::new(MemoryStore::new());
+    let key = |x: &str| format!("defs/{x}");
+    for x in [&mid, &top] {
+        part.put_if_absent(&key(x), &store.get(&key(x)).await.unwrap().unwrap().body).await.unwrap();
+    }
+    let mut cb = Codebase::new(part.clone());
+    assert!(cb.preload([&top]).await.is_err());
+    assert!(cb.preload([&top]).await.is_err());
+    part.put_if_absent(&key(&low), &store.get(&key(&low)).await.unwrap().unwrap().body).await.unwrap();
+    cb.preload([&top]).await.unwrap();
+    assert!(cb.is_loaded(&low));
+}
