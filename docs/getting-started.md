@@ -102,11 +102,14 @@ shadow init
 ```
 initialized /home/you/my-first-shadow/.shadow (branch main, identity human:local)
 pinned the standard library as std (std.List.take, std.Map.insert, ...): see `shadow lib show std`
+wrote AGENTS.md, which tells coding agents how to work here (CLAUDE.md points to it)
 created environment dev: serves main, grants {Db, Http, Clock, Random, Log}, no approvals needed
 ...
 ```
 
 `init` makes the `main` branch, where your code lives, pins the standard library there as `std` (section 13), and makes a `dev` environment for running it locally. `human:local` is the name your changes are recorded under in the history. An *effect* is something code does to the outside world, such as writing to the database (section 6). `dev` allows every effect that can be undone and never waits for anyone's approval. Section 9 covers environments. (Pass `--no-dev` to skip making one.)
+
+`AGENTS.md` is a short introduction to Shadowlang for coding agents such as Claude Code or Codex: an example app, the grammar and the most used functions. Add your project's own rules to it. A folder that has an `AGENTS.md` keeps it, and `--no-agents` writes none.
 
 > **Windows tip:** in PowerShell, `curl` is an alias for something else. Type `curl.exe` wherever this guide says `curl`.
 
