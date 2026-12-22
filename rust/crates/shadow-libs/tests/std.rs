@@ -43,10 +43,10 @@ fn std_version_is_the_toolchain_version() {
 #[tokio::test]
 async fn std_is_documented_and_its_examples_pass() {
     let std = shadow_libs::std_release().await.unwrap();
-    let docs = std.docs().await.unwrap();
     let mut cb = Codebase::new(std.store.clone());
-    cb.set_lib_docs(&std.hash, &docs.map, &docs.objects).unwrap();
-    cb.adopt_defs(&docs.defs).unwrap();
+    // The store has no docs of std: the toolchain gives them, also after something asked the store.
+    assert!(cb.lib_doc_map(&std.hash).await.unwrap().is_none());
+    shadow_libs::use_toolchain_docs(&mut cb).await.unwrap();
     let map = cb.lib_doc_map(&std.hash).await.unwrap().unwrap();
     let ns = cb.get_ns(std.release.ns()).await.unwrap();
     cb.load_ns(&ns).await.unwrap();

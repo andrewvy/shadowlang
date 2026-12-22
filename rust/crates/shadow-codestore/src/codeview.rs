@@ -473,6 +473,9 @@ async fn refs(envs: &mut Environments, tok: &TokenRecord) -> R<Value> {
 // ---------- names ----------
 
 async fn names(envs: &mut Environments, ns: &NsMap, map: &DocMap, all: bool) -> R<Value> {
+    if all {
+        let _ = docview::use_toolchain_docs(&mut envs.cb).await;
+    }
     let rows = envs.cb.ls(ns).await?;
     let aliases: Vec<String> = rows.iter().filter(|r| r.kind == "lib").map(|r| format!("{}.", r.name)).collect();
     let mut rows: Vec<_> = if all { rows } else { rows.into_iter().filter(|r| !aliases.iter().any(|al| r.name.starts_with(al.as_str()))).collect() };
@@ -997,6 +1000,11 @@ async fn find(envs: &mut Environments, tok: &TokenRecord, at: &At, ns: &NsMap, m
                 hits.push(shadow_tools::nav::Hit { name: g.clone(), hash: None, kind: "guide".into(), sig: title, score: 5.5, why: Some(at) });
             }
         }
+    }
+    // std's docs come with the toolchain, not from the store.
+    let pins = libs_of(ns, &envs.cb);
+    if hits.iter().any(|h| h.name.split_once('.').is_some_and(|(alias, _)| pins.contains_key(alias))) {
+        let _ = docview::use_toolchain_docs(&mut envs.cb).await;
     }
     let mut out = vec![];
     for h in &hits {

@@ -459,8 +459,9 @@ impl Codebase {
         Ok(m)
     }
 
+    /// Are this release's docs known? One the store has no docs of can still be given them.
     pub fn has_lib_docs(&self, release: &str) -> bool {
-        self.lib_docs.contains_key(release)
+        matches!(self.lib_docs.get(release), Some(Some(_)))
     }
 
     /// Give a release its docs from objects held elsewhere (the toolchain's own store): each

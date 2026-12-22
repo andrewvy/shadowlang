@@ -228,7 +228,13 @@ async fn std_library() {
     .await
     .unwrap();
 
+    // A search says what a name of std does, and leaves std's docs for the pages after it.
+    let f = ok(&w, &t, "/v1/code/find?q=List.take").await;
+    let hit = f["hits"].as_array().unwrap().iter().find(|h| h["name"] == "std.List.take").expect("std.List.take");
+    assert!(hit["summary"].as_str().is_some_and(|s| s.starts_with("The first n items")), "{hit}");
+
     let l = ok(&w, &t, "/v1/code/lib?alias=std").await;
+    assert!(l["documented"].as_u64().unwrap() > 200, "{}", l["documented"]);
     assert_eq!(l["alias"], "std");
     assert_eq!(l["name"], shadow_libs::STD_NAME);
     assert_eq!(l["version"], shadow_libs::STD_VERSION);
