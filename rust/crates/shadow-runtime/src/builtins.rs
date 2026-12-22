@@ -421,7 +421,10 @@ fn higher(rt: &Runtime, name: &str, a: &[Value]) -> Option<R<Value>> {
                         &[("effect", "Declassify"), ("op", "Secret.map")],
                     )))
                 }
-                Value::Secret(v) => Ok(Value::Secret(std::sync::Arc::new(rt.apply(&f, vec![(**v).clone()])?))),
+                Value::Secret(v) => {
+                    rt.record(name, vec![Value::text("<secret>")], Value::text("<secret>"));
+                    Ok(Value::Secret(std::sync::Arc::new(rt.apply(&f, vec![(**v).clone()])?)))
+                }
                 _ => fail("runtime", "Secret.map takes a Secret"),
             },
             "List.map" => {
