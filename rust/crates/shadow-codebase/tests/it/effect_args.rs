@@ -288,6 +288,12 @@ async fn a_value_fits_where_it_may_perform_more() {
     for t in ["Takes", "Hidden", "Both"] {
         refused(&[(&widen(t), &["S0403", "Net<api>"])]).await;
     }
+    // Nor where a route or a field path is for a value that performs no more than it says.
+    let kept = "type Ctx<e> = { act: fn() -> Unit / {e} }\ntype Routes<e> = { r: Router<Ctx<{e}>> }\ntype One<e> = { r: Option<Route<Ctx<{e}>>> }\ntype Lens<e> = { f: Field<Ctx<{e}>, fn() -> Unit / {}> }\ntype Shows<e> = { h: Html<Runs<{e}>> }\n";
+    for t in ["Routes", "One", "Lens"] {
+        refused(&[(&format!("{kept}{}", widen(t)), &["S0403", "Net<api>"])]).await;
+    }
+    fine(&[&format!("{kept}{}", widen("Shows"))]).await;
     // And never the other way.
     for t in ["Runs", "Nested", "Loop", "Takes", "Hidden", "Both"] {
         let narrow = format!("{HOLDERS}\nfn n(x: {t}<{{Db<links>, Net<api>}}>): {t}<{{Db<links>}}> {{ x }}");

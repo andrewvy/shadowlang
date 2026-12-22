@@ -583,6 +583,11 @@ pub fn only_performs(h: &str, i: usize, type_def: &dyn Fn(&str) -> Option<TypeDe
             return true;
         }
         let Some(td) = builtin_typedef(h).cloned().or_else(|| type_def(h)) else { return false };
+        // A built-in type without fields says nothing of its parameter: a route takes what its guard
+        // gives and a field path reads from its record. Out of these it only ever comes.
+        if td.record.is_none() && td.variants.is_none() {
+            return ["Html", "Attribute", "Sub", "Derived"].contains(&h);
+        }
         let types = td.record.iter().flatten().map(|(_, t)| t).chain(td.variants.iter().flatten().flat_map(|(_, ts)| ts));
         types.into_iter().all(|t| within(t, i, h, type_def, seen))
     }
