@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+pub mod pages;
+
 const GUIDE: &str = include_str!("../../../../docs/getting-started.md");
 
 /// What an answer stops at once it has a topic, in bytes.

@@ -3,7 +3,9 @@
 //!
 //! `builtins` and `builtin?name=` describe what the runtime itself provides (effects such as `Db`,
 //! functions such as `List.map`, types such as `Result`): the same for every project and
-//! branch, so they read no namespace.
+//! branch, so they read no namespace. So are `guide`, the language's guide as pages (its contents,
+//! `page=` for one of them, `q=` to search it), and `explain`, the error codes and lints that
+//! `shadow explain` knows (`id=` for what one means). Those two are in codeview/guide.rs.
 //!
 //! With `marked=1` a definition comes as `code`, its lines in pieces that say what is a keyword, a
 //! text or a name with a page, for a page to colour and link, and as `about` what to say of each of
@@ -49,6 +51,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod guide;
 mod tree;
 
 type Fail = Box<ShadowError>;
@@ -93,12 +96,34 @@ pub(crate) async fn handle(svc: &ProjectService, tok: &TokenRecord, p: &str, que
     let what = p.strip_prefix("/v1/code/").unwrap_or_default().to_string();
     if !matches!(
         what.as_str(),
-        "refs" | "names" | "tree" | "def" | "doc" | "md" | "llms" | "app" | "openapi" | "history" | "lib" | "release" | "find" | "builtins" | "builtin"
+        "refs"
+            | "names"
+            | "tree"
+            | "def"
+            | "doc"
+            | "md"
+            | "llms"
+            | "app"
+            | "openapi"
+            | "history"
+            | "lib"
+            | "release"
+            | "find"
+            | "builtins"
+            | "builtin"
+            | "guide"
+            | "explain"
     ) {
         return Ok(json_res(404, &json!({ "error": { "code": "missing", "message": format!("no such endpoint {p}") } })));
     }
     if let Some((k, _)) = query.iter().find(|(k, v)| k.len() > 40 || v.len() > MAX_PARAM) {
         return Err(err("usage", format!("query parameter {} is too long", k.chars().take(40).collect::<String>())));
+    }
+    // Read from this program alone, so they need no reader.
+    match what.as_str() {
+        "guide" => return Ok(body_res(&guide::guide(query).await?.to_string())),
+        "explain" => return Ok(body_res(&guide::explain(query)?.to_string())),
+        _ => {}
     }
     let keep = Keep::of(&what, query);
     let key = answer_key(&what, query);

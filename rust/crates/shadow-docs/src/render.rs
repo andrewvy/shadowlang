@@ -701,13 +701,26 @@ fn flat_into(blocks: &[Block], depth: usize, quote: Option<&str>, r: Resolve, ou
 
 /// The doc as a flat list of blocks, each with flat spans of styled text, for a page that
 /// decodes JSON into plain records: `{k: "p"|"h"|"li"|"code"|"table"|"rule", spans,
-/// level, n, depth, quote, code, lang, result, head, rows}` and spans `{t, code, em,
+/// level, id, n, depth, quote, code, lang, result, head, rows}` and spans `{t, code, em,
 /// strong, strike, url, to, toKind}`. Nesting becomes `depth`; quotes become `quote`; a line
 /// broken on purpose is a span of its own, `"\n"`.
 pub fn flat(blocks: &[Block], r: Resolve) -> Value {
     let mut out = vec![];
     flat_into(blocks, 0, None, r, &mut out);
+    let mut seen = std::collections::HashMap::new();
+    for b in out.iter_mut().filter(|b| b["k"] == "h") {
+        let text: String = b["spans"].as_array().into_iter().flatten().filter_map(|s| s["t"].as_str()).collect();
+        let id = heading_id(&text);
+        let n = seen.entry(id.clone()).and_modify(|n| *n += 1).or_insert(0);
+        b["id"] = Value::String(if *n == 0 { id } else { format!("{id}-{n}") });
+    }
     Value::Array(out)
+}
+
+/// What a link to a heading calls it, as GitHub makes it of the heading's text: `#hello-web`.
+pub fn heading_id(text: &str) -> String {
+    let kept = text.trim().chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'));
+    kept.collect::<String>().to_lowercase().replace(' ', "-")
 }
 
 /// What someone wrote about code (a merge request's description, a comment), as `flat` gives a

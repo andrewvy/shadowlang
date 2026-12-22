@@ -2767,6 +2767,7 @@ dependencies = [
  "shadow-codebase",
  "shadow-core",
  "shadow-deploy",
+ "shadow-docs",
  "shadow-lang",
  "shadow-libs",
  "shadow-runtime",

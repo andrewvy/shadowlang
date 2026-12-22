@@ -636,3 +636,33 @@ async fn names_a_part_at_a_time() {
     assert_eq!(v["lib"], "std");
     assert_eq!(get(&w, &t, "/v1/code/tree?near=gone").await.0, 404);
 }
+
+#[tokio::test]
+async fn the_guide_and_the_error_codes_are_pages() {
+    let w = world().await;
+    let t = w.writer.clone();
+    let contents = ok(&w, &t, "/v1/code/guide").await;
+    let first = &contents["chapters"][0]["pages"][0];
+    assert_eq!(first["id"], "set-up", "{contents}");
+
+    let page = ok(&w, &t, "/v1/code/guide?page=using-the-standard-library").await;
+    let blocks = page["blocks"].as_array().unwrap();
+    // Names in its code lead to the standard library's pages and to those of what is built in.
+    let pieces: Vec<&Value> = blocks.iter().filter_map(|b| b["marked"].as_array()).flatten().filter_map(Value::as_array).flatten().collect();
+    assert!(pieces.iter().any(|p| p["c"] == "n" && p["t"].as_str().is_some_and(|n| n.starts_with("std."))), "{pieces:?}");
+    assert!(pieces.iter().all(|p| p["c"] != "n" || p["t"].as_str().is_some_and(|n| n.starts_with("std."))), "{pieces:?}");
+    assert!(page["on"]["id"].is_string() && page["chapters"] == contents["chapters"], "{page}");
+    assert_eq!(ok(&w, &t, "/v1/code/guide?page=hello-web").await["section"], "hello-web");
+    assert_eq!(get(&w, &t, "/v1/code/guide?page=nope").await.0, 404);
+    let hits = ok(&w, &t, &format!("/v1/code/guide?q={}", enc("roll back"))).await;
+    assert!(hits["hits"][0]["page"].is_string(), "{hits}");
+
+    let all = ok(&w, &t, "/v1/code/explain").await;
+    assert!(all["errors"].as_array().unwrap().iter().any(|e| e["id"] == "S0201" && e["title"] == "unknown name"), "{all}");
+    assert!(all["lints"].as_array().unwrap().iter().any(|l| l["id"] == "eq_op" && l["level"] == "deny"), "{all}");
+    let e = ok(&w, &t, "/v1/code/explain?id=s0203").await;
+    assert_eq!((&e["id"], &e["title"]), (&"S0203".into(), &"unknown constructor".into()));
+    assert!(e["blocks"].as_array().unwrap().iter().any(|b| b["marked"][0][0]["t"] == "type"), "{e}");
+    assert_eq!(ok(&w, &t, "/v1/code/explain?id=eq-op").await["id"], "eq_op");
+    assert_eq!(get(&w, &t, "/v1/code/explain?id=S9999").await.0, 404);
+}
