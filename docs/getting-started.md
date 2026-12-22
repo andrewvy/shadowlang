@@ -1259,7 +1259,7 @@ curl -X POST localhost:8080/todos/1 -d "again"          # todo 1 already exists 
 curl localhost:8080/todos                               # [{"done":false,"title":"water plants"}]
 ```
 
-**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Any other change needs one. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
+**Changing the row type.** Rows written today will still be there after the next deploy. A new field that may be missing needs no plan for them: had `Todo` got a `due: Option<Text>`, `promote` would give every row `None`, and a rollback would take the field away again. Other labels on the fields (section 12) leave the rows as they are, too. Any other change needs a plan. Give todos a due date by editing the type in place, along with the functions that build a `Todo`:
 
 ```shadow
 type Todo = { title: Text, done: Bool, due: Text }
@@ -1270,7 +1270,7 @@ The edit goes through, but `promote` stops it:
 ```
   table todos: rows an earlier Todo (#b7faa7078c) -> Todo (#626d2df8a2)  (one-way: the version served now cannot read new rows)
   BLOCKED (1):
-    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (a new field that is an `Option` needs no migration)
+    - table todos: dev holds rows written as an earlier Todo (#b7faa7078c), and no migration leads from them to Todo (#626d2df8a2); name the old shape (`shadow rename #b7faa7078c TodoV1`), write `up` and `down` functions between TodoV1 and Todo, and declare them in the table: `from TodoV1 up todoFromV1 down todoToV1` (new fields that are an `Option` and other labels need no migration)
 ```
 
 The old `Todo` still exists under its hash. Give it a name, then write the two conversions and list them in the table:
@@ -2490,6 +2490,7 @@ The checker follows labelled data and enforces a few rules:
   ```
 
   The same goes for a streamed answer, a socket, a live view and a guard's refusal. Promote checks it again, for a handler that only the environment names (`--route`) and for an impl that has changed since. A key that another server asks for is best kept as an environment secret: `Request.withAuth` sends it without your code reading it.
+- **What is stored keeps its label** (`S0347`). A row that is read back has the labels of its type's fields, and no others. So labelled data goes into a table only in a field with that label. `Table.put(notes, id, Note { by: m.email })` is an error until `Note` says `by: Text @Personal`. The same goes for what a table's migrations give back and for what `Workflows.signal` sends. A key, a text in `Db.put`, an object and a file have no place for a label: they may hold personal data, but no secrets. `Seal.seal` makes a text of a secret that may go anywhere.
 - **Results say what they carry** (`S0341`). A function may pass on what its parameters carry, but if it reads a labelled field and returns it, the result's label must say so, as `contact` does. The error's help shows you the label to add.
 - **A labelled parameter limits what it accepts** (`S0342`). `fn mail(to: Text @Personal)` refuses `@Secret` data.
 - **A function that comes as a value says what it takes** (`S0345`). Of a parameter such as `send`, the checker knows only the type, and it may log what it is given. So it takes labelled data only if its type has the label, and then nobody can pass a function there that logs it. The same goes for the operations of your own effects, which any handler may answer. A function type that performs nothing, such as `fn(Text) -> Int`, needs no label: all it can do is give the data back.
@@ -2742,7 +2743,7 @@ fn visitorToV1(v: Visitor): VisitorV1 { VisitorV1 { name: v.name } }
 pub table visitors: Table<Text, Visitor> { from VisitorV1 up visitorFromV1 down visitorToV1 }
 ```
 
-An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. A new `Option` field needs no migration, as in an app. A release that would leave rows behind can't be published (S0918).
+An app that upgrades gets new tables and migrations with the release, and its rows move at the next `promote`, like those of its own tables. New `Option` fields and other labels need no migration, as in an app. A release that would leave rows behind can't be published (S0918).
 
 ### Upgrading
 

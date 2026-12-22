@@ -8,7 +8,7 @@ use crate::{BranchPtr, CbResult, Codebase, Kind, NsMap, Opaque, Written, err, er
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use shadow_core::ast::{Def, Expr, ExprKind, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
+use shadow_core::ast::{Def, Expr, ExprKind, Label, Migration, StoredDef, TableDef, TermDef, Type, TypeDef};
 use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
@@ -1833,6 +1833,19 @@ impl Codebase {
             }
             Ok((params.clone(), (**ret).clone(), f.sig.clone()))
         }
+        // What a migration gives back becomes a row, which has the labels of its fields.
+        let unlabelled = |cb: &Codebase, h: &str, role: &str, row: &Type, pos| -> CbResult<()> {
+            let d = cb.def(h);
+            let Def::Fn(f) = &*d else { return Ok(()) };
+            let Some(l) = f.labels.as_ref().and_then(|l| l.ret).filter(|l| *l > Label::Public) else { return Ok(()) };
+            let (l, row) = (format!("{l:?}").to_lowercase(), show(cb, row));
+            let mut e = check_err(&t.name, format!("the {role} migration gives back {l} data without its label"), Some(pos));
+            e.id = Some("S0347".into());
+            e.notes.push("what is read back from a table has the labels of its row's fields, and no others".into());
+            e.help.push(Help::msg(format!("label the field that it is in, in `{row}`")));
+            e.help.push(Help::msg("to take a label off, promote that on its own first: rows need no migration for that, and its review says it"));
+            Err(e)
+        };
         let key = |x: &Type| canonical(&serde_json::to_value(x).unwrap());
         let mut from: Vec<Migration> = vec![];
         for mg in &t.from {
@@ -1843,6 +1856,7 @@ impl Codebase {
             if key(&ups[0]) != key(&mg.from) {
                 return Err(fail(format!("the up migration takes {}, but the old shape is {}", show(self, &ups[0]), show(self, &mg.from))));
             }
+            unlabelled(self, &up, "up", &upr, mg.pos)?;
             let mut step = Migration { from: mg.from.clone(), to: upr.clone(), up, down: None };
             if let Some(dn) = &mg.down {
                 let down = fn_hash(dn, mg.pos)?;
@@ -1856,6 +1870,7 @@ impl Codebase {
                         show(self, &dsig)
                     )));
                 }
+                unlabelled(self, &down, "down", &dpr, mg.pos)?;
                 step.down = Some(down);
             }
             from.push(step);

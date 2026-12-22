@@ -193,7 +193,7 @@ fn booking.write(id: Text, state: booking.State, kind: Text, subject: Text, line
 // ---------- mail ----------
 
 /// Mail that was written on your own machine, where no provider is set.
-type booking.Kept = { to: Text @Personal, subject: Text, text: Text @Personal, at: std.Instant }
+type booking.Kept = { to: Text @Personal, subject: Text @Personal, text: Text @Personal, at: std.Instant }
 table booking.mailbox: Table<Text, booking.Kept>
 
 fn booking.onThisMachine(shop: booking.Shop): Bool { Text.startsWith(shop.origin, "http://localhost") }

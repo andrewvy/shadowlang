@@ -531,3 +531,60 @@ async fn a_new_optional_field_needs_no_migration() {
         assert_eq!(show_text(&e.call(3, "title", &["a"])), "Title a");
     }
 }
+
+/// [`V1`] with a label, which needs no migration either: the rows are the same.
+const LABELLED: &str = r#"
+type Link = { url: Text @Personal, hits: Int }
+table links: Table<Text, Link>
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0 }) }
+"#;
+
+/// The version after [`LABELLED`], with other labels and a new optional field at once.
+const LABELLED_NOTED: &str = r#"
+type Link = { url: Text, hits: Int @Personal, title: Option<Text> @Secret }
+table links: Table<Text, Link>
+fn add(code: Text): Bool / {Db} { Table.insert(links, code, Link { url: "https://" ++ code, hits: 0, title: None }) }
+fn name(code: Text, title: Text): Option<Link> / {Db} {
+  Table.update(links, code, fn(l: Option<Link>) => Option.map(l, fn(x: Link) => Link { ..x, title: Some(title) }))
+}
+fn title(code: Text): Text @Secret / {Db} { Option.withDefault(Option.andThen(Table.get(links, code), fn(l: Link) => l.title), "none") }
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn other_labels_need_no_migration_and_move_no_row() {
+    for db in databases() {
+        // Which table it is, to the database: another one after the rows were copied.
+        let which = match db.1 {
+            Some(_) => "SELECT CAST(rootpage AS TEXT) AS n FROM sqlite_master WHERE name = 'links'",
+            None => "SELECT CAST(CAST('links' AS regclass) AS oid) || '' AS n",
+        };
+        let mut e = Env::new(db, &format!("{V1}{SAME}"));
+        for src in [LABELLED, LABELLED_NOTED] {
+            edit(&e.fx.defs, &format!("{src}{SAME}"), vec![]);
+            e.versions.push(ns(&e.fx.defs));
+        }
+        e.serve(1);
+        e.call(1, "add", &["a"]);
+        e.call(1, "add", &["b"]);
+        let at_first = rows(&mut e.fx.peek(), which);
+        for v in [2, 1, 2] {
+            assert_eq!(counts(&e.serve(v)), [(2, 0, 0)]);
+            assert_eq!(rows(&mut e.fx.peek(), which), at_first);
+            // Code on either version reads and writes them.
+            e.call(1, "hit", &["a"]);
+            e.call(2, "hit", &["a"]);
+        }
+        assert_eq!(e.get(2, "a"), r#"hits 6, url "https://a""#);
+
+        // From the last version the way back to the first passes the second, and what the
+        // new field holds comes back.
+        assert_eq!(counts(&e.serve(3)), [(2, 0, 0)]);
+        assert_ne!(rows(&mut e.fx.peek(), which), at_first);
+        e.call(3, "name", &["a", "Title a"]);
+        assert_eq!(e.serve(1).iter().map(|s| s.kept).sum::<usize>(), 1);
+        assert_eq!(e.get(1, "a"), r#"hits 6, url "https://a""#);
+        assert_eq!(e.serve(2).len(), 1);
+        assert_eq!(e.serve(3).iter().map(|s| s.restored).sum::<usize>(), 1);
+        assert_eq!(show_text(&e.call(3, "title", &["a"])), "Title a");
+    }
+}
