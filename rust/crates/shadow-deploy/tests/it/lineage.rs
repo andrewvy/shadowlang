@@ -2,7 +2,7 @@
 //! what of their own.
 
 use shadow_codebase::{Codebase, EditRequest};
-use shadow_deploy::compare::History;
+use shadow_deploy::compare::{History, between};
 use shadow_deploy::lineage::{Line, Stand, branches, branches_stand, stands};
 use shadow_deploy::requests::{self, Opening};
 use shadow_store::MemoryStore;
@@ -84,4 +84,40 @@ async fn versions_stand_on_main_or_on_the_branch_that_has_them() {
     let now: Vec<(String, usize, usize)> = all.iter().zip(&got).map(|((b, _), s)| (b.clone(), s.ahead.as_ref().unwrap().len(), s.behind.unwrap())).collect();
     let want = [("a-later-one", 1, 3), ("agent/next", 0, 3), ("main", 0, 0), ("side", 1, 1)];
     assert_eq!(now, want.map(|(b, ahead, behind)| (b.to_string(), ahead, behind)));
+}
+
+/// Which change made a version: the newest one, on `main` before any other branch.
+#[tokio::test]
+async fn versions_are_known_by_the_change_that_made_them() {
+    let mut cb = Codebase::new(Arc::new(MemoryStore::new()));
+    cb.init().await.unwrap();
+    let start = cb.ns_hash_of("main").await.unwrap();
+    let one = edit(&mut cb, "main", "fn one(): Int { 1 }", "One").await;
+    // Every branch goes on through what main did before it left.
+    for i in 0..4 {
+        cb.fork("main", &format!("a{i}")).await.unwrap();
+        edit(&mut cb, &format!("a{i}"), &format!("fn a{i}(): Int {{ {i} }}"), "Something else").await;
+    }
+    cb.fork("main", "b").await.unwrap();
+    let two = edit(&mut cb, "b", "fn two(): Int { 2 }", "Two").await;
+    // Main has more changes since than anyone looks through.
+    for i in 0..310 {
+        edit(&mut cb, "main", &format!("fn main{}(): Int {{ {i} }}", i % 7), "More").await;
+    }
+    let three = edit(&mut cb, "main", "fn main0(): Int { 3 }", "Three").await;
+    edit(&mut cb, "main", "fn main0(): Int { 4 }", "Four").await;
+    assert_eq!(edit(&mut cb, "main", "fn main0(): Int { 3 }", "Three again").await, three);
+
+    let nobody = format!("sh2_{}", "0".repeat(64));
+    let asked = [&start, &one, &two, &three, &nobody].map(String::clone);
+    let made = History::default().made(&cb, asked.clone()).await;
+    let said: Vec<Option<&str>> = asked.iter().map(|v| made.get(v).map(|(_, p)| p.intent.as_str())).collect();
+    assert_eq!(said, [None, Some("One"), Some("Two"), Some("Three again"), None]);
+    let brought = async |from: &str, to: &str| {
+        let steps = between(&cb, Some(from), to).await?;
+        Some(steps.iter().map(|(_, p)| p.intent.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(brought(&one, &two).await, Some(vec!["Two".to_string()]));
+    assert_eq!(brought(&start, &two).await, Some(vec!["One".to_string(), "Two".to_string()]));
+    assert_eq!(brought(&two, &three).await, None);
 }

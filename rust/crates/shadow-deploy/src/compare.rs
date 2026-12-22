@@ -7,13 +7,17 @@
 //! written name with what to know about it, and carries the code of the first ones only, so a
 //! review of hundreds of names opens at once and shows the rest a few at a time (`entries`).
 
+use crate::Result;
 use crate::data::{self, Compared, News};
 use crate::diff::{Line, line_diff};
+use crate::lineage::{self, Branch, Step};
 use crate::records::DataUse;
+use futures::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
 use shadow_codebase::{Change, Codebase, Kind, Move, Naming, NsMap, PatchObj, PatchOp};
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
+use shadow_store::PARALLEL_READS;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -29,7 +33,7 @@ const MAX_SHOWN: usize = 1_500;
 const MAX_TESTS: usize = 50;
 /// Names that share an edit are said to when there are at least this many.
 const ALIKE: usize = 3;
-/// Patches read at most to find what lies between two versions.
+/// Patches of `main` looked at most to find a version's, and as many of all other branches.
 const MAX_PATCHES: usize = 300;
 
 /// One name that differs between the two versions, with its whole source.
@@ -130,29 +134,38 @@ impl Wrote {
 /// The patches that lead from one version to a later one, oldest first, each with its hash:
 /// found on the first branch that holds both (`main` before the others). None when no branch
 /// within reach does. From nothing, they are every patch before it that is within reach.
-pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, Arc<PatchObj>)>> {
+pub async fn between(cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<Step>> {
     History::default().between(cb, from, to).await
 }
 
-/// The branches' patches, each read once however many versions are asked about.
+/// The branches and their patches, each read once however many versions are asked about.
 #[derive(Default)]
 pub struct History {
-    heads: Option<Vec<String>>,
+    main: Option<Vec<String>>,
+    branches: Option<Arc<Vec<Branch>>>,
     read: HashMap<String, Arc<PatchObj>>,
 }
 
 impl History {
-    async fn heads(&mut self, cb: &Codebase) -> Vec<String> {
-        if self.heads.is_none() {
-            let mut branches = cb.branches().await.unwrap_or_default();
-            branches.sort_by_key(|b| b != "main");
-            let mut heads = vec![];
-            for b in branches {
-                heads.extend(cb.get_branch(&b).await.ok().flatten().and_then(|(ptr, _)| ptr.head));
-            }
-            self.heads = Some(heads);
+    /// Every branch, by name.
+    pub async fn branches(&mut self, cb: &Codebase) -> Result<Arc<Vec<Branch>>> {
+        if self.branches.is_none() {
+            self.branches = Some(Arc::new(lineage::branches(cb).await?));
         }
-        self.heads.clone().unwrap_or_default()
+        Ok(self.branches.clone().unwrap_or_default())
+    }
+
+    /// The newest patch of `main`, or of each of the others.
+    async fn heads(&mut self, cb: &Codebase, others: bool) -> Vec<String> {
+        if others {
+            let all = self.branches(cb).await.unwrap_or_default();
+            return all.iter().filter(|(b, _)| b != "main").filter_map(|(_, ptr)| ptr.head.clone()).collect();
+        }
+        if self.main.is_none() {
+            let main = cb.get_branch("main").await.ok().flatten();
+            self.main = Some(main.and_then(|(ptr, _)| ptr.head).into_iter().collect());
+        }
+        self.main.clone().unwrap_or_default()
     }
 
     pub async fn patch(&mut self, cb: &Codebase, h: &str) -> Option<Arc<PatchObj>> {
@@ -164,33 +177,79 @@ impl History {
         Some(p)
     }
 
+    /// Read these patches, several at a time, for `patch` to have them.
+    pub async fn read(&mut self, cb: &Codebase, some: &[String]) {
+        let new: Vec<&String> = some.iter().filter(|h| !self.read.contains_key(*h)).collect();
+        for some in new.chunks(PARALLEL_READS) {
+            for (h, p) in some.iter().zip(join_all(some.iter().map(|h| cb.get_patch(h))).await) {
+                self.read.extend(p.ok().map(|p| (h.to_string(), Arc::new(p))));
+            }
+        }
+    }
+
+    /// The newest patch that made each of these versions, on `main` before the other branches, and
+    /// how many were looked at up to it. One that no patch within reach made is left out.
+    pub async fn made(&mut self, cb: &Codebase, versions: impl IntoIterator<Item = String>) -> HashMap<String, (usize, Arc<PatchObj>)> {
+        let mut wanted: HashSet<String> = versions.into_iter().collect();
+        let mut made = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for others in [false, true] {
+            if wanted.is_empty() {
+                break;
+            }
+            let mut left = MAX_PATCHES;
+            for head in self.heads(cb, others).await {
+                let mut at = Some(head);
+                while let Some(h) = at.take_if(|_| left > 0 && !wanted.is_empty()) {
+                    // What comes before a patch that another branch has too was looked at there.
+                    if !seen.insert(h.clone()) {
+                        break;
+                    }
+                    left -= 1;
+                    let Some(p) = self.patch(cb, &h).await else { break };
+                    at = p.parent.clone();
+                    if let Some(ns) = wanted.take(&p.result) {
+                        made.insert(ns, (seen.len(), p));
+                    }
+                }
+            }
+        }
+        made
+    }
+
     /// See [`between`].
-    pub async fn between(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<(String, Arc<PatchObj>)>> {
+    pub async fn between(&mut self, cb: &Codebase, from: Option<&str>, to: &str) -> Option<Vec<Step>> {
         if from == Some(to) {
             return Some(vec![]);
         }
-        let mut left = MAX_PATCHES;
-        for head in self.heads(cb).await {
-            let mut at = Some(head);
-            let mut found: Vec<(String, Arc<PatchObj>)> = vec![];
-            while left > 0 {
-                left -= 1;
-                let Some(h) = at else { break };
-                let Some(p) = self.patch(cb, &h).await else { break };
-                at = p.parent.clone();
-                if found.is_empty() && p.result != to {
-                    continue;
+        let mut seen: HashSet<String> = HashSet::new();
+        for others in [false, true] {
+            let mut left = MAX_PATCHES;
+            for head in self.heads(cb, others).await {
+                let mut at = Some(head);
+                let mut found: Vec<Step> = vec![];
+                while let Some(h) = at.take_if(|_| left > 0) {
+                    // As in `made`: this was looked through for another branch.
+                    if !seen.insert(h.clone()) && found.is_empty() {
+                        break;
+                    }
+                    left -= 1;
+                    let Some(p) = self.patch(cb, &h).await else { break };
+                    at = p.parent.clone();
+                    if found.is_empty() && p.result != to {
+                        continue;
+                    }
+                    let reached = from == Some(p.base.as_str());
+                    found.push((h, p));
+                    if reached {
+                        found.reverse();
+                        return Some(found);
+                    }
                 }
-                let reached = from == Some(p.base.as_str());
-                found.push((h, p));
-                if reached {
+                if from.is_none() && !found.is_empty() {
                     found.reverse();
                     return Some(found);
                 }
-            }
-            if from.is_none() && !found.is_empty() {
-                found.reverse();
-                return Some(found);
             }
         }
         None

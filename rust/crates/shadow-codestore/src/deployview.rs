@@ -22,10 +22,11 @@
 use crate::guard::GuardedStore;
 use crate::requestview::{may_write, names_of, read_json, said};
 use crate::service::{Body, TokenRecord, json_res};
+use futures::future::try_join_all;
 use hyper::Response;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use shadow_codebase::{Codebase, NsMap};
+use shadow_codebase::{Codebase, NsMap, PatchObj};
 use shadow_core::ast::{Def, Type};
 use shadow_core::error::ShadowError;
 use shadow_core::nested;
@@ -38,7 +39,7 @@ use shadow_deploy::records::{Approval, EnvRecord, Evidence, PendingRequest, evid
 use shadow_deploy::requests::{Merged, Request};
 use shadow_deploy::util::iso;
 use shadow_runtime::schedule;
-use shadow_store::ObjectStore;
+use shadow_store::{ObjectStore, PARALLEL_READS};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -54,8 +55,6 @@ const MAX_ROUTES: usize = 500;
 const MAX_LOG: usize = 200;
 /// Planned runs shown for each schedule.
 const NEXT_RUNS: usize = 3;
-/// How many patches, over all branches, are read to order the versions environments served.
-const MAX_ORDER_PATCHES: usize = 300;
 /// Changes of a branch sent at once: when nobody says how many, and at most.
 const LINE_ROOM: usize = 50;
 const MAX_LINE_ROOM: usize = 200;
@@ -197,6 +196,12 @@ async fn get_json<T: DeserializeOwned>(store: &GuardedStore, key: &str) -> R<Opt
     }
 }
 
+/// What is under each of these keys, read several at a time.
+async fn get_all<T: DeserializeOwned>(store: &GuardedStore, keys: &[String]) -> R<Vec<Option<T>>> {
+    let read = store.get_bodies(keys).await.into_iter();
+    read.map(|b| Ok(b.map_err(store_fail)?.and_then(|b| nested::from_str(&b).ok()))).collect()
+}
+
 /// An entry key that is a route people call (not ROUTER, SCHEDULE .. or other bookkeeping).
 fn is_route(k: &str) -> bool {
     k == "FALLBACK" || ["GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "ANY ", "HEAD ", "OPTIONS "].iter().any(|m| k.starts_with(m))
@@ -242,14 +247,12 @@ fn approvers(a: Option<&Vec<Approval>>) -> Vec<String> {
 
 /// The environments a token sees, with their records.
 async fn env_records(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Vec<(String, EnvRecord)>> {
-    let mut recs = vec![];
-    let names = store.list("refs/env/").await.map_err(store_fail)?.into_iter().map(|k| k["refs/env/".len()..].to_string());
-    for env in names.filter(|e| sees(tok, e) && only.is_none_or(|o| o == e)).take(MAX_ENVS) {
-        if let Some(rec) = get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await? {
-            recs.push((env, rec));
-        }
-    }
-    Ok(recs)
+    let mut keys = store.list("refs/env/").await.map_err(store_fail)?;
+    let name = |k: &str| k["refs/env/".len()..].to_string();
+    keys.retain(|k| sees(tok, &name(k)) && only.is_none_or(|o| o == name(k)));
+    keys.truncate(MAX_ENVS);
+    let recs = get_all(store, &keys).await?;
+    Ok(keys.iter().zip(recs).filter_map(|(k, rec)| Some((name(k), rec?))).collect())
 }
 
 async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&str>) -> R<Value> {
@@ -257,7 +260,7 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
     let trust = Trust::load(&**store, store.pinned_root().as_deref()).await.ok().flatten();
     let mut cb = codebase(store);
     let mut out = vec![];
-    let made = made_by(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned().collect()).await;
+    let made = History::default().made(&cb, recs.iter().flat_map(|(_, r)| versions(r)).cloned()).await;
     for (env, rec) in recs {
         // Handler names: a --route table names them; a router's come from the evidence.
         let mut handlers: HashMap<String, String> = rec.config.routes.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
@@ -304,6 +307,11 @@ async fn env_views(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&s
 
 fn change_view((id, p): &Step) -> Value {
     json!({ "id": id, "base": p.base, "ns": p.result, "author": p.author, "intent": p.intent, "time": p.time })
+}
+
+/// A change where only what it says matters.
+fn said_by(p: &PatchObj) -> Value {
+    json!({ "author": p.author, "intent": p.intent, "time": p.time })
 }
 
 /// Where something stands beside a branch's changes: on which branch, up to which change it has
@@ -371,7 +379,7 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
     let more = line.more() || shown.last().is_some_and(|l| l + 1 < line.steps.len());
     let mut out = json!({ "branch": name, "changes": changes, "more": more, "envs": on });
     if let Some(rec) = one {
-        let made = made_by(&cb, versions(rec).cloned().collect()).await;
+        let made = past.made(&cb, versions(rec).cloned()).await;
         out["versions"] = in_order(rec, &made).iter().map(|v| Value::Object(stand(&v["ns"]))).collect();
     }
     if asked("branches").is_some() {
@@ -382,8 +390,11 @@ async fn line_view(store: &Arc<GuardedStore>, tok: &TokenRecord, query: &HashMap
 
 /// The branches besides the one shown, the one that changed last first, with where each stands.
 async fn other_branches(cb: &Codebase, past: &mut History, line: &mut Line) -> R<Value> {
+    let mut others = past.branches(cb).await?.to_vec();
+    others.retain(|(b, _)| *b != line.branch);
+    past.read(cb, &others.iter().filter_map(|(_, ptr)| ptr.head.clone()).collect::<Vec<_>>()).await;
     let mut heads = vec![];
-    for b in lineage::branches(cb).await?.into_iter().filter(|(b, _)| *b != line.branch) {
+    for b in others {
         let made = match &b.1.head {
             Some(h) => past.patch(cb, h).await,
             None => None,
@@ -398,7 +409,7 @@ async fn other_branches(cb: &Codebase, past: &mut History, line: &mut Line) -> R
         let mut v = stand_view(line, s);
         v.insert("name".into(), json!(b));
         v.insert("ns".into(), json!(ptr.ns));
-        v.insert("change".into(), json!(made.as_ref().map(|p| json!({ "author": p.author, "intent": p.intent, "time": p.time }))));
+        v.insert("change".into(), json!(made.as_deref().map(said_by)));
         Value::Object(v)
     });
     Ok(rows.collect())
@@ -442,49 +453,21 @@ pub(crate) async fn served_in(cb: &mut Codebase, tok: &TokenRecord, r: &Request,
 
 /// Every version a record names: what it serves, its rollback window and what rollbacks left.
 fn versions(rec: &EnvRecord) -> impl Iterator<Item = &String> {
-    rec.ns.iter().chain(&rec.history).chain(&rec.rolled_back)
+    rec.ns.iter().chain(&rec.history).chain(&rec.rolled_back).filter(|ns| !ns.is_empty())
 }
 
-/// The change that made a version's code: its newest patch.
-struct Made {
-    time: String,
-    /// How many patches were read before it: of two made at the same time, the one read first is newer.
-    read: usize,
-    author: String,
-    intent: String,
-}
-
-/// The change that made each version in `wanted`. One no patch within reach made is left out.
-async fn made_by(cb: &Codebase, mut wanted: HashSet<String>) -> HashMap<String, Made> {
-    let mut made = HashMap::new();
-    let mut read = 0;
-    let mut branches = cb.branches().await.unwrap_or_default();
-    branches.sort_by_key(|b| b != "main");
-    for b in branches {
-        let mut at = cb.get_branch(&b).await.ok().flatten().and_then(|(ptr, _)| ptr.head);
-        while let Some(h) = at
-            && !wanted.is_empty()
-            && read < MAX_ORDER_PATCHES
-        {
-            let Ok(p) = cb.get_patch(&h).await else { break };
-            if wanted.remove(&p.result) {
-                made.insert(p.result, Made { time: p.time, read, author: p.author, intent: p.intent });
-            }
-            read += 1;
-            at = p.parent;
-        }
-    }
-    made
-}
+/// The newest change that made each version's code (`History::made`).
+type Made = HashMap<String, (usize, Arc<PatchObj>)>;
 
 /// A record's versions, newest code first. The record's own lists follow the order versions were
 /// left in, which changes with every rollback; this doesn't. Versions with no known change come last.
-fn in_order(rec: &EnvRecord, made: &HashMap<String, Made>) -> Vec<Value> {
-    let at = |h: &str| made.get(h).map(|m| (&m.time, Reverse(m.read)));
-    let mut all: Vec<&String> = versions(rec).filter(|h| !h.is_empty()).collect();
+fn in_order(rec: &EnvRecord, made: &Made) -> Vec<Value> {
+    // Of two made at the same time, the one that was looked at first is newer.
+    let at = |h: &str| made.get(h).map(|(i, p)| (&p.time, Reverse(*i)));
+    let mut all: Vec<&String> = versions(rec).collect();
     all.sort_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.cmp(b)));
     all.dedup();
-    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|m| json!({ "author": m.author, "intent": m.intent, "time": m.time })) })).collect()
+    all.into_iter().map(|h| json!({ "ns": h, "change": made.get(h).map(|(_, p)| said_by(p)) })).collect()
 }
 
 fn now_ms() -> i64 {
@@ -679,44 +662,46 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
     let mut cb = codebase(store);
     let said = comments::overview(store.as_ref(), true).await?;
     let on = |r: &PendingRequest| said.get(&format!("{}/{}", r.env, r.id)).cloned().unwrap_or_default();
-    let mut current: HashMap<String, Option<EnvRecord>> = HashMap::new();
-    let mut out = vec![];
-    let mut found: Vec<(PendingRequest, EnvRecord)> = vec![];
-    for k in store.list(&prefix).await.map_err(store_fail)?.into_iter().take(if closed { MAX_CLOSED_SCAN } else { usize::MAX }) {
+    let env_of = |k: &String| k.split('/').nth(1).unwrap_or_default().to_string();
+    let mut keys = store.list(&prefix).await.map_err(store_fail)?;
+    keys.retain(|k| sees(tok, &env_of(k)));
+    if closed {
+        keys.truncate(MAX_CLOSED_SCAN);
+    }
+    let envs: Vec<String> = keys.iter().map(env_of).collect::<HashSet<_>>().into_iter().collect();
+    let recs = get_all::<EnvRecord>(store, &envs.iter().map(|e| format!("refs/env/{e}")).collect::<Vec<_>>()).await?;
+    let current: HashMap<String, EnvRecord> = envs.into_iter().zip(recs).filter_map(|(e, rec)| Some((e, rec?))).collect();
+    let mut found: Vec<(PendingRequest, &EnvRecord)> = vec![];
+    for some in keys.chunks(PARALLEL_READS) {
+        for (k, r) in some.iter().zip(get_all::<PendingRequest>(store, some).await?) {
+            let Some(r) = r.filter(|r| r.env == env_of(k)) else { continue };
+            // A request made for an older record can never be used: it is closed, as a rejected one is.
+            let Some(cur) = current.get(&r.env) else { continue };
+            if (record_hash(cur) == r.prev && on(&r).1.is_none()) != closed {
+                found.push((r, cur));
+            }
+        }
         if !closed && found.len() >= MAX_REQUESTS {
             break;
         }
-        let Some(env) = k.split('/').nth(1).map(str::to_string) else { continue };
-        if !sees(tok, &env) {
-            continue;
-        }
-        let Some(r) = get_json::<PendingRequest>(store, &k).await? else { continue };
-        if r.env != env {
-            continue;
-        }
-        if !current.contains_key(&env) {
-            current.insert(env.clone(), get_json::<EnvRecord>(store, &format!("refs/env/{env}")).await?);
-        }
-        // A request made for an older record can never be used: it is closed, as a rejected one is.
-        let Some(cur) = current.get(&env).and_then(|c| c.as_ref()) else { continue };
-        if (record_hash(cur) == r.prev && on(&r).1.is_none()) == closed {
-            continue;
-        }
-        found.push((r, cur.clone()));
     }
     // Newest first; closed lists keep the newest MAX_REQUESTS.
     found.sort_by(|a, b| b.0.created.cmp(&a.0.created));
     found.truncate(MAX_REQUESTS);
+    let mut given = vec![];
+    for some in found.chunks(PARALLEL_READS) {
+        given.extend(try_join_all(some.iter().map(|(r, _)| approvals(store, r))).await?);
+    }
+    let mut out = vec![];
     let mut history = History::default();
-    for (r, cur) in found {
+    for ((r, cur), given) in found.into_iter().zip(given) {
         let routes = route_changes(&cur.entries, &r.entries);
         let defs = def_changes(&mut cb, r.from.as_deref(), r.ns.as_deref()).await;
-        let schedules = schedule_changes(&mut cb, &cur, &r).await;
+        let schedules = schedule_changes(&mut cb, cur, &r).await;
         let brings = match (&r.kind[..], &r.ns) {
             ("promote", Some(ns)) => history.said(&cb, r.from.as_deref(), ns).await,
             _ => vec![],
         };
-        let given = approvals(store, &r).await?;
         let mut m = summary(&r);
         m.insert("title".into(), json!(brings.first().map(|i| &i["intent"])));
         m.insert("changes".into(), json!(brings.len()));
@@ -727,7 +712,7 @@ async fn requests(store: &Arc<GuardedStore>, tok: &TokenRecord, only: Option<&st
         m.insert("approvals".into(), json!(given));
         let (comments, rejected) = on(&r);
         if closed {
-            m.insert("outcome".into(), json!(outcome(&cur, &r, rejected.is_some())));
+            m.insert("outcome".into(), json!(outcome(cur, &r, rejected.is_some())));
         }
         m.insert("comments".into(), json!(comments));
         m.insert("rejected".into(), json!(rejected.map(|c| Comment { text: comments::gist(&c.text), ..c })));

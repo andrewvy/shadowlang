@@ -176,12 +176,12 @@ pub async fn stands(cb: &Codebase, past: &mut History, line: &mut Line, versions
         return Ok(out);
     }
     // The branches that are at one of them now, before the ones that may have been.
-    let mut others = branches(cb).await?;
-    others.retain(|(b, _)| *b != line.branch);
+    let all = past.branches(cb).await?;
+    let mut others: Vec<&Branch> = all.iter().filter(|(b, _)| *b != line.branch).collect();
     others.sort_by_key(|(_, ptr)| !lost.contains(&&ptr.ns));
     let mut left = MAX_OTHERS;
     let mut since: HashMap<&String, usize> = HashMap::new();
-    for (b, ptr) in &others {
+    for (b, ptr) in others {
         if lost.iter().all(|v| since.get(v) == Some(&0)) {
             break;
         }
