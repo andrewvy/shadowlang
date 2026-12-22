@@ -29,7 +29,7 @@ use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, change_ids, parse_trust_key};
 use shadow_deploy::util::now_ms;
 use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, pub_key_path, verify_hub};
-use shadow_libs::{Release, check_release_signature, handed_over};
+use shadow_libs::{Registry, Release, check_continues, check_kept_handoff, check_release_signature, handed_over};
 use shadow_store::{ObjectStore, StoreError, StoreInfo};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -593,10 +593,21 @@ impl GuardedStore {
                 .and_then(|o| serde_json::from_str::<Value>(&o.body).ok())
                 .and_then(|v| v.as_str().map(str::to_string));
             let Some(owner) = owner else { return Err(guard(format!("{key}: {name} has no owner yet"))) };
-            if !handed_over(Some(self.inner.as_ref()), &r, &owner).await {
+            if !handed_over(self.inner.as_ref(), &rel, &owner).await {
                 return Err(guard(format!("{key}: {name} belongs to {owner}, and no handoff from it leads to this release's key")));
             }
+            // A version that is there already stays as it is: the write finds it and changes nothing.
+            if cur.is_none() {
+                check_continues(&Registry::new(self.inner.clone(), "this registry"), &rel).await.map_err(|e| guard(format!("{key}: {}", e.message())))?;
+            }
             return Ok(());
+        }
+        // A library's key signs it over to a person's passkeys ahead of their first release of it.
+        if key.starts_with("handoffs/") {
+            if !create_only {
+                return Err(guard("handoffs are immutable"));
+            }
+            return check_kept_handoff(key, &value).map_err(|e| guard(format!("{key}: {e}")));
         }
         if key.starts_with("keys/") {
             if !create_only {

@@ -2774,6 +2774,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
 
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
 
+On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
+
 A library's variant constructors are used bare (`Success`) or under its alias (`ui.Success`), the second when a type of yours has a constructor with the same name.
 
 When a library's API uses another library's types, as `shadowlang/ui` takes `css.Color` values, adding it pins that library too, because you need it to make those values:
@@ -2925,7 +2927,7 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |
 | Shadow Hub | `shadow hub login <address>`, `shadow hub`, `shadow hub project create [<org>/<name>]`, `shadow hub project ls`, `shadow hub use <org>/<name>`, `shadow hub open`, `shadow hub token create <agent:name>`, `shadow hub logout`; in a browser: `/signup`, `/signin`, `/account`, `/<org>`, `/<org>/<project>` (environments, promotions, tokens, trust), `/<org>/<project>/code`, `/search` |
-| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
+| Libraries | `shadow lib ls`, `shadow lib add owner/name [--allow "Log"]`, `shadow lib show std`, `shadow lib diff/upgrade/remove alias`, `shadow lib test alias`, `shadow lib verify`, `shadow lib publish owner/name 1.0.0`, `shadow lib propose owner/name 1.0.0`, `shadow lib proposed`, `shadow lib handover owner/name`, `shadow lib search` (registry from `SHADOW_REGISTRY` or `--registry`) |
 | Agents | `shadow mcp` |
 
 Common flags: `--on <branch>`, `--as <principal>` (a label for who acted; it grants nothing), `--json`.

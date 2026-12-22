@@ -138,7 +138,7 @@ async fn hub_api(method: &str, p: &str, body: Option<Value>) -> R<Value> {
 
 /// One call of the Hub's API (docs/hub-api.md) with this bearer token: the JSON answer, or the
 /// Hub's {"error": {"message"}} as an error.
-async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Option<Value>) -> R<Value> {
+pub async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Option<Value>) -> R<Value> {
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut rq = client()?.request(m, format!("{url}{p}")).bearer_auth(token).header("content-type", "application/json");
     if let Some(b) = body {
@@ -163,6 +163,20 @@ async fn call_api(url: &str, token: &str, method: &str, p: &str, body: Option<Va
         ));
     }
     Ok(j)
+}
+
+/// Who is signed in, and their passkeys, as a library's releases name them.
+pub async fn my_passkeys() -> R<(String, Vec<shadow_deploy::webauthn::WebAuthnCredential>)> {
+    let r = hub_api("GET", "/v1/hub/publisher", None).await?;
+    let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let origins: Vec<String> = r["origins"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let mut all = vec![];
+    for k in r["passkeys"].as_array().cloned().unwrap_or_default() {
+        let key = shadow_deploy::util::b64_decode_lenient(&text(&k, "publicKey"));
+        let c = shadow_deploy::webauthn::known_credential(&text(&k, "credentialId"), &key, &text(&r, "rpId"), &origins);
+        all.push(c.map_err(|e| err("internal", format!("the Hub answered a passkey that can't be read: {e}")))?);
+    }
+    Ok((text(&r, "handle"), all))
 }
 
 fn enc(s: &str) -> String {

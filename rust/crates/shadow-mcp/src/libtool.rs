@@ -63,7 +63,16 @@ fn publisher_text(publisher: &str, version: &str, human: bool) -> String {
     if publisher == "toolchain" {
         return if is_earlier_std(version) { "built by an earlier toolchain" } else { "built by this toolchain from source" }.into();
     }
-    format!("signed by {publisher}{}", if human { " with a security key" } else { " (software key)" })
+    format!(
+        "signed by {publisher}{}",
+        if publisher.starts_with("passkeys:") {
+            ""
+        } else if human {
+            " with a security key"
+        } else {
+            " (software key)"
+        }
+    )
 }
 
 fn diff_lines(d: &ApiDiff) -> Vec<String> {
