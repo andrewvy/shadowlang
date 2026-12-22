@@ -21,7 +21,7 @@ use shadow_deploy::gc::{GcOptions, collect_garbage};
 use shadow_deploy::records::{Approval, Entries, Policy};
 use shadow_deploy::review::format_review;
 use shadow_deploy::util::{b64url, iso_now, now_ms};
-use shadow_deploy::webauthn::{Assertion, Registration, verify_registration};
+use shadow_deploy::webauthn::{Assertion, FLAG_UV, Registration, WebAuthnCredential, known_credential, parse_auth_data, verify_registration};
 use shadow_deploy::{
     Keyring, NS_APPROVE, NS_MERGE, NS_TRUST, SignedEntry, TrustKey, TrustPolicy, adopt_next_hub_key, append_trust, env_allows, load_hub_key, load_next_hub_key,
     webauthn_challenge,
@@ -1139,6 +1139,57 @@ impl ProjectService {
         Err(err("usage", "unknown link kind"))
     }
 
+    /// Whether a passkey may be enrolled under this name: a person's, and on a Hub a member's.
+    async fn check_person(&self, principal: &str) -> R<()> {
+        if !human_name(principal) {
+            return Err(err("usage", "name yourself like human:you"));
+        }
+        if let Some(f) = &self.o.human_principal
+            && !f(principal.to_string()).await
+        {
+            return Err(err("usage", format!("{principal} is not a member here: use human:<your Shadow Hub handle>")));
+        }
+        Ok(())
+    }
+
+    /// The trust entry that names this passkey (the root, or an enrolment) and the request for its
+    /// signature: the new key proves possession by signing the entry.
+    async fn propose_passkey(&self, is_setup: bool, principal: &str, cred: WebAuthnCredential, label: Option<&Value>) -> R<Response<Body>> {
+        let label: String = label
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Null => "passkey".into(),
+                v => v.to_string(),
+            })
+            .unwrap_or_else(|| "passkey".into())
+            .chars()
+            .take(60)
+            .collect();
+        let key = TrustKey {
+            key_id: format!("webauthn:{}", cred.credential_id),
+            principal: principal.to_string(),
+            kind: "human".into(),
+            ssh: None,
+            pq: None,
+            webauthn: Some(cred.clone()),
+            presence: "required".into(),
+            scopes: None,
+            expires: None,
+            label: Some(label),
+        };
+        let entry = if is_setup {
+            json!({ "v": 1, "seq": 0, "prev": null, "time": iso_now(), "by": principal, "op": "root", "keys": [key], "policy": TrustPolicy::default(), "dev": false, "branches": shadow_deploy::default_branch_rules() })
+        } else {
+            let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
+            let mut op = Map::new();
+            op.insert("op".into(), json!("enroll"));
+            op.insert("key".into(), json!(key));
+            trust.next(op, principal)
+        };
+        let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry, "newKey": key.key_id }));
+        Ok(json_res(200, &json!({ "entry": entry, "request": get_options(&self.rp_id(), &challenge, &[cred.credential_id]) })))
+    }
+
     async fn ui(&self, p: &str, b: &Value) -> R<Option<Response<Body>>> {
         let k = b.get("k").and_then(Value::as_str);
         let principal = b.get("principal").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1147,20 +1198,13 @@ impl ProjectService {
             if !setup_ok(k) {
                 return Err(err("auth", "this link is not valid"));
             }
-            if !human_name(&principal) {
-                return Err(err("usage", "name yourself like human:you"));
-            }
-            if let Some(f) = &self.o.human_principal
-                && !f(principal.clone()).await
-            {
-                return Err(err("usage", format!("{principal} is not a member here: use human:<your Shadow Hub handle>")));
-            }
+            self.check_person(&principal).await?;
             let challenge = random_b64(32);
             self.issue_set(
                 challenge.clone(),
                 Issued { payload: Value::Null, ns: "register".into(), expires: now_ms() + 600_000, extra: json!({ "principal": principal }) },
             );
-            return Ok(Some(json_res(200, &create_options(&self.rp_id(), &principal, &challenge, &[], None))));
+            return Ok(Some(json_res(200, &create_options(&self.rp_id(), &principal, &(self.base)(), &challenge, &[], None))));
         }
         if p == "/ui/setup/register" || p == "/ui/enroll/register" {
             let is_setup = p == "/ui/setup/register";
@@ -1180,44 +1224,25 @@ impl ProjectService {
             self.issued.lock().unwrap().shift_remove(&ch);
             let raw = shadow_deploy::util::b64_decode_lenient(&ch);
             let (cred, flags) = verify_registration(&reg, &raw, &self.rp_id(), &self.origins()).map_err(|e| err("auth", e))?;
-            if flags & shadow_deploy::webauthn::FLAG_UV == 0 {
-                return Err(err("auth", "the passkey did not verify you (no PIN or biometric check)"));
+            if flags & FLAG_UV == 0 {
+                return Err(err("auth", NOT_VERIFIED));
             }
-            let label: String = b
-                .get("label")
-                .map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    Value::Null => "passkey".into(),
-                    v => v.to_string(),
-                })
-                .unwrap_or_else(|| "passkey".into())
-                .chars()
-                .take(60)
-                .collect();
-            let key = TrustKey {
-                key_id: format!("webauthn:{}", cred.credential_id),
-                principal: principal.clone(),
-                kind: "human".into(),
-                ssh: None,
-                pq: None,
-                webauthn: Some(cred.clone()),
-                presence: "required".into(),
-                scopes: None,
-                expires: None,
-                label: Some(label),
-            };
-            let entry = if is_setup {
-                json!({ "v": 1, "seq": 0, "prev": null, "time": iso_now(), "by": principal, "op": "root", "keys": [key], "policy": TrustPolicy::default(), "dev": false, "branches": shadow_deploy::default_branch_rules() })
-            } else {
-                let trust = self.envs.lock().await.trust().await?.ok_or_else(|| err("trust", "no trust root yet"))?;
-                let mut op = Map::new();
-                op.insert("op".into(), json!("enroll"));
-                op.insert("key".into(), json!(key));
-                trust.next(op, &principal)
-            };
-            // The new key proves possession by signing the entry.
-            let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry, "newKey": key.key_id }));
-            return Ok(Some(json_res(200, &json!({ "entry": entry, "request": get_options(&self.rp_id(), &challenge, &[cred.credential_id]) }))));
+            return Ok(Some(self.propose_passkey(is_setup, &principal, cred, b.get("label")).await?));
+        }
+        if p == "/ui/setup/use" || p == "/ui/enroll/use" {
+            // A passkey the person has already, such as the one they sign in to this Hub with. Nothing
+            // is registered, so no passkey manager replaces one passkey with another. Its public key is
+            // the word of whoever holds the link, as a registration's is; its signature proves the rest.
+            let is_setup = p == "/ui/setup/use";
+            let valid = if is_setup { setup_ok(k) } else { self.link_ok(&format!("enroll/{principal}"), k) };
+            if !valid {
+                return Err(err("auth", "this link is not valid"));
+            }
+            self.check_person(&principal).await?;
+            let given = |k: &str| b["passkey"].get(k).and_then(Value::as_str).unwrap_or_default();
+            let cose = shadow_deploy::util::b64_decode_lenient(given("publicKey"));
+            let cred = known_credential(given("credentialId"), &cose, &self.rp_id(), &self.origins()).map_err(|e| err("usage", format!("bad passkey: {e}")))?;
+            return Ok(Some(self.propose_passkey(is_setup, &principal, cred, b.get("label")).await?));
         }
         if p == "/ui/trust/sign" {
             // A signature over a pending trust entry: the new key's own, or an existing human's.
@@ -1231,8 +1256,13 @@ impl ProjectService {
                     _ => return Err(err("auth", "unknown or expired challenge")),
                 }
             };
+            let verified = parse_auth_data(&shadow_deploy::util::b64_decode_lenient(&a.authenticator_data)).is_ok_and(|d| d.flags & FLAG_UV != 0);
+            if !verified {
+                return Err(err("auth", NOT_VERIFIED));
+            }
             let key_id = format!("webauthn:{}", a.credential_id);
-            let pending_key = format!("pendingtrust/{}", &hash_of(&entry)[4..28]);
+            let id = &hash_of(&entry)[4..28];
+            let pending_key = format!("pendingtrust/{id}");
             let cur = self.fs_store.get(&pending_key).await.map_err(store_fail)?;
             let mut se: SignedEntry = match &cur {
                 Some(c) => serde_json::from_str(&c.body).map_err(|e| err("trust", e.to_string()))?,
@@ -1276,13 +1306,13 @@ impl ProjectService {
                         if humans.is_empty() {
                             return Ok(Some(json_res(
                                 200,
-                                &json!({ "done": false, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow trust sign {}", &pending_key[13..]) }),
+                                &json!({ "done": false, "pending": id, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow trust sign {id}") }),
                             )));
                         }
                         let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry }));
                         return Ok(Some(json_res(
                             200,
-                            &json!({ "done": false, "message": "Now an enrolled human approves adding this key.", "request": get_options(&self.rp_id(), &challenge, &humans) }),
+                            &json!({ "done": false, "pending": id, "message": "Now an enrolled human approves adding this key.", "request": get_options(&self.rp_id(), &challenge, &humans) }),
                         )));
                     }
                     Err(e)
@@ -1534,7 +1564,13 @@ impl ProjectService {
             );
             let trust = self.envs.lock().await.trust().await?;
             let allowed = trust.as_ref().and_then(|t| t.policy.algorithms.as_ref()).and_then(|a| a.human.clone());
-            return Ok(Some(json_res(200, &create_options(&self.rp_id(), &principal, &challenge, &[], allowed.as_deref()))));
+            let has: Vec<String> = trust
+                .iter()
+                .flat_map(|t| t.keys.values())
+                .filter(|x| x.principal == principal)
+                .filter_map(|x| x.webauthn.as_ref().map(|w| w.credential_id.clone()))
+                .collect();
+            return Ok(Some(json_res(200, &create_options(&self.rp_id(), &principal, &(self.base)(), &challenge, &has, allowed.as_deref()))));
         }
         Ok(None)
     }
@@ -1583,6 +1619,8 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+const NOT_VERIFIED: &str = "the passkey did not verify you (no PIN or biometric check)";
+
 fn challenge_of(client_data_json: &str) -> R<String> {
     let raw = shadow_deploy::util::b64_decode_lenient(client_data_json);
     let v: Value = serde_json::from_slice(&raw).map_err(|_| err("auth", "unreadable client data"))?;
@@ -1592,11 +1630,18 @@ fn challenge_of(client_data_json: &str) -> R<String> {
 /// Options for navigator.credentials.create(). The algorithms offered come from the
 /// project's trust policy (`allowed`: its human list; None: every passkey algorithm),
 /// post-quantum first, so an authenticator that can make ML-DSA passkeys does.
-pub fn create_options(rp_id: &str, principal: &str, challenge: &str, exclude: &[String], allowed: Option<&[String]>) -> Value {
+///
+/// A passkey manager keeps one passkey for each host and user id, and a new one takes the old
+/// one's place. Many stores share a Hub's host, so the user id is this store's own (`base`, its
+/// address): a passkey for one project never replaces another's, or the one that signs in there.
+pub fn create_options(rp_id: &str, principal: &str, base: &str, challenge: &str, exclude: &[String], allowed: Option<&[String]>) -> Value {
+    let project = url::Url::parse(base).map(|u| u.path().trim_matches('/').trim_start_matches("p/").to_string()).unwrap_or_default();
+    let name = if project.is_empty() { principal.to_string() } else { format!("{principal} for {project}") };
+    let user = b64url(&Sha256::digest(format!("{principal}\n{base}")));
     json!({
         "publicKey": {
             "rp": { "id": rp_id, "name": "Shadowlang" },
-            "user": { "id": b64url(principal.as_bytes()), "name": principal, "displayName": principal },
+            "user": { "id": user, "name": name, "displayName": name },
             "challenge": challenge,
             "pubKeyCredParams": shadow_deploy::webauthn::algs::passkey_offer(allowed).iter().map(|alg| json!({ "type": "public-key", "alg": alg })).collect::<Vec<_>>(),
             "authenticatorSelection": { "userVerification": "required", "residentKey": "preferred" },

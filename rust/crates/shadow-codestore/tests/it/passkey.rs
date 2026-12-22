@@ -161,6 +161,65 @@ async fn enroll_a_second_person_through_the_enroll_page() {
     svc.close().await;
 }
 
+/// The passkeys people sign in to a Hub with approve too: one touch each, nothing registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_passkey_someone_has_already_sets_up_and_enrolls() {
+    let dir = tmp();
+    let svc = start(dir.clone(), None, false).await;
+    let (mut morgan, mut ada) = (FakePasskey::new(&svc.url), FakePasskey::new(&svc.url));
+    let k = svc.setup_url.clone().unwrap().split("#k=").nth(1).unwrap().to_string();
+    let with = |who: &str, passkey: Value| json!({ "principal": who, "passkey": passkey, "label": "My passkey" });
+    for (who, passkey, why) in [
+        ("morgan", morgan.known(), "name yourself"),
+        ("human:morgan", json!({}), "bad passkey"),
+        ("human:morgan", json!({ "credentialId": "AQID", "publicKey": "AQID" }), "bad passkey"),
+    ] {
+        let e = post(&svc.url, "/ui/setup/use", &k, with(who, passkey)).await.unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+    let e = post(&svc.url, "/ui/setup/use", "x", with("human:morgan", morgan.known())).await.unwrap_err();
+    assert!(e.contains("not valid"), "{e}");
+    let asked = post(&svc.url, "/ui/setup/use", &k, with("human:morgan", morgan.known())).await.unwrap();
+    assert_eq!(asked["request"]["publicKey"]["allowCredentials"][0]["id"], json!(morgan.credential_id));
+    // Knowing someone's public key is not having their passkey.
+    let mut forged = FakePasskey::new(&svc.url);
+    forged.credential_id = morgan.credential_id.clone();
+    let e = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": forged.assert(&asked["request"]) })).await.unwrap_err();
+    assert!(e.contains("does not verify"), "{e}");
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&asked["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+
+    // Once Ada has signed, the change waits for Morgan under the id the answer names.
+    let writer = store(&svc, &add_token(&dir, "agent:a", &["write".into()], None).unwrap());
+    let link = writer.enroll_link("human:ada", false).await.unwrap();
+    let k = link.split("#k=").nth(1).unwrap().to_string();
+    let asked = post(&svc.url, "/ui/enroll/use", &k, with("human:ada", ada.known())).await.unwrap();
+    let waits = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": ada.assert(&asked["request"]) })).await.unwrap();
+    assert_eq!(waits["done"], json!(false), "{waits}");
+    let id = waits["pending"].as_str().unwrap();
+    assert!(writer.get(&format!("pendingtrust/{id}")).await.unwrap().is_some());
+    let done = post(&svc.url, "/ui/trust/sign", &k, json!({ "assertion": morgan.assert(&waits["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+    let trust = Trust::load(writer.as_ref(), None).await.unwrap().unwrap();
+    assert_eq!(trust.human_principals().len(), 2);
+    svc.close().await;
+}
+
+/// A passkey manager keeps one passkey per host and user id, so stores on one host name different users.
+#[test]
+fn a_projects_passkey_never_replaces_another_one_on_the_same_host() {
+    let options = |base: &str| shadow_codestore::service::create_options("hub.test", "human:morgan", base, "AQID", &[], None);
+    let user = |base: &str| options(base)["publicKey"]["user"].clone();
+    let (notes, chat) = (user("https://hub.test/p/morgan/notes"), user("https://hub.test/p/morgan/chat"));
+    assert_ne!(notes["id"], chat["id"]);
+    assert_eq!(notes["name"], json!("human:morgan for morgan/notes"));
+    assert_eq!(user("https://code.test")["name"], json!("human:morgan"));
+    for u in [notes, chat] {
+        // The id a Hub signs people up with.
+        assert_ne!(u["id"], json!(shadow_deploy::util::b64url(b"human:morgan")));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_tokens_cant_write_the_root_and_nobody_makes_a_development_root_over_the_network() {
     let dir = tmp();
