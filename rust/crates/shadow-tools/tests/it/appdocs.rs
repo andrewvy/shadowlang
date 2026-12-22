@@ -103,7 +103,7 @@ async fn a_typed_route_says_what_it_takes() {
         fn shop.clerk(req: Request): Result<Staff, HttpError> { Ok(Staff { name: "ada" }) }
         fn shop.owner(who: Staff, req: Request): Result<Staff, Response> { Ok(who) }
 
-        fn shop.book(at: Path<BookAt>): Option<Book> { None }
+        fn shop.book(at: Path<BookAt>): Result<Option<Book>, HttpError> { Ok(None) }
         fn shop.find(q: Query<Find>): Page<Book> { Page { items: [], next: None } }
         fn shop.home(req: Request): Text { "hi" }
         fn shop.browser(a: Agent): Text { a.name }
@@ -132,8 +132,8 @@ async fn a_typed_route_says_what_it_takes() {
             "GET /agent [200 error] Agent",
             "GET /books [200 400] query page: Option<Int>, per: Int, q: Text",
             "POST /books [200 400 error] body NewBook; guard shop.clerk",
-            "GET /books/:id [200 400 404] path id: Int",
-            "POST /books/:id/:how [204 400 error any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
+            "GET /books/:id [200 400 404 error] path id: Int",
+            "POST /books/:id/:how [204 400 any] path id: Int; form note: Option<Text>, stars: Int; guard shop.clerk; guard shop.owner",
         ]
     );
     assert_eq!((app.routes[0].request, app.routes[3].request), (true, false));

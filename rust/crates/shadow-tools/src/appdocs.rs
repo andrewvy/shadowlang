@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, DocMap, NsMap, TableNames};
 use shadow_core::ast::{Def, Label, Type, plain_name};
 use shadow_core::error::ShadowError;
+use shadow_core::hash::{has_hash_prefix, short_hash};
 use shadow_deploy::env::{Environments, behind};
 use shadow_lang::core::{subst_params, walk_type};
 use shadow_lang::print::{Names, print_type};
@@ -250,7 +251,10 @@ fn refuses_with_a_response(cb: &Codebase, guard: &str) -> bool {
 fn add_shapes(cb: &Codebase, written: &HashMap<String, Type>, names: &dyn Names, t: &Type, out: &mut IndexMap<String, TypeDoc>) {
     let mut found = vec![];
     walk_type(t, &mut |t| {
-        if let Type::Named { h, .. } = t {
+        // Not one that is built in (`Result`, `HttpError`), which goes by its name.
+        if let Type::Named { h, .. } = t
+            && has_hash_prefix(h)
+        {
             found.push(h.clone());
         }
     });
@@ -301,7 +305,7 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         let served = envs.cb.get_def(hash).await?;
         let made = behind(&envs.cb, &served);
         let hash = made.as_ref().map_or(hash.as_str(), |m| m.handler);
-        let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&shadow_core::hash::short_hash(hash)), hash);
+        let name = served_name(&envs.cb, &ns, rec.config.routes.get(route).unwrap_or(&short_hash(hash)), hash);
         let s = summary(&mut envs.cb, &ns, map, &name).await;
         let d = envs.cb.get_def(hash).await?;
         let Def::Fn(t) = &*d else { continue };
@@ -335,20 +339,22 @@ pub async fn app_docs(envs: &mut Environments, env: &str, map: &DocMap) -> Resul
         if typed && ps.iter().any(Param::may_be_refused) {
             or(400, "error");
         }
-        if ps.iter().any(|p| p.place == "request") {
+        // Whatever stands in front of the handler can answer in its place.
+        let made_up = made.as_ref().is_some_and(|m| m.layered) || guards.iter().any(|g| refuses_with_a_response(&envs.cb, g));
+        if made_up {
+            or(0, "any");
+        } else if !guards.is_empty() || ps.iter().any(|p| p.place == "request") {
             or(0, "error");
         }
-        for g in guards {
-            or(0, if refuses_with_a_response(&envs.cb, g) { "any" } else { "error" });
-        }
-        if made.as_ref().is_some_and(|m| m.layered) {
-            or(0, "any");
+        // Any answer may be an error too.
+        if answers.iter().any(|a| a.kind == "any") {
+            answers.retain(|a| a.kind != "error" || a.status != 0 || a.ty.is_some());
         }
         answers.sort_by_key(|a| if a.status == 0 { u16::MAX } else { a.status });
         for t in ps.iter().map(|p| &p.t).chain([&**ret]) {
             add_shapes(&envs.cb, &written, &names, t, &mut types);
         }
-        let guards = guards.iter().map(|h| names.term(h).unwrap_or_else(|| shadow_core::hash::short_hash(h))).collect();
+        let guards = guards.iter().map(|h| names.term(h).unwrap_or_else(|| short_hash(h))).collect();
         let page = answers.iter().any(|a| a.kind == "html");
         routes.push(RouteDoc {
             method: method.into(),
