@@ -112,7 +112,6 @@ struct Restore {
     current: *const CoYielder,
     limit: usize,
     low: usize,
-    memory: isize,
 }
 
 impl Drop for Restore {
@@ -120,14 +119,33 @@ impl Drop for Restore {
         CURRENT.with(|c| c.set(self.current));
         LIMIT.with(|l| l.set(self.limit));
         LOW.with(|l| l.set(self.low));
-        crate::memory::replace(self.memory);
+    }
+}
+
+/// A coroutine's memory figure (memory.rs) in place on this thread while this lives: what the
+/// coroutine may still take, whatever else runs in between.
+struct Charge<'a> {
+    own: &'a Cell<isize>,
+    outer: isize,
+}
+
+impl<'a> Charge<'a> {
+    fn new(own: &'a Cell<isize>) -> Charge<'a> {
+        Charge { own, outer: crate::memory::replace(own.get()) }
+    }
+}
+
+impl Drop for Charge<'_> {
+    fn drop(&mut self) {
+        self.own.set(crate::memory::replace(self.outer));
     }
 }
 
 /// Run `body` in a coroutine on this thread, awaiting each future it hands out.
 /// Must be awaited on a single-threaded (local) executor: the coroutine stays on this thread.
 pub async fn run<R: 'static>(body: impl FnOnce() -> R + 'static) -> std::thread::Result<R> {
-    drive(body, NoHooks).await.expect("a coroutine without hooks is never abandoned")
+    let memory = Rc::new(Cell::new(crate::memory::left()));
+    drive(body, NoHooks, memory).await.expect("a coroutine without hooks is never abandoned")
 }
 
 /// What the driver of a coroutine asks of the code that started it (a `Task` branch, task.rs).
@@ -156,8 +174,9 @@ struct Live<C> {
 }
 
 /// `run`, with hooks. None when the coroutine was abandoned (`Hooks::abandon`): dropped while
-/// suspended, its stack unwound.
-pub(crate) async fn drive<R: 'static, H: Hooks>(body: impl FnOnce() -> R + 'static, hooks: H) -> Option<std::thread::Result<R>> {
+/// suspended, its stack unwound. `memory` is what it may still take (memory.rs), which the
+/// branches of a `Task` call share.
+pub(crate) async fn drive<R: 'static, H: Hooks>(body: impl FnOnce() -> R + 'static, hooks: H, memory: Rc<Cell<isize>>) -> Option<std::thread::Result<R>> {
     let stack = SPARE.with(|s| s.borrow_mut().pop()).unwrap_or_else(|| DefaultStack::new(CO_STACK).expect("reserving a coroutine stack"));
     let limit = stack.limit().get();
     let base = stack.base().get();
@@ -171,21 +190,17 @@ pub(crate) async fn drive<R: 'static, H: Hooks>(body: impl FnOnce() -> R + 'stat
     });
     let mut live = Live { pending: None, co };
     let mut input: Boxed = Box::new(());
-    // What this coroutine may still take of memory: its own, whatever else runs while it waits.
-    let mut memory = crate::memory::left();
     loop {
         let step = {
-            let _restore =
-                Restore { current: CURRENT.with(|c| c.get()), limit: LIMIT.with(|l| l.get()), low: LOW.with(|l| l.get()), memory: crate::memory::left() };
+            let _restore = Restore { current: CURRENT.with(|c| c.get()), limit: LIMIT.with(|l| l.get()), low: LOW.with(|l| l.get()) };
             CURRENT.with(|c| c.set(me.get()));
             LIMIT.with(|l| l.set(limit));
             LOW.with(|l| l.set(low));
-            crate::memory::replace(memory);
+            let _charge = Charge::new(&memory);
             hooks.swap();
             let step = live.co.resume(input);
             hooks.swap();
             low = LOW.with(|l| l.get());
-            memory = crate::memory::left();
             step
         };
         match step {
@@ -195,6 +210,8 @@ pub(crate) async fn drive<R: 'static, H: Hooks>(body: impl FnOnce() -> R + 'stat
                     if hooks.abandon() {
                         return std::task::Poll::Ready(None);
                     }
+                    // What the future brings in (an answer's bytes) is the coroutine's too.
+                    let _charge = Charge::new(&memory);
                     live.pending.as_mut().expect("a pending future").as_mut().poll(cx).map(Some)
                 })
                 .await;

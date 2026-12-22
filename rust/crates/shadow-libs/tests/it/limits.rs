@@ -2,6 +2,7 @@
 //! error, not an allocation.
 
 use crate::common::load;
+use shadow_runtime::eval::{EffectHandler, Error};
 use shadow_runtime::handlers::{FrozenDefs, TestHandler};
 use shadow_runtime::{Defs, Runtime, RuntimeOptions, Value};
 use std::sync::Arc;
@@ -91,4 +92,36 @@ async fn a_run_stops_past_its_memory_limit() {
         assert_eq!(shadow_runtime::co::run(run("mem.branches", 100, limit)).await.unwrap(), over(), "compiled: {compiled}");
         assert_eq!(shadow_runtime::co::run(run("mem.branches", 50, limit)).await.unwrap(), Ok(Some(2)), "compiled: {compiled}");
     }
+}
+
+/// A handler whose `Config.get` answers 100 kB that comes from I/O.
+struct Fetches;
+
+impl EffectHandler for Fetches {
+    fn perform(&self, _op: &str, _args: &[Value]) -> Result<Value, Error> {
+        Ok(Value::some(shadow_runtime::co::co_await(async { Value::text("a".repeat(100_000)) })))
+    }
+}
+
+const FETCHED: &str = r#"
+fn mem.fetched(n: Int): Int / {Config} {
+  List.length(List.map(List.range(0, n), fn(i: Int) => Option.withDefault(Config.get("page"), "")))
+}
+"#;
+
+#[tokio::test]
+async fn what_io_brings_in_counts_too() {
+    let l = load(&[FETCHED]).await;
+    let defs: Arc<dyn Defs> = FrozenDefs::of(&l.cb);
+    let run = |n: i64| {
+        let (defs, h) = (defs.clone(), l.ns["mem.fetched"].clone());
+        move || {
+            let rt = Runtime::new(defs, RuntimeOptions { handler: Arc::new(Fetches), granted: None, fuel: Some(1_000_000) }).memory_limit(Some(16 << 20));
+            rt.call(&h, vec![Value::Int(n)]).map(|v| v.as_int()).map_err(|e| e.code.clone())
+        }
+    };
+    // 30 MB kept is past 16 MiB, whether the run blocks on it or waits in a coroutine.
+    assert_eq!(run(300)(), Err("limit".into()));
+    assert_eq!(shadow_runtime::co::run(run(300)).await.unwrap(), Err("limit".into()));
+    assert_eq!(shadow_runtime::co::run(run(100)).await.unwrap(), Ok(Some(100)));
 }

@@ -1890,6 +1890,10 @@ impl Runtime {
     /// The checks made every DEADLINE_STEPS steps: the deadline, and a yield to other requests.
     #[cold]
     pub(crate) fn between_steps(&self) -> R<()> {
+        // Freeing what another thread allocated (part of an answer) gives nothing back past the limit.
+        if let Some(limit) = self.memory_limit {
+            crate::memory::cap(limit);
+        }
         if let Some(d) = self.deadline.get()
             && Instant::now() >= d
         {

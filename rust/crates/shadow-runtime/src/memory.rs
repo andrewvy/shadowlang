@@ -4,7 +4,8 @@
 //! A program that wants limits installs [Counting] as its global allocator. It counts down, for
 //! each thread, the bytes the running code may still take; freeing gives them back. Without it
 //! nothing is counted and no limit applies. A run stays on one thread (its coroutine does too),
-//! so what it allocates and frees is its own.
+//! as do the futures it waits on, so what they allocate is counted against it. What another
+//! thread allocates for it (some reads of files and sockets) is not.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
@@ -77,6 +78,14 @@ pub(crate) fn over() -> bool {
     LEFT.get() < 0
 }
 
+/// Let the running code take no more than `limit` from here on, when it has a limit.
+pub(crate) fn cap(limit: usize) {
+    let left = left();
+    if left <= UNLIMITED / 2 && left > 0 {
+        LEFT.set(left.min(isize::try_from(limit).unwrap_or(isize::MAX)));
+    }
+}
+
 /// What the running code may still take.
 pub(crate) fn left() -> isize {
     LEFT.get()
@@ -86,4 +95,25 @@ pub(crate) fn left() -> isize {
 /// figure this way, and the branches of a `Task` call share their run's.
 pub(crate) fn replace(left: isize) -> isize {
     LEFT.replace(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_limited_run_is_capped_at_its_limit() {
+        limited(Some(1000), || {
+            assert_eq!(left(), 1000);
+            // As after freeing what another thread allocated.
+            replace(5000);
+            cap(1000);
+            assert_eq!(left(), 1000);
+            // A limit inside a limited run does not replace it.
+            limited(Some(9000), || assert_eq!(left(), 1000));
+        });
+        let none = left();
+        cap(1000);
+        assert_eq!(left(), none, "a run without a limit gets none from this");
+    }
 }

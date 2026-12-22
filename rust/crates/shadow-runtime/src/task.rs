@@ -252,7 +252,6 @@ struct Slot {
 struct Hooks {
     rt: *const Runtime,
     slot: Rc<Slot>,
-    memory: Rc<std::cell::Cell<isize>>,
 }
 
 impl co::Hooks for Hooks {
@@ -260,7 +259,6 @@ impl co::Hooks for Hooks {
         // SAFETY: see `Runtime::group`.
         let rt = unsafe { &*self.rt };
         rt.swap_own(&mut self.slot.own.borrow_mut());
-        self.memory.set(crate::memory::replace(self.memory.get()));
     }
 
     fn abandon(&self) -> bool {
@@ -309,7 +307,7 @@ impl Group {
         let slot = Rc::new(Slot { own: RefCell::new(own), stop });
         rt.branches.set(rt.branches.get() + 1);
         let p = self.rt;
-        let hooks = Hooks { rt: p, slot: slot.clone(), memory: self.memory.clone() };
+        let hooks = Hooks { rt: p, slot: slot.clone() };
         let fut = co::drive(
             move || {
                 // SAFETY: see `Runtime::group`.
@@ -317,6 +315,7 @@ impl Group {
                 rt.apply(&w.f, w.args)
             },
             hooks,
+            self.memory.clone(),
         );
         self.running.push((i, slot, Box::pin(fut)));
     }
