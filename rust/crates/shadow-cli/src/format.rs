@@ -1,6 +1,6 @@
 //! Human-readable output, word for word as it has always printed.
 
-use shadow_codebase::{ChangeList, EditResult, Held, Move};
+use shadow_codebase::{CbResult, ChangeList, Codebase, EditResult, Held, Move};
 use shadow_core::ast::plain_name;
 use shadow_core::short_hash;
 use shadow_deploy::Trust;
@@ -65,7 +65,7 @@ fn some_of(names: &[String]) -> String {
 }
 
 /// Conflicts a branch holds, one line per name.
-pub fn format_held(held: &[Held]) -> String {
+pub async fn format_held(cb: &mut Codebase, held: &[Held]) -> CbResult<String> {
     let mut lines = vec![format!(
         "{} name{} held as a conflict (edit to resolve; nothing that reaches one can be promoted):",
         held.len(),
@@ -78,14 +78,15 @@ pub fn format_held(held: &[Held]) -> String {
             .map(|c| format!("{} {}", short_hash(&c.change), c.hash.as_deref().map(short_hash).unwrap_or_else(|| "(removed)".into())))
             .collect();
         lines.push(format!("  ! {}  {}", h.name, cands.join(" | ")));
+        lines.extend(cb.held_library(h).await?.map(|what| format!("    {what}")));
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 /// `shadow changes`: newest first, what each one moved, then the conflicts held.
-pub fn format_changes(l: &ChangeList) -> String {
+pub async fn format_changes(cb: &mut Codebase, l: &ChangeList) -> CbResult<String> {
     if l.changes.is_empty() {
-        return "(no changes)".into();
+        return Ok("(no changes)".into());
     }
     let mut lines = vec![];
     for c in &l.changes {
@@ -115,9 +116,9 @@ pub fn format_changes(l: &ChangeList) -> String {
         lines.push(format!("(more: --limit {})", l.changes.len() * 2));
     }
     if !l.held.is_empty() {
-        lines.push(format_held(&l.held));
+        lines.push(format_held(cb, &l.held).await?);
     }
-    lines.join("\n")
+    Ok(lines.join("\n"))
 }
 
 pub fn describe_trust(t: &Trust) -> String {

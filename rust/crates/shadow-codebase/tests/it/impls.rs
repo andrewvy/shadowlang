@@ -160,6 +160,53 @@ async fn code_that_meets_no_impl_any_more_goes_back_to_the_built_in_one() {
     }
 }
 
+/// An impl that is deleted leaves its code with the built-in one, as if it had never been there.
+/// Code that the impl uses itself goes by it too.
+#[tokio::test]
+async fn code_goes_by_the_built_in_impl_once_its_own_is_deleted() {
+    let show = "impl Show<Key> { fn show(k: Key): Text { k.name } }";
+    let tree = "type Tree = { name: Text, kids: List<Tree> }";
+    let shown = "impl Show<Tree> { fn show(t: Tree): Text { t.name ++ all(t.kids) } }";
+    let all = "fn all(ts: List<Tree>): Text { Text.join(List.map(ts, fn(t: Tree) => Show.show(t)), \", \") }";
+    let mut want = codebase(&[KEY, CODE, tree, all]).await;
+    let want = ns(&mut want, "main").await;
+
+    let mut cb = codebase(&[KEY, ORDER, show, CODE, tree, &format!("{shown}\n{all}")]).await;
+    for (name, code) in [("Order.Key", ["first", "inList", "caller"].as_slice()), ("Show.Key", &["other"]), ("Show.Tree", &["all"])] {
+        let before = ns(&mut cb, "main").await;
+        delete(&mut cb, "main", name).await;
+        let after = ns(&mut cb, "main").await;
+        for n in code {
+            assert_ne!(before[*n], after[*n], "{n}");
+        }
+        replays(&mut cb, "main").await;
+    }
+    assert_eq!(ns(&mut cb, "main").await, want);
+}
+
+/// Code that was left on an older version of a type with its impl doesn't keep that from going. It
+/// stays as it is until it is written again.
+#[tokio::test]
+async fn an_impl_left_on_an_older_version_of_its_type_can_be_deleted() {
+    let user = "type User = { name: Text }";
+    let show = "impl Show<User> { fn show(u: User): Text { u.name } }";
+    let hello = "fn hello(u: User): Text { \"hello \" ++ Show.show(u) }";
+    let mut cb = codebase(&[user, show, hello]).await;
+    let user = "type User = { first: Text, last: Text }";
+    let r = saved(&mut cb, "main", user).await;
+    assert_eq!(r.todos.iter().map(|t| &t.name[..]).collect::<Vec<_>>(), ["Show.User", "hello"]);
+    let left = ns(&mut cb, "main").await;
+    let e = edit(&mut cb, "main", hello).await.map(|_| ()).unwrap_err();
+    assert!(e.contains("\"S0507\"") && e.contains("to go by the built-in one from now on, delete the old one: `shadow delete Show.User`"), "{e}");
+
+    delete(&mut cb, "main", "Show.User").await;
+    assert_eq!(ns(&mut cb, "main").await["hello"], left["hello"]);
+    assert!(saved(&mut cb, "main", hello).await.todos.is_empty());
+    let mut want = codebase(&[user, hello]).await;
+    assert_eq!(ns(&mut cb, "main").await["hello"], ns(&mut want, "main").await["hello"]);
+    replays(&mut cb, "main").await;
+}
+
 /// Code that writes plain data as JSON says nothing of the types it writes. It is found by the types
 /// that it, and what it calls, are about.
 #[tokio::test]
@@ -211,7 +258,7 @@ fn other(a: Key): Key { a }";
     let mut cb = codebase(&[types, code]).await;
     let req = EditRequest { deletes: vec!["Eq.Token".into()], author: "agent:a".into(), intent: "x".into(), ..Default::default() };
     let e = cb.edit("main", &req).await.map(|_| ()).map_err(|e| e.to_json().to_string()).unwrap_err();
-    assert!(e.contains("cannot delete: still referenced (tokens uses"), "{e}");
+    assert!(e.contains("cannot delete: still referenced (tokens uses `Eq.Token`)") && e.contains("`tokens` doesn't check without `Eq.Token`"), "{e}");
 }
 
 /// Code comes to the same whether the impl of a type was written before it, after it or on

@@ -66,6 +66,8 @@ Some changes break the promise although they look like additions:
 - a new constructor or field in a public type of std or in a built-in type: a `match` on it, or code
   that makes one, stops compiling. A new way for a request to fail goes into
   `Unreachable`, with a text;
+- an `Eq`, `Order`, `Hash`, `Encode` or `Decode` of its own for a type of std that went by its
+  structure: all code follows it, and compares or writes the type another way;
 - a lint in the group `correctness`: it refuses code;
 - a word that becomes reserved;
 - another form of a column, a stored record or a hash. A part of a record that readers may not leave

@@ -2241,6 +2241,8 @@ impl byName: Order<Planet> {
 fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
 
+You can write an impl for a library's type too, such as a `Show` for the `Money` of a library `money`. If a later release brings one of its own, your code still goes by yours, and `shadow lib upgrade` tells you (`shadowed_impl`). To go by the library's from then on, delete yours with `shadow delete Show.money.Money`: the code that uses it moves over. When two libraries each bring an impl for a type of a third, write your own, which takes the place of both.
+
 `==` asks a type's `Eq`, and `<`, `<=`, `>` and `>=` ask its `Order`: the same ones `List.contains` and `List.sort` go by. With this impl two addresses are equal however they are capitalized, and so are two records that differ in nothing else:
 
 ```shadow
@@ -2801,6 +2803,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
   ~ greetings  #1e6897846c -> #0e3fe01ef9
   ! todo greetAll still uses the old version: mismatched types
 ```
+
+When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
 
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
 

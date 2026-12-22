@@ -165,7 +165,7 @@ impl Environments {
                 // Whoever asked for it said yes to what can't be taken back, to dropping jobs and to
                 // what it grants, as far as nothing else granted that.
                 let grant = req.config.grants.iter().filter(|g| !was.config.grants.contains(g)).cloned().collect();
-                let asked = PromoteOptions { fresh: false, one_way: true, responsible: None, drop_pending: vec!["*".into()], grant };
+                let asked = PromoteOptions { one_way: true, drop_pending: vec!["*".into()], grant, ..Default::default() };
                 let (evidence, entries, ..) = self.evaluate(env, &to, &asked).await?;
                 if let Some(g) = &evidence.grants {
                     next.config.grants = g.after.clone();

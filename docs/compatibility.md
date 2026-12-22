@@ -6,7 +6,7 @@ Shadowlang is at 0.6. Until 1.0, any version may change anything, and a new one 
 
 ## What stays
 
-- **Your source.** What one version accepts, the later ones accept too, and it does the same. New versions add functions, types and effects. If your code has one of the same name already, yours is the one it uses. No other word becomes reserved.
+- **Your source.** What one version accepts, the later ones accept too, and it does the same. New versions add functions, types, effects and impls. If your code has one of the same name already, or an `impl` for the same type, yours is the one it uses. No other word becomes reserved.
 - **Saved code.** A definition keeps its hash, and the hash keeps its meaning. Environments, rollbacks to a version from years ago and workflows that have waited for months go on with the code they were made with.
 - **Your data.** A new version reads the tables, files, events, jobs and sealed secrets that an older one wrote, as they are. While you update, servers of two versions can work on one database.
 - **Approvals.** What people signed stays signed: promotions, rules, keys and releases.
