@@ -473,6 +473,11 @@ impl Codebase {
     /// How a branch with the names `ns` makes a turn. What has to go along with it is added.
     async fn way<'g>(&mut self, s: &Standing<'g>, ns: &NsMap, set: &BranchSet, t: &mut Turn, branch: &str) -> CbResult<(Way<'g>, Came, Given<'g>)> {
         let was = s.gives(|i| s.now.has(i));
+        let mut callers = None;
+        let mut added: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (n, w) in was.names.wrote.iter().filter(|(n, _)| ns.contains_key(*n)) {
+            added.entry(w.since.0).or_default().push(n);
+        }
         loop {
             s.close(t)?;
             let size = t.len();
@@ -497,13 +502,21 @@ impl Codebase {
                 refused.get_or_insert(e);
             }
 
-            // Code that stays as it is can't call what goes.
+            // Code that stays as it is can't call what goes, and what its change added goes with it.
             let there: HashMap<_, &Wrote> = is.names.wrote.values().map(|w| (w.since, w)).collect();
-            let goes = |n: &&String| ns.contains_key(*n) && !there.contains_key(&was.names.wrote[*n].since);
-            let gone: HashSet<&str> = was.names.wrote.keys().filter(goes).map(String::as_str).collect();
-            for user in self.users_of(ns, &gone).await? {
-                if let Some(w) = was.names.wrote.get(&user).filter(|w| there.get(&w.since).is_some_and(|now| now.same(w))) {
-                    t.out.insert(s.at[w.by.id.as_str()]);
+            let goes = |n: &&str| !there.contains_key(&was.names.wrote[*n].since);
+            let mut gone: Vec<&str> = added.values().flatten().copied().filter(goes).collect();
+            if callers.is_none() && !gone.is_empty() {
+                callers = Some(self.who_calls(ns).await?);
+            }
+            while let Some(n) = gone.pop() {
+                for user in callers.iter().filter_map(|c| c.get(n)).flatten() {
+                    let stays = |w: &&Wrote| there.get(&w.since).is_some_and(|now| now.same(w));
+                    let Some(w) = was.names.wrote.get(*user).filter(stays) else { continue };
+                    let by = w.by.id.as_str();
+                    if t.out.insert(s.at[by]) {
+                        gone.extend(added.get(by).into_iter().flatten());
+                    }
                 }
             }
 
@@ -541,21 +554,21 @@ impl Codebase {
         }
     }
 
-    /// The names of `ns` whose code calls one of `gone`, which are in it.
-    async fn users_of(&mut self, ns: &NsMap, gone: &HashSet<&str>) -> CbResult<Vec<String>> {
-        if gone.is_empty() {
-            return Ok(vec![]);
-        }
-        let hashes: HashSet<&str> = gone.iter().map(|n| ns[*n].as_str()).collect();
+    /// Whose code calls each name of `ns`, but for the code of libraries.
+    async fn who_calls<'n>(&mut self, ns: &'n NsMap) -> CbResult<HashMap<&'n str, Vec<&'n str>>> {
         self.load_for_checks(ns).await?;
-        self.load_members(ns, &hashes).await?;
+        self.load_members(ns, &ns.values().map(String::as_str).collect()).await?;
         let naming = self.naming(ns);
-        let calls = |n: &str, h: &str| {
+        let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (user, h) in ns.iter().filter(|(n, _)| !naming.is_library(n)) {
             let deps = self.info(h).map(|i| i.deps.clone()).unwrap_or_default();
-            let mut deps = deps.into_iter().chain(self.members_used(h)).filter(|x| hashes.contains(x.as_str()));
-            deps.any(|x| naming.called(n, &x).into_iter().flatten().any(|n| gone.contains(n)))
-        };
-        Ok(ns.iter().filter(|(n, h)| !gone.contains(n.as_str()) && !naming.is_library(n) && calls(n, h)).map(|(n, _)| n.clone()).collect())
+            let mut called: HashSet<&str> = HashSet::new();
+            for x in deps.into_iter().chain(self.members_used(h)) {
+                called.extend(naming.called(user, &x).into_iter().flatten().filter(|n| ns[*n] == x));
+            }
+            called.into_iter().for_each(|n| out.entry(n).or_default().push(user));
+        }
+        Ok(out)
     }
 
     /// Make a turn the `way` it was worked out: the names after it, what it is called, and the set
