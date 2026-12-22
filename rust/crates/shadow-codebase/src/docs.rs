@@ -24,6 +24,7 @@ use shadow_core::error::{DiagParts, Help, Pos, Span};
 use shadow_core::{hash_of, short_hash};
 use shadow_lang::surface::{DocTarget, SourceDoc};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 /// What a named link points at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -485,7 +486,7 @@ impl Codebase {
     /// std), else the one its release record names.
     pub async fn lib_doc_map(&mut self, release: &str) -> CbResult<Option<DocMap>> {
         self.load_lib_docs(release).await?;
-        Ok(self.lib_docs.get(release).cloned().flatten())
+        Ok(self.lib_docs.get(release).cloned().flatten().map(Arc::unwrap_or_clone))
     }
 
     async fn load_lib_docs(&mut self, release: &str) -> CbResult<()> {
@@ -502,7 +503,7 @@ impl Codebase {
             }
             None => None,
         };
-        self.lib_docs.insert(release.to_string(), m);
+        self.lib_docs.insert(release.to_string(), m.map(Arc::new));
         Ok(())
     }
 
@@ -522,8 +523,17 @@ impl Codebase {
             self.doc_cache.insert(key.clone(), v.clone());
         }
         let m = self.get_doc_map_cached(map)?;
-        self.lib_docs.insert(release.to_string(), Some(m));
+        self.lib_docs.insert(release.to_string(), Some(Arc::new(m)));
         Ok(())
+    }
+
+    /// Show the docs of one release for another of the same library, whose own can't be found any
+    /// more. A doc is marked where the code it was written for is not the code in that release.
+    pub fn share_lib_docs(&mut self, from: &str, with: &str) {
+        if let Some(Some(m)) = self.lib_docs.get(from) {
+            let m = m.clone();
+            self.lib_docs.insert(with.to_string(), Some(m));
+        }
     }
 
     fn get_doc_map_cached(&self, h: &str) -> CbResult<DocMap> {
