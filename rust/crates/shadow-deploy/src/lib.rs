@@ -1,5 +1,6 @@
 //! Shadowlang deploys: keys, signatures, the trust log and Hub signatures.
 
+pub mod comments;
 pub mod compare;
 pub mod diff;
 pub mod env;

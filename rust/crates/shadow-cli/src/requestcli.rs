@@ -1,21 +1,128 @@
 //! `shadow request show`: a merge request to read in a terminal. A small one prints every diff,
-//! a large one its outline; named definitions print their own diffs.
+//! a large one its outline; named definitions print their own diffs. `shadow comment`, `reject`
+//! and `reopen`: what someone says about a merge request, a promotion or a trust change.
 
 use crate::format::pad;
 use crate::workspace::{R, Workspace, err};
 use crate::{Args, out, to_v};
 use shadow_core::short_hash;
+use shadow_deploy::comments::{self, About, Comment, Verdict};
 use shadow_deploy::compare::{Entry, Outline};
-use shadow_deploy::requests::{self, View};
+use shadow_deploy::requests::{self, Request, View};
 use std::io::IsTerminal;
 
 /// A request whose diffs show more lines than this prints its outline.
 const WHOLE: usize = 400;
 
-pub(crate) async fn show(ws: &mut Workspace, a: &Args, n: u64, line: &dyn Fn(&requests::Request) -> String, json: bool) -> R<u8> {
+/// What `id` names: a merge request's number, a promotion's `req_..` or a trust change's id.
+pub(crate) async fn named(ws: &Workspace, a: &Args, id: &str) -> R<About> {
+    let n = id.trim_start_matches('#');
+    if n.len() < 16
+        && let Ok(n) = n.parse()
+    {
+        return Ok(About::Request(n));
+    }
+    if !id.starts_with("req_") {
+        return Ok(About::Trust(id.into()));
+    }
+    if let Some(env) = a.flag("env") {
+        return Ok(About::promotion(env, id));
+    }
+    let keys = ws.store.list("pending/").await.map_err(|e| err("store", e.to_string()))?;
+    let env = keys.iter().find_map(|k| k.strip_prefix("pending/")?.strip_suffix(id)?.strip_suffix('/'));
+    env.map(|env| About::promotion(env, id)).ok_or_else(|| err("missing", format!("there is no request {id}")))
+}
+
+/// Say something about it: `verb` is comment, ask, reject or reopen, `--about` the definition, or
+/// the line of one (`chat.send:12`), that a comment is on.
+pub(crate) async fn say(ws: &mut Workspace, a: &Args, verb: &str, about: &About, text: &str, json: bool) -> R<u8> {
+    let mut c = Comment::by(&ws.identity, None, text);
+    if let Some(on) = a.flag("about") {
+        c = point(ws, about, on, c).await?;
+    }
+    let store = ws.store.clone();
+    let store = store.as_ref();
+    let what = about.said();
+    let id = match about {
+        About::Request(n) => n.to_string(),
+        About::Promotion { id, .. } | About::Trust(id) => id.clone(),
+    };
+    let (said, v) = match (verb, about) {
+        ("ask", About::Request(n)) => {
+            let next = format!("no agent can merge it until you say it is fine: shadow request looks-good {n}");
+            (format!("asked for changes to {what}; {next}"), to_v(&requests::ask_changes(store, *n, c).await?))
+        }
+        ("comment", About::Request(n)) => (format!("commented on {what}"), to_v(&requests::comment(store, *n, c).await?)),
+        ("comment", _) => (format!("commented on {what}"), to_v(&comments::comment(store, about, c).await?)),
+        ("reject", _) => {
+            let v = match about {
+                About::Request(n) => to_v(&requests::reject(store, *n, c).await?),
+                _ => to_v(&comments::reject(store, about, c).await?),
+            };
+            (format!("rejected {what}. To open it again: shadow reopen {id}"), v)
+        }
+        ("reopen", About::Request(n)) => (format!("{what} is open again"), to_v(&requests::reopen(store, *n, c).await?)),
+        ("reopen", _) => (format!("{what} is open again"), to_v(&comments::reopen(store, about, c).await?)),
+        _ => return Err(err("usage", format!("{verb} takes the number of a merge request"))),
+    };
+    out(json, &said, v);
+    Ok(0)
+}
+
+/// The comment, on a definition as the request has it, or on one of its lines.
+async fn point(ws: &mut Workspace, about: &About, on: &str, c: Comment) -> R<Comment> {
+    let cb = &mut ws.envs.cb;
+    let (before, after) = comments::versions(cb, about).await?;
+    let (name, line) = match on.rsplit_once(':').map(|(name, k)| (name, k.parse::<u32>())) {
+        Some((name, Ok(k))) => (name, Some(k)),
+        _ => (on, None),
+    };
+    let ns = if after.contains_key(name) { &after } else { &before };
+    let hash = ns.get(name).cloned().ok_or_else(|| err("missing", format!("{} doesn't have {name}", about.said())))?;
+    let quote = match line {
+        Some(k) => Some(comments::line_of(cb, ns, name, k).await?),
+        None => None,
+    };
+    Ok(Comment { name: Some(name.into()), hash: Some(hash), line, quote, ..c })
+}
+
+/// A request in a list: its number, how it stands, what it is and whose.
+pub(crate) fn line(r: &Request) -> String {
+    let state = match &r.closed {
+        Some(d) if d.rejected => "rejected",
+        _ => &r.state,
+    };
+    // Who asked for changes reads it again once it is revised.
+    let (again, wait): (Vec<_>, Vec<_>) = r.asks.iter().filter(|_| r.state == "open").partition(|a| a.rev < r.revisions.len());
+    let names = |xs: Vec<&requests::Ask>| xs.iter().map(|a| a.by.as_str()).collect::<Vec<_>>().join(", ");
+    let mut asks = String::new();
+    if !wait.is_empty() {
+        asks.push_str(&format!("  changes asked for by {}", names(wait)));
+    }
+    if !again.is_empty() {
+        asks.push_str(&format!("  revised for {}", names(again)));
+    }
+    format!("#{:<4} {state:<8} {} -> {}  {}  by {}{asks}", r.n, r.source, r.target, r.title, r.author)
+}
+
+/// What someone said, with what they decided and what it is about.
+pub(crate) fn comment(c: &Comment) -> String {
+    let did = match c.verdict {
+        Some(Verdict::Changes) => " asked for changes",
+        Some(Verdict::Rejected) => " rejected it",
+        Some(Verdict::Reopened) => " opened it again",
+        None => "",
+    };
+    let line = c.line.map(|k| format!(":{k}")).unwrap_or_default();
+    let on = c.name.as_deref().map(|n| format!(" on {n}{line}")).unwrap_or_default();
+    let text = if c.text.is_empty() { String::new() } else { format!(": {}", c.text) };
+    format!("{} {}{did}{on}{text}", c.at, c.author)
+}
+
+pub(crate) async fn show(ws: &mut Workspace, a: &Args, n: u64, asked: &[String], json: bool) -> R<u8> {
     let trust = ws.envs.trust().await?;
     let trust = trust.as_deref();
-    let asked: Vec<&str> = a.pos.iter().skip(3).map(String::as_str).collect();
+    let asked: Vec<&str> = asked.iter().map(String::as_str).collect();
     if !asked.is_empty() {
         let entries = requests::entries(&mut ws.envs.cb, trust, n, None, &asked).await?;
         if let Some(name) = asked.iter().find(|x| !entries.iter().any(|e| e.name == **x)) {
@@ -138,9 +245,7 @@ fn standing(v: &View) -> Vec<String> {
     for h in &v.held {
         t.push(format!("\nconflict: {} ({} ways)", h.name, h.candidates.len()));
     }
-    for c in &v.comments {
-        t.push(format!("\n{} {}{}: {}", c.at, c.author, c.name.as_deref().map(|n| format!(" on {n}")).unwrap_or_default(), c.text));
-    }
+    t.extend(v.comments.iter().map(|c| format!("\n{}", comment(c))));
     if !v.request.looks_good.is_empty() {
         t.push(format!("\nlooks good to {}", v.request.looks_good.join(", ")));
     }
@@ -163,11 +268,19 @@ fn standing(v: &View) -> Vec<String> {
         let by = if a.approved_by.is_empty() { "nobody yet".to_string() } else { a.approved_by.join(", ") };
         t.push(format!("\napprovals: {} of {} ({by})", a.approved_by.len(), a.needed));
     }
+    let ask = v.request.asks.first().filter(|_| v.request.state == "open");
+    if let Some(ask) = ask {
+        t.push(match ask.rev < v.request.revisions.len() {
+            true => format!("\n{} asked for changes, and it was revised since", ask.by),
+            false => format!("\n{} asked for changes: change {}, then shadow request revise {}", ask.by, v.request.source, v.request.n),
+        });
+    }
     if v.source_moved == Some(true) {
         t.push(format!("\n{} has changes this request doesn't offer yet: shadow request revise {}", v.request.source, v.request.n));
     }
     match (&v.blocked, v.mergeable) {
         (Some(b), _) => t.push(format!("\ncan't merge yet: {b}")),
+        (None, true) if ask.is_some() => t.push(format!("\na person can merge it as it is: shadow request merge {}", v.request.n)),
         (None, true) => t.push(format!("\nready: shadow request merge {}", v.request.n)),
         _ => {}
     }

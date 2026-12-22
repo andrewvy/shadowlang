@@ -22,10 +22,11 @@ use serde_json::{Value, json};
 use shadow_codebase::Codebase;
 use shadow_core::hash::{canonical, hash_of, short_hash};
 use shadow_core::{StoredObject, check_object};
+use shadow_deploy::comments::{self, About};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
 use shadow_deploy::records::{Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, record_hash, record_hash_is, request_id_matches};
 use shadow_deploy::requests::{self, Comment, Request};
-use shadow_deploy::trust::parse_trust_key;
+use shadow_deploy::trust::{self, change_ids, parse_trust_key};
 use shadow_deploy::util::now_ms;
 use shadow_deploy::{HubKey, NS_APPROVE, SignedEntry, Trust, pub_key_path, verify_hub};
 use shadow_libs::{Release, check_release_signature, handed_over};
@@ -397,11 +398,11 @@ impl GuardedStore {
     }
 
     /// A pending request carries the person the Hub says asked for it, whatever the client wrote
-    /// there; so do a new merge request and a comment on one (a merge request keeps the person
-    /// who opened it: `check` refuses an update that changes it).
+    /// there; so do a new merge request and a comment (a merge request keeps the person who
+    /// opened it: `check` refuses an update that changes it).
     fn stamped(&self, key: &str, body: String, r#as: Option<&str>, create: bool) -> R<String> {
         let Some(who) = r#as else { return Ok(body) };
-        let request = create && (requests::number_of_key(key).is_some() || requests::comment_key(key).is_some());
+        let request = create && (requests::number_of_key(key).is_some() || comments::place(key).is_some());
         if !key.starts_with("pending/") && !request {
             return Ok(body);
         }
@@ -668,11 +669,7 @@ impl GuardedStore {
         }
         if key.starts_with("pendingtrust/") {
             // Named by 24 hex digits of the entry's hash, in any version this build reads.
-            let named = shadow_core::hash::VERSIONS
-                .iter()
-                .filter(|v| v.status != shadow_core::hash::Status::Refused)
-                .any(|v| shadow_core::hash::try_hash_with(v, &value["entry"]).is_ok_and(|h| key == format!("pendingtrust/{}", &h[4..28])));
-            if !named {
+            if !change_ids(&value["entry"]).iter().any(|id| key == format!("pendingtrust/{id}")) {
                 return Err(guard(format!("{key}: does not match the entry it holds")));
             }
             if !value.get("sigs").is_some_and(Value::is_array) {
@@ -763,6 +760,7 @@ impl GuardedStore {
                 se.entry.get("key").and_then(Value::as_str).unwrap_or("no key")
             )));
         }
+        trust::refuse_rejected(self.inner.as_ref(), &se.entry).await.map_err(|e| guard(e.message()))?;
         let root = self.pinned_root();
         let mut copy = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?.ok_or_else(|| guard("no trust root yet"))?;
         copy.apply(se).map_err(|e| guard(e.message()))
@@ -832,6 +830,8 @@ impl GuardedStore {
             if responsible.contains_key(id) {
                 continue;
             }
+            // What someone rejected isn't carried out, whatever approvals it has.
+            comments::refuse_rejected(self.inner.as_ref(), &About::promotion(env, id)).await.map_err(|e| guard(e.message()))?;
             let req = match self.inner.get(&format!("pending/{env}/{id}")).await {
                 Ok(Some(o)) => serde_json::from_str::<PendingRequest>(&o.body).ok(),
                 _ => None,
@@ -997,8 +997,8 @@ impl ObjectStore for GuardedStore {
 
 /// Merge requests (shadow_deploy::requests): the counter only goes up; a request keeps its
 /// number, kind, branches, author, the person who opened it and its revisions, moves only
-/// open -> closed -> open or open -> merged, and is never changed once merged; a comment is
-/// written once.
+/// open -> closed -> open or open -> merged, and is never changed once merged; a comment
+/// (shadow_deploy::comments) is written once.
 fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_only: bool) -> R<()> {
     if key == "requests/seq" {
         let Some(n) = value.as_u64() else { return Err(guard("requests/seq: expected a number")) };
@@ -1008,15 +1008,12 @@ fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_on
         }
         return Ok(());
     }
-    if let Some((_, _)) = requests::comment_key(key) {
+    if comments::place(key).is_some() {
         if !create_only {
             return Err(guard(format!("{key}: comments are written once")));
         }
         let c: Comment = serde_json::from_value(value.clone()).map_err(|e| guard(format!("{key}: not a comment: {e}")))?;
-        if c.text.trim().is_empty() || c.text.chars().count() > requests::MAX_TEXT || c.author.is_empty() {
-            return Err(guard(format!("{key}: a comment needs an author and some text, at most {} characters", requests::MAX_TEXT)));
-        }
-        return Ok(());
+        return c.problem().map_or(Ok(()), |why| Err(guard(format!("{key}: {why}"))));
     }
     let Some(n) = requests::number_of_key(key) else { return Err(guard(format!("bad request key {key}"))) };
     let r: Request = serde_json::from_value(value.clone()).map_err(|e| guard(format!("{key}: not a request: {e}")))?;
@@ -1034,7 +1031,7 @@ fn check_request(key: &str, value: &Value, cur: Option<&StoredObject>, create_on
         return Err(guard(format!("{key}: not a well-formed request")));
     }
     let Some(cur) = cur else {
-        if r.state != "open" || r.revisions.len() != 1 || !r.looks_good.is_empty() {
+        if r.state != "open" || r.revisions.len() != 1 || !r.looks_good.is_empty() || !r.asks.is_empty() {
             return Err(guard(format!("{key}: a new request is open, with one revision and no marks")));
         }
         return Ok(());

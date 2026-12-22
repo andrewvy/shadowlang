@@ -1,5 +1,5 @@
-//! `GET /v1/deploy/*`: the read-only views of a project's environments, promotion requests
-//! and trust log that the Hub's web pages show.
+//! `/v1/deploy/*`: the views of a project's environments, promotion requests and trust log that
+//! the Hub's web pages show, and what people say about a promotion.
 
 use crate::common;
 
@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use shadow_codebase::{Codebase, EditRequest};
 use shadow_codestore::{ServeStoreOptions, Served, add_token, serve_store};
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
-use shadow_deploy::{EnvRule, Keyring};
+use shadow_deploy::{EnvRule, Keyring, Sign};
 use shadow_store::ObjectStore;
 use shadow_store::http::HttpStore;
 use std::path::PathBuf;
@@ -298,6 +298,107 @@ async fn a_request_the_environment_moved_past_is_closed() {
     let (_, v) = api(&svc.url, &reader, "GET", "/v1/deploy/envs?env=prod", None).await;
     assert_eq!(v["envs"][0]["ns"], json!(ns2));
     assert_eq!(v["envs"][0]["history"].as_array().unwrap().len(), 1);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_promotion_waits_for_a_person_to_reopen_it() {
+    let (svc, dir, mut pk, mut envs, ns2, id) = project().await;
+    let token = |who: &str, scope: &str, envs: Option<Vec<String>>| add_token(&dir, who, &[scope.into()], envs).unwrap();
+    let (ada, agent) = (token("human:ada", "write", None), token("agent:claude", "write", None));
+    let say = async |token: &str, op: &str, body: Value| api(&svc.url, token, "POST", &format!("/v1/deploy/requests/prod/{id}/{op}"), Some(body)).await;
+    let read = async |p: &str| api(&svc.url, &ada, "GET", &format!("/v1/deploy/{p}"), None).await.1;
+    let review = format!("review?env=prod&id={id}");
+
+    // Anyone who may write to it comments; the names in it link to the version it brings.
+    let (s, c) = say(&agent, "comment", json!({ "text": "It adds `api.bye`." })).await;
+    assert_eq!((s, &c["author"], &c["id"]), (200, &json!("agent:claude"), &json!("000001")), "{c}");
+    let v = read(&review).await;
+    assert_eq!((&v["comments"][0]["doc"][0]["spans"][1]["to"], &v["rejected"], &v["open"]), (&json!("api.bye"), &Value::Null, &json!(true)), "{v}");
+    assert_eq!(read("requests").await["requests"][0]["comments"], json!(1));
+    // The same comments by themselves, for a page that has the rest. One on a line says what it was.
+    assert_eq!(read(&format!("requests/prod/{id}/comments")).await["comments"], v["comments"]);
+    let hash = envs.cb.get_ns(&ns2).await.unwrap()["api.bye"].clone();
+    let (s, c) = say(&ada, "comment", json!({ "text": "To whom?", "name": "api.bye", "hash": hash, "line": 1 })).await;
+    assert_eq!((s, c["quote"].as_str().is_some_and(|q| q.starts_with("fn api.bye("))), (200, true), "{c}");
+    // One of them, for a page that only has how it begins.
+    let one = read(&format!("requests/prod/{id}/comments?of=000002")).await;
+    assert_eq!((one["comments"].as_array().map(Vec::len), &one["comments"][0]["text"]), (Some(1), &json!("To whom?")), "{one}");
+    assert_eq!(say(&token("human:bob", "read", None), "comment", json!({ "text": "Hm" })).await.0, 403);
+    assert_eq!(say(&token("agent:dev", "write", Some(vec!["dev".into()])), "comment", json!({ "text": "Hm" })).await.0, 403);
+    assert_eq!(say(&ada, "reopen", json!({})).await.0, 400, "nobody rejected it");
+    assert_eq!(api(&svc.url, &ada, "POST", "/v1/deploy/requests/prod/req_0/comment", Some(json!({ "text": "Hm" }))).await.0, 404);
+
+    // Rejected, it is closed, though its environment is still as it was, and nobody can approve it.
+    let lk = store(&svc, &agent).approval_link("prod", &id).await.unwrap().split("#k=").nth(1).unwrap().to_string();
+    let shown = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
+    let (s, c) = say(&ada, "reject", json!({ "text": "Not before **Monday**" })).await;
+    assert_eq!((s, &c["verdict"]), (200, &json!("rejected")), "{c}");
+    assert_eq!(read("requests").await["requests"], json!([]));
+    let closed = read("requests?state=closed").await;
+    let mine = closed["requests"].as_array().unwrap().iter().find(|r| r["id"] == json!(id)).expect("it is among the closed ones");
+    assert_eq!(
+        (&mine["outcome"], &mine["rejected"]["author"], &mine["rejected"]["text"]),
+        (&json!("rejected"), &json!("human:ada"), &json!("Not before Monday"))
+    );
+    let v = read(&review).await;
+    assert_eq!((&v["open"], &v["outcome"], &v["reopens"], v["evidence"].is_object()), (&json!(false), &json!("rejected"), &json!(true), true), "{v}");
+    assert_eq!(say(&ada, "reject", json!({})).await.0, 400, "it is rejected already");
+    let approve = async |pk: &mut FakePasskey, shown: &Value| {
+        let body = json!({ "k": lk, "assertion": pk.assert(&shown["request"]) }).to_string();
+        let r = reqwest::Client::new().post(format!("{}/ui/approve/prod/{id}", svc.url)).header("content-type", "application/json").body(body);
+        r.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(approve(&mut pk, &shown).await, 400);
+
+    // Asking again says who rejected it and why. The agent can't reopen it, in any way.
+    let e = envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.err().expect("a refusal");
+    assert_eq!((e.code.as_str(), &e.detail["request"], &e.detail["env"]), ("rejected", &json!(id), &json!("prod")), "{}", e.text);
+    assert!(e.text.contains("human:ada rejected") && e.text.contains("Not before Monday"), "{}", e.text);
+    assert_eq!(say(&agent, "reopen", json!({})).await.0, 403);
+    for author in ["agent:claude", "human:ada"] {
+        let c = json!({ "author": author, "text": "", "verdict": "reopened", "at": "now" }).to_string();
+        assert!(envs.cb.store.put_if_absent(&format!("comments/env/prod/{id}/000004"), &c).await.is_err(), "{author}");
+    }
+    assert!(envs.pending_requests(None).await.unwrap().is_empty());
+
+    // A person reopens it, and it goes on as before.
+    assert_eq!(say(&ada, "reopen", json!({ "text": "It is Monday" })).await.0, 200);
+    let v = read(&review).await;
+    assert_eq!((&v["open"], &v["reopens"], v["comments"].as_array().map(Vec::len)), (&json!(true), &json!(false), Some(4)), "{v}");
+    let shown = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
+    assert_eq!(approve(&mut pk, &shown).await, 200);
+    envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.unwrap();
+    // Done, people can still talk about it, but there is nothing left to reject.
+    assert_eq!(say(&ada, "comment", json!({ "text": "Thanks" })).await.0, 200);
+    let (s, e) = say(&ada, "reject", json!({})).await;
+    assert_eq!((s, &e["error"]["code"]), (400, &json!("stale")), "{e}");
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approved_promotion_that_someone_rejects_doesnt_land() {
+    let (svc, dir, mut pk, mut envs, ns2, id) = project().await;
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let lk = store(&svc, &ada).approval_link("prod", &id).await.unwrap().split("#k=").nth(1).unwrap().to_string();
+    let shown = post(&svc.url, &format!("/ui/review/prod/{id}"), &lk, json!({})).await;
+    post(&svc.url, &format!("/ui/approve/prod/{id}"), &lk, json!({ "assertion": pk.assert(&shown["request"]) })).await;
+    api(&svc.url, &ada, "POST", &format!("/v1/deploy/requests/prod/{id}/reject"), Some(json!({ "text": "Stop" }))).await;
+    let e = envs.promote("prod", &ns2, "agent:claude", PromoteOptions::default()).await.err().expect("a refusal");
+    assert_eq!(e.code, "rejected");
+    // Nor by writing the environment's record: what it is made of was approved, and rejected since.
+    let before = envs.cb.store.get("refs/env/prod").await.unwrap().unwrap();
+    let approval = envs.approvals_for("prod", &id).await.unwrap().remove(0);
+    let (rec, _) = envs.get("prod").await.unwrap().unwrap();
+    let r = envs.pending("prod", &id).await.unwrap().unwrap();
+    let mut next = rec.clone();
+    (next.seq, next.ns, next.entries, next.approvals) = (rec.seq + 1, r.ns.clone(), r.entries.clone(), Some(vec![approval]));
+    next.prev = Some(shadow_deploy::records::record_hash(&rec));
+    let key = envs.keys.ensure("agent:claude").await.unwrap();
+    (next.signer, next.key_id, next.hub, next.sig) = ("agent:claude".into(), Some(key.key_id.clone()), None, Value::Null);
+    next.sig = key.sign(&shadow_deploy::signed_bytes(&next.unsigned()), shadow_deploy::records::NS_RECORD).unwrap().to_value();
+    let e = envs.cb.store.put_if_match("refs/env/prod", &next.to_value().to_string(), Some(&before.etag)).await.unwrap_err();
+    assert!(e.to_string().contains("human:ada rejected request"), "{e}");
     svc.close().await;
 }
 

@@ -137,6 +137,54 @@ async fn an_agent_proposes_the_hub_key_move_and_a_person_approves_it_with_a_pass
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_change_doesnt_land_until_a_person_reopens_it() {
+    let dir = tmp();
+    let svc = start(dir.clone()).await;
+    let mut morgan = FakePasskey::new(&svc.url);
+    setup(&svc, &mut morgan).await;
+    let agent_token = add_token(&dir, "agent:laptop", &["write".into()], None).unwrap();
+    let ada = add_token(&dir, "human:ada", &["write".into()], None).unwrap();
+    let agent = store(&svc, &agent_token);
+    let mut op = Map::new();
+    op.insert("op".into(), json!("env"));
+    op.insert("env".into(), json!("live"));
+    op.insert("rule".into(), json!({ "approve": "always", "min": 1 }));
+    let (id, entry) = propose(agent.as_ref(), op, "agent:laptop").await;
+    let say = async |token: &str, op: &str, text: &str| {
+        common::api(&svc.url, token, "POST", &format!("/v1/deploy/trust/{id}/{op}"), Some(json!({ "text": text }))).await.0
+    };
+    let pending = async || common::api(&svc.url, &ada, "GET", "/v1/deploy/trust", None).await.1["trust"]["pending"][0].clone();
+    let k = key_of(link(&svc, &agent_token, &id).await.1["url"].as_str().unwrap());
+    let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+
+    assert_eq!(say(&agent_token, "comment", "So that people look first").await, 200);
+    assert_eq!(say(&ada, "reject", "Not yet").await, 200);
+    let p = pending().await;
+    assert_eq!(
+        (&p["comments"][0]["text"], &p["rejected"]["author"], &p["rejected"]["text"]),
+        (&json!("So that people look first"), &json!("human:ada"), &json!("Not yet")),
+        "{p}"
+    );
+    // Nobody approves it on its page, and a signed entry written straight into the log is refused.
+    for (what, body) in [("review", json!({})), ("approve", json!({ "assertion": morgan.assert(&review["request"]) }))] {
+        let e = post(&svc.url, &format!("/ui/{what}-trust/{id}"), &k, body).await.unwrap_err();
+        assert!(e.contains("human:ada rejected trust change") && e.contains("Not yet"), "{e}");
+    }
+    let signed = json!({ "entry": entry, "sigs": [morgan.sign_entry(&entry)] }).to_string();
+    let e = agent.put_if_absent("trust/000001", &signed).await.unwrap_err();
+    assert!(e.to_string().contains("human:ada rejected"), "{e}");
+
+    assert_eq!(say(&agent_token, "reopen", "").await, 403);
+    assert_eq!(say(&ada, "reopen", "").await, 200);
+    assert_eq!(pending().await["rejected"], Value::Null);
+    let review = post(&svc.url, &format!("/ui/review-trust/{id}"), &k, json!({})).await.unwrap();
+    let done = post(&svc.url, &format!("/ui/approve-trust/{id}"), &k, json!({ "assertion": morgan.assert(&review["request"]) })).await.unwrap();
+    assert_eq!(done["done"], json!(true), "{done}");
+    assert_eq!(say(&ada, "reject", "Too late").await, 400);
+    svc.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn env_branch_and_revoke_changes_wait_for_enough_people_and_stale_ones_dont_land() {
     let dir = tmp();
     let svc = start(dir.clone()).await;

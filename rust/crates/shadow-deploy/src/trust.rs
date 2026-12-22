@@ -10,6 +10,7 @@
 //! Entries are kept as the JSON they were read as, so their hashes are exactly
 //! what their writer computed; typed views are read from them.
 
+use crate::comments::{self, About};
 use crate::sshsig::parse_public_key;
 use crate::util::{iso_now, now_ms, parse_iso, sha256};
 use crate::webauthn::{Assertion, WebAuthnCredential, verify_assertion};
@@ -17,6 +18,7 @@ use crate::{Result, err, store_err};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use shadow_core::hash::{Status, VERSIONS, try_hash_with};
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_store::ObjectStore;
 
@@ -1148,10 +1150,31 @@ fn entry_text(se: &SignedEntry) -> String {
     serde_json::to_string(se).unwrap_or_default()
 }
 
-/// Append an entry after checking it locally. Create-only, so two writers cannot both extend the log.
+/// The id a trust change waits under for its signatures (`pendingtrust/<id>`).
+pub fn change_id(entry: &Value) -> String {
+    hash_of(entry)[4..28].to_string()
+}
+
+/// The ids it may wait under: one for each hash version this build reads.
+pub fn change_ids(entry: &Value) -> Vec<String> {
+    let read = VERSIONS.iter().filter(|v| v.status != Status::Refused);
+    read.filter_map(|v| try_hash_with(v, entry).ok()).map(|h| h[4..28].to_string()).collect()
+}
+
+/// Err when someone rejected this entry while it waited.
+pub async fn refuse_rejected(store: &dyn ObjectStore, entry: &Value) -> Result<()> {
+    for id in change_ids(entry) {
+        comments::refuse_rejected(store, &About::Trust(id)).await?;
+    }
+    Ok(())
+}
+
+/// Append an entry after checking it locally. Create-only, so two writers cannot both extend the
+/// log. One that someone rejected while it waited doesn't land.
 pub async fn append_trust(store: &dyn ObjectStore, trust: &mut Trust, se: SignedEntry) -> Result<()> {
     let seq = se.entry.get("seq").and_then(Value::as_i64).unwrap_or(-1);
     let text = entry_text(&se);
+    refuse_rejected(store, &se.entry).await?;
     trust.apply(se)?;
     if !store.put_if_absent(&trust_seq_key(seq), &text).await.map_err(store_err)? {
         return Err(err("raced", format!("trust entry {seq} was written by someone else first; reload and retry")));
