@@ -504,6 +504,10 @@ impl<'a> S<'a> {
                     }
                     return Ok(true);
                 }
+                // A table, a field path, an asset or a recipe: the same one or not.
+                if sh.td.variants.is_none() {
+                    return self.seen.rt.equal(a, b);
+                }
                 let (Value::Ctor(x), Value::Ctor(y)) = (a, b) else { return Ok(false) };
                 if x.c != y.c {
                     return Ok(false);

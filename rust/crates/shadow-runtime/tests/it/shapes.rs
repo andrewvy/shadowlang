@@ -37,6 +37,26 @@ fn back(): Bool { let found: Result<Two<Int, Text>, HttpError> = Json.decode(Jso
 }
 
 #[test]
+fn tables_paths_and_recipes_are_equal_to_themselves() {
+    check(
+        r#"
+type One = { a: Int, b: Int }
+table ones: Table<Int, One>
+table others: Table<Int, One>
+fn a(): Field<One, Int> { .a }
+fn b(): Field<One, Int> { .b }
+fn work(n: Int): Text { Int.toText(n) }
+fn same<a: Eq>(x: a, y: a): Bool { Eq.eq(x, y) }
+
+fn tables(): List<Bool> { [same(ones, ones), same(ones, others)] }
+fn paths(): List<Bool> { [same(a(), a()), same(a(), b()), same([Some(a())], [Some(a())])] }
+fn recipes(): List<Bool> { [same(Derived.of(work, 1), Derived.of(work, 1)), same(Derived.of(work, 1), Derived.of(work, 2))] }
+"#,
+        &[("tables", "[true, false]"), ("paths", "[true, false, true]"), ("recipes", "[true, false]")],
+    );
+}
+
+#[test]
 fn a_record_literal_runs_its_fields_as_they_are_written() {
     check(
         r#"

@@ -4,6 +4,7 @@
 
 mod batch;
 mod cache;
+mod cannot_run;
 mod changes;
 mod docs;
 mod effects;

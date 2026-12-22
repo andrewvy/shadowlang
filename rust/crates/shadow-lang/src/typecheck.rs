@@ -12,6 +12,7 @@ use crate::core::{
     builtin, builtin_typedef, eff_head, eff_param_index, effect_info, flat_bounds, grant_covers, is_eff_param, is_local_eff, local_eff, map_children,
     parse_local_eff, subst_params, tables, wrappable_ops,
 };
+use crate::kept::{Kept, unkept};
 use crate::labels::{LabelContext, check_labels};
 use crate::regions;
 use crate::resolve::{ONE_TYPE_EACH, js_cmp, sort_effects, suggest};
@@ -262,6 +263,17 @@ struct Handles {
     at: Option<Arc<NodeSpan>>,
 }
 
+/// A use of a built-in function with a rule about its types or effects that its signature doesn't
+/// say, looked at once all of them are known.
+struct Ruled {
+    name: String,
+    /// The type it has here.
+    sig: Type,
+    /// Where its arguments are, if it is called where it is named.
+    args: Vec<Option<Arc<NodeSpan>>>,
+    at: Option<Arc<NodeSpan>>,
+}
+
 /// What an occurs check looks for.
 #[derive(Clone, Copy)]
 enum Sought<'a> {
@@ -315,6 +327,10 @@ pub struct Checker<'e> {
     sets: Vec<EffectSets>,
     /// The handlers of local effects in the body, with what they are put around.
     handlers: Vec<Handles>,
+    /// The uses of built-in functions in the body that `check_ruled` looks at.
+    ruled: Vec<Ruled>,
+    /// The built-in function that is being called: any other is used as a value.
+    called: Option<usize>,
     clauses: Vec<ClauseCx>,
     current: Option<(Type, Type, Expectation)>,
     /// The type inferred for each expression, for the label check that runs after.
@@ -394,6 +410,7 @@ pub fn check_term(name: &str, d: &TermDef, is_test: bool, env: &dyn TypeEnv) -> 
     c.solve_effects().map_err(diag)?;
     c.name_each_once().map_err(diag)?;
     c.reach_handlers().map_err(diag)?;
+    c.check_ruled(sig_eff.iter().any(|e| e == "Durable")).map_err(diag)?;
     let performed = c.expand_effects(lam_eff);
     // Tests run under the fake test handler set, so they may use any granted effect.
     // A local effect must be handled, in a test too.
@@ -507,6 +524,8 @@ impl<'e> Checker<'e> {
             flows: HashSet::new(),
             sets: vec![],
             handlers: vec![],
+            ruled: vec![],
+            called: None,
             clauses: vec![],
             current: None,
             types: HashMap::new(),
@@ -984,6 +1003,147 @@ impl<'e> Checker<'e> {
                         "to handle {} here, name it in the type of the function that performs it, as in `f: fn() -> Unit / {{{example}, {p}}}`",
                         tick(&name)
                     ))]),
+                &[],
+            ));
+        }
+        Ok(())
+    }
+
+    /// The error for a built-in function that can only be called and is used as a value: what it
+    /// keeps, a function's name or a reason, has to be written in the call.
+    fn only_called(&self, name: &str) -> Option<CErr> {
+        let (id, why, example) = match name {
+            "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" => {
+                ("S0406", "a job is kept by its function's name, so the call has to name it", "fn(id) => Jobs.enqueue(users.sendWelcome, id)")
+            }
+            "Workflows.start" => {
+                ("S0406", "a workflow is kept by its function's name, so the call has to name it", "fn(id) => Workflows.start(orders.fulfil, id)")
+            }
+            "Derived.of" => ("S0407", "a recipe is kept by its work's name, so the call has to name it", "fn(job) => Derived.of(image.coverWork, job)"),
+            "declassify" | "asPublic" => (
+                "S0327",
+                "the reason shows in review and in the effect evidence, so it has to be written in the call",
+                "fn(token) => declassify(token, \"sign the webhook payload\")",
+            ),
+            _ => return None,
+        };
+        let parts =
+            DiagParts::default().label("used as a value").note(why).help(vec![Help::msg(format!("pass a function that calls it, as in {}", tick(example)))]);
+        Some(self.fail(id, format!("{} can only be called", tick(name)), parts, &[]))
+    }
+
+    /// Refuse a function with trait bounds where only its name is kept: the impls it is used with
+    /// here would be lost.
+    fn kept_by_name(&self, by: &str, id: &str, noun: &str, f: &Expr) -> CR<()> {
+        let Some(bound) = self.wants.get(&key(f)).and_then(|w| w.items.first()) else { return Ok(()) };
+        let bound = tick(&self.trait_name(&bound.trait_));
+        let span = f.span.clone().or_else(|| self.at.clone());
+        Err(self.fail(
+            id,
+            format!("{} needs a function without trait bounds", tick(by)),
+            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
+                .label(format!("this one takes any type with {bound}"))
+                .note(format!("a {noun} is kept by its function's name, so which impl of {bound} to run it with would be lost"))
+                .help(vec![Help::msg("write a function for the type it is used with here that calls this one, and pass that by name")]),
+            &[],
+        ))
+    }
+
+    /// The rules of built-in functions that their signatures don't say. `workflow`: this
+    /// definition runs in one.
+    fn check_ruled(&mut self, workflow: bool) -> CR<()> {
+        for r in std::mem::take(&mut self.ruled) {
+            let Type::Fn { params, ret, eff } = self.zonk(&r.sig) else { continue };
+            let at = |i: usize| r.args.get(i).cloned().flatten().or_else(|| r.at.clone());
+            let kept = |t: &Type, kept: Kept| unkept(t, kept, &|h| self.env.type_def(h));
+            match r.name.as_str() {
+                "Secrets.hmac" | "Secrets.deriveHmac" => {
+                    let Some(Type::Named { args: Some(a), .. }) = params.get(1) else { continue };
+                    if matches!(&a[..], [Type::Text | Type::Var { .. }]) || matches!(&a[..], [Type::Named { h, .. }] if h == "Bytes") {
+                        continue;
+                    }
+                    return Err(self.fail(
+                        "S0302",
+                        format!("{} takes a key of text or bytes", tick(&r.name)),
+                        DiagParts { span: at(1).as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("this is a {}", tick(&self.show(&params[1]))))
+                            .help(vec![Help::msg("pass a `Secret<Text>` or a `Secret<Bytes>`")]),
+                        &[],
+                    ));
+                }
+                "Derived.of" => {
+                    let output = if let Type::Named { args: Some(a), .. } = &*ret { a.first() } else { None };
+                    for (what, t, i) in [("input", params.get(1), 1), ("output", output, 0)] {
+                        let Some(bad) = t.and_then(|t| kept(t, Kept::Recipe)) else { continue };
+                        return Err(self.fail(
+                            "S0407",
+                            format!("a recipe's {what} must be plain data"),
+                            DiagParts { span: at(i).as_deref().map(span_of_node), ..Default::default() }
+                                .label(format!("this holds {bad}"))
+                                .note("a recipe's input is hashed into its key and its output is kept by that key, so both must be data: no functions, tables, requests or secrets")
+                                .help(vec![Help::msg("pass the data the work needs, such as an asset, numbers and text, in a record")]),
+                            &[],
+                        ));
+                    }
+                }
+                "Jobs.enqueue" | "Jobs.enqueueAt" | "Jobs.enqueueOnce" | "Workflows.start" | "Workflows.signal" => {
+                    let Some(bad) = params.last().and_then(|t| kept(t, Kept::Message)) else { continue };
+                    let whose = if r.name.starts_with("Jobs.") {
+                        "a job's argument"
+                    } else if r.name == "Workflows.start" {
+                        "a workflow's argument"
+                    } else {
+                        "a signal's value"
+                    };
+                    return Err(self.fail(
+                        "S0406",
+                        format!("{whose} must be plain data"),
+                        DiagParts { span: at(params.len() - 1).as_deref().map(span_of_node), ..Default::default() }
+                            .label(format!("this holds {bad}"))
+                            .note("it is written down and read back later, maybe by another server, and what an event in markup sends may be a function")
+                            .help(vec![Help::msg("pass the data the markup is made from, and make the markup from it there")]),
+                        &[],
+                    ));
+                }
+                "Task.race" | "Task.timeout" if workflow => {
+                    return Err(self.fail(
+                        "S0336",
+                        format!("{} can't run in a workflow", tick(&r.name)),
+                        DiagParts { span: r.at.as_deref().map(span_of_node), ..Default::default() }
+                            .label("what this gives depends on timing")
+                            .note("`Durable` in the signature says that this runs in a workflow, which runs its code again after each wait and has to take the same path every time")
+                            .help(vec![Help::msg("wait with `Durable.wait` and a time limit, or run the branches with `Durable.all`")]),
+                        &[],
+                    ));
+                }
+                _ => self.check_branches(&r, &eff)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `Task` call whose branches perform an effect that only a handler around the call
+    /// could answer (S0336). An operation that never returns is fine: it ends the branch, and the
+    /// call with it.
+    fn check_branches(&mut self, r: &Ruled, eff: &[String]) -> CR<()> {
+        for e in eff.iter().filter(|e| is_local_eff(e)) {
+            let td = self.type_def(&parse_local_eff(e).0)?;
+            let answers = |t: &Type| matches!(t, Type::Fn { ret, .. } if !matches!(**ret, Type::Never));
+            if !td.record.iter().flatten().any(|(_, t)| answers(t)) {
+                continue;
+            }
+            let shown = tick(&self.show_effect(e));
+            let from = self.effect_origins().into_iter().find(|(x, _)| x == e).map(|(_, (span, _))| span);
+            let call = r.at.as_deref().map(span_of_node);
+            let labels = from.filter(|s| Some(*s) != call).map(|span| Label { span, message: format!("this performs {shown}") });
+            return Err(self.fail(
+                "S0336",
+                format!("a branch of {} performs {shown} for a handler outside it", tick(&r.name)),
+                DiagParts { span: call, ..Default::default() }
+                    .label("its branches run at the same time")
+                    .labels(labels.into_iter().collect())
+                    .note("a handler around the call would answer the branches in an order that depends on timing, and so would the state it keeps")
+                    .help(vec![Help::msg(format!("handle {shown} inside the branch, or perform it before the call and pass the answer in"))]),
                 &[],
             ));
         }
@@ -1639,6 +1799,13 @@ impl<'e> Checker<'e> {
                     self.want(e, items, name.clone());
                 }
                 self.note_sets(&t, Some(e));
+                let called = self.called.take() == Some(key(e));
+                if !called && let Some(refused) = self.only_called(name) {
+                    return Err(refused);
+                }
+                if has_rule(name) {
+                    self.ruled.push(Ruled { name: name.clone(), sig: t.clone(), args: vec![], at: self.at.clone() });
+                }
                 Ok(t)
             }
             ExprKind::Method { trait_, m: mname, .. } => {
@@ -2247,7 +2414,13 @@ impl<'e> Checker<'e> {
     }
 
     fn infer_call(&mut self, e: &Expr, f: &Expr, args: &[Expr], using: Option<&[Expr]>, locals: &[Type], effs: &mut Effs) -> CR<Type> {
+        let built_in = matches!(f.k, ExprKind::Builtin { .. });
+        self.called = built_in.then(|| key(f));
+        let ruled = self.ruled.len();
         let ft0 = self.infer(f, locals, effs)?;
+        if built_in && let Some(r) = self.ruled.get_mut(ruled) {
+            r.args = args.iter().map(|x| x.span.clone()).collect();
+        }
         let ft = self.resolve(&ft0);
         if using.is_some_and(|u| !u.is_empty()) {
             self.apply_using(f, using.unwrap())?;
@@ -2396,10 +2569,12 @@ impl<'e> Checker<'e> {
                     &[],
                 ));
             }
+            if let Some(job) = job_at.and_then(|i| args.get(i)) {
+                self.kept_by_name(fname, "S0406", noun, job)?;
+            }
             if fname == "Derived.of" {
                 // A recipe is kept by its work's name and its input as data: the key is their hash.
-                let work = args.first();
-                if let Some(w) = work
+                if let Some(w) = args.first()
                     && !matches!(&w.k, ExprKind::Ref { d: None, .. } | ExprKind::CRef { d: None, .. } | ExprKind::BRef { d: None, .. })
                 {
                     let span = w.span.clone().or_else(|| self.at.clone());
@@ -2413,24 +2588,8 @@ impl<'e> Checker<'e> {
                         &[],
                     ));
                 }
-                let input = self.zonk(&arg_types[1]);
-                let output = match self.zonk(ret) {
-                    Type::Named { args: Some(a), .. } => a.first().cloned().unwrap_or(Type::Unit),
-                    _ => Type::Unit,
-                };
-                for (what, t, at) in [("input", &input, args.get(1)), ("output", &output, work)] {
-                    if let Some(bad) = not_plain_data(t) {
-                        let span = at.and_then(|a| a.span.clone()).or_else(|| self.at.clone());
-                        return Err(self.fail(
-                            "S0407",
-                            format!("a recipe's {what} must be plain data"),
-                            DiagParts { span: span.as_deref().map(span_of_node), ..Default::default() }
-                                .label(format!("this holds {bad}"))
-                                .note("a recipe's input is hashed into its key and its output is kept by that key, so both must be data: no functions, tables, requests or secrets")
-                                .help(vec![Help::msg("pass the data the work needs, such as an asset, numbers and text, in a record")]),
-                            &[],
-                        ));
-                    }
+                if let Some(work) = args.first() {
+                    self.kept_by_name(fname, "S0407", "recipe", work)?;
                 }
             }
             if fname == "declassify" || fname == "asPublic" {
@@ -3419,6 +3578,17 @@ impl<'e> Checker<'e> {
                 &[],
             ));
         }
+        // A table and a field path have no structure to derive from: two of them are the same or not.
+        if td.record.is_none() && td.variants.is_none() && trait_ != "Eq" {
+            return Err(self.fail(
+                "S0321",
+                format!("{} has no {}", tick(&outer), tick(&tn)),
+                DiagParts::default()
+                    .label(format!("{} needs {}", tick(&w.via), tick(&format!("{tn}<{outer}>"))))
+                    .note(format!("{} comes from a type's structure only for data", tick(&tn))),
+                &[],
+            ));
+        }
         let mut fields: Vec<Type> = td.record.iter().flatten().map(|(_, t)| t.clone()).collect();
         for (_, ts) in td.variants.iter().flatten() {
             fields.extend(ts.iter().cloned());
@@ -3575,7 +3745,8 @@ impl<'e> Checker<'e> {
         let all: Option<Vec<(String, usize)>> = match &r {
             Type::Option { .. } => Some(vec![("Some".into(), 1), ("None".into(), 0)]),
             Type::Bool => Some(vec![("true".into(), 0), ("false".into(), 0)]),
-            Type::Named { h, .. } => Some(self.type_def(h)?.variants.unwrap_or_default().into_iter().map(|(n, a)| (n, a.len())).collect()),
+            // A record has no constructors: it takes a `_` arm, as a number does.
+            Type::Named { h, .. } => self.type_def(h)?.variants.map(|vs| vs.into_iter().map(|(n, a)| (n, a.len())).collect()),
             _ => None,
         };
         // A constructor counts as covered if some arm matches it with only irrefutable sub-patterns.
@@ -3718,20 +3889,21 @@ fn find_resume(e: &Expr) -> Option<&Expr> {
     }
 }
 
-/// What in a type is not plain data, for a recipe's input and output: a function, a table, a
-/// request or response, or a secret. Plain records and variants are checked when the recipe runs.
-fn not_plain_data(t: &Type) -> Option<String> {
-    match t {
-        Type::Fn { .. } => Some("a function".into()),
-        Type::Request | Type::Response => Some("a request or response".into()),
-        Type::List { a } | Type::Option { a } => not_plain_data(a),
-        Type::Named { h, args } => match h.as_str() {
-            "Secret" => Some("a secret".into()),
-            "Table" | "Field" | "TableRow" => Some("a table".into()),
-            _ => args.iter().flatten().find_map(not_plain_data),
-        },
-        _ => None,
-    }
+/// Built-in functions that `check_ruled` has a rule for.
+fn has_rule(name: &str) -> bool {
+    name.starts_with("Task.")
+        || matches!(
+            name,
+            "Durable.all"
+                | "Secrets.hmac"
+                | "Secrets.deriveHmac"
+                | "Derived.of"
+                | "Jobs.enqueue"
+                | "Jobs.enqueueAt"
+                | "Jobs.enqueueOnce"
+                | "Workflows.start"
+                | "Workflows.signal"
+        )
 }
 
 /// Builtins that take an origin first and perform `Net` on it: a request that changes something

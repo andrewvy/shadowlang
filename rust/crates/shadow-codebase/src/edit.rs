@@ -13,6 +13,7 @@ use shadow_core::error::{DiagParts, Help, Label as ELabel, ShadowError, Span};
 use shadow_core::hash::utf16_cmp;
 use shadow_core::{canonical, hash_of, short_hash};
 use shadow_lang::core::{def_hash, direct_deps, map_expr, map_term_types, map_type, walk_expr, walk_term_types, walk_type};
+use shadow_lang::kept::{Kept, unkept};
 use shadow_lang::lint::{Finding, LintConfig, apply_levels, lint_type};
 use shadow_lang::print::print_type;
 use shadow_lang::resolve::{ResolvedTable, resolve_table_decl, resolve_term_decl, resolve_type_decl};
@@ -1586,7 +1587,7 @@ impl Codebase {
     /// A table definition from a resolved declaration. Each migration must be a pure, non-generic
     /// function of one argument, and every old shape must lead to the row type.
     async fn table_from(&mut self, t: &ResolvedTable, hash_of_name: &(dyn Fn(&str) -> CbResult<Option<String>> + Send + Sync)) -> CbResult<TableDef> {
-        // Rows are data: no function may hide anywhere inside the row type.
+        // Rows are data: nothing that a table can't hold may hide anywhere inside the row type.
         let mut named: Vec<String> = vec![];
         walk_type(&t.row, &mut |x| {
             if let Type::Named { h, .. } = x {
@@ -1596,40 +1597,12 @@ impl Codebase {
         self.preload(named).await?;
         let empty = NsMap::new();
         let show = |cb: &Codebase, x: &Type| print_type(x, &NsNames::new(cb, &empty, &[]), None, &[]);
-        fn has_fn(cb: &Codebase, x: &Type, seen: &mut HashSet<String>) -> bool {
-            match x {
-                Type::Fn { .. } => true,
-                Type::List { a } | Type::Option { a } => has_fn(cb, a, seen),
-                Type::Named { h, args } => {
-                    for a in args.iter().flatten() {
-                        if has_fn(cb, a, seen) {
-                            return true;
-                        }
-                    }
-                    if !seen.insert(h.clone()) {
-                        return false;
-                    }
-                    let d = cb.def(h);
-                    let Def::Type(td) = &*d else { return false };
-                    for (_, ft) in td.record.iter().flatten() {
-                        if has_fn(cb, ft, seen) {
-                            return true;
-                        }
-                    }
-                    for (_, ts) in td.variants.iter().flatten() {
-                        for ft in ts {
-                            if has_fn(cb, ft, seen) {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                }
-                _ => false,
-            }
-        }
-        if has_fn(self, &t.row, &mut HashSet::new()) {
-            return Err(check_err(&t.name, format!("rows are data, and {} holds a function, which cannot be stored", show(self, &t.row)), None));
+        let type_def = |h: &str| match &*self.def(h) {
+            Def::Type(td) => Some(td.clone()),
+            _ => None,
+        };
+        if let Some(bad) = unkept(&t.row, Kept::Row, &type_def) {
+            return Err(check_err(&t.name, format!("rows are data, and {} holds {bad}, which cannot be stored", show(self, &t.row)), None));
         }
         let fn_hash = |e: &Expr, pos| -> CbResult<String> {
             match &e.k {

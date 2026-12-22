@@ -5,6 +5,7 @@
 
 pub mod core;
 pub mod diagnostics;
+pub mod kept;
 pub mod labels;
 pub mod lexer;
 pub mod lint;

@@ -514,7 +514,7 @@ fn notes.many(ids: List<Text>): List<Text> / {Db} {
 }
 ```
 
-`Task.both` and `Task.all` run their functions at once and give back every result, in order. `Task.map` is `List.map` with up to 8 calls in flight. `Task.race` keeps the first to succeed, and `Task.timeout(800, f)` answers `None` if `f` takes longer than 800 ms. For rows, `Table.getMany(table, keys)` reads them all in one trip.
+`Task.both` and `Task.all` run their functions at once and give back every result, in order. `Task.map` is `List.map` with up to 8 calls in flight. `Task.race` keeps the first to succeed, and `Task.timeout(800, f)` answers `None` if `f` takes longer than 800 ms. `Task.race` needs at least one function: with an empty list it fails, as there is nothing to give back. For rows, `Table.getMany(table, keys)` reads them all in one trip.
 
 - **There are no future or promise values.** You get plain results back, so nothing can be forgotten, stored, or keep running after the request ends. Work that should outlive the request is a job (section 9).
 - **Concurrency isn't an effect.** A `Task` call performs exactly what its functions perform, so `notes.pair` needs only `{Db}`. `Task.timeout` adds `Clock`, because it reads the time.
@@ -1608,7 +1608,7 @@ fn members.join(id: Text, email: Text): Response / {Db, Jobs, Log} {
 }
 ```
 
-**Jobs.** `Jobs.enqueue(f, x)` queues `f(x)` to run after the request has answered. `f` must be a top-level function that takes one argument, and `x` must be plain data (no functions). `Jobs.enqueueAt(at, f, x)` waits until `at` (milliseconds since 1970, like `Clock.now()`), and `Jobs.enqueueOnce(key, f, x)` queues only if no job with that key is waiting or running, returning `true` when it queued.
+**Jobs.** `Jobs.enqueue(f, x)` queues `f(x)` to run after the request has answered. `f` must be a top-level function that takes one argument, written in the call by its name and without trait bounds, and `x` must be plain data (no functions, no markup). `Jobs.enqueueAt(at, f, x)` waits until `at` (milliseconds since 1970, like `Clock.now()`), and `Jobs.enqueueOnce(key, f, x)` queues only if no job with that key is waiting or running, returning `true` when it queued.
 
 - **Effects add up.** Queuing a job needs the `Jobs` effect, and the job's own effects count as the caller's: `members.join` declares `Db` and `Log` because `members.welcome` performs them. So promote checks a job's effects against the environment's grants like any other call.
 - **Jobs run the current code.** A job is queued by name. If a promote changes `members.welcome`, jobs still waiting run the new version. Promote refuses to remove or change the argument type of a function that has jobs waiting; drop them with `shadow jobs drop <env> <function>` or `shadow promote --drop-pending <function>`. A workflow that started before such a promote may still queue a job after it: that job runs the old function, since its argument is of the old type.
@@ -2146,6 +2146,8 @@ fn reading(): Result<Int, Text> { catch(fn() => atLeastZero(onFire)) }
 ```
 
 `atLeastZero(fn() => 0 - 4)` is `0`, and `reading()` is `Err("the disk is on fire")`: `{e}` stands for effects that `atLeastZero` doesn't know, so they go to the handlers around its call and skip the ones inside. A helper that is there to handle what `f` performs names the effect in `f`'s type: `f: fn() -> Int / {Fail<Text>, e}`. A `catch` or `handle` that nothing can reach is an error (`S0334`).
+
+The functions that a `Task` call runs at once handle their effects inside: a handler around the call would answer them in an order that depends on timing. For an effect of your own that is an error (`S0336`); with a handler of a built-in effect such as `Db` around the call, a function that performs it fails when it runs. A failure is the exception, since it ends the whole call: `catch(fn() => Task.all(fs))` works.
 
 An effect has one type at a time: a function can't perform both `Fail<Int>` and `Fail<Text>` (`S0333`). Use one type for both, such as a variant with a constructor for each, or `catch` one before the other joins it.
 

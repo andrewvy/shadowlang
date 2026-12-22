@@ -369,6 +369,14 @@
    }
   ],
   [
+   "S0336",
+   {
+    "title": "a `Task` call that can't work here",
+    "text": "`Task.both`, `Task.all`, `Task.map` and the others run the functions they are given as branches, at the same time. A handler around the call would answer the branches in an order that depends on timing, and so would the state it keeps. So a branch handles its own effects itself:\n\n    effect Ask { fn ask(): Int }\n\n    handle Task.both(fn() => Ask.ask(), fn() => 2) with Ask { ask() => resume(40) }     // S0336\n    Task.both(fn() => handle Ask.ask() with Ask { ask() => resume(40) }, fn() => 2)\n\nAn operation that returns `Never`, such as `Fail.fail`, may leave its branch: it ends the whole call, so a `catch` or a `handle` around the call works.\n\nA workflow can't use `Task.race` or `Task.timeout`. Which branch finishes first depends on timing, and a workflow runs its code again after each wait and has to take the same path every time.",
+    "next": "handle the effect inside the function you give to `Task`; in a workflow, use `Durable.wait` with a time limit or `Durable.all`"
+   }
+  ],
+  [
    "S0340",
    {
     "title": "labelled data reaches a log or a topic",
@@ -444,7 +452,7 @@
    "S0406",
    {
     "title": "a job must be a named function",
-    "text": "`Jobs.enqueue`, `Jobs.enqueueAt` and `Jobs.enqueueOnce` queue a call that runs later, outside the request, maybe on another server and after a promote. The queue keeps which function to call by its name in the codebase, so the function has to be a top-level definition, not a lambda or a function held in a local. Its argument is kept as data, so it can't hold functions either.\n\n    fn users.sendWelcome(id: Text): Unit / {Net} { ... }\n\n    fn users.signup(req: Request): Response / {Db, Jobs, Net} {\n      Jobs.enqueue(users.sendWelcome, id);\n      Response.created(id)\n    }\n\nA job takes one argument; pass a record to give it several values.",
+    "text": "`Jobs.enqueue`, `Jobs.enqueueAt` and `Jobs.enqueueOnce` queue a call that runs later, outside the request, maybe on another server and after a promote. The queue keeps which function to call by its name in the codebase, so the function has to be a top-level definition, not a lambda or a function held in a local. Its argument is kept as data, so it can't hold functions or markup either.\n\n    fn users.sendWelcome(id: Text): Unit / {Net} { ... }\n\n    fn users.signup(req: Request): Response / {Db, Jobs, Net} {\n      Jobs.enqueue(users.sendWelcome, id);\n      Response.created(id)\n    }\n\nA job takes one argument; pass a record to give it several values. Its function can't have trait bounds (`<a: Show>`), since the impl to run it with isn't kept, and `Jobs.enqueue` itself can only be called, not passed on as a value.",
     "next": "move the work into a top-level function that takes one argument, and pass that function by name"
    }
   ],
@@ -452,7 +460,7 @@
    "S0407",
    {
     "title": "a recipe must be named and plain data",
-    "text": "`Derived.of(work, input)` makes a recipe: a value that stands for `work(input)` without running it. The recipe's key is the hash of the work's definition and of its input, so the same recipe is made once and kept by that key wherever it is used. That is why the work has to be a top-level definition, not a lambda or a function held in a local, and why the input and the output must be plain data: no functions, tables, requests, responses or secrets.\n\n    type Thumb = { src: Asset<Image>, size: Int }\n\n    fn thumbWork(t: Thumb): Asset<Image> { ... }\n\n    fn thumb(src: Asset<Image>): Derived<Asset<Image>> {\n      Derived.of(thumbWork, Thumb { src, size: 96 })\n    }\n\nThe work may perform only `Derive`, to wait on other recipes, so its output depends on its input alone.",
+    "text": "`Derived.of(work, input)` makes a recipe: a value that stands for `work(input)` without running it. The recipe's key is the hash of the work's definition and of its input, so the same recipe is made once and kept by that key wherever it is used. That is why the work has to be a top-level definition, not a lambda or a function held in a local, and why the input and the output must be plain data: no functions, tables, requests, responses or secrets.\n\n    type Thumb = { src: Asset<Image>, size: Int }\n\n    fn thumbWork(t: Thumb): Asset<Image> { ... }\n\n    fn thumb(src: Asset<Image>): Derived<Asset<Image>> {\n      Derived.of(thumbWork, Thumb { src, size: 96 })\n    }\n\nLike a job, the work can't have trait bounds, and `Derived.of` itself can only be called, not passed on as a value.\n\nThe work may perform only `Derive`, to wait on other recipes, so its output depends on its input alone.",
     "next": "move the work into a top-level function that takes plain data, and pass that function by name"
    }
   ],
