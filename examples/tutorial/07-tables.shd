@@ -29,23 +29,6 @@ fn todos.open(): List<Todo> / {Db} {
   List.filter(Table.rows(todos), fn(t: Todo) => !t.done)
 }
 
-// At most 100 open todos: two requests can't both take the last place. What a
-// transaction reads and writes happens as if nothing else were running.
-fn todos.addLimited(id: Text, title: Text): Response / {Db} {
-  let added = Table.atomic(fn() => {
-    if List.length(todos.open()) < 100 { Table.insert(todos, id, Todo { title: title, done: false }) } else { false }
-  });
-  match added {
-    Some(ok) => if ok { Response.created("added " ++ id) } else { Response.conflict("no room for " ++ id) },
-    None => Response.error(503, "too many people are adding todos, try again"),
-  }
-}
-
-test onlyAHundredTodosFit {
-  let codes = List.map(List.range(0, 101), fn(i) => Response.status(todos.addLimited(Int.toText(i), "todo")));
-  List.filter(codes, fn(c) => c != 201) == [409] && Table.count(todos) == 100
-}
-
 test finishingATodoClosesIt {
   todos.add("1", "water plants");
   todos.add("2", "call mom");

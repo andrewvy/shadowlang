@@ -1199,7 +1199,7 @@ Table operations use the `Db` effect, so the same grants apply. `Table.get`, `pu
 - `Table.insert` only creates. If two requests insert the same key at the same moment, exactly one gets `true`.
 - `Table.update` and `Table.swap` only write if the row is still what they read, so concurrent updates never lose a write. A counter bumped by 20 requests at once ends at 20.
 
-**Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction**:
+**Several rows at once.** Those change one row each. When what you write depends on other rows, or several changes belong together, put it all in one **transaction** ([`examples/tutorial/17-transactions.shd`](../examples/tutorial/17-transactions.shd)):
 
 ```shadow
 // At most 100 open todos: two requests can't both take the last place.

@@ -118,6 +118,10 @@ fn a.flowFails(): Text / {Db, Durable} {
 }
 "#;
 
+/// The tutorial's transaction, and the tables it goes on from.
+const TODOS: &str = include_str!("../../../../../examples/tutorial/07-tables.shd");
+const TRANSACTIONS: &str = include_str!("../../../../../examples/tutorial/17-transactions.shd");
+
 struct Fixture {
     defs: Arc<dyn Defs>,
     ns: HashMap<String, String>,
@@ -129,10 +133,12 @@ fn fixture() -> Fixture {
     tokio.block_on(async {
         let mut cb = Codebase::new(store.clone());
         cb.init().await.unwrap();
-        cb.edit("main", &EditRequest { source: Some(SRC.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() })
-            .await
-            .map_err(|e| format!("{}: {:?}", e.text, e.pos))
-            .unwrap();
+        for source in [SRC, TODOS, TRANSACTIONS] {
+            cb.edit("main", &EditRequest { source: Some(source.into()), author: "agent:test".into(), intent: "test".into(), ..Default::default() })
+                .await
+                .map_err(|e| format!("{}: {:?}", e.text, e.pos))
+                .unwrap();
+        }
         let ns = cb.get_ns(&cb.ns_hash_of("main").await.unwrap()).await.unwrap();
         for h in ns.values() {
             cb.get_def(h).await.unwrap();
@@ -183,7 +189,7 @@ impl Transaction for Raced {
             self.log.lock().unwrap().push("a job's row".into());
             return Ok(Value::Bool(true));
         }
-        self.log.lock().unwrap().push(format!("{op} {}", args[1].as_str().unwrap_or_default()));
+        self.log.lock().unwrap().push(format!("{op} {}", args.get(1).and_then(|k| k.as_str()).unwrap_or_default()));
         self.inner.as_mut().unwrap().perform(op, args)
     }
     fn save(&mut self) -> Result<(), Error> {
@@ -303,6 +309,14 @@ fn it_all_goes_in_or_none_of_it() {
     assert_eq!(r.unwrap_err(), "store: another transaction got in the way", "any other failure is the program's to see");
     assert_eq!(log(&h), ["begin 0", "Table.get x", "Table.put x", "rollback"]);
     assert_eq!(rows(&f, &h), "[0, 0, 0]");
+}
+
+#[test]
+fn the_tutorials_limit_holds() {
+    let f = fixture();
+    let ((r, _), h) = ran(&f, "onlyAHundredTodosFit", &[]);
+    assert_eq!(r.unwrap(), "true");
+    assert_eq!(log(&h).iter().filter(|l| *l == "commit").count(), 101);
 }
 
 #[test]
