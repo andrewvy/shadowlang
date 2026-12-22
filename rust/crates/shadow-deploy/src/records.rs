@@ -2,7 +2,8 @@
 //! shapes as stored, with every field they may carry kept as read, so
 //! hashes and signatures stay exactly the same.
 
-use crate::trust::{EnvRule, NS_APPROVE, Trust, signed_bytes};
+use crate::err;
+use crate::trust::{Adopt, EnvRule, NS_APPROVE, Trust, signed_bytes};
 use crate::util::parse_iso;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -876,17 +877,41 @@ pub fn left_versions(list: &[String], left: &[String], now: &str) -> Vec<String>
     out
 }
 
-/// The version an environment served when it became strict, which the humans who made it strict vouched for.
-pub fn adoption_of(rec: &EnvRecord) -> Option<Value> {
-    rec.ns.as_ref().map(|ns| json!({"ns": ns, "entries": hash_entries(&rec.entries), "grants": sorted(&rec.config.grants)}))
+/// The version an environment served when it became strict, with its secrets and settings, which the
+/// humans who made it strict vouched for.
+pub fn adoption_of(rec: &EnvRecord) -> Option<Adopt> {
+    let (entries, grants) = (hash_entries(&rec.entries), sorted(&rec.config.grants));
+    rec.ns.clone().map(|ns| Adopt { ns, entries, grants, config: hash_config_extra(&rec.config.extra) })
 }
 
-/// Is this the version the environment served when it became strict, which its humans vouched
-/// for by making it strict? Only with no secrets or settings: adoption never saw any, so a
-/// record that has them needs approvals that bind them.
+/// Is this the version the environment served when it became strict, which its humans vouched for by
+/// making it strict? A rule that names no secrets or settings is for an environment without any.
 pub fn adopted(rule: &EnvRule, ns: Option<&str>, entries: &Entries, config: &EnvConfig) -> bool {
     let Some(a) = &rule.adopt else { return false };
-    ns == Some(a.ns.as_str()) && entries_hash_is(&a.entries, entries) && config.grants.iter().all(|g| a.grants.contains(g)) && config.extra.is_empty()
+    let same_config = a.config.as_ref().map_or(config.extra.is_empty(), |h| config_extra_hash_is(h, &config.extra));
+    ns == Some(a.ns.as_str()) && entries_hash_is(&a.entries, entries) && config.grants.iter().all(|g| a.grants.contains(g)) && same_config
+}
+
+/// Err unless people approved what this strict environment serves, or vouched for it when they made
+/// it strict. Nothing serves it otherwise.
+pub fn check_vouched_for(trust: &Trust, rule: &EnvRule, rec: &EnvRecord) -> crate::Result<()> {
+    let env = &rec.env;
+    if adopted(rule, rec.ns.as_deref(), &rec.entries, &rec.config) {
+        return Ok(());
+    }
+    if rec.v != 2 {
+        return Err(err("auth", format!("{env} is strict, but its record predates approvals; promote it again through the hub")));
+    }
+    if rec.ns.is_none() || rule.approve != "always" {
+        return Ok(());
+    }
+    let served = Served { env, ns: rec.ns.as_deref(), entries: &rec.entries, config: &rec.config };
+    let c = approvals_cover(trust, rule, &served, rec.approvals.as_deref(), &CoverOpts::default());
+    if c.ok {
+        return Ok(());
+    }
+    let why = if c.problems.is_empty() { String::new() } else { format!(": {}", c.problems.join("; ")) };
+    Err(err("auth", format!("{env} is strict, but what it serves is not covered by human approvals{why}")))
 }
 
 /// The payload bytes an approval signs.

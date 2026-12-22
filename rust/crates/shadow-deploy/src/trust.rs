@@ -200,6 +200,9 @@ pub struct Adopt {
     pub ns: String,
     pub entries: String,
     pub grants: Vec<String>,
+    /// Its secrets and settings, as their hash; None when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
 }
 
 fn d_always() -> String {
@@ -1072,7 +1075,8 @@ impl Trust {
                             "Rolling back to the version served just before needs no approval.".into()
                         });
                         if let Some(a) = &r.adopt {
-                            out.push(format!("It also approves what {env} serves now ({}) as it is.", shadow_core::short_hash(&a.ns)));
+                            let too = if a.config.is_some() { ", with its secrets and settings" } else { "" };
+                            out.push(format!("It also approves what {env} serves now ({}) as it is{too}.", shadow_core::short_hash(&a.ns)));
                         }
                     }
                     None => {

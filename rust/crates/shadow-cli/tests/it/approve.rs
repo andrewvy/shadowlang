@@ -249,6 +249,42 @@ async fn a_wait_ends_when_it_can_t_be_approved_any_more() {
     w.svc.close().await;
 }
 
+/// Making an environment strict vouches for what it serves, its secrets too. A rule that vouches for
+/// something else would stop its servers, so it doesn't land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_environment_becomes_strict_with_what_it_serves() {
+    let mut w = World::new().await;
+    std::fs::write(w.work.join("app.shd"), APP).unwrap();
+    w.ok(&["init"]);
+    w.ok(&["edit", "app.shd", "--intent", "a page"]);
+    w.ok(&["env", "set", "dev", "--route", "GET /=home"]);
+    w.ok(&["promote", "dev"]);
+    w.ok(&["secret", "keygen", "dev"]);
+    let init = w.waits(&["trust", "init", "--wait=60s"]);
+    w.set_up(&init.link).await;
+    init.end().with(0);
+
+    let early = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    std::fs::write(w.work.join("app.shd"), APP.replace("hi", "hello")).unwrap();
+    w.ok(&["edit", "app.shd", "--intent", "a longer greeting"]);
+    w.ok(&["promote", "dev"]);
+    let (page, k) = early.link.split_once("#k=").unwrap();
+    let id = page.rsplit('/').next().unwrap();
+    let shown = w.post(&format!("/ui/review-trust/{id}"), json!({ "k": k })).await;
+    let signed = json!({ "k": k, "assertion": w.passkey.assert(&shown["request"]) });
+    let r = client().post(format!("{}/ui/approve-trust/{id}", w.svc.url)).header("content-type", "application/json").body(signed.to_string());
+    let e = r.send().await.unwrap().text().await.unwrap();
+    assert!(e.contains("dev serves something else now than what this rule approves"), "{e}");
+
+    let rule = w.waits(&["trust", "env", "dev", "--strict", "--wait=60s"]);
+    assert!(rule.err.contains(" as it is, with its secrets and settings."), "{}", rule.err);
+    w.approve(&rule.link).await;
+    rule.end().with(0);
+    assert!(w.ok(&["env", "show", "dev"]).contains("GET /"));
+    w.run("human:morgan", &["env", "set", "dev", "--grant", "+Net<https://api.example.com>"]).with(3);
+    w.svc.close().await;
+}
+
 /// Merge requests, and approving something by its id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_merge_waits_for_an_approval_too() {

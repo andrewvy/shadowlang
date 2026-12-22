@@ -25,7 +25,7 @@ use shadow_core::{StoredObject, check_object};
 use shadow_deploy::comments::{self, About, Verdict};
 use shadow_deploy::env::{NextView, approval_needed_for, verify_record_sig};
 use shadow_deploy::records::{
-    Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, entry_changes, record_hash, record_hash_is, request_id_matches,
+    Approval, CoverOpts, EnvRecord, PendingRequest, Served, approvals_cover, check_vouched_for, entry_changes, record_hash, record_hash_is, request_id_matches,
 };
 use shadow_deploy::requests::{self, Comment, Request, Revision};
 use shadow_deploy::trust::{self, change_ids, parse_trust_key};
@@ -798,7 +798,19 @@ impl GuardedStore {
         trust::refuse_rejected(self.inner.as_ref(), &se.entry).await.map_err(|e| guard(e.message()))?;
         let root = self.pinned_root();
         let mut copy = Trust::load(self.inner.as_ref(), root.as_deref()).await.map_err(|e| guard(e.message()))?.ok_or_else(|| guard("no trust root yet"))?;
-        copy.apply(se).map_err(|e| guard(e.message()))
+        copy.apply(se).map_err(|e| guard(e.message()))?;
+        // Its servers refuse a strict environment that serves what nobody approved or vouched for.
+        if let Some(env) = copy.log.last().and_then(|l| l.entry.get("env")).and_then(Value::as_str)
+            && let Some(rule) = copy.rule(env)
+            && let Some(cur) = self.inner.get(&format!("refs/env/{env}")).await?
+            && let Ok(rec) = serde_json::from_str::<EnvRecord>(&cur.body)
+            && check_vouched_for(&copy, rule, &rec).is_err()
+        {
+            return Err(guard(format!(
+                "{env} serves something else now than what this rule approves, and its servers would refuse it: ask for the rule again"
+            )));
+        }
+        Ok(())
     }
 
     async fn check_env(&self, env: &str, old: Option<&EnvRecord>, next: &EnvRecord, r#as: Option<&str>) -> R<()> {
