@@ -8,6 +8,7 @@ Most of it is libraries:
 | --- | --- |
 | [accounts](../../libs/accounts/README.md) | Signing in with a code or a passkey, and `accounts.signedIn` in front of the pages that need it |
 | [ui](../../libs/ui/README.md), [parts](../../libs/parts/README.md) | The pages, and changing the day without loading the page again |
+| [form](../../libs/form/README.md) | The owner's forms: adding a service, and the opening hours, one row for each day |
 | [db](../../libs/db/README.md) | Which bookings touch a stretch of time |
 | [tzdata](../../libs/tzdata/README.md), [format](../../libs/format/README.md) | The shop's own clock, dates and prices |
 | [stripe](../../libs/stripe/README.md) | The page where people pay, and refunds |
@@ -27,7 +28,7 @@ In an empty folder:
 
 ```sh
 shadow init
-for lib in ui format parts db tzdata; do shadow lib add shadowlang/$lib; done
+for lib in ui form format parts db tzdata; do shadow lib add shadowlang/$lib; done
 shadow lib add shadowlang/resend --allow 'Net<https://api.resend.com>'
 shadow lib add shadowlang/stripe --allow 'Net<https://api.stripe.com>,Secrets,Clock'
 shadow lib add shadowlang/accounts --allow 'Clock,Log,Random,RateLimit,Test'

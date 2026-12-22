@@ -1,0 +1,312 @@
+// shadowlang/form: a form as one value. Say once which fields of a record it fills in, and the
+// same value draws the form, reads what was sent, checks it, and draws it again with what is
+// wrong next to each field.
+
+// ---------- what a field can hold ----------
+
+/// A type that a field can hold: how a browser asks for it, how a value is written in the field,
+/// and how what someone typed is read. Text, Int, Bool, std.Date, std.Dec and an Option of one of
+/// them have it. The Err of `read` is what the person sees next to the field.
+///
+/// Write an impl for a type of your own, after `use form.{Input}`. `kind` gets None, and is only asked for its answer:
+/// an input's `type`, such as "email", "time" or "checkbox", or "decimal" for a line that brings
+/// up the keyboard with numbers and a decimal sign.
+pub trait Input<a> {
+  fn kind(like: Option<a>): Text
+  fn write(x: a): Text
+  fn read(typed: Text): Result<a, Text>
+}
+
+impl Input<Text> {
+  fn kind(_like: Option<Text>): Text { "text" }
+  fn write(x: Text): Text { x }
+  fn read(typed: Text): Result<Text, Text> { if typed == "" { Err(internal.missing()) } else { Ok(typed) } }
+}
+
+impl Input<Int> {
+  fn kind(_like: Option<Int>): Text { "number" }
+  fn write(x: Int): Text { Int.toText(x) }
+  fn read(typed: Text): Result<Int, Text> { internal.need(typed, Text.toInt(typed), "Give a whole number") }
+}
+
+impl Input<Bool> {
+  fn kind(_like: Option<Bool>): Text { "checkbox" }
+  fn write(x: Bool): Text { if x { "yes" } else { "" } }
+  fn read(typed: Text): Result<Bool, Text> { Ok(typed == "yes") }
+}
+
+impl Input<std.Date> {
+  fn kind(_like: Option<std.Date>): Text { "date" }
+  fn write(x: std.Date): Text { std.Date.iso(x) }
+  fn read(typed: Text): Result<std.Date, Text> { internal.need(typed, std.Date.parse(typed), "Give a date, such as 2026-11-30") }
+}
+
+impl Input<std.Dec> {
+  fn kind(_like: Option<std.Dec>): Text { "decimal" }
+  fn write(x: std.Dec): Text { std.Dec.toText(x) }
+  fn read(typed: Text): Result<std.Dec, Text> { internal.need(typed, std.Dec.parse(typed), "Give a number, such as 25 or 25.50") }
+}
+
+impl<a: Input> Input<Option<a>> {
+  fn kind(like: Option<Option<a>>): Text { Input.kind(Option.andThen(like, fn(x) => x)) }
+  fn write(x: Option<a>): Text { match x { Some(v) => Input.write(v), None => "" } }
+  fn read(typed: Text): Result<Option<a>, Text> { if typed == "" { Ok(None) } else { std.Result.map(Input.read(typed), fn(x: a) => Some(x)) } }
+}
+
+fn internal.missing(): Text { "Fill this in" }
+
+fn internal.need<a>(typed: Text, read: Option<a>, why: Text): Result<a, Text> {
+  match read { Some(x) => Ok(x), None => Err(if typed == "" { internal.missing() } else { why }) }
+}
+
+// ---------- rules ----------
+
+/// Something a value has to be. The browser checks what it can before it sends anything, and
+/// [read] checks all of it again.
+pub opaque type Rule<a> = { ok: fn(a) -> Bool, why: Text, hint: internal.Hint } for must, atLeast, atMost, between, longest, internal.broken, internal.hints
+
+type internal.Hint = { min: Option<Text>, max: Option<Text>, maxlength: Option<Int> }
+
+fn internal.noHint(): internal.Hint { internal.Hint { min: None, max: None, maxlength: None } }
+
+/// A rule of your own. `why` is what the person sees when it is broken.
+pub fn must<a>(why: Text, ok: fn(a) -> Bool): Rule<a> { Rule { ok, why, hint: internal.noHint() } }
+
+/// The least it may be: a number, an amount or a date.
+pub fn atLeast<a: Input + Order>(low: a): Rule<a> {
+  Rule { ok: fn(x: a) => x >= low, why: "Give ${Input.write(low)} or more", hint: internal.Hint { min: Some(Input.write(low)), ..internal.noHint() } }
+}
+
+/// The most it may be.
+pub fn atMost<a: Input + Order>(high: a): Rule<a> {
+  Rule { ok: fn(x: a) => x <= high, why: "Give ${Input.write(high)} or less", hint: internal.Hint { max: Some(Input.write(high)), ..internal.noHint() } }
+}
+
+/// From one value to another, both included.
+pub fn between<a: Input + Order>(low: a, high: a): Rule<a> {
+  Rule { ok: fn(x: a) => x >= low && x <= high, why: "Give something from ${Input.write(low)} to ${Input.write(high)}", hint: internal.Hint { min: Some(Input.write(low)), max: Some(Input.write(high)), ..internal.noHint() } }
+}
+
+/// The most characters a text may have.
+pub fn longest(n: Int): Rule<Text> {
+  Rule { ok: fn(x: Text) => Text.length(x) <= n, why: "Use at most ${Int.toText(n)} characters", hint: internal.Hint { maxlength: Some(n), ..internal.noHint() } }
+}
+
+fn internal.broken<a>(rules: List<Rule<a>>, x: a): Option<Text> { Option.map(std.List.find(rules, fn(r) => !(r.ok)(x)), fn(r) => r.why) }
+
+fn internal.hints<a>(rules: List<Rule<a>>): internal.Hint {
+  List.fold(rules, internal.noHint(), fn(acc, r) => internal.Hint { min: std.Option.orElse(r.hint.min, acc.min), max: std.Option.orElse(r.hint.max, acc.max), maxlength: std.Option.orElse(r.hint.maxlength, acc.maxlength) })
+}
+
+// ---------- the form ----------
+
+type internal.Looks = Typed(Text) | Lines(Int) | Pick(List<Text>)
+
+type internal.Asked<r> = {
+  name: Text, label: Text, help: Text, looks: internal.Looks, needed: Bool, hint: internal.Hint, typed: Text, wrong: Option<Text>,
+  read: fn(r, Text) -> Result<r, Text>,
+}
+
+type internal.Whole<r> = { name: Text, why: Text, ok: fn(r) -> Bool }
+
+/// A form that fills in a record of type `r`: its fields, what is typed in them, and what is
+/// wrong with it. Begin with [over].
+pub opaque type Form<r> = { value: r, asked: List<internal.Asked<r>>, whole: List<internal.Whole<r>>, stray: List<Text>, prefix: Text } for over, named, field, pick, also, wrong, problems, read, fields, cells, internal.last, internal.blame, internal.nameOf
+
+/// A form over a record: the row that someone edits, or the values a new one begins with. It
+/// has no fields yet. What the form doesn't ask for keeps the value it has here, whatever
+/// anyone sends.
+pub fn over<r>(value: r): Form<r> { Form { value, asked: [], whole: [], stray: [], prefix: "" } }
+
+/// Puts a name before those of the fields that are added after it, for a page that asks for the
+/// same things several times in one `<form>`: one row for each day, one for each guest.
+pub fn named<r>(f: Form<r>, name: Text): Form<r> { Form { prefix: "${name}.", ..f } }
+
+/// Asks for one field of the record. `label` is what people see above it. An Option may be left
+/// empty; anything else has to be filled in.
+///
+/// ```text
+/// form.over(Service { name: "", minutes: 30 })
+///   |> form.field(.name, "Name", [form.longest(80)])
+///   |> form.field(.minutes, "Minutes", [form.between(5, 480)])
+/// ```
+pub fn field<r, a: Input>(f: Form<r>, at: Field<r, a>, label: Text, rules: List<Rule<a>>): Form<r> {
+  let like: Option<a> = None;
+  let empty: Result<a, Text> = Input.read("");
+  let asked = internal.Asked {
+    name: internal.nameOf(f, at), label, help: "", looks: Typed(Input.kind(like)), needed: !std.Result.isOk(empty), hint: internal.hints(rules), typed: Input.write(Field.get(at, f.value)), wrong: None,
+    read: fn(x: r, typed: Text) => match Input.read(typed) {
+      Ok(v) => match internal.broken(rules, v) { Some(why) => Err(why), None => Ok(Field.set(at, x, v)) },
+      Err(why) => Err(why),
+    },
+  };
+  Form { asked: List.append(f.asked, asked), ..f }
+}
+
+/// One thing to pick, and what people see for it.
+pub type Choice<a> = { value: a, label: Text }
+
+/// Asks for one of a few values. Nothing else is accepted, so an app can leave out what this
+/// person may not pick. The labels have to differ.
+pub fn pick<r, a: Eq>(f: Form<r>, at: Field<r, a>, label: Text, choices: List<Choice<a>>): Form<r> {
+  let now = Field.get(at, f.value);
+  let asked = internal.Asked {
+    name: internal.nameOf(f, at), label, help: "", looks: Pick(List.map(choices, fn(c) => c.label)), needed: true, hint: internal.noHint(),
+    typed: Option.withDefault(Option.map(std.List.find(choices, fn(c) => c.value == now), fn(c) => c.label), ""), wrong: None,
+    read: fn(x: r, typed: Text) => match std.List.find(choices, fn(c) => c.label == typed) { Some(c) => Ok(Field.set(at, x, c.value)), None => Err("Pick one of these") },
+  };
+  Form { asked: List.append(f.asked, asked), ..f }
+}
+
+fn internal.nameOf<r, a>(f: Form<r>, at: Field<r, a>): Text { f.prefix ++ Text.join(Field.path(at), ".") }
+
+fn internal.last<r>(f: Form<r>, change: fn(internal.Asked<r>) -> internal.Asked<r>): Form<r> {
+  let n = List.length(f.asked) - 1;
+  Form { asked: List.map(std.List.indexed(f.asked), fn(p) => if p.first == n { change(p.second) } else { p.second }), ..f }
+}
+
+/// A line under the field that was added last.
+pub fn help<r>(f: Form<r>, text: Text): Form<r> { internal.last(f, fn(a) => internal.Asked { help: text, ..a }) }
+
+/// Gives the text field that was added last several lines.
+pub fn lines<r>(f: Form<r>, rows: Int): Form<r> { internal.last(f, fn(a) => internal.Asked { looks: Lines(rows), ..a }) }
+
+/// A rule about the record as a whole, checked once every field is right. `at` is the field
+/// that shows `why`; when the form doesn't ask for that one, it stands above the fields.
+pub fn also<r, a>(f: Form<r>, at: Field<r, a>, why: Text, ok: fn(r) -> Bool): Form<r> {
+  Form { whole: List.append(f.whole, internal.Whole { name: internal.nameOf(f, at), why, ok }), ..f }
+}
+
+/// Says that a field is wrong, for what only the app can know: the name is taken, the card was
+/// refused.
+pub fn wrong<r, a>(f: Form<r>, at: Field<r, a>, why: Text): Form<r> {
+  internal.blame(f, internal.nameOf(f, at), why)
+}
+
+fn internal.blame<r>(f: Form<r>, name: Text, why: Text): Form<r> {
+  if std.List.any(f.asked, fn(a) => a.name == name) {
+    Form { asked: List.map(f.asked, fn(a) => if a.name == name && a.wrong == None { internal.Asked { wrong: Some(why), ..a } } else { a }), ..f }
+  } else { Form { stray: List.append(f.stray, why), ..f } }
+}
+
+/// What is wrong now: each field's name, and why. The name is "" for what is about none of them.
+pub fn problems<r>(f: Form<r>): List<Pair<Text, Text>> { List.concat(List.map(f.stray, fn(why) => Pair { first: "", second: why }), std.List.filterMap(f.asked, fn(a) => Option.map(a.wrong, fn(why) => Pair { first: a.name, second: why }))) }
+
+/// Reads what someone sent. Ok has the record, with every rule kept. Err has the same form with
+/// what they typed and what is wrong, to draw again.
+pub fn read<r>(f: Form<r>, req: Request): Result<r, Form<r>> {
+  let sent = List.map(f.asked, fn(a) => internal.Asked { typed: internal.sent(Request.form(req, a.name)), wrong: None, ..a });
+  let start = Pair { first: f.value, second: [] };
+  let done = List.fold(sent, start, fn(acc, a) => match a.read(acc.first, a.typed) {
+    Ok(x) => Pair { first: x, second: List.append(acc.second, a) },
+    Err(why) => Pair { first: acc.first, second: List.append(acc.second, internal.Asked { wrong: Some(why), ..a }) },
+  });
+  let again = Form { asked: done.second, stray: [], ..f };
+  if std.List.any(done.second, fn(a) => a.wrong != None) { Err(again) } else {
+    let broken = List.filter(f.whole, fn(w) => !(w.ok)(done.first));
+    if broken == [] { Ok(done.first) } else { Err(List.fold(broken, again, fn(acc, w) => internal.blame(acc, w.name, w.why))) }
+  }
+}
+
+// Without spaces around it, and with the line ends of a browser's text area as plain ones.
+fn internal.sent(typed: Option<Text>): Text { Text.trim(std.Text.replace(Option.withDefault(typed, ""), "\r\n", "\n")) }
+
+/// The fields as they stand, to place in a `<form>` of your own.
+pub fn fields<r>(f: Form<r>): Html { <>{List.map(f.stray, fn(why) => <p class={ui.styles.wrong()} role="alert">{why}</p>)}{List.map(f.asked, internal.draw)}</> }
+
+/// Each field's input without the label above it, for the cells of a table row. `row` says which
+/// row it is to someone who can't see the table: "Opens, Monday".
+pub fn cells<r>(f: Form<r>, row: Text): List<Html> {
+  List.map(f.asked, fn(a) => <>{internal.input(a, Some("${a.label}, ${row}"))}{match a.wrong { Some(why) => <div class={ui.styles.wrong()} role="alert">{why}</div>, None => ui.none() }}</>)
+}
+
+fn internal.draw<r>(a: internal.Asked<r>): Html {
+  match a.wrong {
+    Some(why) => ui.fieldWrong(a.label, internal.input(a, None), why),
+    None => if a.looks == Typed("checkbox") { ui.check(a.name, a.label, a.typed == "yes") } else { ui.field(a.label, internal.input(a, None), a.help) },
+  }
+}
+
+fn internal.input<r>(a: internal.Asked<r>, says: Option<Text>): Html {
+  let bad = Option.map(a.wrong, fn(_why) => "true");
+  match a.looks {
+    Typed("checkbox") => <input type="checkbox" name={a.name} value="yes" checked={a.typed == "yes"} aria-label={says} />,
+    Typed("decimal") => <input name={a.name} inputmode="decimal" value={a.typed} required={a.needed} aria-label={says} aria-invalid={bad} />,
+    Typed(kind) => <input name={a.name} type={kind} value={a.typed} required={a.needed} min={a.hint.min} max={a.hint.max} maxlength={a.hint.maxlength} aria-label={says} aria-invalid={bad} />,
+    Lines(rows) => <textarea name={a.name} rows={rows} required={a.needed} maxlength={a.hint.maxlength} aria-label={says} aria-invalid={bad}>{a.typed}</textarea>,
+    Pick(labels) => <select name={a.name} aria-label={says} aria-invalid={bad}>{List.map(labels, fn(l) => <option value={l} selected={l == a.typed}>{l}</option>)}</select>,
+  }
+}
+
+/// The whole form: its fields and a button, posted to `action`.
+pub fn show<r>(f: Form<r>, action: Text, button: Text): Html {
+  <form method="post" action={action} class={ui.styles.form()}>{fields(f)}{ui.button(Primary, button)}</form>
+}
+
+// ---------- tests ----------
+
+type testing.Size = Small | Large
+type testing.Order = { name: Text, count: Int, price: std.Dec, day: Option<std.Date>, note: Option<Text>, gift: Bool, size: testing.Size, paid: Bool }
+
+fn testing.blank(): testing.Order { testing.Order { name: "", count: 1, price: std.Dec.of(0, 0), day: None, note: None, gift: false, size: Small, paid: false } }
+
+fn testing.form(): Form<testing.Order> {
+  over(testing.blank())
+    |> field(.name, "Name", [longest(5)])
+    |> field(.count, "How many", [between(1, 9)]) |> help("At most nine.")
+    |> field(.price, "Price", [atLeast(std.Dec.of(0, 0))])
+    |> field(.day, "Day", [])
+    |> field(.note, "Note", []) |> lines(3)
+    |> field(.gift, "It's a gift", [])
+    |> pick(.size, "Size", [Choice { value: Small, label: "Small" }, Choice { value: Large, label: "Large" }])
+    |> also(.note, "Say who the gift is for", fn(o) => !o.gift || o.note != None)
+}
+
+fn testing.sent(body: Text): Request { Request.new("POST", "/", body) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") }
+
+fn testing.wrongs<r>(res: Result<r, Form<r>>): List<Text> { match res { Ok(_) => [], Err(f) => List.map(problems(f), fn(p) => "${p.first}: ${p.second}") } }
+
+test readsARecord {
+  let got = read(testing.form(), testing.sent("name=+Ada+&count=2&price=2.50&day=2026-11-30&note=a%0D%0Ab&gift=yes&size=Large"));
+  std.Result.toOption(got) == Some(testing.Order { name: "Ada", count: 2, price: std.Dec.of(250, 2), day: std.Date.parse("2026-11-30"), note: Some("a\nb"), gift: true, size: Large, paid: false })
+}
+
+test saysWhatIsWrong {
+  testing.wrongs(read(testing.form(), testing.sent("name=Adalind&count=ten&price=-1&day=soon&size=Huge")))
+    == ["name: Use at most 5 characters", "count: Give a whole number", "price: Give 0 or more", "day: Give a date, such as 2026-11-30", "size: Pick one of these"]
+}
+
+test nothingSentIsMissing {
+  testing.wrongs(read(testing.form(), testing.sent(""))) == ["name: Fill this in", "count: Fill this in", "price: Fill this in", "size: Pick one of these"]
+}
+
+test whatIsNotAskedStays {
+  let got = read(testing.form(), testing.sent("name=Ada&count=2&price=1&size=Small&paid=yes"));
+  Option.map(std.Result.toOption(got), fn(o) => o.paid) == Some(false)
+}
+
+test aRuleOverTheWholeRecord {
+  testing.wrongs(read(testing.form(), testing.sent("name=Ada&count=2&price=1&size=Small&gift=yes"))) == ["note: Say who the gift is for"]
+}
+
+test drawsWhatWasTyped {
+  match read(testing.form(), testing.sent("name=Adalind&count=2&price=1&size=Large")) {
+    Ok(_) => false,
+    Err(f) => {
+      let page = Html.render(show(f, "/orders", "Order"));
+      Text.contains(page, "value=\"Adalind\"") && Text.contains(page, "Use at most 5 characters") && Text.contains(page, "min=\"1\" max=\"9\"") && Text.contains(page, "<option value=\"Large\" selected>")
+    },
+  }
+}
+
+test theAppsOwnReason {
+  let f = testing.form() |> wrong(.name, "That name is taken") |> wrong(.paid, "The card was refused");
+  problems(f) == [Pair { first: "", second: "The card was refused" }, Pair { first: "name", second: "That name is taken" }] && Text.contains(Html.render(fields(f)), "The card was refused")
+}
+
+test rowsOfOneForm {
+  let row = fn(n: Text) => over(testing.blank()) |> named(n) |> field(.name, "Name", []);
+  let req = testing.sent("a.name=Ada&b.name=Bo");
+  let read = fn(n: Text) => Option.map(std.Result.toOption(read(row(n), req)), fn(o) => o.name);
+  read("a") == Some("Ada") && read("b") == Some("Bo") && Text.contains(Html.render(Html.fragment(cells(row("b"), "guest b"))), "aria-label=\"Name, guest b\"")
+}

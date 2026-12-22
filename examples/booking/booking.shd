@@ -2,6 +2,7 @@
 // the owner, made of the libraries. README.md says how to run it.
 
 use email.{Email}
+use form.{Input}
 use std.{List, Text}
 use stripe.{Stripe}
 
@@ -224,11 +225,13 @@ fn booking.mailPage(_req: Request): Response @Personal / {Db<booking.mailbox>, C
 
 // ---------- pages ----------
 
-fn booking.page(shop: booking.Shop, me: Option<accounts.User>, title: Text, body: Html @Personal): Response @Personal {
+fn booking.page(shop: booking.Shop, me: Option<accounts.User>, title: Text, body: Html @Personal): Response @Personal { booking.pageAs(200, shop, me, title, body) }
+
+fn booking.pageAs(status: Int, shop: booking.Shop, me: Option<accounts.User>, title: Text, body: Html @Personal): Response @Personal {
   let mine = match me { Some(u) => Some(ui.Me { name: u.name, href: "/account" }), None => None };
   let links = [ui.Link { label: "Book", href: "/" }, ui.Link { label: "Your bookings", href: "/bookings" }];
   let bar = ui.TopBar { links: if booking.isOwner(shop, me) { List.append(links, ui.Link { label: "Shop", href: "/shop" }) } else { links }, me: mine, signIn: if me == None { Some(ui.Link { label: "Sign in", href: "/account/signin" }) } else { None }, ..ui.bar(shop.name) };
-  Response.html(200, ui.page("${title} · ${shop.name}", ui.topBar(bar), ui.noHead(), <div class={ui.styles.stack()}>{body}</div>))
+  Response.html(status, ui.page("${title} · ${shop.name}", ui.topBar(bar), ui.noHead(), <div class={ui.styles.stack()}>{body}</div>))
 }
 
 fn booking.isOwner(shop: booking.Shop, me: Option<accounts.User>): Bool {
@@ -437,15 +440,58 @@ fn booking.bookingTable(shop: booking.Shop, rows: List<TableRow<Text, booking.Bo
 
 fn booking.clock(minutes: Int): Text { format.time(minutes / 60, minutes % 60) }
 
-/// "09:30" as minutes after midnight.
-fn booking.minutes(t: Text): Option<Int> {
-  let bits = List.filterMap(Text.split(t, ":"), Text.toInt);
-  Option.andThen(List.get(bits, 0), fn(h) => Option.andThen(List.get(bits, 1), fn(m) =>
-    if h >= 0 && h < 24 && m >= 0 && m < 60 { Some(h * 60 + m) } else { None }))
+/// A time of day, as a field of a form asks for it: "09:30".
+type booking.Clock = { minutes: Int }
+
+impl Input<booking.Clock> {
+  fn kind(_like: Option<booking.Clock>): Text { "time" }
+  fn write(x: booking.Clock): Text { booking.clock(x.minutes) }
+  fn read(typed: Text): Result<booking.Clock, Text> {
+    let bits = List.filterMap(Text.split(typed, ":"), Text.toInt);
+    let h = Option.withDefault(List.get(bits, 0), 24);
+    let m = Option.withDefault(List.get(bits, 1), 60);
+    if h >= 0 && h < 24 && m >= 0 && m < 60 { Ok(booking.Clock { minutes: h * 60 + m }) } else { Err("Give a time, such as 09:30") }
+  }
 }
 
-fn booking.hoursOf(open: Text, close: Text): Option<booking.Hours> {
-  Option.andThen(booking.minutes(open), fn(o) => Option.andThen(booking.minutes(close), fn(c) => if o < c { Some(booking.Hours { open: o, close: c }) } else { None }))
+/// One day of the opening hours, as the owner fills it in.
+type booking.Day = { open: Option<booking.Clock>, close: Option<booking.Clock> }
+
+fn booking.dayForm(d: std.Weekday, now: booking.Day): form.Form<booking.Day> {
+  form.over(now) |> form.named(std.Weekday.name(d))
+    |> form.field(.open, "Opens", [])
+    |> form.field(.close, "Closes", [])
+    |> form.also(.close, "Give both times, or neither, and close after opening", fn(x) => match x.open {
+      Some(o) => match x.close { Some(c) => o.minutes < c.minutes, None => false },
+      None => x.close == None,
+    })
+}
+
+fn booking.hoursOf(read: Result<booking.Day, form.Form<booking.Day>>): Option<booking.Hours> {
+  Option.andThen(std.Result.toOption(read), fn(d) => Option.andThen(d.open, fn(o) => Option.map(d.close, fn(c) => booking.Hours { open: o.minutes, close: c.minutes })))
+}
+
+fn booking.hoursForm(days: List<Pair<std.Weekday, form.Form<booking.Day>>>): Html {
+  let rows = List.map(days, fn(d) => {
+    let day = std.Weekday.name(d.first);
+    <tr><th scope="row">{day}</th>{List.map(form.cells(d.second, day), fn(c) => <td>{c}</td>)}</tr>
+  });
+  <form method="post" action="/shop/hours" class={ui.styles.form()}>{ui.table(["Day", "Opens", "Closes"], Html.fragment(rows))}<p class={ui.styles.muted()}>Leave a day empty when the shop is closed.</p>{ui.button(Primary, "Save hours")}</form>
+}
+
+/// A service as the owner types it. The price is an amount, such as 25.50.
+type booking.NewService = { name: Text, minutes: Int, price: std.Dec }
+
+fn booking.serviceForm(shop: booking.Shop): form.Form<booking.NewService> {
+  form.over(booking.NewService { name: "", minutes: 30, price: std.Dec.of(0, 0) })
+    |> form.field(.name, "Name", [form.longest(80)])
+    |> form.field(.minutes, "Minutes", [form.between(5, 480)])
+    |> form.field(.price, "Price", [form.atLeast(std.Dec.of(0, 0))]) |> form.help("In ${shop.currency}, such as 25 or 25.50.")
+}
+
+/// A form of the owner's page on a page of its own, with what is wrong next to the fields.
+fn booking.again(me: accounts.User, title: Text, fields: Html): Response @Personal / {Config} {
+  booking.pageAs(422, booking.shop(), Some(me), title, ui.narrow(<><h1>{title}</h1>{fields}<p><a href="/shop">Back to the shop</a></p></>))
 }
 
 fn booking.weekdays(): List<std.Weekday> { [Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday] }
@@ -458,10 +504,9 @@ fn booking.shopPage(me: accounts.User): Response @Personal / {Db, Config, Clock}
   let split = std.List.partition(coming, fn(r) => r.value.start < tomorrow);
   let list = fn(rows: List<TableRow<Text, booking.Booking>>) => if List.isEmpty(rows) { <p class={ui.styles.muted()}>Nothing.</p> } else { booking.bookingTable(shop, rows) };
   let hours = List.map(booking.weekdays(), fn(d) => {
-    let n = Int.toText(std.Weekday.number(d));
     let h = Table.get(booking.hours, std.Weekday.number(d));
-    let at = fn(pick: fn(booking.Hours) -> Int) => match h { Some(x) => booking.clock(pick(x)), None => "" };
-    <tr><th scope="row">{std.Weekday.name(d)}</th><td><input type="time" name={"open${n}"} value={at(fn(x) => x.open)} aria-label={"${std.Weekday.name(d)}, opens"} /></td><td><input type="time" name={"close${n}"} value={at(fn(x) => x.close)} aria-label={"${std.Weekday.name(d)}, closes"} /></td></tr>
+    let at = fn(pick: fn(booking.Hours) -> Int) => Option.map(h, fn(x) => booking.Clock { minutes: pick(x) });
+    Pair { first: d, second: booking.dayForm(d, booking.Day { open: at(fn(x) => x.open), close: at(fn(x) => x.close) }) }
   });
   let services = List.map(db.rows(db.from(booking.services) |> db.orderBy(db.asc(.name))), fn(s) =>
     <tr><td>{s.value.name}</td><td>{s.value.minutes} min</td><td>{booking.priceText(shop, s.value.price)}</td><td><form method="post" action={"/shop/services/${s.key}"}>{ui.button(Secondary, if s.value.shown { "Hide" } else { "Show" })}</form></td></tr>);
@@ -469,53 +514,34 @@ fn booking.shopPage(me: accounts.User): Response @Personal / {Db, Config, Clock}
     {ui.section("Today", list(split.first))}
     {ui.section("Coming up", list(split.second))}
     {ui.section("Services", <>{ui.table(["Name", "Takes", "Price", ""], Html.fragment(services))}
-      <p>{ui.dialogButton(Secondary, "add", "Add a service")}</p>{ui.dialog("add", "Add a service", <form method="post" action="/shop/services" class={ui.styles.form()}>
-        {ui.field("Name", <input name="name" required />, "")}
-        {ui.field("Minutes", <input name="minutes" type="number" min="5" max="480" value="30" required />, "")}
-        {ui.field("Price", <input name="price" inputmode="decimal" value="0" required />, "In ${shop.currency}, such as 25 or 25.50.")}
-        {ui.button(Primary, "Add service")}
-      </form>)}</>)}
-    {ui.section("Opening hours", <form method="post" action="/shop/hours" class={ui.styles.form()}>{ui.table(["Day", "Opens", "Closes"], Html.fragment(hours))}<p class={ui.styles.muted()}>Leave a day empty when the shop is closed.</p>{ui.button(Primary, "Save hours")}</form>)}
+      <p>{ui.dialogButton(Secondary, "add", "Add a service")}</p>{ui.dialog("add", "Add a service", form.show(booking.serviceForm(shop), "/shop/services", "Add service"))}</>)}
+    {ui.section("Opening hours", booking.hoursForm(hours))}
   </>)
 }
 
-fn booking.saveHours(_me: accounts.User, req: Request): Result<Response, HttpError> / {Db<booking.hours>} {
-  let read = fn(d: std.Weekday) => {
-    let n = Int.toText(std.Weekday.number(d));
-    let typed = fn(name: Text) => Option.withDefault(Request.form(req, name ++ n), "");
-    let day = std.Weekday.name(d);
-    if typed("open") == "" && typed("close") == "" { Ok(Pair { first: d, second: None }) } else {
-      match booking.hoursOf(typed("open"), typed("close")) {
-        Some(h) => Ok(Pair { first: d, second: Some(h) }),
-        None => Err(HttpError.badRequest("${day} needs both times, and has to close after it opens")),
-      }
-    }
-  };
-  let days = std.Result.collect(List.map(booking.weekdays(), read))?;
-  let _saved = List.map(days, fn(d) => match d.second {
-    Some(h) => Table.put(booking.hours, std.Weekday.number(d.first), h),
-    None => Table.delete(booking.hours, std.Weekday.number(d.first)),
-  });
-  Ok(Response.redirectWith(303, "/shop"))
-}
-
-type booking.ServiceForm = { name: Text, minutes: Int, price: Text }
-
-fn booking.addService(_me: accounts.User, form: FormBody<booking.ServiceForm>): Result<Response, HttpError> / {Db<booking.services>, Config, Random} {
-  let f = form.value;
-  let price = booking.smallest(f.price, format.places(booking.shop().currency));
-  match price {
-    Some(p) => if Text.trim(f.name) == "" || f.minutes < 5 || f.minutes > 480 || p < 0 { Err(HttpError.badRequest("A service needs a name, 5 to 480 minutes and a price")) } else {
-      Table.put(booking.services, Bytes.hex(Random.bytes(6)), booking.Service { name: Text.trim(f.name), minutes: f.minutes, price: p, shown: true });
-      Ok(Response.redirectWith(303, "/shop"))
-    },
-    None => Err(HttpError.badRequest("The price isn't an amount, such as 25 or 25.50")),
+fn booking.saveHours(me: accounts.User, req: Request): Response @Personal / {Db<booking.hours>, Config} {
+  let days = List.map(booking.weekdays(), fn(d) => Pair { first: d, second: form.read(booking.dayForm(d, booking.Day { open: None, close: None }), req) });
+  if List.any(days, fn(d) => !std.Result.isOk(d.second)) {
+    booking.again(me, "Opening hours", booking.hoursForm(List.map(days, fn(d) => Pair { first: d.first, second: match d.second { Ok(x) => booking.dayForm(d.first, x), Err(f) => f } })))
+  } else {
+    let _saved = List.map(days, fn(d) => match booking.hoursOf(d.second) {
+      Some(h) => Table.put(booking.hours, std.Weekday.number(d.first), h),
+      None => Table.delete(booking.hours, std.Weekday.number(d.first)),
+    });
+    Response.redirectWith(303, "/shop")
   }
 }
 
-/// "25.5" in the currency's smallest unit: 2550 when it has two decimals.
-fn booking.smallest(typed: Text, places: Int): Option<Int> {
-  Option.map(std.Dec.parse(Text.trim(typed)), fn(d) => std.Dec.toInt(std.Dec.mul(d, std.Dec.of(std.Int.pow(10, places), 0))))
+fn booking.addService(me: accounts.User, req: Request): Response @Personal / {Db<booking.services>, Config, Random} {
+  let shop = booking.shop();
+  match form.read(booking.serviceForm(shop), req) {
+    Ok(s) => {
+      let cents = std.Dec.mul(s.price, std.Dec.of(std.Int.pow(10, format.places(shop.currency)), 0));
+      Table.put(booking.services, Bytes.hex(Random.bytes(6)), booking.Service { name: s.name, minutes: s.minutes, price: std.Dec.toInt(cents), shown: true });
+      Response.redirectWith(303, "/shop")
+    },
+    Err(f) => booking.again(me, "Add a service", form.show(f, "/shop/services", "Add service")),
+  }
 }
 
 fn booking.toggle(_me: accounts.User, path: Path<booking.IdPath>): Response / {Db<booking.services>} {
@@ -525,11 +551,13 @@ fn booking.toggle(_me: accounts.User, path: Path<booking.IdPath>): Response / {D
 
 // ---------- the app ----------
 
-/// Shows what went wrong as a page to someone in a browser. Other callers get the answer as it is.
+/// Shows what went wrong as a page to someone in a browser. Other callers get the answer as it is,
+/// and so does a page that says itself what is wrong.
 fn booking.friendly<e>(req: Request, next: fn(Request) -> Response / {e}): Response / {Config, e} {
   let res = next(req);
   let browser = Text.contains(Option.withDefault(Request.header(req, "accept"), ""), "text/html");
-  if browser && Response.status(res) >= 400 && !Text.startsWith(Request.path(req), "/account") {
+  let page = Text.startsWith(Option.withDefault(Response.header(res, "content-type"), ""), "text/html");
+  if browser && Response.status(res) >= 400 && !page {
     let why = Option.withDefault(Option.andThen(Json.parse(Response.body(res)), fn(j) => Option.andThen(Json.get(j, "error"), fn(e) => Option.andThen(Json.get(e, "message"), Json.text))), "Something went wrong.");
     let shop = booking.shop();
     Response.html(Response.status(res), ui.page("Sorry · ${shop.name}", ui.topBar(ui.bar(shop.name)), ui.noHead(), ui.narrow(<>{ui.intro("Sorry", why)}<p>{ui.linkButton(Primary, "/", "Back to the start")}</p></>)))
@@ -653,9 +681,16 @@ test onlyTheOwnerSeesTheShop {
   asked("owner@example.com") == 200 && asked("ada@example.com") == 403
 }
 
-test hoursAndPricesAreRead {
-  booking.minutes("09:30") == Some(570) && booking.minutes("24:00") == None && booking.minutes("nine") == None && booking.hoursOf("10:00", "09:00") == None
-    && booking.smallest("25.5", 2) == Some(2550) && booking.smallest("1200", 0) == Some(1200) && booking.smallest("a lot", 2) == None
+test theOwnerFillsInTheShop {
+  let send = fn(path: Text, body: Text) => Router.handle(booking.router(), accounts.asUser(Request.new("POST", path, body) |> Request.withHeader("content-type", "application/x-www-form-urlencoded") |> Request.withHeader("accept", "text/html"), "owner@example.com"));
+  let added = send("/shop/services", "name=Haircut&minutes=30&price=25.5");
+  let odd = send("/shop/services", "name=Haircut&minutes=2&price=a+lot");
+  let saved = send("/shop/hours", "Monday.open=09%3A30&Monday.close=17%3A00");
+  let late = send("/shop/hours", "Monday.open=09%3A30&Monday.close=08%3A00&Tuesday.open=10%3A00&Tuesday.close=11%3A00");
+  Response.status(added) == 303 && List.map(Table.rows(booking.services), fn(s) => s.price) == [2550]
+    && Response.status(odd) == 422 && Text.contains(Response.body(odd), "Give something from 5 to 480") && Text.contains(Response.body(odd), "value=\"a lot\"")
+    && Response.status(saved) == 303 && Table.get(booking.hours, 1) == Some(booking.Hours { open: 570, close: 1020 }) && Table.get(booking.hours, 2) == None
+    && Response.status(late) == 422 && Text.contains(Response.body(late), "close after opening") && Text.contains(Response.body(late), "value=\"11:00\"")
 }
 
 test aCalendarFileEscapesItsText {
