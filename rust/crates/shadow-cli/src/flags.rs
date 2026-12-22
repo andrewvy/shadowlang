@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
     ("back-out", &["with-dependents"]),
     ("diff", &[]),
     ("scratch", &["find", "env", "callers", "out"]),
-    ("request", &["into", "title", "description", "state", "all", "about", "key", "by"]),
+    ("request", &["into", "title", "description", "state", "all", "about", "env", "key", "by"]),
     (
         "env",
         &[
@@ -103,7 +103,7 @@ const COMMANDS: &[(&str, &[&str])] = &[
         ],
     ),
     ("gc", &["events", "files", "dry-run", "data", "db"]),
-    ("requests", &[]),
+    ("requests", &["env"]),
     ("approve", &["env", "key", "by"]),
     ("comment", &["env", "about"]),
     ("reject", &["env", "about"]),

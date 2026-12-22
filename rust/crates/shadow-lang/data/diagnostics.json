@@ -276,7 +276,7 @@
    "S0322",
    {
     "title": "two impls of a trait for one type",
-    "text": "Each branch has at most one canonical impl of a trait for a type, so every call picks the same one. Keep one, or give the other a name and pass it explicitly:\n\n    impl byPlan: Order<User> { ... }\n    List.sort(users, using byPlan)",
+    "text": "Each branch has at most one canonical impl of a trait for a type, so every call picks the same one. Keep one, or give the other a name and pass it explicitly:\n\n    impl byPlan: Order<User> { ... }\n    List.sort(users, using byPlan)\n\nTwo libraries can each bring an impl for a type of a third. One that you write yourself takes the place of both.",
     "next": "delete or rename one of the impls (`impl name: Trait<Type>`)"
    }
   ],
@@ -612,7 +612,7 @@
    "S0606",
    {
     "title": "waiting for a human",
-    "text": "The change is valid but the environment is strict, so it waits until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <request>         # a person reviews the change and approves it\n\nThe command says where a person approves it. For a person at a terminal, or with `--wait`, it waits and carries on once they did. Otherwise its last line says what to run then.",
+    "text": "The change is valid but the environment is strict, so it waits until enough enrolled people approve it with their own security key or passkey. Nothing was promoted yet. An agent cannot approve: approval needs a touch on a device the person holds.\n\n    shadow requests prod             # what is waiting, and who approved so far\n    shadow approve <id>              # a person reviews the change and approves it\n\nThe command says where a person approves it. For a person at a terminal, or with `--wait`, it waits and carries on once they did. Otherwise its last line says what to run then.",
     "next": "pass the request on to a person, and finish it once they approved"
    }
   ],
@@ -621,7 +621,7 @@
    {
     "title": "trust log refused",
     "text": "The trust log lists who may approve and which environments are strict. Every entry needs the signatures its policy asks for, a new key must sign its own enrollment, and the root is pinned by hash, so an entry signed by too few people, by unknown keys or for a different root is refused.",
-    "next": "`shadow trust show` lists the keys and the threshold; collect the missing signatures with `shadow trust sign`"
+    "next": "`shadow trust show` lists the keys and the threshold; collect the missing signatures with `shadow approve <id>`"
    }
   ],
   [
@@ -780,7 +780,7 @@
    "S0908",
    {
     "title": "library still used",
-    "text": "A library cannot be removed while code on the branch uses its names, and an upgrade cannot drop an export that code still uses without leaving a to-do.",
+    "text": "A library cannot be removed while code on the branch uses its names. A merge can't take it away either: it is refused when one branch removed the library, or put another in its place, and code from the other branch uses it. An upgrade that drops an export that code still uses leaves that code on the old version, as a to-do.",
     "next": "replace or delete the users first; `shadow callers <name>` lists them"
    }
   ],
@@ -904,6 +904,14 @@
     "group": "correctness",
     "summary": "a definition calls itself with the arguments it was given",
     "text": "Code without effects gives the same answer to the same arguments, so a definition that calls itself with the ones it was given never gets to an answer.\n\n    fn sum(xs: List<Int>, i: Int): Int { Option.withDefault(List.get(xs, i), 0) + sum(xs, i) }   // meant i + 1\n\nIn an impl, an operator can be such a call: `==` on two values of a type is the `eq` of its `Eq`, `<` is the `compare` of its `Order`, and `Json.from` is the `encode` of its `Encode`. Go by what is inside instead:\n\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x == y } }           // never ends\n    impl Eq<Token> { fn eq(x: Token, y: Token): Bool { x.raw == y.raw } }"
+   }
+  ],
+  [
+   "shadowed_impl",
+   {
+    "group": "suspicious",
+    "summary": "an `impl` takes the place of a library's for the same type",
+    "text": "Code goes by one impl of a trait for a type. When a library brings one for a type of its own and you have written one too, the code here goes by yours, so an upgrade changes nothing that works. The library's own code goes by its own.\n\n    impl Show<money.Money> { fn show(m: money.Money): Text { ... } }   // written when `money` had none\n\nTo go by the library's from now on, delete yours, and the code that uses it moves over:\n\n    shadow delete Show.money.Money\n\nTo keep yours, silence this for it:\n\n    shadow lint allow shadowed_impl --in Show.money.Money\n\nIt is the same with an impl from a library that has neither the type nor the trait: it takes the place of theirs, and yours takes the place of both."
    }
   ],
   [

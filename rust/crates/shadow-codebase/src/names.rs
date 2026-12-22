@@ -443,6 +443,11 @@ impl<'a> Refs<'a> {
         self.before.first.get(h).is_some_and(|n| *n == self.was(name))
     }
 
+    /// The names from before the edit that `ns` has no more, each with what it held.
+    pub(crate) fn gone<'b>(&'b self, ns: &'b NsMap) -> impl Iterator<Item = (&'b str, &'b str)> {
+        self.before.ns.iter().map(|(n, h)| (self.now(n), h.as_str())).filter(|(n, _)| !ns.contains_key(*n))
+    }
+
     /// The names that hold another hash in `ns` than before the edit.
     pub(crate) fn moved<'b>(&'b self, ns: &'b NsMap) -> impl Iterator<Item = &'b str> {
         self.before.ns.iter().map(|(n, h)| (self.now(n), h)).filter(|(n, h)| ns.get(*n).is_some_and(|now| now != *h)).map(|(n, _)| n)

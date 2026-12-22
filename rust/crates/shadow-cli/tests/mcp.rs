@@ -259,9 +259,10 @@ fn normalize(lines: &[String], work: &Path, shared: &HashSet<String>) -> Vec<Str
     // shadow_lint and shadow_edit; this build's do not there.
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward|readStream|sendStream) :|(Origin\.parse|Files\.receive) :|(Auth|Stream|EventDecoder)\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll|file|fileBytes|readStream|readForm) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode|stream) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
-    let newer_codes =
-        Regex::new(r#"(\\n|\n)(S0109  |S0112  |S033[3-7]  |S034[4-7]  |S0408  |S0507  |S0612  |S091[1-8]  |unused_import +|endless_recursion +)[^\\\n"]*"#)
-            .unwrap();
+    let newer_codes = Regex::new(
+        r#"(\\n|\n)(S0109  |S0112  |S033[3-7]  |S034[4-7]  |S0408  |S0507  |S0612  |S091[1-8]  |unused_import +|endless_recursion +|shadowed_impl +)[^\\\n"]*"#,
+    )
+    .unwrap();
     let doc_tool = Regex::new(r#"\{"name":"shadow_doc",.*?\{"name":"shadow_query""#).unwrap();
     let doc_explain = Regex::new(r#"(\\n|\n)(S100[123]  [^\\\n"]*|((stale|missing)_docs|deprecated) +[^\\\n"]*)"#).unwrap();
     // Email and Payments came out of the runtime after it (they are libraries on Http.send): its
@@ -404,7 +405,10 @@ fn same_replies_as_the_reference() {
     assert!(text.contains(" needs their approval at http://localhost:"), "{text}");
     assert!(!Regex::new(r"approve-as|--as human").unwrap().is_match(text), "{text}");
     let listed: Value = serde_json::from_str(&rs2[2]).unwrap();
-    assert!(listed.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains(" promote prod by agent:t: needs 1 ("), "{listed}");
+    assert!(
+        listed.pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("  Promote prod: bye\n    by agent:t: needs 1 approval\n"),
+        "{listed}"
+    );
 }
 
 /// A Hub, serving a workspace's own store. Killed on drop.

@@ -16,6 +16,7 @@ use shadow_deploy::records::{Approval, EnvRecord, PendingRequest, record_hash_is
 use shadow_deploy::renew;
 use shadow_deploy::requests::{self, Request};
 use shadow_deploy::trust::{SignedEntry, Trust, trust_seq_key};
+use shadow_deploy::waiting::brief;
 use shadow_store::StoreError;
 use std::cell::RefCell;
 use std::io::IsTerminal;
@@ -302,12 +303,12 @@ pub async fn change(
     let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
     let trust = ws.envs.trust().await?.ok_or_else(|| err("trust", "the trust log is gone"))?;
     eprintln!("{}", bold(&format!("This change to {env} needs {}", approvals(req.needs.min))));
-    for why in reasons(&req.needs.reasons) {
+    for why in brief(&req.needs.reasons) {
         eprintln!("  {why}");
     }
     eprintln!();
     let asked = [req.initiator.as_str(), req.responsible.as_deref().unwrap_or_default()];
-    point(ws, a, &trust, if req.needs.not_initiator { &asked } else { &[] }, link.as_deref(), &format!("shadow approve {id} --env {env}"));
+    point(ws, a, &trust, if req.needs.not_initiator { &asked } else { &[] }, link.as_deref(), &format!("shadow approve {id}"));
     let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
     let on = Asked::new(req);
     let look = async |ws: &mut Workspace, seen: &[String]| change_now(ws, &on, seen).await;
@@ -327,24 +328,6 @@ pub async fn change(
         }
         Settled::Over => Ok(Change::Waits(unsettled(false, &later))),
     }
-}
-
-/// Why a change needs approval, at a glance. The page it is approved on shows all of it.
-pub fn reasons(all: &[String]) -> Vec<String> {
-    const WIDE: usize = 90;
-    if let Some(first) = all.iter().find(|r| *r == "first promotion") {
-        return vec![first.clone()];
-    }
-    let short = |r: &String| {
-        let Some((what, items)) = r.split_once(": ") else { return r.clone() };
-        let between = if items.contains("; ") { "; " } else { ", " };
-        let items: Vec<&str> = items.split(between).collect();
-        let fits = |n: &usize| what.len() + items[..*n].iter().map(|i| i.len() + 2).sum::<usize>() <= WIDE;
-        let n = (1..=items.len()).rev().find(fits).unwrap_or(1).min(items.len());
-        let more = if n < items.len() { format!(" and {} more", items.len() - n) } else { String::new() };
-        format!("{what}: {}{more}", items[..n].join(between))
-    };
-    all.iter().map(short).collect()
 }
 
 /// What a command waits for: a request to an environment, or a trust change by its id.
@@ -401,7 +384,7 @@ async fn change_now(ws: &mut Workspace, on: &RefCell<Asked<PendingRequest>>, see
             Some(h) => h.approval_link(env, &next.id).await.ok(),
             None => None,
         };
-        let there = link.unwrap_or_else(|| format!("shadow approve {} --env {env}", next.id));
+        let there = link.unwrap_or_else(|| format!("shadow approve {}", next.id));
         eprintln!("{changed} meanwhile. This goes on, to be approved as {env} is now:\n  {there}");
     }
     *on.borrow_mut() = Asked { what: next, moved: None };
@@ -420,7 +403,7 @@ fn waits(e: &ShadowError, link: Option<&str>, later: &str, json: bool) {
     data.insert("pending".into(), json!(true));
     data.extend(e.detail.clone());
     data.insert("link".into(), json!(link));
-    let how = how(link, &format!("shadow approve {} --env {}", text("request"), text("env")));
+    let how = how(link, &format!("shadow approve {}", text("request")));
     out(json, &format!("{}\n\n{how}\n{later}", e.message()), Value::Object(data));
 }
 
@@ -443,8 +426,8 @@ pub async fn merge(
     json: bool,
     n: u64,
     e: Box<ShadowError>,
-    again: impl AsyncFn(&mut Workspace) -> R<Value>,
-) -> R<Result<Value, u8>> {
+    again: impl AsyncFn(&mut Workspace) -> R<(Request, Value)>,
+) -> R<Result<(Request, Value), u8>> {
     // Else it waits for something other than approvals, such as changes a person asked for. A Hub
     // on an older build says so in words alone.
     if !e.detail.contains_key("needs") && !e.message().contains("approval") {
@@ -458,7 +441,7 @@ pub async fn merge(
     let (r, _) = requests::get(ws.store.as_ref(), n).await?.ok_or_else(|| err("missing", format!("there is no request #{n}")))?;
     let rule = trust.branches.get(&r.target).cloned().unwrap_or_default();
     let needs_it = format!("needs {} to merge into {}", approvals(rule.min), r.target);
-    let key = format!("shadow request approve {n}");
+    let key = format!("shadow approve {n}");
     let say = || {
         let mut data = Map::from_iter([("pending".to_string(), json!(true))]);
         data.extend(e.detail.clone());
@@ -473,7 +456,10 @@ pub async fn merge(
     let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), n).await?));
     let look = async |ws: &mut Workspace, seen: &[String]| {
         Ok(merge_now(ws, n, seen).await?.map(|f| match f {
-            Found::Done(r, who) => Found::Done(json!({ "request": r }), who),
+            Found::Done(r, who) => {
+                let v = json!({ "request": r });
+                Found::Done((r, v), who)
+            }
             Found::Approved(v) => Found::Approved(v),
         }))
     };
@@ -532,12 +518,12 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
         About::Promotion { env, id } => {
             let req = ws.envs.pending(env, id).await?.ok_or_else(|| err("missing", format!("{env} has no request {id}")))?;
             let version = shadow_core::short_hash(req.ns.as_deref().unwrap_or_default());
-            let (what, now) = match req.kind.as_str() {
-                "configure" => (format!("Change {env}"), format!("{env} has the change.")),
-                "rollback" => (format!("Roll {env} back to {version}"), format!("{env} serves {version} again.")),
-                _ => (format!("Promote {version} to {env}"), format!("{env} now serves {version}.")),
+            let now = match req.kind.as_str() {
+                "configure" => format!("{env} has the change."),
+                "rollback" => format!("{env} serves {version} again."),
+                _ => format!("{env} now serves {version}."),
             };
-            say(ws, &[vec![what], reasons(&req.needs.reasons)].concat());
+            say(ws, &[vec![ws.envs.title(&req).await?], brief(&req.needs.reasons)].concat());
             let seen = marks(&votes(&ws.envs.approvals_for(env, id).await?));
             let on = Asked::new(req);
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(change_now(ws, &on, seen).await?.map(done_there));
@@ -545,7 +531,8 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             settled.said(now, finish_with(env, &on.borrow().what.id))
         }
         About::Request(n) => {
-            say(ws, &[]);
+            let r = requests::get(ws.store.as_ref(), *n).await?.map(|(r, _)| format!("Merge {} into {}: {}", r.source, r.target, r.title));
+            say(ws, &r.into_iter().collect::<Vec<_>>());
             let seen = marks(&votes(&requests::approvals(ws.store.as_ref(), *n).await?));
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(merge_now(ws, *n, seen).await?.map(done_there));
             settle(ws, patience, seen, look, approved).await?.said(format!("#{n} is merged."), format!("shadow request merge {n}"))
@@ -558,7 +545,7 @@ pub async fn on_the_page(ws: &mut Workspace, a: &Args, json: bool, about: &About
             let on = Asked::new(id.clone());
             let look = async |ws: &mut Workspace, seen: &[String]| Ok(trust_now(ws, &on, seen).await?.map(done_there));
             let settled = settle(ws, patience, seen, look, approved).await?;
-            settled.said("It is in the trust log.".into(), format!("shadow trust sign {}", on.borrow().what))
+            settled.said("It is in the trust log.".into(), format!("shadow approve {}", on.borrow().what))
         }
     };
     match done {
@@ -614,7 +601,7 @@ pub async fn trust_change(ws: &mut Workspace, a: &Args, json: bool, mut r: Lande
     let what = trust.describe_change(&renew::as_of_now(ws.store.as_ref(), &se.entry).await?);
     let (first, rest) = what.split_first().map(|(f, r)| (f.as_str(), r)).unwrap_or_default();
     let needs = approvals(trust.policy.threshold);
-    let key = format!("shadow trust sign {}", r.id);
+    let key = format!("shadow approve {}", r.id);
     let more: String = rest.iter().map(|l| format!("\n  {l}")).collect();
     r.message = format!("{first}: it needs {needs}.{more}\n\n{}\n{later}", how(r.link.as_deref(), &key));
     let Some(patience) = patience(ws, a, json)? else {
@@ -710,7 +697,7 @@ async fn trust_now(ws: &mut Workspace, on: &RefCell<Asked<String>>, seen: &[Stri
         Some(h) => h.trust_approval_link(&next).await.ok(),
         None => None,
     };
-    eprintln!("{changed} meanwhile. This goes on, to be approved here:\n  {}", link.unwrap_or_else(|| format!("shadow trust sign {next}")));
+    eprintln!("{changed} meanwhile. This goes on, to be approved here:\n  {}", link.unwrap_or_else(|| format!("shadow approve {next}")));
     *on.borrow_mut() = Asked { what: next, moved: None };
     Ok(None)
 }

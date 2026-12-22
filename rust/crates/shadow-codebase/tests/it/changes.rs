@@ -224,6 +224,26 @@ async fn a_caller_that_no_longer_checks_keeps_the_version_it_had() {
     assert!(after["room"] == before["room"] && after["side"] != before["side"]);
 }
 
+#[tokio::test]
+async fn code_that_uses_what_another_branch_deleted_is_a_todo() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn tax(n: Int): Int { n / 5 }\nfn other(): Int { 1 }\n", "base").await;
+    cb.fork("main", "less").await.unwrap();
+    cb.fork("main", "more").await.unwrap();
+    delete(&mut cb, "less", "tax").await;
+    edit(&mut cb, "more", "fn total(n: Int): Int { n + tax(n) }", "total").await;
+    for (from, into) in [("less", "more"), ("more", "less")] {
+        let r = cb.merge(from, into, "human:me").await.unwrap();
+        assert!(matches!(&r.todos[..], [t] if t.name == "total" && t.error.starts_with("uses `tax`, which is gone")), "{:?}", r.todos);
+    }
+    assert_eq!(ns(&mut cb, "less").await, ns(&mut cb, "more").await);
+    // Later merges have nothing to do with it.
+    cb.fork("main", "aside").await.unwrap();
+    edit(&mut cb, "aside", "fn other(): Int { 2 }\nfn both(): Int { other() + 1 }", "aside").await;
+    let r = cb.merge("aside", "more", "human:me").await.unwrap();
+    assert!(r.todos.is_empty(), "{:?}", r.todos);
+}
+
 /// `bill` calls `price`, which a merge brings another name for, with all that was done to it since.
 #[tokio::test]
 async fn callers_follow_a_name_to_where_a_merge_leaves_it() {

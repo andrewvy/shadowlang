@@ -368,7 +368,7 @@ pub fn approvals_cover(trust: &Trust, rule: &EnvRule, rec: &Served, approvals: O
     Cover { ok: humans.len() as i64 >= min, humans, problems }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Needs {
     pub min: i64,

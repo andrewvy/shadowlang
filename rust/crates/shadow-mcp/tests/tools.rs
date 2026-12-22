@@ -90,6 +90,22 @@ async fn m3_tools_let_an_agent_read_patch_test_and_request_promotion() {
     assert!(matches(r"promoted prod", &promoted), "{promoted}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflict_that_a_branch_holds_is_not_promoted() {
+    let mut w = deployed("agent:mcp", "").await;
+    let ws = &mut w.ws;
+    call(ws, "shadow_fork", json!({ "from": "main", "to": "other" })).await;
+    for (branch, text) in [("main", "Good day"), ("other", "Hey")] {
+        let source = format!("fn greet(name: Text): Text {{ \"{text}, \" ++ name }}");
+        call(ws, "shadow_edit", json!({ "source": source, "intent": "greet", "branch": branch })).await;
+    }
+    ws.envs.cb.merge("other", "main", "agent:mcp").await.unwrap();
+    for tool in ["shadow_check", "shadow_request_promotion"] {
+        let said = call(ws, tool, json!({ "env": "prod" })).await;
+        assert!(said.contains("`greet` is held as a conflict between changes"), "{said}");
+    }
+}
+
 /// What an environment may do is for people to say: by approving it, or by hand where nobody
 /// approves changes.
 #[tokio::test(flavor = "multi_thread")]
@@ -169,7 +185,7 @@ async fn json_rpc_framing() {
     let list = handle_line(ws, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).await.unwrap();
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, tools().iter().map(|t| t.name).collect::<Vec<_>>());
-    assert_eq!(names.len(), 16);
+    assert_eq!(names.len(), 17);
     let keys: Vec<&String> = list["result"]["tools"][0].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["name", "description", "inputSchema"]);
     assert_eq!(

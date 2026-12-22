@@ -321,6 +321,16 @@ async fn behind_a_hub_promote_and_rollback_are_one_call_and_agents_need_no_keys(
     assert_eq!(other.signer, "agent:a");
     // Errors keep their code across the call.
     assert!(envs.promote("prod", &format!("sh1_{}", "0".repeat(40)), "agent:a", PromoteOptions::default()).await.is_err());
+    // What the branch holds as a conflict goes with the call.
+    envs.cb.fork("main", "other").await.unwrap();
+    for (branch, says) in [("main", "three"), ("other", "four")] {
+        let source = Some(format!("fn hello(): Text {{ \"{says}\" }}"));
+        envs.cb.edit(branch, &EditRequest { source, author: "agent:a".into(), intent: says.into(), ..Default::default() }).await.unwrap();
+    }
+    envs.cb.merge("other", "main", "agent:a").await.unwrap();
+    let (ns3, held) = envs.version_of("main").await.unwrap();
+    let e = smsg(envs.promote("prod", &ns3, "agent:a", PromoteOptions { held, ..Default::default() }).await);
+    assert!(e.contains("`hello` is held as a conflict"), "{e}");
     // A token limited to dev cannot change prod; a read-only token cannot change anything.
     let dev = client(&svc, add_token(&dir, "agent:d", &["write".into()], Some(vec!["dev".into()])).unwrap());
     let e = refusal(dev.env_call("prod", "promote", &json!({ "ns": ns1 })).await);

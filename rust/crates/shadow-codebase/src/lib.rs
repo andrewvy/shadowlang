@@ -17,6 +17,7 @@ mod friends;
 mod impls;
 pub mod index;
 mod names;
+mod pins;
 mod queries;
 pub mod rehash;
 mod reread;

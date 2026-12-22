@@ -183,7 +183,13 @@ fn compares_order(name: &str) -> bool {
 
 /// Whether values can depend on which impl of the trait their type has.
 pub fn values_depend_on(trait_: &str) -> bool {
-    matches!(trait_, "Eq" | "Order" | "Hash") || builtin_typedef(trait_).is_none()
+    only_from_its_library(trait_) || builtin_typedef(trait_).is_none()
+}
+
+/// Whether a library's type has the trait from its library or not at all. Its code puts values in
+/// order and compares them too, and can't know of an impl from outside.
+pub fn only_from_its_library(trait_: &str) -> bool {
+    matches!(trait_, "Eq" | "Order" | "Hash")
 }
 
 /// The types looked at for one dictionary, at most, to find those inside with an impl of their
@@ -3495,8 +3501,9 @@ impl<'e> Checker<'e> {
         })
     }
 
-    /// A type that comes with a library keeps its built-in `Eq`, `Order` and `Hash`: the library's
-    /// own code uses those, and can't use one written here.
+    /// A type that comes with a library keeps the `Eq`, `Order` and `Hash` it has there, or has
+    /// none: the library's own code can't use one written here, and may get one later. It keeps a
+    /// built-in `Encode` and `Decode` too.
     fn check_impl(&mut self, d: &TermDef) -> CR<()> {
         if let Some(im) = d.impl_.as_ref().filter(|im| im.trait_ == "Column")
             && let Type::Fn { ret, .. } = &d.sig
@@ -3513,20 +3520,29 @@ impl<'e> Checker<'e> {
             return Ok(());
         }
         let w = Want { items: vec![], at: self.at.clone(), via: String::new(), around: None };
-        if self.check_derivable(&im.trait_, h, &mut HashSet::new(), &w).is_err() {
+        let built_in = self.check_derivable(&im.trait_, h, &mut HashSet::new(), &w).is_ok();
+        if !built_in && !only_from_its_library(&im.trait_) {
             return Ok(());
         }
         let (tn, name) = (self.trait_name(&im.trait_), self.env.type_name(h));
+        let (what, note) = if built_in {
+            (
+                format!("{} already has {}", tick(&name), tick(&tn)),
+                format!("{} comes with a library, whose code uses the built-in {} for it", tick(&name), tick(&tn)),
+            )
+        } else {
+            (
+                format!("only its library can give {} {}", tick(&name), tick(&tn)),
+                format!("all code has to agree on the {} of a type, and the library's can't use one written here", tick(&tn)),
+            )
+        };
         Err(self.fail(
             "S0323",
-            format!("{} already has {}", tick(&name), tick(&tn)),
-            DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }
-                .label("a library's type")
-                .note(format!("{} comes with a library, whose code uses the built-in {} for it", tick(&name), tick(&tn)))
-                .help(vec![Help::msg(format!(
-                    "name the impl, as in {}, and pass it with `using`, or wrap the type in one of your own",
-                    tick(&format!("impl mine: {tn}<{}>", self.show(head)))
-                ))]),
+            what,
+            DiagParts { span: d.spans.as_ref().map(|s| s.name), ..Default::default() }.label("a library's type").note(note).help(vec![Help::msg(format!(
+                "name the impl, as in {}, and pass it with `using`, or wrap the type in one of your own",
+                tick(&format!("impl mine: {tn}<{}>", self.show(head)))
+            ))]),
             &[],
         ))
     }

@@ -179,7 +179,7 @@ impl<'a> Standing<'a> {
         let last = self.g.last_moved(self.set, &|c| some(self.at[c.id.as_str()]));
         let moved = Moved::of(last, |_, _| false);
         let contested = self.g.contested(&moved);
-        let mut names = Step { ns: NsMap::new(), applied: vec![], wrote: IndexMap::new() };
+        let mut names = Step::new(NsMap::new());
         for c in self.order.iter().enumerate().filter(|(i, _)| some(*i)).map(|(_, c)| *c) {
             c.moves.iter().for_each(|m| names.apply(c, m, &contested.does(&c.id, m)));
         }
@@ -376,16 +376,15 @@ struct Way<'a> {
     renamed: Vec<(String, String)>,
     /// Then the names whose definitions go, or that hold what another change wrote.
     moves: Vec<Move>,
-    wrote: IndexMap<String, Wrote<'a>>,
     /// The names after that.
-    ns: NsMap,
+    names: Step<'a>,
 }
 
 impl<'a> Way<'a> {
     /// The way of a branch with the names `ns`. What `unsure` holds may not be what `was` gives.
     fn new(ns: &NsMap, was: &Step<'a>, is: &Step<'a>, unsure: &HashSet<&String>) -> CbResult<Way<'a>> {
         let named: HashMap<_, &String> = was.wrote.iter().map(|(n, w)| (w.since, n)).collect();
-        let mut out = Way { renames: vec![], renamed: vec![], moves: vec![], wrote: IndexMap::new(), ns: ns.clone() };
+        let mut out = Way { renames: vec![], renamed: vec![], moves: vec![], names: Step::new(ns.clone()) };
         let moved = is.wrote.iter().filter_map(|(to, w)| Some((*named.get(&w.since)?, to)));
         let mut renamed: IndexMap<&String, &String> = moved.filter(|(from, to)| from != to && ns.contains_key(*from)).collect();
         while !renamed.is_empty() {
@@ -394,11 +393,11 @@ impl<'a> Way<'a> {
                 let names: Vec<String> = renamed.keys().map(|n| format!("`{n}`")).collect();
                 return Err(err("conflict", format!("{} traded names in what is to be backed out: rename them by hand", names.join(" and "))));
             };
-            if let Some(hash) = out.ns.shift_remove(to) {
+            if let Some(hash) = out.names.ns.shift_remove(to) {
                 out.renames.push(Move::Delete { name: to.clone(), hash });
             }
-            let hash = out.ns.shift_remove(from).expect("a name that is there");
-            out.ns.insert(to.clone(), hash.clone());
+            let hash = out.names.ns.shift_remove(from).expect("a name that is there");
+            out.names.ns.insert(to.clone(), hash.clone());
             out.renames.push(Move::Rename { from: from.clone(), to: to.clone(), hash });
             out.renamed.push((from.clone(), to.clone()));
         }
@@ -408,14 +407,14 @@ impl<'a> Way<'a> {
                 continue;
             }
             let (name, to) = (name.clone(), is.ns[name].clone());
-            out.wrote.insert(name.clone(), *w);
-            out.moves.push(match out.ns.insert(name.clone(), to.clone()) {
+            out.names.wrote.insert(name.clone(), *w);
+            out.moves.push(match out.names.ns.insert(name.clone(), to.clone()) {
                 Some(from) => Move::Move { name, from, to },
                 None => Move::Add { name, hash: to },
             });
         }
         for name in was.wrote.keys().chain(unsure.iter().copied()).filter(|n| !is.wrote.contains_key(*n)) {
-            if let Some(hash) = out.ns.shift_remove(name) {
+            if let Some(hash) = out.names.ns.shift_remove(name) {
                 out.moves.push(Move::Delete { name: name.clone(), hash });
             }
         }
@@ -477,19 +476,26 @@ impl Codebase {
         loop {
             s.close(t)?;
             let size = t.len();
-            let is = s.gives(|i| s.now.has(i) && !t.out.contains(&i) || t.back.contains(&i));
+            let mut is = s.gives(|i| s.now.has(i) && !t.out.contains(&i) || t.back.contains(&i));
+            self.hold_pins_whole(s.g, &mut is.moved.held).await?;
             let touched: HashSet<String> = t.all().flat_map(|i| s.order[i].touches().into_keys()).collect();
-            let mut refused = is.moved.held.iter().find(|h| touched.contains(&h.name)).map(|h| {
+            let mut refused = None;
+            if let Some(h) = is.moved.held.iter().find(|h| touched.contains(&h.name)) {
                 let how = if t.back.is_empty() { "without what is to be backed out" } else { "with what is to come back" };
-                err_with(
+                let settle = self.held_library(h).await?.unwrap_or_else(|| format!("write `{}` as it should be instead", h.name));
+                refused = Some(err_with(
                     "conflict",
                     format!("{how}, `{}` is changed two ways again", h.name),
                     obj(&[("name", json!(h.name))]),
-                    DiagParts::default().help(vec![Help::msg(format!("write `{}` as it should be instead", h.name))]),
-                )
-            });
+                    DiagParts::default().help(vec![Help::msg(settle)]),
+                ));
+            }
             let unsure = contested(set).filter(|n| touched.contains(*n)).collect();
-            let way = Way::new(ns, &was.names, &is.names, &unsure)?;
+            let mut way = Way::new(ns, &was.names, &is.names, &unsure)?;
+            let turned: Vec<&Change> = t.all().map(|i| s.order[i]).collect();
+            if let Err(e) = self.remount_step(ns, &mut way.names, &turned, &is.moved.held).await {
+                refused.get_or_insert(e);
+            }
 
             // Code that stays as it is can't call what goes.
             let there: HashMap<_, &Wrote> = is.names.wrote.values().map(|w| (w.since, w)).collect();
@@ -508,9 +514,9 @@ impl Codebase {
                 let of = s.origin(n, s.known(s.at[c.id.as_str()]));
                 of.iter().find_map(|o| named.get(o)).map_or(n, |n| n.as_str()).to_string()
             };
-            let came = self.came(&way.ns, &way.wrote, &now).await?;
-            for (of, name) in came.lost(&way.ns) {
-                let by = s.at[way.wrote[of].by.id.as_str()];
+            let came = self.came(&way.names.ns, &way.names.wrote, &now).await?;
+            for (of, name) in came.lost(&way.names.ns) {
+                let by = s.at[way.names.wrote[of].by.id.as_str()];
                 let from = s.origin(name, s.known(by)).last().map(|o| s.at[o.0]);
                 match from {
                     // What comes back brings what it needs, and what stays goes with that.
@@ -566,18 +572,13 @@ impl Codebase {
         author: &str,
     ) -> CbResult<(Edited, String, SetInfo)> {
         // Who may look inside a type is what the changes in effect say of it.
-        let mut lists = s.g.lists(&given.moved.by);
-        let mut step = Step { ns: way.ns, applied: way.renames.iter().chain(&way.moves).collect(), wrote: IndexMap::new() };
-        for m in t.all().flat_map(|i| &s.order[i].moves) {
-            if let Move::Open { ty, .. } | Move::Close { ty, .. } = m {
-                lists.entry(ty.clone()).or_default();
-                step.applied.push(m);
-            }
-        }
-        let (after, todos) = self.follow(ns.clone(), step, way.renamed.iter().cloned().collect(), came, &lists).await?;
+        let lists = t.all().flat_map(|i| &s.order[i].moves).filter(|m| matches!(m, Move::Open { .. } | Move::Close { .. }));
+        let step = Step { applied: way.renames.iter().chain(&way.moves).chain(lists).collect(), ..way.names };
+        let (after, todos) = self.follow(ns.clone(), step, (way.renamed.iter().cloned().collect(), came), s.g, &given.moved).await?;
 
         let mut ops: Vec<PatchOp> = vec![];
         let mut before = ns.clone();
+        let written = way.moves.iter().flat_map(Move::names).map(str::to_string).collect();
         for m in way.renames {
             match m {
                 Move::Rename { from, to, hash } => {
@@ -593,7 +594,7 @@ impl Codebase {
             }
         }
         let (was, is) = (Refs::new(self.naming(&ns), way.renamed.iter().cloned().collect(), Came::default()), self.naming(&after));
-        ops.extend(ns_ops(&before, &after, &way.wrote.into_keys().collect(), |n| self.reworded(&was, &is, n)));
+        ops.extend(ns_ops(&before, &after, &written, |n| self.reworded(&was, &is, n)));
         // A name that independent changes left at different things is written as it is.
         let said: HashSet<String> = ops.iter().flat_map(|o| o.names()).map(str::to_string).collect();
         let touched: HashSet<String> = t.all().flat_map(|i| s.order[i].touches().into_keys()).collect();

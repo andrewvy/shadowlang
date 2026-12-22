@@ -14,7 +14,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use shadow_codebase::Codebase;
+use shadow_codebase::{Codebase, Held};
 use shadow_core::error::{DiagParts, ShadowError};
 use shadow_core::hash::{hash_of, short_hash};
 use shadow_deploy::comments::{self, About, Comment, Verdict};
@@ -1099,6 +1099,7 @@ impl ProjectService {
 
         let Some(ns) = b.get("ns").and_then(Value::as_str) else { return Err(err("usage", "promote needs ns")) };
         let list = |k: &str| b[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let held = b.get("held").map(Vec::<Held>::deserialize).transpose().map_err(|e| err("usage", format!("held: {e}")))?.unwrap_or_default();
         let p = envs
             .promote(
                 env,
@@ -1110,6 +1111,7 @@ impl ProjectService {
                     responsible: Some(who),
                     drop_pending: list("dropPending"),
                     grant: list("grant"),
+                    held,
                 },
             )
             .await?;
@@ -1422,7 +1424,7 @@ impl ProjectService {
                         if humans.is_empty() {
                             return Ok(Some(json_res(
                                 200,
-                                &json!({ "done": false, "pending": id, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow trust sign {id}") }),
+                                &json!({ "done": false, "pending": id, "message": format!("Saved. It still needs a signature from an enrolled human using a security key: shadow approve {id}") }),
                             )));
                         }
                         let challenge = self.issue(entry.clone(), NS_TRUST, json!({ "entry": entry }));
@@ -1501,7 +1503,7 @@ impl ProjectService {
                         "needs": needs,
                         "request": get_options(&self.rp_id(), &challenge, &creds),
                         "canPasskey": !creds.is_empty(),
-                        "cli": format!("shadow trust sign {id}"),
+                        "cli": format!("shadow approve {id}"),
                     }),
                 )));
             }
@@ -1568,7 +1570,7 @@ impl ProjectService {
                     let more = (needs - now_signed.len() as i64).max(0);
                     let message = if more > 0 {
                         format!(
-                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow trust sign {signs}",
+                            "Approved by {principal}. It needs {more} more approver{} before it lands: another approver opens this page, or signs with: shadow approve {signs}",
                             if more == 1 { "" } else { "s" }
                         )
                     } else {
@@ -1652,7 +1654,7 @@ impl ProjectService {
                 let challenge = self.issue(payload, NS_APPROVE, json!({ "env": env, "id": id }));
                 return Ok(Some(json_res(
                     200,
-                    &json!({ "screen": format_review(&review), "matches": review.matches, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow approve {id} --env {env}") }),
+                    &json!({ "screen": format_review(&review), "matches": review.matches, "request": get_options(&self.rp_id(), &challenge, &creds), "canPasskey": !creds.is_empty(), "cli": format!("shadow approve {id}") }),
                 )));
             }
             let a: Assertion = serde_json::from_value(b["assertion"].clone()).map_err(|e| err("usage", format!("bad assertion: {e}")))?;

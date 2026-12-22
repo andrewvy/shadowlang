@@ -168,7 +168,7 @@ fn setup(work: &Path) {
 
 /// Run steps in order. "{req}" in an argument is the request id the last pending answer named.
 fn run_steps(work: &Path, bin: &[String], steps: &[Vec<&str>], env: &[(&str, String)]) -> Vec<Step> {
-    let req_re = Regex::new(r"shadow approve (\S+) --env").unwrap();
+    let req_re = Regex::new(r"shadow approve (req_\w+)").unwrap();
     let mut req = String::new();
     let mut out = vec![];
     for args in steps {
@@ -240,7 +240,7 @@ fn normalize(steps: &[Step], work: &Path, shared: &HashSet<String>) -> Vec<(i32,
     let under = Regex::new(r#"<work>[^\s"']*"#).unwrap();
     // Builtins newer than the reference (Text.substring; the generic store pieces; Text.of, the `${...}` in text) show in type searches.
     let newer_builtins = Regex::new(r#"(\\n|\n)builtin +(Text\.substring : fn\(Text, Int, Int\) -> Text|Text\.of : fn\(a\) -> Text|(Objects|Seal|Secrets|Signing|Sshsig|Trust|Records|Net|Field|Task|Workflows|Durable|Signal|Derived|Derive|Image)\.\w+ :|(Table\.getMany|Table\.ref|Table\.atomic|Db\.read|Db\.write) :|Http\.(fetchAuth|send|sendAuth|read|forward|readStream|sendStream) :|(Origin\.parse|Files\.receive) :|(Auth|Stream|EventDecoder)\.\w+ :|Request\.(get|post|put|patch|delete|head|withBody|withJson|withFormField|withQuery|withBytes|withTimeout|withAuth|bodyBytes|headerNames|queryAll|file|fileBytes|readStream|readForm) :|Response\.(bodyBytes|headerNames|headerValues|isOk|bytes|redirectWith|decode|stream) :|Bytes\.(readInt|readUint|ofInt|ofUint|join|find) :|(Json\.canonical|Json\.without|Hash\.of|Hash\.matches|Secret\.map|Secret\.equals|Secret\.pick) :)[^\\\n"]*"#).unwrap();
-    let doc_lints = Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import|endless_recursion) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
+    let doc_lints = Regex::new(r"\n  ((stale|missing)_docs|deprecated|unused_import|endless_recursion|shadowed_impl) +[a-z]+ +[a-z]+\*? +[^\n]*").unwrap();
     let data = Regex::new(r"\n(    |  [!~] [^\n]* now )(reads|writes|sends|answers with|calls) [^\n]*").unwrap();
     let data_reason = Regex::new(r"; now (writes|sends|answers with|calls) [^;\n]*?: (GET|POST) [^;)\n]*").unwrap();
     let email = Regex::new(r"\bEmail\b").unwrap();

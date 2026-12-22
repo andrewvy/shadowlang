@@ -21,6 +21,7 @@ mod guide;
 mod libs_assets;
 #[cfg(unix)]
 mod libs_script;
+mod own_impls;
 mod rehash;
 mod saved;
 mod secrets;

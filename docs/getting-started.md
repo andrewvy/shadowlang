@@ -1934,14 +1934,14 @@ prod needs 1 human approval for this change (grants widen: +Net<https://chat.exa
 A person approves it with their passkey:
   http://localhost:7070/approve/prod/req_55cd3cc0ad29b776#k=8cmApL1xJ1VWtxiZ4dMYGi9dBxSL9J0b
 or with a security key:
-  shadow approve req_55cd3cc0ad29b776 --env prod
+  shadow approve req_55cd3cc0ad29b776
 Once it is approved: shadow env finish prod req_55cd3cc0ad29b776
 ```
 
-Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that's waiting. You approve it either on the page (with your passkey) or in the terminal:
+Nothing changed yet. The agent's command ends there with exit code 3, so the agent can pass the link on to you. `shadow requests` lists everything that waits for someone, and `shadow request show <id>` shows one of them. You approve it either on the page (with your passkey) or in the terminal:
 
 ```sh
-shadow approve req_55cd3cc0ad29b776 --env prod
+shadow approve req_55cd3cc0ad29b776
 ```
 
 Before it asks for your touch, `approve` rebuilds the evidence on your machine and shows you what the change does: what the outside world will see first, then the checks (run fresh, never taken from a cache), then the code, and the requester's own description last, marked as unchecked. The new version and the grant it needs are one change, with one approval:
@@ -2138,7 +2138,7 @@ Nobody's work is silently overwritten, and there are never text-merge conflicts 
 
 The agent acts as `agent:claude`. It can do everything you've done in this guide, and on a strict environment its promotes become requests: the MCP tool hands back the request and the approval link to pass on to you, never a command that approves. Only your key or passkey can do that.
 
-**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x --into main`; `shadow request show <n>` shows the changes and whether the result typechecks and passes its tests; you approve with `shadow request approve <n>` (your key) or on the request's page (your passkey); then `shadow request merge <n>`. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. `shadow request reject <n> "why"` closes it, and only a person reopens what a person rejected. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
+**Requests into main.** Once a project has a trust root, an agent's changes reach `main` through a request that a person approves. The agent works on its own branch and runs `shadow request open agent/x`, with a `--title` when the branch has more than one change. The request gets a number, and the same commands take it as for a promotion: `shadow request show <n>` shows the changes and whether the result typechecks and passes its tests, you approve it with `shadow approve <n>` or on its page, and `shadow reject <n> "why"` closes it. Then `shadow request merge <n>` merges it. When something should change first, `shadow request ask <n> "what to change" --about notes.add:12` says so on that line: no agent can merge the request until you say it looks good. Your own edits to `main` need no approval. A change records who wrote it, and the Hub takes from an agent's token only changes an agent wrote: give an agent with its own token the same name in `SHADOW_AS` (as above). `shadow trust branch main --approvals 2 --always` asks for two people on every change, and `shadow trust branch main --off` drops the rule.
 
 ---
 
@@ -2234,6 +2234,8 @@ impl byName: Order<Planet> {
 
 fn alphabetical(): Text { describeAll(List.sort(planets(), using byName)) }
 ```
+
+You can write an impl for a library's type too, such as a `Show` for the `Money` of a library `money`. If a later release brings one of its own, your code still goes by yours, and `shadow lib upgrade` tells you (`shadowed_impl`). To go by the library's from then on, delete yours with `shadow delete Show.money.Money`: the code that uses it moves over. When two libraries each bring an impl for a type of a third, write your own, which takes the place of both.
 
 `==` asks a type's `Eq`, and `<`, `<=`, `>` and `>=` ask its `Order`: the same ones `List.contains` and `List.sort` go by. With this impl two addresses are equal however they are capitalized, and so are two records that differ in nothing else:
 
@@ -2796,6 +2798,8 @@ greetings: you/greetings 1.0.0 -> 2.0.0, signed by SHA256:GNDke0DT... (software 
   ! todo greetAll still uses the old version: mismatched types
 ```
 
+When two branches each moved the same library, a merge holds it as one conflict, under its alias. The branch has one of the two releases, whole, and nothing is promoted until `shadow lib upgrade` or `shadow lib remove` settles which one stays.
+
 An upgrade is refused if the new release brings an effect you haven't allowed (`--allow` it on the upgrade), if it doesn't descend from the release you pinned (each release names the one before it, so a registry can't hand you an older or unrelated one as "newer"), or if it is signed by a different key without the old key's handoff (`shadow lib publish --handoff-key <old key>`).
 
 On a Hub, a release can also wait for a person: `shadow lib propose you/greetings 2.1.0` makes it without signing it and prints a page that shows what it changes, and someone who publishes for `you` approves it there with a passkey. Until then nobody can install it. An agent's project token is enough to propose. If a key signed the earlier releases, `shadow lib handover you/greetings` gives the library to your passkeys first, once, on the machine that has the key.
@@ -2952,7 +2956,8 @@ Built-in traits: `Eq` (what `==` asks), `Order` (what `<` and `List.sort` ask), 
 | Schedules and jobs | `shadow env set env --schedule "name=when=function"`, `--unschedule name`, `shadow schedules [env]`, `shadow jobs [env]`, `shadow jobs retry env n`, `shadow jobs drop env n` (or a function name), `shadow promote --drop-pending function`, `shadow serve --no-background`, `--jobs N` |
 | Workflows | `shadow workflows [env]`, `shadow workflows cancel env run` (grant `Workflows` to start them) |
 | Data upkeep | `shadow gc [env] [--events 7d] [--files 1d] [--dry-run]` (with the server's `--data` or `--db`) |
-| Approvals | `shadow requests`, `shadow approve <request>`, `shadow env finish <env> <request>` once it is approved, `--wait` or `--no-wait` on any command that needs one, `shadow comment/reject/reopen <request>`, `shadow request open/show/comment/ask/approve/merge/reject`, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
+| Requests | `shadow requests [env]` (merge requests, changes to environments and to who approves what), `shadow request show <id>`, `shadow approve <id>`, `shadow comment/reject/reopen <id>`, `shadow request open <branch>`, `shadow request revise/ask/looks-good/merge/close <n>` |
+| Approvals | `--wait` or `--no-wait` on any command that needs one, `shadow env finish <env> <id>` once it is approved, `shadow trust branch <branch> [--approvals N] [--always] [--not-initiator] \| --off` |
 | Store in a bucket | `SHADOW_STORE=s3://bucket/prefix` (or `r2://`, `gs://`, or `?endpoint=` for any S3-compatible service) with `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `shadow hub check`, `shadow hub serve --objects <bucket>` |
 | Secrets | `shadow secret keygen env`, `shadow secret set env name --for https://api.example` (or `--for signing`; type the value when asked, or give a file: `< key.txt`), `shadow secret ls env`, `shadow secret rm env name` |
 | Strict environments | `shadow hub serve`, `shadow trust init --human human:you --key <key>`, `shadow trust env env --strict [--approve widening] [--writes table]`, `shadow trust hub`, `shadow trust show`, `shadow hub token <who> --env dev` |

@@ -55,6 +55,9 @@
 //! too. While it lasts, the name follows that one candidate and what led to it, and nothing the
 //! others did to the name is applied.
 //!
+//! The names under a library's alias go with its pin (see [`crate::pins`]): once the moves are
+//! in, they are what the pin that is there exports. So a library is held as one, under its alias.
+//!
 //! A change is taken back by another one, which says so (`undo`, see [`undo`]). Where one side
 //! took a change back, the other side's version of a name is no conflict if it was made without
 //! that change. If it was made on it, it is one.
@@ -66,7 +69,7 @@ pub use undo::Undo;
 use crate::edit::{Arrived, PatchObj, PatchOp, Todo};
 use crate::friends::{Lists, in_pair, is_pair, pair};
 use crate::names::Came;
-use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Naming, NsMap, Written, err, err_with, key_of, newer, obj, store_err};
+use crate::{BranchPtr, Called, CbResult, Codebase, EditResult, Edited, Naming, NsMap, Written, err, err_with, key_of, newer, obj, store_err};
 use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
@@ -161,10 +164,19 @@ impl Move {
     }
 
     /// The definition this move leaves under a name, written or renamed.
-    fn leaves(&self) -> Option<(&str, &str)> {
+    pub(crate) fn leaves(&self) -> Option<(&str, &String)> {
         match self {
             Move::Add { name, hash } | Move::Move { name, to: hash, .. } | Move::Rename { to: name, hash, .. } => Some((name, hash)),
             _ => None,
+        }
+    }
+
+    /// The definitions that its names held before and after.
+    pub(crate) fn hashes(&self) -> Vec<&String> {
+        match self {
+            Move::Add { hash, .. } | Move::Rename { hash, .. } | Move::Delete { hash, .. } => vec![hash],
+            Move::Move { from, to, .. } => vec![from, to],
+            Move::Open { .. } | Move::Close { .. } => vec![],
         }
     }
 
@@ -756,9 +768,15 @@ struct Step<'a> {
     applied: Vec<&'a Move>,
     /// The definitions the changes wrote, by the names that hold them.
     wrote: IndexMap<String, Wrote<'a>>,
+    /// Did names of a library have to follow its pin?
+    remounted: bool,
 }
 
 impl<'a> Step<'a> {
+    fn new(ns: NsMap) -> Step<'a> {
+        Step { ns, applied: vec![], wrote: IndexMap::new(), remounted: false }
+    }
+
     fn apply(&mut self, by: &'a Change, m: &'a Move, does: &Does) {
         let whole = *does == Does::All;
         match m {
@@ -897,17 +915,19 @@ fn ns_ops(before: &NsMap, after: &NsMap, written: &HashSet<String>, reworded: im
 }
 
 /// Do these moves leave every other definition as it is? They do when no name they put in place
-/// held something else, every name their definitions use holds what it held for the author, and
-/// no hash they touch or use has two names (so nothing needs to say which one code was written with).
+/// held something else, nothing that they took away has no name now, every name their definitions
+/// use holds what it held for the author, and no hash they touch or use has two names (so nothing
+/// needs to say which one code was written with).
 fn settled(before: &NsMap, after: &NsMap, applied: &[&Move], renamed: &IndexMap<String, String>, came: &Came) -> bool {
     let differs = |was: &str, is: &str| before.get(was).is_some_and(|b| after.get(is).is_some_and(|a| a != b));
     let moved = |m: &&Move| m.names().iter().any(|n| differs(n, n));
+    let gone = |m: &&Move| matches!(m, Move::Delete { name, .. } if before.contains_key(name) && !after.contains_key(name));
     let mut uses = came.calls.values().flatten();
     let behind = |(h, c): (&String, &Called)| match c {
-        Called::By(n) => after.get(n).is_some_and(|now| now != h),
+        Called::By(n) => after.get(n) != Some(h),
         Called::Each(_) => true,
     };
-    if !before.written().is_empty() || applied.iter().any(moved) || renamed.iter().any(|(was, is)| differs(was, is)) || uses.any(behind) {
+    if !before.written().is_empty() || applied.iter().any(|m| moved(m) || gone(m)) || renamed.iter().any(|(was, is)| differs(was, is)) || uses.any(behind) {
         return false;
     }
     let touched: HashSet<&str> = applied
@@ -1262,7 +1282,6 @@ impl Codebase {
         moved: &Moved,
     ) -> CbResult<(NsMap, Vec<Todo>)> {
         let contested = g.contested(moved);
-        let lists = g.lists(&moved.by);
         let mut renames = Renames::default();
         if there.iter().any(|id| g.nodes[id].moves.iter().any(|m| matches!(m, Move::Rename { .. }))) {
             g.order(there).iter().for_each(|id| renames.add(&g.nodes[id], &contested));
@@ -1270,29 +1289,68 @@ impl Codebase {
         let known = renames.known_to(there.iter());
         // Read together what is read for each change.
         self.load_shallow(order.iter().flat_map(|id| &g.nodes[id].moves).filter_map(Move::new_hash)).await?;
-        let mut step = Step { ns: before.clone(), applied: vec![], wrote: IndexMap::new() };
+        let mut step = Step::new(before.clone());
         for id in order {
             let c = &g.nodes[id];
             c.moves.iter().for_each(|m| step.apply(c, m, &contested.does(&c.id, m)));
             renames.add(c, &contested);
         }
+        let changes: Vec<&Change> = order.iter().map(|id| &g.nodes[id]).collect();
+        self.remount_step(&before, &mut step, &changes, &moved.held).await?;
         let now = |c: &Change, n: &str| renames.now(n, &renames.known[c.id.as_str()], &step.ns).to_string();
         let came = self.came(&step.ns, &step.wrote, &now).await?;
         let gone = renames.all.iter().map(|l| l.name).filter(|n| before.contains_key(*n));
         let renamed = gone.map(|n| (n.to_string(), renames.now(n, &known, &step.ns).to_string())).filter(|(was, now)| was != now).collect();
-        self.follow(before, step, renamed, came, &lists).await
+        self.follow(before, step, (renamed, came), g, moved).await
+    }
+
+    /// Put the names of libraries in order that a step moved ([`Codebase::remount`]).
+    async fn remount_step(&mut self, before: &NsMap, step: &mut Step<'_>, changes: &[&Change], held: &[Held]) -> CbResult<()> {
+        step.remounted = self.remount(before, &mut step.ns, changes, held).await?;
+        step.wrote.retain(|n, _| step.ns.contains_key(n) && !self.is_pinned(&step.ns, n));
+        Ok(())
     }
 
     /// Have the callers follow what changes moved: `step` is where their moves took `before`,
-    /// where they `renamed` some, with code that calls things as `came` says.
-    async fn follow(&mut self, before: NsMap, step: Step<'_>, renamed: IndexMap<String, String>, came: Came, lists: &Lists) -> CbResult<(NsMap, Vec<Todo>)> {
-        let Step { mut ns, applied, .. } = step;
-        self.bring_friends(&before, &mut ns, &applied, lists).await?;
-        if settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await? {
+    /// where they `renamed` some, with code that calls things as `came` says. `moved` is what the
+    /// changes that count say of the names they moved.
+    async fn follow(
+        &mut self,
+        before: NsMap,
+        step: Step<'_>,
+        (renamed, came): (IndexMap<String, String>, Came),
+        g: &Graph,
+        moved: &Moved,
+    ) -> CbResult<(NsMap, Vec<Todo>)> {
+        let Step { mut ns, applied, remounted, .. } = step;
+        let mut lists = g.lists(&moved.by);
+        for m in &applied {
+            if let Move::Open { ty, .. } | Move::Close { ty, .. } = m {
+                lists.entry(ty.clone()).or_default();
+            }
+        }
+        self.bring_friends(&before, &mut ns, &applied, &lists).await?;
+        if !remounted && settled(&before, &ns, &applied, &renamed, &came) && !self.moves_impls(&ns, &applied, &came).await? {
             return Ok((ns, vec![]));
         }
-        let e = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;
-        Ok((e.ns, e.todos))
+        let Edited { ns, mut todos, mut stranded, .. } = self.derive_callers(&ns, Arrived { before: &before, renamed, came }).await?;
+        // Whoever left the others behind has said so.
+        stranded.retain(|s| before.contains_key(&s.uses) || before.get(&s.name) != ns.get(&s.name));
+        self.check_left(&ns, g, &moved.held, &stranded).await?;
+        for s in stranded {
+            if todos.iter().all(|t| t.name != s.name) {
+                let error = format!("uses `{}`, which is gone; it keeps running the old version until you change it", s.uses);
+                todos.push(Todo { hash: ns[&s.name].clone(), name: s.name, error });
+            }
+        }
+        Ok((ns, todos))
+    }
+
+    /// [`Graph::analyze`], where a library is held as one: by its alias.
+    async fn analyze(&mut self, g: &Graph, set: &HashSet<String>) -> CbResult<Moved> {
+        let mut moved = g.analyze(set);
+        self.hold_pins_whole(g, &mut moved.held).await?;
+        Ok(moved)
     }
 
     /// The definitions that changes wrote, with what they call the hashes they refer to: `now` says
@@ -1335,7 +1393,8 @@ impl Codebase {
         let g = self.explore(heads).await?;
         let all = g.closure(heads);
         let order = g.order(&all);
-        let r = self.apply_changes(NsMap::new(), &order, &g, &HashSet::new(), &g.analyze(&all)).await;
+        let moved = self.analyze(&g, &all).await?;
+        let r = self.apply_changes(NsMap::new(), &order, &g, &HashSet::new(), &moved).await;
         if r.is_err() {
             self.unsent.clear();
         }
@@ -1503,7 +1562,7 @@ impl Codebase {
         }
         let target: HashSet<String> = have.union(&new).cloned().collect();
         let order = g.order(&new);
-        let moved = g.analyze(&target);
+        let moved = self.analyze(&g, &target).await?;
         let base = self.ready_for((dst, &dst_set, &dst_ns), &have, &g, &moved).await?;
         let applied = self.add_changes(base, &g, &target, &moved).await;
         // Derived callers stay in the cache, for showing them; nothing is written.
@@ -1548,7 +1607,7 @@ impl Codebase {
             }
             let target: HashSet<String> = have.union(&new).cloned().collect();
             let order = g.order(&new);
-            let moved = g.analyze(&target);
+            let moved = self.analyze(&g, &target).await?;
             let dst_ns = self.get_ns(&dst.ns).await?;
             let base = self.ready_for((&dst, &dst_set, &dst_ns), &have, &g, &moved).await?;
             let applied = self.add_changes(base, &g, &target, &moved).await;
