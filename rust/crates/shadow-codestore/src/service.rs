@@ -291,6 +291,44 @@ fn re(cell: &'static OnceLock<Regex>, p: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(p).expect("a valid pattern"))
 }
 
+/// How many writes a server that follows an environment can be behind with. Every running project
+/// keeps room for them, so not many: one that falls further behind reads everything again.
+const NOTICES: usize = 256;
+
+/// Tell a server that follows `env` of every write to its pointer and its event topics.
+async fn tell_writes(
+    env: String,
+    mut writes: tokio::sync::broadcast::Receiver<String>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+) {
+    if tx.send(Bytes::from_static(b": watching\n\n")).await.is_err() {
+        return;
+    }
+    let mut beat = tokio::time::interval(Duration::from_secs(15));
+    beat.tick().await;
+    let pointer = format!("refs/env/{env}");
+    let events = format!("data/{env}/events/");
+    let told = |key: &str| format!("data: {}\n\n", json!({ "key": key }));
+    loop {
+        let news = tokio::select! {
+            k = writes.recv() => match k {
+                Ok(key) if key == pointer || key.starts_with(&events) => told(&key),
+                Ok(_) => continue,
+                // What it missed may have been for this environment.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => told(&pointer) + &told(&events),
+                Err(_) => break,
+            },
+            _ = beat.tick() => ": ping\n\n".into(),
+            _ = tx.closed() => break,
+            _ = stop.changed() => break,
+        };
+        if tx.send(news.into()).await.is_err() {
+            break;
+        }
+    }
+}
+
 static NAMED: OnceLock<Regex> = OnceLock::new();
 pub(crate) fn named(p: &str) -> bool {
     re(&NAMED, r"^(human|agent):[A-Za-z0-9_.@-]+$").is_match(p)
@@ -384,11 +422,10 @@ impl ProjectService {
             }
         }
         // Servers following an environment hear about every write to its pointer and event topics.
-        let (writes, _) = tokio::sync::broadcast::channel::<String>(4096);
+        let (writes, _) = tokio::sync::broadcast::channel::<String>(NOTICES);
         let w2 = writes.clone();
         let on_write: crate::guard::OnWrite = Arc::new(move |k: &str| {
-            // Nothing else: a listener that falls behind loses the oldest keys, and a merge can
-            // write more code at once than the channel holds.
+            // Nothing else: a merge can write more code at once than the channel holds.
             if k.starts_with("refs/env/") || k.starts_with("data/") {
                 let _ = w2.send(k.to_string());
             }
@@ -926,35 +963,7 @@ impl ProjectService {
 
     fn watch(&self, env: String) -> Response<Body> {
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(64);
-        let mut sub = self.writes.subscribe();
-        let mut stop = self.stop.subscribe();
-        tokio::spawn(async move {
-            if tx.send(Bytes::from_static(b": watching\n\n")).await.is_err() {
-                return;
-            }
-            let mut beat = tokio::time::interval(Duration::from_secs(15));
-            beat.tick().await;
-            let pointer = format!("refs/env/{env}");
-            let events = format!("data/{env}/events/");
-            loop {
-                tokio::select! {
-                    k = sub.recv() => match k {
-                        Ok(key) => {
-                            if (key == pointer || key.starts_with(&events))
-                                && tx.send(Bytes::from(format!("data: {}\n\n", json!({ "key": key })))).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => break,
-                    },
-                    _ = beat.tick() => if tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() { break },
-                    _ = tx.closed() => break,
-                    _ = stop.changed() => break,
-                }
-            }
-        });
+        tokio::spawn(tell_writes(env, self.writes.subscribe(), self.stop.subscribe(), tx));
         let stream = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (Ok::<_, Infallible>(Frame::data(b)), rx)) });
         let mut r = Response::new(BodyExt::boxed(StreamBody::new(stream)));
         set(&mut r, "content-type", "text/event-stream");
@@ -2022,4 +2031,27 @@ pub async fn serve_store(o: ServeStoreOptions) -> R<Served> {
     let url = listening.url.clone();
     let setup_url = svc.setup_token().map(|t| format!("{url}/setup#k={t}"));
     Ok(Served { svc, listening, url, setup_url })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_falls_behind_reads_everything_again() {
+        let (writes, sub) = tokio::sync::broadcast::channel::<String>(2);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+        for k in ["refs/env/prod", "data/prod/events/news/1", "data/dev/events/news/1", "refs/env/dev"] {
+            writes.send(k.into()).unwrap();
+        }
+        let telling = tokio::spawn(tell_writes("prod".into(), sub, stopped, tx));
+        assert_eq!(rx.recv().await.unwrap(), ": watching\n\n");
+        assert_eq!(rx.recv().await.unwrap(), "data: {\"key\":\"refs/env/prod\"}\n\ndata: {\"key\":\"data/prod/events/\"}\n\n");
+        writes.send("data/prod/events/news/2".into()).unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "data: {\"key\":\"data/prod/events/news/2\"}\n\n", "what is for dev is left out");
+        stop.send(true).unwrap();
+        telling.await.unwrap();
+        assert!(rx.recv().await.is_none());
+    }
 }
