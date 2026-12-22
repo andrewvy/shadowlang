@@ -12,8 +12,8 @@ use shadow_core::hash::short_hash;
 use shadow_deploy::keys::expand_home;
 use shadow_lang::print::print_sig;
 use shadow_libs::{
-    AddOptions, ApiDiff, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, fetch_release, is_earlier_std, library_tests, plan_upgrade,
-    remove_library, required_bump, std_release, upgrade_library, verified_before, verify_pins, verify_release,
+    AddOptions, ApiDiff, PUBLIC_REGISTRY, Registry, STD_ALIAS, STD_NAME, UpgradeOptions, Verified, add_library, default_registry, fetch_release,
+    is_earlier_std, library_tests, plan_upgrade, remove_library, required_bump, std_release, upgrade_library, verified_before, verify_pins, verify_release,
 };
 use shadow_store::http::HttpStore;
 use shadow_store::{DirStore, ObjectStore};
@@ -36,7 +36,8 @@ pub const LIB_HELP: &str = r#"Libraries (shadow lib)
                                             sign this branch as a release; the version number must
                                             match the API change (removed or retyped = major)
   shadow lib search [text]                  names in the registry
-  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json"#;
+  registry: --registry <folder|https://..|s3://..>, SHADOW_REGISTRY, or "registry" in .shadow/config.json
+            (shadowlang/* libraries need none: they come from the public one)"#;
 
 /// What the tool passes: `pos` is ["lib", action, name?]; the only flags are version and as.
 pub struct LibArgs<'a> {
@@ -100,37 +101,48 @@ fn require_registry<'a>(r: Option<&'a Registry>, what: &str) -> R<&'a Registry> 
     })
 }
 
-/// The registry from SHADOW_REGISTRY or "registry" in the workspace config (the tool passes no --registry).
-pub fn open_registry(ws: &Workspace) -> R<Option<Registry>> {
-    let w = std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()).or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string));
-    let Some(w) = w else { return Ok(None) };
-    registry_at(ws.hub_token, w).map(Some)
+/// The address from SHADOW_REGISTRY or "registry" in the workspace config (the tool passes no --registry).
+fn registry_set(ws: &Workspace) -> Option<String> {
+    std::env::var("SHADOW_REGISTRY").ok().filter(|v| !v.is_empty()).or_else(|| ws.config.get("registry").and_then(Value::as_str).map(str::to_string))
 }
 
-/// A registry by its address: a folder, a bucket, or a Shadow Hub's `/r/<name>`.
-fn registry_at(hub_token: Option<HubToken>, w: String) -> R<Registry> {
+/// The registry that was set, if one was.
+pub fn open_registry(ws: &Workspace) -> R<Option<Registry>> {
+    registry_set(ws).map(|w| registry_at(ws.hub_token, w, true)).transpose()
+}
+
+/// A registry that nobody set: the one a pin came from, or the public one for `shadowlang/*`.
+fn known_registry(ws: &Workspace, address: &str) -> R<Registry> {
+    let set = address != PUBLIC_REGISTRY || registry_set(ws).is_some_and(|w| w.trim_end_matches('/') == address);
+    registry_at(ws.hub_token, address.to_string(), set)
+}
+
+/// A registry by its address: a folder, a bucket, or a Shadow Hub's `/r/<name>`. SHADOW_REGISTRY_TOKEN
+/// is for one that was `set`: the public one doesn't get it when it is only where a `shadowlang/*`
+/// library comes from.
+fn registry_at(hub_token: Option<HubToken>, w: String, set: bool) -> R<Registry> {
     let store: Arc<dyn ObjectStore> = if shadow_store::bucket::is_bucket_url(&w) {
         let vars: HashMap<String, String> = std::env::vars().collect();
         shadow_store::packed::packed(Arc::new(shadow_store::bucket::open_bucket(&w, &vars).map_err(|e| err("store", e.to_string()))?))
     } else if w.starts_with("http://") || w.starts_with("https://") {
         // A Shadow Hub registry: signed in with `shadow hub login`, read private registries as you.
-        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| !v.is_empty()).or_else(|| hub_token.and_then(|f| f(&w, "r")));
+        let token = std::env::var("SHADOW_REGISTRY_TOKEN").ok().filter(|v| set && !v.is_empty()).or_else(|| hub_token.and_then(|f| f(&w, "r")));
         shadow_store::packed::packed(Arc::new(HttpStore::new(w.trim_end_matches('/'), token, true).map_err(|e| err("store", e.to_string()))?))
     } else {
         let dir = std::path::absolute(expand_home(&w)).unwrap_or_else(|_| expand_home(&w));
         shadow_store::packed::packed(Arc::new(DirStore::open(dir).map_err(|e| err("store", e.to_string()))?))
     };
-    Ok(Registry::new(store, w).opening(move |other| registry_at(hub_token, other.to_string()).ok()))
+    Ok(Registry::new(store, w).opening(move |other| registry_at(hub_token, other.to_string(), set).ok()))
 }
 
-/// A library that is added is looked up in its owner's registry first; an upgrade goes back to
-/// the registry its pin came from.
+/// A library that is added is looked up in its owner's registry first, and one of the project's own
+/// comes from the public registry if none is set; an upgrade goes back to the registry its pin came from.
 async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: Option<&str>, arg: Option<&str>, branch: &str) -> R<Option<Registry>> {
     match (action, arg) {
-        (Some("add" | "show"), Some(name)) if name.contains('/') => {
-            let Some(c) = configured else { return Ok(None) };
-            Ok(Some(c.home_of(name).await))
-        }
+        (Some("add" | "show"), Some(name)) if name.contains('/') => match configured {
+            Some(c) => Ok(Some(c.home_of(name).await)),
+            None => default_registry(name).map(|home| known_registry(ws, home)).transpose(),
+        },
         (Some("diff" | "upgrade"), Some(alias)) => {
             let cb = &mut ws.envs.cb;
             let source = async {
@@ -140,7 +152,7 @@ async fn registry_for(ws: &mut Workspace, configured: Option<Registry>, action: 
             }
             .await;
             match source {
-                Some(s) => registry_at(ws.hub_token, s).map(Some),
+                Some(s) => known_registry(ws, &s).map(Some),
                 None => Ok(configured),
             }
         }
