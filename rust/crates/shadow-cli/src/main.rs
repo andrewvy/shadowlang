@@ -2109,7 +2109,10 @@ async fn find_command(ws: &mut Workspace, a: &Args, json: bool, branch: &str) ->
         let hits = nav.find_route(method.as_deref(), &path, a.flag("env"), branch).await?;
         let text = hits
             .iter()
-            .map(|h| format!("{} {} -> {}  {}\n{}reaches: {}", pad_end(&h.env, 10), h.route, h.name, route_status(h), " ".repeat(11), h.reaches.join(", ")))
+            .map(|h| {
+                let reaches = if h.near { String::new() } else { format!("\n{}reaches: {}", " ".repeat(11), h.reaches.join(", ")) };
+                format!("{} {} -> {}  {}{reaches}", pad_end(&h.env, 10), h.route, h.name, route_status(h))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         out(json, if text.is_empty() { "(no route matches)" } else { &text }, Value::Array(hits.iter().map(|h| h.to_json()).collect()));

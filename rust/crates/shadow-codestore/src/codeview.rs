@@ -44,7 +44,7 @@ use shadow_deploy::records::EnvRecord;
 use shadow_lang::mark::{Mark, Piece, is_builtin, marked};
 use shadow_lang::print::Names;
 use shadow_tools::docview;
-use shadow_tools::nav::{Navigator, Query, parse_query};
+use shadow_tools::nav::{Navigator, Query, RouteHit, parse_query};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1235,7 +1235,8 @@ fn snippet(plain: &str, want: &str) -> Option<String> {
     Some(s)
 }
 
-/// What handles a request, in each environment this token may see.
+/// What handles a request or, when nothing does, the routes its path is a part of, in each
+/// environment this token may see.
 async fn find_route(envs: &mut Environments, tok: &TokenRecord, at: &At, method: Option<&str>, path: &str) -> R<Value> {
     let mut names: Vec<String> = envs.list().await?.into_iter().filter(|e| env_name_ok(e) && may_see_env(tok, e)).collect();
     names.sort();
@@ -1244,13 +1245,11 @@ async fn find_route(envs: &mut Environments, tok: &TokenRecord, at: &At, method:
     for env in names {
         // An environment whose record can't be read is left out (`refs` says why).
         let Ok(found) = Navigator::new(envs).find_route(method, path, Some(&env), &at.ns).await else { continue };
-        hits.extend(found.iter().map(|h| h.to_json()));
-        if hits.len() >= MAX_FIND {
-            hits.truncate(MAX_FIND);
-            break;
-        }
+        hits.extend(found);
     }
-    Ok(json!({ "kind": "route", "hits": hits }))
+    let mut hits = RouteHit::nearest(hits);
+    hits.truncate(MAX_FIND);
+    Ok(json!({ "kind": "route", "hits": hits.iter().map(RouteHit::to_json).collect::<Vec<_>>() }))
 }
 
 #[cfg(test)]
