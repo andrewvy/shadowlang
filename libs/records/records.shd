@@ -1,0 +1,278 @@
+// shadowlang/records: pages over any table. Say which fields to show and which form edits them,
+// and people can list the rows, search and sort them, page through them, and add, change and
+// remove them.
+
+use form.{Input}
+
+type internal.Shown<r> = { column: ui.Column<r>, up: Option<db.Sort<r>>, down: Option<db.Sort<r>> }
+
+type internal.Adding<k, r, e> = { label: Text, asks: fn(r) -> form.Form<r>, blank: r, key: fn(r) -> k / {e} }
+
+/// What happened to a row: `before` is None for a new one, and `after` for one that was removed.
+pub type Change<k, r> = { key: k, before: Option<r>, after: Option<r> }
+
+/// Pages over one table as you say what they are like. Begin with [over] and end with [pages]. `e` is
+/// what the pages do: read and write the table, and what your own functions for them perform.
+pub opaque type Records<k, r, e> = {
+  table: Table<k, r, {e}>, at: Text, title: Text, page: fn(Text, Html) -> Html,
+  shown: List<internal.Shown<r>>, name: Option<fn(r) -> Text>, search: List<fn(Text) -> db.Cond<r>>, only: db.Cond<r>, order: Option<db.Sort<r>>, size: Int,
+  edits: Option<fn(r) -> form.Form<r>>, adds: Option<internal.Adding<k, r, {e}>>, removes: Bool, tells: Option<fn(Change<k, r>) -> Unit / {e}>,
+  toKey: fn(Text) -> Option<k>, fromKey: fn(k) -> Text, mark: fn(r) -> Text, has: fn(db.Cond<r>, k, r) -> Bool,
+} for over, column, drawn, computed, search, only, orderBy, perPage, edits, adds, removes, tell, pages, internal.find, internal.asksNew, internal.adding, internal.asksChange, internal.changing, internal.removing, internal.listed, internal.titled, internal.write, internal.back, internal.formPage, internal.newForm, internal.editForm, internal.open
+
+/// Pages over a table. `at` is the address that [routes] is mounted at, `title` the heading, and
+/// `page` your app's own page around a title and what is in it.
+pub fn over<k: Input + Order, r: Encode, e>(table: Table<k, r, {e}>, at: Text, title: Text, page: fn(Text, Html) -> Html): Records<k, r, {e}> {
+  Records {
+    table, at, title, page, shown: [], name: None, search: [], only: db.always(), order: None, size: 50, edits: None, adds: None, removes: false, tells: None,
+    toKey: fn(t: Text) => std.Result.toOption(Input.read(t)), fromKey: fn(key: k) => Input.write(key),
+    mark: fn(x: r) => std.Crypto.Digest.hex(std.Crypto.sha256(Bytes.fromText(Json.encode(x)))),
+    has: fn(cond: db.Cond<r>, key: k, x: r) => db.eval(db.from(table) |> db.where(cond), [TableRow { key, value: x }]) != [],
+  }
+}
+
+/// A column for a field, whose heading sorts the list. The first one names the row: it links to
+/// the row's form.
+pub fn column<k, r, a: Input + Order + Column, e>(rs: Records<k, r, {e}>, at: Field<r, a>, label: Text): Records<k, r, {e}> {
+  let text = fn(x: r) => Input.write(Field.get(at, x));
+  let shown = internal.Shown { column: ui.sortable(Text.join(Field.path(at), "."), label, fn(x: r) => <>{text(x)}</>), up: Some(db.asc(at)), down: Some(db.desc(at)) };
+  Records { shown: List.append(rs.shown, shown), name: std.Option.orElse(rs.name, Some(text)), ..rs }
+}
+
+/// Draws the column that was added last in your own way: an amount with its currency, a badge.
+pub fn drawn<k, r, e>(rs: Records<k, r, {e}>, cell: fn(r) -> Html<Never>): Records<k, r, {e}> {
+  let n = List.length(rs.shown) - 1;
+  Records { shown: List.map(std.List.indexed(rs.shown), fn(p) => if p.first == n { internal.Shown { column: ui.Column { cell, ..p.second.column }, ..p.second } } else { p.second }), ..rs }
+}
+
+/// A column that is worked out from the row. It doesn't sort.
+pub fn computed<k, r, e>(rs: Records<k, r, {e}>, label: Text, cell: fn(r) -> Html<Never>): Records<k, r, {e}> {
+  Records { shown: List.append(rs.shown, internal.Shown { column: ui.column(label, cell), up: None, down: None }), ..rs }
+}
+
+/// Lets people look for text in this field. With several, a row is found by any of them.
+pub fn search<k, r, e>(rs: Records<k, r, {e}>, at: Field<r, Text>): Records<k, r, {e}> { Records { search: List.append(rs.search, fn(t: Text) => db.contains(at, t)), ..rs } }
+
+/// Only these rows are here. The others can't be listed, opened, changed or removed, so this is
+/// where to keep each customer to their own.
+pub fn only<k, r, e>(rs: Records<k, r, {e}>, cond: db.Cond<r>): Records<k, r, {e}> { Records { only: db.and(rs.only, cond), ..rs } }
+
+/// The order until someone presses a heading. Without it, rows go by their keys.
+pub fn orderBy<k, r, e>(rs: Records<k, r, {e}>, order: db.Sort<r>): Records<k, r, {e}> { Records { order: Some(order), ..rs } }
+
+/// How many rows a page has. It is 50 unless you say.
+pub fn perPage<k, r, e>(rs: Records<k, r, {e}>, n: Int): Records<k, r, {e}> { Records { size: std.Int.max(n, 1), ..rs } }
+
+/// Lets people change a row with this form. What the form doesn't ask for stays as it is.
+pub fn edits<k, r, e>(rs: Records<k, r, {e}>, asks: fn(r) -> form.Form<r>): Records<k, r, {e}> { Records { edits: Some(asks), ..rs } }
+
+/// Lets people add a row. `label` is the button, such as "Add a service", `blank` what the form
+/// begins with, and `key` makes the row's key. A key that is taken is refused.
+pub fn adds<k, r, e>(rs: Records<k, r, {e}>, label: Text, asks: fn(r) -> form.Form<r>, blank: r, key: fn(r) -> k / {e}): Records<k, r, {e}> {
+  Records { adds: Some(internal.Adding { label, asks, blank, key }), ..rs }
+}
+
+/// Lets people remove a row, after asking them once more. The button is on the row's form, so it
+/// needs [edits] too.
+pub fn removes<k, r, e>(rs: Records<k, r, {e}>): Records<k, r, {e}> { Records { removes: true, ..rs } }
+
+/// Runs after each change, in the same transaction: to write down who did it, or to queue a job.
+/// If it fails, the change is taken back.
+pub fn tell<k, r, e>(rs: Records<k, r, {e}>, f: fn(Change<k, r>) -> Unit / {e}): Records<k, r, {e}> { Records { tells: Some(f), ..rs } }
+
+// ---------- the routes ----------
+
+/// The finished pages, for a guard to give to [routes]. `e` is what they do.
+pub opaque type Pages<e> = { answer: fn(internal.Ask, Request) -> Result<Response, HttpError> / {e} } for pages, internal.listPage, internal.newPage, internal.newSent, internal.editPage, internal.editSent, internal.removeSent
+
+type internal.Ask = List | New | Add | Open(Text) | Change(Text) | Remove(Text)
+
+/// The pages as you have described them.
+pub fn pages<k, r, e>(rs: Records<k, r, {e}>): Pages<{e}> {
+  Pages { answer: fn(ask: internal.Ask, req: Request) => match ask {
+    List => Ok(internal.titled(rs, 200, rs.title, internal.listed(rs, req))),
+    New => internal.asksNew(rs),
+    Add => internal.adding(rs, req),
+    Open(key) => internal.asksChange(rs, key),
+    Change(key) => internal.changing(rs, key, req),
+    Remove(key) => internal.removing(rs, key),
+  } }
+}
+
+/// The routes, for a guard that gives your [Pages]. Mount them at the address you gave [over]:
+///
+/// ```text
+/// Route.with(shop.services, Router.routes([Router.nest("/shop/services", records.routes())]))
+/// ```
+pub fn routes<e>(): Router<Pages<{e}>> {
+  Router.routes([
+    Route.get("/", internal.listPage),
+    Route.get("/new", internal.newPage),
+    Route.post("/new", internal.newSent),
+    Route.get("/edit/:key", internal.editPage),
+    Route.post("/edit/:key", internal.editSent),
+    Route.post("/remove/:key", internal.removeSent),
+  ])
+}
+
+type internal.KeyPath = { key: Text }
+
+fn internal.listPage<e>(p: Pages<{e}>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(List, req) }
+fn internal.newPage<e>(p: Pages<{e}>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(New, req) }
+fn internal.newSent<e>(p: Pages<{e}>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(Add, req) }
+fn internal.editPage<e>(p: Pages<{e}>, path: Path<internal.KeyPath>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(Open(path.value.key), req) }
+fn internal.editSent<e>(p: Pages<{e}>, path: Path<internal.KeyPath>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(Change(path.value.key), req) }
+fn internal.removeSent<e>(p: Pages<{e}>, path: Path<internal.KeyPath>, req: Request): Result<Response, HttpError> / {e} { (p.answer)(Remove(path.value.key), req) }
+
+// ---------- the list ----------
+
+fn internal.titled<k, r, e>(rs: Records<k, r, {e}>, status: Int, title: Text, body: Html): Response { let page = rs.page; Response.html(status, page(title, body)) }
+
+
+fn internal.asked(req: Request, name: Text): Text { Text.trim(Option.withDefault(Request.query(req, name), "")) }
+
+fn internal.listed<k, r, e>(rs: Records<k, r, {e}>, req: Request): Html / {e} {
+  let q = internal.asked(req, "q");
+  let sort = ui.sortFrom(internal.asked(req, "sort"), List.map(rs.shown, fn(s) => s.column), ui.Sort { by: "", down: false });
+  let found = if q == "" { rs.only } else { db.and(rs.only, List.fold(rs.search, db.not(db.always()), fn(acc, c) => db.or(acc, c(q)))) };
+  let by = std.Option.orElse(Option.andThen(std.List.find(rs.shown, fn(s) => sort.by != "" && s.column.sort == sort.by), fn(s) => if sort.down { s.down } else { s.up }), rs.order);
+  let all = db.from(rs.table) |> db.where(found);
+  let count = db.count(all);
+  let last = std.Int.max((count + rs.size - 1) / rs.size, 1);
+  let now = std.Int.min(std.Int.max(Option.withDefault(Text.toInt(internal.asked(req, "page")), 1), 1), last);
+  let sorted = match by { Some(s) => db.orderBy(all, s), None => all };
+  let rows = db.rows(sorted |> db.offset((now - 1) * rs.size) |> db.limit(rs.size));
+  let href = fn(s: ui.Sort, page: Int) => internal.address(rs.at, [Pair { first: "q", second: q }, Pair { first: "sort", second: if s.by == "" { "" } else { ui.sortText(s) } }, Pair { first: "page", second: if page < 2 { "" } else { Int.toText(page) } }]);
+  let fromKey = rs.fromKey;
+  let columns = List.map(std.List.indexed(rs.shown), fn(p) => {
+    let c = p.second.column;
+    let draw = c.cell;
+    ui.Column { label: c.label, sort: c.sort, end: c.end, cell: fn(x: TableRow<k, r>) => if p.first == 0 && rs.edits != None { <a href={internal.to(rs.at, "edit", fromKey(x.key))}>{draw(x.value)}</a> } else { draw(x.value) } }
+  });
+  let grid = ui.Grid { id: "records", columns, key: fn(x: TableRow<k, r>) => fromKey(x.key), sort, href: fn(s: ui.Sort) => href(s, 1) };
+  <div class={ui.styles.stack()}>
+    <div class={ui.styles.row()}>
+      {if rs.search == [] { ui.none() } else {
+        <form method="get" action={rs.at} role="search"><input type="search" name="q" value={q} placeholder="Search" aria-label="Search" />{if sort.by == "" { ui.none() } else { <input type="hidden" name="sort" value={ui.sortText(sort)} /> }}</form>
+      }}
+      {match rs.adds { Some(a) => ui.linkButton(Primary, "${rs.at}/new", a.label), None => ui.none() }}
+    </div>
+    {ui.grid(grid, rows, if q == "" { ui.empty("Nothing here yet", "", "") } else { ui.empty("Nothing found", "No row has \"${q}\" in it.", "") })}
+    {if count == 0 { ui.none() } else { <p class={ui.styles.muted()}>{count}{if q == "" { " in all" } else { " found" }}</p> }}
+    {ui.pages(now, last, fn(n) => href(sort, n))}
+  </div>
+}
+
+fn internal.to(at: Text, what: Text, key: Text): Text { "${at}/${what}/${std.Url.encode(key)}" }
+
+fn internal.address(at: Text, asks: List<Pair<Text, Text>>): Text {
+  let said = List.filter(asks, fn(p) => p.second != "");
+  if said == [] { at } else { "${at}?${Text.join(List.map(said, fn(p) => "${p.first}=${std.Url.encodeQueryValue(p.second)}"), "&")}" }
+}
+
+// ---------- one row ----------
+
+// The row with this key, if it is one of those that are here.
+fn internal.find<k, r, e>(rs: Records<k, r, {e}>, key: k): Option<r> / {e} {
+  match Table.get(rs.table, key) {
+    Some(x) => if (rs.has)(rs.only, key, x) { Some(x) } else { None },
+    None => None,
+  }
+}
+
+fn internal.write<k, r, e>(rs: Records<k, r, {e}>, key: k, before: Option<r>, after: Option<r>): Unit / {e} {
+  match after { Some(x) => Table.put(rs.table, key, x), None => Table.delete(rs.table, key) };
+  match rs.tells { Some(f) => f(Change { key, before, after }), None => () }
+}
+
+// `was` tells which row someone was looking at when they began to type.
+fn internal.formPage<k, r, e>(rs: Records<k, r, {e}>, status: Int, title: Text, action: Text, was: Text, note: Text, button: Text, f: form.Form<r>, below: Html): Response {
+  internal.titled(rs, status, title, <div class={ui.styles.stack()}>
+    {if note == "" { ui.none() } else { <p class={ui.styles.wrong()} role="alert">{note}</p> }}
+    <form method="post" action={action} class={ui.styles.form()}><input type="hidden" name="was" value={was} />{form.fields(f)}{ui.button(Primary, button)}</form>
+    {below}
+    <p><a href={rs.at}>← {rs.title}</a></p>
+  </div>)
+}
+
+fn internal.back<k, r, e>(rs: Records<k, r, {e}>): Response { Response.redirectWith(303, rs.at) }
+
+fn internal.gone(): HttpError { HttpError.notFound("Not found") }
+
+// Reads and writes as if nobody else were there.
+fn internal.alone<e>(f: fn() -> Result<Response, HttpError> / {e}): Result<Response, HttpError> / {e} {
+  Option.withDefault(Table.atomic(f), Err(HttpError.new(503, "Too much is going on. Try again.")))
+}
+
+fn internal.newForm<k, r, e>(rs: Records<k, r, {e}>, a: internal.Adding<k, r, {e}>, status: Int, note: Text, f: form.Form<r>): Response {
+  internal.formPage(rs, status, a.label, "${rs.at}/new", "", note, "Save", f, ui.none())
+}
+
+fn internal.asksNew<k, r, e>(rs: Records<k, r, {e}>): Result<Response, HttpError> {
+  match rs.adds { None => Err(internal.gone()), Some(a) => Ok(internal.newForm(rs, a, 200, "", (a.asks)(a.blank))) }
+}
+
+fn internal.adding<k, r, e>(rs: Records<k, r, {e}>, req: Request): Result<Response, HttpError> / {e} {
+  match rs.adds {
+    None => Err(internal.gone()),
+    Some(a) => match form.read((a.asks)(a.blank), req) {
+      Err(f) => Ok(internal.newForm(rs, a, 422, "", f)),
+      Ok(x) => internal.alone(fn() => {
+        let key = (a.key)(x);
+        if Table.get(rs.table, key) == None { internal.write(rs, key, None, Some(x)); Ok(internal.back(rs)) }
+        else { Ok(internal.newForm(rs, a, 422, "There is one with this name already.", (a.asks)(x))) }
+      }),
+    },
+  }
+}
+
+fn internal.editForm<k, r, e>(rs: Records<k, r, {e}>, status: Int, key: k, now: r, was: Text, note: Text, f: form.Form<r>): Response {
+  let id = (rs.fromKey)(key);
+  let name = match rs.name { Some(n) => n(now), None => id };
+  let below = if !rs.removes { ui.none() } else {
+    <><p>{ui.dialogButton(Destructive, "remove", "Remove")}</p>
+    {ui.dialog("remove", "Remove ${name}?", <form method="post" action={internal.to(rs.at, "remove", id)} class={ui.styles.form()}><p>This can't be undone.</p>{ui.button(Destructive, "Remove")}</form>)}</>
+  };
+  internal.formPage(rs, status, name, internal.to(rs.at, "edit", id), was, note, "Save", f, below)
+}
+
+// The key and the row that an address names, when people may change rows.
+fn internal.open<k, r, e, a>(rs: Records<k, r, {e}>, text: Text, then: fn(k, r) -> Result<a, HttpError> / {e}): Result<a, HttpError> / {e} {
+  match (rs.toKey)(text) {
+    None => Err(internal.gone()),
+    Some(key) => match internal.find(rs, key) { None => Err(internal.gone()), Some(x) => then(key, x) },
+  }
+}
+
+fn internal.asksChange<k, r, e>(rs: Records<k, r, {e}>, key: Text): Result<Response, HttpError> / {e} {
+  match rs.edits {
+    None => Err(internal.gone()),
+    Some(asks) => internal.open(rs, key, fn(key, x) => Ok(internal.editForm(rs, 200, key, x, (rs.mark)(x), "", asks(x)))),
+  }
+}
+
+fn internal.changing<k, r, e>(rs: Records<k, r, {e}>, key: Text, req: Request): Result<Response, HttpError> / {e} {
+  let was = Option.withDefault(Request.form(req, "was"), "");
+  match rs.edits {
+    None => Err(internal.gone()),
+    Some(asks) => internal.alone(fn() => internal.open(rs, key, fn(key, now) => match form.read(asks(now), req) {
+      // They still have to be told of a change that came in between, so `was` stays as it is.
+      Err(f) => Ok(internal.editForm(rs, 422, key, now, was, "", f)),
+      Ok(x) => if was == (rs.mark)(now) { internal.write(rs, key, Some(now), Some(x)); Ok(internal.back(rs)) }
+        else { Ok(internal.editForm(rs, 409, key, now, (rs.mark)(now), "Someone changed this after you opened it. These are your answers: save again to keep them.", asks(x))) },
+    })),
+  }
+}
+
+fn internal.removing<k, r, e>(rs: Records<k, r, {e}>, key: Text): Result<Response, HttpError> / {e} {
+  if !rs.removes { Err(internal.gone()) } else {
+    internal.alone(fn() => internal.open(rs, key, fn(key, x) => { internal.write(rs, key, Some(x), None); Ok(internal.back(rs)) }))
+  }
+}
+
+// ---------- tests ----------
+
+test addressesLeaveOutWhatIsNotAsked {
+  internal.address("/pets", [Pair { first: "q", second: "" }]) == "/pets"
+    && internal.address("/pets", [Pair { first: "q", second: "a b&c" }, Pair { first: "sort", second: "-name" }]) == "/pets?q=a%20b%26c&sort=-name"
+}

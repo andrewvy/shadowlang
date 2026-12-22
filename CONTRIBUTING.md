@@ -25,7 +25,7 @@ If you only change `.shd` code or docs, you never need to compile Rust.
 | Path | What it is |
 | --- | --- |
 | `rust/` | The toolchain: the `shadow` command, runtime, language server, MCP server ([rust/README.md](rust/README.md)) |
-| `libs/` | The blessed `shadowlang/*` libraries, written in Shadowlang ([libs/README.md](libs/README.md)) |
+| `libs/` | The blessed `shadowlang/*` libraries, written in Shadowlang, except the ones whose source is on the Hub ([libs/README.md](libs/README.md)) |
 | `docs/` | The getting-started guide and reference docs |
 | `examples/` | The example app, the tutorial files and an end-to-end demo (`examples/demo.sh`) |
 | `editors/vscode/` | The VS Code extension |
