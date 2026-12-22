@@ -36,6 +36,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+/// How often a queue is looked into that nothing the environment grants can add to.
+const LEFTOVERS: Duration = Duration::from_secs(60);
+
 /// What this server remembers between passes (all of it can be rebuilt from the store).
 pub(crate) struct Runner {
     machine: String,
@@ -51,7 +54,29 @@ pub(crate) struct Runner {
     finished: Mutex<HashSet<i64>>,
     /// When a missing job entry below head was first noticed.
     missing: Mutex<HashMap<i64, i64>>,
+    /// The effect that adds to a queue -> when nothing waited in it.
+    empty: Mutex<HashMap<&'static str, Instant>>,
     permits: Arc<Semaphore>,
+}
+
+impl Runner {
+    /// Whether to look into the queue that `effect` adds to. In every pass if the environment
+    /// grants it, since a request on any server may just have added something. If not, only what was
+    /// left there before the grant went still has to run: once nothing waits, a look a minute will
+    /// do. (A look is two or three calls of the app's store, which a bucket charges for.)
+    fn looks_for(&self, effect: &'static str, held: &Held) -> bool {
+        held.rec.config.grants.iter().any(|g| g == effect) || self.empty.lock().unwrap().get(effect).is_none_or(|at| at.elapsed() >= LEFTOVERS)
+    }
+
+    /// A look into the queue `effect` adds to found something waiting, or nothing.
+    fn looked(&self, effect: &'static str, waits: bool) {
+        let mut empty = self.empty.lock().unwrap();
+        if waits {
+            empty.remove(effect);
+        } else {
+            empty.insert(effect, Instant::now());
+        }
+    }
 }
 
 /// What one run of code did.
@@ -94,6 +119,7 @@ pub(crate) fn spawn(st: &Arc<State>, every_ms: u64, concurrency: usize) {
         entries: Mutex::new(HashMap::new()),
         finished: Mutex::new(HashSet::new()),
         missing: Mutex::new(HashMap::new()),
+        empty: Mutex::new(HashMap::new()),
         permits: Arc::new(Semaphore::new(concurrency.max(1))),
     });
     let weak = Arc::downgrade(st);
@@ -119,11 +145,16 @@ async fn pass(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), String> {
         return Ok(());
     }
     schedules(st, r, &held).await.map_err(|e| e.to_string())?;
-    if let Err(e) = forward(st).await {
-        (st.log)(&format!("{}: background runner: jobs queued in the database: {e}", st.env));
+    if r.looks_for("Jobs", &held) {
+        if let Err(e) = forward(st).await {
+            (st.log)(&format!("{}: background runner: jobs queued in the database: {e}", st.env));
+        }
+        r.looked("Jobs", jobs(st, r).await.map_err(|e| e.to_string())?);
     }
-    jobs(st, r).await.map_err(|e| e.to_string())?;
-    workflows(st, r).await.map_err(|e| e.to_string())
+    if r.looks_for("Workflows", &held) {
+        r.looked("Workflows", workflows(st, r).await.map_err(|e| e.to_string())?);
+    }
+    Ok(())
 }
 
 // ---------- jobs queued by transactions ----------
@@ -224,7 +255,8 @@ async fn schedules(st: &Arc<State>, r: &Arc<Runner>, held: &Held) -> Result<(), 
 
 // ---------- jobs ----------
 
-async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), shadow_store::StoreError> {
+/// Start the jobs that are due. Answers whether any is left that has not finished.
+async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::StoreError> {
     let store = st.store.clone();
     let env = st.env.clone();
     let now = now_ms();
@@ -308,7 +340,7 @@ async fn jobs(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), shadow_store::Stor
     if new_floor > floor {
         raise_floor(store.as_ref(), &env, new_floor).await?;
     }
-    Ok(())
+    Ok(new_floor < head)
 }
 
 // ---------- running ----------
@@ -545,10 +577,13 @@ enum FlowOut {
     Failed(String),
 }
 
-async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), shadow_store::StoreError> {
+/// Go on with the workflow runs that can. Answers whether any had not ended.
+async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<bool, shadow_store::StoreError> {
     let store = st.store.clone();
     let env = st.env.clone();
-    for id in active_flows(store.as_ref(), &env).await? {
+    let active = active_flows(store.as_ref(), &env).await?;
+    let any = !active.is_empty();
+    for id in active {
         let sk = flow_state_key(&env, &id);
         if r.running.lock().unwrap().contains(&sk) {
             continue;
@@ -562,7 +597,7 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), shadow_store:
         if !s.claimable(now) {
             continue;
         }
-        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(()) };
+        let Ok(permit) = r.permits.clone().try_acquire_owned() else { return Ok(any) };
         // A run whose server stopped mid-run, or whose last try failed, is a new attempt;
         // one that slept or was just started is not.
         let again = s.state == "retry" || s.state == "running";
@@ -589,7 +624,7 @@ async fn workflows(st: &Arc<State>, r: &Arc<Runner>) -> Result<(), shadow_store:
             start_flow_run(st, r, id, sk, etag, claim, permit);
         }
     }
-    Ok(())
+    Ok(any)
 }
 
 /// Run a claimed workflow, renewing its lease, then record how it went.

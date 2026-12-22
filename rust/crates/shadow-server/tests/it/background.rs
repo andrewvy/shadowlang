@@ -3,13 +3,16 @@
 //! and on the code current when it runs, enqueueOnce keeps one job per key, failures
 //! are retried, and promote checks schedules like routes.
 
+use async_trait::async_trait;
 use indexmap::IndexMap;
 use shadow_codebase::{Codebase, EditRequest};
+use shadow_core::StoredObject;
 use shadow_deploy::Keyring;
 use shadow_deploy::env::{EnvOptions, Environments, PromoteOptions};
 use shadow_runtime::background as bg;
 use shadow_server::{ServeOptions, Server, serve};
 use shadow_store::{MemoryStore, ObjectStore};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -308,6 +311,72 @@ async fn enqueue_once_and_failures() {
     for s in fx.servers {
         s.stop().await;
     }
+}
+
+/// A store that counts how often the queues are looked into.
+#[derive(Default)]
+struct Watched {
+    inner: MemoryStore,
+    jobs: AtomicUsize,
+    workflows: AtomicUsize,
+}
+
+#[async_trait]
+impl ObjectStore for Watched {
+    async fn get(&self, key: &str) -> shadow_store::Result<Option<StoredObject>> {
+        if key == bg::head_key("prod") {
+            self.jobs.fetch_add(1, Relaxed);
+        }
+        self.inner.get(key).await
+    }
+    async fn put_if_absent(&self, key: &str, body: &str) -> shadow_store::Result<bool> {
+        self.inner.put_if_absent(key, body).await
+    }
+    async fn put_if_match(&self, key: &str, body: &str, etag: Option<&str>) -> shadow_store::Result<Option<String>> {
+        self.inner.put_if_match(key, body, etag).await
+    }
+    async fn list(&self, prefix: &str) -> shadow_store::Result<Vec<String>> {
+        if prefix.ends_with("/workflows/active/") {
+            self.workflows.fetch_add(1, Relaxed);
+        }
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> shadow_store::Result<bool> {
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_nothing_can_add_to_is_left_alone_once_it_is_empty() {
+    let watched = Arc::new(Watched::default());
+    let store: Arc<dyn ObjectStore> = watched.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cb = Codebase::new(store.clone());
+    cb.init().await.unwrap();
+    let mut envs = Environments::new(cb, Keyring::new(dir.path().join("keys"), store.clone()).unwrap(), EnvOptions::default());
+    let h = edit(&mut envs, V1).await;
+    // It grants neither Jobs nor Workflows, and one job is left from when it did.
+    let only: IndexMap<String, String> = [("SCHEDULE ticker every minute".to_string(), "tick".to_string())].into();
+    envs.create("prod", Some(only), Some(vec!["Db".into()]), None, "human:morgan").await.unwrap();
+    envs.promote("prod", &h, "human:morgan", PromoteOptions::default()).await.unwrap();
+    let f = envs.cb.get_ns(&h).await.unwrap()["welcome"].clone();
+    bg::enqueue(store.as_ref(), "prod", &bg::JobEntry { f, arg: serde_json::json!("ada"), at: 0, key: None, enqueued: 0, hole: None }).await.unwrap();
+    let server_envs = Environments::new(Codebase::new(store.clone()), Keyring::new(dir.path().join("server"), store.clone()).unwrap(), EnvOptions::default());
+    let db = shadow_db::open_database(&db_url(&dir), &[&shadow_db_sqlite::DRIVER], None, None).unwrap();
+    let opts = ServeOptions { host: "127.0.0.1".into(), port: 0, pointer_ms: 50, background_ms: 10, db: Some(db), ..Default::default() };
+    let server = serve(Codebase::new(store.clone()), server_envs, "prod", opts, Arc::new(|_: &str| ())).await.unwrap();
+    // The job still runs. Once it is finished nobody asks for more.
+    until(|| async { kv(&store, "welcomed-ada").await }).await;
+    until(|| async { (bg::counter(store.as_ref(), &bg::floor_key("prod")).await.unwrap().0 == 1).then_some(()) }).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let asked = || (watched.jobs.load(Relaxed), watched.workflows.load(Relaxed));
+    let before = asked();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(asked(), before);
+    // Granted, each pass looks: a request on any server may have added something.
+    envs.configure("prod", None, Some(vec!["Db".into(), "Jobs".into(), "Workflows".into()]), None, "human:morgan", None).await.unwrap();
+    until(|| async { (asked().0 > before.0 + 5 && asked().1 > before.1 + 5).then_some(()) }).await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
