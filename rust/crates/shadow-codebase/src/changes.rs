@@ -390,6 +390,16 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
+/// Of the callers that no longer checked as changes were applied, those still so at the end: a
+/// later change may have written one again, or deleted it. Each once, with its last error.
+fn left_to_do(todos: Vec<Todo>, ns: &NsMap) -> Vec<Todo> {
+    let mut last: IndexMap<String, Todo> = IndexMap::new();
+    for t in todos {
+        last.insert(t.name.clone(), t);
+    }
+    last.into_values().filter(|t| ns.get(&t.name) == Some(&t.hash)).collect()
+}
+
 fn is_record(v: &Value) -> bool {
     v.get("kind").and_then(Value::as_str) == Some("change")
 }
@@ -723,6 +733,7 @@ impl Codebase {
             ns = e.ns;
             todos.extend(e.todos);
         }
+        let todos = left_to_do(todos, &ns);
         Ok((ns, todos))
     }
 

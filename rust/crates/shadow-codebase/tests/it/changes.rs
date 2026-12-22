@@ -134,6 +134,39 @@ async fn two_edits_sharing_a_caller_merge_cleanly() {
 }
 
 #[tokio::test]
+async fn a_merge_reports_only_the_callers_no_later_change_fixed() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn room(): Int { area(3) }\nfn hall(): Int { area(4) }\n", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    // One edit breaks both callers, a later one fixes `room`.
+    let broke = edit(&mut cb, "work", "fn area(w: Int, h: Int): Int { w * h }", "two sides").await;
+    assert_eq!(broke.todos.len(), 2);
+    edit(&mut cb, "work", "fn room(): Int { area(3, 5) }", "room has two sides").await;
+    let offered = heads(&mut cb, "work").await;
+    let left = |t: &[shadow_codebase::Todo]| t.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(left(&cb.preview("main", &offered).await.unwrap().todos), ["hall"]);
+    // With the other caller fixed too, nothing is left, and the merge says so.
+    edit(&mut cb, "work", "fn hall(): Int { area(4, 6) }", "so has hall").await;
+    let offered = heads(&mut cb, "work").await;
+    assert!(cb.preview("main", &offered).await.unwrap().todos.is_empty());
+    let merged = cb.merge("work", "main", "human:me").await.unwrap();
+    assert!(merged.todos.is_empty(), "{:?}", merged.todos);
+    assert_eq!(ns(&mut cb, "main").await.0, ns(&mut cb, "work").await.0);
+}
+
+#[tokio::test]
+async fn a_caller_broken_twice_is_reported_once() {
+    let mut cb = fresh().await;
+    edit(&mut cb, "main", "fn area(w: Int): Int { w * w }\nfn side(): Int { 3 }\nfn room(): Int { area(side()) }\n", "base").await;
+    cb.fork("main", "work").await.unwrap();
+    edit(&mut cb, "work", "fn area(w: Int, h: Int): Int { w * h }", "two sides").await;
+    edit(&mut cb, "work", "fn side(): Text { \"3\" }", "a side is text").await;
+    let offered = heads(&mut cb, "work").await;
+    let p = cb.preview("main", &offered).await.unwrap();
+    assert_eq!(p.todos.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["room"]);
+}
+
+#[tokio::test]
 async fn a_same_name_edit_is_held_until_a_change_resolves_it() {
     let mut cb = fresh().await;
     edit(&mut cb, "main", BASE, "base").await;
