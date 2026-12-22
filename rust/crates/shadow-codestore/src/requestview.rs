@@ -2,12 +2,13 @@
 //!
 //! | Endpoint | Answer |
 //! | --- | --- |
-//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
+//! | `GET /v1/requests[?state=open\|merged\|closed][&approvals=1]` | the requests, without their descriptions, the revisions before the last and the changes merged ones brought; `approvals=1` adds, for each open one, where its target's rule stands (`approval`), so a list can show who is waiting on whom |
 //! | `GET /v1/requests/<n>` | the request with the first names' whole sources, and the checks on what merging it now gives (typecheck and the tests, through the test cache) |
 //! | `GET /v1/requests/<n>?outline=<lines>` | the request with every name it writes, in its author's order; the first names carry their code, as many as show `lines` lines. `checks` only when every test's result is kept already. `about` and each comment's `doc` are the texts as blocks (`shadow_docs`), their names linked. Once merged, `envs`: each environment and whether it serves the request (`has`). |
 //! | `GET /v1/requests/<n>/names?of=<name>,<name>` | `{names}`: these names with their code |
+//! | `GET /v1/requests/<n>/comments?of=<id>,<id>` | `{comments}`: these comments whole |
 //! | `GET /v1/requests/<n>/checks` | `{checks}`: runs the tests that have no result yet |
-//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
+//! | `GET /v1/compare?from=<version>&to=<version>&outline=<lines>` | `{changes, names, follows, moreNames, moreFollows}`: what lies between two versions, such as the one an environment serves and the one it is offered; without `from`, everything is new |
 //! | `GET /v1/compare/names?from=<version>&to=<version>&of=<name>,<name>` | `{names}` |
 //! | `POST /v1/requests` | opens one |
 //! | `POST /v1/requests/<n>/<comment\|looks-good\|revise\|close\|reopen\|merge>` | |
@@ -15,6 +16,12 @@
 //! `since=<revision>`, on an outline and its names, compares with what that revision of the
 //! request would have given instead of with the target: what changed since someone read it.
 //! `width=<characters>`, on an outline, counts a name's `rows` with its lines wrapped there.
+//!
+//! An outline stays under 1 MiB, which is what a Shadowlang program reads as JSON at once, however
+//! large the request is. Past that the last names go without code, then they are only counted
+//! (`moreNames`, `moreFollows`); so are the oldest changes and comments and the last of the names
+//! that hold a merge up (`moreChanges`, `moreComments`, `moreHeld`, `moreTodos`), and older
+//! comments only say how they begin (`cut`).
 //!
 //! Reading needs read scope; the rest needs write or admin. A request's `author` is the
 //! token's principal and `responsible` the person answerable for it, whatever the body says.
@@ -29,9 +36,9 @@ use crate::service::{Body, ProjectService, TokenRecord, json_res};
 use hyper::Response;
 use serde_json::{Value, json};
 use shadow_core::error::ShadowError;
-use shadow_deploy::compare::{Comparison, Outline, Wrote, between};
+use shadow_deploy::compare::{Comparison, Outline, Wrote, between, json_size};
 use shadow_deploy::env::Environments;
-use shadow_deploy::requests::{self, Opening};
+use shadow_deploy::requests::{self, Opening, Request};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -46,9 +53,11 @@ fn err(code: &str, m: impl Into<String>) -> Fail {
 const DEADLINE: Duration = Duration::from_secs(30);
 /// The most time a request's tests may take when its page is read.
 const CHECKS_BUDGET_MS: i64 = 10_000;
-/// Lines of code an outline carries at most, and names read at once.
+/// Lines of code an outline carries at most, and names or comments read at once.
 const MAX_ROOM: usize = 5_000;
 const MAX_AT_ONCE: usize = 100;
+/// Bytes an answer with an outline takes at most, with some left for what is added to it.
+const MAX_ANSWER: usize = 1_000_000;
 /// Longest body accepted.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -72,26 +81,38 @@ fn count(query: &HashMap<String, String>, k: &str) -> R<Option<usize>> {
     }
 }
 
-/// The names in `of`, separated by commas.
+/// The names (or the ids of comments) in `of`, separated by commas.
 fn names_of(query: &HashMap<String, String>) -> R<Vec<&str>> {
     let names: Vec<&str> = query.get("of").map(|v| v.split(',').filter(|n| !n.is_empty()).collect()).unwrap_or_default();
     match names.len() {
-        0 => Err(err("usage", "of=<name>,<name>.. says which names")),
-        n if n > MAX_AT_ONCE => Err(err("usage", format!("at most {MAX_AT_ONCE} names at once"))),
+        0 => Err(err("usage", "of=<name>,<name>.. says which")),
+        n if n > MAX_AT_ONCE => Err(err("usage", format!("at most {MAX_AT_ONCE} at once"))),
         _ => Ok(names),
     }
 }
 
-/// Who made a change, and why: not what it moved, which the names beside it say.
-fn change_json(id: &str, author: &str, intent: &str, time: &str) -> Value {
-    json!({ "id": id, "author": author, "intent": intent, "time": time })
+/// Who made a change, and why: not what it moved, which the names beside it say. `n`: how many
+/// changes are listed.
+fn change_json(id: &str, author: &str, intent: &str, time: &str, n: usize) -> Value {
+    json!({ "id": id, "author": author, "intent": requests::said(intent, n), "time": time })
 }
 
-fn outline_json(mut v: Value, o: Outline, changes: Vec<Value>) -> Value {
+/// A request in a list: without what can be long and only its own page shows.
+fn listed(r: &Request) -> Value {
+    let mut v = json!(r);
+    v["revisions"] = json!(r.revisions.last().into_iter().collect::<Vec<_>>());
+    v.as_object_mut().expect("a request is an object").remove("description");
+    if let Some(m) = v.get_mut("merged").and_then(Value::as_object_mut) {
+        m.remove("changes");
+    }
+    v
+}
+
+fn outline_json(mut v: Value, mut o: Outline, changes: Vec<Value>) -> Value {
     v["changes"] = json!(changes);
-    v["names"] = json!(o.names);
-    v["follows"] = json!(o.follows);
-    v["moreNames"] = json!(o.more_names);
+    o.fit(MAX_ANSWER.saturating_sub(json_size(&v)));
+    let Value::Object(o) = json!(o) else { unreachable!("an outline is an object") };
+    v.as_object_mut().expect("an answer is an object").extend(o);
     v
 }
 
@@ -107,7 +128,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             let with = query.get("approvals").is_some_and(|v| v == "1");
             let mut out = vec![];
             for r in list {
-                let mut v = json!(r);
+                let mut v = listed(&r);
                 if with && r.state == "open" && trust.is_some_and(|t| t.branch_rule(&r.target).is_some()) {
                     let heads = r.revisions.last().map(|l| l.heads.clone()).unwrap_or_default();
                     if let Ok(p) = envs.cb.preview(&r.target, &heads).await {
@@ -125,7 +146,9 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             Some(room) => {
                 let (mut v, o) = requests::outline(&mut envs.cb, trust, number(n)?, since, room.min(MAX_ROOM), count(query, "width")?).await?;
                 v.checks = requests::kept_checks(envs, &v).await?;
-                let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time)).collect();
+                v.shorten();
+                let changes = v.changes.iter().map(|c| change_json(&c.id, &c.author, &c.intent, &c.time, v.changes.len())).collect();
+                v.changes.clear();
                 let mut out = outline_json(json!(v), o, changes);
                 if let Some(m) = &v.request.merged {
                     out["envs"] = json!(crate::deployview::served_in(&mut envs.cb, tok, &v.request, m).await?);
@@ -139,6 +162,7 @@ async fn read(envs: &mut Environments, tok: &TokenRecord, p: &str, parts: &[&str
             }
         },
         [n, "names"] => Ok(json!({ "names": requests::entries(&mut envs.cb, trust, number(n)?, since, &names_of(query)?).await? })),
+        [n, "comments"] => Ok(json!({ "comments": requests::comments_of(&mut envs.cb, trust, number(n)?, &names_of(query)?).await? })),
         [n, "checks"] => {
             let (v, _) = requests::outline(&mut envs.cb, trust, number(n)?, None, 0, None).await?;
             Ok(json!({ "checks": checks(envs, &v).await? }))
@@ -176,7 +200,7 @@ async fn compare(envs: &mut Environments, p: &str, parts: &[&str], query: &HashM
     match parts {
         [] => {
             let o = diff.outline(cb, count(query, "outline")?.unwrap_or(0).min(MAX_ROOM), count(query, "width")?).await;
-            let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time)).collect();
+            let changes = patches.iter().map(|(id, p)| change_json(id, &p.author, &p.intent, &p.time, patches.len())).collect();
             Ok(outline_json(json!({}), o, changes))
         }
         ["names"] => Ok(json!({ "names": diff.entries(cb, &names_of(query)?).await })),
